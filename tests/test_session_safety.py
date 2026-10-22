@@ -151,6 +151,22 @@ class ApiTests(unittest.TestCase):
                         {'query':'x','dimensions':7},{'query':'x','mode':'remote'}):
             self.assertEqual(self.client.post('/api/search',json=payload).status_code,422)
 
+    def test_exact_tailnet_origin_supports_search_and_media(self):
+        from rag_worker.api import TAILNET_HOST, TAILNET_ORIGIN
+        headers={'Host':TAILNET_HOST+':8765','Origin':TAILNET_ORIGIN}
+        with patch('rag_worker.embeddings.search',return_value=[]):
+            response=self.client.post('/api/search',headers=headers,json={'query':'Synthetic question'})
+        self.assertEqual(response.status_code,200)
+        self.assertEqual(response.headers['cache-control'],'no-store')
+        response=self.client.get('/api/media/spoken',headers={**headers,'Range':'bytes=10-29'})
+        self.assertEqual(response.status_code,206)
+        self.assertEqual(response.content,bytes(range(10,30)))
+        for origin in (TAILNET_ORIGIN+'.attacker.example', 'http://demo.example-tailnet.ts.net:8765',
+                       'https://'+TAILNET_HOST, 'http://'+TAILNET_HOST+':9999', 'null'):
+            self.assertEqual(self.client.post('/api/search',headers={**headers,'Origin':origin},
+                                             json={'query':'Synthetic question'}).status_code,403)
+        self.assertEqual(self.client.get('/api/status',headers={'Host':'demo.example-tailnet.ts.net'}).status_code,400)
+
     def test_text_only_build_can_upgrade_to_visual_and_frame_cache_is_time_sensitive(self):
         from rag_worker import ingestion
         with storage.database() as db:

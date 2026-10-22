@@ -1,4 +1,4 @@
-"""Loopback-only API and built web app; source media served by catalogue ID."""
+"""Loopback API with private Tailscale proxy; media served by catalogue ID."""
 from contextlib import asynccontextmanager
 import json
 from pathlib import Path
@@ -23,15 +23,19 @@ async def lifespan(app):
 app = FastAPI(title="Session Search", lifespan=lifespan, docs_url=None, redoc_url=None,
               telemetry={"auto_configure": False, "tracing": False, "metrics": False,
                          "logs": False, "operation_spans": False})
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
+# This deployment has one explicitly authorised tailnet endpoint. Do not trust
+# arbitrary *.ts.net hosts or derive trusted origins from request headers.
+TAILNET_HOST = "demo.example-tailnet.ts.net"
+TAILNET_ORIGIN = f"http://{TAILNET_HOST}:8765"
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver", TAILNET_HOST])
 _inference_slots = threading.BoundedSemaphore(2)
 
 
 @app.middleware("http")
 async def privacy_headers(request: Request, call_next):
     origin = request.headers.get("origin")
-    if origin and origin not in ("http://127.0.0.1:8765", "http://localhost:8765"):
-        return JSONResponse({"detail": "Open the app from its local address."}, status_code=403)
+    if origin and origin not in ("http://127.0.0.1:8765", "http://localhost:8765", TAILNET_ORIGIN):
+        return JSONResponse({"detail": "Open the app from its local or configured Tailscale address."}, status_code=403)
     response = await call_next(request)
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
