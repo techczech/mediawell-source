@@ -1,6 +1,7 @@
 """Loopback API with private Tailscale proxy; media served by catalogue ID."""
 from contextlib import asynccontextmanager
 import json
+import os
 from pathlib import Path
 import threading
 from typing import Literal
@@ -8,16 +9,35 @@ import time
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from .storage import DATA, ROOT, database, initialise, public_passage
+from .storage import DATA, DESKTOP, ROOT, database, initialise, public_passage
+
+if DESKTOP:
+    _token = os.environ.get("SESSION_SEARCH_TOKEN", "")
+    _port = os.environ.get("SESSION_SEARCH_PORT", "")
+    if not _token or not _token.isascii() or any(c.isspace() for c in _token):
+        raise RuntimeError("Desktop mode requires a per-launch SESSION_SEARCH_TOKEN")
+    if not _port.isdecimal() or not 1 <= int(_port) <= 65535:
+        raise RuntimeError("Desktop mode requires a numeric SESSION_SEARCH_PORT")
+    PORT = int(_port)
+else:
+    PORT = 8765
 
 
 @asynccontextmanager
 async def lifespan(app):
     initialise()
-    yield
+    if DESKTOP:
+        from .desktop_api import manager
+        manager.claim()
+    try:
+        yield
+    finally:
+        if DESKTOP:
+            manager.close()
 
 
 app = FastAPI(title="Session Search", lifespan=lifespan, docs_url=None, redoc_url=None,
@@ -27,21 +47,38 @@ app = FastAPI(title="Session Search", lifespan=lifespan, docs_url=None, redoc_ur
 # arbitrary *.ts.net hosts or derive trusted origins from request headers.
 TAILNET_HOST = "demo.example-tailnet.ts.net"
 TAILNET_ORIGIN = f"http://{TAILNET_HOST}:8765"
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver", TAILNET_HOST])
+if DESKTOP:
+    from .request_security import PrivateRequestMiddleware
+    app.add_middleware(PrivateRequestMiddleware, token=_token,
+                       hosts={f"127.0.0.1:{PORT}", f"localhost:{PORT}"},
+                       origins={f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"})
+else:
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver", TAILNET_HOST])
 _inference_slots = threading.BoundedSemaphore(2)
 
 
 @app.middleware("http")
 async def privacy_headers(request: Request, call_next):
     origin = request.headers.get("origin")
-    if origin and origin not in ("http://127.0.0.1:8765", "http://localhost:8765", TAILNET_ORIGIN):
+    if not DESKTOP and origin and origin not in ("http://127.0.0.1:8765", "http://localhost:8765", TAILNET_ORIGIN):
         return JSONResponse({"detail": "Open the app from its local or configured Tailscale address."}, status_code=403)
-    response = await call_next(request)
+    try:
+        response = await call_next(request)
+    except Exception:
+        if not DESKTOP:
+            raise
+        response = JSONResponse({"detail": "Operation failed. Check models, sources and settings, then retry."}, status_code=503)
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["Content-Security-Policy"] = "default-src 'self'; img-src 'self' data:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
     return response
+
+
+if DESKTOP:
+    @app.exception_handler(RequestValidationError)
+    async def private_validation_error(request, exc):
+        return JSONResponse({"detail": "Invalid request. Check the selected values and retry."}, status_code=422)
 
 
 class SearchRequest(BaseModel):
@@ -75,16 +112,26 @@ def status():
     total["embedding_model"] = "EmbeddingGemma 2"
     total["answer_model"] = "Gemma 4 12B"
     total["local_only"] = True
+    if DESKTOP:
+        from .desktop_config import config
+        total["answer_model"] = "Qwen2.5 VL 3B"
+        total["local_only"] = config()["inference_mode"] == "local"
+        total["inference_mode"] = config()["inference_mode"]
     return total
 
 
 @app.get("/api/recordings")
 def recordings():
     with database() as db:
-        rows = db.execute("""SELECT r.id,r.title,r.duration,r.status,r.transcript_source,r.has_audio,
+        rows = db.execute("""SELECT r.id,r.title,r.duration,r.status,r.transcript_source,r.has_audio,r.error,
           count(p.id) passages FROM recordings r LEFT JOIN passages p ON p.recording_id=r.id
           GROUP BY r.id ORDER BY r.title COLLATE NOCASE""").fetchall()
-    return [dict(r) for r in rows]
+    result = [{k: row[k] for k in row.keys() if k != "error"} for row in rows]
+    if DESKTOP:
+        from .desktop_config import public_recording_error
+        for value, row in zip(result, rows):
+            value["error"] = public_recording_error(row["error"], row["status"])
+    return result
 
 
 @app.get("/api/recordings/{recording_id}/passages")
@@ -118,7 +165,8 @@ def ask(request: AnswerRequest):
     try:
         return answer(request.query, request.mode, request.recording_id, request.limit, request.dimensions, request.include_frames)
     except Exception:
-        raise HTTPException(503, "The local answer model could not respond. Check LM Studio, or use search to inspect sources.") from None
+        detail = "The answer model could not respond. Check Models and Inference settings, then retry." if DESKTOP else "The local answer model could not respond. Check LM Studio, or use search to inspect sources."
+        raise HTTPException(503, detail) from None
     finally:
         _inference_slots.release()
 
@@ -129,6 +177,9 @@ def media(recording_id: str):
         row = db.execute("SELECT path FROM recordings WHERE id=?", (recording_id,)).fetchone()
     if not row or not Path(row["path"]).is_file():
         raise HTTPException(404, "Recording is unavailable.")
+    if DESKTOP:
+        import mimetypes
+        return FileResponse(row["path"], media_type=mimetypes.guess_type(row["path"])[0] or "application/octet-stream")
     return FileResponse(row["path"], media_type="video/mp4")
 
 
@@ -141,6 +192,10 @@ def frame(passage_id: str):
     return FileResponse(row["frame"], media_type="image/jpeg")
 
 
+if DESKTOP:
+    from .desktop_api import router
+    app.include_router(router)
+
 web = ROOT / "web/dist"
 if web.exists():
     app.mount("/", StaticFiles(directory=web, html=True), name="web")
@@ -148,4 +203,4 @@ if web.exists():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8765, access_log=False)
+    uvicorn.run(app, host="127.0.0.1", port=PORT, access_log=False)

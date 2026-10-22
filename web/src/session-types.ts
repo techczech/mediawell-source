@@ -1,4 +1,4 @@
-export type Recording = {id:string;title:string;duration:number;status:string;passages:number;transcript_source:string|null;has_audio:boolean};
+export type Recording = {id:string;title:string;duration:number;status:string;passages:number;transcript_source:string|null;has_audio:boolean;error?:string|null};
 export type Passage = {id:string;recording_id:string;title:string;start:number;end:number;text:string;score?:number;has_frame:boolean;frame_url:string|null;media_url:string;transcript_source:string};
 export type Status = {recordings:number;indexed:number;duration:number;indexed_duration:number;errors:number;passages:number;visual_passages:number;silent_recordings:number;progress:{state:string;phase?:string;completed?:number;queued?:number}};
 export type Answer = {answer:string;hits:Passage[];citations:number[];citation_warning?:boolean;truncated?:boolean;seconds:number;used_frames?:boolean};

@@ -1,0 +1,115 @@
+"""Private desktop configuration. Public projections deliberately omit credentials."""
+import ipaddress
+import json
+import os
+import socket
+import tempfile
+import time
+from urllib.parse import urlsplit
+
+from .storage import DATA
+
+
+class DesktopError(Exception):
+    """Only fixed, recovery-oriented messages belong in this exception."""
+
+
+DEFAULTS = {"inference_mode": "local", "remote_url": "", "remote_token": "", "remote_consent": False}
+PROCESSING_ERROR = "Processing failed. Check models, inference settings and source availability, then retry."
+RECORDING_ERRORS = frozenset({
+    PROCESSING_ERROR,
+    "Source is missing. Select the recording again in Add recordings.",
+    "Source changed since import. Add the changed recording again before processing.",
+    "Recording could not be fully indexed. Check the source and retry processing.",
+    "Download the required model in Models, then retry.",
+    "Worker models are incompatible. Install the matching worker and pinned models.",
+    "Worker returned invalid embeddings. Test its connection and retry.",
+    "Worker returned invalid timestamps. Test its connection and retry.",
+})
+
+
+def public_recording_error(value, status):
+    if value in RECORDING_ERRORS:
+        return value
+    if value == "FrameExtractionIncomplete":
+        return "Some video frames could not be extracted. Check the recording and retry processing."
+    return PROCESSING_ERROR if value or status == "error" else None
+
+
+def private_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd, name = tempfile.mkstemp(prefix=".archive-", dir=path.parent)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w") as stream:
+            json.dump(value, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+    finally:
+        if os.path.exists(name):
+            os.unlink(name)
+
+
+def read_json(path, default):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
+def config():
+    return DEFAULTS | read_json(DATA / "private-desktop-config.json", {})
+
+
+def public_settings(value=None):
+    value = config() if value is None else value
+    return {k: value[k] for k in ("inference_mode", "remote_url", "remote_consent")} | {
+        "remote_token_set": bool(value["remote_token"])}
+
+
+def remote_url(value):
+    """Permit HTTP only to private/loopback/operator-controlled LAN destinations."""
+    try:
+        parts = urlsplit(value)
+        if (parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None
+                or parts.password is not None or parts.query or parts.fragment or parts.path not in {"", "/"}):
+            raise ValueError()
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+        addresses = [ipaddress.ip_address(row[4][0]) for row in
+                     socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)]
+        if not addresses:
+            raise ValueError()
+        # CGNAT includes Tailscale's private 100.64/10 addresses.
+        private = lambda ip: ip.is_private or ip.is_loopback or ip in ipaddress.ip_network("100.64.0.0/10")
+        if parts.scheme == "http" and not all(private(ip) for ip in addresses):
+            raise ValueError()
+        if any(ip.is_unspecified or ip.is_multicast for ip in addresses):
+            raise ValueError()
+        return value.rstrip("/")
+    except (ValueError, OSError):
+        raise DesktopError("Enter an HTTPS address, or a private HTTP worker address, without credentials or paths.") from None
+
+
+def candidate_settings(payload):
+    value = config()
+    if payload.get("remote_url") is not None and payload["remote_url"].rstrip("/") != value["remote_url"] and payload.get("remote_token") is None:
+        value["remote_token"] = ""
+    value.update({k: v for k, v in payload.items() if v is not None and k in DEFAULTS})
+    if value["inference_mode"] not in {"local", "remote"}:
+        raise DesktopError("Choose local inference or another machine.")
+    if value["remote_url"]:
+        value["remote_url"] = remote_url(value["remote_url"])
+    if len(value["remote_token"]) > 4096 or any(c in value["remote_token"] for c in "\r\n"):
+        raise DesktopError("Enter a valid worker credential.")
+    if value["inference_mode"] == "remote" and (not value["remote_consent"] or not value["remote_url"] or not value["remote_token"]):
+        raise DesktopError("Provide the worker address and credential, and consent to the disclosed transfers.")
+    return value
+
+
+def save_settings(value):
+    private_json(DATA / "private-desktop-config.json", value)
+    history = read_json(DATA / "desktop-settings-history.json", [])
+    history.append({"time": time.time(), "action": "inference-settings", **public_settings(value)})
+    private_json(DATA / "desktop-settings-history.json", history[-100:])
+    return public_settings(value)

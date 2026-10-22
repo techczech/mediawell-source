@@ -4,5 +4,18 @@ __pycache__/
 *.pyc
 web/node_modules/
 web/dist/
+node_modules/
+desktop/release/
+desktop/resources/
+desktop/packaging/electron-LICENSE
+desktop/packaging/electron-LICENSES.chromium.html
+desktop/packaging/report-archive-electron-artifact.json
+dist/
 .DS_Store
 
+
+desktop/node_modules/
+desktop/resources/
+desktop/dist/
+desktop-runtime/.venv/
+.build/

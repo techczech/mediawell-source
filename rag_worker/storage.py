@@ -5,7 +5,17 @@ import sqlite3
 from contextlib import contextmanager
 
 ROOT = Path(__file__).resolve().parent.parent
-DATA = ROOT / ".data"
+DESKTOP = os.environ.get("SESSION_SEARCH_DESKTOP") == "1"
+if DESKTOP:
+    _data = os.environ.get("SESSION_SEARCH_DATA", "")
+    if not _data or not Path(_data).is_absolute():
+        raise RuntimeError("Desktop mode requires an absolute SESSION_SEARCH_DATA")
+    DATA = Path(_data).resolve()
+    if DATA == (ROOT / ".data").resolve():
+        raise RuntimeError("Desktop data must be separate from the demo")
+    os.environ.setdefault("HF_HOME", str(DATA / "model-cache"))
+else:
+    DATA = ROOT / ".data"
 EMBED_MODEL = "google/embeddinggemma-2"
 GEN_MODEL = "google/gemma-4-12b-qat"
 ASR_MODEL = "mlx-community/parakeet-tdt-0.6b-v3"

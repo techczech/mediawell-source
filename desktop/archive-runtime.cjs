@@ -1,0 +1,260 @@
+'use strict';
+
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const net = require('node:net');
+const os = require('node:os');
+const { spawn } = require('node:child_process');
+const { EventEmitter } = require('node:events');
+const { createHash, randomBytes } = require('node:crypto');
+
+const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+async function freePort() {
+  const server = net.createServer();
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const port = server.address().port;
+  await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  return port;
+}
+
+async function exists(filename) {
+  try { await fs.access(filename); return true; } catch { return false; }
+}
+
+class ArchiveRuntime extends EventEmitter {
+  constructor({ resources, support, version, spawnProcess = spawn, fetchURL = fetch }) {
+    super();
+    this.resources = path.resolve(resources);
+    this.support = path.resolve(support);
+    this.version = version;
+    this.spawnProcess = spawnProcess;
+    this.fetchURL = fetchURL;
+    this.children = new Set();
+    this.token = randomBytes(32).toString('hex');
+    this.origin = null;
+    this.engine = null;
+    this.closed = false;
+    this.operation = null;
+    this.state = { status: 'checking', phase: 'checking', progress: null, message: 'Checking this Mac.', error: null, version };
+  }
+
+  status() { return { ...this.state }; }
+
+  update(status, phase, message, error = null, progress = null) {
+    this.state = { status, phase, message, error, progress, version: this.version };
+    this.emit('state', this.status());
+  }
+
+  async initialise() {
+    // MLX publishes macOS 14/15/26 alternatives; uv chooses the host-compatible wheel.
+    if (process.platform !== 'darwin' || process.arch !== 'arm64' || Number(os.release().split('.')[0]) < 23) {
+      this.update('error', 'unsupported', 'This runtime requires Apple Silicon and macOS 14 or later.', 'Update macOS before preparing Archive Search. No packages were downloaded.');
+      return this.status();
+    }
+    try {
+      const runtime = path.join(this.resources, 'runtime');
+      this.python = path.join(runtime, 'python/bin/python3');
+      this.uv = path.join(runtime, 'bin/uv');
+      this.ffmpeg = path.join(runtime, 'bin/ffmpeg');
+      this.ffprobe = path.join(runtime, 'bin/ffprobe');
+      this.engineRoot = path.join(this.resources, 'engine');
+      this.requirements = path.join(this.engineRoot, 'requirements-desktop.txt');
+      for (const file of [this.python, this.uv, this.ffmpeg, this.ffprobe]) await fs.access(file, fs.constants.X_OK);
+      await fs.access(path.join(this.engineRoot, 'rag_worker/api.py'));
+      await fs.access(path.join(this.engineRoot, 'web/dist/index.html'));
+      const lock = await fs.readFile(this.requirements);
+      if (!lock.toString().includes('--hash=sha256:')) throw new Error('Unhashed lock');
+      const realResources = await fs.realpath(this.resources);
+      const runtimeManifest = await fs.readFile(path.join(runtime, 'manifest-runtime.json')).catch(() => Buffer.alloc(0));
+      const digest = createHash('sha256').update(lock).update(runtimeManifest).update(realResources).digest('hex').slice(0, 16);
+      this.identity = { version: this.version, resources: realResources, digest };
+      this.environment = path.join(this.support, 'runtime', `${this.version}-${digest}`);
+      this.venvPython = path.join(this.environment, 'bin/python3');
+      this.marker = path.join(this.environment, 'archive-runtime-ready.json');
+      for (const dir of ['data', 'models', 'runtime', 'cache']) await fs.mkdir(path.join(this.support, dir), { recursive: true, mode: 0o700 });
+      let marker;
+      try { marker = JSON.parse(await fs.readFile(this.marker, 'utf8')); } catch { /* First run or interrupted install. */ }
+      if (JSON.stringify(marker) === JSON.stringify(this.identity) && await exists(this.venvPython)) {
+        this.update('installed', 'installed', 'The runtime is installed.');
+      } else {
+        this.update('needs-install', 'setup', 'Download the verified runtime packages to prepare this Mac.');
+      }
+    } catch {
+      this.update('error', 'resources', 'The bundled runtime is incomplete.', 'Re-download Archive Search and try again.');
+    }
+    return this.status();
+  }
+
+  environmentVariables() {
+    // Do not inherit developer Python paths, proxy credentials or model tokens.
+    const result = {
+      HOME: process.env.HOME || this.support,
+      TMPDIR: process.env.TMPDIR || '/tmp',
+      LANG: 'en_GB.UTF-8',
+      PATH: [path.join(this.resources, 'runtime/bin'), path.join(this.environment, 'bin'), '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(path.delimiter),
+      PYTHONNOUSERSITE: '1', PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1',
+      UV_PYTHON_DOWNLOADS: 'never', UV_NO_CONFIG: '1', UV_NO_PROGRESS: '1', UV_LINK_MODE: 'copy',
+      UV_CACHE_DIR: path.join(this.support, 'cache/uv'),
+      HF_HOME: path.join(this.support, 'models'), HF_HUB_DISABLE_TELEMETRY: '1', DO_NOT_TRACK: '1',
+      SESSION_SEARCH_DESKTOP: '1', SESSION_SEARCH_DATA: path.join(this.support, 'data'),
+      SESSION_SEARCH_VERSION: this.version,
+      SESSION_SEARCH_FFMPEG: this.ffmpeg, SESSION_SEARCH_FFPROBE: this.ffprobe,
+    };
+    return result;
+  }
+
+  launch(executable, args, extraEnv = {}) {
+    if (this.closed) throw new Error('Archive Search is closing.');
+    const child = this.spawnProcess(executable, args, {
+      cwd: this.engineRoot, env: { ...this.environmentVariables(), ...extraEnv },
+      shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+    });
+    this.children.add(child);
+    // Raw engine/pip output can contain private paths or credentials; never log it.
+    child.stdout?.resume();
+    child.stderr?.resume();
+    child.once('error', () => this.children.delete(child));
+    child.once('exit', () => {
+      this.signalGroup(child, 'SIGKILL');
+      this.children.delete(child);
+    });
+    return child;
+  }
+
+  async run(executable, args) {
+    const child = this.launch(executable, args);
+    await new Promise((resolve, reject) => {
+      child.once('error', () => reject(new Error('A bundled runtime tool could not start.')));
+      child.once('exit', code => code === 0 && !this.closed ? resolve() : reject(new Error('Runtime setup did not finish. Check your connection and available disk space, then retry.')));
+    });
+  }
+
+  prepare() {
+    if (this.operation) return this.operation;
+    this.operation = this.installAndStart().finally(() => { this.operation = null; });
+    return this.operation;
+  }
+
+  async installAndStart() {
+    if (this.closed) return;
+    if (!this.identity) await this.initialise();
+    if (!this.identity || this.state.phase === 'resources') return;
+    try {
+      if (this.state.status !== 'installed' && this.state.status !== 'ready') {
+        this.update('installing', 'environment', 'Creating a private Python environment.', null, 0.1);
+        await fs.rm(this.environment, { recursive: true, force: true });
+        await this.run(this.python, ['-m', 'venv', '--without-pip', this.environment]);
+        this.update('installing', 'packages', 'Downloading and installing verified runtime packages. This may take several minutes.');
+        await this.run(this.uv, ['pip', 'install', '--python', this.venvPython, '--require-hashes', '--only-binary', ':all:', '--index-url', 'https://pypi.org/simple', '--index-strategy', 'first-index', '-r', this.requirements]);
+        this.update('installing', 'verification', 'Checking the installed runtime.', null, 0.95);
+        await this.run(this.venvPython, ['-c', 'import uvicorn, fastapi, numpy, torch, mlx.core, parakeet_mlx, sentence_transformers, mlx_vlm']);
+        await fs.writeFile(this.marker, JSON.stringify(this.identity), { mode: 0o600 });
+        this.update('installed', 'installed', 'The runtime is installed.');
+      }
+      if (!this.closed) await this.start();
+    } catch {
+      if (!this.closed && this.state.phase === 'verification') this.update('error', 'verification', 'Installed runtime packages could not load.', 'Check that macOS is up to date, then choose Retry to rebuild the runtime.');
+      else if (!this.closed) this.update('error', 'installation', 'Runtime setup could not finish.', 'Check your internet connection and free disk space, then choose Retry.');
+    }
+  }
+
+  async start() {
+    if (this.closed || this.state.status === 'ready') return;
+    await this.stopEngine();
+    this.update('starting', 'engine', 'Starting your private archive engine.');
+    const port = await freePort();
+    this.origin = `http://127.0.0.1:${port}`;
+    this.token = randomBytes(32).toString('hex');
+    const child = this.launch(this.venvPython, ['-m', 'uvicorn', 'rag_worker.api:app', '--host', '127.0.0.1', '--port', String(port), '--no-access-log', '--log-level', 'error'], {
+      SESSION_SEARCH_PORT: String(port), SESSION_SEARCH_TOKEN: this.token,
+    });
+    this.engine = child;
+    let failed = false;
+    const crash = () => {
+      failed = true;
+      if (this.engine !== child) return;
+      this.engine = null;
+      this.origin = null;
+      if (!this.closed) this.update('error', 'engine', 'The archive engine stopped.', 'Choose Retry to restart it. Your recordings and index are preserved.');
+    };
+    child.once('error', crash);
+    child.once('exit', crash);
+    const deadline = Date.now() + 90_000;
+    while (!this.closed && !failed && Date.now() < deadline) {
+      try {
+        const response = await this.request('/api/desktop/state', { timeout: 2500 });
+        const state = await response.json();
+        if (response.ok && state.version === this.version) {
+          this.update('ready', 'ready', 'Your archive is ready.', null, 1);
+          return;
+        }
+      } catch { /* A listening port is not readiness. Wait for the authenticated API. */ }
+      await delay(200);
+    }
+    await this.stopEngine();
+    if (!this.closed) this.update('error', 'engine', 'The archive engine could not start.', 'Choose Retry. If this continues, prepare the runtime again.');
+  }
+
+  async request(route, { timeout = 30_000 } = {}) {
+    if (!this.origin || !/^\/api\//.test(route)) throw new Error('The archive engine is unavailable.');
+    return this.fetchURL(`${this.origin}${route}`, {
+      headers: { Authorization: `Bearer ${this.token}`, Origin: this.origin },
+      redirect: 'error', signal: AbortSignal.timeout(timeout),
+    });
+  }
+
+  retry() {
+    if (this.operation) return this.operation;
+    this.operation = (async () => {
+      await this.initialise();
+      if (this.state.status === 'installed') await this.start();
+      else await this.installAndStart();
+    })().finally(() => { this.operation = null; });
+    return this.operation;
+  }
+
+  signalGroup(child, signal) {
+    if (!child.pid) return;
+    try { process.kill(-child.pid, signal); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+  }
+
+  async terminate(child, grace = 2000) {
+    if (!child.pid) { this.children.delete(child); return true; }
+    // Signal the whole owned process group, including model/processing descendants.
+    this.signalGroup(child, 'SIGTERM');
+    if (child.exitCode !== null || child.signalCode !== null) {
+      this.signalGroup(child, 'SIGKILL');
+      this.children.delete(child);
+      return true;
+    }
+    const finished = await Promise.race([
+      new Promise(resolve => { child.once('exit', () => resolve(true)); child.once('error', () => resolve(true)); }),
+      delay(grace).then(() => false),
+    ]);
+    // The group can outlive its leader, so always signal remaining descendants.
+    this.signalGroup(child, 'SIGKILL');
+    this.children.delete(child);
+    return finished;
+  }
+
+  async stopEngine() {
+    const child = this.engine;
+    this.engine = null;
+    this.origin = null;
+    if (child) await this.terminate(child, 10_000);
+  }
+
+  async close() {
+    this.closed = true;
+    const engine = this.engine;
+    this.engine = null;
+    this.origin = null;
+    await Promise.all([...this.children].map(child => this.terminate(child, child === engine ? 10_000 : 2000)));
+  }
+}
+
+module.exports = { ArchiveRuntime, freePort };

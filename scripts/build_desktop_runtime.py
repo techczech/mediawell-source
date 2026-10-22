@@ -1,0 +1,158 @@
+"""Stage an allowlisted, relocatable macOS ARM64 runtime; never package corpus data."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import platform
+import shutil
+import subprocess
+import sys
+import tarfile
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BUILD = ROOT / '.build'
+RESOURCES = ROOT / 'desktop/resources'
+FFMPEG_VERSION = '8.0.1'
+FFMPEG_URL = 'https://codeload.github.com/FFmpeg/FFmpeg/tar.gz/refs/tags/n8.0.1'
+FFMPEG_SHA256 = '679aa13a19415d5ddab91e580084e3ab20c963c8240001e5cbb955a97bdd81b1'
+CONFIGURE = ['--prefix=/usr/local', '--disable-autodetect', '--disable-shared', '--enable-static',
+             '--disable-doc', '--disable-debug', '--disable-ffplay', '--disable-network',
+             '--disable-avdevice', '--enable-videotoolbox', '--enable-audiotoolbox',
+             '--extra-cflags=-mmacosx-version-min=14.0', '--extra-ldflags=-mmacosx-version-min=14.0']
+
+
+def digest(path):
+    with path.open('rb') as f:
+        return hashlib.file_digest(f, 'sha256').hexdigest()
+
+
+def run(args, **kwargs):
+    return subprocess.run([str(a) for a in args], check=True, **kwargs)
+
+
+def empty_generated(path):
+    # Only these two generated directories are replaceable by this script.
+    if path not in (RESOURCES / 'engine', RESOURCES / 'runtime') or path.is_symlink():
+        raise ValueError('Refusing unsafe staging target')
+    if path.exists():
+        shutil.rmtree(path)
+    path.mkdir(parents=True)
+
+
+def media_tools():
+    archive = BUILD / 'sources/ffmpeg-n8.0.1.tar.gz'
+    archive.parent.mkdir(parents=True, exist_ok=True)
+    if not archive.exists():
+        partial = archive.with_suffix('.download')
+        with urllib.request.urlopen(FFMPEG_URL, timeout=120) as source, partial.open('wb') as out:
+            shutil.copyfileobj(source, out)
+        if digest(partial) != FFMPEG_SHA256:
+            partial.unlink()
+            raise ValueError('FFmpeg source checksum mismatch')
+        partial.replace(archive)
+    if digest(archive) != FFMPEG_SHA256:
+        raise ValueError('FFmpeg source checksum mismatch')
+    source = archive.parent / 'FFmpeg-n8.0.1'
+    if not source.exists():
+        with tarfile.open(archive) as tar:
+            tar.extractall(archive.parent, filter='data')
+    build = BUILD / 'ffmpeg-static'
+    build.mkdir(exist_ok=True)
+    if not all((build / name).exists() for name in ('ffmpeg', 'ffprobe')):
+        with (build / 'configure-summary.txt').open('w') as log:
+            run([source / 'configure', *CONFIGURE], cwd=build, stdout=log, stderr=subprocess.STDOUT)
+        with (build / 'build-output.txt').open('w') as log:
+            run(['make', '-j8'], cwd=build, stdout=log, stderr=subprocess.STDOUT)
+    for name in ('ffmpeg', 'ffprobe'):
+        dependencies = subprocess.check_output(['otool', '-L', str(build / name)], text=True)
+        for line in dependencies.splitlines()[1:]:
+            dependency = line.strip().split(' (')[0]
+            if not dependency.startswith(('/usr/lib/', '/System/Library/')):
+                raise ValueError(f'{name} is not standalone: {dependency}')
+    licence = subprocess.check_output([str(build / 'ffmpeg'), '-L'], stderr=subprocess.STDOUT, text=True)
+    if '--enable-gpl' in licence or '--enable-nonfree' in licence:
+        raise ValueError('Expected LGPL-only media build')
+    return build, source, archive
+
+
+def stage_runtime(python_root, uv):
+    target = RESOURCES / 'runtime'
+    empty_generated(target)
+    bin_dir = target / 'bin'
+    bin_dir.mkdir()
+    # Copy only the managed base interpreter, never a developer virtualenv.
+    if not (python_root / 'BUILD').is_file() or (python_root / 'pyvenv.cfg').exists():
+        raise ValueError('Supply a python-build-standalone installation root')
+    for link in python_root.rglob('*'):
+        if link.is_symlink() and not link.resolve().is_relative_to(python_root.resolve()):
+            raise ValueError('Python installation contains an external symlink')
+    shutil.copytree(python_root, target / 'python', symlinks=True,
+                    ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+    shutil.copy2(uv.resolve(), bin_dir / 'uv')
+    media, source, archive = media_tools()
+    for name in ('ffmpeg', 'ffprobe'):
+        shutil.copy2(media / name, bin_dir / name)
+        run(['strip', '-x', bin_dir / name], stdout=subprocess.DEVNULL)
+        run(['codesign', '--force', '--sign', '-', bin_dir / name], capture_output=True)
+    notices = target / 'notices'
+    notices.mkdir()
+    for name in ('COPYING.LGPLv2.1', 'COPYING.LGPLv3', 'LICENSE.md'):
+        shutil.copy2(source / name, notices / ('ffmpeg-' + name))
+    shutil.copy2(archive, notices / archive.name)
+    (notices / 'ffmpeg-build.txt').write_text('Version: '+FFMPEG_VERSION+'\nSource: '+FFMPEG_URL+'\nSHA256: '+FFMPEG_SHA256+'\nConfigure: '+' '.join(CONFIGURE)+'\nBuild: make -j8\nStandalone command-line tools; no external third-party libraries.\n')
+    for name in ('LICENSE-MIT', 'LICENSE-APACHE'):
+        path = uv.resolve().parent.parent / name
+        if not path.exists():
+            raise ValueError('uv licence files must accompany the build tool')
+        shutil.copy2(path, notices / ('uv-' + name))
+    shutil.copy2(target / 'python/lib/python3.12/LICENSE.txt', notices / 'python-LICENSE.txt')
+    # Validate relocation before packaging; never inherit Homebrew discovery.
+    run([target / 'python/bin/python3', '-I', '-c', 'import ssl,sqlite3,venv; print("Bundled Python ready")'])
+    run([bin_dir / 'ffprobe', '-version'], stdout=subprocess.DEVNULL)
+    manifest = {'python_version': '3.12.12', 'python_build': (python_root / 'BUILD').read_text().strip(),
+                'uv_version': subprocess.check_output([str(bin_dir/'uv'),'--version'], text=True).strip(),
+                'ffmpeg_version': FFMPEG_VERSION, 'ffmpeg_source_sha256': FFMPEG_SHA256,
+                'files': {str(p.relative_to(target)):digest(p) for p in sorted(target.rglob('*')) if p.is_file() and not p.is_symlink()}}
+    (target / 'manifest-runtime.json').write_text(json.dumps(manifest, indent=2)+'\n')
+
+
+def stage_engine():
+    target = RESOURCES / 'engine'
+    empty_generated(target)
+    (target / 'rag_worker').mkdir()
+    for path in (ROOT / 'rag_worker').glob('*.py'):
+        if path.is_symlink():
+            raise ValueError('Engine source symlinks are not allowed')
+        shutil.copy2(path, target / 'rag_worker' / path.name)
+    web = ROOT / 'web/dist'
+    if not (web / 'index.html').is_file():
+        raise ValueError('Build the frontend before staging the engine')
+    for path in web.rglob('*'):
+        if path.is_symlink():
+            raise ValueError('Web build symlinks are not allowed')
+    shutil.copytree(web, target / 'web/dist')
+    shutil.copy2(ROOT / 'desktop-runtime/requirements-desktop.txt', target / 'requirements-desktop.txt')
+    (target / 'release-archive-search.json').write_text(json.dumps({'product':'Archive Search','version':'0.2.0','contains_private_data':False})+'\n')
+    for forbidden in ('.data', '.venv', 'node_modules', 'session-search.sqlite3'):
+        if any(p.name == forbidden for p in target.rglob('*')):
+            raise ValueError('Forbidden build input')
+    print('Engine staged from allowlisted Python sources, web assets and dependency hashes.')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--python-root', type=Path)
+    parser.add_argument('--uv', type=Path, default=Path('/opt/homebrew/bin/uv'))
+    parser.add_argument('--engine-only', action='store_true')
+    args = parser.parse_args()
+    if platform.system() != 'Darwin' or platform.machine() != 'arm64':
+        parser.error('Build on Apple Silicon macOS')
+    RESOURCES.mkdir(parents=True, exist_ok=True)
+    if not args.engine_only:
+        if not args.python_root:
+            parser.error('--python-root must point to a managed standalone CPython 3.12.12 installation')
+        stage_runtime(args.python_root.resolve(), args.uv)
+    stage_engine()

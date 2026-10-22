@@ -1,0 +1,21 @@
+{
+  "name": "archive-search-desktop",
+  "productName": "Archive Search",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Private recording search with a managed local runtime",
+  "author": "techczech",
+  "main": "desktop/archive-main.cjs",
+  "scripts": {
+    "test": "node --test desktop/tests/*.test.cjs",
+    "desktop:electron": "node desktop/tools/install-archive-electron.cjs",
+    "desktop:start": "electron .",
+    "desktop:smoke": "node desktop/tools/smoke-archive-desktop.cjs",
+    "desktop:package:dir": "electron-builder --config desktop/archive-builder.cjs --mac dir --arm64 --publish never",
+    "desktop:package": "electron-builder --config desktop/archive-builder.cjs --mac zip dmg --arm64 --publish never"
+  },
+  "devDependencies": {
+    "electron": "44.7.2",
+    "electron-builder": "26.17.0"
+  }
+}

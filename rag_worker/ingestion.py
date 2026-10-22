@@ -7,9 +7,10 @@ import math
 import os
 from pathlib import Path
 import subprocess
+import tempfile
 import time
 
-from .storage import ASR_MODEL, DATA, ROOT, database, initialise, progress, write_json
+from .storage import ASR_MODEL, DATA, DESKTOP, ROOT, database, initialise, progress, write_json
 
 
 def probe(path):
@@ -90,11 +91,11 @@ def chunk_cues(cues, duration, target=30.0, tokenised=False):
 
 
 def visual_coverage(chunks, duration):
-    """Add bounded silent windows, retaining speech as evidence only where it exists."""
+    """Add silent windows for gaps >=0.5s; shorter container tails may lack video frames."""
     result = list(chunks)
     cursor = 0.0
     for chunk in sorted(chunks, key=lambda c: c["start"]) + [{"start": duration, "end": duration}]:
-        while chunk["start"] - cursor >= 0.05:
+        while chunk["start"] - cursor >= 0.5:
             end = min(cursor + 30, chunk["start"])
             result.append({"start": cursor, "end": end, "text": ""})
             cursor = end
@@ -111,6 +112,10 @@ def transcribe(recording, asr):
     if not recording["has_audio"]:
         cues = []
         engine = "No audio track — visual index only"
+    elif DESKTOP:
+        from .desktop_inference import transcribe as desktop_transcribe
+        cues = desktop_transcribe(recording)
+        engine = "Parakeet automatic transcript"
     elif recording["id"] == "example-recording":
         import webvtt
         source = ROOT.parent / "example-recording/transcripts/transcript-native-example-recording.vtt"
@@ -132,6 +137,37 @@ def transcribe(recording, asr):
     return transcript
 
 
+def extract_frame(recording, sample_time, frame):
+    def valid(path):
+        if not path.is_file() or not path.stat().st_size:
+            return False
+        if DESKTOP:
+            try:
+                from PIL import Image
+                with Image.open(path) as image:
+                    image.verify()
+            except Exception:
+                return False
+        return True
+
+    if valid(frame):
+        return True
+    frame.unlink(missing_ok=True)
+    fd, name = tempfile.mkstemp(prefix=".frame-", suffix=".jpg", dir=frame.parent)
+    os.close(fd)
+    partial = Path(name)
+    try:
+        proc = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", str(sample_time),
+                               "-i", recording["path"], "-frames:v", "1", "-vf", "scale=768:-2", "-q:v", "4", "-y", str(partial)],
+                              capture_output=True, timeout=40)
+        if proc.returncode == 0 and valid(partial):
+            partial.replace(frame)
+            return True
+        return False
+    finally:
+        partial.unlink(missing_ok=True)
+
+
 def index_recording(recording, transcript, visual=True):
     from .embeddings import encode
     chunks = chunk_cues(transcript["cues"], recording["duration"], tokenised=transcript["engine"].startswith("Parakeet"))
@@ -147,13 +183,7 @@ def index_recording(recording, transcript, visual=True):
         frame = frames_dir / f"{frame_key}.jpg"
         chunk["frame"] = None
         if visual and recording["has_video"]:
-            if not frame.exists():
-                proc = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", str(sample_time),
-                                       "-i", recording["path"], "-frames:v", "1", "-vf", "scale=768:-2", "-q:v", "4", "-y", str(frame)],
-                                      capture_output=True, timeout=40)
-                if proc.returncode:
-                    frame.unlink(missing_ok=True)
-            if frame.exists() and frame.stat().st_size:
+            if extract_frame(recording, sample_time, frame):
                 chunk["frame"] = str(frame)
     texts = [f"title: {recording['title']} | text: {c['text']}" for c in chunks]
     text_vectors = encode(texts) if any(c["text"] for c in chunks) else None
@@ -181,7 +211,7 @@ def index_recording(recording, transcript, visual=True):
         searchable = text_vectors is not None or bool(frame_vectors)
         db.execute("UPDATE recordings SET status=?,transcript_source=?,error=?,visual_complete=?,index_version=3 WHERE id=?",
                    ("indexed" if searchable else "error", transcript["engine"],
-                    None if all_frames or not visual else "FrameExtractionIncomplete", int(all_frames), recording["id"]))
+                    None if all_frames or not visual or not recording["has_video"] else "FrameExtractionIncomplete", int(all_frames), recording["id"]))
     return len(chunks)
 
 

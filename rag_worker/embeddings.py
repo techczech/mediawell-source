@@ -1,7 +1,7 @@
 """One shared text/image embedding space, using the upstream task prompt convention."""
 import threading
 import numpy as np
-from .storage import EMBED_MODEL
+from .storage import DESKTOP, EMBED_MODEL
 
 _model = None
 _lock = threading.RLock()
@@ -30,6 +30,9 @@ def model():
 
 
 def encode(inputs, query=False, batch_size=8):
+    if DESKTOP:
+        from .desktop_inference import encode as desktop_encode
+        return desktop_encode(inputs, query, batch_size)
     with _lock:
         values = model().encode(inputs, batch_size=batch_size, convert_to_numpy=True,
                                 show_progress_bar=False, **({"prompt_name": "SearchQuery"} if query else {}))

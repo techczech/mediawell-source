@@ -2,17 +2,44 @@ import { useEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { X, Command as CommandIcon, Search } from 'lucide-react';
 import type { Command } from './session-types';
+import { defaultPreferences, supportedShortcutKey, type Preferences as Prefs, type PreferenceSnapshot } from './session-preferences';
 
-type Prefs={dark:boolean;dimensions:number;includeFrames:boolean;bindings:Record<string,string>};
-type Change={key:keyof Prefs;before:unknown;after:unknown;at:string};
-const defaults:Prefs={dark:false,dimensions:768,includeFrames:true,bindings:{}};
 export function usePreferences(){
-  const [prefs,setPrefs]=useState<Prefs>(()=>{try{return {...defaults,...JSON.parse(localStorage.getItem('session-search-preferences')||'{}')}}catch{return defaults}});
-  const [history,setHistory]=useState<Change[]>(()=>{try{return JSON.parse(localStorage.getItem('session-search-preference-history')||'[]')}catch{return []}});
-  function change<K extends keyof Prefs>(key:K,value:Prefs[K]){setHistory(h=>[{key,before:prefs[key],after:value,at:new Date().toISOString()},...h].slice(0,30));setPrefs(p=>({...p,[key]:value}))}
-  useEffect(()=>{localStorage.setItem('session-search-preferences',JSON.stringify(prefs));document.documentElement.dataset.theme=prefs.dark?'dark':'light'},[prefs]);
-  useEffect(()=>localStorage.setItem('session-search-preference-history',JSON.stringify(history)),[history]);
-  return {prefs,change,history};
+  const bridge=window.archiveDesktop;
+  const desktopStore=!!(bridge?.loadPreferences&&bridge.savePreferences);
+  const [snapshot,setSnapshot]=useState<PreferenceSnapshot>(()=>{
+    if(desktopStore)return defaultPreferences();
+    try{return {prefs:{...defaultPreferences().prefs,...JSON.parse(localStorage.getItem('session-search-preferences')||'{}')},history:JSON.parse(localStorage.getItem('session-search-preference-history')||'[]')}}catch{return defaultPreferences()}
+  });
+  const [hydrated,setHydrated]=useState(!desktopStore);
+  const [storageError,setStorageError]=useState('');
+  const pending=useRef<{key:keyof Prefs;value:Prefs[keyof Prefs];at:string}[]>([]);
+  const loaded=useRef(!desktopStore);
+  function apply(current:PreferenceSnapshot,key:keyof Prefs,value:Prefs[keyof Prefs],at:string):PreferenceSnapshot{
+    return {prefs:{...current.prefs,[key]:value},history:[{key,before:current.prefs[key],after:value,at},...current.history].slice(0,30)};
+  }
+  useEffect(()=>{
+    if(!desktopStore)return;
+    let active=true;
+    void bridge!.loadPreferences!().then(saved=>{
+      if(!active)return;
+      const next=pending.current.reduce((current,item)=>apply(current,item.key,item.value,item.at),saved);
+      pending.current=[];loaded.current=true;setSnapshot(next);setHydrated(true);
+    }).catch(()=>{if(active)setStorageError('Saved preferences could not be loaded. Close and reopen Archive Search before changing settings.');});
+    return()=>{active=false};
+  },[desktopStore]);
+  function change<K extends keyof Prefs>(key:K,value:Prefs[K]){
+    const at=new Date().toISOString();
+    if(!loaded.current)pending.current.push({key,value,at});
+    setSnapshot(current=>apply(current,key,value,at));
+  }
+  useEffect(()=>{document.documentElement.dataset.theme=snapshot.prefs.dark?'dark':'light'},[snapshot.prefs.dark]);
+  useEffect(()=>{
+    if(!hydrated)return;
+    if(desktopStore){void bridge!.savePreferences!(snapshot).then(()=>setStorageError('')).catch(()=>setStorageError('Preferences could not be saved. Check available disk space.'));}
+    else{localStorage.setItem('session-search-preferences',JSON.stringify(snapshot.prefs));localStorage.setItem('session-search-preference-history',JSON.stringify(snapshot.history));}
+  },[snapshot,hydrated,desktopStore]);
+  return {prefs:snapshot.prefs,change,history:snapshot.history,storageError};
 }
 
 export function chord(event:KeyboardEvent|React.KeyboardEvent){
@@ -26,11 +53,12 @@ export function Modal({open,onClose,title,children,afterClose}:{open:boolean;onC
  return <Dialog.Root open={open} onOpenChange={o=>!o&&onClose()}><Dialog.Portal><Dialog.Overlay className="overlay"/><Dialog.Content className="modal" aria-describedby={undefined} onCloseAutoFocus={e=>{if(afterClose?.())e.preventDefault()}}><div className="modal-heading"><Dialog.Title>{title}</Dialog.Title><Dialog.Close className="icon-button" aria-label="Close dialog"><X size={20}/></Dialog.Close></div>{children}</Dialog.Content></Dialog.Portal></Dialog.Root>
 }
 
-export function CommandPanel({panel,setPanel,commands,preferences}:{panel:string|null;setPanel:(v:string|null)=>void;commands:Command[];preferences:ReturnType<typeof usePreferences>}){
- const {prefs,change,history}=preferences;
+export function CommandPanel({panel,setPanel,commands,preferences,settingsContent,desktop=false}:{panel:string|null;setPanel:(v:string|null)=>void;commands:Command[];preferences:ReturnType<typeof usePreferences>;settingsContent?:(filter:string)=>React.ReactNode;desktop?:boolean}){
+ const {prefs,change,history,storageError}=preferences;
  const [filter,setFilter]=useState('');const [rebind,setRebind]=useState<string|null>(null);const [error,setError]=useState('');
  const queued=useRef<(()=>void)|null>(null);
- function execute(c:Command){if(panel){queued.current=c.run;setPanel(null)}else c.run()}
+ const ownsPanel=!!panel&&['commands','settings','help','context'].includes(panel);
+ function execute(c:Command){if(ownsPanel){queued.current=c.run;setPanel(null)}else c.run()}
  function afterClose(){const run=queued.current;queued.current=null;if(run){requestAnimationFrame(run);return true}return false}
  useEffect(()=>{setFilter('');setRebind(null);setError('')},[panel]);
  const effective=commands.map(c=>({...c,shortcut:prefs.bindings[c.id]??c.shortcut}));
@@ -40,18 +68,22 @@ export function CommandPanel({panel,setPanel,commands,preferences}:{panel:string
    const reserved:Record<string,string>={'Meta+Shift+p':'palette','Meta+k':'context','Meta+p':'inspector','Meta+Shift+f':'search','Meta+,':'settings','Meta+/':'help','Meta+Shift+k':'library'};
    if((reserved[next]&&reserved[next]!==id)||next==='Meta+f'||next==='Meta+Shift+,'){setError('This shortcut is reserved for its standard action.');return}
    if(next&&!event.metaKey&&!event.ctrlKey&&!event.altKey){setError('Include Command, Control or Option.');return}
+   if(next&&!supportedShortcutKey(event.code==='Slash'?'/':event.code==='Comma'?',':event.key.toLowerCase())){setError('Choose a character, navigation key or function key.');return}
    if(next&&effective.some(c=>c.id!==id&&c.shortcut===next)){setError('Another command already uses this shortcut.');return}
+   if((event.metaKey&&event.ctrlKey&&event.altKey&&event.shiftKey)||(event.ctrlKey&&event.key.startsWith('Arrow'))||(event.key.startsWith('Arrow')&&(event.metaKey||event.altKey))){setError('This shortcut belongs to macOS navigation or text editing. Choose another.');return}
    change('bindings',{...prefs.bindings,[id]:next});setRebind(null);setError('');
  }
- return <Modal open={!!panel} onClose={()=>setPanel(null)} afterClose={afterClose} title={panel==='settings'?'Settings':panel==='help'?'Keyboard shortcuts':panel==='context'?'Source actions':'Commands'}>
+ return <Modal open={ownsPanel} onClose={()=>setPanel(null)} afterClose={afterClose} title={panel==='settings'?'Settings':panel==='help'?'Keyboard shortcuts':panel==='context'?'Source actions':'Commands'}>
    <label className="filter-input"><Search size={17}/><input autoFocus placeholder={panel==='settings'?'Find a setting or command…':'Find a command…'} value={filter} onChange={e=>setFilter(e.target.value)}/></label>
    <div className="modal-body">
+   {panel==='settings'&&storageError&&<p role="alert" className="error-message">{storageError}</p>}
    {panel==='settings'&&<section className="preference-list">
     {(!filter||'appearance dark mode'.includes(filter.toLowerCase()))&&<label>Dark appearance<input type="checkbox" checked={prefs.dark} onChange={e=>change('dark',e.target.checked)}/></label>}
     {(!filter||'answer frames images'.includes(filter.toLowerCase()))&&<label>Include source frames in answers<input type="checkbox" checked={prefs.includeFrames} onChange={e=>change('includeFrames',e.target.checked)}/></label>}
     {(!filter||'embedding dimensions'.includes(filter.toLowerCase()))&&<label>Search dimensions<select value={prefs.dimensions} onChange={e=>change('dimensions',Number(e.target.value))}>{[768,512,256,128].map(n=><option key={n}>{n}</option>)}</select></label>}
-    <p className="muted small">Models and archive content stay on this Mac. Only preferences are stored in this browser.</p>
+    <p className="muted small">{desktop?'Appearance, search preferences and keyboard bindings are stored here. Inference settings are managed by Archive Search.':'Models and archive content stay on this Mac. Only preferences are stored in this browser.'}</p>
    </section>}
+   {panel==='settings'&&settingsContent?.(filter)}
    {visible.map(c=><div className="command-row" key={c.id} onKeyDown={e=>{if(e.metaKey&&e.shiftKey&&e.code==='Comma'){e.preventDefault();setRebind(c.id)}}}>
      <button onClick={()=>execute(c)}><CommandIcon size={16}/>{c.label}</button>
      <button className="key-button" aria-label={'Rebind '+c.label} onClick={()=>setRebind(c.id)}>{keyLabel(c.shortcut)}</button>

@@ -1,0 +1,230 @@
+"""One desktop writer in an owned subprocess; recording transactions are resumable."""
+import argparse
+import fcntl
+import hashlib
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import threading
+
+from .desktop_config import DesktopError, config, private_json, read_json
+from .desktop_models import CATALOGUE, require_models
+from .storage import DATA, DESKTOP, database, initialise, progress
+
+JOB = "desktop-job.json"
+IDLE = {"state": "idle", "phase": "", "completed": 0, "queued": 0}
+PENDING_PREDICATE = "status!='indexed' OR index_version!=3 OR (has_video=1 AND visual_complete=0)"
+
+
+class JobManager:
+    def __init__(self):
+        self.process = None
+        self.operation = None
+        self.model = None
+        self.lock = threading.RLock()
+        DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.file_lock = None
+
+    def claim(self):
+        if self.file_lock:
+            return
+        self.file_lock = (DATA / "desktop-controller.lock").open("a")
+        try:
+            fcntl.flock(self.file_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self.file_lock.close()
+            self.file_lock = None
+            raise DesktopError("Another Archive Search engine owns this data folder.") from None
+        self.recover()
+
+    def recover(self):
+        from .desktop_import import cleanup_extractions
+        cleanup_extractions()
+        value = self.job()
+        if value["state"] in {"importing", "processing", "pausing"}:
+            private_json(DATA / JOB, value | {"state": "paused", "error": "Work was interrupted. Resume processing or select import sources again."})
+        for key in CATALOGUE:
+            path = DATA / f"desktop-model-{key}.json"
+            value = read_json(path, {})
+            if value.get("status") == "downloading":
+                private_json(path, {"status": "error", "error": "Download was interrupted. Retry to resume."})
+
+    def job(self):
+        self.reap()
+        return IDLE | read_json(DATA / JOB, {})
+
+    def reap(self):
+        with self.lock:
+            if self.process is None or self.process.poll() is None:
+                return
+            if self.operation == "download":
+                path = DATA / f"desktop-model-{self.model}.json"
+                value = read_json(path, {})
+                if value.get("status") == "downloading":
+                    private_json(path, {"status": "error", "error": "Download stopped. Retry to resume."})
+            else:
+                value = IDLE | read_json(DATA / JOB, {})
+                if value["state"] in {"processing", "importing", "pausing"}:
+                    private_json(DATA / JOB, value | {"state": "paused", "error": "Work stopped safely. Resume processing or reselect import sources."})
+            if self.process.stdin and not self.process.stdin.closed:
+                self.process.stdin.close()
+            self.process = None
+            self.operation = None
+
+    def busy(self):
+        self.reap()
+        return self.process is not None
+
+    def start(self, operation, payload=None):
+        with self.lock:
+            if self.busy():
+                raise DesktopError("An archive job or model download is running. Pause or wait, then retry.")
+            self.claim()
+            if operation == "process":
+                if config()["inference_mode"] == "local":
+                    # Generation is optional for indexing.
+                    with database() as db:
+                        has_audio = db.execute("SELECT 1 FROM recordings WHERE has_audio=1 LIMIT 1").fetchone()
+                    require_models(["embedding"] + (["transcription"] if has_audio else []))
+                else:
+                    from .desktop_inference import destination, test_connection
+                    result = test_connection(destination())
+                    if not result["ok"]:
+                        raise DesktopError(result["detail"])
+            if operation == "download" and payload not in CATALOGUE:
+                raise DesktopError("Choose a model from the catalogue.")
+            args = [sys.executable, "-m", "rag_worker.desktop_jobs", operation]
+            if operation == "import":
+                private_json(DATA / "desktop-import-request.json", {"paths": payload})
+            if operation == "download":
+                self.model = payload
+                private_json(DATA / f"desktop-model-{payload}.json", {"status": "downloading", "downloaded_bytes": 0})
+                args.extend(["--model", payload])
+            else:
+                previous = self.job()
+                private_json(DATA / JOB, IDLE | {"state": "importing" if operation == "import" else "processing",
+                                               "phase": "starting", "import_report": previous.get("import_report", {})})
+            (DATA / "desktop-pause-request").unlink(missing_ok=True)
+            try:
+                child_env = os.environ.copy()
+                if operation == "download":
+                    child_env["HF_HUB_OFFLINE"] = "0"
+                lease_fd = self.file_lock.fileno()
+                supervisor = [sys.executable, "-m", "rag_worker.desktop_supervisor", "--lease-fd", str(lease_fd), "--", *args]
+                self.process = subprocess.Popen(supervisor, env=child_env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                                stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(lease_fd,))
+                self.operation = operation
+            except Exception:
+                private_json(DATA / JOB, IDLE | {"state": "error", "error": "Worker could not start. Restart the app and retry."})
+                raise DesktopError("Worker could not start. Restart the app and retry.") from None
+
+    def pause(self):
+        with self.lock:
+            if self.busy() and self.operation in {"process", "import"}:
+                (DATA / "desktop-pause-request").touch(mode=0o600)
+                private_json(DATA / JOB, self.job() | {"state": "pausing"})
+
+    def stop(self, model=None):
+        with self.lock:
+            if self.busy() and (model is None or (self.operation == "download" and model == self.model)):
+                # EOF asks the independent lease holder to terminate and verify the complete group.
+                self.process.stdin.close()
+                try:
+                    self.process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    raise DesktopError("The owned worker is still stopping. Wait briefly, then retry.") from None
+                self.reap()
+
+    def close(self):
+        self.stop()
+        if self.file_lock:
+            self.file_lock.close()
+            self.file_lock = None
+
+
+def run_processing(cancelled, update):
+    from .ingestion import index_recording, transcribe
+    with database() as db:
+        rows = db.execute(f"SELECT * FROM recordings WHERE {PENDING_PREDICATE} ORDER BY id").fetchall()
+    failures = 0
+    done = 0
+    for recording in rows:
+        if cancelled():
+            break
+        try:
+            update(state="processing", phase="transcription", completed=done, queued=len(rows))
+            source = Path(recording["path"])
+            if not source.is_file():
+                raise DesktopError("Source is missing. Select the recording again in Add recordings.")
+            with source.open("rb") as stream:
+                current_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+            if current_sha != recording["sha256"]:
+                raise DesktopError("Source changed since import. Add the changed recording again before processing.")
+            transcript = transcribe(recording, [])
+            update(state="processing", phase="embeddings", completed=done, queued=len(rows))
+            index_recording(recording, transcript)
+            with database() as db:
+                result = db.execute("SELECT status,error FROM recordings WHERE id=?", (recording["id"],)).fetchone()
+            if result["status"] == "error" or result["error"]:
+                raise DesktopError("Recording could not be fully indexed. Check the source and retry processing.")
+        except Exception as exc:
+            failures += 1
+            message = str(exc) if isinstance(exc, DesktopError) else "Processing failed. Check models, inference settings and source availability, then retry."
+            with database() as db:
+                db.execute("UPDATE recordings SET status='error',error=? WHERE id=?", (message, recording["id"]))
+        done += 1
+    state = "paused" if cancelled() else "error" if failures else "idle"
+    update(state=state, phase="", completed=done, queued=len(rows),
+           **({"error": "Some recordings failed. Check their status and start processing to retry."} if failures else {}))
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("operation", choices=["import", "process", "download"])
+    parser.add_argument("--model", choices=list(CATALOGUE))
+    args = parser.parse_args()
+    if not DESKTOP:
+        parser.error("Desktop jobs require SESSION_SEARCH_DESKTOP=1 and isolated data")
+    os.umask(0o077)
+    initialise()
+    if args.operation == "download":
+        from .desktop_models import download
+        download(args.model)
+        return
+    stop = False
+
+    def signal_stop(*_):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGTERM, signal_stop)
+    signal.signal(signal.SIGINT, signal_stop)
+    cancelled = lambda: stop or (DATA / "desktop-pause-request").exists()
+
+    def update(**fields):
+        previous = read_json(DATA / JOB, {})
+        if cancelled() and fields.get("state") in {"processing", "importing"}:
+            fields["state"] = "pausing"
+        value = IDLE | {"import_report": previous.get("import_report", {})} | fields
+        private_json(DATA / JOB, value)
+        progress(**{k: v for k, v in value.items() if k != "import_report"})
+
+    try:
+        with (DATA / "ingestion.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if args.operation == "import":
+                from .desktop_import import import_sources
+                request = DATA / "desktop-import-request.json"
+                paths = read_json(request, {"paths": []})["paths"]
+                request.unlink(missing_ok=True)
+                import_sources(paths, update, cancelled)
+            else:
+                run_processing(cancelled, update)
+    except Exception:
+        update(state="paused" if cancelled() else "error", phase="", error="Archive job stopped. Check sources, models and free space, then retry.")
+
+
+if __name__ == "__main__":
+    main()

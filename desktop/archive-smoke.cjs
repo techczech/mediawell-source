@@ -1,0 +1,132 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function waitFor(check, timeout = 30_000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (await Promise.race([check(), delay(2500).then(() => false)])) return;
+    await delay(150);
+  }
+  throw new Error('The hidden desktop check timed out.');
+}
+
+async function smokeArchiveWindow({ window, runtime, preferences, mediaWindows, mode, packaged }) {
+  const stage = name => process.stdout.write(`ARCHIVE_SMOKE_STAGE ${name}\n`);
+  stage('bootstrap');
+  assert.ok(['bootstrap', 'engine', 'recovery'].includes(mode), 'Unknown hidden smoke mode.');
+  assert.equal(window.isVisible(), false, 'The smoke window must stay hidden.');
+  const prefs = window.webContents.getLastWebPreferences();
+  assert.equal(prefs.contextIsolation, true, 'Renderer context isolation must be enabled.');
+  assert.equal(prefs.sandbox, true, 'Renderer sandbox must be enabled.');
+  assert.equal(prefs.nodeIntegration, false, 'Renderer Node integration must be disabled.');
+  assert.equal(window.webContents.getBackgroundThrottling(), false, 'Hidden rendering must keep running.');
+  const result = await window.webContents.executeJavaScript(`(() => ({
+    title: document.title,
+    node: typeof require,
+    process: typeof process,
+    bridge: Object.keys(window.archiveDesktop).sort(),
+    version: window.archiveDesktop.version,
+    setupButton: !!document.getElementById('prepare-runtime'),
+  }))()`);
+  assert.equal(result.node, 'undefined');
+  assert.equal(result.process, 'undefined');
+  assert.equal(result.version, runtime.version);
+  assert.deepEqual(result.bridge, ['chooseSources', 'loadPreferences', 'prepareRuntime', 'retryRuntime', 'runtimeStatus', 'saveExport', 'savePreferences', 'version']);
+  assert.equal(result.setupButton, true);
+  if (mode === 'bootstrap') {
+    assert.equal(runtime.state.status, 'needs-install', 'Bootstrap must use a complete bundle and a fresh runtime.');
+    await waitFor(async () => window.webContents.executeJavaScript(`!document.getElementById('prepare-runtime').disabled`));
+    assert.equal(runtime.children.size, 0, 'Setup cannot download or start processes before explicit action.');
+    return { mode, packaged, hidden: true, sandbox: true, bridge: true, runtime: runtime.state.status };
+  }
+  // The test deliberately presses the same explicit runtime-download button as a user.
+  await waitFor(async () => window.webContents.executeJavaScript(`!document.getElementById('prepare-runtime').disabled`));
+  await window.webContents.executeJavaScript(`document.getElementById('prepare-runtime').click()`);
+  stage('runtime-setup');
+  await waitFor(async () => {
+    if (runtime.state.status === 'error') throw new Error(`${runtime.state.message} ${runtime.state.error}`);
+    return runtime.state.status === 'ready';
+  }, 15 * 60_000);
+  await waitFor(async () => window.webContents.getURL() === `${runtime.origin}/` && !window.webContents.isLoading());
+  const state = await window.webContents.executeJavaScript(`fetch('/api/desktop/state').then(async r => ({ status: r.status, body: await r.json() }))`);
+  assert.equal(state.status, 200, 'Renderer requests must receive the bearer header.');
+  assert.equal(state.body.version, runtime.version);
+  assert.ok(Array.isArray(state.body.models));
+  const status = await window.webContents.executeJavaScript(`fetch('/api/status').then(r => r.status)`);
+  assert.equal(status, 200);
+  const origin = runtime.origin;
+  const unauthenticated = await fetch(`${origin}/api/desktop/state`, { redirect: 'error' });
+  assert.equal(unauthenticated.status, 401, 'The engine must reject unauthenticated requests.');
+  const wrongOrigin = await fetch(`${origin}/api/desktop/state`, { headers: { Authorization: `Bearer ${runtime.token}`, Origin: 'https://example.invalid' }, redirect: 'error' });
+  assert.equal(wrongOrigin.status, 403, 'The engine must reject external request origins.');
+  const rendered = await window.webContents.executeJavaScript(`({ text: document.body.innerText.length, node: typeof require, tokenInDOM: document.documentElement.outerHTML.includes(${JSON.stringify(runtime.token)}) })`);
+  assert.ok(rendered.text > 30, 'The real engine UI must render.');
+  assert.equal(rendered.node, 'undefined');
+  assert.equal(rendered.tokenInDOM, false);
+  if (process.env.ARCHIVE_SEARCH_SMOKE_SCREENSHOT) {
+    const fs = require('node:fs/promises');
+    const path = require('node:path');
+    const destination = path.resolve(process.env.ARCHIVE_SEARCH_SMOKE_SCREENSHOT);
+    await fs.writeFile(destination, (await window.webContents.capturePage()).toPNG(), { mode: 0o600 });
+  }
+  if (mode === 'recovery') {
+    stage('renderer-recovery');
+    // Save through the actual bridge, lose the renderer, then hydrate from app-owned storage.
+    const saved = { prefs: { dark: true, dimensions: 256, includeFrames: false, bindings: { 'desktop-archive': 'Meta+Alt+m' } }, history: [] };
+    await window.webContents.executeJavaScript(`window.archiveDesktop.savePreferences(${JSON.stringify(saved)})`);
+    await preferences.flush();
+    const liveEngine = runtime.engine.pid;
+    const reloaded = new Promise(resolve => window.webContents.once('did-finish-load', resolve));
+    window.webContents.forcefullyCrashRenderer();
+    await Promise.race([reloaded, delay(30_000).then(() => { throw new Error('The renderer did not reload after its crash.'); })]);
+    await waitFor(async () => window.webContents.getURL() === `${runtime.origin}/` && !window.webContents.isLoading() && window.webContents.executeJavaScript(`document.documentElement.dataset.theme === 'dark'`));
+    assert.equal(runtime.engine.pid, liveEngine, 'Renderer recovery must reuse the live engine.');
+    assert.deepEqual(await window.webContents.executeJavaScript('window.archiveDesktop.loadPreferences()'), saved);
+    stage('media-import');
+
+    // A real, synthetic WAV import tests the same authenticated popup path as Open original.
+    const fs = require('node:fs/promises');
+    const path = require('node:path');
+    const filename = path.join(process.env.ARCHIVE_SEARCH_SMOKE_ROOT, 'synthetic-media.wav');
+    const wave = Buffer.alloc(44 + 32_000);
+    wave.write('RIFF', 0); wave.writeUInt32LE(wave.length - 8, 4); wave.write('WAVEfmt ', 8);
+    wave.writeUInt32LE(16, 16); wave.writeUInt16LE(1, 20); wave.writeUInt16LE(1, 22);
+    wave.writeUInt32LE(16_000, 24); wave.writeUInt32LE(32_000, 28); wave.writeUInt16LE(2, 32); wave.writeUInt16LE(16, 34);
+    wave.write('data', 36); wave.writeUInt32LE(32_000, 40);
+    await fs.writeFile(filename, wave, { mode: 0o600 });
+    const imported = await fetch(`${runtime.origin}/api/desktop/import`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${runtime.token}`, Origin: runtime.origin }, body: JSON.stringify({ paths: [filename] }), signal: AbortSignal.timeout(30_000) });
+    assert.equal(imported.ok, true); await imported.body?.cancel();
+    let recording;
+    await waitFor(async () => { const response = await runtime.request('/api/recordings'); const rows = await response.json(); recording = rows[0]; return !!recording; });
+    await window.webContents.executeJavaScript(`window.open('/api/media/${recording.id}#t=0', '_blank')`);
+    stage('media-window');
+    await waitFor(async () => {
+      if (mediaWindows.lastError) throw new Error(mediaWindows.lastError);
+      return mediaWindows.windows.size === 1 && [...mediaWindows.windows][0].originalReady;
+    });
+    const media = [...mediaWindows.windows][0];
+    await waitFor(async () => !media.webContents.isLoading());
+    assert.equal(media.isVisible(), false);
+    await waitFor(async () => media.webContents.executeJavaScript(`document.querySelector('video')?.readyState >= 1`));
+    const mediaStatus = await media.webContents.executeJavaScript(`fetch('/api/media/${recording.id}', {headers:{Range:'bytes=0-63'}}).then(async r=>({status:r.status,size:(await r.arrayBuffer()).byteLength,bridge:typeof window.archiveDesktop}))`);
+    assert.deepEqual(mediaStatus, { status: 206, size: 64, bridge: 'undefined' });
+    mediaWindows.close();
+    stage('engine-recovery');
+
+    const first = runtime.engine;
+    runtime.signalGroup(first, 'SIGKILL');
+    await waitFor(async () => runtime.state.status === 'error' && window.webContents.getURL().startsWith('file:') && !window.webContents.isLoading());
+    await window.webContents.executeJavaScript(`window.archiveDesktop.retryRuntime()`);
+    await waitFor(async () => runtime.state.status === 'ready', 90_000);
+    await waitFor(async () => window.webContents.getURL() === `${runtime.origin}/` && !window.webContents.isLoading());
+    assert.notEqual(runtime.engine.pid, first.pid);
+    assert.deepEqual(await window.webContents.executeJavaScript('window.archiveDesktop.loadPreferences()'), saved);
+  }
+  const childPids = [...runtime.children].map(child => child.pid).filter(Boolean);
+  assert.equal(window.isVisible(), false);
+  return { mode, packaged, hidden: true, sandbox: true, bridge: true, runtime: runtime.state.status, authenticatedAPI: true, rejectsUnauthenticated: true, rejectsExternalOrigin: true, ...(mode === 'recovery' ? { rendererRecovery: true, durablePreferences: true, authenticatedMediaOpening: true } : {}), childPids };
+}
+
+module.exports = { smokeArchiveWindow };
