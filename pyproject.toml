@@ -1,0 +1,14 @@
+[project]
+name = "multiwell-rag-worker"
+version = "0.1.0"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+  "fastapi>=0.115", "uvicorn>=0.30", "httpx>=0.28", "numpy>=2",
+  "sentence-transformers>=6.1.0", "transformers>=5.19.0", "torch>=2.11",
+  "torchvision", "pillow", "soundfile", "librosa", "webvtt-py",
+  "parakeet-mlx", "python-multipart"
+]
+
+[tool.uv]
+exclude-newer = "2026-10-15T00:00:00Z"
+

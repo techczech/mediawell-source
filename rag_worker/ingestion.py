@@ -1,0 +1,220 @@
+"""Resumable archive catalogue, timestamped local ASR and per-recording index transactions."""
+import argparse
+import fcntl
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import subprocess
+import time
+
+from .storage import ASR_MODEL, DATA, ROOT, database, initialise, progress, write_json
+
+
+def probe(path):
+    result = subprocess.run(["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)],
+                            capture_output=True, timeout=30, check=True)
+    info = json.loads(result.stdout)
+    duration = float(info["format"]["duration"])
+    if not math.isfinite(duration) or duration <= 0:
+        raise ValueError("Invalid duration")
+    return (duration, any(s["codec_type"] == "video" for s in info["streams"]),
+            any(s["codec_type"] == "audio" for s in info["streams"]))
+
+
+def catalogue():
+    initialise()
+    original = ROOT.parent / "example-recording/recordings/recording-example-recording.mp4"
+    with original.open("rb") as stream:
+        sha = hashlib.file_digest(stream, "sha256").hexdigest()
+    entries = [{"id": "example-recording", "name": "Example recording",
+                "path": str(original), "sha256": sha}]
+    recovery = DATA / "manifest-recovered-recordings.json"
+    if recovery.exists():
+        entries += json.loads(recovery.read_text())["entries"]
+    seen = set()
+    rejected = []
+    for entry in entries:
+        if entry["sha256"] in seen:
+            continue
+        seen.add(entry["sha256"])
+        path = Path(entry["path"])
+        if path.suffix.lower() != ".mp4":
+            continue
+        with database() as db:
+            existing = db.execute("SELECT has_audio FROM recordings WHERE id=?", (entry["id"],)).fetchone()
+            if existing and existing["has_audio"] is not None:
+                continue
+        try:
+            duration, has_video, has_audio = probe(path)
+        except (subprocess.SubprocessError, ValueError, KeyError):
+            rejected.append({"id": entry["id"], "reason": "Not a decodable recording"})
+            continue
+        title = Path(entry["name"]).stem
+        with database() as db:
+            if existing:
+                db.execute("UPDATE recordings SET has_audio=? WHERE id=?", (has_audio, entry["id"]))
+            else:
+                db.execute("INSERT INTO recordings(id,title,path,sha256,duration,has_video,source_name,has_audio) VALUES(?,?,?,?,?,?,?,?)",
+                           (entry["id"], title, str(path.resolve()), entry["sha256"], duration, has_video, entry["name"], has_audio))
+    write_json(DATA / "report-recording-inventory.json", {"entries": len(entries), "rejected": rejected})
+    with database() as db:
+        stats = dict(db.execute("SELECT count(*) recordings, round(sum(duration)/3600,2) hours FROM recordings").fetchone())
+    print(json.dumps(stats), flush=True)
+
+
+def chunk_cues(cues, duration, target=30.0, tokenised=False):
+    """Partition timestamped words/cues by time; no semantic decisions or generated summaries."""
+    chunks = []
+    current = []
+    for cue in cues:
+        start, end = float(cue["start"]), float(cue["end"])
+        if not math.isfinite(start) or not math.isfinite(end):
+            continue
+        start, end = max(0.0, start), min(duration, end)
+        text = cue["text"] if tokenised else cue["text"].strip()
+        if tokenised and end == start:
+            end = min(duration, start + 0.001)
+        if not text or (not tokenised and not text.strip()) or not math.isfinite(start + end) or end <= start:
+            continue
+        if current and (end - min(c["start"] for c in current) > target or start - max(c["end"] for c in current) > 5):
+            chunks.append({"start": min(c["start"] for c in current), "end": max(c["end"] for c in current),
+                           "text": ("" if tokenised else " ").join(c["text"] for c in current).strip()})
+            current = []
+        current.append({"start": start, "end": end, "text": text})
+    if current:
+        chunks.append({"start": min(c["start"] for c in current), "end": max(c["end"] for c in current),
+                       "text": ("" if tokenised else " ").join(c["text"] for c in current).strip()})
+    return chunks
+
+
+def visual_coverage(chunks, duration):
+    """Add bounded silent windows, retaining speech as evidence only where it exists."""
+    result = list(chunks)
+    cursor = 0.0
+    for chunk in sorted(chunks, key=lambda c: c["start"]) + [{"start": duration, "end": duration}]:
+        while chunk["start"] - cursor >= 0.05:
+            end = min(cursor + 30, chunk["start"])
+            result.append({"start": cursor, "end": end, "text": ""})
+            cursor = end
+        cursor = max(cursor, chunk["end"])
+    return sorted(result, key=lambda c: (c["start"], c["end"]))
+
+
+def transcribe(recording, asr):
+    path = DATA / "transcripts" / f"{recording['id']}.json"
+    if path.exists():
+        cached = json.loads(path.read_text())
+        if cached["source_sha256"] == recording["sha256"]:
+            return cached
+    if not recording["has_audio"]:
+        cues = []
+        engine = "No audio track — visual index only"
+    elif recording["id"] == "example-recording":
+        import webvtt
+        source = ROOT.parent / "example-recording/transcripts/transcript-native-example-recording.vtt"
+        cues = [{"start": c.start_in_seconds, "end": c.end_in_seconds, "text": c.text}
+                for c in webvtt.read(str(source))]
+        engine = "Native Teams transcript"
+    else:
+        if not asr:
+            from parakeet_mlx import from_pretrained
+            # Weights are predownloaded; this makes private-data processing offline.
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            asr.append(from_pretrained(ASR_MODEL))
+        result = asr[0].transcribe(recording["path"], chunk_duration=120, overlap_duration=15)
+        # Word timestamps keep passages bounded even when ASR punctuation is sparse.
+        cues = [{"start": t.start, "end": t.end, "text": t.text} for t in result.tokens]
+        engine = "Parakeet local automatic transcript"
+    transcript = {"source_sha256": recording["sha256"], "engine": engine, "cues": cues}
+    write_json(path, transcript)
+    return transcript
+
+
+def index_recording(recording, transcript, visual=True):
+    from .embeddings import encode
+    chunks = chunk_cues(transcript["cues"], recording["duration"], tokenised=transcript["engine"].startswith("Parakeet"))
+    if visual:
+        chunks = visual_coverage(chunks, recording["duration"])
+    frames_dir = DATA / "frames" / recording["id"]
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    for i, chunk in enumerate(chunks):
+        evidence_key = hashlib.sha256(json.dumps([recording["sha256"], chunk["start"], chunk["end"], chunk["text"]], ensure_ascii=False).encode()).hexdigest()[:24]
+        chunk["id"] = f"{recording['id']}-{evidence_key}"
+        sample_time = (chunk["start"] + chunk["end"]) / 2
+        frame_key = hashlib.sha256(f"{recording['sha256']}:{sample_time:.6f}:768:q4".encode()).hexdigest()[:24]
+        frame = frames_dir / f"{frame_key}.jpg"
+        chunk["frame"] = None
+        if visual and recording["has_video"]:
+            if not frame.exists():
+                proc = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", str(sample_time),
+                                       "-i", recording["path"], "-frames:v", "1", "-vf", "scale=768:-2", "-q:v", "4", "-y", str(frame)],
+                                      capture_output=True, timeout=40)
+                if proc.returncode:
+                    frame.unlink(missing_ok=True)
+            if frame.exists() and frame.stat().st_size:
+                chunk["frame"] = str(frame)
+    texts = [f"title: {recording['title']} | text: {c['text']}" for c in chunks]
+    text_vectors = encode(texts) if any(c["text"] for c in chunks) else None
+    visual_indices = [i for i, chunk in enumerate(chunks) if chunk["frame"]]
+    frame_vectors = {}
+    if visual_indices:
+        by_hash = {}
+        hashes = {}
+        for i in visual_indices:
+            digest = hashlib.sha256(Path(chunks[i]["frame"]).read_bytes()).hexdigest()
+            hashes[i] = digest
+            by_hash.setdefault(digest, chunks[i]["frame"])
+        vectors = encode([{"image": path} for path in by_hash.values()], batch_size=8)
+        unique_vectors = dict(zip(by_hash, vectors))
+        frame_vectors = {i: unique_vectors[hashes[i]] for i in visual_indices}
+    # Readers see either the previous complete recording or this complete recording.
+    with database() as db:
+        db.execute("DELETE FROM passages WHERE recording_id=?", (recording["id"],))
+        db.executemany("INSERT INTO passages VALUES(?,?,?,?,?,?,?,?)", [
+            (c["id"], recording["id"], c["start"], c["end"], c["text"], c["frame"],
+             text_vectors[i].tobytes() if text_vectors is not None and c["text"] else None,
+             frame_vectors[i].tobytes() if i in frame_vectors else None)
+            for i, c in enumerate(chunks)])
+        all_frames = bool(visual and recording["has_video"] and len(visual_indices) == len(chunks))
+        searchable = text_vectors is not None or bool(frame_vectors)
+        db.execute("UPDATE recordings SET status=?,transcript_source=?,error=?,visual_complete=?,index_version=3 WHERE id=?",
+                   ("indexed" if searchable else "error", transcript["engine"],
+                    None if all_frames or not visual else "FrameExtractionIncomplete", int(all_frames), recording["id"]))
+    return len(chunks)
+
+
+def build(limit=None, visual=True):
+    os.umask(0o077)
+    initialise()
+    with (DATA / "ingestion.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        catalogue()
+        with database() as db:
+            rows = db.execute("SELECT * FROM recordings WHERE status != 'indexed' OR index_version != 3 OR (? AND visual_complete=0) ORDER BY CASE WHEN id='example-recording' THEN 0 ELSE 1 END, has_audio DESC, duration, id", (int(visual),)).fetchall()
+        asr = []
+        started = time.time()
+        for n, recording in enumerate(rows[:limit]):
+            try:
+                progress(state="indexing", completed=n, queued=len(rows), recording_id=recording["id"], phase="transcription")
+                transcript = transcribe(recording, asr)
+                progress(state="indexing", completed=n, queued=len(rows), recording_id=recording["id"], phase="embeddings")
+                count = index_recording(recording, transcript, visual)
+                print(json.dumps({"completed": n+1, "queued": len(rows), "passages": count,
+                                  "elapsed_s": round(time.time()-started)}), flush=True)
+            except Exception as error:
+                # Technical error type only: no source text in operational logs.
+                with database() as db:
+                    db.execute("UPDATE recordings SET status='error',error=? WHERE id=?", (type(error).__name__, recording["id"]))
+                print(json.dumps({"recording_id": recording["id"], "error_type": type(error).__name__}), flush=True)
+        progress(state="idle", completed=min(len(rows), limit or len(rows)), queued=len(rows))
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("command", choices=["catalogue", "build"])
+    parser.add_argument("--limit", type=int)
+    parser.add_argument("--text-only", action="store_true")
+    args = parser.parse_args()
+    catalogue() if args.command == "catalogue" else build(args.limit, not args.text_only)
