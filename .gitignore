@@ -19,3 +19,6 @@ desktop/resources/
 desktop/dist/
 desktop-runtime/.venv/
 .build/
+
+# Local research capture lock.
+research/.manifest.lock
