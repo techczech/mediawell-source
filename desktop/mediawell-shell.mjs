@@ -51,12 +51,6 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   class SettingsWindow extends BrowserWindow {
     constructor(options) {
       super({ ...options, webPreferences: { ...options.webPreferences, session: settingsSession, backgroundThrottling: false, webSecurity: true, allowRunningInsecureContent: false } });
-      this.webContents.on('before-input-event', (event, input) => {
-        if (input.type !== 'keyDown') return;
-        const chord = nativeChord(input);
-        const id = registry.commandForChord(registry.bindingsOf(store.view().keys), chord);
-        if (['settings', 'cheat', 'export-settings', 'import-settings', 'palette'].includes(id)) { event.preventDefault(); sendCommand(id); }
-      });
     }
   }
   host = installSettingsWith({ ...electron, BrowserWindow: SettingsWindow }, {
@@ -67,6 +61,18 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     window: { url: settingsURL, preload: path.join(path.dirname(settingsPage), 'mediawell-settings-preload.cjs'), showOnReady: !hidden, title: 'MediaWell Settings' },
   });
   mainWindow.webContents.on('did-start-loading', () => { context = { selected: false, available: [] }; host.rebuildMenu(); });
+  // The preload forwards only keys that survived the shared recorder's DOM handler.
+  // Resolve synchronously against the current store: no cached recorder/binding state
+  // or delayed command can outlive the event, a rebind, or this Settings document.
+  const settingsKey = (event, ...args) => {
+    event.returnValue = false;
+    if (!host.isSettingsWindowSender(event) || args.length !== 1 || typeof args[0] !== 'string' || args[0].length > 20) return;
+    const id = registry.commandForChord(registry.bindingsOf(store.view().keys), args[0]);
+    if (!['settings', 'cheat', 'export-settings', 'import-settings', 'palette'].includes(id)) return;
+    event.returnValue = true;
+    sendCommand(id);
+  };
+  ipcMain.on('mediawell:settings-key', settingsKey);
   const handles = [];
   function handle(channel, validate, fn) {
     ipcMain.handle(channel, (event, ...args) => { validate(event); return fn(...args); }); handles.push(channel);
@@ -112,6 +118,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     close: async () => {
       host.settingsWindow()?.destroy(); host.dispose();
       for (const channel of handles) ipcMain.removeHandler(channel);
+      ipcMain.removeListener('mediawell:settings-key', settingsKey);
       await broker.close(); await store.close();
     },
   };

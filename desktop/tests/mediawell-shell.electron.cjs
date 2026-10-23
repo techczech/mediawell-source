@@ -25,6 +25,7 @@ app.whenReady().then(async () => {
   app.dock?.hide();
   let statusReads = 0;
   let mixedLibrary = false;
+  let saveDialogs = 0, openDialogs = 0;
   const still = {id:"synthetic-still",recording_id:"synthetic-still",title:"Synthetic still",media_kind:"image",duration:null,start:null,end:null,width:1,height:1,mime_type:"image/png",has_audio:false,has_video:false,source_available:true,status:"pending",passages:0,text:"",transcript_source:null,media_url:"/api/media/synthetic-still",image_url:"/api/images/synthetic-still",frame_url:"/api/images/synthetic-still"};
   const fixture = { version: app.getVersion(), models: ['embedding', 'transcription', 'generation'].map(id => ({ id, name: id, purpose: id, status: 'ready', size_bytes: 1 })), settings: { inference_mode: 'local', remote_url: '', remote_token_set: false, remote_consent: false }, job: { state: 'idle', completed: 0, queued: 0 }, history: [] };
   server = http.createServer(async (req, res) => {
@@ -70,7 +71,7 @@ app.whenReady().then(async () => {
   const runtime = { state: { status: 'ready' }, origin, request: async (route, options) => ({ ok: true, json: async () => ({ ok: true, detail: 'Synthetic compatible worker.' }) }) };
   const { installMediaWellShell } = await import('../mediawell-shell.mjs');
   const cipher = { isEncryptionAvailable: () => true, encryptString: text => Buffer.from(text).map(b => b ^ 91), decryptString: bytes => Buffer.from(bytes).map(b => b ^ 91).toString() };
-  shared = await installMediaWellShell({ electron: { ...electron, safeStorage: cipher, dialog: { showSaveDialog: async () => ({ canceled: false, filePath: path.join(state, 'settings-export.json') }), showOpenDialog: async () => ({ canceled: false, filePaths: [path.join(state, 'settings-import.json')] }) } }, mainWindow: window, runtime, support: path.join(state, 'support'), hidden: true, validateMain: event => validateSender(event, window.webContents, bootstrapURL(path.join(root, 'desktop/archive-bootstrap.html')), origin) });
+  shared = await installMediaWellShell({ electron: { ...electron, safeStorage: cipher, dialog: { showSaveDialog: async () => { saveDialogs++; return { canceled: false, filePath: path.join(state, 'settings-export.json') }; }, showOpenDialog: async () => { openDialogs++; return { canceled: false, filePaths: [path.join(state, 'settings-import.json')] }; } } }, mainWindow: window, runtime, support: path.join(state, 'support'), hidden: true, validateMain: event => validateSender(event, window.webContents, bootstrapURL(path.join(root, 'desktop/archive-bootstrap.html')), origin) });
   await window.loadURL(origin);
   const js = source => window.webContents.executeJavaScript(source).catch(error => { throw new Error(error.message + ' Source: ' + source); });
   const key = async (code, key, modifiers = {}) => {
@@ -137,7 +138,7 @@ app.whenReady().then(async () => {
   assert.equal((await settings.webContents.executeJavaScript(`window.bridleSettings.undoBatch(${JSON.stringify(applied.batch)})`)).ok, true);
   assert.equal(shared.store.view().settings.dimensions, 512);
   passed.push('Settings import previews, applies and undoes through IPC; secret projections and export stay redacted');
-  const sj = source => settings.webContents.executeJavaScript(source);
+  const sj = source => settings.webContents.executeJavaScript(source).catch(error => { throw new Error(error.message + ' Source: ' + source); });
   const cliSettings = (...args) => spawnSync(process.execPath, [path.join(root, 'desktop/mediawell-cli.mjs'), 'settings', ...args, '--json', '--agent', 'hidden-test'], { env: { ...process.env, ELECTRON_RUN_AS_NODE:'1', MEDIAWELL_SUPPORT:path.join(state,'support') }, encoding:'utf8' });
   assert.deepEqual(Menu.getApplicationMenu().items.map(item=>item.label), ['MediaWell','Edit','View','Search','Sources','Models','Window','Help']);
   // The optional shared update entry point is not connected in a developer preview.
@@ -148,11 +149,21 @@ app.whenReady().then(async () => {
   passed.push('native menu order is correct and developer Settings offers no update check');
   shared.host.openSettingsWindow('shortcuts');
   await waitFor(()=>sj(`!!document.querySelector('[data-command="settings"] .bsw-kbd')`));
-  const record = async (id, code, modifiers = {}) => {
-    await sj(`document.querySelector('[data-command="${id}"] .bsw-kbd').click()`);
-    await waitFor(()=>sj(`!!document.querySelector('[data-command="${id}"] .bsw-rec')`));
-    await sj(`document.querySelector('[data-command="${id}"] .bsw-rec').dispatchEvent(new KeyboardEvent('keydown',${JSON.stringify({code,key:code,bubbles:true,metaKey:true,...modifiers})}))`);
+  const nativeSettingsKey = async (code, modifiers = {}) => {
+    const flags = { metaKey: true, ...modifiers };
+    const keyCode = { Comma: ',', Slash: '/', ArrowUp: 'Up', Escape: 'Escape', Backspace: 'Backspace' }[code] || code.replace(/^Key/, '').toLowerCase();
+    const nativeModifiers = Object.entries({ metaKey: 'meta', ctrlKey: 'control', altKey: 'alt', shiftKey: 'shift' }).filter(([key]) => flags[key]).map(([, value]) => value);
+    settings.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers: nativeModifiers });
+    settings.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers: nativeModifiers });
     await delay(80);
+  };
+  const startRecording = async id => {
+    await sj(`document.querySelector('[data-command="${id}"] .bsw-kbd').click()`);
+    await waitFor(()=>sj(`document.activeElement?.matches('[data-command="${id}"] .bsw-rec')`));
+  };
+  const record = async (id, code, modifiers = {}) => {
+    await startRecording(id);
+    await nativeSettingsKey(code, modifiers);
   };
   const conflictButton = (id, name) => `Array.from(document.querySelectorAll('[data-command="${id}"] button')).find(b=>b.textContent.trim()===${JSON.stringify(name)})`;
   for (const id of ['settings','cheat']) {
@@ -185,6 +196,109 @@ app.whenReady().then(async () => {
     await waitFor(()=>shared.store.view().keys[id]===chord);
     await waitFor(()=>sj(`window.bridleSettings.view().then(v=>v.state.keys[${JSON.stringify(id)}]===${JSON.stringify(chord)})`));
   }
+  const assertPersistedKeys = async () => {
+    const { openMediaWellSettings } = await import('../mediawell-settings.mjs');
+    const reader = await openMediaWellSettings({ support: path.join(state, 'support'), version: 'test', watch: false });
+    try { assert.deepEqual(reader.view().keys, shared.store.view().keys); } finally { await reader.close(); }
+  };
+  let settingsOpens = 0;
+  const openSettings = shared.host.openSettingsWindow;
+  shared.host.openSettingsWindow = (...args) => { settingsOpens++; return openSettings(...args); };
+  const assertSettingsDispatch = async (code, expected) => {
+    const before = settingsOpens;
+    await nativeSettingsKey(code, { altKey: code !== 'Comma' });
+    assert.equal(settingsOpens - before, expected, 'Native Settings dispatch for ' + code);
+    assert.equal(shared.host.settingsWindow(), settings);
+  };
+  await assertSettingsDispatch('KeyS', 1);
+  await assertSettingsDispatch('Comma', 0);
+  // The native positive control must persist before trying the occupied Settings chord.
+  await record('refresh', 'KeyJ', { altKey: true });
+  await waitFor(() => shared.store.view().keys.refresh === '⌘⌥J');
+  await assertPersistedKeys();
+  passed.push('native recorder positive control persists Command-Option-J');
+  const opensBeforeConflict = settingsOpens;
+  await record('refresh', 'KeyS', { altKey: true });
+  assert.equal(settingsOpens, opensBeforeConflict, 'Recording must not dispatch Settings');
+  assert.equal(await sj(`!!${conflictButton('refresh', 'Swap')}`), true, 'Native occupied Settings shortcut must reach recorder conflict controls');
+  assert.equal(await sj(`${conflictButton('refresh', 'Swap')}.disabled`), false);
+  await sj(`${conflictButton('refresh', 'Swap')}.click()`);
+  await waitFor(() => shared.store.view().keys.refresh === '⌘⌥S' && shared.store.view().keys.settings === '⌘⌥J');
+  await assertPersistedKeys();
+  await record('refresh', 'KeyJ', { altKey: true });
+  assert.equal(await sj(`${conflictButton('refresh', 'Replace')}.disabled`), false);
+  await sj(`${conflictButton('refresh', 'Replace')}.click()`);
+  await waitFor(() => shared.store.view().keys.refresh === '⌘⌥J' && shared.store.view().keys.settings === '');
+  await assertPersistedKeys();
+  await assertSettingsDispatch('KeyJ', 0);
+  await assertSettingsDispatch('Comma', 0);
+  passed.push('native occupied Settings shortcut reaches real Swap and Replace and persists both operations');
+  await shared.store.rebind('settings', '⌘⌥S');
+  await startRecording('refresh');
+  await nativeSettingsKey('Escape', { metaKey: false });
+  await waitFor(() => sj('!document.querySelector(".bsw-rec")'));
+  await assertSettingsDispatch('KeyS', 1);
+  await record('refresh', 'KeyJ', { altKey: true }); // Same chord ends recording without writing.
+  await waitFor(() => sj('!document.querySelector(".bsw-rec")'));
+  await assertSettingsDispatch('KeyS', 1);
+  await startRecording('refresh');
+  await sj(`${conflictButton('refresh', 'Cancel')}.click()`);
+  await waitFor(() => sj('!document.querySelector(".bsw-rec")'));
+  await assertSettingsDispatch('KeyS', 1);
+  await shared.store.rebind('settings', '⌘,');
+  await assertSettingsDispatch('KeyS', 0);
+  await assertSettingsDispatch('Comma', 1);
+  await shared.store.rebind('settings', '⌘⌥S');
+  await startRecording('refresh');
+  await shared.store.rebind('settings', '⌘⌥T');
+  await waitFor(() => sj(`document.querySelector('[data-command="settings"] .bsw-kbd')?.textContent.includes('T')`));
+  await nativeSettingsKey('KeyT', { altKey: true });
+  assert.equal(await sj(`!!${conflictButton('refresh', 'Swap')}`), true, 'Changed binding is captured during recording');
+  await sj(`${conflictButton('refresh', 'Cancel')}.click()`);
+  await assertSettingsDispatch('KeyS', 0);
+  await assertSettingsDispatch('KeyT', 1);
+  await shared.store.rebind('settings', '⌘⌥S');
+  passed.push('native Settings dispatch resumes after Escape, completion and Cancel; defaults and live binding changes stay effective');
+  await js('window.recordedShellCommands=[]; void window.archiveDesktop.onCommand(id=>window.recordedShellCommands.push(id))');
+  await shared.store.rebind('export-settings', '⌘⌥E');
+  await shared.store.rebind('import-settings', '⌘⌥I');
+  const dialogsBeforeRecording = [saveDialogs, openDialogs];
+  for (const code of ['KeyH', 'KeyP', 'KeyE', 'KeyI']) {
+    await record('refresh', code, { altKey: true });
+    assert.equal(await sj(`!!${conflictButton('refresh', 'Replace')}`), true, 'Occupied native chord reaches recorder: ' + code);
+    await sj(`${conflictButton('refresh', 'Cancel')}.click()`);
+  }
+  assert.deepEqual([saveDialogs, openDialogs], dialogsBeforeRecording);
+  assert.deepEqual(await js('window.recordedShellCommands'), []);
+  await nativeSettingsKey('KeyH', { altKey: true });
+  await nativeSettingsKey('KeyP', { altKey: true });
+  assert.deepEqual(await js('window.recordedShellCommands'), ['cheat', 'palette']);
+  await nativeSettingsKey('KeyE', { altKey: true });
+  await waitFor(() => saveDialogs === dialogsBeforeRecording[0] + 1);
+  await nativeSettingsKey('KeyI', { altKey: true });
+  await waitFor(() => openDialogs === dialogsBeforeRecording[1] + 1);
+  await shared.store.rebind('export-settings', '');
+  await shared.store.rebind('import-settings', '');
+  shared.host.openSettingsWindow('shortcuts');
+  await waitFor(() => sj('!!document.querySelector("[data-command=refresh] .bsw-kbd")'));
+  passed.push('native cheat, palette and import/export chords are consumed by recording and dispatch normally afterwards');
+  // The new channel retains the shared host's window, top-frame and URL checks.
+  const settingsKeyListener = electron.ipcMain.listeners('mediawell:settings-key')[0];
+  const opensBeforeRejected = settingsOpens;
+  for (const [sender, senderFrame, args] of [
+    [window.webContents, window.webContents.mainFrame, ['⌘⌥S']],
+    [settings.webContents, { parent: settings.webContents.mainFrame, url: settings.webContents.getURL() }, ['⌘⌥S']],
+    [settings.webContents, { parent: null, url: settings.webContents.getURL() }, ['⌘⌥S']],
+    [settings.webContents, settings.webContents.mainFrame, ['⌘⌥S', 'extra']],
+    [settings.webContents, settings.webContents.mainFrame, [null]],
+    [settings.webContents, settings.webContents.mainFrame, ['x'.repeat(21)]],
+  ]) {
+    const event = { sender, senderFrame };
+    settingsKeyListener(event, ...args);
+    assert.equal(event.returnValue, false);
+  }
+  assert.equal(settingsOpens, opensBeforeRejected);
+  passed.push('Settings keyboard channel rejects other senders, subframes, forged frames and malformed payloads');
   await waitFor(()=>js('window.archiveDesktop.shellState().then(v=>v.keys.palette==="⌘⌥P")'));
   for (const chord of ['⌘,','⌘/','⌘⇧P','⌃⌥⇧⌘R','⌃↑']) {
     const result=cliSettings('rebind','refresh',chord);
@@ -210,6 +324,7 @@ app.whenReady().then(async () => {
   await waitFor(()=>js(`document.querySelector('[role="dialog"]')?.textContent.includes("Keyboard shortcuts")`));
   assert.equal(await js(`document.querySelector('[aria-label="Rebind Open command palette"]').textContent`),'⌘⌥P');
   await key('Escape','Escape');
+  await startRecording('refresh');
   settings.destroy();
   assert.equal(shared.host.settingsWindow(),null);
   await key('KeyS','s',{metaKey:true,altKey:true});
@@ -218,6 +333,8 @@ app.whenReady().then(async () => {
   await waitFor(()=>sj('!!document.querySelector(".bsw-root")'));
   assert.equal(settings.isVisible(),false);
   assert.equal(settings.webContents.getBackgroundThrottling(),false);
+  await assertSettingsDispatch('KeyS', 1);
+  passed.push('closing an active native recorder and reopening Settings leaves no stale recording state');
   // Reload from disk through a fresh Settings reader; preserve moved estate overrides.
   const {openMediaWellSettings}=await import('../mediawell-settings.mjs');
   const reader=await openMediaWellSettings({support:path.join(state,'support'),version:'test',watch:false});
@@ -225,6 +342,9 @@ app.whenReady().then(async () => {
   await shared.store.rebind('refresh','⌘⌥R');
   passed.push('unreserved Swap and CLI moves persist across menu, palette, sheet, recorder, actual keys and fresh reader; reserved/platform chords are refused');
   await settings.webContents.executeJavaScript('location.hash="untrusted-route"');
+  const beforeUntrustedKey = settingsOpens;
+  await nativeSettingsKey('KeyS', { altKey: true });
+  assert.equal(settingsOpens, beforeUntrustedKey, 'Changed document cannot dispatch native Settings keys');
   const rejected = await settings.webContents.executeJavaScript('window.bridleSettings.view().then(()=>false,()=>true)');
   assert.equal(rejected, true);
   passed.push('Settings privilege rejects a changed document URL');
