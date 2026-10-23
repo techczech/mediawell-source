@@ -12,6 +12,7 @@ module.exports = {
   artifactName: 'Archive-Search-${version}-${arch}.${ext}',
   files: [
     'package.json', 'shared/mediawell-shell.mjs',
+    'node_modules/@app-patterns/{commands,settings,settings-electron,settings-react}/**/*',
     'desktop/mediawell-cli.mjs', 'desktop/mediawell-credentials.mjs', 'desktop/mediawell-settings.mjs',
     'desktop/mediawell-settings-broker.mjs', 'desktop/mediawell-shell.mjs',
     'desktop/dist/settings.html', 'desktop/dist/mediawell-settings-preload.cjs',
@@ -22,6 +23,7 @@ module.exports = {
     'desktop/archive-bootstrap.html', 'desktop/archive-bootstrap.css', 'desktop/archive-bootstrap.js',
   ],
   extraResources: [
+    { from: 'vendor/app-patterns/manifest-mediawell-app-patterns.json', to: 'archive-licences/manifest-mediawell-app-patterns.json' },
     { from: 'desktop/resources/runtime', to: 'runtime', filter: ['**/*', '!**/__pycache__/**', '!**/*.pyc', '!**/.DS_Store'] },
     { from: 'desktop/resources/engine', to: 'engine', filter: ['rag_worker/**/*.py', 'web/dist/**/*', 'requirements-desktop.txt', 'release-archive-search.json', 'LICENSE*', 'licences/**/*', 'licenses/**/*'] },
     { from: 'desktop/packaging', to: 'archive-licences', filter: ['notice-archive-desktop.md', 'electron-LICENSE', 'electron-LICENSES.chromium.html', 'report-archive-dependencies.json'] },

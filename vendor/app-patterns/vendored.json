@@ -1,0 +1,25 @@
+{
+  "schema": 1,
+  "files": {
+    "app-patterns-commands-0.4.2.tgz": {
+      "name": "@app-patterns/commands",
+      "version": "0.4.2",
+      "integrity": "sha512-YX37tpms9MN8YSfvZRjIY4NAGIoTjIs4iQWGMyqUA5I1NgyoGci1lv5VLro9V6xsHUqHnG8+6WvvnkT9HsZjlg=="
+    },
+    "app-patterns-settings-0.4.1.tgz": {
+      "name": "@app-patterns/settings",
+      "version": "0.4.1",
+      "integrity": "sha512-QzzOvkN87Am3N0G4a8NVJVqVD/wIfQXZsDT29P2RTLY+c6gHPrfbJDrntP6cERKkjOZgTf5C/0FxO21AKZp8nw=="
+    },
+    "app-patterns-settings-electron-0.4.2.tgz": {
+      "name": "@app-patterns/settings-electron",
+      "version": "0.4.2",
+      "integrity": "sha512-BeRYC+9o30jpAvTSmyA/2mRWKcnVivQKSxLZd+E1oRBvUxstp5suQNAjnkZhHw7SQ8LolCf4wgvkklxEUxvHUg=="
+    },
+    "app-patterns-settings-react-0.4.2.tgz": {
+      "name": "@app-patterns/settings-react",
+      "version": "0.4.2",
+      "integrity": "sha512-Thtu5CHUrI4RCKKNx76iuWfg9SWXrWav12uFvXjq3Hg60olRFTaEtzjyCnD9POUJOWjZuJrcCxVPevxiOi1Zog=="
+    }
+  }
+}

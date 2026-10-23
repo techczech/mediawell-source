@@ -1,52 +1,101 @@
 {
-  "sourceCommit": "af2b78a6a90cb5a8229c474fb2978d66749437ce",
+  "sourceCommit": "83771127cd6c1ff5c741b2057358f7a292e1ce47",
   "packages": {
     "@app-patterns/commands": {
-      "version": "0.3.0",
-      "file": "app-patterns-commands-0.3.0.tgz",
-      "integrity": "sha512-GoyHOuZpluDzGyITk2kRMG23NfSPmvLfOyp1lCkAg6anwyFHWpoUlj/Axi0h1SiUmrn9DsJSA5zeY5jGykB2Pg==",
-      "contentsDigest": "sha256-nBVSDB13wpRayzVKkd3sx1PVAP3BIYiRYLLlujaEPXg=",
+      "version": "0.4.2",
+      "file": "app-patterns-commands-0.4.2.tgz",
+      "integrity": "sha512-YX37tpms9MN8YSfvZRjIY4NAGIoTjIs4iQWGMyqUA5I1NgyoGci1lv5VLro9V6xsHUqHnG8+6WvvnkT9HsZjlg==",
+      "contentsDigest": "sha256-A3kGpWiw/52fXXnWO3S2YYc0bLmbVVhhxfeAqbtTY6s=",
       "frameworkPeers": {},
-      "commit": "55b538f294fcb3291cb614a70c8773697365a3a8",
+      "commit": "f31633ebaa1f65cc4b38400bc1e5090688430bbf",
       "commitDirty": false,
-      "packedAt": "2026-10-20T21:02:43.434Z"
+      "packedAt": "2026-10-23T13:22:03.520Z"
     },
     "@app-patterns/settings": {
-      "version": "0.3.0",
-      "file": "app-patterns-settings-0.3.0.tgz",
-      "integrity": "sha512-yEGHyt5GALdZAD6qbd7LdpR4Q6T+JQVlK9Gr4AKb5Af8XVW5b8qMvSuovmH36gVbpuTJhIMshYFhZ9pMgl2zRw==",
-      "contentsDigest": "sha256-JJBlSdMI3oyhaIvh8LyOHk6UMfVAEMVWIVe9DSV1EQs=",
+      "version": "0.4.1",
+      "file": "app-patterns-settings-0.4.1.tgz",
+      "integrity": "sha512-QzzOvkN87Am3N0G4a8NVJVqVD/wIfQXZsDT29P2RTLY+c6gHPrfbJDrntP6cERKkjOZgTf5C/0FxO21AKZp8nw==",
+      "contentsDigest": "sha256-E8gMe1XihBWClgGPsHyKevLJh5SbKPMSHlhzSrCt+3g=",
       "frameworkPeers": {},
-      "commit": "55b538f294fcb3291cb614a70c8773697365a3a8",
+      "commit": "75dd73baedad926ee0b18fcba9a73f7eb760ff81",
       "commitDirty": false,
-      "packedAt": "2026-10-20T21:02:43.475Z"
-    },
-    "@app-patterns/settings-react": {
-      "version": "0.3.0",
-      "file": "app-patterns-settings-react-0.3.0.tgz",
-      "integrity": "sha512-DS1SFAyiuzbhJYdVLW1jqNuz1sJDXH2SJ9JUPqY3bQnqgRKz8Zjbk2RZwhyq73tvyg5GSJN0DeVu6RjtxRLHaw==",
-      "contentsDigest": "sha256-YsowKAns3DErM4BqPYClwn5qvvZoCQ5rtVOfuR0+WYw=",
-      "frameworkPeers": {
-        "@app-patterns/commands": "^0.3.0",
-        "@app-patterns/settings": "^0.3.0"
-      },
-      "commit": "55b538f294fcb3291cb614a70c8773697365a3a8",
-      "commitDirty": false,
-      "packedAt": "2026-10-20T21:02:43.505Z"
+      "packedAt": "2026-10-21T08:04:12.306Z"
     },
     "@app-patterns/settings-electron": {
-      "version": "0.3.0",
-      "file": "app-patterns-settings-electron-0.3.0.tgz",
-      "integrity": "sha512-1iKLF8CCFGjBR3YEwT215u5wxzTu8iQNGzH8jYE8Mg4o3HKUCbFO3O19IDIipWGeZxKtO/Y62U+sCg+CtiBcuQ==",
-      "contentsDigest": "sha256-IubNQ9yTgINMO0xCMVmgEUPN8TwtA1wAz8BgQKlFFLc=",
-      "frameworkPeers": {
-        "@app-patterns/commands": "^0.3.0",
-        "@app-patterns/settings": "^0.3.0",
-        "@app-patterns/settings-react": "^0.3.0"
-      },
-      "commit": "55b538f294fcb3291cb614a70c8773697365a3a8",
+      "version": "0.4.2",
+      "file": "app-patterns-settings-electron-0.4.2.tgz",
+      "integrity": "sha512-BeRYC+9o30jpAvTSmyA/2mRWKcnVivQKSxLZd+E1oRBvUxstp5suQNAjnkZhHw7SQ8LolCf4wgvkklxEUxvHUg==",
+      "contentsDigest": "sha256-9Q7kvh5EaaVgF6MHu3LVmOohhbSEI+Tbo/YjslOXMSg=",
+      "frameworkPeers": {},
+      "commit": "f31633ebaa1f65cc4b38400bc1e5090688430bbf",
       "commitDirty": false,
-      "packedAt": "2026-10-20T21:02:43.534Z"
+      "packedAt": "2026-10-23T13:22:03.628Z"
+    },
+    "@app-patterns/settings-react": {
+      "version": "0.4.2",
+      "file": "app-patterns-settings-react-0.4.2.tgz",
+      "integrity": "sha512-Thtu5CHUrI4RCKKNx76iuWfg9SWXrWav12uFvXjq3Hg60olRFTaEtzjyCnD9POUJOWjZuJrcCxVPevxiOi1Zog==",
+      "contentsDigest": "sha256-bbqyyg0VSTmFBo5ohN/ceijBglliZZJLI+IIeowA4c4=",
+      "frameworkPeers": {
+        "@app-patterns/commands": "^0.4.2",
+        "@app-patterns/settings": "^0.4.1"
+      },
+      "commit": "f31633ebaa1f65cc4b38400bc1e5090688430bbf",
+      "commitDirty": false,
+      "packedAt": "2026-10-23T13:22:03.612Z"
     }
+  },
+  "previousRelease": {
+    "sourceCommit": "af2b78a6a90cb5a8229c474fb2978d66749437ce",
+    "packages": {
+      "@app-patterns/commands": {
+        "version": "0.3.0",
+        "file": "app-patterns-commands-0.3.0.tgz",
+        "integrity": "sha512-GoyHOuZpluDzGyITk2kRMG23NfSPmvLfOyp1lCkAg6anwyFHWpoUlj/Axi0h1SiUmrn9DsJSA5zeY5jGykB2Pg==",
+        "contentsDigest": "sha256-nBVSDB13wpRayzVKkd3sx1PVAP3BIYiRYLLlujaEPXg=",
+        "frameworkPeers": {},
+        "commit": "55b538f294fcb3291cb614a70c8773697365a3a8",
+        "commitDirty": false,
+        "packedAt": "2026-10-20T21:02:43.434Z"
+      },
+      "@app-patterns/settings": {
+        "version": "0.3.0",
+        "file": "app-patterns-settings-0.3.0.tgz",
+        "integrity": "sha512-yEGHyt5GALdZAD6qbd7LdpR4Q6T+JQVlK9Gr4AKb5Af8XVW5b8qMvSuovmH36gVbpuTJhIMshYFhZ9pMgl2zRw==",
+        "contentsDigest": "sha256-JJBlSdMI3oyhaIvh8LyOHk6UMfVAEMVWIVe9DSV1EQs=",
+        "frameworkPeers": {},
+        "commit": "55b538f294fcb3291cb614a70c8773697365a3a8",
+        "commitDirty": false,
+        "packedAt": "2026-10-20T21:02:43.475Z"
+      },
+      "@app-patterns/settings-react": {
+        "version": "0.3.0",
+        "file": "app-patterns-settings-react-0.3.0.tgz",
+        "integrity": "sha512-DS1SFAyiuzbhJYdVLW1jqNuz1sJDXH2SJ9JUPqY3bQnqgRKz8Zjbk2RZwhyq73tvyg5GSJN0DeVu6RjtxRLHaw==",
+        "contentsDigest": "sha256-YsowKAns3DErM4BqPYClwn5qvvZoCQ5rtVOfuR0+WYw=",
+        "frameworkPeers": {
+          "@app-patterns/commands": "^0.3.0",
+          "@app-patterns/settings": "^0.3.0"
+        },
+        "commit": "55b538f294fcb3291cb614a70c8773697365a3a8",
+        "commitDirty": false,
+        "packedAt": "2026-10-20T21:02:43.505Z"
+      },
+      "@app-patterns/settings-electron": {
+        "version": "0.3.0",
+        "file": "app-patterns-settings-electron-0.3.0.tgz",
+        "integrity": "sha512-1iKLF8CCFGjBR3YEwT215u5wxzTu8iQNGzH8jYE8Mg4o3HKUCbFO3O19IDIipWGeZxKtO/Y62U+sCg+CtiBcuQ==",
+        "contentsDigest": "sha256-IubNQ9yTgINMO0xCMVmgEUPN8TwtA1wAz8BgQKlFFLc=",
+        "frameworkPeers": {
+          "@app-patterns/commands": "^0.3.0",
+          "@app-patterns/settings": "^0.3.0",
+          "@app-patterns/settings-react": "^0.3.0"
+        },
+        "commit": "55b538f294fcb3291cb614a70c8773697365a3a8",
+        "commitDirty": false,
+        "packedAt": "2026-10-20T21:02:43.534Z"
+      }
+    },
+    "verification": "All four obsolete 0.3.0 archives matched SHA-512 in the prior receipt and canonical released manifest before pruning; recoverable from parent Git history."
   }
 }

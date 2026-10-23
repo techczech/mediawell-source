@@ -106,7 +106,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   // Bootstrap has no React command dispatcher. Settings must still open before
   // the managed Python runtime is installed, including on recovery screens.
   mainWindow.webContents.on('before-input-event', (event, input) => {
-    if (input.type === 'keyDown' && !mainWindow.webContents.getURL().startsWith('http') && nativeChord(input) === '⌘,') { event.preventDefault(); host.openSettingsWindow(); }
+    if (input.type === 'keyDown' && !mainWindow.webContents.getURL().startsWith('http') && registry.commandForChord(registry.bindingsOf(store.view().keys), nativeChord(input)) === 'settings') { event.preventDefault(); host.openSettingsWindow(); }
   });
   return { store, host, broker, slots, snapshot, sendCommand,
     close: async () => {

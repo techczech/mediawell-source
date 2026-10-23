@@ -11,6 +11,8 @@ import tempfile
 import time
 from urllib.parse import urlsplit
 
+import httpx
+
 from .storage import DATA
 
 
@@ -119,7 +121,9 @@ def normalise_worker_address(value):
         if (not parts.hostname or parts.username is not None or parts.password is not None
                 or parts.query or parts.fragment or parts.path not in {"", "/"}):
             raise ValueError()
-        host = parts.hostname.encode("idna").decode("ascii").lower()
+        # Match the HTTP client's modern IDNA handling; builtin IDNA2003
+        # aliases faß to fass and can send an existing bearer to another host.
+        host = httpx.URL(value).raw_host.decode("ascii").lower()
         try:
             host = ipaddress.ip_address(host).compressed
         except ValueError:
@@ -129,7 +133,7 @@ def normalise_worker_address(value):
         port = parts.port
         suffix = "" if port is None or port == (443 if parts.scheme == "https" else 80) else ":" + str(port)
         return parts.scheme + "://" + host + suffix
-    except (ValueError, UnicodeError):
+    except (ValueError, UnicodeError, httpx.InvalidURL):
         raise DesktopError("Enter an HTTPS address, or a private HTTP worker address, without credentials or paths.") from None
 
 

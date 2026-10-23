@@ -103,7 +103,7 @@ app.whenReady().then(async () => {
   passed.push('palette rebinding changes actual keyboard dispatch and native menu');
   await key('Comma', ',', { metaKey: true });
   await waitFor(() => shared.host.settingsWindow());
-  const settings = shared.host.settingsWindow();
+  let settings = shared.host.settingsWindow();
   await waitFor(() => settings.webContents.executeJavaScript('!!window.bridleSettings && !!document.querySelector(".bsw-root")'));
   assert.equal(settings.isVisible(), false);
   assert.equal(settings.webContents.getBackgroundThrottling(), false);
@@ -137,6 +137,93 @@ app.whenReady().then(async () => {
   assert.equal((await settings.webContents.executeJavaScript(`window.bridleSettings.undoBatch(${JSON.stringify(applied.batch)})`)).ok, true);
   assert.equal(shared.store.view().settings.dimensions, 512);
   passed.push('Settings import previews, applies and undoes through IPC; secret projections and export stay redacted');
+  const sj = source => settings.webContents.executeJavaScript(source);
+  const cliSettings = (...args) => spawnSync(process.execPath, [path.join(root, 'desktop/mediawell-cli.mjs'), 'settings', ...args, '--json', '--agent', 'hidden-test'], { env: { ...process.env, ELECTRON_RUN_AS_NODE:'1', MEDIAWELL_SUPPORT:path.join(state,'support') }, encoding:'utf8' });
+  assert.deepEqual(Menu.getApplicationMenu().items.map(item=>item.label), ['MediaWell','Edit','View','Search','Sources','Models','Window','Help']);
+  // The optional shared update entry point is not connected in a developer preview.
+  shared.host.openSettingsWindow('about');
+  await waitFor(()=>sj('document.querySelector(".bsw-pane")?.textContent.includes("Copy version")'));
+  assert.equal(await sj('document.body.textContent.includes("Check for updates")'), false);
+  assert.equal((await sj('window.bridleSettings.view()')).appInfo.canCheckForUpdates, false);
+  passed.push('native menu order is correct and developer Settings offers no update check');
+  shared.host.openSettingsWindow('shortcuts');
+  await waitFor(()=>sj(`!!document.querySelector('[data-command="settings"] .bsw-kbd')`));
+  const record = async (id, code, modifiers = {}) => {
+    await sj(`document.querySelector('[data-command="${id}"] .bsw-kbd').click()`);
+    await waitFor(()=>sj(`!!document.querySelector('[data-command="${id}"] .bsw-rec')`));
+    await sj(`document.querySelector('[data-command="${id}"] .bsw-rec').dispatchEvent(new KeyboardEvent('keydown',${JSON.stringify({code,key:code,bubbles:true,metaKey:true,...modifiers})}))`);
+    await delay(80);
+  };
+  const conflictButton = (id, name) => `Array.from(document.querySelectorAll('[data-command="${id}"] button')).find(b=>b.textContent.trim()===${JSON.stringify(name)})`;
+  for (const id of ['settings','cheat']) {
+    const beforeConflict = JSON.stringify(shared.store.view());
+    await record(id, 'KeyR', {altKey:true});
+    assert.equal(await sj(`${conflictButton(id,'Swap')}.disabled`), true);
+    assert.equal(await sj(`${conflictButton(id,'Replace')}.disabled`), false);
+    assert.equal(await sj(`document.querySelector('[data-command="${id}"] [role="alert"]').textContent.includes('Swap unavailable')`), true);
+    await sj(`${conflictButton(id,'Swap')}.click()`);
+    assert.equal(JSON.stringify(shared.store.view()), beforeConflict, 'Disabled Swap has no persisted effect');
+    await sj(`${conflictButton(id,'Replace')}.click()`);
+    await waitFor(()=>shared.store.view().keys[id]==='⌘⌥R' && !shared.store.view().keys.refresh);
+    await shared.store.rebind(id, id==='settings'?'⌘,':'⌘/');
+    await shared.store.rebind('refresh','⌘⌥R');
+    await waitFor(()=>sj(`document.querySelector('[data-command="${id}"] .bsw-kbd')?.textContent.includes(${JSON.stringify(id==='settings'?',':'/')})`));
+  }
+  passed.push('real Settings recorder disables reserved Swap and persists valid Replace for Settings and cheat sheet');
+  await record('settings','KeyG',{altKey:true});
+  await waitFor(()=>shared.store.view().keys.settings==='⌘⌥G');
+  await record('settings','KeyR',{altKey:true});
+  assert.equal(await sj(`${conflictButton('settings','Swap')}.disabled`), false);
+  await sj(`${conflictButton('settings','Swap')}.click()`);
+  await waitFor(()=>shared.store.view().keys.settings==='⌘⌥R' && shared.store.view().keys.refresh==='⌘⌥G');
+  const swapChanges=shared.store.view().changes.slice(0,2);
+  assert(swapChanges[0].batch && swapChanges[0].batch===swapChanges[1].batch);
+  await shared.store.rebind('refresh','⌘⌥G');
+  for (const [id, chord] of [['settings','⌘⌥S'],['cheat','⌘⌥H'],['palette','⌘⌥P']]) {
+    const result = cliSettings('rebind',id,chord);
+    assert.equal(result.status,0,result.stdout+result.stderr);
+    await waitFor(()=>shared.store.view().keys[id]===chord);
+    await waitFor(()=>sj(`window.bridleSettings.view().then(v=>v.state.keys[${JSON.stringify(id)}]===${JSON.stringify(chord)})`));
+  }
+  await waitFor(()=>js('window.archiveDesktop.shellState().then(v=>v.keys.palette==="⌘⌥P")'));
+  for (const chord of ['⌘,','⌘/','⌘⇧P','⌃⌥⇧⌘R','⌃↑']) {
+    const result=cliSettings('rebind','refresh',chord);
+    assert.notEqual(result.status,0,'CLI must refuse '+chord);
+  }
+  const savedKeys=JSON.stringify(shared.store.view().keys);
+  for (const [code,modifiers] of [['KeyR',{ctrlKey:true,altKey:true,shiftKey:true}],['ArrowUp',{metaKey:false,ctrlKey:true}],['Comma',{}]]) {
+    await record('refresh',code,modifiers);
+    assert.equal(await sj(`!!document.querySelector('[data-command="refresh"] [role="alert"]')`),true);
+    assert.equal(JSON.stringify(shared.store.view().keys),savedKeys);
+    await sj(`${conflictButton('refresh','Cancel')}.click()`);
+  }
+  const effectiveItems=()=>Menu.getApplicationMenu().items.flatMap(m=>m.submenu?.items||[]);
+  await waitFor(()=>effectiveItems().find(m=>m.label==='Settings…')?.accelerator==='Cmd+Alt+S');
+  assert.equal(effectiveItems().find(m=>m.label==='Keyboard cheat sheet').accelerator,'Cmd+Alt+H');
+  assert.equal(effectiveItems().find(m=>m.label==='Open command palette').accelerator,'Cmd+Alt+P');
+  await js(`document.querySelector('[aria-label="Search question"]').focus()`);
+  await key('KeyP','p',{metaKey:true,altKey:true});
+  await waitFor(()=>js(`!!document.querySelector('[aria-label="Find a command"]')`));
+  assert.equal(await js(`document.querySelector('[aria-label="Rebind Settings…"]').textContent`),'⌘⌥S');
+  await key('Escape','Escape');
+  await key('KeyH','h',{metaKey:true,altKey:true});
+  await waitFor(()=>js(`document.querySelector('[role="dialog"]')?.textContent.includes("Keyboard shortcuts")`));
+  assert.equal(await js(`document.querySelector('[aria-label="Rebind Open command palette"]').textContent`),'⌘⌥P');
+  await key('Escape','Escape');
+  settings.destroy();
+  assert.equal(shared.host.settingsWindow(),null);
+  await key('KeyS','s',{metaKey:true,altKey:true});
+  await waitFor(()=>shared.host.settingsWindow());
+  settings=shared.host.settingsWindow();
+  await waitFor(()=>sj('!!document.querySelector(".bsw-root")'));
+  assert.equal(settings.isVisible(),false);
+  assert.equal(settings.webContents.getBackgroundThrottling(),false);
+  // Reload from disk through a fresh Settings reader; preserve moved estate overrides.
+  const {openMediaWellSettings}=await import('../mediawell-settings.mjs');
+  const reader=await openMediaWellSettings({support:path.join(state,'support'),version:'test',watch:false});
+  try { assert.deepEqual(reader.view().keys,shared.store.view().keys); } finally { await reader.close(); }
+  await shared.store.rebind('refresh','⌘⌥R');
+  passed.push('unreserved Swap and CLI moves persist across menu, palette, sheet, recorder, actual keys and fresh reader; reserved/platform chords are refused');
   await settings.webContents.executeJavaScript('location.hash="untrusted-route"');
   const rejected = await settings.webContents.executeJavaScript('window.bridleSettings.view().then(()=>false,()=>true)');
   assert.equal(rejected, true);
@@ -172,11 +259,24 @@ app.whenReady().then(async () => {
   settings.destroy();
   electron.ipcMain.handle('archive:runtime-status', () => ({ status: 'needs-install', version: app.getVersion(), message: 'Synthetic runtime waiting for explicit action.' }));
   await window.loadFile(path.join(root, 'desktop/archive-bootstrap.html'));
-  window.webContents.sendInputEvent({ type: 'keyDown', keyCode: ',', modifiers: ['meta'] });
-  window.webContents.sendInputEvent({ type: 'keyUp', keyCode: ',', modifiers: ['meta'] });
+  window.webContents.sendInputEvent({ type:'keyDown', keyCode:',', modifiers:['meta'] });
+  window.webContents.sendInputEvent({ type:'keyUp', keyCode:',', modifiers:['meta'] });
+  await delay(150);
+  assert.equal(shared.host.settingsWindow(),null,'The old default no longer opens Settings');
+  window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 's', modifiers: ['meta','alt'] });
+  window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 's', modifiers: ['meta','alt'] });
   await waitFor(() => shared.host.settingsWindow());
   assert.equal(shared.host.settingsWindow().isVisible(), false);
-  passed.push('native Settings shortcut works on the runtime bootstrap screen');
+  shared.host.settingsWindow().destroy();
+  assert.equal((await shared.store.rebind('settings','')).ok,true);
+  for (const [keyCode,modifiers] of [['s',['meta','alt']],[',',['meta']]]) {
+    window.webContents.sendInputEvent({type:'keyDown',keyCode,modifiers});
+    window.webContents.sendInputEvent({type:'keyUp',keyCode,modifiers});
+  }
+  await delay(150);
+  assert.equal(shared.host.settingsWindow(),null,'Unbound Settings has no bootstrap shortcut');
+  assert.equal((await shared.store.rebind('settings','⌘⌥S')).ok,true);
+  passed.push('moved native Settings shortcut works on the runtime bootstrap screen');
   for (const query of ['?demo=1', '']) {
     demoWindow = new BrowserWindow({ show: false, webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, partition: `mediawell-demo-test-${query ? 'web' : 'legacy'}` } });
     const fixtureErrors = [];

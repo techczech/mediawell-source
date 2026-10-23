@@ -18,9 +18,9 @@ test('desktop identity, Apple Silicon target and packaging inputs are explicit',
   assert.equal(config.mac.minimumSystemVersion, '14.0');
   assert.ok(config.mac.target.every(target => target.arch.join() === 'arm64'));
   const shellFiles = ['shared/mediawell-shell.mjs', 'desktop/mediawell-cli.mjs', 'desktop/mediawell-credentials.mjs', 'desktop/mediawell-settings.mjs', 'desktop/mediawell-settings-broker.mjs', 'desktop/mediawell-shell.mjs', 'desktop/dist/settings.html', 'desktop/dist/mediawell-settings-preload.cjs', 'desktop/dist/mediawell-settings-window.js', 'desktop/dist/mediawell-settings-window.css'];
-  assert.ok(config.files.every(file => file === 'package.json' || shellFiles.includes(file) || /^desktop\/archive-[^/]+\.(?:cjs|js|html|css)$/.test(file)));
+  assert.ok(config.files.every(file => file === 'package.json' || file === 'node_modules/@app-patterns/{commands,settings,settings-electron,settings-react}/**/*' || shellFiles.includes(file) || /^desktop\/archive-[^/]+\.(?:cjs|js|html|css)$/.test(file)));
   for (const file of shellFiles) assert.ok(config.files.includes(file), 'Missing shared shell input: ' + file);
-  assert.ok(config.extraResources.every(resource => resource.from.startsWith('desktop/')));
+  assert.ok(config.extraResources.every(resource => resource.from.startsWith('desktop/') || resource.from === 'vendor/app-patterns/manifest-mediawell-app-patterns.json'));
 });
 
 test('package preflight rejects private state, private keys and escaping symlinks', async t => {
@@ -53,4 +53,46 @@ test('resolved packages match registry age evidence or explicitly pinned framewo
     assert.equal(packages[pkg.location].integrity, pkg.integrity);
     assert.equal(packages[pkg.location].version, pkg.version);
   }
+});
+
+test('framework preflight verifies both installs and refuses archive, installed-file and nested-reference tampering', async t => {
+  const { verifyFramework } = require('../tools/check-archive-package.cjs');
+  const project = path.resolve(__dirname, '../..');
+  const report = await verifyFramework(project);
+  assert.equal(report.packages.length, 7, 'Four root and three web framework installations');
+  assert(report.packages.every(p => p.files > 0));
+  const parent = path.join(project,'.build');
+  await fs.mkdir(parent,{recursive:true});
+  const fixture = await fs.mkdtemp(path.join(parent,'package-framework-test-'));
+  t.after(()=>fs.rm(fixture,{recursive:true,force:true}));
+  for (const prefix of ['', 'web/']) {
+    await fs.mkdir(path.join(fixture,prefix,'node_modules/@app-patterns'),{recursive:true});
+    for (const file of ['package.json','package-lock.json']) await fs.copyFile(path.join(project,prefix,file),path.join(fixture,prefix,file));
+    const dependencies = require(path.join(project,prefix,'package.json')).dependencies;
+    for (const name of Object.keys(dependencies).filter(n=>n.startsWith('@app-patterns/'))) await fs.cp(path.join(project,prefix,'node_modules',name),path.join(fixture,prefix,'node_modules',name),{recursive:true});
+  }
+  await fs.cp(path.join(project,'vendor'),path.join(fixture,'vendor'),{recursive:true});
+  await verifyFramework(fixture);
+  const installed=path.join(fixture,'web/node_modules/@app-patterns/commands/dist/index.js');
+  const original=await fs.readFile(installed);
+  await fs.appendFile(installed,'\n// changed');
+  await assert.rejects(verifyFramework(fixture),/Installed framework contents/);
+  await fs.writeFile(installed,original);
+  const directory=path.dirname(path.dirname(installed));
+  const held=directory+'-held';
+  await fs.rename(directory,held);
+  await fs.symlink(held,directory);
+  await assert.rejects(verifyFramework(fixture),/must not be linked/);
+  await fs.unlink(directory);
+  await fs.rename(held,directory);
+  const archive=path.join(fixture,'vendor/app-patterns/app-patterns-commands-0.4.2.tgz');
+  const bytes=await fs.readFile(archive);
+  await fs.appendFile(archive,'changed');
+  await assert.rejects(verifyFramework(fixture),/Framework archive integrity/);
+  await fs.writeFile(archive,bytes);
+  const nested=path.join(fixture,'web/package.json');
+  const manifest=JSON.parse(await fs.readFile(nested,'utf8'));
+  manifest.dependencies['@app-patterns/commands']='file:vendor/app-patterns/app-patterns-commands-0.4.2.tgz';
+  await fs.writeFile(nested,JSON.stringify(manifest));
+  await assert.rejects(verifyFramework(fixture),/Framework reference/);
 });

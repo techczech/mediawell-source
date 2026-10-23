@@ -21,12 +21,18 @@
     "electron-builder": "26.17.0"
   },
   "dependencies": {
-    "@app-patterns/commands": "^0.4.2",
-    "@app-patterns/settings": "^0.4.1",
-    "@app-patterns/settings-electron": "^0.4.2",
-    "@app-patterns/settings-react": "^0.4.2"
+    "@app-patterns/commands": "file:./vendor/app-patterns/app-patterns-commands-0.4.2.tgz",
+    "@app-patterns/settings": "file:./vendor/app-patterns/app-patterns-settings-0.4.1.tgz",
+    "@app-patterns/settings-electron": "file:./vendor/app-patterns/app-patterns-settings-electron-0.4.2.tgz",
+    "@app-patterns/settings-react": "file:./vendor/app-patterns/app-patterns-settings-react-0.4.2.tgz"
   },
   "bin": {
     "mediawell": "desktop/mediawell-cli.mjs"
+  },
+  "overrides": {
+    "@app-patterns/commands": "file:./vendor/app-patterns/app-patterns-commands-0.4.2.tgz",
+    "@app-patterns/settings": "file:./vendor/app-patterns/app-patterns-settings-0.4.1.tgz",
+    "@app-patterns/settings-electron": "file:./vendor/app-patterns/app-patterns-settings-electron-0.4.2.tgz",
+    "@app-patterns/settings-react": "file:./vendor/app-patterns/app-patterns-settings-react-0.4.2.tgz"
   }
 }

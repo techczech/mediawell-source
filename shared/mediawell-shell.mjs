@@ -50,7 +50,7 @@ export const registry = defineRegistry(definitions.map(([id, label, group, key])
     if (!ctx?.available?.includes(id)) return 'This action is unavailable in the current window.';
     return null;
   },
-})), { overlayIds: ['palette', 'settings', 'cheat', 'rebind-command'] });
+})), { overlayIds: ['palette', 'settings', 'cheat', 'rebind-command'], rebindableEstateDefaults: true });
 export const menus = [
   { label: 'View', groups: ['View'] }, { label: 'Search', groups: ['Search'] },
   { label: 'Sources', groups: ['Sources'] }, { label: 'Models', groups: ['Models'] },

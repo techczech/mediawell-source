@@ -33,16 +33,47 @@ test('one registry resolves effective dispatch, menu and sheet, preserving text 
   for (const d of registry.defs) assert.equal(d.hidden, undefined);
 });
 
+test('estate holders move or unbind while defaults remain reserved and prohibited chords are refused', async () => {
+  const { registry, menus } = await shell();
+  const { buildMenuTemplate, defineRegistry } = await import('@app-patterns/commands');
+  const holders = ['palette', 'library', 'context', 'inspector', 'find', 'search', 'settings', 'cheat', 'rebind-command'];
+  for (const id of holders) {
+    assert.equal(registry.checkRebind(registry.bindingsOf({}), id, '⌘⌥9').kind, 'ok', id);
+    assert.equal(registry.checkRebind(registry.bindingsOf({}), id, '').kind, 'ok', id + ' unbind');
+    const original = registry.bindingsOf({})[id];
+    const moved = registry.bindingsOf({ [id]: '⌘⌥9' });
+    assert.equal(moved[id], '⌘⌥9');
+    assert.equal(registry.checkRebind(moved, 'refresh', original).kind, 'reserved', id + ' reserved');
+    assert.equal(registry.checkRebind(moved, id, original).kind, 'ok', id + ' return');
+  }
+  for (const chord of ['⌃⌥⇧⌘R', '⌃↑', '⌃←']) {
+    assert(!['ok', 'same'].includes(registry.checkRebind(registry.bindingsOf({}), 'refresh', chord).kind), chord);
+    const resolution = registry.resolveBindings({ refresh: chord });
+    assert(resolution.rejected.some(item => item.commandId === 'refresh'));
+  }
+  assert.equal(registry.checkRebind(registry.bindingsOf({}), 'refresh', '⌃⌘↑').kind, 'ok');
+  const legacy = registry.resolveBindings({ settings: '⌘⌥9', refresh: '⌘⌥R' });
+  assert.deepEqual(legacy.rejected, []);
+  assert.equal(legacy.bindings.settings, '⌘⌥9');
+  const template = buildMenuTemplate({ appName:'MediaWell', registry, menus, bindings:legacy.bindings, run() {}, ctx:{available:registry.defs.map(d=>d.id)} });
+  assert.deepEqual(template.map(m=>m.label || m.role), ['MediaWell','Edit','View','Search','Sources','Models','Window','Help']);
+  const fixed = defineRegistry([{id:'locked',label:'Locked custom action',key:'⌘⌥L',fixed:true}], { rebindableEstateDefaults:true });
+  assert.equal(fixed.checkRebind(fixed.bindingsOf({}), 'locked', '⌘⌥9').kind, 'fixed');
+});
+
 test('legacy preferences migrate once, retain original history, and CLI shares live settings', async () => fixture(async dir => {
   const { openMediaWellSettings } = await import('../mediawell-settings.mjs');
   const { ArchivePreferences } = require('../archive-preferences.cjs');
   const old = new ArchivePreferences(dir);
-  const legacy = { prefs: { dark: true, dimensions: 256, includeFrames: false, bindings: { refresh: 'Meta+Alt+r' } }, history: [{ key: 'dark', before: false, after: true, at: '2026-10-22T20:00:00.000Z' }] };
+  const legacy = { prefs: { dark: true, dimensions: 256, includeFrames: false, bindings: { refresh: 'Meta+Alt+r', settings: 'Meta+Alt+s', help: 'Meta+Alt+h', palette: 'Meta+Alt+p' } }, history: [{ key: 'dark', before: false, after: true, at: '2026-10-22T20:00:00.000Z' }] };
   await old.save(legacy);
   const store = await openMediaWellSettings({ support: dir, version: 'test', watch: false });
   try {
     assert.equal(store.view().settings.dark, true);
     assert.equal(store.view().keys.refresh, '⌘⌥R');
+    assert.equal(store.view().keys.settings, '⌘⌥S');
+    assert.equal(store.view().keys.cheat, '⌘⌥H');
+    assert.equal(store.view().keys.palette, '⌘⌥P');
     assert.deepEqual(await old.load(), legacy);
     const result = spawnSync(process.execPath, ['desktop/mediawell-cli.mjs', 'settings', 'set', 'dimensions', '512', '--json', '--agent', 'test-agent'], { cwd: root, env: { ...process.env, MEDIAWELL_SUPPORT: dir }, encoding: 'utf8' });
     assert.equal(result.status, 0, result.stdout + result.stderr);
@@ -111,7 +142,7 @@ test('engine settings broker authenticates separately and withholds credentials 
     assert.equal(matching.remote_token, 'synthetic-secret');
     const { promisify } = require('node:util');
     const { execFile } = require('node:child_process');
-    const python = await promisify(execFile)('python3', ['-c', "from rag_worker.desktop_config import config,public_settings; import json; assert config()['remote_token']=='synthetic-secret'; assert 'synthetic-secret' not in json.dumps(public_settings())"], {
+    const python = await promisify(execFile)(path.join(root, '.build/engine-tests/bin/python'), ['-c', "from rag_worker.desktop_config import config,public_settings; import json; assert config()['remote_token']=='synthetic-secret'; assert 'synthetic-secret' not in json.dumps(public_settings())"], {
       cwd: root, env: { PATH: process.env.PATH, PYTHONPATH: root, SESSION_SEARCH_DESKTOP: '1', SESSION_SEARCH_DATA: path.join(dir, 'data'), SESSION_SEARCH_SETTINGS_ORIGIN: broker.origin, SESSION_SEARCH_SETTINGS_TOKEN: broker.token },
     });
     assert.equal(python.stdout, '');
@@ -271,10 +302,13 @@ test('JavaScript and Python agree on worker address identity without contacting 
     ['http://127.0.0.1:8876/', 'http://127.0.0.1:8876'],
     ['http://[0:0:0:0:0:0:0:1]:80/', 'http://[::1]'],
     ['https://worker.example:8443/', 'https://worker.example:8443'],
+    ['https://faß.example/', 'https://xn--fa-hia.example'],
+    ['https://xn--fa-hia.example:443/', 'https://xn--fa-hia.example'],
+    ['https://fass.example/', 'https://fass.example'],
     ['', ''],
   ];
   for (const [input, expected] of cases) assert.equal(normaliseWorkerAddress(input), expected);
-  const result = spawnSync('python3', ['-c', 'import json,sys; from rag_worker.desktop_config import normalise_worker_address; print(json.dumps([normalise_worker_address(value) for value in json.load(sys.stdin)]))'], {
+  const result = spawnSync(path.join(root, '.build/engine-tests/bin/python'), ['-c', 'import json,sys; from rag_worker.desktop_config import normalise_worker_address; print(json.dumps([normalise_worker_address(value) for value in json.load(sys.stdin)]))'], {
     cwd: root, input: JSON.stringify(cases.map(([input]) => input)), encoding: 'utf8',
   });
   assert.equal(result.status, 0, result.stderr);

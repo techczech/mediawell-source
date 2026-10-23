@@ -2,6 +2,8 @@
 
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
+const { satisfies } = require('semver');
 
 async function inspectTree(root, current = root) {
   const files = [];
@@ -21,8 +23,60 @@ async function inspectTree(root, current = root) {
   return files;
 }
 
+// Compare installed package bytes with the release contents digest, in addition to
+// the archive/lock SHA-512. Packaging must not silently use a modified installation.
+async function verifyFramework(root) {
+  const read = async filename => JSON.parse(await fs.readFile(filename, 'utf8'));
+  const receipt = await read(path.join(root, 'vendor/app-patterns/manifest-mediawell-app-patterns.json'));
+  const ledger = await read(path.join(root, 'vendor/app-patterns/vendored.json'));
+  const report = { sourceCommit: receipt.sourceCommit, packages: [] };
+  for (const prefix of ['', 'web/']) {
+    const manifest = await read(path.join(root, prefix, 'package.json'));
+    const lock = await read(path.join(root, prefix, 'package-lock.json'));
+    const framework = Object.keys(manifest.dependencies).filter(name => name.startsWith('@app-patterns/'));
+    const locked = Object.keys(lock.packages).filter(name => name.includes('node_modules/@app-patterns/'));
+    if (locked.length !== framework.length) throw new Error('Unexpected framework package graph.');
+    for (const name of framework) {
+      const release = receipt.packages[name];
+      if (!release || release.commitDirty !== false || !/^[a-f0-9]{40}$/.test(release.commit)) throw new Error('Unverified framework source receipt.');
+      const spec = `file:${prefix ? '../' : './'}vendor/app-patterns/${release.file}`;
+      if (manifest.dependencies[name] !== spec || manifest.overrides?.[name] !== spec) throw new Error('Framework reference must use the same root vendor directory.');
+      const pkg = lock.packages[`node_modules/${name}`];
+      const archive = path.join(root, 'vendor/app-patterns', release.file);
+      const integrity = 'sha512-' + createHash('sha512').update(await fs.readFile(archive)).digest('base64');
+      if (integrity !== release.integrity || pkg?.integrity !== integrity || pkg?.version !== release.version || ledger.files[release.file]?.integrity !== integrity) throw new Error('Framework archive integrity mismatch.');
+      if (path.resolve(root, prefix, pkg.resolved?.replace(/^file:/, '') || '') !== archive || pkg.link) throw new Error('Framework lock reference must use an immutable root archive.');
+      const installed = path.join(root, prefix, 'node_modules', name);
+      if ((await fs.lstat(installed)).isSymbolicLink()) throw new Error('Installed framework contents must not be linked.');
+      const entries = [];
+      async function visit(dir, relative = '') {
+        for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+          const file = path.join(dir,entry.name), rel = relative + entry.name;
+          if (entry.isSymbolicLink()) throw new Error('Installed framework contents must not be linked.');
+          if (entry.isDirectory()) await visit(file, rel + '/');
+          else entries.push({ file: rel, data: await fs.readFile(file) });
+        }
+      }
+      await visit(installed);
+      const hash = createHash('sha256');
+      for (const entry of entries.sort((a,b)=>a.file<b.file?-1:a.file>b.file?1:0)) hash.update(entry.file + '\0' + createHash('sha256').update(entry.data).digest('hex') + '\n');
+      if ('sha256-' + hash.digest('base64') !== release.contentsDigest) throw new Error('Installed framework contents mismatch.');
+      const archived = await read(path.join(installed,'package.json'));
+      if (archived.name !== name || archived.version !== release.version) throw new Error('Installed framework identity mismatch.');
+      for (const [peer, range] of Object.entries(archived.peerDependencies || {})) {
+        const peerLock = lock.packages[`node_modules/${peer}`];
+        if (!peerLock && archived.peerDependenciesMeta?.[peer]?.optional) continue;
+        if (!peerLock || !satisfies(peerLock.version, range)) throw new Error(`Framework peer mismatch: ${name} requires ${peer} ${range}.`);
+      }
+      report.packages.push({ prefix, name, version: release.version, files: entries.length, integrity, commit: release.commit });
+    }
+  }
+  return report;
+}
+
 async function beforePack(context) {
   const root = context.packager.projectDir;
+  await verifyFramework(root);
   const resources = path.join(root, 'desktop/resources');
   const files = await inspectTree(resources);
   await inspectTree(path.join(root, 'desktop/dist'));
@@ -35,4 +89,4 @@ async function beforePack(context) {
   if (artifact.version !== require(path.join(root, 'package.json')).devDependencies.electron || !/^[a-f0-9]{64}$/.test(artifact.sha256)) throw new Error('Run the checksum-verified Electron download before packaging.');
 }
 
-module.exports = { beforePack, inspectTree };
+module.exports = { beforePack, inspectTree, verifyFramework };

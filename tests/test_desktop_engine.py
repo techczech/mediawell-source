@@ -301,6 +301,47 @@ class DesktopEngineTests(unittest.TestCase):
                     except DesktopError: pass
         ''')
 
+    def test_unicode_worker_destination_keeps_modern_idna_identity(self):
+        self.run_engine('''
+            import httpx
+            from unittest.mock import patch
+            from rag_worker.desktop_config import candidate_settings, private_json, DesktopError
+            from rag_worker.desktop_inference import remote_client
+            saved = {"inference_mode":"remote", "remote_url":"https://faß.example/", "remote_token":"synthetic-idna-token", "remote_consent":True}
+            private_json(DATA / "private-desktop-config.json", saved)
+            requests, lookups = [], []
+            def dns(host, port, **kwargs):
+                lookups.append(host)
+                return [(2, 1, 6, "", ("8.8.8.8", port))]
+            def worker(request):
+                requests.append((str(request.url), request.headers.get("Authorization")))
+                return httpx.Response(200, json={"ok":True})
+            real_client = httpx.Client
+            def client(**kwargs):
+                assert kwargs["follow_redirects"] is False and kwargs["trust_env"] is False
+                return real_client(**kwargs, transport=httpx.MockTransport(worker))
+            with patch("rag_worker.desktop_config.socket.getaddrinfo", side_effect=dns), patch("rag_worker.desktop_inference.httpx.Client", side_effect=client):
+                # Raw persisted Unicode must not send its bearer to the distinct ss hostname.
+                with remote_client(saved) as outgoing:
+                    outgoing.get("/api/worker/identity")
+                assert requests == [("https://xn--fa-hia.example/api/worker/identity", "Bearer synthetic-idna-token")], requests
+                assert lookups == ["xn--fa-hia.example"], lookups
+                for equivalent in ["https://faß.example", "https://xn--fa-hia.example:443/"]:
+                    value = candidate_settings({"remote_url":equivalent})
+                    assert value["remote_url"] == "https://xn--fa-hia.example"
+                    assert value["remote_token"] == saved["remote_token"] and value["remote_consent"] is True
+                changed = candidate_settings({"inference_mode":"local", "remote_url":"https://fass.example"})
+                assert changed["remote_token"] == "" and changed["remote_consent"] is False, changed
+                try:
+                    candidate_settings({"remote_url":"https://fass.example"})
+                    raise AssertionError("Different hostname inherited consent and credential")
+                except DesktopError: pass
+                # Reverse comparison must withhold too, not just the Unicode-to-ASCII direction.
+                private_json(DATA / "private-desktop-config.json", saved | {"remote_url":"https://fass.example"})
+                changed = candidate_settings({"inference_mode":"local", "remote_url":"https://faß.example"})
+                assert changed["remote_token"] == "" and changed["remote_consent"] is False
+        ''')
+
     def test_safe_zip_rejects_traversal_links_case_aliases_and_bombs(self):
         self.run_engine('''
             import zipfile, stat
