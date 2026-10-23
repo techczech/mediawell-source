@@ -39,6 +39,38 @@ module.exports = async ({ shared, runtime, settings, cipher, support, passed }) 
         stale(result);
       });
     }
+    await check('probe refuses a concurrent digest that makes its pin a no-op', async () => {
+      const priorDigest = 'a'.repeat(64), returnedDigest = 'b'.repeat(64);
+      await setup(priorDigest); const saved = await envelope();
+      assert.equal(values(shared.store.view()).generation_consent, false);
+      const entered = deferred(), release = deferred();
+      let pinResult;
+      shared.store.set = async function(key, value) {
+        const result = await originalSet.call(this, key, value);
+        if (key === 'ollama_digest') pinResult = result;
+        return result;
+      };
+      runtime.request = async () => { entered.resolve(); await release.promise; return reply(returnedDigest); };
+      const pending = probe(); await entered.promise;
+      let concurrentHistory;
+      try {
+        const changed = await writer.set('ollama_digest', returnedDigest);
+        assert.equal(changed.ok, true); assert.equal(changed.entries.length, 1);
+        assert.equal(changed.entries[0].from, priorDigest);
+        assert.equal(changed.entries[0].to, returnedDigest);
+        assert.equal(changed.entries[0].who.name, 'concurrent-settings-test');
+        concurrentHistory = structuredClone(writer.view().changes);
+      } finally { release.resolve(); }
+      const result = await pending;
+      assert.equal(pinResult.ok, true); assert.deepEqual(pinResult.entries, []);
+      assert.equal(values(pinResult.state).ollama_digest, returnedDigest);
+      await writer.reload();
+      assert.equal(values(writer.view()).ollama_digest, returnedDigest);
+      assert.deepEqual(writer.view().changes, concurrentHistory, 'Failed probe changed concurrent writer history');
+      stale(result);
+      assert.equal(rewrites, 0, 'Stale no-op probe rewrote credential association');
+      assert.equal(await envelope(), saved, 'Stale no-op probe replaced original credential envelope');
+    });
     await check('pin transaction rejects a second real writer after old comparison', async () => {
       await setup(); const saved = await envelope();
       runtime.request = async () => reply('a'.repeat(64));
@@ -72,8 +104,33 @@ module.exports = async ({ shared, runtime, settings, cipher, support, passed }) 
     await check('unchanged unauthenticated probes pin and repeat without a credential rewrite', async () => {
       await setup(); assert.equal((await shared.slots.remove('ollama_token')).ok, true); rewrites = 0;
       runtime.request = async () => reply('a'.repeat(64));
-      assert.equal((await probe()).ok, true); assert.equal((await probe()).ok, true);
+      assert.equal((await probe()).ok, true);
+      const pinnedHistory = structuredClone(shared.store.view().changes);
+      assert.equal((await probe()).ok, true);
       await writer.reload(); assert.equal(values(writer.view()).ollama_digest, 'a'.repeat(64)); assert.equal(rewrites, 0);
+      assert.deepEqual(writer.view().changes, pinnedHistory, 'Repeated no-op probe added history');
+    });
+    await check('consented unchanged no-op probes preserve history and credential association', async () => {
+      await setup('a'.repeat(64));
+      assert.equal((await shared.store.set('generation_consent', true)).ok, true);
+      const history = structuredClone(shared.store.view().changes), saved = await envelope();
+      runtime.request = async () => reply('a'.repeat(64));
+      assert.equal((await probe()).ok, true); assert.equal((await probe()).ok, true);
+      await writer.reload(); assert.deepEqual(writer.view().changes, history);
+      assert.equal(values(writer.view()).generation_consent, true);
+      assert.equal(values(writer.view()).ollama_digest, 'a'.repeat(64));
+      assert.equal(rewrites, 0); assert.equal(await envelope(), saved);
+    });
+    await check('canonical equivalent concurrent endpoint permits a guarded digest pin', async () => {
+      await setup(); const entered = deferred(), release = deferred();
+      runtime.request = async () => { entered.resolve(); await release.promise; return reply('a'.repeat(64)); };
+      const pending = probe(); await entered.promise;
+      try { assert.equal((await writer.set('ollama_url', 'http://127.0.0.1:11434/')).ok, true); } finally { release.resolve(); }
+      assert.equal((await pending).ok, true); await writer.reload();
+      assert.equal(values(writer.view()).ollama_url, 'http://127.0.0.1:11434');
+      assert.equal(values(writer.view()).ollama_digest, 'a'.repeat(64)); assert.equal(rewrites, 1);
+      assert(writer.view().changes.some(c => c.key === 'ollama_url' && c.to.endsWith('/') && c.who.name === 'concurrent-settings-test'));
+      assert(writer.view().changes.some(c => c.key === 'ollama_digest' && c.to === 'a'.repeat(64) && c.who.kind === 'you'));
     });
     await check('two simultaneous probes cannot overwrite each other or leak guard context', async () => {
       await setup(); const entered = [deferred(), deferred()], release = [deferred(), deferred()]; let n = 0;

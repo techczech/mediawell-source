@@ -57,9 +57,11 @@ export async function pinOllamaProbe(store, expected, digest) {
   const recipient = Object.fromEntries(probeKeys.map(key => [key, expected[key]]));
   const result = await probeWrites.run({ owner, expected: recipient }, () => store.set('ollama_digest', digest));
   if (!result.ok) return result;
-  // The accepted store does not call beforeWrite for a no-op. Its result still
-  // contains the latest state read under the lock; no pin was written in this case.
-  return sameProbeRecipient(result.state, { ...recipient, ollama_digest: digest })
+  // No-op operations skip beforeWrite, so their locked state must still match
+  // the original recipient, including its prior digest. Only a guarded mutation
+  // may replace that digest with the probe result.
+  const pinnedRecipient = result.entries.length === 0 ? recipient : { ...recipient, ollama_digest: digest };
+  return sameProbeRecipient(result.state, pinnedRecipient)
     ? result : { ok: false, code: 'rejected', error: staleProbeDetail };
 }
 
