@@ -127,7 +127,7 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
     });
   };
   function editDraft(change: () => void) { change(); setTestResult(null); setError(''); retry.current = null; }
-  function open(panel: DesktopPanel) { setPanel(panel); setError(''); setNotice(''); }
+  function open(panel: DesktopPanel) { if(panel==='inference'&&bridge?.openSettings){void bridge.openSettings('inference');return;} setPanel(panel); setError(''); setNotice(''); }
   function discardCredential() { setToken(''); setClearToken(false); retry.current = null; }
   const commands: Command[] = bridge ? [
     { id: 'desktop-archive', label: 'Manage archive and processing queue', shortcut: '', run: () => open('archive') },
@@ -143,9 +143,9 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
     { id: 'desktop-export', label: 'Export catalogue and transcripts', shortcut: '', run: exportArchive },
     { id: 'desktop-refresh', label: 'Refresh model and processing status', shortcut: '', run: () => { setError(''); void refresh(); void refreshRef.current(); } },
     { id: 'desktop-retry', label: 'Retry the last failed archive action', shortcut: '', run: () => retry.current?.() },
-    { id: 'desktop-test', label: 'Test inference worker connection', shortcut: '', run: testConnection },
+    { id: 'desktop-test', label: 'Test inference worker connection', shortcut: '', run: () => bridge?.openSettings ? void bridge.openSettings('connection') : testConnection() },
     { id: 'desktop-save-inference', label: 'Save inference settings and consent', shortcut: '', run: saveSettings },
-    { id: 'desktop-local', label: 'Choose inference on this Mac', shortcut: '', run: () => { syncSettings({ inference_mode: 'local', remote_url: '', remote_token_set: !!state?.settings.remote_token_set, remote_consent: false }); setPanel('inference'); } },
+    { id: 'desktop-local', label: 'Choose inference on this Mac', shortcut: '', run: () => { if(bridge?.frameCommand){void bridge.frameCommand('desktop-local');return;} syncSettings({ inference_mode: 'local', remote_url: '', remote_token_set: !!state?.settings.remote_token_set, remote_consent: false }); setPanel('inference'); } },
     { id: 'desktop-clear-credential', label: 'Clear saved remote credential on next save', shortcut: '', run: () => { editDraft(() => { setToken(''); setClearToken(value => !value); }); setPanel('inference'); } },
     ...state?.models.flatMap(model => [
       { id: `desktop-download-${model.id}`, label: `${model.status === 'error' ? 'Retry download' : 'Download'} · ${model.purpose}`, shortcut: '', run: () => download(model.id) },

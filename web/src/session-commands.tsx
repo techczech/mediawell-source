@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
 import * as Dialog from '@radix-ui/react-dialog';
 import { X, Command as CommandIcon, Search } from 'lucide-react';
+import { MediaWellCommandPanel } from './mediawell-command-panel';
+import { values } from '../../shared/mediawell-shell.mjs';
+import type { SettingsState } from '@app-patterns/settings';
 import type { Command } from './session-types';
 import { defaultPreferences, supportedShortcutKey, type Preferences as Prefs, type PreferenceSnapshot } from './session-preferences';
 
 export function usePreferences(){
   const bridge=window.archiveDesktop;
-  const desktopStore=!!(bridge?.loadPreferences&&bridge.savePreferences);
+  const sharedStore=!!bridge?.shellState;
+  const desktopStore=sharedStore||!!(bridge?.loadPreferences&&bridge.savePreferences);
   const [snapshot,setSnapshot]=useState<PreferenceSnapshot>(()=>{
     if(desktopStore)return defaultPreferences();
     try{return {prefs:{...defaultPreferences().prefs,...JSON.parse(localStorage.getItem('session-search-preferences')||'{}')},history:JSON.parse(localStorage.getItem('session-search-preference-history')||'[]')}}catch{return defaultPreferences()}
@@ -19,6 +23,13 @@ export function usePreferences(){
     return {prefs:{...current.prefs,[key]:value},history:[{key,before:current.prefs[key],after:value,at},...current.history].slice(0,30)};
   }
   useEffect(()=>{
+    if(sharedStore){
+      let active=true;
+      const adopt=(state:SettingsState)=>{if(!active)return;const value=values(state);setSnapshot({prefs:{dark:value.dark,dimensions:value.dimensions,includeFrames:value.includeFrames,bindings:state.keys},history:[]});setHydrated(true);loaded.current=true;};
+      const off=bridge!.onShellChanged!(adopt);
+      void bridge!.shellState!().then(adopt).catch(()=>setStorageError('Shared Settings could not be loaded. Reopen MediaWell.'));
+      return()=>{active=false;off();};
+    }
     if(!desktopStore)return;
     let active=true;
     void bridge!.loadPreferences!().then(saved=>{
@@ -35,7 +46,7 @@ export function usePreferences(){
   }
   useEffect(()=>{document.documentElement.dataset.theme=snapshot.prefs.dark?'dark':'light'},[snapshot.prefs.dark]);
   useEffect(()=>{
-    if(!hydrated)return;
+    if(!hydrated||sharedStore)return;
     if(desktopStore){void bridge!.savePreferences!(snapshot).then(()=>setStorageError('')).catch(()=>setStorageError('Preferences could not be saved. Check available disk space.'));}
     else{localStorage.setItem('session-search-preferences',JSON.stringify(snapshot.prefs));localStorage.setItem('session-search-preference-history',JSON.stringify(snapshot.history));}
   },[snapshot,hydrated,desktopStore]);
@@ -53,7 +64,12 @@ export function Modal({open,onClose,title,children,afterClose}:{open:boolean;onC
  return <Dialog.Root open={open} onOpenChange={o=>!o&&onClose()}><Dialog.Portal><Dialog.Overlay className="overlay"/><Dialog.Content className="modal" aria-describedby={undefined} onCloseAutoFocus={e=>{if(afterClose?.())e.preventDefault()}}><div className="modal-heading"><Dialog.Title>{title}</Dialog.Title><Dialog.Close className="icon-button" aria-label="Close dialog"><X size={20}/></Dialog.Close></div>{children}</Dialog.Content></Dialog.Portal></Dialog.Root>
 }
 
-export function CommandPanel({panel,setPanel,commands,preferences,settingsContent,desktop=false}:{panel:string|null;setPanel:(v:string|null)=>void;commands:Command[];preferences:ReturnType<typeof usePreferences>;settingsContent?:(filter:string)=>React.ReactNode;desktop?:boolean}){
+export function CommandPanel(props: {panel:string|null;setPanel:(v:string|null)=>void;commands:Command[];preferences:ReturnType<typeof usePreferences>;settingsContent?:(filter:string)=>React.ReactNode;desktop?:boolean;selected?:boolean;query?:string;busy?:boolean;desktopState?:unknown}){
+ if(window.archiveDesktop?.shellState)return <MediaWellCommandPanel {...props} selected={!!props.selected}/>;
+ return <LegacyCommandPanel {...props}/>;
+}
+
+function LegacyCommandPanel({panel,setPanel,commands,preferences,settingsContent,desktop=false}:{panel:string|null;setPanel:(v:string|null)=>void;commands:Command[];preferences:ReturnType<typeof usePreferences>;settingsContent?:(filter:string)=>React.ReactNode;desktop?:boolean}){
  const {prefs,change,history,storageError}=preferences;
  const [filter,setFilter]=useState('');const [rebind,setRebind]=useState<string|null>(null);const [error,setError]=useState('');
  const queued=useRef<(()=>void)|null>(null);

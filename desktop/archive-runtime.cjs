@@ -26,13 +26,14 @@ async function exists(filename) {
 }
 
 class ArchiveRuntime extends EventEmitter {
-  constructor({ resources, support, version, spawnProcess = spawn, fetchURL = fetch }) {
+  constructor({ resources, support, version, spawnProcess = spawn, fetchURL = fetch, settingsBroker = null }) {
     super();
     this.resources = path.resolve(resources);
     this.support = path.resolve(support);
     this.version = version;
     this.spawnProcess = spawnProcess;
     this.fetchURL = fetchURL;
+    this.settingsBroker = settingsBroker;
     this.children = new Set();
     this.token = randomBytes(32).toString('hex');
     this.origin = null;
@@ -171,6 +172,7 @@ class ArchiveRuntime extends EventEmitter {
     this.token = randomBytes(32).toString('hex');
     const child = this.launch(this.venvPython, ['-m', 'uvicorn', 'rag_worker.api:app', '--host', '127.0.0.1', '--port', String(port), '--no-access-log', '--log-level', 'error'], {
       SESSION_SEARCH_PORT: String(port), SESSION_SEARCH_TOKEN: this.token,
+      ...(this.settingsBroker ? { SESSION_SEARCH_SETTINGS_ORIGIN: this.settingsBroker.origin, SESSION_SEARCH_SETTINGS_TOKEN: this.settingsBroker.token } : {}),
     });
     this.engine = child;
     let failed = false;
@@ -199,10 +201,11 @@ class ArchiveRuntime extends EventEmitter {
     if (!this.closed) this.update('error', 'engine', 'The archive engine could not start.', 'Choose Retry. If this continues, prepare the runtime again.');
   }
 
-  async request(route, { timeout = 30_000 } = {}) {
+  async request(route, { timeout = 30_000, method = 'GET', body } = {}) {
     if (!this.origin || !/^\/api\//.test(route)) throw new Error('The archive engine is unavailable.');
     return this.fetchURL(`${this.origin}${route}`, {
-      headers: { Authorization: `Bearer ${this.token}`, Origin: this.origin },
+      method, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      headers: { Authorization: `Bearer ${this.token}`, Origin: this.origin, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       redirect: 'error', signal: AbortSignal.timeout(timeout),
     });
   }

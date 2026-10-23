@@ -1,0 +1,5 @@
+html, body, #root { margin: 0; width: 100%; height: 100%; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, sans-serif; }
+body { background: #f8f7f3; }
+.bsw-root { --bsw-accent: #294f43; }
+.mediawell-connection { padding: 28px; max-width: 620px; line-height: 1.55; }
+.mediawell-connection button { border: 1px solid #294f43; border-radius: 6px; background: #294f43; color: white; padding: 9px 16px; }

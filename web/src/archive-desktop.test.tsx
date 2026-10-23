@@ -71,7 +71,8 @@ localStorage.removeItem('session-search-preferences');
 localStorage.removeItem('session-search-preference-history');
 createRoot(document.getElementById('root')!).render(<App/>);
 
-const settle = () => new Promise(resolve => setTimeout(resolve, 90));
+// Wait for the same two paint frames used by focus recovery, including hidden Electron.
+const settle = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => setTimeout(resolve, 90))));
 function assert(condition: unknown, message: string): asserts condition { if (!condition) throw new Error(message); }
 const dialog = () => document.querySelector('[role="dialog"]');
 function button(name: string, scope: ParentNode = document) {

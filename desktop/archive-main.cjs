@@ -1,11 +1,11 @@
 'use strict';
 
-const { app, BrowserWindow, dialog, ipcMain, session, Menu, shell } = require('electron');
+const electron = require('electron');
+const { app, BrowserWindow, dialog, ipcMain, session, Menu, shell } = electron;
 const { randomBytes } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { ArchiveRuntime } = require('./archive-runtime.cjs');
-const { ArchivePreferences } = require('./archive-preferences.cjs');
 const { restoreArchiveRenderer } = require('./archive-renderer.cjs');
 const { mediaTarget, ArchiveMediaWindows } = require('./archive-media.cjs');
 const { bootstrapURL, exactOrigin, validateSender, chooseKind, allowNavigation, requestHeaders, modelLicenceURL } = require('./archive-security.cjs');
@@ -15,8 +15,8 @@ const bootstrapFile = path.join(__dirname, 'archive-bootstrap.html');
 const bootstrap = bootstrapURL(bootstrapFile);
 let window;
 let runtime;
-let preferences;
 let mediaWindows;
+let sharedShell;
 let closing = false;
 let canQuit = false;
 
@@ -44,8 +44,8 @@ else {
     closing = true;
     void (async () => {
       mediaWindows?.close();
-      await preferences?.flush();
       await runtime?.close();
+      await sharedShell?.close();
       canQuit = true;
       app.quit();
     })();
@@ -77,7 +77,6 @@ async function launch() {
   const support = smoke ? path.join(process.env.ARCHIVE_SEARCH_SMOKE_ROOT, 'support') : path.join(app.getPath('appData'), 'Archive Search');
   const resources = app.isPackaged ? process.resourcesPath : (process.env.ARCHIVE_SEARCH_RESOURCES || path.join(__dirname, 'resources'));
   runtime = new ArchiveRuntime({ resources, support, version: app.getVersion() });
-  preferences = new ArchivePreferences(support);
   const trustedContents = new Set();
   const browserSession = session.fromPartition(`archive-search-${process.pid}`);
   browserSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));
@@ -104,11 +103,18 @@ async function launch() {
     show: false, backgroundColor: '#f7f7f5',
     webPreferences: {
       preload: path.join(__dirname, 'archive-preload.cjs'), session: browserSession,
+      additionalArguments: [`--mediawell-app-version=${app.getVersion()}`],
       contextIsolation: true, sandbox: true, nodeIntegration: false,
       nodeIntegrationInWorker: false, nodeIntegrationInSubFrames: false,
       webSecurity: true, allowRunningInsecureContent: false, webviewTag: false,
       backgroundThrottling: false, devTools: !app.isPackaged,
     },
+  });
+  // Closing the library still quits the managed app when Settings is open.
+  window.on('close', event => { if (!closing) { event.preventDefault(); app.quit(); } });
+  sharedShell = await (await import('./mediawell-shell.mjs')).installMediaWellShell({
+    electron, mainWindow: window, runtime, support, hidden: smoke,
+    validateMain: event => validateSender(event, window?.webContents, bootstrap, runtime.origin),
   });
   trustedContents.add(window.webContents.id);
   mediaWindows = new ArchiveMediaWindows({ BrowserWindow, session: browserSession, runtime, parent: window, hidden: smoke, trustedContents });
@@ -150,8 +156,6 @@ async function launch() {
   handle('archive:retry-runtime', (...args) => { noArguments(args); void runtime.retry(); });
   handle('archive:choose-sources', chooseSources);
   handle('archive:save-export', (...args) => { noArguments(args); return saveExport(); });
-  handle('archive:load-preferences', (...args) => { noArguments(args); return preferences.load(); });
-  handle('archive:save-preferences', (snapshot, ...args) => { noArguments(args); return preferences.save(snapshot); });
   runtime.on('state', state => {
     if (closing || window.isDestroyed()) return;
     if (state.status === 'ready') void window.loadURL(runtime.origin).catch(() => restoreArchiveRenderer({ window, runtime, bootstrapFile }));
@@ -227,7 +231,7 @@ async function saveExport() {
 async function runSmoke() {
   const { smokeArchiveWindow } = require('./archive-smoke.cjs');
   try {
-    const result = await smokeArchiveWindow({ window, runtime, preferences, mediaWindows, mode: process.env.ARCHIVE_SEARCH_SMOKE_MODE || 'bootstrap', packaged: app.isPackaged });
+    const result = await smokeArchiveWindow({ window, runtime, mediaWindows, sharedShell, mode: process.env.ARCHIVE_SEARCH_SMOKE_MODE || 'bootstrap', packaged: app.isPackaged });
     finishSmoke({ ok: true, ...result });
   } catch (error) {
     finishSmoke({ ok: false, error: error.message });

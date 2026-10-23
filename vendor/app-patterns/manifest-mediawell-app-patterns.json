@@ -1,0 +1,52 @@
+{
+  "sourceCommit": "af2b78a6a90cb5a8229c474fb2978d66749437ce",
+  "packages": {
+    "@app-patterns/commands": {
+      "version": "0.3.0",
+      "file": "app-patterns-commands-0.3.0.tgz",
+      "integrity": "sha512-GoyHOuZpluDzGyITk2kRMG23NfSPmvLfOyp1lCkAg6anwyFHWpoUlj/Axi0h1SiUmrn9DsJSA5zeY5jGykB2Pg==",
+      "contentsDigest": "sha256-nBVSDB13wpRayzVKkd3sx1PVAP3BIYiRYLLlujaEPXg=",
+      "frameworkPeers": {},
+      "commit": "55b538f294fcb3291cb614a70c8773697365a3a8",
+      "commitDirty": false,
+      "packedAt": "2026-10-20T21:02:43.434Z"
+    },
+    "@app-patterns/settings": {
+      "version": "0.3.0",
+      "file": "app-patterns-settings-0.3.0.tgz",
+      "integrity": "sha512-yEGHyt5GALdZAD6qbd7LdpR4Q6T+JQVlK9Gr4AKb5Af8XVW5b8qMvSuovmH36gVbpuTJhIMshYFhZ9pMgl2zRw==",
+      "contentsDigest": "sha256-JJBlSdMI3oyhaIvh8LyOHk6UMfVAEMVWIVe9DSV1EQs=",
+      "frameworkPeers": {},
+      "commit": "55b538f294fcb3291cb614a70c8773697365a3a8",
+      "commitDirty": false,
+      "packedAt": "2026-10-20T21:02:43.475Z"
+    },
+    "@app-patterns/settings-react": {
+      "version": "0.3.0",
+      "file": "app-patterns-settings-react-0.3.0.tgz",
+      "integrity": "sha512-DS1SFAyiuzbhJYdVLW1jqNuz1sJDXH2SJ9JUPqY3bQnqgRKz8Zjbk2RZwhyq73tvyg5GSJN0DeVu6RjtxRLHaw==",
+      "contentsDigest": "sha256-YsowKAns3DErM4BqPYClwn5qvvZoCQ5rtVOfuR0+WYw=",
+      "frameworkPeers": {
+        "@app-patterns/commands": "^0.3.0",
+        "@app-patterns/settings": "^0.3.0"
+      },
+      "commit": "55b538f294fcb3291cb614a70c8773697365a3a8",
+      "commitDirty": false,
+      "packedAt": "2026-10-20T21:02:43.505Z"
+    },
+    "@app-patterns/settings-electron": {
+      "version": "0.3.0",
+      "file": "app-patterns-settings-electron-0.3.0.tgz",
+      "integrity": "sha512-1iKLF8CCFGjBR3YEwT215u5wxzTu8iQNGzH8jYE8Mg4o3HKUCbFO3O19IDIipWGeZxKtO/Y62U+sCg+CtiBcuQ==",
+      "contentsDigest": "sha256-IubNQ9yTgINMO0xCMVmgEUPN8TwtA1wAz8BgQKlFFLc=",
+      "frameworkPeers": {
+        "@app-patterns/commands": "^0.3.0",
+        "@app-patterns/settings": "^0.3.0",
+        "@app-patterns/settings-react": "^0.3.0"
+      },
+      "commit": "55b538f294fcb3291cb614a70c8773697365a3a8",
+      "commitDirty": false,
+      "packedAt": "2026-10-20T21:02:43.534Z"
+    }
+  }
+}

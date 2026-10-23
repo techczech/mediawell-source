@@ -4,18 +4,29 @@
   "version": "0.2.0",
   "private": true,
   "description": "Private recording search with a managed local runtime",
-  "author": "techczech",
+  "author": "techczech Luke\u0161",
   "main": "desktop/archive-main.cjs",
   "scripts": {
     "test": "node --test desktop/tests/*.test.cjs",
     "desktop:electron": "node desktop/tools/install-archive-electron.cjs",
-    "desktop:start": "electron .",
+    "desktop:start": "npm run desktop:build-shell && electron .",
     "desktop:smoke": "node desktop/tools/smoke-archive-desktop.cjs",
-    "desktop:package:dir": "electron-builder --config desktop/archive-builder.cjs --mac dir --arm64 --publish never",
-    "desktop:package": "electron-builder --config desktop/archive-builder.cjs --mac zip dmg --arm64 --publish never"
+    "desktop:package:dir": "npm run desktop:build-shell && electron-builder --config desktop/archive-builder.cjs --mac dir --arm64 --publish never",
+    "desktop:package": "npm run desktop:build-shell && electron-builder --config desktop/archive-builder.cjs --mac zip dmg --arm64 --publish never",
+    "desktop:build-shell": "node desktop/tools/build-mediawell-shell.mjs",
+    "desktop:test-shell": "node desktop/tools/test-mediawell-shell.cjs"
   },
   "devDependencies": {
     "electron": "44.7.2",
     "electron-builder": "26.17.0"
+  },
+  "dependencies": {
+    "@app-patterns/commands": "file:vendor/app-patterns/app-patterns-commands-0.3.0.tgz",
+    "@app-patterns/settings": "file:vendor/app-patterns/app-patterns-settings-0.3.0.tgz",
+    "@app-patterns/settings-electron": "file:vendor/app-patterns/app-patterns-settings-electron-0.3.0.tgz",
+    "@app-patterns/settings-react": "file:vendor/app-patterns/app-patterns-settings-react-0.3.0.tgz"
+  },
+  "bin": {
+    "mediawell": "desktop/mediawell-cli.mjs"
   }
 }

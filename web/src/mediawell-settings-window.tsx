@@ -1,0 +1,38 @@
+import { useEffect, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import { SettingsWindow } from '@app-patterns/settings-react';
+import '@app-patterns/settings-react/settings.css';
+import { schema, registry, menus } from '../../shared/mediawell-shell.mjs';
+import type { SettingsBridge, SettingsView, SectionRequest } from '@app-patterns/settings-electron/preload';
+import type { ImportPreview } from '@app-patterns/settings';
+import './mediawell-settings-window.css';
+declare global { interface Window { bridleSettings: SettingsBridge; mediawellConnection: { test(): Promise<{ ok: boolean; detail: string }> } } }
+function App() {
+  const bridge = window.bridleSettings;
+  const [view, setView] = useState<SettingsView | null>(null);
+  const [request, setRequest] = useState<SectionRequest | undefined>();
+  const [visit, setVisit] = useState(0);
+  const [error, setError] = useState('');
+  const [result, setResult] = useState('');
+  const [testing, setTesting] = useState(false);
+  const [seen, setSeen] = useState(0);
+  useEffect(() => {
+    const offChanged = bridge.onChanged(setView);
+    const offSection = bridge.onSection(next => { setImportSheet(null); setRequest(next); setVisit(n => n + 1); });
+    void bridge.view().then(next => { setView(next); setRequest(next.request); }).catch(() => setError('Settings could not be opened. Close and reopen this window.'));
+    return () => { offChanged(); offSection(); };
+  }, []);
+  useEffect(() => { if (request?.action === 'import') void Promise.resolve(bridge.importPick()).then(picked => {
+    if (!picked) return;
+    // The shared window owns the preview sheet; remount it with that sheet open.
+    setImportSheet({ kind: picked.preview.refused ? 'refused' : 'import', ...picked });
+    setVisit(n => n + 1);
+  }).catch(() => setError('The settings file could not be read.')); }, [request]);
+  const [importSheet, setImportSheet] = useState<{kind: 'import' | 'refused'; fileName: string; preview: ImportPreview} | null>(null);
+  if (!view) return <p role="status">{error || 'Opening MediaWell Settings…'}</p>;
+  return <>{(view.problem || error) && <p role="alert">{view.problem || error}</p>}<SettingsWindow key={visit} schema={schema} registry={registry} menus={menus} state={view.state} appInfo={view.appInfo}
+    actions={bridge} slots={view.slots} changesSeenAt={seen} onChangesSeen={setSeen} agentCommandsForShortcuts
+    initial={{ section: request?.section || 'general', ...(importSheet ? { sheet: importSheet } : {}) }}
+    customPages={[{ id: 'connection', label: 'Test inference connection', icon: 'server', render: () => <section className="mediawell-connection"><h2>Test inference connection</h2><p>Save the worker address and transfer consent in Inference, add its credential in Accounts and keys, then test the selected destination.</p><button disabled={testing} onClick={async () => { setTesting(true); try { const reply = await window.mediawellConnection.test(); setResult(reply.detail); } catch { setResult('The connection could not be tested. Reopen MediaWell and retry.'); } finally { setTesting(false); } }}>{testing ? 'Testing…' : 'Test connection'}</button><p role="status">{result}</p></section> }]} /></>;
+}
+createRoot(document.getElementById('root')!).render(<App/>);

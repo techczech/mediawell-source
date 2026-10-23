@@ -25,6 +25,8 @@ async function beforePack(context) {
   const root = context.packager.projectDir;
   const resources = path.join(root, 'desktop/resources');
   const files = await inspectTree(resources);
+  await inspectTree(path.join(root, 'desktop/dist'));
+  for (const file of ['settings.html', 'mediawell-settings-preload.cjs', 'mediawell-settings-window.js', 'mediawell-settings-window.css']) await fs.access(path.join(root, 'desktop/dist', file));
   for (const file of ['runtime/python/bin/python3', 'runtime/bin/uv', 'runtime/bin/ffmpeg', 'runtime/bin/ffprobe', 'engine/rag_worker/api.py', 'engine/web/dist/index.html', 'engine/requirements-desktop.txt']) await fs.access(path.join(resources, file));
   const runtimeFiles = files.filter(file => file.startsWith(`runtime${path.sep}`));
   if (!runtimeFiles.some(file => /licen[cs]e|copying/i.test(file))) throw new Error('Bundle the runtime licences before packaging.');

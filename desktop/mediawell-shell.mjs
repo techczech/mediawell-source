@@ -1,0 +1,120 @@
+import path from 'node:path';
+import { pathToFileURL, fileURLToPath } from 'node:url';
+import { installSettingsWith, SafeStorageSlots } from '@app-patterns/settings-electron';
+import { chordFromEvent } from '@app-patterns/commands';
+import { registry, menus, values } from '../shared/mediawell-shell.mjs';
+import { openMediaWellSettings, inferenceChangeProblem, recordCredentialMigration } from './mediawell-settings.mjs';
+import { migrateEngineCredentials, privateSlots } from './mediawell-credentials.mjs';
+import { startSettingsBroker } from './mediawell-settings-broker.mjs';
+
+export async function installMediaWellShell({ electron, mainWindow, runtime, support, hidden, validateMain }) {
+  const { app, BrowserWindow, ipcMain, session, safeStorage } = electron;
+  let host;
+  const snapshot = () => ({ ...store.view(), version: app.getVersion() });
+  let store;
+  store = await openMediaWellSettings({ support, version: app.getVersion(), onChange: () => {
+    if (!store) return;
+    host?.storeChanged();
+    if (!mainWindow.isDestroyed()) mainWindow.webContents.send('mediawell:shell-changed', snapshot());
+  } });
+  const slots = new SafeStorageSlots({ dir: path.join(support, 'keys'), root: support, cipher: safeStorage, slots: [{ id: 'remote_token', label: 'Worker credential' }] });
+  try {
+    await migrateEngineCredentials(support, slots, () => recordCredentialMigration(support, app.getVersion()));
+    await store.reload();
+  } catch (error) { await store.close(); throw error; }
+  const broker = await startSettingsBroker(store, slots);
+  runtime.settingsBroker = broker;
+  const settingsPage = path.join(path.dirname(fileURLToPath(import.meta.url)), 'dist/settings.html');
+  const settingsURL = pathToFileURL(settingsPage).href;
+  const settingsSession = session.fromPartition(`mediawell-settings-${process.pid}`);
+  settingsSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
+  settingsSession.setPermissionCheckHandler(() => false);
+  settingsSession.on('will-download', event => event.preventDefault());
+  const assetRoot = path.dirname(settingsPage) + path.sep;
+  settingsSession.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
+    let allowed = false;
+    try { allowed = details.url.startsWith('file:') && fileURLToPath(details.url).startsWith(assetRoot); } catch {}
+    callback({ cancel: !allowed });
+  });
+  let context = { selected: false, available: [] };
+  const sendCommand = id => {
+    if (id === 'settings') { host.openSettingsWindow(); return; }
+    if (id === 'export-settings') { void host.exportSettings(); return; }
+    if (id === 'import-settings') { host.startImport(); return; }
+    if (id === 'desktop-inference') { host.openSettingsWindow('inference'); return; }
+    if (id === 'desktop-test') { host.openSettingsWindow('connection'); return; }
+    if (id === 'desktop-local') { void store.set('inference_mode', 'local'); return; }
+    if (!hidden) { mainWindow.show(); mainWindow.focus(); }
+    mainWindow.webContents.send('mediawell:command', id);
+  };
+  class SettingsWindow extends BrowserWindow {
+    constructor(options) {
+      super({ ...options, webPreferences: { ...options.webPreferences, session: settingsSession, backgroundThrottling: false, webSecurity: true, allowRunningInsecureContent: false } });
+      this.webContents.on('before-input-event', (event, input) => {
+        if (input.type !== 'keyDown') return;
+        const chord = nativeChord(input);
+        const id = registry.commandForChord(registry.bindingsOf(store.view().keys), chord);
+        if (['settings', 'cheat', 'export-settings', 'import-settings', 'palette'].includes(id)) { event.preventDefault(); sendCommand(id); }
+      });
+    }
+  }
+  host = installSettingsWith({ ...electron, BrowserWindow: SettingsWindow }, {
+    app, appName: 'MediaWell', store, schema: (await import('../shared/mediawell-shell.mjs')).schema,
+    registry, menus, slots: privateSlots(slots, () => host?.slotsChanged(), () => values(store.view()).remote_url, () => inferenceChangeProblem(support)),
+    openMain: () => { if (!hidden) { mainWindow.show(); mainWindow.focus(); } }, sendCommand,
+    menuContext: () => context, appInfo: { cli: 'mediawell', icon: 'layers' }, extraSections: ['connection'],
+    window: { url: settingsURL, preload: path.join(path.dirname(settingsPage), 'mediawell-settings-preload.cjs'), showOnReady: !hidden, title: 'MediaWell Settings' },
+  });
+  mainWindow.webContents.on('did-start-loading', () => { context = { selected: false, available: [] }; host.rebuildMenu(); });
+  const handles = [];
+  function handle(channel, validate, fn) {
+    ipcMain.handle(channel, (event, ...args) => { validate(event); return fn(...args); }); handles.push(channel);
+  }
+  const noArgs = args => { if (args.length) throw new TypeError('This action takes no arguments.'); };
+  handle('mediawell:shell-state', validateMain, (...args) => { noArgs(args); return snapshot(); });
+  handle('mediawell:open-settings', validateMain, (section, ...args) => {
+    noArgs(args);
+    if (section !== undefined && !['general', 'appearance', 'search', 'inference', 'shortcuts', 'accounts', 'changes', 'about', 'connection'].includes(section)) throw new TypeError('Unknown Settings section.');
+    host.openSettingsWindow(section); return true;
+  });
+  handle('mediawell:rebind', validateMain, async (id, chord, ...args) => {
+    noArgs(args); if (typeof id !== 'string' || typeof chord !== 'string' || chord.length > 20) throw new TypeError('Invalid shortcut.');
+    return store.rebind(id, chord);
+  });
+  handle('mediawell:frame-command', validateMain, (id, ...args) => {
+    noArgs(args); if (!['export-settings', 'import-settings', 'desktop-inference', 'desktop-test', 'desktop-local'].includes(id)) throw new TypeError('Unknown desktop command.');
+    sendCommand(id);
+  });
+  handle('mediawell:command-context', validateMain, (next, ...args) => {
+    noArgs(args);
+    if (!next || typeof next.selected !== 'boolean' || !Array.isArray(next.available) || next.available.length > registry.defs.length || next.available.some(id => !registry.isCommandId(id)) || Object.keys(next).some(key => !['selected', 'available', 'disabled'].includes(key)) || (next.disabled !== undefined && (!next.disabled || typeof next.disabled !== 'object' || Array.isArray(next.disabled) || Object.keys(next.disabled).length > registry.defs.length || Object.entries(next.disabled).some(([id, reason]) => !registry.isCommandId(id) || typeof reason !== 'string' || reason.length > 200)))) throw new TypeError('Invalid command context.');
+    context = next; host.rebuildMenu();
+  });
+  handle('mediawell:test-inference', event => { if (!host.isSettingsWindowSender(event)) throw new Error('Open MediaWell Settings to test the worker.'); }, async (...args) => {
+    noArgs(args);
+    if (runtime.state.status !== 'ready') return { ok: false, detail: 'Prepare the runtime before testing inference.' };
+    try {
+      const { inference_mode, remote_url, remote_consent } = values(store.view());
+      const response = await runtime.request('/api/desktop/test-connection', { method: 'POST', body: { inference_mode, remote_url, remote_consent } });
+      if (!response.ok) throw new Error();
+      const result = await response.json();
+      // Engine messages are fixed recovery text; no credentials enter this response.
+      return { ok: result.ok === true, detail: typeof result.detail === 'string' ? result.detail : 'The worker could not be verified.' };
+    } catch { return { ok: false, detail: 'The worker could not be verified. Check its address, credential and connection.' }; }
+  });
+  // Bootstrap has no React command dispatcher. Settings must still open before
+  // the managed Python runtime is installed, including on recovery screens.
+  mainWindow.webContents.on('before-input-event', (event, input) => {
+    if (input.type === 'keyDown' && !mainWindow.webContents.getURL().startsWith('http') && nativeChord(input) === '⌘,') { event.preventDefault(); host.openSettingsWindow(); }
+  });
+  return { store, host, broker, slots, snapshot, sendCommand,
+    close: async () => {
+      host.settingsWindow()?.destroy(); host.dispose();
+      for (const channel of handles) ipcMain.removeHandler(channel);
+      await broker.close(); await store.close();
+    },
+  };
+}
+function nativeChord(input) {
+  return chordFromEvent({ code: input.code, metaKey: input.meta, ctrlKey: input.control, altKey: input.alt, shiftKey: input.shift });
+}

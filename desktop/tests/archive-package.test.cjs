@@ -17,7 +17,9 @@ test('desktop identity, Apple Silicon target and packaging inputs are explicit',
   assert.equal(config.mac.notarize, false);
   assert.equal(config.mac.minimumSystemVersion, '14.0');
   assert.ok(config.mac.target.every(target => target.arch.join() === 'arm64'));
-  assert.ok(config.files.every(file => file === 'package.json' || /^desktop\/archive-[^/]+\.(?:cjs|js|html|css)$/.test(file)));
+  const shellFiles = ['shared/mediawell-shell.mjs', 'desktop/mediawell-cli.mjs', 'desktop/mediawell-credentials.mjs', 'desktop/mediawell-settings.mjs', 'desktop/mediawell-settings-broker.mjs', 'desktop/mediawell-shell.mjs', 'desktop/dist/settings.html', 'desktop/dist/mediawell-settings-preload.cjs', 'desktop/dist/mediawell-settings-window.js', 'desktop/dist/mediawell-settings-window.css'];
+  assert.ok(config.files.every(file => file === 'package.json' || shellFiles.includes(file) || /^desktop\/archive-[^/]+\.(?:cjs|js|html|css)$/.test(file)));
+  for (const file of shellFiles) assert.ok(config.files.includes(file), 'Missing shared shell input: ' + file);
   assert.ok(config.extraResources.every(resource => resource.from.startsWith('desktop/')));
 });
 
@@ -36,13 +38,18 @@ test('package preflight rejects private state, private keys and escaping symlink
   await assert.rejects(inspectTree(root), /escapes/);
 });
 
-test('every resolved npm package release meets the seven-day minimum', async () => {
+test('resolved packages match registry age evidence or explicitly pinned framework releases', async () => {
   const evidence = require('../packaging/report-archive-dependencies.json');
   const packages = require('../../package-lock.json').packages;
   assert.equal(evidence.packages.length, Object.keys(packages).filter(name => name.startsWith('node_modules/')).length);
   for (const pkg of evidence.packages) {
     if (manifest.devDependencies[pkg.name]) assert.equal(manifest.devDependencies[pkg.name], pkg.version);
-    assert.ok(Date.parse(evidence.checkedAt) - Date.parse(pkg.published) >= 7 * 86400000);
+    if (pkg.source === 'vendored-framework') {
+      const pinned = require('../../vendor/app-patterns/manifest-mediawell-app-patterns.json').packages[pkg.name];
+      assert.equal(pkg.releaseCommit, pinned.commit);
+      assert.equal(pinned.commitDirty, false);
+      assert.equal(pkg.integrity, pinned.integrity);
+    } else assert.ok(Date.parse(evidence.checkedAt) - Date.parse(pkg.published) >= 7 * 86400000);
     assert.equal(packages[pkg.location].integrity, pkg.integrity);
     assert.equal(packages[pkg.location].version, pkg.version);
   }

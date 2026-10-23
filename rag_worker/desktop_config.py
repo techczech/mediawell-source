@@ -1,4 +1,7 @@
 """Private desktop configuration. Public projections deliberately omit credentials."""
+import contextlib
+from contextvars import ContextVar
+import threading
 import ipaddress
 import json
 import os
@@ -58,7 +61,41 @@ def read_json(path, default):
         return default
 
 
+def managed_settings():
+    """Main-process broker: a separate launch credential, no proxy or redirects."""
+    import urllib.request
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    origin = os.environ.get("SESSION_SEARCH_SETTINGS_ORIGIN", "")
+    token = os.environ.get("SESSION_SEARCH_SETTINGS_TOKEN", "")
+    try:
+        parts = urlsplit(origin)
+        if parts.scheme != "http" or parts.hostname != "127.0.0.1" or not parts.port or parts.path or not token:
+            raise ValueError()
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+        request = urllib.request.Request(origin + "/settings", headers={"Authorization": "Bearer " + token})
+        with opener.open(request, timeout=5) as response:
+            raw = response.read(16385)
+        if len(raw) > 16384:
+            raise ValueError()
+        value = json.loads(raw)
+        if set(value) != set(DEFAULTS) or value["inference_mode"] not in {"local", "remote"} or not isinstance(value["remote_consent"], bool) or not isinstance(value["remote_url"], str) or not isinstance(value["remote_token"], str):
+            raise ValueError()
+        return value
+    except Exception:
+        raise DesktopError("Shared Settings are unavailable. Reopen MediaWell before using inference.") from None
+
+
+_inference_snapshot = ContextVar("mediawell_inference_settings", default=None)
+
+
 def config():
+    snapshot = _inference_snapshot.get()
+    if snapshot is not None:
+        return dict(snapshot)
+    if os.environ.get("SESSION_SEARCH_SETTINGS_ORIGIN"):
+        return managed_settings()
     return DEFAULTS | read_json(DATA / "private-desktop-config.json", {})
 
 
@@ -108,8 +145,46 @@ def candidate_settings(payload):
 
 
 def save_settings(value):
+    if os.environ.get("SESSION_SEARCH_SETTINGS_ORIGIN"):
+        raise DesktopError("Change inference in MediaWell Settings. Credentials are kept in secure storage.")
     private_json(DATA / "private-desktop-config.json", value)
     history = read_json(DATA / "desktop-settings-history.json", [])
     history.append({"time": time.time(), "action": "inference-settings", **public_settings(value)})
     private_json(DATA / "desktop-settings-history.json", history[-100:])
     return public_settings(value)
+
+
+_activity_lock = threading.RLock()
+_activity_count = 0
+
+
+@contextlib.contextmanager
+def inference_settings():
+    """Keep one credential and destination throughout a request or processing job."""
+    if not os.environ.get("SESSION_SEARCH_SETTINGS_ORIGIN") or _inference_snapshot.get() is not None:
+        yield
+        return
+    token = _inference_snapshot.set(dict(managed_settings()))
+    try:
+        yield
+    finally:
+        _inference_snapshot.reset(token)
+
+
+@contextlib.contextmanager
+def inference_activity():
+    """Settings changes wait for outstanding searches and answers."""
+    global _activity_count
+    managed = bool(os.environ.get("SESSION_SEARCH_SETTINGS_ORIGIN"))
+    with inference_settings():
+        if managed:
+            with _activity_lock:
+                private_json(DATA / "desktop-inference-active.json", {"pid": os.getpid(), "count": _activity_count + 1})
+                _activity_count += 1
+        try:
+            yield
+        finally:
+            if managed:
+                with _activity_lock:
+                    _activity_count -= 1
+                    private_json(DATA / "desktop-inference-active.json", {"pid": os.getpid(), "count": _activity_count})

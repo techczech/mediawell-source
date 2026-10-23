@@ -1,0 +1,37 @@
+import http from 'node:http';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { values } from '../shared/mediawell-shell.mjs';
+
+export async function startSettingsBroker(store, slots) {
+  const token = randomBytes(32).toString('hex');
+  let active = Promise.resolve();
+  const server = http.createServer((request, response) => {
+    const supplied = Buffer.from(request.headers.authorization || '');
+    const expected = Buffer.from('Bearer ' + token);
+    if (request.method !== 'GET' || request.url !== '/settings' || request.headers.origin || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
+      response.writeHead(403); response.end(); return;
+    }
+    // Serialize reloads; the shared store always reads under its own file lock.
+    active = active.catch(() => {}).then(async () => {
+      try {
+        await store.reload();
+        if (store.problem()) throw new Error();
+        const { inference_mode, remote_url, remote_consent } = values(store.view());
+        const saved = await slots.get('remote_token');
+        const credential = saved ? JSON.parse(saved) : null;
+        const remote_token = credential?.url === remote_url.replace(/\/$/, '') ? credential.token : '';
+        if (remote_token && (typeof remote_token !== 'string' || remote_token.length > 4096 || /[\r\n\0]/.test(remote_token))) throw new Error();
+        response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Connection': 'close' });
+        response.end(JSON.stringify({ inference_mode, remote_url, remote_consent, remote_token }));
+      } catch {
+        response.writeHead(503); response.end();
+      }
+    });
+  });
+  server.requestTimeout = 5000;
+  server.headersTimeout = 5000;
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  return { origin: `http://127.0.0.1:${server.address().port}`, token,
+    close: async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await active.catch(() => {}); },
+  };
+}

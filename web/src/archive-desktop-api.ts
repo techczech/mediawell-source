@@ -1,3 +1,4 @@
+import type { SettingsState } from '@app-patterns/settings';
 import { api } from './session-types';
 import type { PreferenceSnapshot } from './session-preferences';
 
@@ -30,6 +31,13 @@ export type DesktopState = {
 };
 export type ArchiveDesktopBridge = {
   version: string;
+  shellState?(): Promise<SettingsState & { version: string }>;
+  openSettings?(section?: string): Promise<boolean>;
+  rebindCommand?(id: string, chord: string): Promise<{ ok: boolean; error?: string }>;
+  frameCommand?(id: string): Promise<void>;
+  commandContext?(context: { selected: boolean; available: string[] }): Promise<void>;
+  onShellChanged?(listener: (state: SettingsState) => void): () => void;
+  onCommand?(listener: (id: string) => void): () => void;
   chooseSources(kind: SourceKind): Promise<string[]>;
   saveExport(): Promise<{ saved: boolean }>;
   loadPreferences?(): Promise<PreferenceSnapshot>;

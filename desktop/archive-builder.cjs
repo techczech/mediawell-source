@@ -11,7 +11,11 @@ module.exports = {
   directories: { output: 'desktop/release', buildResources: 'desktop/packaging' },
   artifactName: 'Archive-Search-${version}-${arch}.${ext}',
   files: [
-    'package.json',
+    'package.json', 'shared/mediawell-shell.mjs',
+    'desktop/mediawell-cli.mjs', 'desktop/mediawell-credentials.mjs', 'desktop/mediawell-settings.mjs',
+    'desktop/mediawell-settings-broker.mjs', 'desktop/mediawell-shell.mjs',
+    'desktop/dist/settings.html', 'desktop/dist/mediawell-settings-preload.cjs',
+    'desktop/dist/mediawell-settings-window.js', 'desktop/dist/mediawell-settings-window.css',
     'desktop/archive-main.cjs', 'desktop/archive-preload.cjs',
     'desktop/archive-runtime.cjs', 'desktop/archive-security.cjs', 'desktop/archive-smoke.cjs',
     'desktop/archive-preferences.cjs', 'desktop/archive-renderer.cjs', 'desktop/archive-media.cjs',

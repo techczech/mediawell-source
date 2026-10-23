@@ -2,6 +2,7 @@
 
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { createHash } = require('node:crypto');
 
 async function record() {
   const root = path.resolve(__dirname, '../..');
@@ -17,6 +18,14 @@ async function record() {
     while (next < jobs.length) {
       const [location, pkg] = jobs[next++];
       const name = location.split('node_modules/').at(-1);
+      if (pkg.resolved?.startsWith('file:vendor/app-patterns/')) {
+        const release = require(path.join(root, 'vendor/app-patterns/manifest-mediawell-app-patterns.json')).packages[name];
+        const bytes = await fs.readFile(path.join(root, pkg.resolved.slice(5)));
+        const integrity = 'sha512-' + createHash('sha512').update(bytes).digest('base64');
+        if (!release || release.commitDirty || release.integrity !== integrity || pkg.integrity !== integrity || release.version !== pkg.version) throw new Error('Vendored framework integrity mismatch.');
+        output.push({ name, version: pkg.version, location, source: 'vendored-framework', releaseCommit: release.commit, integrity });
+        continue;
+      }
       if (!names.has(name)) names.set(name, (async () => {
         const response = await fetch(`https://registry.npmjs.org/${encodeURIComponent(name)}`, { signal: AbortSignal.timeout(60_000) });
         if (!response.ok) throw new Error(`Cannot verify npm release ${name} (${response.status}).`);
@@ -34,7 +43,7 @@ async function record() {
   for (const [name, version] of Object.entries(manifest.devDependencies)) {
     if (!output.some(pkg => pkg.name === name && pkg.version === version)) throw new Error(`Missing direct dependency evidence for ${name}.`);
   }
-  process.stdout.write(`Verified exact npm versions, integrity and seven-day release age for ${output.length} resolved packages.\n`);
+  process.stdout.write(`Verified integrity for ${output.length} resolved packages: ${output.filter(pkg => pkg.source !== 'vendored-framework').length} registry releases meet the seven-day age minimum; ${output.filter(pkg => pkg.source === 'vendored-framework').length} framework releases match the pinned manifest.\n`);
 }
 
 if (require.main === module) record().catch(error => { process.stderr.write(`${error.message}\n`); process.exitCode = 1; });

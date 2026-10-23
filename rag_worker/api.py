@@ -1,6 +1,7 @@
 """Loopback API with private Tailscale proxy; media served by catalogue ID."""
 from contextlib import asynccontextmanager
 import json
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import threading
@@ -149,7 +150,9 @@ def search(request: SearchRequest):
         raise HTTPException(429, "Local inference is busy. Try again shortly.")
     try:
         started = time.monotonic()
-        hits = retrieve(request.query, request.mode, request.recording_id, request.limit, request.dimensions)
+        from .desktop_config import inference_activity
+        with inference_activity() if DESKTOP else nullcontext():
+            hits = retrieve(request.query, request.mode, request.recording_id, request.limit, request.dimensions)
         return {"hits": hits, "seconds": round(time.monotonic()-started, 2), "mode": request.mode}
     except Exception:
         raise HTTPException(503, "Search is unavailable. Check the local model and try again.") from None
@@ -163,7 +166,9 @@ def ask(request: AnswerRequest):
     if not _inference_slots.acquire(blocking=False):
         raise HTTPException(429, "Local inference is busy. Try again shortly.")
     try:
-        return answer(request.query, request.mode, request.recording_id, request.limit, request.dimensions, request.include_frames)
+        from .desktop_config import inference_activity
+        with inference_activity() if DESKTOP else nullcontext():
+            return answer(request.query, request.mode, request.recording_id, request.limit, request.dimensions, request.include_frames)
     except Exception:
         detail = "The answer model could not respond. Check Models and Inference settings, then retry." if DESKTOP else "The local answer model could not respond. Check LM Studio, or use search to inspect sources."
         raise HTTPException(503, detail) from None

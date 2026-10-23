@@ -1,1 +1,28 @@
-{"name":"multiwell-rag-worker","private":true,"version":"0.1.0","type":"module","scripts":{"dev":"vite --host 127.0.0.1","build":"tsc && vite build"},"dependencies":{"react":"^19.2.0","react-dom":"^19.2.0","lucide-react":"^0.468.0","@radix-ui/react-dialog":"^1.1.0"},"devDependencies":{"vite":"^7.1.0","typescript":"^5.9.0","@types/react":"^19.2.0","@types/react-dom":"^19.2.0","@vitejs/plugin-react":"^5.0.0","tailwindcss":"^4.1.0","@tailwindcss/vite":"^4.1.0"}}
+{
+  "name": "multiwell-rag-worker",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "tsc && vite build"
+  },
+  "dependencies": {
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0",
+    "lucide-react": "^0.468.0",
+    "@radix-ui/react-dialog": "^1.1.0",
+    "@app-patterns/commands": "file:../vendor/app-patterns/app-patterns-commands-0.3.0.tgz",
+    "@app-patterns/settings": "file:../vendor/app-patterns/app-patterns-settings-0.3.0.tgz",
+    "@app-patterns/settings-react": "file:../vendor/app-patterns/app-patterns-settings-react-0.3.0.tgz"
+  },
+  "devDependencies": {
+    "vite": "^7.1.0",
+    "typescript": "^5.9.0",
+    "@types/react": "^19.2.0",
+    "@types/react-dom": "^19.2.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "tailwindcss": "^4.1.0",
+    "@tailwindcss/vite": "^4.1.0"
+  }
+}

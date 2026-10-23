@@ -1,0 +1,106 @@
+import fs from 'node:fs/promises';
+import { constants, openSync, closeSync, fstatSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { SettingsStore } from '@app-patterns/settings/node';
+import { schema, commandAdapter, legacyChord, settingsWriteRule, values } from '../shared/mediawell-shell.mjs';
+import { ArchivePreferences } from './archive-preferences.cjs';
+import { randomBytes } from 'node:crypto';
+
+export async function readPrivateJSON(filename, max = 256 * 1024) {
+  let file;
+  try {
+    file = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.size > max) throw new Error('Invalid private settings file.');
+    return JSON.parse(await file.readFile('utf8'));
+  } catch (error) { if (error.code === 'ENOENT') return null; throw new Error('Saved settings could not be read safely.'); }
+  finally { await file?.close(); }
+}
+function readGuard(filename) {
+  let fd;
+  try {
+    fd = openSync(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size > 16384) throw new Error();
+    return JSON.parse(readFileSync(fd, 'utf8'));
+  } catch (error) { if (error.code === 'ENOENT') return null; throw new Error('The current engine operation could not be checked.'); }
+  finally { if (fd !== undefined) closeSync(fd); }
+}
+export function inferenceChangeProblem(support) {
+  try {
+    const data = path.join(support, 'data');
+    if (['processing', 'importing', 'pausing'].includes(readGuard(path.join(data, 'desktop-job.json'))?.state)) return 'Wait for the current job or pause it before changing inference settings.';
+    for (const id of ['embedding', 'transcription', 'generation']) if (readGuard(path.join(data, `desktop-model-${id}.json`))?.status === 'downloading') return 'Wait for model downloads before changing inference settings.';
+    const active = readGuard(path.join(data, 'desktop-inference-active.json'));
+    if (active?.count > 0 && Number.isSafeInteger(active.pid) && active.pid > 0) {
+      try { process.kill(active.pid, 0); return 'Wait for the current search or answer before changing inference settings.'; }
+      catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
+  } catch { return 'The current engine operation could not be checked. Reopen MediaWell.'; }
+  return null;
+}
+export const settingsOptions = (support, version) => ({ dir: path.join(support, 'preferences'), app: schema.app, schema, registry: commandAdapter, appVersion: version,
+  beforeWrite: proposal => {
+    const rejection = settingsWriteRule(proposal);
+    if (rejection) return rejection;
+    const old = values(proposal.before), next = values(proposal.next);
+    if (['inference_mode', 'remote_url', 'remote_consent'].some(key => old[key] !== next[key])) {
+      const problem = inferenceChangeProblem(support);
+      if (problem) return { reject: problem };
+    }
+  },
+});
+
+export async function openMediaWellSettings({ support, version, watch = true, onChange }) {
+  const opts = settingsOptions(support, version);
+  // Only seed a missing shared file. The old file and its history remain intact.
+  // A process that races the migration uses the same create-exclusive destination.
+  await fs.mkdir(opts.dir, { recursive: true, mode: 0o700 });
+  if ((await fs.lstat(opts.dir)).isSymbolicLink()) throw new Error('The settings folder must not be a link.');
+  const filename = path.join(opts.dir, 'settings.json');
+  try {
+    await fs.lstat(filename);
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    const old = new ArchivePreferences(support);
+    const legacy = await readPrivateJSON(old.filename);
+    const engine = await readPrivateJSON(path.join(support, 'data/private-desktop-config.json'));
+    if (legacy || engine) {
+      const { loadState } = await import('@app-patterns/settings');
+      const { randomUUID } = await import('node:crypto');
+      const prefs = legacy ? (await old.load()).prefs : {};
+      const settings = { ...prefs }; delete settings.bindings;
+      for (const key of ['inference_mode', 'remote_url', 'remote_consent']) if (engine && Object.hasOwn(engine, key)) settings[key] = engine[key];
+      const keys = Object.fromEntries(Object.entries(prefs.bindings || {}).map(([id, chord]) => [id === 'help' ? 'cheat' : id, legacyChord(chord)]));
+      const loaded = loadState({ legacy: true }, { schema, appVersion: version, commands: commandAdapter, now: Date.now, newId: randomUUID, migrate: () => ({ settings, keys }) });
+      if (legacy) {
+        const history = (await old.load()).history.filter(entry => entry.key !== 'bindings').map(entry => ({
+          id: randomUUID(), at: Date.parse(entry.at), key: entry.key, from: entry.before, to: entry.after,
+          who: { kind: 'you' }, fromOrigin: 'local', toOrigin: 'local',
+        }));
+        loaded.state.changes = [...loaded.state.changes, ...history].slice(0, 300);
+      }
+      const reject = settingsWriteRule({ before: { settings: {}, keys: {}, changes: [] }, next: loaded.state });
+      if (reject) throw new Error(reject.reject);
+      const temporary = path.join(opts.dir, `.mediawell-migration-${randomBytes(12).toString('hex')}.tmp`);
+      try {
+        const file = await fs.open(temporary, 'wx', 0o600);
+        try { await file.writeFile(JSON.stringify(loaded.state)); await file.sync(); } finally { await file.close(); }
+        try { await fs.link(temporary, filename); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+      } finally { await fs.rm(temporary, { force: true }); }
+    }
+  }
+  const store = new SettingsStore({ ...opts, watch, onChange });
+  await store.ready;
+  if (store.problem()) { await store.close(); throw new Error(store.problem().error); }
+  return store;
+}
+
+export async function recordCredentialMigration(support, version) {
+  const store = new SettingsStore({ ...settingsOptions(support, version), watch: false, who: { kind: 'app-update', version } });
+  try {
+    await store.ready;
+    const result = await store.recordSecret('remote_token', 'missing', 'connected');
+    if (!result.ok) throw new Error('The credential migration history could not be saved. Original settings were preserved.');
+  } finally { await store.close(); }
+}

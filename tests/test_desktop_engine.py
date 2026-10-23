@@ -425,5 +425,51 @@ class DesktopEngineTests(unittest.TestCase):
         ''')
 
 
+    def test_managed_settings_fail_closed_and_never_write_worker_credentials(self):
+        self.run_engine('''
+            import json, os
+            from unittest.mock import patch
+            from rag_worker.desktop_config import config, public_settings, save_settings, DesktopError
+            os.environ["SESSION_SEARCH_SETTINGS_ORIGIN"]="http://127.0.0.1:19877"
+            os.environ["SESSION_SEARCH_SETTINGS_TOKEN"]="synthetic-host-token"
+            with patch("rag_worker.desktop_config.managed_settings", return_value={"inference_mode":"remote", "remote_url":"https://worker.example", "remote_consent":True,"remote_token":"synthetic-worker-secret"}):
+                assert config()["remote_token"]=="synthetic-worker-secret"
+                assert "synthetic-worker-secret" not in json.dumps(public_settings())
+                try: save_settings(config()); raise AssertionError("Managed settings wrote credentials")
+                except DesktopError: pass
+            assert not (DATA / "private-desktop-config.json").exists()
+            with patch("rag_worker.desktop_config.managed_settings", side_effect=DesktopError("Settings unavailable")):
+                try: config(); raise AssertionError("Broker failure silently fell back")
+                except DesktopError: pass
+        ''')
+
+
+    def test_managed_inference_pins_one_destination_and_clears_busy_markers(self):
+        self.run_engine('''
+            import json, os
+            from unittest.mock import patch
+            from rag_worker.desktop_config import config, inference_activity
+            os.environ["SESSION_SEARCH_SETTINGS_ORIGIN"]="http://127.0.0.1:19877"
+            first={"inference_mode":"remote","remote_url":"https://first.example","remote_consent":True,"remote_token":"synthetic-first"}
+            second=first | {"remote_url":"https://second.example","remote_token":"synthetic-second"}
+            marker=DATA / "desktop-inference-active.json"
+            with patch("rag_worker.desktop_config.managed_settings", return_value=first) as broker:
+                with inference_activity():
+                    assert json.loads(marker.read_text())["count"]==1
+                    broker.return_value=second
+                    assert config()["remote_url"]==first["remote_url"], "Destination changed mid-operation"
+                    with inference_activity():
+                        assert json.loads(marker.read_text())["count"]==2
+                        assert config()["remote_token"]==first["remote_token"]
+                    assert json.loads(marker.read_text())["count"]==1
+                assert json.loads(marker.read_text())["count"]==0
+                assert config()["remote_url"]==second["remote_url"]
+                try:
+                    with inference_activity(): raise RuntimeError("synthetic failure")
+                except RuntimeError: pass
+                assert json.loads(marker.read_text())["count"]==0
+        ''')
+
+
 if __name__ == "__main__":
     unittest.main()

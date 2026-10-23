@@ -221,7 +221,9 @@ def main():
                 request.unlink(missing_ok=True)
                 import_sources(paths, update, cancelled)
             else:
-                run_processing(cancelled, update)
+                from .desktop_config import inference_settings
+                with inference_settings():
+                    run_processing(cancelled, update)
     except Exception:
         update(state="paused" if cancelled() else "error", phase="", error="Archive job stopped. Check sources, models and free space, then retry.")
 
