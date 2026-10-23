@@ -24,6 +24,8 @@ const passed = [];
 app.whenReady().then(async () => {
   app.dock?.hide();
   let statusReads = 0;
+  let mixedLibrary = false;
+  const still = {id:"synthetic-still",recording_id:"synthetic-still",title:"Synthetic still",media_kind:"image",duration:null,start:null,end:null,width:1,height:1,mime_type:"image/png",has_audio:false,has_video:false,source_available:true,status:"pending",passages:0,text:"",transcript_source:null,media_url:"/api/media/synthetic-still",image_url:"/api/images/synthetic-still",frame_url:"/api/images/synthetic-still"};
   const fixture = { version: app.getVersion(), models: ['embedding', 'transcription', 'generation'].map(id => ({ id, name: id, purpose: id, status: 'ready', size_bytes: 1 })), settings: { inference_mode: 'local', remote_url: '', remote_token_set: false, remote_consent: false }, job: { state: 'idle', completed: 0, queued: 0 }, history: [] };
   server = http.createServer(async (req, res) => {
     try {
@@ -31,7 +33,17 @@ app.whenReady().then(async () => {
         res.setHeader('Content-Type', 'application/json');
         if (req.url === '/api/desktop/state') return res.end(JSON.stringify(fixture));
         if (req.url === '/api/status') { statusReads++; return res.end(JSON.stringify({ recordings: 0, indexed: 0, progress: { state: 'idle' } })); }
-        if (req.url === '/api/recordings') return res.end('[]');
+        if (req.url === '/api/recordings') return res.end(JSON.stringify(mixedLibrary ? [still] : []));
+        if (req.url === '/api/recordings/synthetic-still/passages') return res.end('[]');
+        if (req.url === '/api/recordings/synthetic-still/source') {
+          assert.equal(req.headers.authorization,'Bearer synthetic-engine-token');
+          return res.end(JSON.stringify(still));
+        }
+        if (req.url === '/api/images/synthetic-still') {
+          assert.equal(req.headers.authorization,'Bearer synthetic-engine-token');
+          res.setHeader('Content-Type','image/png');
+          return res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg==','base64'));
+        }
         res.statusCode = 404; return res.end('{}');
       }
       if (req.url.startsWith('/browser-fixture')) {
@@ -40,7 +52,8 @@ app.whenReady().then(async () => {
         res.setHeader('Content-Type', filename.endsWith('.js') ? 'text/javascript' : filename.endsWith('.css') ? 'text/css' : 'text/html');
         return res.end(await fs.readFile(path.join(state, filename)));
       }
-      const relative = req.url === '/' ? 'index.html' : req.url.slice(1);
+      const pathname = req.url.split('?')[0];
+      const relative = pathname === '/' ? 'index.html' : pathname.slice(1);
       const filename = path.resolve(root, 'web/dist', relative);
       if (!filename.startsWith(path.join(root, 'web/dist/'))) throw new Error();
       res.setHeader('Content-Type', filename.endsWith('.js') ? 'text/javascript' : filename.endsWith('.css') ? 'text/css' : 'text/html');
@@ -133,6 +146,23 @@ app.whenReady().then(async () => {
   assert.equal(await player.webContents.executeJavaScript('typeof window.bridleSettings+":"+typeof window.archiveDesktop'), 'undefined:undefined');
   assert.equal(player.isVisible(), false);
   passed.push('source player has neither Settings nor main-window preload');
+  const imagePlayer = await media.open('synthetic-still');
+  await waitFor(()=>imagePlayer.webContents.executeJavaScript('!document.querySelector("img").hidden && document.querySelector("img").naturalWidth === 1'));
+  assert.equal(await imagePlayer.webContents.executeJavaScript('document.querySelector("video").hidden'),true);
+  assert.equal(await imagePlayer.webContents.executeJavaScript('document.title'),'MediaWell — Original image');
+  assert.equal(await imagePlayer.webContents.executeJavaScript('typeof window.bridleSettings+":"+typeof window.archiveDesktop'),'undefined:undefined');
+  assert.equal(imagePlayer.isVisible(),false);
+  assert.equal(imagePlayer.webContents.getBackgroundThrottling(),false);
+  mixedLibrary = true;
+  await js('location.reload()');
+  await waitFor(()=>js(`!!document.querySelector('.recording-row[title="Synthetic still"]')`));
+  await js(`document.querySelector('.recording-row[title="Synthetic still"]').click()`);
+  await waitFor(()=>js('document.querySelector(".source-panel img")?.naturalWidth === 1'));
+  assert.equal(await js('!!document.querySelector(".source-panel video")'),false);
+  assert.equal(await js('document.querySelector(".source-panel").textContent.includes("00:00")'),false);
+  await waitFor(()=>!Menu.getApplicationMenu().items.flatMap(menu=>menu.submenu?.items||[]).find(item=>item.label==='Play selected passage').enabled);
+  mixedLibrary = false;
+  passed.push('authenticated pending-image inspection works in the main window and a hidden unprivileged source window without playback time');
   // Restore the Settings route for a renderer crash/recovery assertion.
   await settings.loadURL(settings.webContents.getURL().split('#')[0]);
   await js('location.reload()');

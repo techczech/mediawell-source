@@ -29,6 +29,7 @@ window.fetch = (async (input, options) => {
   calls.push({ path, body });
   const response = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
   if (failNext === path) { failNext = ''; return response({ detail: 'Synthetic failure. Retry this action.' }, 503); }
+  if (path.startsWith('status?')) return response({coverage:{total:recordings.length,searchable:0,omitted:recordings.length,pending:recordings.length,failed:0,ineligible:0}});
   if (path === 'status') return response({ recordings: recordings.length, indexed: 0, duration: 0, indexed_duration: 0, errors: 0, passages: 0, visual_passages: 0, silent_recordings: 0, progress: { state: 'idle' } });
   if (path === 'recordings') return response(recordings);
   if (path === 'ask') {
@@ -41,10 +42,16 @@ window.fetch = (async (input, options) => {
     model.status = path.endsWith('cancel') ? 'absent' : 'downloading';
     return response(fixture);
   }
+  if (path === 'desktop/import/cancel') return response({cancelled:true});
+  if (path === 'desktop/import/preview') return response({ confirmation_id: 'synthetic-confirmation', imported: 1, duplicate: 1, repaired: 0, rejected: 1, errors: [{name:'damaged.zip',reason:'Unsupported ZIP.'}], items: [{ id:'still',name:'still.png',media_kind:'image',width:17,height:11,duration:null,size_bytes:80,action:'import' }] });
+  if (path === 'recordings/still/passages') return response([]);
+  if (path === 'recordings/still/source') return response({ id:'still',recording_id:'still',title:'Synthetic still',media_kind:'image',duration:null,start:null,end:null,text:'',has_frame:true,width:17,height:11,mime_type:'image/png',media_url:'/api/media/still',frame_url:'/api/media/still',transcript_source:null });
+  if (path === 'search') return response({hits:[],seconds:0.01,coverage:{total:1,searchable:0,omitted:1,pending:1,failed:0,ineligible:0,mode:body.mode,media_kind:body.media_kind}});
   if (path === 'desktop/import') {
+    assert(body.confirmation_id === 'synthetic-confirmation' && !body.paths, 'Import skipped its confirmation capability');
     fixture.import_report = { imported: 1, duplicate: 1, rejected: 1, errors: [{ name: 'damaged.zip', reason: 'Unsupported ZIP. Select a standard ZIP or recording file.' }] };
     fixture.job = { state: 'idle', completed: 0, queued: 1, import_report: fixture.import_report };
-    recordings = [{ id: 'synthetic-recording', title: 'Synthetic recording', duration: 10, status: 'pending', passages: 0, transcript_source: null, has_audio: true }];
+    recordings = [{ id: 'synthetic-recording', title: 'Synthetic recording', media_kind:'video',width:null,height:null,mime_type:'video/mp4',size_bytes:100,has_video:true,source_available:true,duration: 10, status: 'pending', passages: 0, transcript_source: null, has_audio: true }];
     return response(fixture);
   }
   if (path === 'desktop/process') {
@@ -122,9 +129,18 @@ async function runKeyboardTests() {
   fixture.models[0].status = 'ready';
   await paletteCommand('Refresh model and processing status');
   await paletteCommand('Manage archive and processing queue');
+  for (const label of ['Add files','Add folder','Import ZIP']) {
+    const before=calls.filter(call=>call.path==='desktop/import').length;
+    button(label).click(); await settle();
+    assert(dialog()?.textContent?.includes('Review media import'), 'Import preview was not shown');
+    assert(calls.filter(call=>call.path==='desktop/import').length===before, 'Selection wrote the catalogue before confirmation');
+    assert(dialog()?.textContent?.includes('17 × 11'), 'Preview omitted true image dimensions');
+    button('Add to library').click(); await settle();
+  }
   button('Add files').click(); await settle();
-  button('Add folder').click(); await settle();
-  button('Import ZIP').click(); await settle();
+  const beforeCancel=calls.filter(call=>call.path==='desktop/import').length;
+  button('Cancel import').click(); await settle();
+  assert(calls.filter(call=>call.path==='desktop/import').length===beforeCancel, 'Cancel submitted an import');
   assert(['files', 'folder', 'archive'].every(kind => native.includes(kind)), 'Native source kinds differ from preload contract');
   assert(dialog()?.textContent?.includes('1 imported · 1 duplicate · 1 rejected'), 'Import report missing aggregate counts');
   assert(dialog()?.textContent?.includes('damaged.zip'), 'Rejected source missing from aggregate report');
@@ -137,6 +153,21 @@ async function runKeyboardTests() {
   fixture.job.state = 'idle';
   await paletteCommand('Refresh model and processing status');
   passed.push('Native files/folder/ZIP import, report, processing start/pause/resume and export');
+  recordings.push({id:'still',title:'Synthetic still',media_kind:'image',width:17,height:11,mime_type:'image/png',size_bytes:80,has_video:false,source_available:true,duration:null,status:'pending',passages:0,transcript_source:null,has_audio:false});
+  await key('Escape');
+  await paletteCommand('Refresh archive coverage');
+  document.querySelector<HTMLButtonElement>('.recording-row[title="Synthetic still"]')!.click(); await settle();
+  assert(!!document.querySelector('.source-panel img[alt="Synthetic still"]'), 'Pending image could not be inspected before indexing');
+  assert(!document.querySelector('.source-panel video'), 'Still image received a player');
+  assert(!document.querySelector('.source-panel')?.textContent?.includes('00:00'), 'Still image received a fabricated time');
+  assert(document.querySelector('.source-panel')?.textContent?.includes('17 × 11'), 'Image inspection omitted dimensions');
+  const mediaFilter=document.querySelector<HTMLSelectElement>('[aria-label="Media type"]')!;
+  mediaFilter.value='image'; mediaFilter.dispatchEvent(new Event('change',{bubbles:true})); await settle();
+  await setInput(document.querySelector<HTMLInputElement>('[aria-label="Search question"]')!, 'Synthetic image');
+  button('Search').click(); await settle();
+  assert(calls.some(call=>call.path==='search' && call.body.media_kind==='image'), 'Selected media scope did not reach typed search');
+  assert(document.querySelector('.search-coverage')?.textContent?.includes('1 omitted'), 'Search omitted count was hidden');
+  passed.push('Import confirmation and cancellation, pending image inspection without time, media scope and omitted coverage');
   await paletteCommand('Configure local or remote inference');
   const select = dialog()!.querySelector<HTMLSelectElement>('select')!;
   select.value = 'remote'; select.dispatchEvent(new Event('change', { bubbles: true })); await settle();

@@ -21,7 +21,7 @@ export function MediaWellCommandPanel({ panel, setPanel, commands, preferences, 
   handlers.set('rebind-command', () => { if (rows[highlight]) setRebind(rows[highlight].def.id); });
   const context = makeCommandContext({ selected, available: [...handlers.keys()].filter(id => registry.isCommandId(id)), query, busy, desktop: desktopState });
   const owns = ['commands', 'help', 'context', 'find'].includes(panel || '');
-  const rows = registry.paletteList(context, filter).filter(row => panel !== 'context' || ['play', 'copy'].includes(row.def.id));
+  const rows = registry.paletteList(context, filter).filter(row => panel !== 'context' || ['play', 'inspect', 'copy'].includes(row.def.id));
   function run(id: string) {
     if (registry.paletteList(context).find(row => row.def.id === id)?.reason) return;
     const handler = handlers.get(id);

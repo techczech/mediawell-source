@@ -15,7 +15,7 @@ from .storage import DATA, DESKTOP, database, initialise, progress
 
 JOB = "desktop-job.json"
 IDLE = {"state": "idle", "phase": "", "completed": 0, "queued": 0}
-PENDING_PREDICATE = "status!='indexed' OR index_version!=3 OR (has_video=1 AND visual_complete=0)"
+PENDING_PREDICATE = "status!='indexed' OR index_version!=3 OR ((has_video=1 OR media_kind='image') AND visual_complete=0)"
 
 
 class JobManager:
@@ -86,7 +86,7 @@ class JobManager:
                 if config()["inference_mode"] == "local":
                     # Generation is optional for indexing.
                     with database() as db:
-                        has_audio = db.execute("SELECT 1 FROM recordings WHERE has_audio=1 LIMIT 1").fetchone()
+                        has_audio = db.execute(f"SELECT 1 FROM recordings WHERE has_audio=1 AND ({PENDING_PREDICATE}) LIMIT 1").fetchone()
                     require_models(["embedding"] + (["transcription"] if has_audio else []))
                 else:
                     from .desktop_inference import destination, test_connection
@@ -97,7 +97,7 @@ class JobManager:
                 raise DesktopError("Choose a model from the catalogue.")
             args = [sys.executable, "-m", "rag_worker.desktop_jobs", operation]
             if operation == "import":
-                private_json(DATA / "desktop-import-request.json", {"paths": payload})
+                private_json(DATA / "desktop-import-request.json", payload if isinstance(payload, dict) else {"paths": payload})
             if operation == "download":
                 self.model = payload
                 private_json(DATA / f"desktop-model-{payload}.json", {"status": "downloading", "downloaded_bytes": 0})
@@ -162,7 +162,7 @@ def run_processing(cancelled, update):
                 current_sha = hashlib.file_digest(stream, "sha256").hexdigest()
             if current_sha != recording["sha256"]:
                 raise DesktopError("Source changed since import. Add the changed recording again before processing.")
-            transcript = transcribe(recording, [])
+            transcript = None if recording["media_kind"] == "image" else transcribe(recording, [])
             update(state="processing", phase="embeddings", completed=done, queued=len(rows))
             index_recording(recording, transcript)
             with database() as db:
@@ -217,9 +217,10 @@ def main():
             if args.operation == "import":
                 from .desktop_import import import_sources
                 request = DATA / "desktop-import-request.json"
-                paths = read_json(request, {"paths": []})["paths"]
+                plan = read_json(request, {"paths": []})
+                paths = plan["paths"]
                 request.unlink(missing_ok=True)
-                import_sources(paths, update, cancelled)
+                import_sources(paths, update, cancelled, expected=plan.get("expected"))
             else:
                 from .desktop_config import inference_settings
                 with inference_settings():

@@ -11,8 +11,9 @@ import zipfile
 from .desktop_config import DesktopError, private_json, read_json
 from .ingestion import probe
 from .storage import DATA, database, initialise
+from .media_sources import IMAGE_SUFFIXES, MAX_IMAGE_BYTES, image_info, source_matches
 
-MEDIA = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac"}
+MEDIA = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi", ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".aac"} | IMAGE_SUFFIXES
 MAX_FILES = 10000
 MAX_ZIP_BYTES = 100 * 1024**3
 MAX_MEMBER_BYTES = 32 * 1024**3
@@ -114,16 +115,18 @@ def extract_standard_zip(source, cancelled=lambda: False):
         raise
 
 
-def import_sources(paths, update=lambda **_: None, cancelled=lambda: False):
+def import_sources(paths, update=lambda **_: None, cancelled=lambda: False, *, preview=False, expected=None):
     initialise()
     try:
-        return _import_sources(paths, update, cancelled)
+        return _import_sources(paths, update, cancelled, preview, expected)
     finally:
         cleanup_extractions()
 
 
-def _import_sources(paths, update, cancelled):
-    report = {"imported": 0, "duplicate": 0, "rejected": 0, "errors": []}
+def _import_sources(paths, update, cancelled, preview, expected):
+    report = {"imported": 0, "duplicate": 0, "repaired": 0, "rejected": 0, "errors": [], "items": []}
+    prepared = []
+    seen = set()
     candidates = []
 
     def reject(path, reason):
@@ -161,11 +164,13 @@ def _import_sources(paths, update, cancelled):
         if cancelled():
             break
         update(state="importing", phase="hashing", completed=n, queued=len(candidates), import_report=report)
-        if path.suffix.lower() not in MEDIA or path.is_symlink():
-            reject(path, "Unsupported source. Select a video or audio recording.")
+        if path.suffix.lower() not in MEDIA or path.is_symlink() or not path.is_file():
+            reject(path, "Unsupported source. Select audio, video or a raster image.")
             continue
         try:
             before = path.stat()
+            if path.suffix.lower() in IMAGE_SUFFIXES and before.st_size > MAX_IMAGE_BYTES:
+                raise ValueError()
             digest = hashlib.sha256()
             with path.open("rb") as stream:
                 while block := stream.read(4 * 1024 * 1024):
@@ -173,28 +178,54 @@ def _import_sources(paths, update, cancelled):
                         raise InterruptedError()
                     digest.update(block)
             sha = digest.hexdigest()
-            with database() as db:
-                exists = db.execute("SELECT id,path FROM recordings WHERE sha256=?", (sha,)).fetchone()
-            if exists:
-                # Reselecting a moved source repairs its catalogue location without reindexing.
-                if not Path(exists["path"]).is_file():
-                    with database() as db:
-                        db.execute("UPDATE recordings SET path=?,error=NULL WHERE id=?", (str(path.resolve()), exists["id"]))
-                report["duplicate"] += 1
-                continue
             update(state="importing", phase="validating", completed=n, queued=len(candidates), import_report=report)
-            duration, video, audio = probe(path)
+            if path.suffix.lower() in IMAGE_SUFFIXES:
+                info = image_info(path)
+            else:
+                duration, video, audio = probe(path)
+                if not (video or audio):
+                    raise ValueError()
+                import mimetypes
+                info = dict(duration=duration, has_video=video, has_audio=audio,
+                            media_kind="video" if video else "audio", width=None, height=None,
+                            mime_type=mimetypes.guess_type(path)[0] or "application/octet-stream",
+                            size_bytes=before.st_size)
             after = path.stat()
-            if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or not (video or audio):
+            if (before.st_size, before.st_mtime_ns, before.st_ino) != (after.st_size, after.st_mtime_ns, after.st_ino):
                 raise ValueError()
             with database() as db:
-                db.execute("INSERT INTO recordings(id,title,path,sha256,duration,has_video,source_name,has_audio) VALUES(?,?,?,?,?,?,?,?)",
-                           (sha[:32], path.stem, str(path.resolve()), sha, duration, video, path.name, audio))
-            report["imported"] += 1
+                exists = db.execute("SELECT id,path FROM recordings WHERE sha256=?", (sha,)).fetchone()
+            duplicate = bool(exists) or sha in seen
+            repair = (bool(exists) and sha not in seen and exists["path"] != str(path.resolve())
+                      and not source_matches(exists["path"], sha))
+            item = dict(id=exists["id"] if exists else sha[:32], sha256=sha, name=path.name,
+                        action="repair" if repair else "duplicate" if duplicate else "import", **info)
+            report["items"].append(item)
+            prepared.append((path.resolve(), item))
+            seen.add(sha)
+            report["duplicate" if duplicate else "imported"] += 1
+            report["repaired"] += int(repair)
         except InterruptedError:
             break
         except Exception:
-            reject(path, "Recording could not be read or decoded. Check the source and retry.")
+            reject(path, "Source could not be read or decoded. Check the source and retry.")
+    if expected is not None and (report["items"] != expected["items"] or report["errors"] != expected["errors"]):
+        raise DesktopError("Sources or catalogue changed after confirmation. Review the import again.")
+    if not preview and not cancelled():
+        # Validate the complete plan before writing any catalogue rows. No inference
+        # starts here; each imported source remains pending until Process is chosen.
+        with database() as db:
+            for path, item in prepared:
+                if item["action"] == "repair":
+                    db.execute("UPDATE recordings SET path=?,error=NULL WHERE id=?", (str(path), item["id"]))
+                elif item["action"] == "import":
+                    db.execute("""INSERT INTO recordings
+                        (id,title,path,sha256,duration,has_video,source_name,has_audio,media_kind,width,height,mime_type,size_bytes)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (item["id"], path.stem, str(path), item["sha256"], item["duration"], item["has_video"],
+                         path.name, item["has_audio"], item["media_kind"], item["width"], item["height"], item["mime_type"], item["size_bytes"]))
+    elif not preview:
+        report["imported"] = report["duplicate"] = report["repaired"] = 0
     update(state="paused" if cancelled() else "idle", phase="import", completed=sum(report[k] for k in ("imported", "duplicate", "rejected")),
            queued=len(candidates), import_report=report)
     return report

@@ -206,7 +206,9 @@ class DesktopEngineTests(unittest.TestCase):
                 audio.writeframes(b"\\x00\\x00" * 16000)
             original = source.read_bytes()
             with TestClient(app, base_url="http://127.0.0.1:19876", headers={"Authorization":"Bearer synthetic-launch-token"}) as client:
-                response = client.post("/api/desktop/import", json={"paths": [str(source), str(source)]})
+                preview = client.post("/api/desktop/import/preview", json={"paths": [str(source), str(source)]})
+                assert preview.status_code == 200, preview.text
+                response = client.post("/api/desktop/import", json={"confirmation_id": preview.json()["confirmation_id"]})
                 assert response.status_code == 200, response.text
                 assert manager.process is not None
                 for _ in range(100):

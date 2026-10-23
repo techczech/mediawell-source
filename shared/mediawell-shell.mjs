@@ -15,13 +15,16 @@ const definitions = [
   ['ask', 'Answer from sources', 'Search', ''],
   ['clear', 'Clear recording filter', 'Search', ''],
   ['play', 'Play selected passage', 'Sources', ''],
+  ['inspect', 'Inspect selected source', 'Sources', ''],
   ['copy', 'Copy source reference', 'Sources', ''],
   ['refresh', 'Refresh archive coverage', 'Sources', ''],
   ['desktop-archive', 'Manage archive and processing queue', 'Sources', ''],
   ['desktop-models', 'Manage models on this Mac', 'Models', ''],
   ['desktop-inference', 'Configure local or remote inference', 'Models', ''],
-  ['desktop-import-files', 'Import recording files', 'Sources', ''],
-  ['desktop-import-folder', 'Import a recordings folder', 'Sources', ''],
+  ['desktop-import-confirm', 'Add reviewed media to library', 'Sources', ''],
+  ['desktop-import-cancel', 'Cancel reviewed media import', 'Sources', ''],
+  ['desktop-import-files', 'Import media files', 'Sources', ''],
+  ['desktop-import-folder', 'Import a media folder', 'Sources', ''],
   ['desktop-import-zip', 'Import a standard ZIP archive', 'Sources', ''],
   ['desktop-process-start', 'Start processing queued recordings', 'Sources', ''],
   ['desktop-process-pause', 'Pause processing after the current recording', 'Sources', ''],
@@ -42,7 +45,7 @@ export const registry = defineRegistry(definitions.map(([id, label, group, key])
   id, label, group, key, icon: 'command', typing: true,
   ...(key ? { fixed: true } : {}),
   available: ctx => {
-    if (['play', 'copy', 'context'].includes(id) && !ctx?.selected) return 'Choose a source passage first.';
+    if (['play', 'inspect', 'copy', 'context'].includes(id) && !ctx?.selected) return 'Choose a source passage first.';
     if (ctx?.disabled?.[id]) return ctx.disabled[id];
     if (!ctx?.available?.includes(id)) return 'This action is unavailable in the current window.';
     return null;
@@ -91,7 +94,7 @@ export function legacyChord(text) {
 }
 // Content operations keep the imported engine's typed API. Later builders extend
 // this inventory alongside the registry, never by inventing a second key table.
-export const contentVerbs = { run: 'search', ask: 'ask', 'desktop-import-files': 'desktop/import', 'desktop-import-folder': 'desktop/import', 'desktop-import-zip': 'desktop/import', 'desktop-process-start': 'desktop/process', 'desktop-process-pause': 'desktop/process', 'desktop-process-resume': 'desktop/process', 'desktop-process-retry': 'desktop/process', 'desktop-export': 'desktop/export' };
+export const contentVerbs = { run: 'search', ask: 'ask', inspect: 'recordings/{id}/source', 'desktop-import-files': 'desktop/import/preview', 'desktop-import-folder': 'desktop/import/preview', 'desktop-import-zip': 'desktop/import/preview', 'desktop-import-confirm': 'desktop/import', 'desktop-import-cancel': 'desktop/import/cancel', 'desktop-process-start': 'desktop/process', 'desktop-process-pause': 'desktop/process', 'desktop-process-resume': 'desktop/process', 'desktop-process-retry': 'desktop/process', 'desktop-export': 'desktop/export' };
 export const commandKinds = Object.fromEntries(registry.defs.map(d => [d.id, contentVerbs[d.id] ? { kind: 'content', verb: contentVerbs[d.id] } : { kind: d.group === 'App' ? 'settings' : 'view', reason: 'ui-navigation' }]));
 
 export function makeCommandContext({ available, selected, query, busy, desktop }) {
@@ -105,6 +108,8 @@ export function makeCommandContext({ available, selected, query, busy, desktop }
     const job = state?.job.state;
     const locked = !!desktop.pending || ['processing', 'importing', 'pausing'].includes(job);
     const downloading = state?.models.some(model => model.status === 'downloading');
+    if (locked || !desktop.importPreview) off(['desktop-import-confirm', 'desktop-import-cancel'], 'Review an import first.');
+    if (desktop.importPreview) off(['desktop-process-start', 'desktop-process-resume', 'desktop-process-retry'], 'Confirm or cancel the reviewed import first.');
     if (locked) off(['desktop-import-files', 'desktop-import-folder', 'desktop-import-zip', 'desktop-local'], 'Wait for the current job or pause it.');
     if (locked || downloading || !desktop.readiness || !state?.pending_recordings) off(['desktop-process-start'], 'Prepare models and queued recordings, then start processing.');
     if (job !== 'processing' || desktop.pending) off(['desktop-process-pause'], 'There is no running processing job to pause.');

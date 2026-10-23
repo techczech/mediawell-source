@@ -64,6 +64,9 @@ def initialise():
             if column not in {r[1] for r in db.execute("PRAGMA table_info(recordings)")}:
                 db.execute(f"ALTER TABLE recordings ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0")
 
+        from .storage_migrations import migrate_mixed_media
+        migrate_mixed_media(db)
+
 
 def write_json(path: Path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -77,7 +80,12 @@ def progress(**fields):
 
 
 def public_passage(row):
+    from .media_sources import source_available
     return {k: row[k] for k in ("id", "recording_id", "title", "start", "end", "text")} | {
+        "media_kind": row["media_kind"], "duration": row["duration"],
+        "width": row["width"], "height": row["height"], "mime_type": row["mime_type"],
+        "image_url": f"/api/images/{row['recording_id']}" if row["media_kind"] == "image" else None,
+        "source_available": source_available(row["path"]),
         "has_frame": bool(row["frame"]), "transcript_source": row["transcript_source"],
         "media_url": f"/api/media/{row['recording_id']}",
         "frame_url": f"/api/frames/{row['id']}" if row["frame"] else None,

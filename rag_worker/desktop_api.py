@@ -1,6 +1,8 @@
 """Desktop control API, installed only when explicitly launched in desktop mode."""
 import os
 import threading
+import secrets
+import time
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException
@@ -11,6 +13,7 @@ from .desktop_config import (DesktopError, candidate_settings, private_json, pub
 from .desktop_jobs import JobManager, PENDING_PREDICATE
 from .desktop_models import CATALOGUE, model_state
 from .storage import DATA, database
+from .media_catalogue import coverage
 
 router = APIRouter(prefix="/api/desktop")
 manager = JobManager()
@@ -21,8 +24,15 @@ class ModelRequest(BaseModel):
     id: Literal["embedding", "transcription", "generation"]
 
 
-class ImportRequest(BaseModel):
+class ImportPreviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     paths: list[StrictStr] = Field(min_length=1, max_length=1000)
+
+
+class ImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    confirmation_id: str | None = Field(default=None, max_length=128)
+    paths: list[StrictStr] | None = Field(default=None, min_length=1, max_length=1000)
 
 
 class ProcessRequest(BaseModel):
@@ -52,7 +62,8 @@ def state():
     job = manager.job()
     with database() as db:
         pending = db.execute(f"SELECT count(*) FROM recordings WHERE {PENDING_PREDICATE}").fetchone()[0]
-    return {"version": os.environ.get("SESSION_SEARCH_VERSION", "0.1.0"),
+        needs_asr = bool(db.execute(f"SELECT 1 FROM recordings WHERE has_audio=1 AND ({PENDING_PREDICATE}) LIMIT 1").fetchone())
+    return {"coverage": coverage(), "required_processing_models": ["embedding"] + (["transcription"] if needs_asr else []), "version": os.environ.get("SESSION_SEARCH_VERSION", "0.1.0"),
             "models": [model_state(key) for key in CATALOGUE], "settings": public_settings(),
             "job": job, "pending_recordings": pending, "import_report": job.get("import_report", {}),
             "history": read_json(DATA / "desktop-settings-history.json", [])}
@@ -78,13 +89,46 @@ def model_cancel(request: ModelRequest):
     return safe_control(operation)
 
 
+@router.post("/import/preview")
+def preview_import(request: ImportPreviewRequest):
+    def operation():
+        if manager.busy():
+            raise DesktopError("Wait for the current job before reviewing an import.")
+        if any(not path or len(path) > 8192 or "\x00" in path for path in request.paths):
+            raise DesktopError("Select valid media files, a folder or a standard ZIP.")
+        from .desktop_import import import_sources
+        report = import_sources(request.paths, preview=True)
+        confirmation_id = secrets.token_hex(24)
+        private_json(DATA / 'desktop-import-preview.json', dict(confirmation_id=confirmation_id,
+                     created=time.time(), paths=request.paths, expected=report))
+        return report | {"confirmation_id": confirmation_id}
+    return safe_control(operation)
+
+
 @router.post("/import")
 def import_recordings(request: ImportRequest):
     def operation():
-        if any(not path or len(path) > 8192 or "\x00" in path for path in request.paths):
-            raise DesktopError("Select valid recording files, a folder or a standard ZIP.")
-        manager.start("import", request.paths)
+        plan_path = DATA / 'desktop-import-preview.json'
+        plan = read_json(plan_path, {})
+        if (not request.confirmation_id or request.paths is not None or
+                not secrets.compare_digest(request.confirmation_id, plan.get('confirmation_id', '')) or
+                time.time() - plan.get('created', 0) > 900):
+            raise DesktopError("Review the media import and confirm Add to library before importing.")
+        manager.start("import", {"paths": plan['paths'], "expected": plan['expected']})
+        plan_path.unlink(missing_ok=True)
         return state()
+    return safe_control(operation)
+
+
+@router.post('/import/cancel')
+def cancel_import(request: ImportRequest):
+    def operation():
+        plan_path = DATA / 'desktop-import-preview.json'
+        plan = read_json(plan_path, {})
+        if not request.confirmation_id or not secrets.compare_digest(request.confirmation_id, plan.get('confirmation_id', '')):
+            raise DesktopError("This import review has expired. Select the media again.")
+        plan_path.unlink(missing_ok=True)
+        return {'cancelled': True}
     return safe_control(operation)
 
 
@@ -129,7 +173,7 @@ def test_connection(request: SettingsRequest):
 @router.get("/export")
 def export():
     with database() as db:
-        recordings = [dict(row) for row in db.execute("SELECT id,title,sha256,duration,has_video,has_audio,status,transcript_source FROM recordings ORDER BY id")]
+        recordings = [dict(row) for row in db.execute("SELECT id,title,sha256,duration,has_video,has_audio,status,transcript_source,media_kind,width,height,mime_type,size_bytes FROM recordings ORDER BY id")]
         passages = [dict(row) for row in db.execute("SELECT id,recording_id,start,end,text FROM passages ORDER BY recording_id,start")]
     transcripts = []
     for row in recordings:

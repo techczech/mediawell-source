@@ -154,7 +154,7 @@ class ApiTests(unittest.TestCase):
     def test_exact_tailnet_origin_supports_search_and_media(self):
         from rag_worker.api import TAILNET_HOST, TAILNET_ORIGIN
         headers={'Host':TAILNET_HOST+':8765','Origin':TAILNET_ORIGIN}
-        with patch('rag_worker.embeddings.search',return_value=[]):
+        with patch('rag_worker.embeddings.encode',return_value=np.ones((1,768),dtype=np.float32)):
             response=self.client.post('/api/search',headers=headers,json={'query':'Synthetic question'})
         self.assertEqual(response.status_code,200)
         self.assertEqual(response.headers['cache-control'],'no-store')

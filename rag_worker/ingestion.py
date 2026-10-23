@@ -169,9 +169,11 @@ def extract_frame(recording, sample_time, frame):
 
 
 def index_recording(recording, transcript, visual=True):
+    if recording["media_kind"] == "image":
+        return index_image(recording)
     from .embeddings import encode
     chunks = chunk_cues(transcript["cues"], recording["duration"], tokenised=transcript["engine"].startswith("Parakeet"))
-    if visual:
+    if visual and recording["has_video"]:
         chunks = visual_coverage(chunks, recording["duration"])
     frames_dir = DATA / "frames" / recording["id"]
     frames_dir.mkdir(parents=True, exist_ok=True)
@@ -213,6 +215,28 @@ def index_recording(recording, transcript, visual=True):
                    ("indexed" if searchable else "error", transcript["engine"],
                     None if all_frames or not visual or not recording["has_video"] else "FrameExtractionIncomplete", int(all_frames), recording["id"]))
     return len(chunks)
+
+
+def index_image(recording):
+    from .embeddings import encode
+    from .media_sources import read_image, image_jpeg
+    content = read_image(recording['path'], recording['sha256'])
+    directory = DATA / 'frames' / recording['id']
+    directory.mkdir(parents=True, exist_ok=True)
+    frame = directory / 'image-v1.jpg'
+    partial = directory / 'image-v1.partial.jpg'
+    try:
+        partial.write_bytes(image_jpeg(content, max_edge=1536))
+        partial.replace(frame)
+    finally:
+        partial.unlink(missing_ok=True)
+    vector = encode([{'image': str(frame)}])[0]
+    with database() as db:
+        db.execute('DELETE FROM passages WHERE recording_id=?', (recording['id'],))
+        db.execute('INSERT INTO passages VALUES(?,?,?,?,?,?,?,?)',
+                   (recording['id']+'-image', recording['id'], None, None, '', str(frame), None, vector.tobytes()))
+        db.execute("UPDATE recordings SET status='indexed',transcript_source=NULL,error=NULL,visual_complete=1,index_version=3 WHERE id=?", (recording['id'],))
+    return 1
 
 
 def build(limit=None, visual=True):

@@ -1,5 +1,5 @@
 import type { SettingsState } from '@app-patterns/settings';
-import { api } from './session-types';
+import { api, type MediaFields, type Coverage } from './session-types';
 import type { PreferenceSnapshot } from './session-preferences';
 
 export type SourceKind = 'files' | 'folder' | 'archive';
@@ -16,8 +16,12 @@ export type DesktopModel = {
   error?: string; downloaded_bytes?: number; total_bytes?: number;
   licence?: string; licence_url?: string; completed_files?: number; total_files?: number;
 };
-export type ImportReport = { imported: number; duplicate: number; rejected: number; errors?: { name: string; reason: string }[] };
+export type ImportItem = MediaFields & {id:string;name:string;sha256:string;action:'import'|'duplicate'|'repair'};
+export type ImportReport = { repaired?:number; items?:ImportItem[]; imported: number; duplicate: number; rejected: number; errors?: { name: string; reason: string }[] };
+export type ImportPreview = ImportReport & {confirmation_id:string;items:ImportItem[]};
 export type DesktopState = {
+  coverage?:Coverage;
+  required_processing_models?:string[];
   version: string;
   pending_recordings?: number;
   models: DesktopModel[];
@@ -50,7 +54,9 @@ export const desktopApi = {
   state: () => api<DesktopState>('desktop/state'),
   download: (id: string) => api<DesktopState>('desktop/models/download', { id }),
   cancel: (id: string) => api<DesktopState>('desktop/models/cancel', { id }),
-  import: (paths: string[]) => api<DesktopState>('desktop/import', { paths }),
+  previewImport: (paths: string[]) => api<ImportPreview>('desktop/import/preview', { paths }),
+  cancelImport: (confirmation_id: string) => api<{cancelled:boolean}>('desktop/import/cancel', { confirmation_id }),
+  import: (confirmation_id: string) => api<DesktopState>('desktop/import', { confirmation_id }),
   process: (action: 'start' | 'pause' | 'resume') => api<DesktopState>('desktop/process', { action }),
   settings: (input: InferenceInput) => api<InferenceSettings>('desktop/settings', input),
   test: (input: InferenceInput) => api<{ ok: boolean; detail: string }>('desktop/test-connection', input),

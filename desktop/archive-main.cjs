@@ -175,8 +175,8 @@ async function chooseSources(kind, ...extra) {
   noArguments(extra);
   chooseKind(kind);
   const properties = kind === 'folder' ? ['openDirectory'] : ['openFile', ...(kind === 'files' ? ['multiSelections'] : [])];
-  const filters = kind === 'folder' ? [] : kind === 'archive' ? [{ name: 'ZIP archive', extensions: ['zip'] }] : [{ name: 'Video and audio recordings', extensions: ['mp4', 'mov', 'mkv', 'webm', 'm4v', 'avi', 'mp3', 'wav', 'm4a', 'flac', 'ogg', 'aac'] }];
-  const result = await dialog.showOpenDialog(window, { title: kind === 'folder' ? 'Choose recordings folder' : kind === 'archive' ? 'Choose recording archive' : 'Choose recordings', properties, filters });
+  const filters = kind === 'folder' ? [] : kind === 'archive' ? [{ name: 'ZIP archive', extensions: ['zip'] }] : [{ name: 'Audio, video and images', extensions: ['mp4', 'mov', 'mkv', 'webm', 'm4v', 'avi', 'mp3', 'wav', 'm4a', 'flac', 'ogg', 'aac', 'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'tif', 'tiff'] }];
+  const result = await dialog.showOpenDialog(window, { title: kind === 'folder' ? 'Choose media folder' : kind === 'archive' ? 'Choose media archive' : 'Choose media', properties, filters });
   if (result.canceled) return [];
   if (result.filePaths.length > 10_000) throw new Error('Choose fewer recordings at once.');
   for (const filename of result.filePaths) {

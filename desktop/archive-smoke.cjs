@@ -100,7 +100,9 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
     wave.writeUInt32LE(16_000, 24); wave.writeUInt32LE(32_000, 28); wave.writeUInt16LE(2, 32); wave.writeUInt16LE(16, 34);
     wave.write('data', 36); wave.writeUInt32LE(32_000, 40);
     await fs.writeFile(filename, wave, { mode: 0o600 });
-    const imported = await fetch(`${runtime.origin}/api/desktop/import`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${runtime.token}`, Origin: runtime.origin }, body: JSON.stringify({ paths: [filename] }), signal: AbortSignal.timeout(30_000) });
+    const preview = await fetch(`${runtime.origin}/api/desktop/import/preview`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${runtime.token}`, Origin: runtime.origin }, body: JSON.stringify({ paths: [filename] }), signal: AbortSignal.timeout(30_000) });
+    assert.equal(preview.ok, true); const plan = await preview.json();
+    const imported = await fetch(`${runtime.origin}/api/desktop/import`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${runtime.token}`, Origin: runtime.origin }, body: JSON.stringify({ confirmation_id: plan.confirmation_id }), signal: AbortSignal.timeout(30_000) });
     assert.equal(imported.ok, true); await imported.body?.cancel();
     let recording;
     await waitFor(async () => { const response = await runtime.request('/api/recordings'); const rows = await response.json(); recording = rows[0]; return !!recording; });

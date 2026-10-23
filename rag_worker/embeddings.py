@@ -39,18 +39,27 @@ def encode(inputs, query=False, batch_size=8):
         return normalise(values)
 
 
-def search(query, mode="combined", recording_id=None, limit=8, dimensions=768, internal=False):
+def search(query, mode="combined", recording_id=None, limit=8, dimensions=768, internal=False, media_kind=None):
+    return search_result(query, mode, recording_id, limit, dimensions, internal, media_kind)['hits']
+
+
+def search_result(query, mode="combined", recording_id=None, limit=8, dimensions=768, internal=False, media_kind=None):
     from .storage import database, public_passage
-    query_vector = normalise(encode([query], query=True)[0], dimensions)
+    from .media_catalogue import scope_clause, coverage, SOURCE_FIELDS
+    where, args = scope_clause(recording_id, media_kind)
+    views = ("text", "frame") if mode == "combined" else (mode,)
+    vector_clause = ' OR '.join(f'p.{view}_vector IS NOT NULL' for view in views)
     with database() as db:
-        rows = db.execute("""SELECT p.*, r.title, r.transcript_source FROM passages p
+        db.execute('BEGIN')
+        snapshot_coverage = coverage(mode, recording_id, media_kind, db)
+        rows = db.execute(f"""SELECT p.*, r.title, r.transcript_source, {SOURCE_FIELDS} FROM passages p
           JOIN recordings r ON r.id=p.recording_id WHERE r.status='indexed'
-          AND (? IS NULL OR r.id=?) ORDER BY p.id""", (recording_id, recording_id)).fetchall()
+          AND {where} AND ({vector_clause}) ORDER BY p.id""", args).fetchall()
     if not rows:
-        return []
+        return {'hits': [], 'coverage': snapshot_coverage}
+    query_vector = normalise(encode([query], query=True)[0], dimensions)
     scores = np.zeros(len(rows), dtype=np.float32)
     eligible = np.zeros(len(rows), dtype=bool)
-    views = ("text", "frame") if mode == "combined" else (mode,)
     for view in views:
         indices = [i for i, row in enumerate(rows) if row[f"{view}_vector"]]
         if not indices:
@@ -66,5 +75,5 @@ def search(query, mode="combined", recording_id=None, limit=8, dimensions=768, i
         else:
             scores[indices] = similarity
     ordered = sorted(np.flatnonzero(eligible), key=lambda i: (-float(scores[i]), rows[i]["id"]))
-    return [public_passage(rows[i]) | {"score": round(float(scores[i]), 5)} |
-            ({"_frame_path": rows[i]["frame"]} if internal else {}) for i in ordered[:limit]]
+    return {'coverage': snapshot_coverage, 'hits': [public_passage(rows[i]) | {"score": round(float(scores[i]), 5)} |
+            ({"_frame_path": rows[i]["frame"]} if internal else {}) for i in ordered[:limit]]}

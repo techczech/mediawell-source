@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Archive, Check, Download, FolderPlus, LoaderCircle, RefreshCw, Settings2 } from 'lucide-react';
 import { Modal } from './session-commands';
 import type { Command, Recording } from './session-types';
-import { bytes, desktopApi, inferenceInput, type DesktopState, type SourceKind } from './archive-desktop-api';
+import { bytes, desktopApi, inferenceInput, type DesktopState, type SourceKind, type ImportPreview } from './archive-desktop-api';
 
 type DesktopPanel = 'archive' | 'models' | 'inference';
 type TestResult = { ok: boolean; detail: string };
@@ -13,6 +13,7 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
   const [state, setState] = useState<DesktopState | null>(null);
   const [pending, setPending] = useState('');
   const [error, setError] = useState('');
+  const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
   const [notice, setNotice] = useState('');
   const [mode, setMode] = useState<'local' | 'remote'>('local');
   const [url, setUrl] = useState('');
@@ -79,14 +80,31 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
     }
     finally { working.current = false; if (alive.current) setPending(''); }
   }
-  const importSources = (kind: SourceKind) => void perform('Import recordings', async () => {
+  const importSources = (kind: SourceKind) => void perform('Review media import', async () => {
     if (!bridge) return;
     const paths = await bridge.chooseSources(kind);
     if (!paths.length) { setNotice('No sources selected.'); return; }
-    setState(await desktopApi.import(paths));
-    setNotice('Sources submitted. Hashing and validation run in the background.');
-    await refreshRef.current();
+    setImportPreview(await desktopApi.previewImport(paths));
+    setPanel('archive');
   });
+  const confirmImport = () => {
+    if (!importPreview) return;
+    const confirmation = importPreview.confirmation_id;
+    void perform('Add media to library', async () => {
+      setState(await desktopApi.import(confirmation));
+      setImportPreview(null);
+      setNotice('Confirmed sources are being added. Choose Start processing when ready.');
+      await refreshRef.current();
+    });
+  };
+  const cancelImport = () => {
+    if (!importPreview) return;
+    const confirmation = importPreview.confirmation_id;
+    void perform('Cancel media import', async () => {
+      await desktopApi.cancelImport(confirmation); setImportPreview(null);
+      setNotice('Import cancelled. No sources were added.'); retry.current = null;
+    });
+  };
   const process = (action: 'start' | 'pause' | 'resume') => void perform(action === 'pause' ? 'Pause processing' : action === 'resume' ? 'Resume processing' : 'Start processing', async () => {
     setState(await desktopApi.process(action));
     await refreshRef.current();
@@ -133,8 +151,10 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
     { id: 'desktop-archive', label: 'Manage archive and processing queue', shortcut: '', run: () => open('archive') },
     { id: 'desktop-models', label: 'Manage models on this Mac', shortcut: '', run: () => open('models') },
     { id: 'desktop-inference', label: 'Configure local or remote inference', shortcut: '', run: () => open('inference') },
-    { id: 'desktop-import-files', label: 'Import recording files', shortcut: '', run: () => importSources('files') },
-    { id: 'desktop-import-folder', label: 'Import a recordings folder', shortcut: '', run: () => importSources('folder') },
+    { id: 'desktop-import-confirm', label: 'Add reviewed media to library', shortcut: '', run: confirmImport },
+    { id: 'desktop-import-cancel', label: 'Cancel reviewed media import', shortcut: '', run: cancelImport },
+    { id: 'desktop-import-files', label: 'Import media files', shortcut: '', run: () => importSources('files') },
+    { id: 'desktop-import-folder', label: 'Import a media folder', shortcut: '', run: () => importSources('folder') },
     { id: 'desktop-import-zip', label: 'Import a standard ZIP archive', shortcut: '', run: () => importSources('archive') },
     { id: 'desktop-process-start', label: 'Start processing queued recordings', shortcut: '', run: () => process('start') },
     { id: 'desktop-process-pause', label: 'Pause processing after the current recording', shortcut: '', run: () => process('pause') },
@@ -158,8 +178,8 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
   ] : [];
   function execute(id: string) { commands.find(command => command.id === id)?.run(); }
   const remote = state?.settings.inference_mode === 'remote';
-  const readiness = !!state && (remote ? state.settings.remote_consent : ['embedding', 'transcription'].every(id => state.models.some(model => model.id === id && model.status === 'ready')));
-  return { bridge, state, pending, error, notice, mode, url, token, clearToken, consent, testResult, filter, licences, inferenceBusy,
+  const readiness = !!state && (remote ? state.settings.remote_consent : (state.required_processing_models || ['embedding', 'transcription']).every(id => state.models.some(model => model.id === id && model.status === 'ready')));
+  return { bridge, state, pending, error, notice, importPreview, mode, url, token, clearToken, consent, testResult, filter, licences, inferenceBusy,
     setFilter, setLicences, commands, execute, remote, readiness, discardCredential, editDraft, setMode, setUrl, setToken, setConsent, setClearToken,
     hasRetry: !!retry.current };
 }
@@ -235,14 +255,22 @@ export function DesktopPanel({ desktop, panel, setPanel, recordings }: { desktop
         <div className="desktop-actions desktop-section-actions"><button className="primary-button" disabled={!desktop.readiness || !!pending} onClick={() => execute('desktop-archive')}>Continue to recordings</button><button className="secondary-button" onClick={() => execute('desktop-inference')}>Use another machine</button><button className="icon-button" aria-label="Refresh model status" onClick={() => execute('desktop-refresh')}><RefreshCw size={16}/></button></div>
       </>}
       {state && panel === 'archive' && <>
-        <p className="small muted desktop-intro">Add recording files, a folder, or a standard ZIP. Originals stay in place; ZIP contents are copied into private app storage. Processing starts only when you choose it.</p>
+        <p className="small muted desktop-intro">Add audio, video or image files, a folder, or a standard ZIP. Originals stay in place; ZIP contents are copied into private app storage. Processing starts only when you choose it.</p>
         <div className="desktop-actions"><button className="secondary-button" disabled={locked} onClick={() => execute('desktop-import-files')}><FolderPlus size={15}/>Add files</button><button className="secondary-button" disabled={locked} onClick={() => execute('desktop-import-folder')}>Add folder</button><button className="secondary-button" disabled={locked} onClick={() => execute('desktop-import-zip')}>Import ZIP</button></div>
-        {report && <section className="import-report" aria-live="polite"><h3>Latest import report</h3><p>{report.imported} imported · {report.duplicate} duplicate · {report.rejected} rejected</p>{report.errors?.map((failure, index) => <p key={index} className="small"><strong>{failure.name}</strong>: {failure.reason}</p>)}{!!report.rejected && <p className="small muted">Correct the listed file problems and add the sources again. Existing sources are preserved.</p>}</section>}
-        <div className="archive-columns"><section className="archive-sources"><h3>Recording sources</h3><label className="filter-input"><input placeholder="Find a title or status…" aria-label="Find an imported recording" value={desktop.filter} onChange={event => desktop.setFilter(event.target.value)}/></label><div className="archive-source-list">{visible.map(recording => <div className="archive-source" key={recording.id}><strong>{recording.title}</strong><span>{recording.status === 'indexed' ? `${recording.passages} searchable passages` : recording.status === 'error' ? (recording.error || 'Needs attention · reselect a missing source or retry processing') : recording.status}</span></div>)}{!visible.length && <p className="empty-small">{recordings.length ? 'No titles or statuses match.' : 'Choose recordings to begin.'}</p>}</div></section>
+        {desktop.importPreview && <section className="import-report" aria-label="Review media import"><h3>Review media import</h3><p>{desktop.importPreview.imported} new · {desktop.importPreview.duplicate} duplicate · {desktop.importPreview.repaired || 0} source locations repaired · {desktop.importPreview.rejected} rejected</p>
+          <p className="small muted">Audio is transcribed. Video is searched through speech and sampled frames. Still images are indexed visually. No processing starts until you choose Start processing.</p>
+          <p className="small">{bytes(desktop.importPreview.items.reduce((total,item)=>total+(item.size_bytes||0),0))} selected. Processing time is not estimated. ZIP sources are copied; other originals stay in place.</p>
+          {desktop.importPreview.items.slice(0,100).map((item,index)=><p className="small" key={index}><strong>{item.name}</strong> · {item.media_kind}{item.media_kind==='image' ? ` · ${item.width} × ${item.height}` : ''} · {bytes(item.size_bytes||0)} · {item.action}</p>)}
+          {desktop.importPreview.items.length>100 && <p className="small">Showing the first 100 of {desktop.importPreview.items.length} items.</p>}
+          {desktop.importPreview.errors?.map((item,index)=><p className="small" key={index}>{item.name}: {item.reason}</p>)}
+          <div className="desktop-actions"><button className="primary-button" disabled={locked || !(desktop.importPreview.imported || desktop.importPreview.repaired)} onClick={()=>execute('desktop-import-confirm')}>Add to library</button><button className="secondary-button" disabled={!!pending} onClick={()=>execute('desktop-import-cancel')}>Cancel import</button></div>
+        </section>}
+        {report && <section className="import-report" aria-live="polite"><h3>Latest import report</h3><p>{report.imported} imported · {report.duplicate} duplicate · {report.rejected} rejected · {report.repaired || 0} source locations repaired</p>{report.errors?.map((failure, index) => <p key={index} className="small"><strong>{failure.name}</strong>: {failure.reason}</p>)}{!!report.rejected && <p className="small muted">Correct the listed file problems and add the sources again. Existing sources are preserved.</p>}</section>}
+        <div className="archive-columns"><section className="archive-sources"><h3>Recording sources</h3><label className="filter-input"><input placeholder="Find a title or status…" aria-label="Find an imported recording" value={desktop.filter} onChange={event => desktop.setFilter(event.target.value)}/></label><div className="archive-source-list">{visible.map(recording => <div className="archive-source" key={recording.id}><strong>{recording.title}</strong><span>{recording.media_kind}{recording.media_kind==='image' && ` · ${recording.width} × ${recording.height}`} · {recording.source_available===false ? 'Source missing · Add files to reconnect · ' : ''}{recording.status === 'indexed' ? `${recording.passages} searchable passages` : recording.status === 'error' ? (recording.error || 'Needs attention · reselect a missing source or retry processing') : recording.status}</span></div>)}{!visible.length && <p className="empty-small">{recordings.length ? 'No titles or statuses match.' : 'Choose recordings to begin.'}</p>}</div></section>
         <section className="archive-queue"><h3>Processing queue</h3><p className="queue-state" role="status">{job?.state === 'pausing' ? 'Pausing after the current recording' : job?.state}</p>{job?.phase && <p className="small muted">{job.phase}</p>}<p className="small">{state.pending_recordings ?? recordings.filter(r => r.status !== 'indexed').length} recordings awaiting processing</p><p className="small muted">Latest operation: {job?.completed || 0} of {job?.queued || 0} completed</p><progress aria-label="Completed recordings" value={job?.completed || 0} max={job?.queued || 1}/>
           {job?.error && <p className="error-message" role="alert">{job.error}</p>}
           {!desktop.readiness && <p className="small muted">Prepare the models or configure your inference worker before processing.</p>}
-          <div className="desktop-actions">{job?.state === 'processing' || job?.state === 'pausing' ? <button className="secondary-button" disabled={!!pending || job.state === 'pausing'} onClick={() => execute('desktop-process-pause')}>Pause after recording</button> : <button className="primary-button" disabled={locked || downloading || !desktop.readiness || !(state.pending_recordings ?? recordings.filter(r => r.status !== 'indexed').length) && job?.state !== 'error' && job?.state !== 'paused'} onClick={() => execute(job?.state === 'paused' ? 'desktop-process-resume' : job?.state === 'error' ? 'desktop-process-retry' : 'desktop-process-start')}>{job?.state === 'paused' ? 'Resume processing' : job?.state === 'error' ? 'Retry processing' : 'Start processing'}</button>}</div>
+          <div className="desktop-actions">{job?.state === 'processing' || job?.state === 'pausing' ? <button className="secondary-button" disabled={!!pending || job.state === 'pausing'} onClick={() => execute('desktop-process-pause')}>Pause after recording</button> : <button className="primary-button" disabled={locked || downloading || !desktop.readiness || !!desktop.importPreview || !(state.pending_recordings ?? recordings.filter(r => r.status !== 'indexed').length) && job?.state !== 'error' && job?.state !== 'paused'} onClick={() => execute(job?.state === 'paused' ? 'desktop-process-resume' : job?.state === 'error' ? 'desktop-process-retry' : 'desktop-process-start')}>{job?.state === 'paused' ? 'Resume processing' : job?.state === 'error' ? 'Retry processing' : 'Start processing'}</button>}</div>
           <p className="small muted">Pause stops at a safe recording boundary. Resume keeps completed work. If a source moved, add its new location using Add files.</p>
         </section></div>
         <div className="desktop-actions desktop-section-actions"><button className="secondary-button" onClick={() => execute('desktop-refresh')}>Refresh library</button><button className="secondary-button" disabled={!!pending} onClick={() => execute('desktop-export')}>Export catalogue and transcripts</button></div>
