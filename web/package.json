@@ -12,9 +12,9 @@
     "react-dom": "^19.2.0",
     "lucide-react": "^0.468.0",
     "@radix-ui/react-dialog": "^1.1.0",
-    "@app-patterns/commands": "file:../vendor/app-patterns/app-patterns-commands-0.3.0.tgz",
-    "@app-patterns/settings": "file:../vendor/app-patterns/app-patterns-settings-0.3.0.tgz",
-    "@app-patterns/settings-react": "file:../vendor/app-patterns/app-patterns-settings-react-0.3.0.tgz"
+    "@app-patterns/commands": "^0.4.2",
+    "@app-patterns/settings": "^0.4.1",
+    "@app-patterns/settings-react": "^0.4.2"
   },
   "devDependencies": {
     "vite": "^7.1.0",
