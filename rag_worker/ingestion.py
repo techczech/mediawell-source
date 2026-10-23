@@ -207,7 +207,7 @@ def index_recording(recording, transcript, visual=True):
         vectors = encode([{"image": path} for path in by_hash.values()], batch_size=8)
         unique_vectors = dict(zip(by_hash, vectors))
         frame_vectors = {i: unique_vectors[hashes[i]] for i in visual_indices}
-    from .embedding_space import require_compatible, finish_reindex
+    from .embedding_space import require_compatible
     # Readers see either the previous complete recording or this complete recording.
     with database() as db:
         if DESKTOP:
@@ -224,8 +224,6 @@ def index_recording(recording, transcript, visual=True):
         db.execute("UPDATE recordings SET status=?,transcript_source=?,error=?,visual_complete=?,index_version=3 WHERE id=?",
                    ("indexed" if searchable else "error", transcript["engine"],
                     None if all_frames or not visual or not recording["has_video"] else "FrameExtractionIncomplete", int(all_frames), recording["id"]))
-        if DESKTOP:
-            finish_reindex(db)
     return len(chunks)
 
 
@@ -245,7 +243,7 @@ def index_image(recording):
     finally:
         partial.unlink(missing_ok=True)
     vector = encode([{'image': str(frame)}])[0]
-    from .embedding_space import require_compatible, finish_reindex
+    from .embedding_space import require_compatible
     with database() as db:
         if DESKTOP:
             db.execute('BEGIN IMMEDIATE')
@@ -254,8 +252,6 @@ def index_image(recording):
         db.execute('INSERT INTO passages VALUES(?,?,?,?,?,?,?,?)',
                    (recording['id']+'-image', recording['id'], None, None, '', str(frame), None, vector.tobytes()))
         db.execute("UPDATE recordings SET status='indexed',transcript_source=NULL,error=NULL,visual_complete=1,index_version=3 WHERE id=?", (recording['id'],))
-        if DESKTOP:
-            finish_reindex(db)
     return 1
 
 

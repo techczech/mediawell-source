@@ -170,6 +170,8 @@ app.whenReady().then(async () => {
   await shared.store.resetSection('inference');
   passed.push('native role Settings, CLI and metadata pinning share one store; consent, imports and secret projections preserve destination authority');
 
+  await require('./mediawell-probe-races.cjs')({ shared, runtime, settings, cipher, support: path.join(state, 'support'), passed });
+
   const sj = source => settings.webContents.executeJavaScript(source).catch(error => { throw new Error(error.message + ' Source: ' + source); });
   const cliSettings = (...args) => spawnSync(process.execPath, [path.join(root, 'desktop/mediawell-cli.mjs'), 'settings', ...args, '--json', '--agent', 'hidden-test'], { env: { ...process.env, ELECTRON_RUN_AS_NODE:'1', MEDIAWELL_SUPPORT:path.join(state,'support') }, encoding:'utf8' });
   assert.deepEqual(Menu.getApplicationMenu().items.map(item=>item.label), ['MediaWell','Edit','View','Search','Sources','Models','Window','Help']);

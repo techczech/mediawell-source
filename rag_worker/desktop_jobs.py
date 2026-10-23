@@ -11,11 +11,11 @@ import threading
 
 from .desktop_config import DesktopError, config, private_json, read_json
 from .desktop_models import CATALOGUE, require_models
+from .embedding_space import PENDING_PREDICATE
 from .storage import DATA, DESKTOP, database, initialise, progress
 
 JOB = "desktop-job.json"
 IDLE = {"state": "idle", "phase": "", "completed": 0, "queued": 0}
-PENDING_PREDICATE = "status!='indexed' OR index_version!=3 OR ((has_video=1 OR media_kind='image') AND visual_complete=0)"
 
 
 def required_processing_roles(db):
@@ -185,8 +185,8 @@ def _run_processing(cancelled, update):
             update(state="processing", phase="embeddings", completed=done, queued=len(rows))
             index_recording(recording, transcript)
             with database() as db:
-                result = db.execute("SELECT status,error FROM recordings WHERE id=?", (recording["id"],)).fetchone()
-            if result["status"] == "error" or result["error"]:
+                incomplete = db.execute(f"SELECT 1 FROM recordings WHERE id=? AND ({PENDING_PREDICATE})", (recording["id"],)).fetchone()
+            if incomplete:
                 raise DesktopError("Recording could not be fully indexed. Check the source and retry processing.")
         except Exception as exc:
             failures += 1
@@ -196,6 +196,7 @@ def _run_processing(cancelled, update):
         done += 1
     from .embedding_space import finish_reindex
     with database() as db:
+        db.execute('BEGIN IMMEDIATE')
         finish_reindex(db)
     state = "paused" if cancelled() else "error" if failures else "idle"
     update(state=state, phase="", completed=done, queued=len(rows),

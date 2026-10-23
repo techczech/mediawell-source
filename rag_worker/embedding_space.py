@@ -110,10 +110,17 @@ def request_reindex():
     return index_status()
 
 
+# Queue readiness and rebuild completion must agree for every media kind.
+PENDING_PREDICATE = "status!='indexed' OR index_version!=3 OR COALESCE(error,'')!='' OR ((has_video=1 OR media_kind='image') AND visual_complete=0)"
+
+
 def finish_reindex(db):
     rebuild = _value(db, 'embedding-rebuild')
-    if rebuild and not db.execute("SELECT 1 FROM recordings WHERE status!='indexed' OR index_version!=3 LIMIT 1").fetchone():
-        _put(db, 'embedding-rebuild', rebuild | {'status': 'complete'})
+    if rebuild:
+        pending = db.execute(f"SELECT 1 FROM recordings WHERE {PENDING_PREDICATE} LIMIT 1").fetchone()
+        status = 'queued' if pending else 'complete'
+        if rebuild['status'] != status:
+            _put(db, 'embedding-rebuild', rebuild | {'status': status})
 
 
 def write_snapshot():

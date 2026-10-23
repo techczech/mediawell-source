@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { constants, openSync, closeSync, fstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { SettingsStore } from '@app-patterns/settings/node';
@@ -39,8 +40,33 @@ export function inferenceChangeProblem(support) {
   } catch { return 'The current engine operation could not be checked. Reopen MediaWell.'; }
   return null;
 }
-export const settingsOptions = (support, version) => ({ dir: path.join(support, 'preferences'), app: schema.app, schema, registry: commandAdapter, appVersion: version,
-  beforeWrite: proposal => {
+const probeWrites = new AsyncLocalStorage();
+const probeOwners = new WeakMap();
+const probeKeys = ['generation_route', 'ollama_url', 'ollama_model', 'ollama_digest', 'generation_consent'];
+export const staleProbeDetail = 'Inference settings changed while testing. Test the current settings again.';
+const sameProbeRecipient = (state, expected) => {
+  const current = values(state);
+  return probeKeys.every(key => current[key] === expected[key]);
+};
+
+export async function pinOllamaProbe(store, expected, digest) {
+  const owner = probeOwners.get(store);
+  if (!owner) return { ok: false, error: 'The tested model identity could not be saved.' };
+  // The context belongs to this operation and this store. A second probe or
+  // another Settings writer cannot replace its expected recipient.
+  const recipient = Object.fromEntries(probeKeys.map(key => [key, expected[key]]));
+  const result = await probeWrites.run({ owner, expected: recipient }, () => store.set('ollama_digest', digest));
+  if (!result.ok) return result;
+  // The accepted store does not call beforeWrite for a no-op. Its result still
+  // contains the latest state read under the lock; no pin was written in this case.
+  return sameProbeRecipient(result.state, { ...recipient, ollama_digest: digest })
+    ? result : { ok: false, code: 'rejected', error: staleProbeDetail };
+}
+
+export const settingsOptions = (support, version) => {
+  const beforeWrite = proposal => {
+    const probe = probeWrites.getStore();
+    if (probe?.owner === beforeWrite && !sameProbeRecipient(proposal.before, probe.expected)) return { reject: staleProbeDetail };
     const rejection = settingsWriteRule(proposal);
     if (rejection) return rejection;
     const old = values(proposal.before), next = values(proposal.next);
@@ -48,8 +74,9 @@ export const settingsOptions = (support, version) => ({ dir: path.join(support, 
       const problem = inferenceChangeProblem(support);
       if (problem) return { reject: problem };
     }
-  },
-});
+  };
+  return { dir: path.join(support, 'preferences'), app: schema.app, schema, registry: commandAdapter, appVersion: version, beforeWrite };
+};
 
 export async function openMediaWellSettings({ support, version, watch = true, onChange }) {
   const opts = settingsOptions(support, version);
@@ -91,6 +118,7 @@ export async function openMediaWellSettings({ support, version, watch = true, on
     }
   }
   const store = new SettingsStore({ ...opts, watch, onChange });
+  probeOwners.set(store, opts.beforeWrite);
   await store.ready;
   if (store.problem()) { await store.close(); throw new Error(store.problem().error); }
   return store;

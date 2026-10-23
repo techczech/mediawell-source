@@ -3,7 +3,7 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { installSettingsWith, SafeStorageSlots } from '@app-patterns/settings-electron';
 import { chordFromEvent } from '@app-patterns/commands';
 import { registry, menus, values } from '../shared/mediawell-shell.mjs';
-import { openMediaWellSettings, inferenceChangeProblem, recordCredentialMigration } from './mediawell-settings.mjs';
+import { openMediaWellSettings, inferenceChangeProblem, recordCredentialMigration, pinOllamaProbe } from './mediawell-settings.mjs';
 import { migrateEngineCredentials, privateSlots } from './mediawell-credentials.mjs';
 import { startSettingsBroker } from './mediawell-settings-broker.mjs';
 
@@ -108,15 +108,13 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
       if (!response.ok) throw new Error();
       const result = await response.json();
       const generation = result.roles?.generation;
-      // Only metadata from a successful probe can pin a model, and the source
-      // settings must still match the snapshot that was tested.
-      const latest = values(store.view());
-      if (generation?.ok && generation.provider === 'ollama' && !current.generation_consent &&
-          ['generation_route','ollama_url','ollama_model','ollama_digest','generation_consent'].every(key => latest[key] === current[key]) &&
+      // The shared store checks the tested recipient against persisted state
+      // inside its own guarded write, after the network probe has finished.
+      if (generation?.ok && generation.provider === 'ollama' &&
           typeof generation.digest === 'string' && /^[a-f0-9]{64}$/.test(generation.digest)) {
-        const pinned = await store.set('ollama_digest', generation.digest);
+        const pinned = await pinOllamaProbe(store, current, current.generation_consent ? current.ollama_digest : generation.digest);
         if (!pinned.ok) return { ok: false, detail: pinned.error || 'The tested model identity could not be saved.' };
-        const saved = await slots.get('ollama_token');
+        const saved = !current.generation_consent && await slots.get('ollama_token');
         if (saved) {
           const credential = JSON.parse(saved);
           if (credential.url === current.ollama_url && credential.model === current.ollama_model && credential.digest === current.ollama_digest) {
