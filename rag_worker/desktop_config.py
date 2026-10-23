@@ -5,6 +5,7 @@ import threading
 import ipaddress
 import json
 import os
+import re
 import socket
 import tempfile
 import time
@@ -82,6 +83,7 @@ def managed_settings():
         value = json.loads(raw)
         if set(value) != set(DEFAULTS) or value["inference_mode"] not in {"local", "remote"} or not isinstance(value["remote_consent"], bool) or not isinstance(value["remote_url"], str) or not isinstance(value["remote_token"], str):
             raise ValueError()
+        value["remote_url"] = normalise_worker_address(value["remote_url"])
         return value
     except Exception:
         raise DesktopError("Shared Settings are unavailable. Reopen MediaWell before using inference.") from None
@@ -101,18 +103,44 @@ def config():
 
 def public_settings(value=None):
     value = config() if value is None else value
-    return {k: value[k] for k in ("inference_mode", "remote_url", "remote_consent")} | {
+    return {k: value[k] for k in ("inference_mode", "remote_consent")} | {
+        "remote_url": normalise_worker_address(value["remote_url"]),
         "remote_token_set": bool(value["remote_token"])}
+
+
+def normalise_worker_address(value):
+    """Canonical endpoint identity without DNS or a connection attempt."""
+    if value == "":
+        return ""
+    try:
+        if len(value) > 2048 or not re.fullmatch(r"https?://[^/?#\s]+/?", value, flags=re.IGNORECASE):
+            raise ValueError()
+        parts = urlsplit(value)
+        if (not parts.hostname or parts.username is not None or parts.password is not None
+                or parts.query or parts.fragment or parts.path not in {"", "/"}):
+            raise ValueError()
+        host = parts.hostname.encode("idna").decode("ascii").lower()
+        try:
+            host = ipaddress.ip_address(host).compressed
+        except ValueError:
+            pass
+        if ":" in host:
+            host = "[" + host + "]"
+        port = parts.port
+        suffix = "" if port is None or port == (443 if parts.scheme == "https" else 80) else ":" + str(port)
+        return parts.scheme + "://" + host + suffix
+    except (ValueError, UnicodeError):
+        raise DesktopError("Enter an HTTPS address, or a private HTTP worker address, without credentials or paths.") from None
 
 
 def remote_url(value):
     """Permit HTTP only to private/loopback/operator-controlled LAN destinations."""
+    value = normalise_worker_address(value)
     try:
         parts = urlsplit(value)
-        if (parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None
-                or parts.password is not None or parts.query or parts.fragment or parts.path not in {"", "/"}):
+        if not parts.hostname or parts.scheme not in {"http", "https"}:
             raise ValueError()
-        port = parts.port or (443 if parts.scheme == "https" else 80)
+        port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)
         addresses = [ipaddress.ip_address(row[4][0]) for row in
                      socket.getaddrinfo(parts.hostname, port, type=socket.SOCK_STREAM)]
         if not addresses:
@@ -123,15 +151,22 @@ def remote_url(value):
             raise ValueError()
         if any(ip.is_unspecified or ip.is_multicast for ip in addresses):
             raise ValueError()
-        return value.rstrip("/")
+        return value
     except (ValueError, OSError):
         raise DesktopError("Enter an HTTPS address, or a private HTTP worker address, without credentials or paths.") from None
 
 
 def candidate_settings(payload):
     value = config()
-    if payload.get("remote_url") is not None and payload["remote_url"].rstrip("/") != value["remote_url"] and payload.get("remote_token") is None:
-        value["remote_token"] = ""
+    value["remote_url"] = normalise_worker_address(value["remote_url"])
+    payload = dict(payload)
+    if payload.get("remote_url") is not None:
+        payload["remote_url"] = normalise_worker_address(payload["remote_url"])
+        if payload["remote_url"] != value["remote_url"]:
+            if payload.get("remote_token") is None:
+                value["remote_token"] = ""
+            if payload.get("remote_consent") is None:
+                value["remote_consent"] = False
     value.update({k: v for k, v in payload.items() if v is not None and k in DEFAULTS})
     if value["inference_mode"] not in {"local", "remote"}:
         raise DesktopError("Choose local inference or another machine.")
@@ -147,6 +182,7 @@ def candidate_settings(payload):
 def save_settings(value):
     if os.environ.get("SESSION_SEARCH_SETTINGS_ORIGIN"):
         raise DesktopError("Change inference in MediaWell Settings. Credentials are kept in secure storage.")
+    value = value | {"remote_url": normalise_worker_address(value["remote_url"])}
     private_json(DATA / "private-desktop-config.json", value)
     history = read_json(DATA / "desktop-settings-history.json", [])
     history.append({"time": time.time(), "action": "inference-settings", **public_settings(value)})

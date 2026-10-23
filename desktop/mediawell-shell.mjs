@@ -17,9 +17,10 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     host?.storeChanged();
     if (!mainWindow.isDestroyed()) mainWindow.webContents.send('mediawell:shell-changed', snapshot());
   } });
-  const slots = new SafeStorageSlots({ dir: path.join(support, 'keys'), root: support, cipher: safeStorage, slots: [{ id: 'remote_token', label: 'Worker credential' }] });
+  const slotOptions = { dir: path.join(support, 'keys'), root: support, cipher: safeStorage, slots: [{ id: 'remote_token', label: 'Worker credential' }] };
+  const slots = new SafeStorageSlots(slotOptions);
   try {
-    await migrateEngineCredentials(support, slots, () => recordCredentialMigration(support, app.getVersion()));
+    await migrateEngineCredentials(support, slots, () => recordCredentialMigration(support, app.getVersion()), () => new SafeStorageSlots(slotOptions));
     await store.reload();
   } catch (error) { await store.close(); throw error; }
   const broker = await startSettingsBroker(store, slots);

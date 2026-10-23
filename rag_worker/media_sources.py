@@ -6,7 +6,7 @@ from pathlib import Path
 import stat
 import warnings
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 IMAGE_SUFFIXES = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff'}
 IMAGE_FORMATS = {'JPEG': 'image/jpeg', 'PNG': 'image/png', 'WEBP': 'image/webp',
@@ -46,26 +46,29 @@ def image_info(path):
             if image.format not in IMAGE_FORMATS or width * height > MAX_IMAGE_PIXELS:
                 raise ValueError('Unsupported or oversized raster image')
             mime = IMAGE_FORMATS[image.format]
-            # Dimensions describe the display orientation, as do the generated derivatives.
-            if image.getexif().get(274) in {5, 6, 7, 8}:
-                width, height = height, width
+            # Use the renderer's orientation handling. Pillow already applies
+            # TIFF orientation during loading; a manual EXIF swap applies it twice.
+            with ImageOps.exif_transpose(image) as oriented:
+                width, height = oriented.size
         with Image.open(io.BytesIO(content)) as verified:
             verified.verify()
-        with Image.open(io.BytesIO(content)) as decoded:
-            decoded.load()
     return {'duration': None, 'has_video': False, 'has_audio': False,
             'media_kind': 'image', 'width': width, 'height': height,
             'mime_type': mime, 'size_bytes': len(content)}
 
 
 def image_jpeg(content, max_edge=2048):
-    """A browser-readable first-frame/page derivative, bounded independently of format."""
-    from PIL import ImageOps
+    """Bounded first-frame/page JPEG; composite transparency onto opaque white.
+
+    Use the same background for inspection and indexing. Original bytes stay unchanged.
+    """
     with Image.open(io.BytesIO(content)) as source:
         if source.width * source.height > MAX_IMAGE_PIXELS or source.format not in IMAGE_FORMATS:
             raise ValueError('Unsupported or oversized raster image')
-        image = ImageOps.exif_transpose(source).convert('RGB')
+        image = ImageOps.exif_transpose(source).convert('RGBA')
         image.thumbnail((max_edge, max_edge))
+        background = Image.new('RGBA', image.size, 'white')
+        image = Image.alpha_composite(background, image).convert('RGB')
         result = io.BytesIO()
         image.save(result, format='JPEG', quality=85)
         return result.getvalue()

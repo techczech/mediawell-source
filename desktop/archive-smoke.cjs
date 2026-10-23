@@ -83,11 +83,11 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
     await Promise.race([reloaded, delay(30_000).then(() => { throw new Error('The renderer did not reload after its crash.'); })]);
     await waitFor(async () => window.webContents.getURL() === `${runtime.origin}/` && !window.webContents.isLoading() && window.webContents.executeJavaScript(`document.documentElement.dataset.theme === 'dark'`));
     assert.equal(runtime.engine.pid, liveEngine, 'Renderer recovery must reuse the live engine.');
-    const recoveredSettings = await window.webContents.executeJavaScript('window.archiveDesktop.shellState()');
-    assert.equal(recoveredSettings.settings.dark, true);
-    assert.equal(recoveredSettings.settings.dimensions, 256);
-    assert.equal(recoveredSettings.settings.includeFrames, false);
-    assert.equal(recoveredSettings.keys['desktop-archive'], '⌘⌥M');
+    const rendererRecoveredSettings = await window.webContents.executeJavaScript('window.archiveDesktop.shellState()');
+    assert.equal(rendererRecoveredSettings.settings.dark, true);
+    assert.equal(rendererRecoveredSettings.settings.dimensions, 256);
+    assert.equal(rendererRecoveredSettings.settings.includeFrames, false);
+    assert.equal(rendererRecoveredSettings.keys['desktop-archive'], '⌘⌥M');
     stage('media-import');
 
     // A real, synthetic WAV import tests the same authenticated popup path as Open original.
@@ -128,11 +128,11 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
     await waitFor(async () => runtime.state.status === 'ready', 90_000);
     await waitFor(async () => window.webContents.getURL() === `${runtime.origin}/` && !window.webContents.isLoading());
     assert.notEqual(runtime.engine.pid, first.pid);
-    const recoveredSettings = await window.webContents.executeJavaScript('window.archiveDesktop.shellState()');
-    assert.equal(recoveredSettings.settings.dark, true);
-    assert.equal(recoveredSettings.settings.dimensions, 256);
-    assert.equal(recoveredSettings.settings.includeFrames, false);
-    assert.equal(recoveredSettings.keys['desktop-archive'], '⌘⌥M');
+    const engineRecoveredSettings = await window.webContents.executeJavaScript('window.archiveDesktop.shellState()');
+    assert.equal(engineRecoveredSettings.settings.dark, true);
+    assert.equal(engineRecoveredSettings.settings.dimensions, 256);
+    assert.equal(engineRecoveredSettings.settings.includeFrames, false);
+    assert.equal(engineRecoveredSettings.keys['desktop-archive'], '⌘⌥M');
   }
   const childPids = [...runtime.children].map(child => child.pid).filter(Boolean);
   assert.equal(window.isVisible(), false);

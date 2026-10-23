@@ -255,6 +255,52 @@ class DesktopEngineTests(unittest.TestCase):
             assert secret not in (DATA / "desktop-settings-history.json").read_text()
         ''')
 
+    def test_worker_endpoint_normalisation_preserves_credentials_for_connection_testing(self):
+        self.run_engine('''
+            import httpx
+            from unittest.mock import patch
+            from rag_worker.desktop_config import candidate_settings, save_settings, DesktopError, public_settings, config, private_json, remote_url
+            from rag_worker.desktop_api import test_connection, SettingsRequest
+            from rag_worker.desktop_models import identity
+            saved = {"inference_mode":"remote", "remote_url":"https://WORKER.example:443/", "remote_token":"synthetic-worker-token", "remote_consent":True}
+            save_settings(saved)
+            assert config()["remote_url"] == "https://worker.example"
+            # Exercise an unnormalised file from the old application too.
+            private_json(DATA / "private-desktop-config.json", saved)
+            address = [(2, 1, 6, "", ("8.8.8.8", 443))]
+            requests = []
+            def worker(request):
+                requests.append(request)
+                assert str(request.url) == "https://worker.example/api/worker/identity"
+                assert request.headers["Authorization"] == "Bearer synthetic-worker-token"
+                return httpx.Response(200, json={"identity":identity(), "ready":{key: True for key in identity()["models"]}})
+            real_client = httpx.Client
+            def client(**kwargs):
+                assert kwargs["follow_redirects"] is False and kwargs["trust_env"] is False
+                return real_client(**kwargs, transport=httpx.MockTransport(worker))
+            with patch("rag_worker.desktop_config.socket.getaddrinfo", return_value=address), patch("rag_worker.desktop_inference.httpx.Client", side_effect=client):
+                for spelling in ["https://worker.example", "https://WORKER.example:443/"]:
+                    candidate = candidate_settings({"remote_url":spelling})
+                    assert candidate["remote_token"] == saved["remote_token"]
+                    assert candidate["remote_url"] == "https://worker.example"
+                    result = test_connection(SettingsRequest(inference_mode="remote", remote_url=spelling, remote_consent=True))
+                    assert result["ok"], result
+                changed = candidate_settings({"inference_mode":"local", "remote_url":"https://different.example"})
+                assert changed["remote_token"] == "" and changed["remote_consent"] is False
+                try:
+                    candidate_settings({"remote_url":"https://different.example"})
+                    raise AssertionError("Different endpoint inherited credentials or consent")
+                except DesktopError: pass
+            assert len(requests) == 2
+            assert public_settings(saved)["remote_url"] == "https://worker.example"
+            with patch("rag_worker.desktop_config.socket.getaddrinfo", return_value=address):
+                for invalid in ["", "http://public.example", "https://user:contact@example.invalid", "https://worker.example/path", "https://worker.example?next=elsewhere"]:
+                    try:
+                        remote_url(invalid)
+                        raise AssertionError("Unsafe worker address accepted")
+                    except DesktopError: pass
+        ''')
+
     def test_safe_zip_rejects_traversal_links_case_aliases_and_bombs(self):
         self.run_engine('''
             import zipfile, stat

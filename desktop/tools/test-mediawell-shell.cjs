@@ -1,9 +1,29 @@
 'use strict';
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
+
+async function checkShellSyntax(root) {
+  const checked = [];
+  async function visit(directory) {
+    for (const entry of await fs.readdir(directory, { withFileTypes: true })) {
+      const filename = path.join(directory, entry.name);
+      if (entry.isDirectory()) await visit(filename);
+      else if (/\.(cjs|mjs|js)$/.test(entry.name)) {
+        const result = spawnSync(process.execPath, ['--check', filename], { encoding: 'utf8' });
+        if (result.error || result.status !== 0) throw new Error(`Syntax check failed for ${path.relative(root, filename)}: ${result.error?.message || result.stderr}`);
+        checked.push(path.relative(root, filename));
+      }
+    }
+  }
+  await visit(path.join(root, 'desktop'));
+  await visit(path.join(root, 'shared'));
+  return checked;
+}
+
 async function main() {
   const root = path.resolve(__dirname, '../..');
+  await checkShellSyntax(root);
   await fs.mkdir(path.join(root, '.build'), { recursive: true });
   const state = await fs.mkdtemp(path.join(root, '.build/mediawell-electron-test-'));
   let child;
@@ -23,4 +43,5 @@ async function main() {
     process.stdout.write(result + '\n');
   } finally { if (child && child.exitCode === null) child.kill('SIGKILL'); await fs.rm(state, { recursive: true, force: true }); }
 }
-main().catch(error => { process.stderr.write(error.message + '\n'); process.exitCode = 1; });
+if (require.main === module) main().catch(error => { process.stderr.write(error.message + '\n'); process.exitCode = 1; });
+module.exports = { checkShellSyntax };

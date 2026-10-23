@@ -71,13 +71,21 @@ export const schema = defineSchema({ app: 'mediawell', sections: [
 export function workerAddress(value) {
   if (value === '') return null;
   try {
+    if (!/^https?:\/\/[^/?#\s]+\/?$/i.test(value)) throw new Error();
     const url = new URL(value);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash || url.pathname !== '/' || value.length > 2048) throw new Error();
     return null;
   } catch { return 'Use an HTTP or HTTPS worker address without credentials, paths, query or fragment.'; }
 }
+export function normaliseWorkerAddress(value) {
+  if (value === '') return '';
+  if (workerAddress(value)) throw new TypeError('Invalid worker address.');
+  return new URL(value).origin;
+}
 export function values(state) {
-  return Object.fromEntries(schema.settings.filter(d => d.type !== 'secret').map(d => [d.key, valueOf(state, schema, d.key)]));
+  const result = Object.fromEntries(schema.settings.filter(d => d.type !== 'secret').map(d => [d.key, valueOf(state, schema, d.key)]));
+  result.remote_url = normaliseWorkerAddress(result.remote_url);
+  return result;
 }
 export function settingsWriteRule({ before, next }) {
   const old = values(before), value = values(next);

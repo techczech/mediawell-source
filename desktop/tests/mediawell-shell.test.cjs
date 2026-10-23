@@ -77,18 +77,21 @@ test('credential migration encrypts before purging and projects only status to r
   const { migrateEngineCredentials, privateSlots } = await import('../mediawell-credentials.mjs');
   const { SafeStorageSlots } = await import('@app-patterns/settings-electron');
   const cipher = { isEncryptionAvailable: () => true, encryptString: text => Buffer.from(text).map(b => b ^ 91), decryptString: bytes => Buffer.from(bytes).map(b => b ^ 91).toString() };
-  const slots = new SafeStorageSlots({ dir: path.join(dir, 'keys'), root: dir, slots: [{ id: 'remote_token', label: 'Worker credential' }], cipher });
+  const options = { dir: path.join(dir, 'keys'), root: dir, slots: [{ id: 'remote_token', label: 'Worker credential' }], cipher };
+  const slots = new SafeStorageSlots(options);
   await fs.mkdir(path.join(dir, 'data'));
   const filename = path.join(dir, 'data/private-desktop-config.json');
   await fs.writeFile(filename, JSON.stringify({ inference_mode: 'remote', remote_url: 'https://synthetic.example', remote_consent: true, remote_token: 'synthetic-secret' }));
-  await migrateEngineCredentials(dir, slots);
+  const { recordCredentialMigration } = await import('../mediawell-settings.mjs');
+  await migrateEngineCredentials(dir, slots, () => recordCredentialMigration(dir, 'test'), () => new SafeStorageSlots(options));
   assert.equal(JSON.parse(await slots.get('remote_token')).token, 'synthetic-secret');
   assert(!((await fs.readFile(filename, 'utf8')).includes('synthetic-secret')));
   assert(!((await fs.readFile(path.join(dir, 'keys/remote_token.key'))).includes(Buffer.from('synthetic-secret'))));
   const projection = await privateSlots(slots).list();
   assert.deepEqual(projection.map(s => Object.keys(s).sort()), [['id', 'label', 'status']]);
   await fs.writeFile(filename, JSON.stringify({ remote_token: 'kept-on-failure' }));
-  await assert.rejects(migrateEngineCredentials(dir, { get: async () => null, set: async () => ({ ok: false }) }));
+  const unavailable = new SafeStorageSlots({ ...options, dir: path.join(dir, 'unavailable-keys'), cipher: { isEncryptionAvailable: () => false } });
+  await assert.rejects(migrateEngineCredentials(dir, unavailable, () => recordCredentialMigration(dir, 'test'), () => new SafeStorageSlots({ ...options, dir: path.join(dir, 'unavailable-keys') })), /Secure storage is unavailable/);
   assert((await fs.readFile(filename, 'utf8')).includes('kept-on-failure'));
 }));
 
@@ -159,12 +162,15 @@ test('credential migration keeps plaintext until encrypted storage and migration
   await fs.mkdir(path.join(dir, 'data'));
   const filename = path.join(dir, 'data/private-desktop-config.json');
   await fs.writeFile(filename, JSON.stringify({ remote_url: 'https://worker.example', remote_token: 'synthetic-secret' }));
-  let encrypted;
-  const slots = { get: async () => encrypted, set: async (_id, value) => { encrypted = value; return { ok: true }; } };
-  await assert.rejects(migrateEngineCredentials(dir, slots, async () => { throw new Error('Synthetic history failure'); }));
+  const { SafeStorageSlots } = await import('@app-patterns/settings-electron');
+  const cipher = { isEncryptionAvailable: () => true, encryptString: text => Buffer.from(text).map(b => b ^ 91), decryptString: bytes => Buffer.from(bytes).map(b => b ^ 91).toString() };
+  const options = { dir: path.join(dir, 'keys'), root: dir, slots: [{ id: 'remote_token', label: 'Worker credential' }], cipher };
+  const slots = new SafeStorageSlots(options);
+  const freshSlots = () => new SafeStorageSlots(options);
+  await assert.rejects(migrateEngineCredentials(dir, slots, async () => { throw new Error('Synthetic history failure'); }, freshSlots), /Synthetic history failure/);
   assert((await fs.readFile(filename, 'utf8')).includes('synthetic-secret'));
   const first = await openMediaWellSettings({ support: dir, version: 'test', watch: false }); await first.close();
-  await migrateEngineCredentials(dir, slots, () => recordCredentialMigration(dir, 'test'));
+  await migrateEngineCredentials(dir, slots, () => recordCredentialMigration(dir, 'test'), freshSlots);
   const store = await openMediaWellSettings({ support: dir, version: 'test', watch: false });
   try {
     const entry = store.view().changes.find(change => change.key === 'remote_token');
@@ -173,4 +179,122 @@ test('credential migration keeps plaintext until encrypted storage and migration
     assert(!JSON.stringify(store.view()).includes('synthetic-secret'));
     assert(!(await fs.readFile(filename, 'utf8')).includes('synthetic-secret'));
   } finally { await store.close(); }
+}));
+
+
+test('credential migration preserves both sources when an existing slot differs', async () => fixture(async dir => {
+  const { migrateEngineCredentials } = await import('../mediawell-credentials.mjs');
+  const { SafeStorageSlots } = await import('@app-patterns/settings-electron');
+  const cipher = { isEncryptionAvailable: () => true, encryptString: text => Buffer.from(text).map(b => b ^ 91), decryptString: bytes => Buffer.from(bytes).map(b => b ^ 91).toString() };
+  const options = { dir: path.join(dir, 'keys'), root: dir, slots: [{ id: 'remote_token', label: 'Worker credential' }], cipher };
+  const slots = new SafeStorageSlots(options);
+  const original = JSON.stringify({ url: 'https://first.example', token: 'synthetic-first' });
+  assert.equal(slots.set('remote_token', original).ok, true);
+  const ciphertext = await fs.readFile(path.join(dir, 'keys/remote_token.key'));
+  await fs.mkdir(path.join(dir, 'data'));
+  const filename = path.join(dir, 'data/private-desktop-config.json');
+  for (const source of [
+    { remote_url: 'https://first.example', remote_token: 'synthetic-second' },
+    { remote_url: 'https://second.example', remote_token: 'synthetic-first' },
+  ]) {
+    const legacy = JSON.stringify(source);
+    await fs.writeFile(filename, legacy);
+    let history = 0;
+    await assert.rejects(migrateEngineCredentials(dir, slots, async () => { history++; }, () => new SafeStorageSlots(options)));
+    assert.equal(await fs.readFile(filename, 'utf8'), legacy);
+    assert.deepEqual(await fs.readFile(path.join(dir, 'keys/remote_token.key')), ciphertext);
+    assert.equal(history, 0);
+    assert.equal(new SafeStorageSlots(options).get('remote_token'), original);
+  }
+}));
+
+test('credential migration reads persisted ciphertext despite the writer plaintext cache', async () => fixture(async dir => {
+  const { migrateEngineCredentials } = await import('../mediawell-credentials.mjs');
+  const { SafeStorageSlots } = await import('@app-patterns/settings-electron');
+  let decryptions = 0;
+  const cipher = { isEncryptionAvailable: () => true, encryptString: text => Buffer.from(text).map(b => b ^ 91), decryptString: () => { decryptions++; throw new Error('Synthetic decryption failure'); } };
+  const options = { dir: path.join(dir, 'keys'), root: dir, slots: [{ id: 'remote_token', label: 'Worker credential' }], cipher };
+  const slots = new SafeStorageSlots(options);
+  await fs.mkdir(path.join(dir, 'data'));
+  const filename = path.join(dir, 'data/private-desktop-config.json');
+  const legacy = JSON.stringify({ remote_url: 'https://worker.example', remote_token: 'synthetic-legacy' });
+  await fs.writeFile(filename, legacy);
+  let history = 0;
+  await assert.rejects(migrateEngineCredentials(dir, slots, async () => { history++; }, () => new SafeStorageSlots(options)));
+  assert(decryptions > 0, 'Migration must decrypt the persisted bytes');
+  assert.equal(history, 0);
+  assert.equal(await fs.readFile(filename, 'utf8'), legacy);
+  assert.equal(JSON.parse(slots.get('remote_token')).token, 'synthetic-legacy', 'Writer cache alone is insufficient');
+  assert.equal(new SafeStorageSlots(options).get('remote_token'), null);
+  assert.deepEqual((await fs.readdir(path.join(dir, 'data'))), ['private-desktop-config.json']);
+}));
+
+
+test('worker endpoint identity survives spelling changes across slots, Settings and the broker', async () => fixture(async dir => {
+  const { privateSlots } = await import('../mediawell-credentials.mjs');
+  const { openMediaWellSettings } = await import('../mediawell-settings.mjs');
+  const { startSettingsBroker } = await import('../mediawell-settings-broker.mjs');
+  const { values, workerAddress } = await shell();
+  let saved;
+  const slots = { get: async () => saved, set: async (_id, value) => { saved = value; return { ok: true }; } };
+  const store = await openMediaWellSettings({ support: dir, version: 'test', watch: false });
+  const broker = await startSettingsBroker(store, slots);
+  try {
+    assert.equal((await store.set('remote_url', 'HTTPS://WORKER.example:443/')).ok, true);
+    assert.equal((await privateSlots(slots, () => {}, () => values(store.view()).remote_url).set('remote_token', 'synthetic-secret')).ok, true);
+    assert.equal(JSON.parse(saved).url, 'https://worker.example');
+    assert.equal((await store.set('remote_consent', true)).ok, true);
+    assert.equal((await store.set('inference_mode', 'remote')).ok, true);
+    assert.equal((await store.set('remote_url', 'https://worker.example')).ok, true, 'Equivalent spelling needs no new consent');
+    assert.equal((await store.set('remote_url', 'https://different.example')).ok, false, 'Different endpoint needs fresh consent');
+    saved = JSON.stringify({ url: 'HTTPS://WORKER.example:443/', token: 'synthetic-secret' });
+    const headers = { Authorization: 'Bearer ' + broker.token };
+    const value = await (await fetch(broker.origin + '/settings', { headers })).json();
+    assert.equal(value.remote_url, 'https://worker.example');
+    assert.equal(value.remote_token, 'synthetic-secret');
+    assert.equal(values(store.view()).remote_url, 'https://worker.example');
+    await store.set('inference_mode', 'local'); await store.set('remote_consent', false);
+    await store.set('remote_url', 'https://different.example');
+    const changed = await (await fetch(broker.origin + '/settings', { headers })).json();
+    assert.equal(changed.remote_token, ''); assert.equal(changed.remote_consent, false);
+    for (const invalid of ['https://user:contact@example.invalid', 'https://worker.example/path', 'https://worker.example?redirect=elsewhere', 'file:///tmp/worker']) assert(workerAddress(invalid));
+  } finally { await broker.close(); await store.close(); }
+}));
+
+
+test('JavaScript and Python agree on worker address identity without contacting a worker', async () => {
+  const { normaliseWorkerAddress } = await shell();
+  const cases = [
+    ['https://worker.example/', 'https://worker.example'],
+    ['HTTPS://WORKER.example:443/', 'https://worker.example'],
+    ['http://LOCALHOST:80/', 'http://localhost'],
+    ['http://127.0.0.1:8876/', 'http://127.0.0.1:8876'],
+    ['http://[0:0:0:0:0:0:0:1]:80/', 'http://[::1]'],
+    ['https://worker.example:8443/', 'https://worker.example:8443'],
+    ['', ''],
+  ];
+  for (const [input, expected] of cases) assert.equal(normaliseWorkerAddress(input), expected);
+  const result = spawnSync('python3', ['-c', 'import json,sys; from rag_worker.desktop_config import normalise_worker_address; print(json.dumps([normalise_worker_address(value) for value in json.load(sys.stdin)]))'], {
+    cwd: root, input: JSON.stringify(cases.map(([input]) => input)), encoding: 'utf8',
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(JSON.parse(result.stdout), cases.map(([, expected]) => expected));
+});
+
+
+test('all desktop and shared JavaScript modules parse, including the archive smoke entry', async () => {
+  const { checkShellSyntax } = require('../tools/test-mediawell-shell.cjs');
+  const checked = await checkShellSyntax(root);
+  assert(checked.includes('desktop/archive-smoke.cjs'));
+  assert(checked.includes('desktop/archive-main.cjs'));
+  assert(checked.includes('desktop/tests/mediawell-shell.electron.cjs'));
+  assert(checked.includes('shared/mediawell-shell.mjs'));
+});
+
+test('shell syntax gate rejects duplicate declarations in discovered modules', async () => fixture(async dir => {
+  const { checkShellSyntax } = require('../tools/test-mediawell-shell.cjs');
+  await fs.mkdir(path.join(dir, 'desktop/nested'), { recursive: true });
+  await fs.mkdir(path.join(dir, 'shared'));
+  await fs.writeFile(path.join(dir, 'desktop/nested/new-smoke.cjs'), 'const recoveredSettings = 1; const recoveredSettings = 2;');
+  await assert.rejects(checkShellSyntax(dir), /new-smoke.cjs.*Identifier.*already been declared/s);
 }));

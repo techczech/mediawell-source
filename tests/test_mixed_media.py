@@ -1,5 +1,6 @@
 """Mixed-media behaviour over real synthetic sources and isolated databases."""
 import unittest
+import textwrap
 import test_desktop_engine
 
 
@@ -214,6 +215,81 @@ class MixedMediaTests(unittest.TestCase):
             pixels.write_bytes(bytes([137,80,78,71,13,10,26,10])+chunk(b'IHDR',struct.pack('>IIBBBBB',100000,100000,8,2,0,0,0))+chunk(b'IEND',b''))
             svg=DATA/'active.svg'; svg.write_text('<svg onload="alert(1)"/>')
             assert import_sources([str(corrupt),str(oversized),str(pixels),str(svg)])['rejected']==4
+        ''')
+
+    def check_tiff_orientation_matches_metadata_and_derivative(self, orientation):
+        self.run_engine("ORIENTATION = " + repr(orientation) + "\n" + textwrap.dedent('''
+            import hashlib, io
+            from PIL import Image
+            from rag_worker.media_sources import image_info, image_jpeg
+            from rag_worker.desktop_import import import_sources
+            path = DATA / 'oriented.tif'
+            exif = Image.Exif(); exif[274] = ORIENTATION
+            Image.new('RGB', (20, 10), 'red').save(path, exif=exif)
+            original = path.read_bytes(); sha = hashlib.sha256(original).hexdigest()
+            metadata = image_info(path)
+            with Image.open(io.BytesIO(image_jpeg(original))) as derivative:
+                assert derivative.size == (10, 20), derivative.size
+                assert (metadata['width'], metadata['height']) == derivative.size, metadata
+            assert metadata['duration'] is None and not metadata['has_audio'] and not metadata['has_video']
+            plan = import_sources([str(path)], preview=True)
+            item = plan['items'][0]
+            assert (item['width'], item['height']) == (10, 20), item
+            assert import_sources([str(path)], expected=plan)['imported'] == 1
+            with database() as db:
+                row = db.execute('SELECT * FROM recordings').fetchone()
+                assert (row['width'], row['height']) == (10, 20)
+                assert row['duration'] is None and row['sha256'] == sha and row['id'] == sha[:32]
+            assert path.read_bytes() == original
+        '''))
+
+    def test_tiff_orientation_six_matches_metadata_and_derivative(self):
+        self.check_tiff_orientation_matches_metadata_and_derivative(6)
+
+    def test_tiff_orientation_eight_matches_metadata_and_derivative(self):
+        self.check_tiff_orientation_matches_metadata_and_derivative(8)
+
+    def test_rgba_derivative_keeps_visible_foreground_and_composites_onto_white(self):
+        self.run_engine('''
+            import io
+            from PIL import Image
+            from rag_worker.media_sources import image_info, image_jpeg
+            path = DATA / 'transparent.png'
+            image = Image.new('RGBA', (96, 64), (0, 0, 0, 0))
+            image.paste((0, 0, 0, 255), (32, 16, 64, 48))
+            image.paste((255, 0, 0, 128), (72, 16, 88, 48))
+            exif = Image.Exif(); exif[274] = 6
+            image.save(path, exif=exif)
+            original = path.read_bytes()
+            metadata = image_info(path)
+            for edge in (1536, 2048):
+                with Image.open(io.BytesIO(image_jpeg(original, max_edge=edge))) as derivative:
+                    assert derivative.size == (64, 96)
+                    assert (metadata['width'], metadata['height']) == derivative.size
+                    assert min(derivative.getpixel((32, 8))) > 245, 'Transparent black must become white'
+                    assert max(derivative.getpixel((32, 48))) < 10, 'Opaque black foreground must remain visible'
+                    r, g, b = derivative.getpixel((32, 80))
+                    assert r > 240 and 110 < g < 145 and 110 < b < 145, (r, g, b)
+            assert path.read_bytes() == original
+        ''')
+
+    def test_palette_derivative_hides_transparent_palette_colour(self):
+        self.run_engine('''
+            import io
+            from PIL import Image
+            from rag_worker.media_sources import image_jpeg
+            path = DATA / 'transparent.gif'
+            image = Image.new('P', (96, 64), 0)
+            image.putpalette([255, 0, 0, 0, 0, 0] + [0] * 762)
+            image.paste(1, (32, 16, 64, 48))
+            image.save(path, transparency=0, optimize=False)
+            original = path.read_bytes()
+            for edge in (1536, 2048):
+                with Image.open(io.BytesIO(image_jpeg(original, max_edge=edge))) as derivative:
+                    assert derivative.size == (96, 64)
+                    assert min(derivative.getpixel((8, 32))) > 245, 'Hidden red palette colour must become white'
+                    assert max(derivative.getpixel((48, 32))) < 10, 'Black foreground must remain visible'
+            assert path.read_bytes() == original
         ''')
 
     def test_image_failure_retry_keeps_finished_work_and_reports_pending_failed_coverage(self):

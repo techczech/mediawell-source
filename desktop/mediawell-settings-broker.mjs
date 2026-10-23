@@ -1,6 +1,6 @@
 import http from 'node:http';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
-import { values } from '../shared/mediawell-shell.mjs';
+import { normaliseWorkerAddress, values } from '../shared/mediawell-shell.mjs';
 
 export async function startSettingsBroker(store, slots) {
   const token = randomBytes(32).toString('hex');
@@ -19,7 +19,7 @@ export async function startSettingsBroker(store, slots) {
         const { inference_mode, remote_url, remote_consent } = values(store.view());
         const saved = await slots.get('remote_token');
         const credential = saved ? JSON.parse(saved) : null;
-        const remote_token = credential?.url === remote_url.replace(/\/$/, '') ? credential.token : '';
+        const remote_token = credential && normaliseWorkerAddress(credential.url) === remote_url ? credential.token : '';
         if (remote_token && (typeof remote_token !== 'string' || remote_token.length > 4096 || /[\r\n\0]/.test(remote_token))) throw new Error();
         response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Connection': 'close' });
         response.end(JSON.stringify({ inference_mode, remote_url, remote_consent, remote_token }));
