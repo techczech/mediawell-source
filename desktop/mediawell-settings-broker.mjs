@@ -16,13 +16,19 @@ export async function startSettingsBroker(store, slots) {
       try {
         await store.reload();
         if (store.problem()) throw new Error();
-        const { inference_mode, remote_url, remote_consent } = values(store.view());
+        const current = values(store.view());
+        const { inference_mode, remote_url, remote_consent } = current;
         const saved = await slots.get('remote_token');
         const credential = saved ? JSON.parse(saved) : null;
         const remote_token = credential && normaliseWorkerAddress(credential.url) === remote_url ? credential.token : '';
         if (remote_token && (typeof remote_token !== 'string' || remote_token.length > 4096 || /[\r\n\0]/.test(remote_token))) throw new Error();
+        const ollamaSaved = await slots.get('ollama_token');
+        const ollamaCredential = ollamaSaved ? JSON.parse(ollamaSaved) : null;
+        const ollama_token = ollamaCredential && normaliseWorkerAddress(ollamaCredential.url) === current.ollama_url && ollamaCredential.model === current.ollama_model && ollamaCredential.digest === current.ollama_digest ? ollamaCredential.token : '';
+        if (ollama_token && (typeof ollama_token !== 'string' || ollama_token.length > 4096 || /[\r\n\0]/.test(ollama_token))) throw new Error();
+        const roles = Object.fromEntries(Object.entries(current).filter(([key]) => key.endsWith('_route') || key.endsWith('_consent') || ['ollama_url','ollama_model','ollama_digest'].includes(key)));
         response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', 'Connection': 'close' });
-        response.end(JSON.stringify({ inference_mode, remote_url, remote_consent, remote_token }));
+        response.end(JSON.stringify({ inference_mode, remote_url, remote_consent, remote_token, ...roles, ollama_token }));
       } catch {
         response.writeHead(503); response.end();
       }

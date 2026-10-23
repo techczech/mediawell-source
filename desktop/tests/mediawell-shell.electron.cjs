@@ -68,7 +68,7 @@ app.whenReady().then(async () => {
   browserSession.webRequest.onBeforeSendHeaders((details, cb) => cb({ requestHeaders: requestHeaders(details, origin, 'synthetic-engine-token', trusted) }));
   window = new BrowserWindow({ show: false, width: 1440, height: 960, webPreferences: { preload: path.join(root, 'desktop/archive-preload.cjs'), session: browserSession, additionalArguments: ['--mediawell-app-version=0.2.0'], sandbox: true, nodeIntegration: false, contextIsolation: true, backgroundThrottling: false } });
   trusted.add(window.webContents.id);
-  const runtime = { state: { status: 'ready' }, origin, request: async (route, options) => ({ ok: true, json: async () => ({ ok: true, detail: 'Synthetic compatible worker.' }) }) };
+  const runtime = { state: { status: 'ready' }, origin, request: async (route, options) => ({ ok: true, json: async () => options?.body?.generation_route === 'ollama' ? ({ ok: true, detail: 'Generation: Ollama synthetic:latest (text only)', roles: { generation: { ok: true, provider: 'ollama', model: 'synthetic:latest', digest: 'a'.repeat(64), capabilities: ['generation'] } } }) : ({ ok: true, detail: 'Synthetic compatible worker.' }) }) };
   const { installMediaWellShell } = await import('../mediawell-shell.mjs');
   const cipher = { isEncryptionAvailable: () => true, encryptString: text => Buffer.from(text).map(b => b ^ 91), decryptString: bytes => Buffer.from(bytes).map(b => b ^ 91).toString() };
   shared = await installMediaWellShell({ electron: { ...electron, safeStorage: cipher, dialog: { showSaveDialog: async () => { saveDialogs++; return { canceled: false, filePath: path.join(state, 'settings-export.json') }; }, showOpenDialog: async () => { openDialogs++; return { canceled: false, filePaths: [path.join(state, 'settings-import.json')] }; } } }, mainWindow: window, runtime, support: path.join(state, 'support'), hidden: true, validateMain: event => validateSender(event, window.webContents, bootstrapURL(path.join(root, 'desktop/archive-bootstrap.html')), origin) });
@@ -138,6 +138,38 @@ app.whenReady().then(async () => {
   assert.equal((await settings.webContents.executeJavaScript(`window.bridleSettings.undoBatch(${JSON.stringify(applied.batch)})`)).ok, true);
   assert.equal(shared.store.view().settings.dimensions, 512);
   passed.push('Settings import previews, applies and undoes through IPC; secret projections and export stay redacted');
+  // Real native Settings and CLI share role values; probe metadata pins identity
+  // without processing content or exposing encrypted credentials to any window.
+  shared.host.openSettingsWindow('inference');
+  await waitFor(() => settings.webContents.executeJavaScript('document.body.textContent.includes("Search embeddings destination")'));
+  for (const [key,value] of Object.entries({ transcription_route:'local',embedding_route:'worker',generation_route:'ollama',ollama_url:'http://127.0.0.1:11434',ollama_model:'synthetic:latest' })) {
+    assert.equal((await settings.webContents.executeJavaScript(`window.bridleSettings.set(${JSON.stringify(key)},${JSON.stringify(value)})`)).ok,true,key);
+  }
+  assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.setSecret("ollama_token","synthetic-ollama-ui-secret")')).ok,true);
+  const probe = await settings.webContents.executeJavaScript('window.mediawellConnection.test()');
+  assert.equal(probe.ok,true);
+  assert.equal(shared.store.view().settings.ollama_digest,'a'.repeat(64));
+  const brokerRead = async () => (await fetch(shared.broker.origin+'/settings',{headers:{Authorization:'Bearer '+shared.broker.token}})).json();
+  assert.equal((await brokerRead()).ollama_token,'synthetic-ollama-ui-secret');
+  assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.set("generation_consent",true)')).ok,true);
+  assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.set("ollama_model","other:latest")')).ok,false);
+  const roleCli = spawnSync(process.execPath,[path.join(root,'desktop/mediawell-cli.mjs'),'settings','set','embedding_route','local','--json','--agent','hidden-role-test'],{env:{...process.env,ELECTRON_RUN_AS_NODE:'1',MEDIAWELL_SUPPORT:path.join(state,'support')},encoding:'utf8'});
+  assert.equal(roleCli.status,0,roleCli.stderr);
+  await waitFor(()=>settings.webContents.executeJavaScript('window.bridleSettings.view().then(v=>v.state.settings.embedding_route==="local")'));
+  assert(!JSON.stringify(await settings.webContents.executeJavaScript('window.bridleSettings.view()')).includes('synthetic-ollama-ui-secret'));
+  assert(!JSON.stringify(await js('window.archiveDesktop.shellState()')).includes('synthetic-ollama-ui-secret'));
+  await settings.webContents.executeJavaScript('window.bridleSettings.exportSettings()');
+  assert(!(await fs.readFile(path.join(state,'settings-export.json'),'utf8')).includes('synthetic-ollama-ui-secret'));
+  const forged=JSON.parse(await fs.readFile(path.join(state,'settings-export.json'),'utf8'));
+  Object.assign(forged.settings,{generation_route:'worker',ollama_url:'https://other.example',generation_consent:true,ollama_token:'injected-secret'});
+  const rolePreview=shared.store.previewImport(forged);
+  assert(!rolePreview.changes.some(row=>['generation_route','ollama_url','generation_consent','ollama_token'].includes(row.key)));
+  assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.set("generation_consent",false)')).ok,true);
+  assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.set("ollama_model","other:latest")')).ok,true);
+  assert.equal((await brokerRead()).ollama_token,'');
+  await shared.store.resetSection('inference');
+  passed.push('native role Settings, CLI and metadata pinning share one store; consent, imports and secret projections preserve destination authority');
+
   const sj = source => settings.webContents.executeJavaScript(source).catch(error => { throw new Error(error.message + ' Source: ' + source); });
   const cliSettings = (...args) => spawnSync(process.execPath, [path.join(root, 'desktop/mediawell-cli.mjs'), 'settings', ...args, '--json', '--agent', 'hidden-test'], { env: { ...process.env, ELECTRON_RUN_AS_NODE:'1', MEDIAWELL_SUPPORT:path.join(state,'support') }, encoding:'utf8' });
   assert.deepEqual(Menu.getApplicationMenu().items.map(item=>item.label), ['MediaWell','Edit','View','Search','Sources','Models','Window','Help']);

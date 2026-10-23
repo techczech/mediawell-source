@@ -11,6 +11,7 @@ const panelNames: Record<DesktopPanel, string> = { archive: 'Manage recordings',
 export function useArchiveDesktop(setPanel: (panel: string | null) => void, refreshArchive: () => Promise<void>, inferenceBusy = false) {
   const bridge = window.archiveDesktop;
   const [state, setState] = useState<DesktopState | null>(null);
+  const [reindexReview, setReindexReview] = useState(false);
   const [pending, setPending] = useState('');
   const [error, setError] = useState('');
   const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
@@ -48,7 +49,7 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
       if (connectionFailed.current) { connectionFailed.current = false; setError(''); retry.current = null; }
       if (!initialised.current) {
         initialised.current = true; syncSettings(next.settings);
-        if (next.settings.inference_mode === 'local' && next.models.some(model => model.status !== 'ready')) setPanel('models');
+        if (next.processing_ready === false || next.processing_ready === undefined && next.settings.inference_mode === 'local' && next.models.some(model => model.status !== 'ready')) setPanel('models');
       }
     } catch {
       if (alive.current && request === revision.current) {
@@ -105,7 +106,7 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
       setNotice('Import cancelled. No sources were added.'); retry.current = null;
     });
   };
-  const process = (action: 'start' | 'pause' | 'resume') => void perform(action === 'pause' ? 'Pause processing' : action === 'resume' ? 'Resume processing' : 'Start processing', async () => {
+  const process = (action: 'start' | 'pause' | 'resume' | 'reindex') => void perform(action === 'pause' ? 'Pause processing' : action === 'resume' ? 'Resume processing' : action === 'reindex' ? 'Reindex library' : 'Start processing', async () => {
     setState(await desktopApi.process(action));
     await refreshRef.current();
   });
@@ -156,6 +157,7 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
     { id: 'desktop-import-files', label: 'Import media files', shortcut: '', run: () => importSources('files') },
     { id: 'desktop-import-folder', label: 'Import a media folder', shortcut: '', run: () => importSources('folder') },
     { id: 'desktop-import-zip', label: 'Import a standard ZIP archive', shortcut: '', run: () => importSources('archive') },
+    { id: 'desktop-reindex', label: 'Reindex the library with the selected embedding contract', shortcut: '', run: () => { setReindexReview(true); setPanel('archive'); } },
     { id: 'desktop-process-start', label: 'Start processing queued recordings', shortcut: '', run: () => process('start') },
     { id: 'desktop-process-pause', label: 'Pause processing after the current recording', shortcut: '', run: () => process('pause') },
     { id: 'desktop-process-resume', label: 'Resume processing recordings', shortcut: '', run: () => process('resume') },
@@ -178,9 +180,9 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
   ] : [];
   function execute(id: string) { commands.find(command => command.id === id)?.run(); }
   const remote = state?.settings.inference_mode === 'remote';
-  const readiness = !!state && (remote ? state.settings.remote_consent : (state.required_processing_models || ['embedding', 'transcription']).every(id => state.models.some(model => model.id === id && model.status === 'ready')));
+  const readiness = !!state && (state.processing_ready ?? (remote ? state.settings.remote_consent : (state.required_processing_models || ['embedding', 'transcription']).every(id => state.models.some(model => model.id === id && model.status === 'ready'))));
   return { bridge, state, pending, error, notice, importPreview, mode, url, token, clearToken, consent, testResult, filter, licences, inferenceBusy,
-    setFilter, setLicences, commands, execute, remote, readiness, discardCredential, editDraft, setMode, setUrl, setToken, setConsent, setClearToken,
+    reindexReview, setReindexReview, confirmReindex: () => { setReindexReview(false); process('reindex'); }, setFilter, setLicences, commands, execute, remote, readiness, discardCredential, editDraft, setMode, setUrl, setToken, setConsent, setClearToken,
     hasRetry: !!retry.current };
 }
 
@@ -201,7 +203,7 @@ export function DesktopSettings({ desktop, filter }: { desktop: DesktopControlle
   return <section className="desktop-settings">
     {matches('running version archive search desktop engine') && <p className="small muted">Archive Search {desktop.bridge.version}{desktop.state && ` · Engine ${desktop.state.version}`}</p>}
     {matches('models download local transcription speech visual embeddings answers generation') && <div><h3>Models on this Mac</h3><p className="small muted">{desktop.state ? `${desktop.state.models.filter(model => model.status === 'ready').length} of ${desktop.state.models.length} ready` : 'Checking model state…'}</p><button className="secondary-button" onClick={() => desktop.execute('desktop-models')}>Manage model downloads</button></div>}
-    {matches('inference remote local connection url credential consent privacy') && <div><h3>Inference destination</h3><p className="small muted">{!desktop.state ? 'Checking inference settings…' : desktop.remote ? 'Your configured worker · recordings and index stay on this Mac.' : 'This Mac · inference stays local.'}</p><button className="secondary-button" onClick={() => desktop.execute('desktop-inference')}>Configure inference</button></div>}
+    {matches('inference remote local connection url credential consent privacy') && <div><h3>Inference destination</h3><p className="small muted">{!desktop.state ? 'Checking inference settings…' : 'Each role uses its saved destination. Open Inference to review transfers.'}</p><button className="secondary-button" onClick={() => desktop.execute('desktop-inference')}>Configure inference</button></div>}
     {matches('archive import processing queue export recordings') && <button className="secondary-button" onClick={() => desktop.execute('desktop-archive')}>Manage recordings and processing</button>}
     {matches('history changes inference preferences consent') && !!desktop.state?.history.length && <div><h3>Inference setting history</h3>{desktop.state.history.slice(-20).reverse().map((entry, index) => <p className="setting-history" key={index}>{entry.inference_mode === 'remote' ? 'Remote inference' : entry.inference_mode === 'local' ? 'Local inference' : 'Inference settings changed'}{(entry.at || entry.time) && <small>{new Date(entry.at || entry.time! * 1000).toLocaleString()}</small>}</p>)}<p className="small muted">Credentials are excluded from history.</p></div>}
   </section>;
@@ -241,6 +243,7 @@ export function DesktopPanel({ desktop, panel, setPanel, recordings }: { desktop
       {notice && <p className="desktop-notice" role="status"><Check size={16}/>{notice}</p>}
       {!state && <div className="empty-state"><h3>Connecting to the archive engine</h3><p>The runtime is managed by Archive Search. Retry if the engine is unavailable.</p><button onClick={() => execute('desktop-refresh')}>Retry connection</button></div>}
       {state && panel === 'models' && <>
+        <RoleDestinations state={state}/>
         <div className="setup-intro"><span className="section-eyebrow">PREPARE THIS MAC</span><h3>Choose the models you need</h3><p>Downloads use your internet connection. Once ready, these models run on this Mac. Recording files remain untouched.</p></div>
         <div className="setup-progress"><progress value={state.models.filter(model => model.status === 'ready').length} max={state.models.length || 1}/><span>{state.models.filter(model => model.status === 'ready').length} of {state.models.length} models ready</span></div>
         {state.models.map(model => <section className="model-row" key={model.id}>
@@ -255,6 +258,8 @@ export function DesktopPanel({ desktop, panel, setPanel, recordings }: { desktop
         <div className="desktop-actions desktop-section-actions"><button className="primary-button" disabled={!desktop.readiness || !!pending} onClick={() => execute('desktop-archive')}>Continue to recordings</button><button className="secondary-button" onClick={() => execute('desktop-inference')}>Use another machine</button><button className="icon-button" aria-label="Refresh model status" onClick={() => execute('desktop-refresh')}><RefreshCw size={16}/></button></div>
       </>}
       {state && panel === 'archive' && <>
+        {state.embedding_index?.reindex_required && <p role="alert" className="error-message">This index uses an incompatible or unknown embedding space. Reindex explicitly before searching or processing.</p>}
+        {desktop.reindexReview && <section aria-label="Review library reindex"><h3>Reindex this library?</h3><p>Every source becomes unavailable to search until it is rebuilt with the selected embedding contract. Source and evidence identifiers are preserved. This uses the selected transcription and embedding destinations and their transfer consent.</p><button disabled={locked || !!desktop.importPreview} onClick={desktop.confirmReindex}>Reindex library</button><button onClick={()=>desktop.setReindexReview(false)}>Cancel reindex</button></section>}
         <p className="small muted desktop-intro">Add audio, video or image files, a folder, or a standard ZIP. Originals stay in place; ZIP contents are copied into private app storage. Processing starts only when you choose it.</p>
         <div className="desktop-actions"><button className="secondary-button" disabled={locked} onClick={() => execute('desktop-import-files')}><FolderPlus size={15}/>Add files</button><button className="secondary-button" disabled={locked} onClick={() => execute('desktop-import-folder')}>Add folder</button><button className="secondary-button" disabled={locked} onClick={() => execute('desktop-import-zip')}>Import ZIP</button></div>
         {desktop.importPreview && <section className="import-report" aria-label="Review media import"><h3>Review media import</h3><p>{desktop.importPreview.imported} new · {desktop.importPreview.duplicate} duplicate · {desktop.importPreview.repaired || 0} source locations repaired · {desktop.importPreview.rejected} rejected</p>
@@ -273,7 +278,7 @@ export function DesktopPanel({ desktop, panel, setPanel, recordings }: { desktop
           <div className="desktop-actions">{job?.state === 'processing' || job?.state === 'pausing' ? <button className="secondary-button" disabled={!!pending || job.state === 'pausing'} onClick={() => execute('desktop-process-pause')}>Pause after recording</button> : <button className="primary-button" disabled={locked || downloading || !desktop.readiness || !!desktop.importPreview || !(state.pending_recordings ?? recordings.filter(r => r.status !== 'indexed').length) && job?.state !== 'error' && job?.state !== 'paused'} onClick={() => execute(job?.state === 'paused' ? 'desktop-process-resume' : job?.state === 'error' ? 'desktop-process-retry' : 'desktop-process-start')}>{job?.state === 'paused' ? 'Resume processing' : job?.state === 'error' ? 'Retry processing' : 'Start processing'}</button>}</div>
           <p className="small muted">Pause stops at a safe recording boundary. Resume keeps completed work. If a source moved, add its new location using Add files.</p>
         </section></div>
-        <div className="desktop-actions desktop-section-actions"><button className="secondary-button" onClick={() => execute('desktop-refresh')}>Refresh library</button><button className="secondary-button" disabled={!!pending} onClick={() => execute('desktop-export')}>Export catalogue and transcripts</button></div>
+        <div className="desktop-actions desktop-section-actions"><button className="secondary-button" onClick={() => execute('desktop-refresh')}>Refresh library</button><button className="secondary-button" disabled={locked || !!desktop.importPreview} onClick={() => execute('desktop-reindex')}>Review reindex</button><button className="secondary-button" disabled={!!pending} onClick={() => execute('desktop-export')}>Export catalogue and transcripts</button></div>
       </>}
       {state && panel === 'inference' && <form autoComplete="off" onSubmit={event => { event.preventDefault(); execute('desktop-save-inference'); }}>
         <p className="small muted desktop-intro">Recordings and the search index stay on this Mac. Choose where transcription, embeddings and answers run. Archive Search never switches destinations automatically.</p>
@@ -293,4 +298,9 @@ export function DesktopPanel({ desktop, panel, setPanel, recordings }: { desktop
       </form>}
     </div>
   </Modal>;
+}
+
+function RoleDestinations({state}:{state:DesktopState}) {
+  if (!state.role_destinations) return null;
+  return <section aria-label="Selected model destinations"><h3>Selected destinations</h3>{Object.entries(state.role_destinations).map(([role,route])=><p key={role}><strong>{role === 'embedding' ? 'Search embeddings' : role === 'transcription' ? 'Speech transcription' : 'Answers and generation'}: </strong>{route?.error || (route?.provider === 'local' ? 'Managed models on this Mac' : `${route?.provider === 'ollama' ? 'Ollama' : 'Matching worker'} · ${route?.url}${route?.model ? ` · ${route.model}` : ''}`)}{route?.provider !== 'local' && !route?.error && !route?.consent && ' · transfer consent required'}</p>)}</section>;
 }

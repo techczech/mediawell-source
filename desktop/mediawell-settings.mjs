@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import { constants, openSync, closeSync, fstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { SettingsStore } from '@app-patterns/settings/node';
-import { schema, commandAdapter, legacyChord, settingsWriteRule, values } from '../shared/mediawell-shell.mjs';
+import { schema, commandAdapter, legacyChord, settingsWriteRule, values, inferenceKeys } from '../shared/mediawell-shell.mjs';
 import { ArchivePreferences } from './archive-preferences.cjs';
 import { randomBytes } from 'node:crypto';
 
@@ -44,7 +44,7 @@ export const settingsOptions = (support, version) => ({ dir: path.join(support, 
     const rejection = settingsWriteRule(proposal);
     if (rejection) return rejection;
     const old = values(proposal.before), next = values(proposal.next);
-    if (['inference_mode', 'remote_url', 'remote_consent'].some(key => old[key] !== next[key])) {
+    if (inferenceKeys.some(key => old[key] !== next[key])) {
       const problem = inferenceChangeProblem(support);
       if (problem) return { reject: problem };
     }

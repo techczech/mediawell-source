@@ -169,8 +169,14 @@ def extract_frame(recording, sample_time, frame):
 
 
 def index_recording(recording, transcript, visual=True):
+    from .embedding_space import require_compatible
+    if DESKTOP:
+        with database() as db:
+            require_compatible(db)
     if recording["media_kind"] == "image":
         return index_image(recording)
+    from .embedding_space import write_snapshot
+    snapshot = write_snapshot() if DESKTOP else None
     from .embeddings import encode
     chunks = chunk_cues(transcript["cues"], recording["duration"], tokenised=transcript["engine"].startswith("Parakeet"))
     if visual and recording["has_video"]:
@@ -201,8 +207,12 @@ def index_recording(recording, transcript, visual=True):
         vectors = encode([{"image": path} for path in by_hash.values()], batch_size=8)
         unique_vectors = dict(zip(by_hash, vectors))
         frame_vectors = {i: unique_vectors[hashes[i]] for i in visual_indices}
+    from .embedding_space import require_compatible, finish_reindex
     # Readers see either the previous complete recording or this complete recording.
     with database() as db:
+        if DESKTOP:
+            db.execute('BEGIN IMMEDIATE')
+            require_compatible(db, write=True, snapshot=snapshot)
         db.execute("DELETE FROM passages WHERE recording_id=?", (recording["id"],))
         db.executemany("INSERT INTO passages VALUES(?,?,?,?,?,?,?,?)", [
             (c["id"], recording["id"], c["start"], c["end"], c["text"], c["frame"],
@@ -214,10 +224,14 @@ def index_recording(recording, transcript, visual=True):
         db.execute("UPDATE recordings SET status=?,transcript_source=?,error=?,visual_complete=?,index_version=3 WHERE id=?",
                    ("indexed" if searchable else "error", transcript["engine"],
                     None if all_frames or not visual or not recording["has_video"] else "FrameExtractionIncomplete", int(all_frames), recording["id"]))
+        if DESKTOP:
+            finish_reindex(db)
     return len(chunks)
 
 
 def index_image(recording):
+    from .embedding_space import write_snapshot
+    snapshot = write_snapshot() if DESKTOP else None
     from .embeddings import encode
     from .media_sources import read_image, image_jpeg
     content = read_image(recording['path'], recording['sha256'])
@@ -231,11 +245,17 @@ def index_image(recording):
     finally:
         partial.unlink(missing_ok=True)
     vector = encode([{'image': str(frame)}])[0]
+    from .embedding_space import require_compatible, finish_reindex
     with database() as db:
+        if DESKTOP:
+            db.execute('BEGIN IMMEDIATE')
+            require_compatible(db, write=True, snapshot=snapshot)
         db.execute('DELETE FROM passages WHERE recording_id=?', (recording['id'],))
         db.execute('INSERT INTO passages VALUES(?,?,?,?,?,?,?,?)',
                    (recording['id']+'-image', recording['id'], None, None, '', str(frame), None, vector.tobytes()))
         db.execute("UPDATE recordings SET status='indexed',transcript_source=NULL,error=NULL,visual_complete=1,index_version=3 WHERE id=?", (recording['id'],))
+        if DESKTOP:
+            finish_reindex(db)
     return 1
 
 

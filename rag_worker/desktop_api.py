@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
 from .desktop_config import (DesktopError, candidate_settings, private_json, public_settings,
                              read_json, save_settings)
-from .desktop_jobs import JobManager, PENDING_PREDICATE
+from .desktop_jobs import JobManager, PENDING_PREDICATE, required_processing_roles
 from .desktop_models import CATALOGUE, model_state
 from .storage import DATA, database
 from .media_catalogue import coverage
@@ -36,15 +36,25 @@ class ImportRequest(BaseModel):
 
 
 class ProcessRequest(BaseModel):
-    action: Literal["start", "pause", "resume"]
+    action: Literal["start", "pause", "resume", "reindex"]
 
 
 class SettingsRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    inference_mode: Literal["local", "remote"]
+    inference_mode: Literal["local", "remote"] | None = None
     remote_url: str = Field(default="", max_length=2048)
     remote_token: str | None = Field(default=None, max_length=4096)
     remote_consent: bool = False
+    transcription_route: Literal['inherit', 'local', 'worker', 'ollama'] | None = None
+    embedding_route: Literal['inherit', 'local', 'worker', 'ollama'] | None = None
+    generation_route: Literal['inherit', 'local', 'worker', 'ollama'] | None = None
+    transcription_consent: bool | None = None
+    embedding_consent: bool | None = None
+    generation_consent: bool | None = None
+    ollama_url: str | None = Field(default=None, max_length=2048)
+    ollama_model: str | None = Field(default=None, max_length=256)
+    ollama_digest: str | None = Field(default=None, max_length=64)
+    ollama_token: str | None = Field(default=None, max_length=4096)
 
 
 def safe_control(operation):
@@ -62,9 +72,26 @@ def state():
     job = manager.job()
     with database() as db:
         pending = db.execute(f"SELECT count(*) FROM recordings WHERE {PENDING_PREDICATE}").fetchone()[0]
-        needs_asr = bool(db.execute(f"SELECT 1 FROM recordings WHERE has_audio=1 AND ({PENDING_PREDICATE}) LIMIT 1").fetchone())
-    return {"coverage": coverage(), "required_processing_models": ["embedding"] + (["transcription"] if needs_asr else []), "version": os.environ.get("SESSION_SEARCH_VERSION", "0.1.0"),
-            "models": [model_state(key) for key in CATALOGUE], "settings": public_settings(),
+        roles = required_processing_roles(db)
+    from .inference_routes import route_for, public_routes
+    from .desktop_config import config
+    from .embedding_space import index_status
+    current = config()
+    local_models = []
+    route_ready = True
+    for role in roles:
+        try:
+            route = route_for(current, role, transfer=True)
+            if route['provider'] == 'local':
+                local_models.append(role)
+        except DesktopError:
+            route_ready = False
+    models = [model_state(key) for key in CATALOGUE]
+    index = index_status()
+    ready = index["compatible"] and route_ready and all(any(row['id'] == role and row['status'] == 'ready' for row in models) for role in local_models)
+    return {"processing_ready": ready, "required_local_models": local_models,
+            "role_destinations": public_routes(current), "embedding_index": index, "coverage": coverage(), "required_processing_models": roles, "version": os.environ.get("SESSION_SEARCH_VERSION", "0.1.0"),
+            "models": models, "settings": public_settings(),
             "job": job, "pending_recordings": pending, "import_report": job.get("import_report", {}),
             "history": read_json(DATA / "desktop-settings-history.json", [])}
 
@@ -135,7 +162,13 @@ def cancel_import(request: ImportRequest):
 @router.post("/process")
 def process_recordings(request: ProcessRequest):
     def operation():
-        if request.action == "pause":
+        if request.action == 'reindex':
+            if manager.busy():
+                raise DesktopError('Pause the current job before requesting a reindex.')
+            from .embedding_space import request_reindex
+            request_reindex()
+            manager.start('process')
+        elif request.action == "pause":
             manager.pause()
         else:
             manager.start("process")
@@ -162,7 +195,7 @@ def settings(request: SettingsRequest):
 def test_connection(request: SettingsRequest):
     from .desktop_inference import test_connection as test
     try:
-        value = candidate_settings(request.model_dump(exclude_unset=True))
+        value = candidate_settings(request.model_dump(exclude_unset=True), probe=True)
         return test(value)
     except DesktopError as exc:
         return {"ok": False, "detail": str(exc)}

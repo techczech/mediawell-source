@@ -14,6 +14,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from .desktop_config import DesktopError
 from .storage import DATA, DESKTOP, ROOT, database, initialise, public_passage
 from .media_catalogue import coverage, SOURCE_FIELDS, scope_clause
 from .media_sources import read_image, image_jpeg, source_available
@@ -123,7 +124,11 @@ def status(media_kind: Literal['audio', 'video', 'image'] | None = None,
     if DESKTOP:
         from .desktop_config import config
         total["answer_model"] = "Qwen2.5 VL 3B"
-        total["local_only"] = config()["inference_mode"] == "local"
+        from .inference_routes import public_routes
+        routes = public_routes(config())
+        total['role_destinations'] = routes
+        total['answer_model'] = routes['generation'].get('model', 'Qwen2.5 VL 3B')
+        total["local_only"] = all(route.get('provider') == 'local' for route in routes.values())
         total["inference_mode"] = config()["inference_mode"]
     return total
 
@@ -181,6 +186,8 @@ def search(request: SearchRequest):
         with inference_activity() if DESKTOP else nullcontext():
             result = retrieve(request.query, request.mode, request.recording_id, request.limit, request.dimensions, media_kind=request.media_kind)
         return result | {"seconds": round(time.monotonic()-started, 2), "mode": request.mode}
+    except DesktopError as exc:
+        raise HTTPException(409, str(exc)) from None
     except Exception:
         raise HTTPException(503, "Search is unavailable. Check the local model and try again.") from None
     finally:
@@ -196,6 +203,8 @@ def ask(request: AnswerRequest):
         from .desktop_config import inference_activity
         with inference_activity() if DESKTOP else nullcontext():
             return answer(request.query, request.mode, request.recording_id, request.limit, request.dimensions, request.include_frames, media_kind=request.media_kind)
+    except DesktopError as exc:
+        raise HTTPException(409, str(exc)) from None
     except Exception:
         detail = "The answer model could not respond. Check Models and Inference settings, then retry." if DESKTOP else "The local answer model could not respond. Check LM Studio, or use search to inspect sources."
         raise HTTPException(503, detail) from None

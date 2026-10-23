@@ -26,6 +26,7 @@ const definitions = [
   ['desktop-import-files', 'Import media files', 'Sources', ''],
   ['desktop-import-folder', 'Import a media folder', 'Sources', ''],
   ['desktop-import-zip', 'Import a standard ZIP archive', 'Sources', ''],
+  ['desktop-reindex', 'Reindex the library with the selected embedding contract', 'Sources', ''],
   ['desktop-process-start', 'Start processing queued recordings', 'Sources', ''],
   ['desktop-process-pause', 'Pause processing after the current recording', 'Sources', ''],
   ['desktop-process-resume', 'Resume processing recordings', 'Sources', ''],
@@ -63,9 +64,22 @@ export const schema = defineSchema({ app: 'mediawell', sections: [
   { key: 'dark', label: 'Dark appearance', section: 'appearance', type: 'toggle', default: false },
   { key: 'dimensions', label: 'Search dimensions', section: 'search', type: 'choice', default: 768, options: [768, 512, 256, 128].map(value => ({ value, label: String(value) })) },
   { key: 'includeFrames', label: 'Include source frames in answers', section: 'search', type: 'toggle', default: true },
-  { key: 'inference_mode', label: 'Inference destination', section: 'inference', type: 'choice', default: 'local', importable: false, options: [{ value: 'local', label: 'This Mac' }, { value: 'remote', label: 'Another machine' }], help: 'No automatic fallback. Prepare the worker address, credential and transfer consent before choosing another machine.' },
+  { key: 'inference_mode', label: 'Shared destination for inherited roles', section: 'inference', type: 'choice', default: 'local', importable: false, options: [{ value: 'local', label: 'This Mac' }, { value: 'remote', label: 'Another machine' }], help: 'No automatic fallback. Prepare the worker address, credential and transfer consent before choosing another machine.' },
   { key: 'remote_url', label: 'Worker address', section: 'inference', type: 'text', default: '', importable: false, validate: workerAddress, help: 'Your compatible Archive Search worker. Public addresses require HTTPS. Credentials go in Accounts and keys. Changing the address requires fresh transfer consent.' },
-  { key: 'remote_consent', label: 'Allow transfers to this worker', section: 'inference', type: 'toggle', default: false, importable: false, help: 'Your worker may receive audio for transcription, sampled images, queries and retrieved passages. Originals and the index stay on this Mac. The worker has its own storage and privacy rules.' },
+  { key: 'remote_consent', label: 'Allow transfers to this worker', section: 'inference', type: 'toggle', default: false, importable: false, help: 'Roles inheriting the worker destination send normalised mono 16 kHz PCM audio segments (up to 120 seconds), transcript text and titles, search queries, sampled frames, normalised still images, and generation prompts with selected evidence. Original recording containers and the index stay on this Mac. The worker has its own storage and privacy rules.' },
+  ...['transcription', 'embedding', 'generation'].flatMap(role => [
+    { key: role + '_route', label: ({transcription:'Speech transcription',embedding:'Search embeddings',generation:'Answers and generation'})[role] + ' destination', section: 'inference', type: 'choice', default: 'inherit', importable: false,
+      options: [{value:'inherit',label:'Use shared inference destination'}, {value:'local',label:'Managed models on this Mac'}, {value:'worker',label:'Matching archive worker'}, {value:'ollama',label:role === 'generation' ? 'Ollama server' : 'Ollama (unsupported in this preview)'}],
+      help: 'Each role is independent. Ollama supports generation only in this preview. No automatic fallback.' },
+    { key: role + '_consent', label: 'Allow ' + role + ' transfers to the selected server', section: 'inference', type: 'toggle', default: false, importable: false,
+      help: ({transcription:'Sends normalised mono 16 kHz PCM audio segments, at most 120 seconds each. No original recording container is uploaded.',
+        embedding:'Sends transcript text and source titles, search query text, sampled video frames and normalised still images. No audio or original media container is uploaded.',
+        generation:'Sends the generation prompt, search query, selected transcript evidence and titles, plus selected sampled frames and normalised still images when included. No original recording container is uploaded.'})[role] + ' Applies to the explicit role destination. Inherited routes use the shared worker consent. This Mac sends no content to a server.' },
+  ]),
+  { key: 'ollama_url', label: 'Ollama server address', section: 'inference', type: 'text', default: '', importable: false, validate: workerAddress, help: 'Explicitly chosen user-controlled Ollama server. Public addresses require HTTPS. Probes send model metadata and optional authentication, never library content.' },
+  { key: 'ollama_model', label: 'Installed Ollama generation model', section: 'inference', type: 'text', default: '', importable: false, validate: value => value.length <= 256 && !/\s/.test(value) ? null : 'Use an installed model name without whitespace.', help: 'Use the exact installed model name and tag. Test the connection to discover generation, vision and context support. Cloud and delegated models are refused.' },
+  { key: 'ollama_digest', label: 'Tested Ollama model identity', section: 'inference', type: 'text', default: '', importable: false, validate: value => !value || /^[a-f0-9]{64}$/.test(value) ? null : 'Test the connection to pin the SHA-256 model identity.', help: 'Connection testing pins the installed model manifest. Turn off generation consent before testing a replacement. Changing the generation model does not invalidate search embeddings.' },
+  { key: 'ollama_token', label: 'Ollama server credential (optional)', section: 'accounts', type: 'secret', default: null, help: 'For authentication on your server. Encrypted by macOS and bound to this server and selected model identity. Never shown, exported or included in history.' },
   { key: 'remote_token', label: 'Worker credential', section: 'accounts', type: 'secret', default: null, help: 'Encrypted by macOS. The credential is sent only to the configured worker and never returned to a window or exported.' },
 ] });
 export function workerAddress(value) {
@@ -85,11 +99,26 @@ export function normaliseWorkerAddress(value) {
 export function values(state) {
   const result = Object.fromEntries(schema.settings.filter(d => d.type !== 'secret').map(d => [d.key, valueOf(state, schema, d.key)]));
   result.remote_url = normaliseWorkerAddress(result.remote_url);
+  result.ollama_url = normaliseWorkerAddress(result.ollama_url);
   return result;
 }
+export const inferenceKeys = ['inference_mode', 'remote_url', 'remote_consent', 'ollama_url', 'ollama_model', 'ollama_digest', ...['transcription','embedding','generation'].flatMap(role => [role + '_route', role + '_consent'])];
 export function settingsWriteRule({ before, next }) {
   const old = values(before), value = values(next);
-  if (value.inference_mode === 'remote' && (!value.remote_url || !value.remote_consent)) return { reject: 'Enter the worker address and allow the disclosed transfers before selecting remote inference.' };
+  if (value.inference_mode === 'remote' && ['transcription','embedding','generation'].some(role => value[role + '_route'] === 'inherit') && (!value.remote_url || !value.remote_consent)) return { reject: 'Enter the worker address and allow the disclosed transfers before selecting remote inference.' };
+  for (const role of ['transcription','embedding','generation']) {
+    if (old[role + '_route'] !== value[role + '_route'] && value[role + '_route'] === 'inherit' &&
+        value.inference_mode === 'remote' && old.remote_consent && value.remote_consent)
+      return { reject: 'Turn off shared worker consent before assigning a role to inherit it, then consent to the updated roles.' };
+    if (old[role + '_consent'] && value[role + '_consent'] &&
+        (old[role + '_route'] !== value[role + '_route'] ||
+         value[role + '_route'] === 'worker' && old.remote_url !== value.remote_url ||
+         value[role + '_route'] === 'ollama' && ['ollama_url','ollama_model','ollama_digest'].some(key => old[key] !== value[key])))
+      return { reject: 'Turn off this role transfer consent before changing its destination or model, then consent to the new recipient.' };
+    if (value[role + '_consent'] && (value[role + '_route'] === 'worker' && !value.remote_url ||
+        value[role + '_route'] === 'ollama' && (role !== 'generation' || !value.ollama_url || !value.ollama_model || !value.ollama_digest)))
+      return { reject: 'Prepare and test this role destination before allowing its transfers.' };
+  }
   if (old.remote_url !== value.remote_url && old.remote_consent && value.remote_consent) return { reject: 'Turn off transfer consent before changing the worker address, then consent to the new address.' };
 }
 export function legacyChord(text) {
@@ -102,7 +131,7 @@ export function legacyChord(text) {
 }
 // Content operations keep the imported engine's typed API. Later builders extend
 // this inventory alongside the registry, never by inventing a second key table.
-export const contentVerbs = { run: 'search', ask: 'ask', inspect: 'recordings/{id}/source', 'desktop-import-files': 'desktop/import/preview', 'desktop-import-folder': 'desktop/import/preview', 'desktop-import-zip': 'desktop/import/preview', 'desktop-import-confirm': 'desktop/import', 'desktop-import-cancel': 'desktop/import/cancel', 'desktop-process-start': 'desktop/process', 'desktop-process-pause': 'desktop/process', 'desktop-process-resume': 'desktop/process', 'desktop-process-retry': 'desktop/process', 'desktop-export': 'desktop/export' };
+export const contentVerbs = { run: 'search', ask: 'ask', inspect: 'recordings/{id}/source', 'desktop-import-files': 'desktop/import/preview', 'desktop-import-folder': 'desktop/import/preview', 'desktop-import-zip': 'desktop/import/preview', 'desktop-import-confirm': 'desktop/import', 'desktop-import-cancel': 'desktop/import/cancel', 'desktop-reindex': 'desktop/process', 'desktop-process-start': 'desktop/process', 'desktop-process-pause': 'desktop/process', 'desktop-process-resume': 'desktop/process', 'desktop-process-retry': 'desktop/process', 'desktop-export': 'desktop/export' };
 export const commandKinds = Object.fromEntries(registry.defs.map(d => [d.id, contentVerbs[d.id] ? { kind: 'content', verb: contentVerbs[d.id] } : { kind: d.group === 'App' ? 'settings' : 'view', reason: 'ui-navigation' }]));
 
 export function makeCommandContext({ available, selected, query, busy, desktop }) {
@@ -118,7 +147,7 @@ export function makeCommandContext({ available, selected, query, busy, desktop }
     const downloading = state?.models.some(model => model.status === 'downloading');
     if (locked || !desktop.importPreview) off(['desktop-import-confirm', 'desktop-import-cancel'], 'Review an import first.');
     if (desktop.importPreview) off(['desktop-process-start', 'desktop-process-resume', 'desktop-process-retry'], 'Confirm or cancel the reviewed import first.');
-    if (locked) off(['desktop-import-files', 'desktop-import-folder', 'desktop-import-zip', 'desktop-local'], 'Wait for the current job or pause it.');
+    if (locked) off(['desktop-reindex', 'desktop-import-files', 'desktop-import-folder', 'desktop-import-zip', 'desktop-local'], 'Wait for the current job or pause it.');
     if (locked || downloading || !desktop.readiness || !state?.pending_recordings) off(['desktop-process-start'], 'Prepare models and queued recordings, then start processing.');
     if (job !== 'processing' || desktop.pending) off(['desktop-process-pause'], 'There is no running processing job to pause.');
     if (locked || downloading || !desktop.readiness || job !== 'paused') off(['desktop-process-resume'], 'There is no paused job ready to resume.');

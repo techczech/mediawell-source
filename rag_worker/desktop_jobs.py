@@ -18,6 +18,15 @@ IDLE = {"state": "idle", "phase": "", "completed": 0, "queued": 0}
 PENDING_PREDICATE = "status!='indexed' OR index_version!=3 OR ((has_video=1 OR media_kind='image') AND visual_complete=0)"
 
 
+def required_processing_roles(db):
+    rows = db.execute(f"SELECT id,sha256 FROM recordings WHERE has_audio=1 AND ({PENDING_PREDICATE})").fetchall()
+    for row in rows:
+        cached = read_json(DATA / 'transcripts' / (row['id'] + '.json'), {})
+        if not isinstance(cached, dict) or cached.get('source_sha256') != row['sha256']:
+            return ['embedding', 'transcription']
+    return ['embedding']
+
+
 class JobManager:
     def __init__(self):
         self.process = None
@@ -83,16 +92,20 @@ class JobManager:
                 raise DesktopError("An archive job or model download is running. Pause or wait, then retry.")
             self.claim()
             if operation == "process":
-                if config()["inference_mode"] == "local":
-                    # Generation is optional for indexing.
+                from .desktop_config import inference_settings
+                from .desktop_inference import test_connection
+                from .inference_routes import route_for
+                with inference_settings():
                     with database() as db:
-                        has_audio = db.execute(f"SELECT 1 FROM recordings WHERE has_audio=1 AND ({PENDING_PREDICATE}) LIMIT 1").fetchone()
-                    require_models(["embedding"] + (["transcription"] if has_audio else []))
-                else:
-                    from .desktop_inference import destination, test_connection
-                    result = test_connection(destination())
-                    if not result["ok"]:
-                        raise DesktopError(result["detail"])
+                        from .embedding_space import require_compatible
+                        require_compatible(db)
+                        roles = required_processing_roles(db)
+                    current = config()
+                    local = [role for role in roles if route_for(current, role, transfer=True)['provider'] == 'local']
+                    require_models(local)
+                    result = test_connection(current, roles=roles)
+                    if not result['ok']:
+                        raise DesktopError(result['detail'])
             if operation == "download" and payload not in CATALOGUE:
                 raise DesktopError("Choose a model from the catalogue.")
             args = [sys.executable, "-m", "rag_worker.desktop_jobs", operation]
@@ -145,6 +158,12 @@ class JobManager:
 
 
 def run_processing(cancelled, update):
+    from .desktop_config import inference_settings
+    with inference_settings():
+        return _run_processing(cancelled, update)
+
+
+def _run_processing(cancelled, update):
     from .ingestion import index_recording, transcribe
     with database() as db:
         rows = db.execute(f"SELECT * FROM recordings WHERE {PENDING_PREDICATE} ORDER BY id").fetchall()
@@ -175,6 +194,9 @@ def run_processing(cancelled, update):
             with database() as db:
                 db.execute("UPDATE recordings SET status='error',error=? WHERE id=?", (message, recording["id"]))
         done += 1
+    from .embedding_space import finish_reindex
+    with database() as db:
+        finish_reindex(db)
     state = "paused" if cancelled() else "error" if failures else "idle"
     update(state=state, phase="", completed=done, queued=len(rows),
            **({"error": "Some recordings failed. Check their status and start processing to retry."} if failures else {}))

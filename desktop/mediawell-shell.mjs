@@ -17,7 +17,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     host?.storeChanged();
     if (!mainWindow.isDestroyed()) mainWindow.webContents.send('mediawell:shell-changed', snapshot());
   } });
-  const slotOptions = { dir: path.join(support, 'keys'), root: support, cipher: safeStorage, slots: [{ id: 'remote_token', label: 'Worker credential' }] };
+  const slotOptions = { dir: path.join(support, 'keys'), root: support, cipher: safeStorage, slots: [{ id: 'remote_token', label: 'Worker credential' }, { id: 'ollama_token', label: 'Ollama server credential (optional)' }] };
   const slots = new SafeStorageSlots(slotOptions);
   try {
     await migrateEngineCredentials(support, slots, () => recordCredentialMigration(support, app.getVersion()), () => new SafeStorageSlots(slotOptions));
@@ -44,7 +44,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     if (id === 'import-settings') { host.startImport(); return; }
     if (id === 'desktop-inference') { host.openSettingsWindow('inference'); return; }
     if (id === 'desktop-test') { host.openSettingsWindow('connection'); return; }
-    if (id === 'desktop-local') { void store.set('inference_mode', 'local'); return; }
+    if (id === 'desktop-local') { void store.resetSection('inference'); return; }
     if (!hidden) { mainWindow.show(); mainWindow.focus(); }
     mainWindow.webContents.send('mediawell:command', id);
   };
@@ -55,7 +55,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   }
   host = installSettingsWith({ ...electron, BrowserWindow: SettingsWindow }, {
     app, appName: 'MediaWell', store, schema: (await import('../shared/mediawell-shell.mjs')).schema,
-    registry, menus, slots: privateSlots(slots, () => host?.slotsChanged(), () => values(store.view()).remote_url, () => inferenceChangeProblem(support)),
+    registry, menus, slots: privateSlots(slots, () => host?.slotsChanged(), id => { const current = values(store.view()); return id === 'ollama_token' ? { url: current.ollama_url, model: current.ollama_model, digest: current.ollama_digest } : current.remote_url; }, () => inferenceChangeProblem(support)),
     openMain: () => { if (!hidden) { mainWindow.show(); mainWindow.focus(); } }, sendCommand,
     menuContext: () => context, appInfo: { cli: 'mediawell', icon: 'layers' }, extraSections: ['connection'],
     window: { url: settingsURL, preload: path.join(path.dirname(settingsPage), 'mediawell-settings-preload.cjs'), showOnReady: !hidden, title: 'MediaWell Settings' },
@@ -101,10 +101,30 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     noArgs(args);
     if (runtime.state.status !== 'ready') return { ok: false, detail: 'Prepare the runtime before testing inference.' };
     try {
-      const { inference_mode, remote_url, remote_consent } = values(store.view());
-      const response = await runtime.request('/api/desktop/test-connection', { method: 'POST', body: { inference_mode, remote_url, remote_consent } });
+      const current = values(store.view());
+      const body = Object.fromEntries(Object.entries(current).filter(([key]) => ['inference_mode','remote_url','remote_consent','ollama_url','ollama_model','ollama_digest'].includes(key) || key.endsWith('_route') || key.endsWith('_consent')));
+      if (!current.generation_consent && current.generation_route === 'ollama') body.ollama_digest = '';
+      const response = await runtime.request('/api/desktop/test-connection', { method: 'POST', body });
       if (!response.ok) throw new Error();
       const result = await response.json();
+      const generation = result.roles?.generation;
+      // Only metadata from a successful probe can pin a model, and the source
+      // settings must still match the snapshot that was tested.
+      const latest = values(store.view());
+      if (generation?.ok && generation.provider === 'ollama' && !current.generation_consent &&
+          ['generation_route','ollama_url','ollama_model','ollama_digest','generation_consent'].every(key => latest[key] === current[key]) &&
+          typeof generation.digest === 'string' && /^[a-f0-9]{64}$/.test(generation.digest)) {
+        const pinned = await store.set('ollama_digest', generation.digest);
+        if (!pinned.ok) return { ok: false, detail: pinned.error || 'The tested model identity could not be saved.' };
+        const saved = await slots.get('ollama_token');
+        if (saved) {
+          const credential = JSON.parse(saved);
+          if (credential.url === current.ollama_url && credential.model === current.ollama_model && credential.digest === current.ollama_digest) {
+            const rebound = await slots.set('ollama_token', JSON.stringify({ ...credential, digest: generation.digest }));
+            if (!rebound.ok) return { ok: false, detail: 'The model was verified, but its credential could not be associated. Save its credential again in Accounts and keys.' };
+          }
+        }
+      }
       // Engine messages are fixed recovery text; no credentials enter this response.
       return { ok: result.ok === true, detail: typeof result.detail === 'string' ? result.detail : 'The worker could not be verified.' };
     } catch { return { ok: false, detail: 'The worker could not be verified. Check its address, credential and connection.' }; }

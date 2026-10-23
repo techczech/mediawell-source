@@ -9,10 +9,12 @@ export function privateSlots(slots, changed = () => {}, endpoint = () => '', cha
     // Even the optional last-four projection is intentionally omitted.
     list: async () => (await slots.list()).map(({ id, label, status }) => ({ id, label, status })),
     set: async (id, value) => { const problem = changeProblem(); if (problem) return { ok: false, error: problem };
-      if (id !== 'remote_token' || typeof value !== 'string' || !value || value.length > 4096 || /[\r\n\0]/.test(value)) return { ok: false, error: 'Enter a valid worker credential.' };
-      const url = normaliseWorkerAddress(endpoint());
-      if (!url) return { ok: false, error: 'Enter the worker address in Inference before saving its credential.' };
-      const result = await slots.set(id, JSON.stringify({ url, token: value })); if (result.ok) await changed(); return result; },
+      if (!['remote_token', 'ollama_token'].includes(id) || typeof value !== 'string' || !value || value.length > 4096 || /[\r\n\0]/.test(value)) return { ok: false, error: 'Enter a valid worker credential.' };
+      const target = endpoint(id);
+      const binding = typeof target === 'string' ? { url: normaliseWorkerAddress(target) } : { ...target, url: normaliseWorkerAddress(target?.url || '') };
+      if (id === 'ollama_token' && !binding.model) return { ok: false, error: 'Enter the Ollama server and model before saving its credential.' };
+      if (!binding.url) return { ok: false, error: 'Enter the worker address in Inference before saving its credential.' };
+      const result = await slots.set(id, JSON.stringify({ ...binding, token: value })); if (result.ok) await changed(); return result; },
     remove: async id => { const problem = changeProblem(); if (problem) return { ok: false, error: problem }; const result = await slots.remove(id); if (result.ok) await changed(); return result; },
   };
 }

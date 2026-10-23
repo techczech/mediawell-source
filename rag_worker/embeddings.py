@@ -43,7 +43,7 @@ def search(query, mode="combined", recording_id=None, limit=8, dimensions=768, i
     return search_result(query, mode, recording_id, limit, dimensions, internal, media_kind)['hits']
 
 
-def search_result(query, mode="combined", recording_id=None, limit=8, dimensions=768, internal=False, media_kind=None):
+def _search_result(query, mode="combined", recording_id=None, limit=8, dimensions=768, internal=False, media_kind=None):
     from .storage import database, public_passage
     from .media_catalogue import scope_clause, coverage, SOURCE_FIELDS
     where, args = scope_clause(recording_id, media_kind)
@@ -51,6 +51,11 @@ def search_result(query, mode="combined", recording_id=None, limit=8, dimensions
     vector_clause = ' OR '.join(f'p.{view}_vector IS NOT NULL' for view in views)
     with database() as db:
         db.execute('BEGIN')
+        if DESKTOP:
+            from .embedding_space import require_compatible
+            require_compatible(db)
+            from .embedding_space import index_status
+            space_snapshot = index_status(db)
         snapshot_coverage = coverage(mode, recording_id, media_kind, db)
         rows = db.execute(f"""SELECT p.*, r.title, r.transcript_source, {SOURCE_FIELDS} FROM passages p
           JOIN recordings r ON r.id=p.recording_id WHERE r.status='indexed'
@@ -58,6 +63,9 @@ def search_result(query, mode="combined", recording_id=None, limit=8, dimensions
     if not rows:
         return {'hits': [], 'coverage': snapshot_coverage}
     query_vector = normalise(encode([query], query=True)[0], dimensions)
+    if DESKTOP:
+        with database() as db:
+            require_compatible(db, snapshot=space_snapshot)
     scores = np.zeros(len(rows), dtype=np.float32)
     eligible = np.zeros(len(rows), dtype=bool)
     for view in views:
@@ -77,3 +85,11 @@ def search_result(query, mode="combined", recording_id=None, limit=8, dimensions
     ordered = sorted(np.flatnonzero(eligible), key=lambda i: (-float(scores[i]), rows[i]["id"]))
     return {'coverage': snapshot_coverage, 'hits': [public_passage(rows[i]) | {"score": round(float(scores[i]), 5)} |
             ({"_frame_path": rows[i]["frame"]} if internal else {}) for i in ordered[:limit]]}
+
+
+def search_result(query, mode="combined", recording_id=None, limit=8, dimensions=768, internal=False, media_kind=None):
+    from .desktop_config import inference_settings
+    if DESKTOP:
+        with inference_settings():
+            return _search_result(query, mode, recording_id, limit, dimensions, internal, media_kind)
+    return _search_result(query, mode, recording_id, limit, dimensions, internal, media_kind)

@@ -1,5 +1,5 @@
 """Shared catalogue scope and truthful vector eligibility for API and retrieval."""
-from .storage import database
+from .storage import database, DESKTOP
 
 SOURCE_FIELDS = 'r.media_kind,r.duration,r.width,r.height,r.mime_type,r.path'
 
@@ -18,7 +18,11 @@ def coverage(mode='combined', recording_id=None, media_kind=None, db=None):
     rows = db.execute(f"""SELECT r.id,r.status,
         EXISTS(SELECT 1 FROM passages p WHERE p.recording_id=r.id AND {vector}) eligible
         FROM recordings r WHERE {where}""", args).fetchall()
-    searchable = sum(row['status'] == 'indexed' and bool(row['eligible']) for row in rows)
+    compatible = True
+    if DESKTOP:
+        from .embedding_space import index_status
+        compatible = index_status(db)['compatible']
+    searchable = sum(compatible and row['status'] == 'indexed' and bool(row['eligible']) for row in rows)
     return dict(total=len(rows), searchable=searchable, omitted=len(rows)-searchable,
                 pending=sum(row['status'] not in {'indexed', 'error'} for row in rows),
                 failed=sum(row['status'] == 'error' for row in rows),

@@ -66,6 +66,8 @@ def initialise():
 
         from .storage_migrations import migrate_mixed_media
         migrate_mixed_media(db)
+        from .embedding_space import migrate_embedding_provenance
+        migrate_embedding_provenance(db)
 
 
 def write_json(path: Path, value):

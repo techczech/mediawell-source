@@ -18,52 +18,90 @@ _lock = threading.RLock()
 _loaded = {}
 
 
-def destination():
+def destination(role=None):
     value = config()
-    if value["inference_mode"] == "remote":
-        if not value["remote_consent"] or not value["remote_token"]:
-            raise DesktopError("Consent and a worker credential are required. Review Inference settings.")
-        value["remote_url"] = remote_url(value["remote_url"])
-    return value
+    if role is None:
+        # Legacy callers retain the all-role worker check.
+        if value['inference_mode'] == 'remote' and (not value['remote_consent'] or not value['remote_token']):
+            raise DesktopError('Consent and a worker credential are required. Review Inference settings.')
+        return value
+    from .inference_routes import route_for
+    return route_for(value, role, transfer=True)
 
 
 @contextlib.contextmanager
-def remote_client(value):
-    with httpx.Client(base_url=remote_url(value["remote_url"]),
-                      headers={"Authorization": "Bearer " + value["remote_token"]},
-                      timeout=httpx.Timeout(600, connect=10), trust_env=False, follow_redirects=False) as client:
+def remote_client(value, probe=False):
+    url = value.get('url', value.get('remote_url', ''))
+    token = value.get('token', value.get('remote_token', ''))
+    with httpx.Client(base_url=remote_url(url),
+                      headers={'Authorization': 'Bearer ' + token} if token else {},
+                      timeout=httpx.Timeout(30 if probe else 600, connect=10), trust_env=False, follow_redirects=False) as client:
         yield client
 
 
-def compatible(client):
-    response = client.get("/api/worker/identity")
-    response.raise_for_status()
-    payload = response.json()
-    if payload.get("identity") != identity():
-        raise DesktopError("Worker models are incompatible. Install the matching worker and pinned models.")
-    if not all(payload.get("ready", {}).get(key) for key in identity()["models"]):
-        raise DesktopError("Worker models are missing. Download its pinned models, then test again.")
+def compatible(client, roles=None):
+    from .inference_http import request_json
+    payload = request_json(client, 'GET', '/api/worker/identity')
+    expected = identity()
+    actual = payload.get('identity', {})
+    roles = list(expected['models']) if roles is None else roles
+    if (not isinstance(actual, dict) or actual.get('protocol') != expected['protocol'] or
+            'embedding' in roles and actual.get('dimensions') != expected['dimensions'] or
+            not isinstance(actual.get('models'), dict) or
+            any(actual['models'].get(role) != expected['models'][role] for role in roles)):
+        raise DesktopError('Worker models are incompatible. Install the matching worker and pinned models.')
+    if not isinstance(payload.get('ready'), dict) or not all(payload['ready'].get(key) is True for key in roles):
+        raise DesktopError('Worker models are missing for the selected roles. Download its pinned models, then test again.')
+    return actual
 
 
-def test_connection(value):
-    if value["inference_mode"] == "local":
-        return {"ok": True, "detail": "Inference will run on this Mac."}
-    try:
-        with remote_client(value) as client:
-            compatible(client)
-        return {"ok": True, "detail": "Authenticated worker has the same pinned models and protocol."}
-    except DesktopError as exc:
-        return {"ok": False, "detail": str(exc)}
-    except Exception:
-        return {"ok": False, "detail": "Worker could not be verified. Check its address, credential and connection, then retry."}
+def test_connection(value, roles=None):
+    from .inference_routes import route_for, ROLES
+    from .desktop_models import model_state
+    results = {}
+    worker_verified = {}
+    for role in ROLES if roles is None else roles:
+        try:
+            route = route_for(value, role)
+            if route['provider'] == 'local':
+                results[role] = dict(ok=True, provider='local', ready=model_state(role)['status'] == 'ready',
+                                     capabilities=[role] + (['vision'] if role in {'embedding', 'generation'} else []))
+            else:
+                with remote_client(route, probe=True) as client:
+                    if route['provider'] == 'worker':
+                        key = (route['url'], route['token'])
+                        if key not in worker_verified:
+                            # One metadata probe per recipient; still check only the roles selected there.
+                            selected = []
+                            for candidate_role in ROLES if roles is None else roles:
+                                try:
+                                    candidate = route_for(value, candidate_role)
+                                except DesktopError:
+                                    continue
+                                if candidate['provider'] == 'worker' and (candidate['url'], candidate['token']) == key:
+                                    selected.append(candidate_role)
+                            worker_verified[key] = compatible(client, selected)
+                        results[role] = dict(ok=True, ready=True, provider='worker', capabilities=[role] + (['vision'] if role != 'transcription' else []))
+                    else:
+                        from .ollama_provider import metadata
+                        results[role] = dict(ok=True, ready=True, provider='ollama', **metadata(client, route))
+        except DesktopError as exc:
+            results[role] = dict(ok=False, ready=False, detail=str(exc))
+        except Exception:
+            results[role] = dict(ok=False, ready=False, detail='The selected server could not be verified. Check its address, credential and model, then retry.')
+    ok = all(row['ok'] for row in results.values())
+    detail = '; '.join(role.capitalize() + ': ' + (row.get('detail') or
+        ('This Mac' + (' (download required)' if not row.get('ready') else '') if row['provider'] == 'local' else
+         ('Ollama ' + row['model'] + (' (vision)' if 'vision' in row['capabilities'] else ' (text only)') if row['provider'] == 'ollama' else 'matching worker'))) for role, row in results.items())
+    return dict(ok=ok, detail=detail, roles=results)
 
 
-def _post(client, operation, **payload):
-    response = client.post("/api/worker/" + operation, json={"identity": identity(), **payload})
-    response.raise_for_status()
-    body = response.json()
-    if body.get("identity") != identity():
-        raise DesktopError("Worker model identity changed. Test the connection before retrying.")
+def _post(client, operation, expected=None, **payload):
+    from .inference_http import request_json
+    expected = identity() if expected is None else expected
+    body = request_json(client, 'POST', '/api/worker/' + operation, {'identity': expected, **payload})
+    if body.get('identity') != expected:
+        raise DesktopError('Worker model identity changed. Test the connection before retrying.')
     return body
 
 
@@ -84,16 +122,23 @@ def local_encode(inputs, query=False, batch_size=8):
 
 
 def encode(inputs, query=False, batch_size=8):
-    value = destination()
-    if value["inference_mode"] == "local":
-        return local_encode(inputs, query, batch_size)
+    value = destination("embedding")
+    if value["provider"] == "local":
+        vectors = np.asarray(local_encode(inputs, query, batch_size), dtype=np.float32)
+        if vectors.shape != (len(inputs), 768) or not np.isfinite(vectors).all():
+            raise DesktopError('Local model returned incompatible embedding dimensions. Reinstall the pinned model and retry.')
+        from .embeddings import normalise
+        return normalise(vectors)
     results = []
     with remote_client(value) as client:
-        compatible(client)
+        expected = compatible(client, ["embedding"])
         for start in range(0, len(inputs), 8):
-            packed = [{"image": base64.b64encode(Path(item["image"]).read_bytes()).decode()} if isinstance(item, dict)
+            from .inference_http import packed_image
+            packed = [{"image": packed_image(item["image"])} if isinstance(item, dict)
                       else {"text": item} for item in inputs[start:start + 8]]
-            body = _post(client, "embed", inputs=packed, query=query)
+            if any("text" in item and (not isinstance(item["text"], str) or len(item["text"]) > 32000) for item in packed):
+                raise DesktopError("Text exceeds the embedding transfer limit. Reduce the selected evidence.")
+            body = _post(client, "embed", expected=expected, inputs=packed, query=query)
             vectors = np.asarray(body["vectors"], dtype=np.float32)
             if vectors.shape != (len(packed), 768) or not np.isfinite(vectors).all():
                 raise DesktopError("Worker returned invalid embeddings. Test its connection and retry.")
@@ -113,13 +158,13 @@ def local_transcribe(path):
 
 
 def transcribe(recording):
-    value = destination()
-    if value["inference_mode"] == "local":
+    value = destination("transcription")
+    if value["provider"] == "local":
         return local_transcribe(recording["path"])
     cues = []
     DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(prefix=".audio-", dir=DATA) as directory, remote_client(value) as client:
-        compatible(client)
+        expected = compatible(client, ["transcription"])
         # Only normalised audio segments leave the client, never original recording containers.
         for start in range(0, int(recording["duration"]) + 1, 120):
             if start >= recording["duration"]:
@@ -128,7 +173,7 @@ def transcribe(recording):
             subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-ss", str(start), "-i", recording["path"],
                             "-t", "120", "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", "-y", str(path)],
                            check=True, capture_output=True, timeout=180)
-            body = _post(client, "transcribe", audio=base64.b64encode(path.read_bytes()).decode())
+            body = _post(client, "transcribe", expected=expected, audio=base64.b64encode(path.read_bytes()).decode())
             for cue in body["cues"]:
                 a, b = float(cue["start"]), float(cue["end"])
                 if not (0 <= a <= b <= 121) or not isinstance(cue["text"], str):
@@ -157,11 +202,18 @@ def local_generate(prompt, images):
 
 
 def generate(prompt, images):
-    value = destination()
-    if value["inference_mode"] == "local":
+    value = destination("generation")
+    if value["provider"] == "local":
         return local_generate(prompt, images)
-    packed = [base64.b64encode(Path(path).read_bytes()).decode() for path in images]
+    from .inference_http import packed_image, validate_prompt
+    validate_prompt(prompt, images)
     with remote_client(value) as client:
-        compatible(client)
-        body = _post(client, "generate", prompt=prompt, images=packed)
-    return {"text": body["text"], "truncated": body.get("truncated", False)}
+        if value['provider'] == 'ollama':
+            from .ollama_provider import generate as ollama_generate
+            return ollama_generate(client, value, prompt, images)
+        expected = compatible(client, ['generation'])
+        packed = [packed_image(path) for path in images]
+        body = _post(client, 'generate', expected=expected, prompt=prompt, images=packed)
+    if not isinstance(body.get('text'), str) or not body['text'].strip() or type(body.get('truncated', False)) is not bool:
+        raise DesktopError('Worker returned an invalid answer. Test the selected connection and retry.')
+    return {'text': body['text'], 'truncated': body.get('truncated', False), 'model': expected['models']['generation']['repo']}

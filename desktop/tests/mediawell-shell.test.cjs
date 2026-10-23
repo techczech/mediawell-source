@@ -332,3 +332,48 @@ test('shell syntax gate rejects duplicate declarations in discovered modules', a
   await fs.writeFile(path.join(dir, 'desktop/nested/new-smoke.cjs'), 'const recoveredSettings = 1; const recoveredSettings = 2;');
   await assert.rejects(checkShellSyntax(dir), /new-smoke.cjs.*Identifier.*already been declared/s);
 }));
+
+test('role settings use the shared CLI/store and bind Ollama authority to server and model', async () => fixture(async dir => {
+  const { openMediaWellSettings } = await import('../mediawell-settings.mjs');
+  const { values } = await import('../../shared/mediawell-shell.mjs');
+  const { privateSlots } = await import('../mediawell-credentials.mjs');
+  const { startSettingsBroker } = await import('../mediawell-settings-broker.mjs');
+  const store = await openMediaWellSettings({ support: dir, version: 'test', watch: false });
+  const saved = new Map();
+  const slots = { get: async id => saved.get(id), set: async (id, value) => { saved.set(id, value); return { ok: true }; }, list: async () => [...saved.keys()].map(id => ({ id, label: id, status: 'connected', lastFour: 'NOPE' })), remove: async id => { saved.delete(id); return { ok: true }; } };
+  const keys = privateSlots(slots, () => {}, id => id === 'ollama_token' ? { url: values(store.view()).ollama_url, model: values(store.view()).ollama_model, digest: values(store.view()).ollama_digest } : values(store.view()).remote_url);
+  const broker = await startSettingsBroker(store, slots);
+  try {
+    for (const [key, value] of Object.entries({ transcription_route: 'local', embedding_route: 'worker', generation_route: 'ollama', remote_url: 'http://127.0.0.1:8876', ollama_url: 'https://faß.example:443/', ollama_model: 'synthetic:latest', ollama_digest: 'a'.repeat(64) })) assert.equal((await store.set(key, value)).ok, true, key);
+    assert.equal((await keys.set('ollama_token', 'synthetic-ollama-secret')).ok, true);
+    await store.set('generation_consent', true);
+    assert.equal((await store.set('ollama_model', 'other:latest')).ok, false);
+    const read = async () => (await fetch(broker.origin + '/settings', { headers: { Authorization: 'Bearer ' + broker.token } })).json();
+    assert.equal((await read()).ollama_token, 'synthetic-ollama-secret');
+    assert(!JSON.stringify(store.view()).includes('synthetic-ollama-secret'));
+    assert(!JSON.stringify(await keys.list()).includes('NOPE'));
+    await store.set('generation_consent', false);
+    await store.set('ollama_model', 'other:latest');
+    assert.equal((await read()).ollama_token, '');
+    const result = spawnSync(process.execPath, ['desktop/mediawell-cli.mjs', 'settings', 'set', 'transcription_route', 'worker', '--json', '--agent', 'synthetic'], { cwd: root, env: { ...process.env, MEDIAWELL_SUPPORT: dir }, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    await store.reload(); assert.equal(values(store.view()).transcription_route, 'worker');
+    assert(store.view().changes.some(row => row.key === 'transcription_route'));
+  } finally { await broker.close(); await store.close(); }
+}));
+
+test('role changes cannot reuse inherited transfer consent and unrelated servers keep their own authority', async () => fixture(async dir => {
+  const { openMediaWellSettings } = await import('../mediawell-settings.mjs');
+  const store = await openMediaWellSettings({ support: dir, version: 'test', watch: false });
+  try {
+    await store.set('remote_url','https://worker.example'); await store.set('remote_consent',true); await store.set('inference_mode','remote');
+    await store.set('generation_route','local');
+    assert.equal((await store.set('generation_route','inherit')).ok,false,'Old shared consent authorised a newly selected role');
+    await store.set('inference_mode','local');
+    await store.set('generation_route','ollama'); await store.set('ollama_url','http://127.0.0.1:11434'); await store.set('ollama_model','synthetic:latest'); await store.set('ollama_digest','a'.repeat(64)); await store.set('generation_consent',true);
+    await store.set('remote_consent',false);
+    assert.equal((await store.set('remote_url','https://other-worker.example')).ok,true,'Unrelated worker blocked consented Ollama generation');
+    await fs.mkdir(path.join(dir,'data'),{recursive:true}); await fs.writeFile(path.join(dir,'data/desktop-job.json'),JSON.stringify({state:'processing'}));
+    assert.equal((await store.set('embedding_route','worker')).ok,false);
+  } finally { await store.close(); }
+}));

@@ -1,4 +1,5 @@
 """Private desktop configuration. Public projections deliberately omit credentials."""
+import copy
 import contextlib
 from contextvars import ContextVar
 import threading
@@ -83,10 +84,11 @@ def managed_settings():
         if len(raw) > 16384:
             raise ValueError()
         value = json.loads(raw)
-        if set(value) != set(DEFAULTS) or value["inference_mode"] not in {"local", "remote"} or not isinstance(value["remote_consent"], bool) or not isinstance(value["remote_url"], str) or not isinstance(value["remote_token"], str):
+        from .inference_routes import ROLE_DEFAULTS
+        if not set(DEFAULTS) <= set(value) or set(value) - (set(DEFAULTS) | set(ROLE_DEFAULTS)) or value["inference_mode"] not in {"local", "remote"} or not isinstance(value["remote_consent"], bool) or not isinstance(value["remote_url"], str) or not isinstance(value["remote_token"], str):
             raise ValueError()
         value["remote_url"] = normalise_worker_address(value["remote_url"])
-        return value
+        return validate_role_settings(value)
     except Exception:
         raise DesktopError("Shared Settings are unavailable. Reopen MediaWell before using inference.") from None
 
@@ -97,17 +99,22 @@ _inference_snapshot = ContextVar("mediawell_inference_settings", default=None)
 def config():
     snapshot = _inference_snapshot.get()
     if snapshot is not None:
-        return dict(snapshot)
+        return copy.deepcopy(snapshot)
     if os.environ.get("SESSION_SEARCH_SETTINGS_ORIGIN"):
         return managed_settings()
-    return DEFAULTS | read_json(DATA / "private-desktop-config.json", {})
+    from .inference_routes import ROLE_DEFAULTS
+    return DEFAULTS | ROLE_DEFAULTS | read_json(DATA / "private-desktop-config.json", {})
 
 
 def public_settings(value=None):
     value = config() if value is None else value
+    from .inference_routes import public_routes
     return {k: value[k] for k in ("inference_mode", "remote_consent")} | {
         "remote_url": normalise_worker_address(value["remote_url"]),
-        "remote_token_set": bool(value["remote_token"])}
+        "remote_token_set": bool(value["remote_token"]),
+        **{k: v for k, v in value.items() if (k.endswith("_route") or k.endswith("_consent") or k in {"ollama_url", "ollama_model", "ollama_digest"})},
+        "ollama_token_set": bool(value.get("ollama_token")),
+        "routes": public_routes(value)}
 
 
 def normalise_worker_address(value):
@@ -160,7 +167,24 @@ def remote_url(value):
         raise DesktopError("Enter an HTTPS address, or a private HTTP worker address, without credentials or paths.") from None
 
 
-def candidate_settings(payload):
+def validate_role_settings(value):
+    from .inference_routes import ROLE_DEFAULTS, ROLES
+    value = DEFAULTS | ROLE_DEFAULTS | value
+    for role in ROLES:
+        if value[role + '_route'] not in {'inherit', 'local', 'worker', 'ollama'} or type(value[role + '_consent']) is not bool:
+            raise DesktopError('Choose valid role destinations and transfer consent in Settings.')
+    value['ollama_url'] = normalise_worker_address(value['ollama_url'])
+    if not isinstance(value['ollama_model'], str) or len(value['ollama_model']) > 256:
+        raise DesktopError('Enter a valid Ollama model name.')
+    if not isinstance(value['ollama_digest'], str) or value['ollama_digest'] and not re.fullmatch('[a-f0-9]{64}', value['ollama_digest']):
+        raise DesktopError('Test the Ollama model to pin its SHA-256 identity.')
+    for key in ('remote_token', 'ollama_token'):
+        if not isinstance(value[key], str) or len(value[key]) > 4096 or any(c in value[key] for c in "\r\n\0"):
+            raise DesktopError('Enter a valid server credential.')
+    return value
+
+
+def candidate_settings(payload, probe=False):
     value = config()
     value["remote_url"] = normalise_worker_address(value["remote_url"])
     payload = dict(payload)
@@ -171,14 +195,30 @@ def candidate_settings(payload):
                 value["remote_token"] = ""
             if payload.get("remote_consent") is None:
                 value["remote_consent"] = False
-    value.update({k: v for k, v in payload.items() if v is not None and k in DEFAULTS})
+            for role in ('transcription', 'embedding', 'generation'):
+                if value[role + '_route'] == 'worker':
+                    value[role + '_consent'] = False
+    from .inference_routes import ROLE_DEFAULTS, ROLES
+    if payload.get('ollama_url') is not None:
+        payload['ollama_url'] = normalise_worker_address(payload['ollama_url'])
+    for role in ROLES:
+        if payload.get(role + '_route', value[role + '_route']) != value[role + '_route']:
+            value[role + '_consent'] = False
+            if payload.get(role + '_route') == 'inherit':
+                value['remote_consent'] = False
+    if any(payload.get(k, value[k]) != value[k] for k in ('ollama_url', 'ollama_model', 'ollama_digest')):
+        value['generation_consent'] = False
+        if not (probe and payload.get('ollama_digest') == '' and not value['generation_consent'] and all(payload.get(k, value[k]) == value[k] for k in ('ollama_url', 'ollama_model'))):
+            value['ollama_token'] = ''
+    value.update({k: v for k, v in payload.items() if v is not None and k in (DEFAULTS | ROLE_DEFAULTS)})
+    value = validate_role_settings(value)
     if value["inference_mode"] not in {"local", "remote"}:
         raise DesktopError("Choose local inference or another machine.")
-    if value["remote_url"]:
+    if value["remote_url"] and any(value[role + "_route"] == "worker" or value[role + "_route"] == "inherit" and value["inference_mode"] == "remote" for role in ROLES):
         value["remote_url"] = remote_url(value["remote_url"])
     if len(value["remote_token"]) > 4096 or any(c in value["remote_token"] for c in "\r\n"):
         raise DesktopError("Enter a valid worker credential.")
-    if value["inference_mode"] == "remote" and (not value["remote_consent"] or not value["remote_url"] or not value["remote_token"]):
+    if not probe and value["inference_mode"] == "remote" and any(value[role + "_route"] == "inherit" for role in ROLES) and (not value["remote_consent"] or not value["remote_url"] or not value["remote_token"]):
         raise DesktopError("Provide the worker address and credential, and consent to the disclosed transfers.")
     return value
 
@@ -187,7 +227,7 @@ def save_settings(value):
     if os.environ.get("SESSION_SEARCH_SETTINGS_ORIGIN"):
         raise DesktopError("Change inference in MediaWell Settings. Credentials are kept in secure storage.")
     value = value | {"remote_url": normalise_worker_address(value["remote_url"])}
-    private_json(DATA / "private-desktop-config.json", value)
+    private_json(DATA / "private-desktop-config.json", validate_role_settings(value))
     history = read_json(DATA / "desktop-settings-history.json", [])
     history.append({"time": time.time(), "action": "inference-settings", **public_settings(value)})
     private_json(DATA / "desktop-settings-history.json", history[-100:])
@@ -201,10 +241,10 @@ _activity_count = 0
 @contextlib.contextmanager
 def inference_settings():
     """Keep one credential and destination throughout a request or processing job."""
-    if not os.environ.get("SESSION_SEARCH_SETTINGS_ORIGIN") or _inference_snapshot.get() is not None:
+    if _inference_snapshot.get() is not None:
         yield
         return
-    token = _inference_snapshot.set(dict(managed_settings()))
+    token = _inference_snapshot.set(copy.deepcopy(config()))
     try:
         yield
     finally:

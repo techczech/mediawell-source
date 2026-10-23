@@ -18,7 +18,7 @@ Use concise British English. Answer directly in at most three short paragraphs.
 Do not expose internal reasoning. Do not use outside knowledge to fill gaps."""
 
 
-def answer(question, mode, recording_id, limit, dimensions, include_frames, media_kind=None):
+def _answer(question, mode, recording_id, limit, dimensions, include_frames, media_kind=None):
     started = time.monotonic()
     retrieved = search_result(question, mode, recording_id, limit, dimensions, internal=True, media_kind=media_kind)
     hits = retrieved['hits']
@@ -51,7 +51,7 @@ def answer(question, mode, recording_id, limit, dimensions, include_frames, medi
             generated = generate(prompt, desktop_images)
         text = generated["text"]
         choice = {"finish_reason": "length" if generated["truncated"] else "stop"}
-        generated_model = CATALOGUE["generation"]["repo"]
+        generated_model = generated.get("model", CATALOGUE["generation"]["repo"])
     else:
         with _generation_lock, httpx.Client(timeout=httpx.Timeout(180, connect=5), trust_env=False) as client:
             response = client.post("http://127.0.0.1:1234/v1/chat/completions", json={
@@ -73,3 +73,11 @@ def answer(question, mode, recording_id, limit, dimensions, include_frames, medi
             "truncated": choice.get("finish_reason") == "length",
             "seconds": round(time.monotonic()-started, 1), "used_frames": bool(used_frames),
             "model": generated_model}
+
+
+def answer(question, mode, recording_id, limit, dimensions, include_frames, media_kind=None):
+    from .desktop_config import inference_settings
+    if DESKTOP:
+        with inference_settings():
+            return _answer(question, mode, recording_id, limit, dimensions, include_frames, media_kind)
+    return _answer(question, mode, recording_id, limit, dimensions, include_frames, media_kind)

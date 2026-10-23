@@ -3,13 +3,21 @@ import { api, type MediaFields, type Coverage } from './session-types';
 import type { PreferenceSnapshot } from './session-preferences';
 
 export type SourceKind = 'files' | 'folder' | 'archive';
+export type InferenceRole = 'transcription' | 'embedding' | 'generation';
+export type RoleRoute = 'inherit' | 'local' | 'worker' | 'ollama';
+export type RoleDestination = {provider:string;url?:string;model?:string;digest?:string;consent?:boolean;transfers:string[];capabilities?:string[];status?:string;error?:string};
 export type InferenceSettings = {
   inference_mode: 'local' | 'remote';
   remote_url: string;
   remote_token_set: boolean;
   remote_consent: boolean;
+  transcription_route?:RoleRoute; embedding_route?:RoleRoute; generation_route?:RoleRoute;
+  transcription_consent?:boolean; embedding_consent?:boolean; generation_consent?:boolean;
+  ollama_url?:string; ollama_model?:string; ollama_digest?:string; ollama_token_set?:boolean;
+  routes?:Partial<Record<InferenceRole,RoleDestination>>;
 };
-export type InferenceInput = Omit<InferenceSettings, 'remote_token_set'> & { remote_token?: string };
+export type InferenceInput = Partial<Pick<InferenceSettings, 'inference_mode' | 'remote_url' | 'remote_consent' | 'transcription_route' | 'embedding_route' | 'generation_route' | 'transcription_consent' | 'embedding_consent' | 'generation_consent' | 'ollama_url' | 'ollama_model' | 'ollama_digest'>> & {remote_token?:string;ollama_token?:string};
+export type ConnectionTest = {ok:boolean;detail:string;roles?:Partial<Record<InferenceRole,{ok:boolean;ready?:boolean;provider?:string;capabilities?:string[];model?:string;digest?:string;context_length?:number;output_limit?:number;unsupported?:string[];detail?:string}>>};
 export type DesktopModel = {
   id: string; name: string; purpose: string; size_bytes: number;
   status: 'absent' | 'downloading' | 'ready' | 'error';
@@ -22,6 +30,10 @@ export type ImportPreview = ImportReport & {confirmation_id:string;items:ImportI
 export type DesktopState = {
   coverage?:Coverage;
   required_processing_models?:string[];
+  required_local_models?:string[];
+  processing_ready?:boolean;
+  role_destinations?:Partial<Record<InferenceRole,RoleDestination>>;
+  embedding_index?:{compatible:boolean;reindex_required:boolean;identity:Record<string,unknown>|null;expected:Record<string,unknown>;rebuild?:{status:string}|null};
   version: string;
   pending_recordings?: number;
   models: DesktopModel[];
@@ -57,9 +69,9 @@ export const desktopApi = {
   previewImport: (paths: string[]) => api<ImportPreview>('desktop/import/preview', { paths }),
   cancelImport: (confirmation_id: string) => api<{cancelled:boolean}>('desktop/import/cancel', { confirmation_id }),
   import: (confirmation_id: string) => api<DesktopState>('desktop/import', { confirmation_id }),
-  process: (action: 'start' | 'pause' | 'resume') => api<DesktopState>('desktop/process', { action }),
+  process: (action: 'start' | 'pause' | 'resume' | 'reindex') => api<DesktopState>('desktop/process', { action }),
   settings: (input: InferenceInput) => api<InferenceSettings>('desktop/settings', input),
-  test: (input: InferenceInput) => api<{ ok: boolean; detail: string }>('desktop/test-connection', input),
+  test: (input: InferenceInput) => api<ConnectionTest>('desktop/test-connection', input),
 };
 
 export function inferenceInput(mode: 'local' | 'remote', url: string, token: string, clearToken: boolean, consent: boolean): InferenceInput {
