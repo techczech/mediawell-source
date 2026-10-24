@@ -34,7 +34,8 @@ test('headless CLI uses the running app socket, bounded typed operations and own
     for(const args of [['result','../keys'],['ask','--url','https://external'],['ask','--query','x','--token','forbidden']]) assert.equal((await cli(support,args)).code,1);
     assert.equal(seen.length,before);
     assert.equal((await fs.stat(broker.socketPath)).mode&0o777,0o600);
-    assert.deepEqual((await fs.readdir(support)).sort(),['content.sock','research-exports']);
+    assert.deepEqual((await fs.readdir(support)).sort(),['cli','research-exports']);
+    assert.equal((await fs.stat(path.join(support,'cli'))).mode&0o777,0o700);
   } finally { await broker.close(); }
   assert.equal((await cli(support,['results','--json'])).code,1);
 }));

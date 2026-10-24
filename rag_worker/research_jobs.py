@@ -13,6 +13,7 @@ class ResearchJobs:
         self.result_id = None
         self.cancelled = threading.Event()
         self.closed = False
+        self.failure = None
 
     def recover(self):
         with self.lock:
@@ -24,29 +25,62 @@ class ResearchJobs:
             if self.closed or self.thread and self.thread.is_alive():
                 raise DesktopError('Research is busy. Cancel it or wait before starting another operation.')
             if result_id:
-                result, snapshot = load_result(result_id)
-                if result['state'] not in {'interrupted', 'cancelled', 'partial'}:
+                result, _ = load_result(result_id)
+                # A record left queued/running by a failed worker in this session is resumable.
+                if self.live(result)['state'] not in {'interrupted', 'cancelled', 'partial'}:
                     raise DesktopError('This result cannot resume. Start a new research operation.')
                 result.setdefault('events', []).append(dict(action='resume', agent=agent))
                 result['state'] = 'queued'
-                save_result(result, snapshot)
+                save_result(result)
+                self.failure = None
             else:
                 result = self.service.create(request)
             self.result_id = result['id']
             self.cancelled = threading.Event()
             self.cancel_agent = None
             def work():
-                value = self.service.execute(result['id'], self.cancelled.is_set, resume=bool(result_id))
-                with self.lock:
-                    if self.cancelled.is_set() and getattr(self, 'cancel_agent', None):
-                        _, snapshot = load_result(result['id'])
-                        value.setdefault('events', []).append(dict(action='cancel-requested', agent=self.cancel_agent))
-                        save_result(value, snapshot)
+                try:
+                    value = self.service.execute(result['id'], self.cancelled.is_set, resume=bool(result_id))
+                    with self.lock:
+                        if self.cancelled.is_set() and getattr(self, 'cancel_agent', None):
+                            value.setdefault('events', []).append(dict(action='cancel-requested', agent=self.cancel_agent))
+                            save_result(value)
+                except Exception:
+                    self._stopped(result['id'])
             # The app already owns this engine process and its shutdown group. No
             # independent worker/service or persistent access credential is created.
             self.thread = threading.Thread(target=work, name='mediawell-research')
             self.thread.start()
             return result
+
+    def _stopped(self, result_id):
+        # A read/write failure outside the operation's own handling (for example a
+        # locked or full database) must not leave a silently "running" result.
+        # Recording it is best effort: storage may be the thing that failed.
+        message = ('Research stopped because MediaWell could not read or save its research records. '
+                   'Completed readings are kept; resume when storage is available.')
+        with self.lock:
+            self.failure = dict(id=result_id, state='interrupted', message=message)
+        try:
+            value, _ = load_result(result_id)
+            if value['state'] in {'queued', 'running'}:
+                value.update(state='interrupted', claims=[], message=message)
+                save_result(value)
+            with self.lock:
+                self.failure = None
+        except Exception:
+            pass
+
+    def live(self, value):
+        """Saved state as this session knows it: a queued/running record with no live
+        worker is reported as interrupted (restart recovery persists the same)."""
+        with self.lock:
+            active = self.result_id == value.get('id') and self.thread is not None and self.thread.is_alive()
+            failure = self.failure if self.failure and self.failure['id'] == value.get('id') else None
+        if value.get('state') in {'queued', 'running'} and not active:
+            return value | dict(state='interrupted', message=(failure or {}).get('message',
+                'Research is not running in this session. Resume to reuse completed readings.'))
+        return value
 
     def cancel(self, result_id, agent):
         with self.lock:

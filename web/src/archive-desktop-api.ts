@@ -47,7 +47,7 @@ export type DesktopState = {
 };
 export type ArchiveDesktopBridge = {
   version: string;
-  shellState?(): Promise<SettingsState & { version: string }>;
+  shellState?(): Promise<SettingsState & { version: string; contentAccess?: { available: boolean; detail?: string } }>;
   openSettings?(section?: string): Promise<boolean>;
   rebindCommand?(id: string, chord: string): Promise<{ ok: boolean; error?: string }>;
   frameCommand?(id: string): Promise<void>;

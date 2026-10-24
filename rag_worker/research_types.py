@@ -127,6 +127,9 @@ class ResearchCoverage(BaseModel):
     missing: int = 0
     unsupported: int = 0
     eligible_sources: int = 0
+    # Requested sources outside an explicit media filter: declared, never "missing".
+    filtered: int = 0
+    exclusions: list[dict[str, str]] = Field(default_factory=list)
     limitation: str = ''
     retrieval: dict | None = None
 

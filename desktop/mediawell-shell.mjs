@@ -5,14 +5,16 @@ import { chordFromEvent } from '@app-patterns/commands';
 import { registry, menus, values } from '../shared/mediawell-shell.mjs';
 import { openMediaWellSettings, inferenceChangeProblem, recordCredentialMigration, pinOllamaProbe } from './mediawell-settings.mjs';
 import { migrateEngineCredentials, privateSlots } from './mediawell-credentials.mjs';
-import { startContentBroker } from './mediawell-content.mjs';
+import { startContentBroker, ContentAccessUnavailable } from './mediawell-content.mjs';
 import { saveResearch } from './mediawell-research.cjs';
 import { startSettingsBroker } from './mediawell-settings-broker.mjs';
 
 export async function installMediaWellShell({ electron, mainWindow, runtime, support, hidden, validateMain }) {
   const { app, BrowserWindow, ipcMain, session, safeStorage } = electron;
   let host;
-  const snapshot = () => ({ ...store.view(), version: app.getVersion() });
+  // Headless content access is optional: its refusal is reported, not fatal.
+  let contentAccess = { available: false, detail: 'Content access is starting.' };
+  const snapshot = () => ({ ...store.view(), version: app.getVersion(), contentAccess: { ...contentAccess } });
   let store;
   store = await openMediaWellSettings({ support, version: app.getVersion(), onChange: () => {
     if (!store) return;
@@ -27,7 +29,16 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   } catch (error) { await store.close(); throw error; }
   const broker = await startSettingsBroker(store, slots);
   runtime.settingsBroker = broker;
-  const contentBroker = await startContentBroker({ support, runtime });
+  let contentBroker = null;
+  try {
+    contentBroker = await startContentBroker({ support, runtime });
+    contentAccess = { available: true };
+  } catch (error) {
+    // Settings, credential and data guards above remain fatal. Only the optional
+    // CLI endpoint is withdrawn; its reason is fixed text without paths.
+    contentAccess = { available: false, detail: 'Headless content access is unavailable: ' + (error instanceof ContentAccessUnavailable ? error.message : 'it could not start safely.') };
+    process.stderr.write('MediaWell: ' + contentAccess.detail + '\n');
+  }
   const settingsPage = path.join(path.dirname(fileURLToPath(import.meta.url)), 'dist/settings.html');
   const settingsURL = pathToFileURL(settingsPage).href;
   const settingsSession = session.fromPartition(`mediawell-settings-${process.pid}`);
@@ -138,12 +149,12 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   mainWindow.webContents.on('before-input-event', (event, input) => {
     if (input.type === 'keyDown' && !mainWindow.webContents.getURL().startsWith('http') && registry.commandForChord(registry.bindingsOf(store.view().keys), nativeChord(input)) === 'settings') { event.preventDefault(); host.openSettingsWindow(); }
   });
-  return { store, host, broker, slots, snapshot, sendCommand,
+  return { store, host, broker, slots, snapshot, sendCommand, contentAccess: () => ({ ...contentAccess }),
     close: async () => {
       host.settingsWindow()?.destroy(); host.dispose();
       for (const channel of handles) ipcMain.removeHandler(channel);
       ipcMain.removeListener('mediawell:settings-key', settingsKey);
-      await contentBroker.close(); await broker.close(); await store.close();
+      await contentBroker?.close(); await broker.close(); await store.close();
     },
   };
 }

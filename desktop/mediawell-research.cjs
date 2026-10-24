@@ -50,7 +50,9 @@ async function writeResearchExport(filename, resultId, data) {
   await fs.mkdir(directory,{mode:0o700});
   const owned=await fs.lstat(directory);let complete=false;
   try {
-    for(const asset of prepared)await fs.writeFile(path.join(directory,asset.name),asset.bytes,{flag:'wx',mode:0o600});
+    // Images are durable before any Markdown reference to them can exist.
+    for(const asset of prepared){const file=await fs.open(path.join(directory,asset.name),'wx',0o600);try{await file.writeFile(asset.bytes);await file.sync();}finally{await file.close();}}
+    const folder=await fs.open(directory,'r');try{await folder.sync();}finally{await folder.close();}
     await writeMarkdown(filename,data.markdown);complete=true;
   } finally {
     if(!complete){const current=await fs.lstat(directory);if(current.ino===owned.ino&&current.dev===owned.dev)await fs.rm(directory,{recursive:true});}

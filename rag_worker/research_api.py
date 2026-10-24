@@ -4,7 +4,7 @@ from .desktop_config import DesktopError
 from .research_types import ResearchInput, ResearchControl, ResearchSearchInput, ResearchResult, IDENTIFIER
 from .research_jobs import ResearchJobs
 from .research_storage import load_result, inspect_result, list_results, inspect_progress
-from .research_evidence import snapshot_current
+from .research_evidence import current_evidence
 from .research_markdown import build_export
 
 router = APIRouter(prefix='/api/research')
@@ -22,7 +22,7 @@ def result(result_id):
 
 @router.get('/results')
 def results():
-    return list_results()
+    return [manager.live(value) for value in list_results()]
 
 
 @router.post('/operations', status_code=202, response_model=ResearchResult, response_model_exclude_unset=True)
@@ -35,7 +35,7 @@ def start(request: ResearchInput):
 
 @router.get('/results/{result_id}', response_model=ResearchResult, response_model_exclude_unset=True)
 def inspect(result_id: str):
-    return result(result_id)[0]
+    return manager.live(result(result_id)[0])
 
 
 @router.get('/results/{result_id}/markdown')
@@ -53,11 +53,10 @@ def evidence(result_id: str, evidence_id: str):
     item = next((e for e in value['evidence'] if e['id'] == evidence_id), None)
     if item is None:
         raise HTTPException(404, 'Evidence is unavailable in this result.')
-    current = bool(snapshot) and snapshot_current(snapshot)
-    passage = None
-    if current:
-        from .api import recording_passages
-        passage = next((p for p in recording_passages(item['source_id']) if p['id'] == item['passage_id']), None)
+    # One read transaction checks the snapshot and fetches the live passage, which must
+    # still carry the saved span; otherwise only the saved evidence is returned.
+    passage = current_evidence(snapshot, item)
+    current = passage is not None
     return dict(evidence=item, current=current, passage=passage,
                 message='Original research snapshot.' if current else 'Source or index changed. This saved evidence describes the earlier snapshot; live evidence is unavailable.')
 
@@ -85,6 +84,6 @@ def progress(result_id: str):
     if not IDENTIFIER.fullmatch(result_id):
         raise HTTPException(404, 'Research result is unavailable.')
     try:
-        return inspect_progress(result_id)
+        return manager.live(inspect_progress(result_id))
     except DesktopError:
         raise HTTPException(404, 'Research result is unavailable.') from None

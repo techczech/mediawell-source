@@ -60,8 +60,10 @@ def _search_result(query, mode="combined", recording_id=None, limit=8, dimension
         rows = db.execute(f"""SELECT p.*, r.title, r.transcript_source, {SOURCE_FIELDS} FROM passages p
           JOIN recordings r ON r.id=p.recording_id WHERE r.status='indexed'
           AND {where} AND ({vector_clause}) ORDER BY p.id""", args).fetchall()
+    # Internal research callers bind ranked candidates to the index that ranked them.
+    identity = {'index': space_snapshot} if internal and DESKTOP else {}
     if not rows:
-        return {'hits': [], 'coverage': snapshot_coverage}
+        return {'hits': [], 'coverage': snapshot_coverage} | identity
     query_vector = normalise(encode([query], query=True)[0], dimensions)
     if DESKTOP:
         with database() as db:
@@ -84,7 +86,7 @@ def _search_result(query, mode="combined", recording_id=None, limit=8, dimension
             scores[indices] = similarity
     ordered = sorted(np.flatnonzero(eligible), key=lambda i: (-float(scores[i]), rows[i]["id"]))
     return {'coverage': snapshot_coverage, 'hits': [public_passage(rows[i]) | {"score": round(float(scores[i]), 5)} |
-            ({"_frame_path": rows[i]["frame"]} if internal else {}) for i in ordered[:limit]]}
+            ({"_frame_path": rows[i]["frame"]} if internal else {}) for i in ordered[:limit]]} | identity
 
 
 def search_result(query, mode="combined", recording_id=None, limit=8, dimensions=768, internal=False, media_kind=None):

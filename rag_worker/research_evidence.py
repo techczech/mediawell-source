@@ -49,14 +49,27 @@ def _spans(text):
     yield start, len(text), text[start:]
 
 
-def catalogue_rows(db, ids):
+class SnapshotChanged(DesktopError):
+    pass
+
+
+def _legacy_rows(db, ids):
+    # Snapshots saved before scope identities were recorded fingerprinted the
+    # first 513 catalogue rows for whole-library asks. Keep them checkable.
     if not ids:
         return db.execute('SELECT * FROM recordings ORDER BY id LIMIT ?', (MAX_SOURCES + 1,)).fetchall()
-    return db.execute('SELECT * FROM recordings WHERE id IN (' + ','.join('?' for _ in ids) + ') ORDER BY id', ids).fetchall()
+    return catalogue_rows(db, ids)
 
 
-def catalogue_fingerprint(db, ids):
-    rows = catalogue_rows(db, ids)
+def catalogue_rows(db, ids):
+    # Explicit identities only: no catalogue prefix can silently drop a source.
+    if not ids:
+        return []
+    return db.execute('SELECT * FROM recordings WHERE id IN (' + ','.join('?' for _ in ids) + ') ORDER BY id', list(ids)).fetchall()
+
+
+def catalogue_fingerprint(db, ids, rows=None):
+    rows = catalogue_rows(db, ids) if rows is None else rows
     records = []
     for row in rows:
         passages = db.execute('SELECT id,start,end,text,frame FROM passages WHERE recording_id=? ORDER BY start,id', (row['id'],)).fetchall()
@@ -64,27 +77,59 @@ def catalogue_fingerprint(db, ids):
     return digest(records)
 
 
-def snapshot_scope(request, hits=None, retrieved_coverage=None):
+def _scope_fingerprint(db, snapshot):
+    if 'scope_ids' in snapshot:
+        return catalogue_fingerprint(db, snapshot['scope_ids'])
+    return catalogue_fingerprint(db, None, _legacy_rows(db, snapshot['source_ids']))
+
+
+def _retrieved_rows(db, retrieved, index):
+    """Bind ranked candidates to the evidence read now, or refuse the ask."""
+    if not retrieved or retrieved.get('index') != index:
+        raise SnapshotChanged('The search index changed between retrieval and evidence capture. Nothing was attributed; ask again.')
+    hits = {}
+    for hit in retrieved['hits']:
+        row = db.execute('SELECT * FROM passages WHERE id=?', (hit['id'],)).fetchone()
+        if (row is None or row['recording_id'] != hit['recording_id'] or row['text'] != hit['text'] or
+                row['start'] != hit['start'] or row['end'] != hit['end'] or row['frame'] != hit.get('_frame_path')):
+            raise SnapshotChanged('Retrieved evidence changed before it could be captured. Nothing was attributed; ask again.')
+        hits[hit['id']] = hit
+    return hits
+
+
+def snapshot_scope(request, retrieved=None):
     with database() as db:
         db.execute('BEGIN')
         index = index_status(db)
-        rows = catalogue_rows(db, request.source_ids)
-        if request.media_kind:
-            rows = [r for r in rows if r['media_kind'] == request.media_kind]
+        hit_ids = None
+        if request.operation == 'ask':
+            hit_ids = _retrieved_rows(db, retrieved, index)
+            # Only sources that supplied ranked evidence, plus an explicit source filter.
+            # Library-wide counts stay in the retrieval coverage; nothing else is hashed.
+            scope_ids = sorted({h['recording_id'] for h in hit_ids.values()} | set(request.source_ids))
+        else:
+            scope_ids = sorted(request.source_ids)
+        catalogued = catalogue_rows(db, scope_ids)
+        rows = [r for r in catalogued if not request.media_kind or r['media_kind'] == request.media_kind]
         if len(rows) > MAX_SOURCES:
             raise ScopeLimit('Research scope exceeds 512 sources. Select smaller explicit groups; nothing has been summarised.')
         found = {r['id'] for r in rows}
-        omissions = [{'source_id': sid, 'reason': 'missing-catalogue-source'} for sid in request.source_ids if sid not in found]
-        requested = request.source_ids or sorted(found)
+        exclusions = [dict(source_id=r['id'], reason='excluded-by-media-filter') for r in catalogued if r['id'] not in found]
+        filtered = {e['source_id'] for e in exclusions}
+        omissions = [{'source_id': sid, 'reason': 'missing-catalogue-source'} for sid in request.source_ids if sid not in found and sid not in filtered]
+        requested = list(request.source_ids)
         coverage = dict(requested_source_ids=requested, resolved_source_ids=sorted(found), indexed=0,
                         pending=0, failed=0, missing=len(omissions), unsupported=0, eligible_sources=0,
                         eligible_chunks=0, judged_chunks=0, omissions=omissions,
+                        filtered=len(exclusions), exclusions=exclusions,
                         limitation=('Ranked retrieved candidates only; relevant evidence may be absent.' if request.operation == 'ask' else
                                     'All declared eligible indexed passages; video evidence is sampled frames and transcript only. No full motion or non-speech audio understanding.'))
         chunks, source_snapshots = [], []
-        hit_ids = {h['id'] for h in hits or []}
+        hit_sources = None if hit_ids is None else {h['recording_id'] for h in hit_ids.values()}
         for row in rows:
             sid, kind = row['id'], row['media_kind']
+            if hit_sources is not None and sid not in hit_sources:
+                continue
             if not IDENTIFIER.fullmatch(sid):
                 coverage['unsupported'] += 1
                 omissions.append(dict(source_id=sid, reason='unsupported-source-identifier'))
@@ -168,21 +213,18 @@ def snapshot_scope(request, hits=None, retrieved_coverage=None):
             elif request.operation != 'ask':
                 omissions.append(dict(source_id=sid, reason='no-eligible-passages'))
         coverage['eligible_chunks'] = len(chunks)
-        if retrieved_coverage is not None:
-            coverage['retrieval'] = retrieved_coverage
-        snapshot = dict(source_ids=request.source_ids, scope_fingerprint=catalogue_fingerprint(db, request.source_ids),
+        if request.operation == 'ask':
+            coverage['retrieval'] = retrieved.get('coverage')
+        snapshot = dict(source_ids=request.source_ids, scope_ids=scope_ids, scope_fingerprint=catalogue_fingerprint(db, scope_ids),
                         index=index, chunks=chunks, sources=source_snapshots, requested_scope=requested)
+        if request.operation == 'ask':
+            snapshot['retrieval_index'] = retrieved['index']
     if len(json.dumps(snapshot).encode()) > MAX_SNAPSHOT_BYTES:
         raise ScopeLimit('Research snapshot exceeds the supported size. Select smaller explicit groups; no complete summary was produced.')
     return snapshot, coverage
 
 
-def snapshot_current(snapshot):
-    with database() as db:
-        db.execute('BEGIN')
-        current = index_status(db)
-        if current != snapshot['index'] or catalogue_fingerprint(db, snapshot['source_ids']) != snapshot['scope_fingerprint']:
-            return False
+def _files_current(snapshot):
     try:
         for source in snapshot['sources']:
             if (file_identity(source['path']) != source['stat'] if source.get('stat') else file_hash(source['path']) != source['sha256']):
@@ -193,3 +235,39 @@ def snapshot_current(snapshot):
     except OSError:
         return False
     return True
+
+
+def _catalogue_current(db, snapshot):
+    return index_status(db) == snapshot['index'] and _scope_fingerprint(db, snapshot) == snapshot['scope_fingerprint']
+
+
+def snapshot_current(snapshot):
+    with database() as db:
+        db.execute('BEGIN')
+        if not _catalogue_current(db, snapshot):
+            return False
+    return _files_current(snapshot)
+
+
+def current_evidence(snapshot, item):
+    """Live passage for saved evidence, read in the same transaction as the snapshot check.
+
+    Returns None unless the live passage still carries exactly the saved span; a
+    reprocess after the read cannot pair new text with an old citation."""
+    from .storage import public_passage
+    from .media_catalogue import SOURCE_FIELDS
+    if not snapshot or not any(c['public']['id'] == item['id'] for c in snapshot['chunks']):
+        return None
+    with database() as db:
+        db.execute('BEGIN')
+        if not _catalogue_current(db, snapshot):
+            return None
+        row = db.execute(f"""SELECT p.*,r.title,r.transcript_source,r.sha256,{SOURCE_FIELDS} FROM passages p JOIN recordings r
+          ON r.id=p.recording_id WHERE p.id=? AND p.recording_id=?""", (item['passage_id'], item['source_id'])).fetchone()
+    if (row is None or (row['text'] or '')[item['char_start']:item['char_end']] != item['text'] or row['start'] != item['start'] or
+            row['end'] != item['end'] or row['sha256'] != item['source_hash'] or row['title'] != item['title'] or
+            row['media_kind'] != item['media_kind'] or row['transcript_source'] != item['transcript_source']):
+        return None
+    if not _files_current(snapshot):
+        return None
+    return public_passage(row)

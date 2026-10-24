@@ -6,8 +6,8 @@ from pathlib import Path
 from uuid import uuid4
 from .desktop_config import DesktopError, inference_activity
 from .research_types import ResearchInput
-from .research_storage import save_result, load_result
-from .research_evidence import snapshot_scope, snapshot_current, digest, ScopeLimit, file_hash
+from .research_storage import save_result, load_result, append_judgement
+from .research_evidence import snapshot_scope, snapshot_current, digest, ScopeLimit, SnapshotChanged, file_hash
 from .research_generation import (PROMPT_VERSION, judge, generation_profile,
                                   authority_fingerprint, UntrustedOutput)
 from .storage import DATA
@@ -50,11 +50,11 @@ class ResearchService:
         started = time.monotonic()
         result['state'] = 'running'
         result['claims'] = []
-        save_result(result, snapshot)
+        save_result(result)
         try:
             with inference_activity():
                 if not snapshot:
-                    hits, retrieval = None, None
+                    retrieved = None
                     if request.operation == 'ask':
                         from .embeddings import search_result
                         # Retrieval is an explicitly incomplete candidate generator.
@@ -65,8 +65,8 @@ class ResearchService:
                         retrieved = search_result(request.question, request.mode,
                             request.source_ids[0] if request.source_ids else None,
                             request.limit, request.dimensions, internal=True, media_kind=request.media_kind)
-                        hits, retrieval = retrieved['hits'], retrieved['coverage']
-                    snapshot, coverage = snapshot_scope(request, hits, retrieval)
+                    # Ask: snapshot refuses unless the ranking index and every hit are unchanged.
+                    snapshot, coverage = snapshot_scope(request, retrieved)
                     result['coverage'] = coverage
                     result['evidence'] = [c['public'] for c in snapshot['chunks']]
                     result['provenance'].update(index=snapshot['index'], scope_fingerprint=snapshot['scope_fingerprint'],
@@ -82,7 +82,9 @@ class ResearchService:
                     result.update(state='no-evidence', message='No eligible indexed evidence is available in this scope. Inspect coverage and process or reconnect sources before retrying.')
                     return self._save(result, snapshot, started)
                 profile = generation_profile()
-                if resume and result['provenance'].get('inference') != profile:
+                # The profile is recorded before the first reading. A run stopped before
+                # that has no readings to protect and resumes under the fixed authority.
+                if resume and 'inference' in result['provenance'] and result['provenance']['inference'] != profile:
                     raise Invalidated()
                 result['provenance']['inference'] = profile
                 if any(c['frame'] for c in snapshot['chunks']) and 'vision' not in profile['capabilities']:
@@ -106,6 +108,8 @@ class ResearchService:
             result.update(state='cancelled', claims=[], message='Research cancelled between model calls. Completed judgements are kept; resume checks the same evidence and destination.')
         except Invalidated:
             result.update(state='invalidated', claims=[], message='Sources, evidence, index or inference authority changed. Completed judgements describe the original snapshot only. Start a new operation.')
+        except SnapshotChanged as exc:
+            result.update(state='invalidated', claims=[], message=str(exc))
         except UntrustedOutput as exc:
             result.update(state='untrusted', claims=[], message=str(exc))
         except ScopeLimit as exc:
@@ -121,7 +125,7 @@ class ResearchService:
         result['seconds'] = round(time.monotonic() - started + result.get('seconds', 0), 2)
         result['coverage']['judged_chunks'] = sum(j['stage'] == 'span' for j in result['judgements'])
         result['provenance']['finished'] = time.time()
-        save_result(result, snapshot)
+        save_result(result)
         return copy.deepcopy(result)
 
     def _check(self, snapshot, cancelled):
@@ -156,7 +160,8 @@ class ResearchService:
             result['judgements'].append(value)
             result['coverage']['judged_chunks'] = sum(j['stage'] == 'span' for j in result['judgements'])
             result['message'] = f"Read {result['coverage']['judged_chunks']} of {len(snapshot['chunks'])} eligible spans; {stage}."
-            save_result(result, snapshot)
+            # Append only this reading; the snapshot and earlier readings are already stored.
+            append_judgement(result, value)
             cache[jid] = value
             return value
 

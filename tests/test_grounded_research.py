@@ -28,6 +28,17 @@ def source(sid, count=1, kind='audio', status='indexed'):
                'Late crucial correction: the grant was refused.' if n==count-1 else 'The grant was proposed.',str(path) if kind=='image' else None))
     return path
 
+def ranked(*ids, media_kind=None):
+    # Same shape as internal engine retrieval: public passages, private frame path,
+    # library coverage and the index identity read in the ranking transaction.
+    from rag_worker.storage import public_passage
+    from rag_worker.media_catalogue import SOURCE_FIELDS, coverage
+    from rag_worker.embedding_space import index_status
+    with database() as db:
+        rows=[db.execute(f"SELECT p.*,r.title,r.transcript_source,{SOURCE_FIELDS} FROM passages p JOIN recordings r ON r.id=p.recording_id WHERE p.id=?",(i,)).fetchone() for i in ids]
+        return {'hits':[public_passage(r)|{'score':1.0,'_frame_path':r['frame']} for r in rows],
+                'coverage':coverage('combined',None,media_kind,db),'index':index_status(db)}
+
 calls=[]
 def authored(prompt, images):
     data=json.loads(prompt[-1]['content'])
@@ -65,7 +76,7 @@ assert inspect_result(result['id'])['id']==result['id']
     def test_ranked_answer_and_whole_item_use_different_scopes(self):
         self.run_case('''
 source('long', 12)
-with patch('rag_worker.embeddings.search_result',return_value={'hits':[{'id':'long0','recording_id':'long'}],'coverage':{'searchable':1,'omitted':0}}):
+with patch('rag_worker.embeddings.search_result',return_value=ranked('long0')):
     answer=service.run(ResearchInput(operation='ask',question='Was the grant accepted?',source_ids=['long']))
 assert answer['state']=='complete', answer
 assert answer['coverage']['eligible_chunks']==1

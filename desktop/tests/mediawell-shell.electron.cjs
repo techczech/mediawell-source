@@ -91,8 +91,15 @@ app.whenReady().then(async () => {
   trusted.add(window.webContents.id);
   const runtime = { state: { status: 'ready' }, origin, request: async (route, options) => route.endsWith('/markdown') ? new Response(JSON.stringify({markdown:'# Synthetic research export\n'})) : ({ ok: true, json: async () => options?.body?.generation_route === 'ollama' ? ({ ok: true, detail: 'Generation: Ollama synthetic:latest (text only)', roles: { generation: { ok: true, provider: 'ollama', model: 'synthetic:latest', digest: 'a'.repeat(64), capabilities: ['generation'] } } }) : ({ ok: true, detail: 'Synthetic compatible worker.' }) }) };
   const { installMediaWellShell } = await import('../mediawell-shell.mjs');
+  // A content folder other users could traverse makes the optional CLI endpoint refuse;
+  // the app itself must still start, with that unavailability reported in shell state.
+  await fs.mkdir(path.join(state, 's', 'cli'), { recursive: true, mode: 0o700 }); await fs.chmod(path.join(state, 's', 'cli'), 0o755);
   const cipher = { isEncryptionAvailable: () => true, encryptString: text => Buffer.from(text).map(b => b ^ 91), decryptString: bytes => Buffer.from(bytes).map(b => b ^ 91).toString() };
   shared = await installMediaWellShell({ electron: { ...electron, safeStorage: cipher, dialog: { showSaveDialog: async (...args) => { if(args.at(-1).filters?.[0]?.extensions.includes('md'))return {canceled:cancelResearchSave,filePath:path.join(state,'research-capture.md')}; saveDialogs++; return { canceled: false, filePath: path.join(state, 'settings-export.json') }; }, showOpenDialog: async () => { openDialogs++; return { canceled: false, filePaths: [path.join(state, 'settings-import.json')] }; } } }, mainWindow: window, runtime, support: path.join(state, 's'), hidden: true, validateMain: event => validateSender(event, window.webContents, bootstrapURL(path.join(root, 'desktop/archive-bootstrap.html')), origin) });
+  assert.equal(shared.contentAccess().available, false);
+  assert.match(shared.snapshot().contentAccess.detail, /^Headless content access is unavailable: MediaWell content access folder is not owner-only/);
+  assert.deepEqual(await fs.readdir(path.join(state, 's', 'cli')), []);
+  passed.push('unsafe optional content endpoint is refused without aborting the shell; shell state reports it unavailable');
   await window.loadURL(origin);
   const js = source => window.webContents.executeJavaScript(source).catch(error => { throw new Error(error.message + ' Source: ' + source); });
   const key = async (code, key, modifiers = {}) => {
@@ -146,6 +153,7 @@ app.whenReady().then(async () => {
   const publicView = JSON.stringify(await settings.webContents.executeJavaScript('window.bridleSettings.view()'));
   assert(!publicView.includes('synthetic-ui-secret'));
   assert(!JSON.stringify(await js('window.archiveDesktop.shellState()')).includes('synthetic-ui-secret'));
+  assert.equal((await js('window.archiveDesktop.shellState()')).contentAccess.available, false);
   assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.exportSettings()')).ok, true);
   const exported = await fs.readFile(path.join(state, 'settings-export.json'), 'utf8');
   assert(!exported.includes('synthetic-ui-secret'));

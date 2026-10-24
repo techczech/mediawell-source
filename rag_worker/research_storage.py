@@ -6,27 +6,79 @@ from .storage import database
 from .desktop_config import DesktopError
 
 
+# Layout: the operation row holds a small header (state, request, coverage, claims,
+# provenance) and the immutable snapshot, written once when scope is captured.
+# Readings are appended one row each; evidence is the snapshot's public projection.
+# Rows saved before this layout carry judgements/evidence inside the header and
+# remain readable; their first save moves the readings into the append table.
+STORED_APART = ('judgements', 'evidence')
+
+
 def migrate_research(db):
     db.execute('''CREATE TABLE IF NOT EXISTS research_operations (
         id TEXT PRIMARY KEY, state TEXT NOT NULL, updated REAL NOT NULL,
         result TEXT NOT NULL, snapshot TEXT NOT NULL)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS research_judgements (
+        result_id TEXT NOT NULL, seq INTEGER NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL,
+        PRIMARY KEY(result_id, id), UNIQUE(result_id, seq))''')
 
 
-def save_result(result, snapshot):
+def _header(result):
+    return json.dumps({key: value for key, value in result.items() if key not in STORED_APART})
+
+
+def _append(db, result_id, judgement):
+    db.execute('''INSERT OR IGNORE INTO research_judgements VALUES(?,
+        (SELECT COALESCE(MAX(seq), -1) + 1 FROM research_judgements WHERE result_id=?), ?, ?)''',
+               (result_id, result_id, judgement['id'], json.dumps(judgement)))
+
+
+def save_result(result, snapshot=None):
+    """Write the header; the snapshot only when given (creation and scope capture)."""
     result['updated'] = time.time()
     with database() as db:
         migrate_research(db)
-        db.execute('INSERT OR REPLACE INTO research_operations VALUES(?,?,?,?,?)',
-                   (result['id'], result['state'], result['updated'], json.dumps(result), json.dumps(snapshot)))
+        if snapshot is None:
+            changed = db.execute('UPDATE research_operations SET state=?,updated=?,result=? WHERE id=?',
+                                 (result['state'], result['updated'], _header(result), result['id'])).rowcount
+            if not changed:
+                raise DesktopError('Research result is unavailable. Choose a saved research result.')
+        else:
+            db.execute('''INSERT INTO research_operations VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET
+                state=excluded.state, updated=excluded.updated, result=excluded.result, snapshot=excluded.snapshot''',
+                       (result['id'], result['state'], result['updated'], _header(result), json.dumps(snapshot)))
+        stored = {row[0] for row in db.execute('SELECT id FROM research_judgements WHERE result_id=?', (result['id'],))}
+        for judgement in result.get('judgements', []):
+            if judgement['id'] not in stored:
+                _append(db, result['id'], judgement)
+
+
+def append_judgement(result, judgement):
+    """One accepted reading: append it and update the small header atomically."""
+    result['updated'] = time.time()
+    with database() as db:
+        migrate_research(db)
+        _append(db, result['id'], judgement)
+        changed = db.execute('UPDATE research_operations SET state=?,updated=?,result=? WHERE id=?',
+                             (result['state'], result['updated'], _header(result), result['id'])).rowcount
+        if not changed:
+            raise DesktopError('Research result is unavailable. Choose a saved research result.')
 
 
 def load_result(result_id):
     with database() as db:
         migrate_research(db)
+        db.execute('BEGIN')
         row = db.execute('SELECT result,snapshot FROM research_operations WHERE id=?', (result_id,)).fetchone()
-    if not row:
-        raise DesktopError('Research result is unavailable. Choose a saved research result.')
-    return json.loads(row['result']), json.loads(row['snapshot'])
+        if not row:
+            raise DesktopError('Research result is unavailable. Choose a saved research result.')
+        result, snapshot = json.loads(row['result']), json.loads(row['snapshot'])
+        if 'judgements' not in result:
+            result['judgements'] = [json.loads(v[0]) for v in db.execute(
+                'SELECT value FROM research_judgements WHERE result_id=? ORDER BY seq', (result_id,))]
+    if 'evidence' not in result:
+        result['evidence'] = [chunk['public'] for chunk in snapshot.get('chunks', [])]
+    return result, snapshot
 
 
 def inspect_result(result_id):
@@ -60,8 +112,9 @@ def inspect_progress(result_id):
 def recover_results():
     with database() as db:
         migrate_research(db)
-        rows = db.execute("SELECT result,snapshot FROM research_operations WHERE state IN ('queued','running')").fetchall()
+        rows = db.execute("SELECT result FROM research_operations WHERE state IN ('queued','running')").fetchall()
     for row in rows:
         value = json.loads(row['result'])
         value.update(state='interrupted', message='Research was interrupted. Resume to reuse completed judgements after checking the original scope and destination.')
-        save_result(value, json.loads(row['snapshot']))
+        # Old-layout headers still carry their readings; save_result moves them.
+        save_result(value)
