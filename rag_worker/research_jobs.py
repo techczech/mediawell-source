@@ -78,6 +78,24 @@ class ResearchJobs:
             active = self.result_id == value.get('id') and self.thread is not None and self.thread.is_alive()
             failure = self.failure if self.failure and self.failure['id'] == value.get('id') else None
         if value.get('state') in {'queued', 'running'} and not active:
+            # The caller may have loaded this projection just before the worker saved
+            # its terminal state and exited. Prefer durable state when it is readable;
+            # if storage is unavailable, retain the session's interruption projection.
+            try:
+                persisted, _ = load_result(value['id'])
+                if persisted.get('state') not in {'queued', 'running'}:
+                    # List and progress reads are deliberately compact storage
+                    # projections; refresh their existing field set only. Full result
+                    # reads receive all newly completed content as well.
+                    if set(value) == {'id', 'state', 'request', 'created', 'updated', 'coverage'}:
+                        keys = ('id', 'state', 'request', 'created', 'updated', 'coverage')
+                        return {key: persisted[key] for key in keys if key in persisted}
+                    if set(value) == {'id', 'state', 'coverage', 'message', 'updated'}:
+                        keys = ('id', 'state', 'coverage', 'message', 'updated')
+                        return {key: persisted[key] for key in keys if key in persisted}
+                    return persisted
+            except Exception:
+                pass
             return value | dict(state='interrupted', message=(failure or {}).get('message',
                 'Research is not running in this session. Resume to reuse completed readings.'))
         return value

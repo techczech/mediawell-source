@@ -216,6 +216,42 @@ recover_results()
 assert inspect_result(pending['id'])['state']=='interrupted'
 ''')
 
+    def test_live_does_not_project_interrupted_over_persisted_completion(self):
+        self.run_case('''
+import threading
+from rag_worker.research_storage import load_result, save_result, list_results, inspect_progress
+from rag_worker.research_jobs import ResearchJobs
+from rag_worker.desktop_config import DesktopError
+source('one')
+r=service.run(ResearchInput(operation='summarise-source',source_ids=['one']))
+complete,_=load_result(r['id'])
+complete['state']='running'; save_result(complete)
+stale_full,_=load_result(r['id'])
+stale_list=next(v for v in list_results() if v['id']==r['id'])
+stale_progress=inspect_progress(r['id'])
+# Completion adds this full-result field after each caller has loaded its projection.
+complete['state']='complete'; complete['message']='Fresh completion message'
+complete['coverage']=dict(complete['coverage'], completion_marker='fresh coverage')
+complete['completion_detail']='available only after completion'
+save_result(complete)
+manager=ResearchJobs(); manager.result_id=r['id']; manager.thread=threading.Thread(target=lambda:None)
+shown_full=manager.live(stale_full)
+shown_list=manager.live(stale_list)
+shown_progress=manager.live(stale_progress)
+assert shown_full['state']=='complete' and shown_full['completion_detail']=='available only after completion',shown_full
+assert set(shown_list)=={'id','state','request','created','updated','coverage'},shown_list
+assert shown_list['state']=='complete' and shown_list['coverage']['completion_marker']=='fresh coverage',shown_list
+assert set(shown_progress)=={'id','state','coverage','message','updated'},shown_progress
+assert shown_progress['state']=='complete' and shown_progress['message']=='Fresh completion message',shown_progress
+assert shown_progress['coverage']['completion_marker']=='fresh coverage',shown_progress
+try:
+    manager.submit(result_id=r['id'])
+except DesktopError:
+    pass
+else:
+    raise AssertionError('a completed result must not be presented as resumable')
+''')
+
     def test_maximal_cli_request_is_valid_typed_input(self):
         # desktop/tests/mediawell-content-access.test.cjs sends this request through the
         # socket; its byte bound is derived from these maxima. Raising one must fail here.
