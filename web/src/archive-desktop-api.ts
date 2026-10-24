@@ -47,6 +47,7 @@ export type DesktopState = {
 };
 export type ArchiveDesktopBridge = {
   version: string;
+  teaching?: import('./mediawell-onboarding').TeachingAdapter;
   shellState?(): Promise<SettingsState & { version: string; contentAccess?: { available: boolean; detail?: string } }>;
   openSettings?(section?: string): Promise<boolean>;
   rebindCommand?(id: string, chord: string): Promise<{ ok: boolean; error?: string }>;

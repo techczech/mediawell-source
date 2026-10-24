@@ -1,0 +1,198 @@
+import { useEffect,useRef,useState } from 'react';
+import { ArrowLeft,BookOpen,Check,ExternalLink } from 'lucide-react';
+import { registry,schema,makeCommandContext } from '../../shared/mediawell-shell.mjs';
+import { valueOf } from '@app-patterns/settings';
+import type { Command } from './session-types';
+import type { MediaWellController } from './mediawell-controller';
+export type ChapterId='import'|'models'|'process'|'retrieve'|'research'|'commands';
+export type TeachingState={
+  revision: number;
+  example: 'absent'|'open'|'removed';
+  project: 'library'|'example';
+  hidden: boolean;
+  tried: ChapterId[];
+};
+export type TeachingRequest={
+  action: 'open'|'remove'|'hide'|'show';
+}|{
+  action: 'tried';
+  chapter: ChapterId;
+};
+// The sensitive parcel supplies this adapter through the existing guarded bridge.
+// It owns persistence and isolated example switching. No media arrays or paths cross it.
+export type TeachingAdapter={
+  state(): Promise<TeachingState>;
+  change(request: TeachingRequest): Promise<TeachingState>;
+};
+const initial: TeachingState={ revision: 0,example: 'absent',project: 'library',hidden: false,tried: [] };
+export function useTeaching(app: MediaWellController) {
+  const adapter=app.desktop.bridge?.teaching;
+  const [state,setState]=useState<TeachingState>(initial);
+  const [pending,setPending]=useState(false),[error,setError]=useState('');
+  const [settingVisible,setSettingVisible]=useState(true);
+  const [sessionHidden,setSessionHidden]=useState(false);
+  const previousSetting=useRef<boolean|null>(null);
+  useEffect(() => {
+    let active=true;
+    const adopt=(s: Parameters<typeof valueOf>[0]) => {
+      if(!active)
+        return;
+      const visible=!!valueOf(s,schema,'getStartedVisible');
+      setSettingVisible(visible);
+      if(previousSetting.current===false&&visible) {
+        setSessionHidden(false);
+        if(adapter)
+          void adapter.change({ action: 'show' }).then(setState).catch(() => setError('The Get started button could not be restored. Try again.'));
+        else
+          setState(current => ({ ...current,hidden: false }));
+      }
+      previousSetting.current=visible;
+    };
+    const off=app.desktop.bridge?.onShellChanged?.(adopt);
+    void app.desktop.bridge?.shellState?.().then(adopt).catch(() => { });
+    if(adapter)
+      void adapter.state().then(s => {
+        if(active)
+          setState(s);
+      }).catch(() => setError('The example state could not be loaded. Reopen Get started to retry.'));
+    return () => { active=false; off?.(); };
+  },[adapter]);
+  async function change(request: TeachingRequest) {
+    if(pending)
+      return;
+    setError('');
+    if(!adapter) {
+      if(request.action==='hide')
+        setSessionHidden(true);
+      else if(request.action==='show') {
+        setSessionHidden(false);
+        setSettingVisible(true);
+      }
+      else if(request.action==='tried')
+        setState(s => ({ ...s,tried: [...new Set([...s.tried,request.chapter])] }));
+      return;
+    }
+    setPending(true);
+    try {
+      setState(await adapter.change(request));
+      if(request.action==='open'||request.action==='show')
+        setSessionHidden(false);
+      if(request.action==='show') setSettingVisible(true);
+    }
+    catch {
+      setError('The example action did not complete. Reopen Get started to check its state, then retry.');
+    }
+    finally {
+      setPending(false);
+    }
+  }
+  const commands: Command[]=[
+    { id: 'get-started',label: 'Get started',shortcut: '',run: () => app.setPanel('get-started') },
+    { id: 'how-it-works',label: 'How this app works',shortcut: '',run: () => { app.setPanel('get-started'); requestAnimationFrame(() => document.getElementById('mw-how')?.scrollIntoView()); } },
+    { id: 'return-to-work',label: 'Return to library work',shortcut: '',run: () => app.setPanel(null) },
+    { id: 'hide-get-started',label: 'Hide Get started button',shortcut: '',run: () => void change({ action: 'hide' }) },
+    { id: 'show-get-started',label: 'Show Get started button again',shortcut: '',run: () => { void change({ action: 'show' }); app.setPanel('get-started'); } },
+    ...(adapter? [{ id: state.example==='open'? 'example-remove':'example-open',label: state.example==='open'? 'Remove example':'Open example',shortcut: '',run: () => void change({ action: state.example==='open'? 'remove':'open' }) }]:[]),
+  ];
+  return {
+    state,pending,error,change,commands,available: !!adapter,
+    visible: !sessionHidden&&settingVisible&&!state.hidden
+  };
+}
+export type TeachingController=ReturnType<typeof useTeaching>;
+const chapters: {
+  id: ChapterId;
+  title: string;
+  text: string;
+  commands: string[];
+}[]=[
+    { id: 'import',title: 'Import and review media',text: 'Add audio, video or images. Review new items, duplicates, rejected files and repaired locations before confirming. Originals stay in place; ZIP imports are copied.',commands: ['desktop-import-files','desktop-import-folder','desktop-import-zip'] },
+    { id: 'models',title: 'Prepare models and choose destinations',text: 'Prepare the models each role needs. In Settings, choose each role destination and review its transfers. Allow transfers explicitly. Ollama supports generation only in this preview.',commands: ['desktop-models','desktop-inference','desktop-test'] },
+    { id: 'process',title: 'Process and recover',text: 'Start the queue after preparing models. Pause at a safe source boundary, then resume. Retry failures. If an original moved, add its new location to reconnect it.',commands: ['desktop-archive','desktop-process-start','desktop-process-pause','desktop-process-resume','desktop-process-retry'] },
+    { id: 'retrieve',title: 'Retrieve and inspect sources',text: 'Search indexed speech or sampled visuals. Ranked matches can miss evidence. Inspect images at their original dimensions, or play cited audio and video intervals. Change views without losing your question or selection.',commands: ['search','view-library','view-media','inspect'] },
+    { id: 'research',title: 'Ask, summarise and save',text: 'Ask about retrieved evidence, summarise one whole source or check several sources for a summary. Research records its original question and evidence snapshot. Check citations, omissions and uncertainty. Save the result as Markdown.',commands: ['view-research','ask','summarise-source','summarise-selected','research-export'] },
+    { id: 'commands',title: 'Use commands, Settings and agent access',text: 'The palette lists every command, including unbound ones. Rebind keys in the palette or Settings. Settings has its own window. The mediawell content CLI exposes search and research while the app runs; other content access is limited to the operations the app makes available.',commands: ['palette','help','settings'] },
+  ];
+export function TeachingPage({ app,teaching }: {
+  app: MediaWellController;
+  teaching: TeachingController;
+}) {
+  const bindings=registry.bindingsOf(app.preferences.prefs.bindings);
+  const all=[...app.commands,...teaching.commands];
+  const context=makeCommandContext({
+    selected: !!app.selected,query: app.query,busy: app.busy,desktop: app.desktop,
+    available: all.map(c => c.id==='help'? 'cheat':c.id)
+  });
+  const commandRows=registry.paletteList(context);
+  function tryCommand(chapter: ChapterId,id: string) {
+    const command=all.find(c => (c.id==='help'? 'cheat':c.id)===id);
+    if(!command)
+      return;
+    void teaching.change({ action: 'tried',chapter });
+    command.run();
+  }
+  return <main className="mw-teaching" aria-label="Get started">
+
+    <div className="mw-teaching-top">
+      <button onClick={() => app.setPanel(null)}>
+        <ArrowLeft size={16} />Return to {app.view==='library'? 'Library':app.view==='media'? 'Media':'Research Desk'}
+      </button>
+      <button onClick={() => void teaching.change({ action: 'hide' })}>Hide title-bar button</button>
+    </div>
+    <h1>
+      <BookOpen size={25} />Get started with MediaWell</h1>
+    <p>Work through these six tasks with your own media or explicitly open the synthetic teaching example.</p>
+    <section className="mw-example">
+      <h2>Synthetic teaching example</h2>
+      <p>The example is separate from your library. It contains invented teaching material.</p>
+      <button
+        disabled={!teaching.available||teaching.pending}
+        onClick={() => void teaching.change({ action: teaching.state.example==='open'? 'remove':'open' })}>
+        {teaching.state.example==='open'? 'Remove example':'Open example'}
+      </button>
+      {!teaching.available&&<p>The example is unavailable in this preview. Button visibility and task progress are kept for this session.</p>}
+      {teaching.error&&<p role="alert">
+        {teaching.error}
+      </p>}
+    </section>
+    <p role="status">
+      {teaching.state.tried.length} of 6 tasks tried</p>
+    <div className="mw-chapters">
+      {chapters.map(ch => <section key={ch.id}>
+        <h2>
+          {teaching.state.tried.includes(ch.id)&&<Check size={16} />}
+          {ch.title}
+        </h2>
+        <p>
+          {ch.text}
+        </p>
+        <div className="mw-chapter-commands">
+          {ch.commands.map(id => {
+            const registryId=id==='help'? 'cheat':id;
+            const definition=registry.defs.find(d => d.id===registryId);
+            const handler=all.find(c => c.id===id);
+            return <button
+              key={id}
+              disabled={!handler||teaching.pending||!!commandRows.find(row => row.def.id===registryId)?.reason}
+              onClick={() => tryCommand(ch.id,registryId)}>
+              {definition?.label||handler?.label}
+              <kbd>
+                {bindings[registryId]||'Unassigned'}
+              </kbd>
+            </button>;
+          })}
+        </div>
+      </section>)}
+    </div>
+    <section id="mw-how">
+      <h2>How this app works</h2>
+      <p>MediaWell keeps originals separate from transcripts, sampled frames, the search index and generated research. An image has dimensions and no playback time. Video search uses speech and sampled frames; it does not analyse every moment of motion.</p>
+      <p>Search covers eligible indexed sources in the declared scope. Pending, failed, missing and unsupported sources are reported. Ranked retrieval is incomplete. Whole-source and selected-source summaries read the declared eligible evidence rather than only the highest ranked hits.</p>
+      <p>Generated claims remain provisional. Each saved operation keeps its question, source snapshot, citations, model destination and omissions. Source changes can invalidate evidence or prevent resuming. Original source files remain the evidence.</p>
+      <p>Transcription, embeddings and generation can use different destinations. Settings records the saved routes and explicit transfer consent. There is no automatic fallback. Models and connections must be prepared before processing.</p>
+      <p>Settings and command bindings use one shared store. The command palette, menu and keyboard sheet show the effective keys. Open Settings to show the Get started button again. The running app provides the typed content commands listed by <code>mediawell content --help</code>; agent access depends on the available local content endpoint.</p>
+      <button onClick={() => void app.desktop.bridge?.openSettings?.('onboarding')}>
+        <ExternalLink size={16} />Open onboarding Settings</button>
+    </section>
+  </main>;
+}

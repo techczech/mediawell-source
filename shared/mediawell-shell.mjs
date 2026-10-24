@@ -11,6 +11,7 @@ const definitions = [
   ['context', 'Show source actions', 'View', '⌘K'],
   ['inspector', 'Show or hide source player', 'View', '⌘P'],
   ['rebind-command', 'Rebind highlighted command', 'View', '⌘⇧,'],
+  ...[['view-library', 'Show Library view', 'View'], ['view-research', 'Show Research Desk view', 'View'], ['view-media', 'Show Media view', 'View'], ['get-started', 'Get started', 'Help'], ['how-it-works', 'How this app works', 'Help'], ['return-to-work', 'Return to library work', 'Help'], ['hide-get-started', 'Hide Get started button', 'Help'], ['show-get-started', 'Show Get started button again', 'Help'], ['example-open', 'Open example', 'Help'], ['example-remove', 'Remove example', 'Help']].map(([id, label, group]) => [id, label, group, '']),
   ['run', 'Find matching passages', 'Search', ''],
   ['ask', 'Answer from sources', 'Search', ''],
   ['summarise-source', 'Summarise whole source', 'Search', ''],
@@ -61,13 +62,15 @@ export const registry = defineRegistry(definitions.map(([id, label, group, key])
 })), { overlayIds: ['palette', 'settings', 'cheat', 'rebind-command'], rebindableEstateDefaults: true });
 export const menus = [
   { label: 'View', groups: ['View'] }, { label: 'Search', groups: ['Search'] },
-  { label: 'Sources', groups: ['Sources'] }, { label: 'Models', groups: ['Models'] },
+  { label: 'Sources', groups: ['Sources'] }, { label: 'Models', groups: ['Models'] }, { label: 'Help', groups: ['Help'] },
 ];
 export const commandAdapter = commandsAdapter(registry);
 export const schema = defineSchema({ app: 'mediawell', sections: [
+  { id: 'onboarding', label: 'Get started', icon: 'help' },
   { id: 'search', label: 'Search and answers', icon: 'search' },
   { id: 'inference', label: 'Inference', icon: 'server' },
 ], settings: [
+  { key: 'getStartedVisible', label: 'Show Get started button again', section: 'onboarding', type: 'toggle', default: true, help: 'Help and the command palette always reopen Get started. The example lifecycle is available only when example preparation is integrated.' },
   { key: 'dark', label: 'Dark appearance', section: 'appearance', type: 'toggle', default: false },
   { key: 'dimensions', label: 'Search dimensions', section: 'search', type: 'choice', default: 768, options: [768, 512, 256, 128].map(value => ({ value, label: String(value) })) },
   { key: 'includeFrames', label: 'Include source frames in answers', section: 'search', type: 'toggle', default: true },

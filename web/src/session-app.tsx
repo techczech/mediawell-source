@@ -1,3 +1,4 @@
+import MediaWellApp from './mediawell-app';
 import { useResearch, ResearchPanel, type ResearchOperation } from './mediawell-research';
 import { useEffect, useRef, useState } from 'react';
 import { Search, Library, Settings2, Sparkles, Play, X, ShieldCheck, PanelRightClose, PanelRightOpen, Keyboard, Film, ArrowUpRight, LoaderCircle, RefreshCw, SlidersHorizontal, Copy, Check } from 'lucide-react';
@@ -5,7 +6,8 @@ import { api, stamp, type Answer, type Command, type Passage, type Recording, ty
 import { CommandPanel, usePreferences } from './session-commands';
 import { DesktopHeader, DesktopPanel, DesktopProgress, DesktopSettings, useArchiveDesktop } from './archive-desktop';
 
-export default function App(){
+export default function App(){ return window.archiveDesktop?.shellState ? <MediaWellApp/> : <LegacyApp/>; }
+function LegacyApp(){
  const [status,setStatus]=useState<Status|null>(null);const [recordings,setRecordings]=useState<Recording[]>([]);
  const [query,setQuery]=useState('');const [mode,setMode]=useState('combined');const [scope,setScope]=useState('');
  const [results,setResults]=useState<Passage[]>([]);const [selected,setSelected]=useState<Passage|null>(null);
