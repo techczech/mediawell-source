@@ -11,11 +11,18 @@ const support = process.env.MEDIAWELL_SUPPORT || path.join(os.homedir(), 'Librar
 const [area, ...args] = process.argv.slice(2);
 try {
   if (!path.isAbsolute(support)) throw new Error('MEDIAWELL_SUPPORT must be an absolute app support path.');
-  if (area === 'commands') {
+  if (area === '--help' || area === 'help' || area === 'content' && (!args.length || args.includes('--help'))) {
+    process.stdout.write('MediaWell headless content (requires the running app):\n  content search|ask --query TEXT [--source ID] [--agent NAME] --json\n  content summarise-source --source ID [--instructions TEXT] --json\n  content summarise-selected --source ID --source ID --json\n  content results|result ID|evidence RESULT_ID EVIDENCE_ID --json\n  content cancel|resume|export RESULT_ID [--agent NAME] --json\nExports create research-exports/RESULT_ID.md in application support; existing files are refused.\nSettings: settings list|get|set|reset|changes|export|import|undo-import|rebind|reset-shortcut.\nDiscovery: commands.\n');
+  } else if (area === 'content') {
+    const { requestContent } = await import('./mediawell-content.mjs');
+    const { parseContentArgs } = await import('./mediawell-content-cli.mjs');
+    const result = await requestContent(support, parseContentArgs(args));
+    process.stdout.write(JSON.stringify(result) + '\n');
+  } else if (area === 'commands') {
     process.stdout.write(JSON.stringify(registry.defs.map(d => ({ id: d.id, label: d.label, ...commandKinds[d.id] }))) + '\n');
   } else if (area === 'settings') {
     const migration = await openMediaWellSettings({ support, version, watch: false });
     await migration.close();
     process.exitCode = await runSettingsCli(args, { ...settingsOptions(support, version), version, appName: 'MediaWell' }, { stdout: text => process.stdout.write(text), stderr: text => process.stderr.write(text) });
   } else { throw new Error('Use mediawell settings list|get|set|reset|changes|export|import|undo-import|rebind|reset-shortcut, or mediawell commands.'); }
-} catch { process.stderr.write('MediaWell settings could not be opened. Check the command and application support folder.\n'); process.exitCode = 1; }
+} catch { process.stderr.write('MediaWell could not complete this command. Check --help, start the app for content access, and use a new filename for research export.\n'); process.exitCode = 1; }

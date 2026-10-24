@@ -25,7 +25,7 @@ async function main() {
   const root = path.resolve(__dirname, '../..');
   await checkShellSyntax(root);
   await fs.mkdir(path.join(root, '.build'), { recursive: true });
-  const state = await fs.mkdtemp(path.join(root, '.build/mediawell-electron-test-'));
+  const state = await fs.mkdtemp(path.join(root, '.build/e-'));
   let child;
   try {
     const { build } = await import('../../web/node_modules/esbuild/lib/main.js');

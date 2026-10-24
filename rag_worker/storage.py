@@ -68,6 +68,8 @@ def initialise():
         migrate_mixed_media(db)
         from .embedding_space import migrate_embedding_provenance
         migrate_embedding_provenance(db)
+        from .research_storage import migrate_research
+        migrate_research(db)
 
 
 def write_json(path: Path, value):

@@ -37,10 +37,13 @@ async def lifespan(app):
     if DESKTOP:
         from .desktop_api import manager
         manager.claim()
+        from .research_api import manager as research_manager
+        research_manager.recover()
     try:
         yield
     finally:
         if DESKTOP:
+            research_manager.close()
             manager.close()
 
 
@@ -258,6 +261,8 @@ def frame(passage_id: str):
 if DESKTOP:
     from .desktop_api import router
     app.include_router(router)
+    from .research_api import router as research_router
+    app.include_router(research_router)
 
 web = ROOT / "web/dist"
 if web.exists():

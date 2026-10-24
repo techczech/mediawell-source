@@ -5,6 +5,8 @@ import { chordFromEvent } from '@app-patterns/commands';
 import { registry, menus, values } from '../shared/mediawell-shell.mjs';
 import { openMediaWellSettings, inferenceChangeProblem, recordCredentialMigration, pinOllamaProbe } from './mediawell-settings.mjs';
 import { migrateEngineCredentials, privateSlots } from './mediawell-credentials.mjs';
+import { startContentBroker } from './mediawell-content.mjs';
+import { saveResearch } from './mediawell-research.cjs';
 import { startSettingsBroker } from './mediawell-settings-broker.mjs';
 
 export async function installMediaWellShell({ electron, mainWindow, runtime, support, hidden, validateMain }) {
@@ -25,6 +27,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   } catch (error) { await store.close(); throw error; }
   const broker = await startSettingsBroker(store, slots);
   runtime.settingsBroker = broker;
+  const contentBroker = await startContentBroker({ support, runtime });
   const settingsPage = path.join(path.dirname(fileURLToPath(import.meta.url)), 'dist/settings.html');
   const settingsURL = pathToFileURL(settingsPage).href;
   const settingsSession = session.fromPartition(`mediawell-settings-${process.pid}`);
@@ -78,6 +81,9 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     ipcMain.handle(channel, (event, ...args) => { validate(event); return fn(...args); }); handles.push(channel);
   }
   const noArgs = args => { if (args.length) throw new TypeError('This action takes no arguments.'); };
+  handle('mediawell:save-research', validateMain, (id, ...args) => {
+    noArgs(args); return saveResearch({ runtime, dialog: electron.dialog, window: mainWindow, resultId: id });
+  });
   handle('mediawell:shell-state', validateMain, (...args) => { noArgs(args); return snapshot(); });
   handle('mediawell:open-settings', validateMain, (section, ...args) => {
     noArgs(args);
@@ -137,7 +143,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
       host.settingsWindow()?.destroy(); host.dispose();
       for (const channel of handles) ipcMain.removeHandler(channel);
       ipcMain.removeListener('mediawell:settings-key', settingsKey);
-      await broker.close(); await store.close();
+      await contentBroker.close(); await broker.close(); await store.close();
     },
   };
 }

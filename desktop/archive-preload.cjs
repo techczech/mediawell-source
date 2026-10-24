@@ -12,6 +12,7 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
   onShellChanged: listener => { const receive = (_event, state) => listener(state); ipcRenderer.on('mediawell:shell-changed', receive); return () => ipcRenderer.removeListener('mediawell:shell-changed', receive); },
   onCommand: listener => { const receive = (_event, id) => listener(id); ipcRenderer.on('mediawell:command', receive); return () => ipcRenderer.removeListener('mediawell:command', receive); },
   chooseSources: (kind) => ipcRenderer.invoke('archive:choose-sources', kind),
+  saveResearch: id => ipcRenderer.invoke('mediawell:save-research', id),
   saveExport: () => ipcRenderer.invoke('archive:save-export'),
   runtimeStatus: () => ipcRenderer.invoke('archive:runtime-status'),
   prepareRuntime: () => ipcRenderer.invoke('archive:prepare-runtime'),

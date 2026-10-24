@@ -9,3 +9,14 @@
 @media(prefers-reduced-motion:reduce){.spin{animation:none}*{scroll-behavior:auto!important}}
 
 .source-image{display:block;width:100%;max-height:65vh;object-fit:contain;background:var(--surface);}
+
+.summary-source-row { display:flex; align-items:center; gap:6px; }
+.summary-source-row > .recording-row { flex:1; min-width:0; }
+.summary-source-row > input { margin-left:10px; }
+.summary-controls { display:flex; gap:8px; flex-wrap:wrap; align-items:end; margin-top:10px; }
+.summary-controls label { display:flex; flex:1 1 220px; flex-direction:column; gap:5px; font-size:12px; }
+.summary-controls input, .research-panel select { padding:7px; border:1px solid var(--border,#ccc); border-radius:6px; background:var(--surface,#fff); color:inherit; }
+.summary-controls button { padding:8px; border:1px solid var(--border,#ccc); border-radius:6px; }
+.research-panel { margin:10px 0; }
+.research-panel > label { display:flex; gap:8px; align-items:center; font-size:12px; }
+.research-card h2 { font-size:18px; }.research-claim { margin:14px 0; }

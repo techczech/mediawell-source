@@ -26,12 +26,33 @@ app.whenReady().then(async () => {
   let statusReads = 0;
   let mixedLibrary = false;
   let saveDialogs = 0, openDialogs = 0;
+  let cancelResearchSave=false;
   const still = {id:"synthetic-still",recording_id:"synthetic-still",title:"Synthetic still",media_kind:"image",duration:null,start:null,end:null,width:1,height:1,mime_type:"image/png",has_audio:false,has_video:false,source_available:true,status:"pending",passages:0,text:"",transcript_source:null,media_url:"/api/media/synthetic-still",image_url:"/api/images/synthetic-still",frame_url:"/api/images/synthetic-still"};
+  const researchRequests=[]; let researchResult=null;
   const fixture = { version: app.getVersion(), models: ['embedding', 'transcription', 'generation'].map(id => ({ id, name: id, purpose: id, status: 'ready', size_bytes: 1 })), settings: { inference_mode: 'local', remote_url: '', remote_token_set: false, remote_consent: false }, job: { state: 'idle', completed: 0, queued: 0 }, history: [] };
   server = http.createServer(async (req, res) => {
     try {
       if (req.url.startsWith('/api/')) {
         res.setHeader('Content-Type', 'application/json');
+        if (req.url === '/api/research/search') {
+          let raw='';for await(const chunk of req)raw+=chunk;
+          researchRequests.push({operation:'search',...JSON.parse(raw)});
+          return res.end(JSON.stringify({hits:[],seconds:.01,coverage:{searchable:1,omitted:0,pending:0,failed:0,ineligible:0}}));
+        }
+        if (req.url === '/api/research/results') return res.end(JSON.stringify([]));
+        if (req.url === '/api/research/operations') {
+          let raw='';for await(const chunk of req)raw+=chunk;
+          const input=JSON.parse(raw);researchRequests.push(input);
+          researchResult={id:'research-synthetic',state:'complete',request:input,created:1,updated:1,message:'All declared eligible evidence was judged.',
+            claims:[{text:'Synthetic grounded interpretation',evidence_ids:['ev-synthetic'],confidence:'medium',uncertainty:'Fixture only.'}],
+            evidence:[{id:'ev-synthetic',source_id:still.id,passage_id:still.id,title:still.title,media_kind:'image',start:null,end:null}],judgements:[],
+            coverage:{eligible_chunks:1,judged_chunks:1,indexed:1,pending:0,failed:0,missing:0,unsupported:0,omissions:[],limitation:'Declared synthetic coverage.'},
+            provenance:{prompt_version:'synthetic/1',inference:{provider:'local',model:{repo:'synthetic-model',revision:'fixture-revision'}}}};
+          res.statusCode=202;return res.end(JSON.stringify({...researchResult,state:'running',claims:[],evidence:[]}));
+        }
+        if (req.url === '/api/research/results/research-synthetic/progress') return res.end(JSON.stringify({id:researchResult.id,state:'complete',coverage:researchResult.coverage,message:researchResult.message,updated:1}));
+        if (req.url === '/api/research/results/research-synthetic') return res.end(JSON.stringify(researchResult));
+        if (req.url === '/api/research/results/research-synthetic/evidence/ev-synthetic') return res.end(JSON.stringify({current:true,passage:still,evidence:researchResult.evidence[0]}));
         if (req.url === '/api/desktop/state') return res.end(JSON.stringify(fixture));
         if (req.url === '/api/status') { statusReads++; return res.end(JSON.stringify({ recordings: 0, indexed: 0, progress: { state: 'idle' } })); }
         if (req.url === '/api/recordings') return res.end(JSON.stringify(mixedLibrary ? [still] : []));
@@ -68,10 +89,10 @@ app.whenReady().then(async () => {
   browserSession.webRequest.onBeforeSendHeaders((details, cb) => cb({ requestHeaders: requestHeaders(details, origin, 'synthetic-engine-token', trusted) }));
   window = new BrowserWindow({ show: false, width: 1440, height: 960, webPreferences: { preload: path.join(root, 'desktop/archive-preload.cjs'), session: browserSession, additionalArguments: ['--mediawell-app-version=0.2.0'], sandbox: true, nodeIntegration: false, contextIsolation: true, backgroundThrottling: false } });
   trusted.add(window.webContents.id);
-  const runtime = { state: { status: 'ready' }, origin, request: async (route, options) => ({ ok: true, json: async () => options?.body?.generation_route === 'ollama' ? ({ ok: true, detail: 'Generation: Ollama synthetic:latest (text only)', roles: { generation: { ok: true, provider: 'ollama', model: 'synthetic:latest', digest: 'a'.repeat(64), capabilities: ['generation'] } } }) : ({ ok: true, detail: 'Synthetic compatible worker.' }) }) };
+  const runtime = { state: { status: 'ready' }, origin, request: async (route, options) => route.endsWith('/markdown') ? new Response(JSON.stringify({markdown:'# Synthetic research export\n'})) : ({ ok: true, json: async () => options?.body?.generation_route === 'ollama' ? ({ ok: true, detail: 'Generation: Ollama synthetic:latest (text only)', roles: { generation: { ok: true, provider: 'ollama', model: 'synthetic:latest', digest: 'a'.repeat(64), capabilities: ['generation'] } } }) : ({ ok: true, detail: 'Synthetic compatible worker.' }) }) };
   const { installMediaWellShell } = await import('../mediawell-shell.mjs');
   const cipher = { isEncryptionAvailable: () => true, encryptString: text => Buffer.from(text).map(b => b ^ 91), decryptString: bytes => Buffer.from(bytes).map(b => b ^ 91).toString() };
-  shared = await installMediaWellShell({ electron: { ...electron, safeStorage: cipher, dialog: { showSaveDialog: async () => { saveDialogs++; return { canceled: false, filePath: path.join(state, 'settings-export.json') }; }, showOpenDialog: async () => { openDialogs++; return { canceled: false, filePaths: [path.join(state, 'settings-import.json')] }; } } }, mainWindow: window, runtime, support: path.join(state, 'support'), hidden: true, validateMain: event => validateSender(event, window.webContents, bootstrapURL(path.join(root, 'desktop/archive-bootstrap.html')), origin) });
+  shared = await installMediaWellShell({ electron: { ...electron, safeStorage: cipher, dialog: { showSaveDialog: async (...args) => { if(args.at(-1).filters?.[0]?.extensions.includes('md'))return {canceled:cancelResearchSave,filePath:path.join(state,'research-capture.md')}; saveDialogs++; return { canceled: false, filePath: path.join(state, 'settings-export.json') }; }, showOpenDialog: async () => { openDialogs++; return { canceled: false, filePaths: [path.join(state, 'settings-import.json')] }; } } }, mainWindow: window, runtime, support: path.join(state, 's'), hidden: true, validateMain: event => validateSender(event, window.webContents, bootstrapURL(path.join(root, 'desktop/archive-bootstrap.html')), origin) });
   await window.loadURL(origin);
   const js = source => window.webContents.executeJavaScript(source).catch(error => { throw new Error(error.message + ' Source: ' + source); });
   const key = async (code, key, modifiers = {}) => {
@@ -114,7 +135,7 @@ app.whenReady().then(async () => {
   await waitFor(() => js('document.documentElement.dataset.theme === "dark"'));
   shared.host.openSettingsWindow('appearance');
   assert.equal(shared.host.settingsWindow(), settings);
-  const cli = spawnSync(process.execPath, [path.join(root, 'desktop/mediawell-cli.mjs'), 'settings', 'set', 'dimensions', '512', '--json', '--agent', 'hidden-test'], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', MEDIAWELL_SUPPORT: path.join(state, 'support') }, encoding: 'utf8' });
+  const cli = spawnSync(process.execPath, [path.join(root, 'desktop/mediawell-cli.mjs'), 'settings', 'set', 'dimensions', '512', '--json', '--agent', 'hidden-test'], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', MEDIAWELL_SUPPORT: path.join(state, 's') }, encoding: 'utf8' });
   assert.equal(cli.status, 0, cli.stdout + cli.stderr);
   await waitFor(() => settings.webContents.executeJavaScript('window.bridleSettings.view().then(v=>v.state.settings.dimensions===512)'));
   await waitFor(() => js('window.archiveDesktop.shellState().then(v=>v.settings.dimensions===512)'));
@@ -153,7 +174,7 @@ app.whenReady().then(async () => {
   assert.equal((await brokerRead()).ollama_token,'synthetic-ollama-ui-secret');
   assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.set("generation_consent",true)')).ok,true);
   assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.set("ollama_model","other:latest")')).ok,false);
-  const roleCli = spawnSync(process.execPath,[path.join(root,'desktop/mediawell-cli.mjs'),'settings','set','embedding_route','local','--json','--agent','hidden-role-test'],{env:{...process.env,ELECTRON_RUN_AS_NODE:'1',MEDIAWELL_SUPPORT:path.join(state,'support')},encoding:'utf8'});
+  const roleCli = spawnSync(process.execPath,[path.join(root,'desktop/mediawell-cli.mjs'),'settings','set','embedding_route','local','--json','--agent','hidden-role-test'],{env:{...process.env,ELECTRON_RUN_AS_NODE:'1',MEDIAWELL_SUPPORT:path.join(state,'s')},encoding:'utf8'});
   assert.equal(roleCli.status,0,roleCli.stderr);
   await waitFor(()=>settings.webContents.executeJavaScript('window.bridleSettings.view().then(v=>v.state.settings.embedding_route==="local")'));
   assert(!JSON.stringify(await settings.webContents.executeJavaScript('window.bridleSettings.view()')).includes('synthetic-ollama-ui-secret'));
@@ -170,10 +191,10 @@ app.whenReady().then(async () => {
   await shared.store.resetSection('inference');
   passed.push('native role Settings, CLI and metadata pinning share one store; consent, imports and secret projections preserve destination authority');
 
-  await require('./mediawell-probe-races.cjs')({ shared, runtime, settings, cipher, support: path.join(state, 'support'), passed });
+  await require('./mediawell-probe-races.cjs')({ shared, runtime, settings, cipher, support: path.join(state, 's'), passed });
 
   const sj = source => settings.webContents.executeJavaScript(source).catch(error => { throw new Error(error.message + ' Source: ' + source); });
-  const cliSettings = (...args) => spawnSync(process.execPath, [path.join(root, 'desktop/mediawell-cli.mjs'), 'settings', ...args, '--json', '--agent', 'hidden-test'], { env: { ...process.env, ELECTRON_RUN_AS_NODE:'1', MEDIAWELL_SUPPORT:path.join(state,'support') }, encoding:'utf8' });
+  const cliSettings = (...args) => spawnSync(process.execPath, [path.join(root, 'desktop/mediawell-cli.mjs'), 'settings', ...args, '--json', '--agent', 'hidden-test'], { env: { ...process.env, ELECTRON_RUN_AS_NODE:'1', MEDIAWELL_SUPPORT:path.join(state,'s') }, encoding:'utf8' });
   assert.deepEqual(Menu.getApplicationMenu().items.map(item=>item.label), ['MediaWell','Edit','View','Search','Sources','Models','Window','Help']);
   // The optional shared update entry point is not connected in a developer preview.
   shared.host.openSettingsWindow('about');
@@ -232,7 +253,7 @@ app.whenReady().then(async () => {
   }
   const assertPersistedKeys = async () => {
     const { openMediaWellSettings } = await import('../mediawell-settings.mjs');
-    const reader = await openMediaWellSettings({ support: path.join(state, 'support'), version: 'test', watch: false });
+    const reader = await openMediaWellSettings({ support: path.join(state, 's'), version: 'test', watch: false });
     try { assert.deepEqual(reader.view().keys, shared.store.view().keys); } finally { await reader.close(); }
   };
   let settingsOpens = 0;
@@ -371,7 +392,7 @@ app.whenReady().then(async () => {
   passed.push('closing an active native recorder and reopening Settings leaves no stale recording state');
   // Reload from disk through a fresh Settings reader; preserve moved estate overrides.
   const {openMediaWellSettings}=await import('../mediawell-settings.mjs');
-  const reader=await openMediaWellSettings({support:path.join(state,'support'),version:'test',watch:false});
+  const reader=await openMediaWellSettings({support:path.join(state,'s'),version:'test',watch:false});
   try { assert.deepEqual(reader.view().keys,shared.store.view().keys); } finally { await reader.close(); }
   await shared.store.rebind('refresh','⌘⌥R');
   passed.push('unreserved Swap and CLI moves persist across menu, palette, sheet, recorder, actual keys and fresh reader; reserved/platform chords are refused');
@@ -402,6 +423,7 @@ app.whenReady().then(async () => {
   assert.equal(await js('!!document.querySelector(".source-panel video")'),false);
   assert.equal(await js('document.querySelector(".source-panel").textContent.includes("00:00")'),false);
   await waitFor(()=>!Menu.getApplicationMenu().items.flatMap(menu=>menu.submenu?.items||[]).find(item=>item.label==='Play selected passage').enabled);
+  await require('./mediawell-research.electron.cjs')({js,waitFor,passed,requests:researchRequests,readExport:()=>fs.readFile(path.join(state,'research-capture.md'),'utf8'),cancelSave:()=>{cancelResearchSave=true;}});
   mixedLibrary = false;
   passed.push('authenticated pending-image inspection works in the main window and a hidden unprivileged source window without playback time');
   // Restore the Settings route for a renderer crash/recovery assertion.

@@ -55,6 +55,7 @@ export type ArchiveDesktopBridge = {
   onShellChanged?(listener: (state: SettingsState) => void): () => void;
   onCommand?(listener: (id: string) => void): () => void;
   chooseSources(kind: SourceKind): Promise<string[]>;
+  saveResearch?(id: string): Promise<{saved: boolean}>;
   saveExport(): Promise<{ saved: boolean }>;
   loadPreferences?(): Promise<PreferenceSnapshot>;
   savePreferences?(snapshot: PreferenceSnapshot): Promise<void>;

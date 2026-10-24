@@ -13,6 +13,13 @@ const definitions = [
   ['rebind-command', 'Rebind highlighted command', 'View', '⌘⇧,'],
   ['run', 'Find matching passages', 'Search', ''],
   ['ask', 'Answer from sources', 'Search', ''],
+  ['summarise-source', 'Summarise whole source', 'Search', ''],
+  ['summarise-selected', 'Summarise selected sources', 'Search', ''],
+  ['summary-select', 'Select current source for summary', 'Sources', ''],
+  ['research-refresh', 'Refresh research', 'Search', ''],
+  ['research-export', 'Save research as Markdown', 'Search', ''],
+  ['research-cancel', 'Cancel research', 'Search', ''],
+  ['research-resume', 'Resume research', 'Search', ''],
   ['clear', 'Clear recording filter', 'Search', ''],
   ['play', 'Play selected passage', 'Sources', ''],
   ['inspect', 'Inspect selected source', 'Sources', ''],
@@ -131,14 +138,14 @@ export function legacyChord(text) {
 }
 // Content operations keep the imported engine's typed API. Later builders extend
 // this inventory alongside the registry, never by inventing a second key table.
-export const contentVerbs = { run: 'search', ask: 'ask', inspect: 'recordings/{id}/source', 'desktop-import-files': 'desktop/import/preview', 'desktop-import-folder': 'desktop/import/preview', 'desktop-import-zip': 'desktop/import/preview', 'desktop-import-confirm': 'desktop/import', 'desktop-import-cancel': 'desktop/import/cancel', 'desktop-reindex': 'desktop/process', 'desktop-process-start': 'desktop/process', 'desktop-process-pause': 'desktop/process', 'desktop-process-resume': 'desktop/process', 'desktop-process-retry': 'desktop/process', 'desktop-export': 'desktop/export' };
+export const contentVerbs = { run: 'research/search', ask: 'research/operations', 'summarise-source':'research/operations', 'summarise-selected':'research/operations', 'research-refresh':'research/results/{id}', 'research-export':'research/results/{id}/markdown', 'research-cancel':'research/results/{id}/control', 'research-resume':'research/results/{id}/control', inspect: 'recordings/{id}/source', 'desktop-import-files': 'desktop/import/preview', 'desktop-import-folder': 'desktop/import/preview', 'desktop-import-zip': 'desktop/import/preview', 'desktop-import-confirm': 'desktop/import', 'desktop-import-cancel': 'desktop/import/cancel', 'desktop-reindex': 'desktop/process', 'desktop-process-start': 'desktop/process', 'desktop-process-pause': 'desktop/process', 'desktop-process-resume': 'desktop/process', 'desktop-process-retry': 'desktop/process', 'desktop-export': 'desktop/export' };
 export const commandKinds = Object.fromEntries(registry.defs.map(d => [d.id, contentVerbs[d.id] ? { kind: 'content', verb: contentVerbs[d.id] } : { kind: d.group === 'App' ? 'settings' : 'view', reason: 'ui-navigation' }]));
 
 export function makeCommandContext({ available, selected, query, busy, desktop }) {
   const disabled = {};
   const off = (ids, reason) => { for (const id of ids) disabled[id] = reason; };
   if (!query?.trim()) off(['run', 'ask'], 'Enter a search question first.');
-  if (busy) off(['run', 'ask'], 'Wait for the current operation.');
+  if (busy) off(['run', 'ask','summarise-source','summarise-selected','summary-select','research-export','research-resume'], 'Wait for the current operation.');
   if (desktop) {
     const state = desktop.state;
     if (!state) off(available.filter(id => id.startsWith('desktop-') && !['desktop-models', 'desktop-inference', 'desktop-test', 'desktop-archive', 'desktop-refresh'].includes(id)), 'Wait for the engine connection.');
