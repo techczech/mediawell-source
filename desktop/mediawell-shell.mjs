@@ -2,14 +2,17 @@ import path from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { installSettingsWith, SafeStorageSlots } from '@app-patterns/settings-electron';
 import { chordFromEvent } from '@app-patterns/commands';
-import { registry, menus, values } from '../shared/mediawell-shell.mjs';
-import { openMediaWellSettings, inferenceChangeProblem, recordCredentialMigration, pinOllamaProbe } from './mediawell-settings.mjs';
+import { registry, menus, values, schema } from '../shared/mediawell-shell.mjs';
+import { openMediaWellSettings, inferenceChangeProblem, recordCredentialMigration, pinOllamaProbe, settingsOptions } from './mediawell-settings.mjs';
 import { migrateEngineCredentials, privateSlots } from './mediawell-credentials.mjs';
 import { startContentBroker, ContentAccessUnavailable } from './mediawell-content.mjs';
 import { saveResearch } from './mediawell-research.cjs';
 import { startSettingsBroker } from './mediawell-settings-broker.mjs';
+import { openTeaching } from './mediawell-teaching.mjs';
+import { valueOf } from '@app-patterns/settings';
+import { SettingsStore } from '@app-patterns/settings/node';
 
-export async function installMediaWellShell({ electron, mainWindow, runtime, support, hidden, validateMain }) {
+export async function installMediaWellShell({ electron, mainWindow, runtime, support, hidden, validateMain, teachingAssets = null, beforeProjectSwitch = () => {} }) {
   const { app, BrowserWindow, ipcMain, session, safeStorage } = electron;
   let host;
   // Headless content access is optional: its refusal is reported, not fatal.
@@ -29,9 +32,27 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   } catch (error) { await store.close(); throw error; }
   const broker = await startSettingsBroker(store, slots);
   runtime.settingsBroker = broker;
+  // Get started visibility is the shared getStartedVisible setting. An agent's change
+  // goes through its own attributed store instance on the same locked file.
+  const visibility = {
+    get: () => !!valueOf(store.view(), schema, 'getStartedVisible'),
+    set: async (next, agent) => {
+      if (!agent) return store.set('getStartedVisible', next);
+      const attributed = new SettingsStore({ ...settingsOptions(support, app.getVersion()), watch: false, who: { kind: 'agent', name: agent } });
+      try { await attributed.ready; return await attributed.set('getStartedVisible', next); }
+      finally { await attributed.close(); await store.reload(); }
+    },
+  };
+  // The example is optional: if its records cannot be opened safely the library
+  // still starts, and Get started reports that the example is unavailable.
+  let teaching = null;
+  if (teachingAssets) {
+    try { teaching = await openTeaching({ support, assets: teachingAssets, runtime, visibility, beforeSwitch: () => beforeProjectSwitch() }); }
+    catch { process.stderr.write('MediaWell: Get started records are unavailable.\n'); }
+  }
   let contentBroker = null;
   try {
-    contentBroker = await startContentBroker({ support, runtime });
+    contentBroker = await startContentBroker({ support, runtime, teaching });
     contentAccess = { available: true };
   } catch (error) {
     // Settings, credential and data guards above remain fatal. Only the optional
@@ -92,13 +113,22 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     ipcMain.handle(channel, (event, ...args) => { validate(event); return fn(...args); }); handles.push(channel);
   }
   const noArgs = args => { if (args.length) throw new TypeError('This action takes no arguments.'); };
+  const leased = work => teaching ? teaching.guard(work) : work();
   handle('mediawell:save-research', validateMain, (id, ...args) => {
-    noArgs(args); return saveResearch({ runtime, dialog: electron.dialog, window: mainWindow, resultId: id });
+    noArgs(args); return leased(() => saveResearch({ runtime, dialog: electron.dialog, window: mainWindow, resultId: id }));
+  });
+  // Renderer revision never grants authority: native validates every request and
+  // returns the full committed state; a refusal rejects and changes nothing.
+  handle('mediawell:teaching-state', validateMain, (...args) => {
+    noArgs(args); if (!teaching) throw new Error('Get started records are unavailable.'); return teaching.state();
+  });
+  handle('mediawell:teaching-change', validateMain, (request, ...args) => {
+    noArgs(args); if (!teaching) throw new Error('Get started records are unavailable.'); return teaching.change(request);
   });
   handle('mediawell:shell-state', validateMain, (...args) => { noArgs(args); return snapshot(); });
   handle('mediawell:open-settings', validateMain, (section, ...args) => {
     noArgs(args);
-    if (section !== undefined && !['general', 'appearance', 'search', 'inference', 'shortcuts', 'accounts', 'changes', 'about', 'connection'].includes(section)) throw new TypeError('Unknown Settings section.');
+    if (section !== undefined && !['general', 'onboarding', 'appearance', 'search', 'inference', 'shortcuts', 'accounts', 'changes', 'about', 'connection'].includes(section)) throw new TypeError('Unknown Settings section.');
     host.openSettingsWindow(section); return true;
   });
   handle('mediawell:rebind', validateMain, async (id, chord, ...args) => {
@@ -149,7 +179,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   mainWindow.webContents.on('before-input-event', (event, input) => {
     if (input.type === 'keyDown' && !mainWindow.webContents.getURL().startsWith('http') && registry.commandForChord(registry.bindingsOf(store.view().keys), nativeChord(input)) === 'settings') { event.preventDefault(); host.openSettingsWindow(); }
   });
-  return { store, host, broker, slots, snapshot, sendCommand, contentAccess: () => ({ ...contentAccess }),
+  return { store, host, broker, slots, snapshot, sendCommand, teaching, leased, contentAccess: () => ({ ...contentAccess }),
     close: async () => {
       host.settingsWindow()?.destroy(); host.dispose();
       for (const channel of handles) ipcMain.removeHandler(channel);

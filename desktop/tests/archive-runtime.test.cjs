@@ -116,3 +116,29 @@ test('dynamic engine port is bound only to loopback', async () => {
   const port = await freePort();
   assert.ok(Number.isInteger(port) && port > 0 && port < 65536);
 });
+
+test('a project switch stops the current engine before one engine starts on the chosen data root', async t => {
+  const { root, runtime, calls } = await fixture(t);
+  await runtime.initialise();
+  await runtime.prepare();
+  const engines = () => calls.filter(call => call.args.includes('uvicorn'));
+  assert.equal(engines()[0].options.env.SESSION_SEARCH_DATA, path.join(root, 'support/data'));
+  assert.equal(engines()[0].options.env.SESSION_SEARCH_IMPORT_ROOT, undefined);
+  assert.throws(() => runtime.useProject({ data: path.join(root, 'elsewhere'), importRoot: null }), /Stop the engine/);
+  const order = [], stop = runtime.stopEngine.bind(runtime);
+  runtime.stopEngine = async () => { order.push(['stop', engines().length]); return stop(); };
+  const example = { data: path.join(root, 'support/teaching/example/data'), importRoot: path.join(root, 'support/teaching/example/inputs') };
+  runtime.suspended = true;
+  const switching = runtime.switchProject(example);
+  await assert.rejects(runtime.switchProject(example), /busy/);
+  await switching;
+  assert.ok(order.length >= 1 && order.every(([, spawned]) => spawned === 1), 'the old engine stopped before the second spawn');
+  assert.equal(runtime.suspended, false);
+  assert.equal(runtime.state.status, 'ready');
+  assert.equal(engines().length, 2);
+  assert.equal(engines()[1].options.env.SESSION_SEARCH_DATA, example.data);
+  assert.equal(engines()[1].options.env.SESSION_SEARCH_IMPORT_ROOT, example.importRoot);
+  assert.equal(engines()[1].options.env.HF_HOME, path.join(root, 'support/models'), 'model cache is shared, not copied');
+  assert.equal(runtime.children.size, 1, 'exactly one engine is owned');
+  await assert.rejects(runtime.switchProject({ data: 'relative/data', importRoot: null }), TypeError);
+});

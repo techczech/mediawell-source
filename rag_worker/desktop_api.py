@@ -1,5 +1,6 @@
 """Desktop control API, installed only when explicitly launched in desktop mode."""
 import os
+from pathlib import Path
 import threading
 import secrets
 import time
@@ -18,6 +19,28 @@ from .media_catalogue import coverage
 router = APIRouter(prefix="/api/desktop")
 manager = JobManager()
 _control = threading.RLock()
+# Import confirmations belong to this engine process. Every project switch or app
+# restart starts a new engine, so a review cannot be confirmed in another library.
+INSTANCE = secrets.token_hex(16)
+
+
+def import_root():
+    """The teaching example restricts imports to its own app-owned seed folder."""
+    value = os.environ.get("SESSION_SEARCH_IMPORT_ROOT", "")
+    if not value:
+        return None
+    root = Path(value)
+    if not root.is_absolute() or root.is_symlink() or not root.is_dir():
+        raise DesktopError("The example's own media folder is unavailable. Remove the example and open it again.")
+    return root.resolve()
+
+
+def confirmed_plan(confirmation_id):
+    plan = read_json(DATA / 'desktop-import-preview.json', {})
+    if (not confirmation_id or not secrets.compare_digest(confirmation_id, plan.get('confirmation_id', '')) or
+            plan.get('instance') != INSTANCE):
+        return None
+    return plan
 
 
 class ModelRequest(BaseModel):
@@ -123,10 +146,14 @@ def preview_import(request: ImportPreviewRequest):
             raise DesktopError("Wait for the current job before reviewing an import.")
         if any(not path or len(path) > 8192 or "\x00" in path for path in request.paths):
             raise DesktopError("Select valid media files, a folder or a standard ZIP.")
+        owned = import_root()
+        if owned is not None and any(not Path(path).is_absolute() or Path(path).is_symlink() or
+                                     not Path(path).resolve().is_relative_to(owned) for path in request.paths):
+            raise DesktopError("The teaching example accepts only its own synthetic media. Remove the example to add your media to your library.")
         from .desktop_import import import_sources
         report = import_sources(request.paths, preview=True)
         confirmation_id = secrets.token_hex(24)
-        private_json(DATA / 'desktop-import-preview.json', dict(confirmation_id=confirmation_id,
+        private_json(DATA / 'desktop-import-preview.json', dict(confirmation_id=confirmation_id, instance=INSTANCE,
                      created=time.time(), paths=request.paths, expected=report))
         return report | {"confirmation_id": confirmation_id}
     return safe_control(operation)
@@ -136,10 +163,8 @@ def preview_import(request: ImportPreviewRequest):
 def import_recordings(request: ImportRequest):
     def operation():
         plan_path = DATA / 'desktop-import-preview.json'
-        plan = read_json(plan_path, {})
-        if (not request.confirmation_id or request.paths is not None or
-                not secrets.compare_digest(request.confirmation_id, plan.get('confirmation_id', '')) or
-                time.time() - plan.get('created', 0) > 900):
+        plan = confirmed_plan(request.confirmation_id)
+        if plan is None or request.paths is not None or time.time() - plan.get('created', 0) > 900:
             raise DesktopError("Review the media import and confirm Add to library before importing.")
         manager.start("import", {"paths": plan['paths'], "expected": plan['expected']})
         plan_path.unlink(missing_ok=True)
@@ -151,8 +176,7 @@ def import_recordings(request: ImportRequest):
 def cancel_import(request: ImportRequest):
     def operation():
         plan_path = DATA / 'desktop-import-preview.json'
-        plan = read_json(plan_path, {})
-        if not request.confirmation_id or not secrets.compare_digest(request.confirmation_id, plan.get('confirmation_id', '')):
+        if confirmed_plan(request.confirmation_id) is None:
             raise DesktopError("This import review has expired. Select the media again.")
         plan_path.unlink(missing_ok=True)
         return {'cancelled': True}

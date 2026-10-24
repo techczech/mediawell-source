@@ -70,7 +70,7 @@ export const schema = defineSchema({ app: 'mediawell', sections: [
   { id: 'search', label: 'Search and answers', icon: 'search' },
   { id: 'inference', label: 'Inference', icon: 'server' },
 ], settings: [
-  { key: 'getStartedVisible', label: 'Show Get started button again', section: 'onboarding', type: 'toggle', default: true, help: 'Help and the command palette always reopen Get started. The example lifecycle is available only when example preparation is integrated.' },
+  { key: 'getStartedVisible', label: 'Show Get started button again', section: 'onboarding', type: 'toggle', default: true, help: 'Help and the command palette always reopen Get started. Removing the teaching example hides this button until you turn it back on here.' },
   { key: 'dark', label: 'Dark appearance', section: 'appearance', type: 'toggle', default: false },
   { key: 'dimensions', label: 'Search dimensions', section: 'search', type: 'choice', default: 768, options: [768, 512, 256, 128].map(value => ({ value, label: String(value) })) },
   { key: 'includeFrames', label: 'Include source frames in answers', section: 'search', type: 'toggle', default: true },

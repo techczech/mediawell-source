@@ -1,0 +1,35 @@
+{
+  "format": "mediawell-teaching-example/1",
+  "label": "Synthetic teaching example",
+  "licence": "CC0-1.0",
+  "notice": "Invented, synthetic teaching material authored for MediaWell. No real people, recordings or places.",
+  "generator": {
+    "script": "desktop/tools/generate-teaching-example.mjs",
+    "ffmpeg": "ffmpeg version 9.0.2 Copyright (c) 2000-2026 the FFmpeg developers",
+    "espeak": "eSpeak NG text-to-speech: 1.52.0"
+  },
+  "scripts": {
+    "audio": "This is a synthetic teaching recording made for MediaWell. It is not a real interview. In this invented briefing, the harbour master says that the green lighthouse guides boats past the northern rocks, and that the night ferry leaves at nine. Search for the green lighthouse to find this sentence.",
+    "video": "This synthetic video shows a green lighthouse beside a navy harbour. A yellow beam moves across the sky. MediaWell transcribes speech and samples frames from video, so you can search for what was said and for what was shown."
+  },
+  "files": [
+    {
+      "name": "synthetic-harbour-briefing.m4a",
+      "kind": "audio",
+      "size": 118779,
+      "sha256": "ea6289fa3eaad07c23722541a513a9af6941504492c88c2cebbc33660bd8693b"
+    },
+    {
+      "name": "synthetic-lighthouse-walkthrough.mp4",
+      "kind": "video",
+      "size": 111426,
+      "sha256": "d5b31494e1a49faa60fe034864234e1d3c5acdc5956bfba31b5e3b835e53f1dd"
+    },
+    {
+      "name": "synthetic-harbour-map.png",
+      "kind": "image",
+      "size": 2511,
+      "sha256": "7a37d46b127910409668cd90b45fa9425dca4970351859602b55d72f1d27895a"
+    }
+  ]
+}

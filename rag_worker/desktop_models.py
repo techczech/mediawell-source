@@ -40,7 +40,11 @@ def model_path(key):
 
 def model_state(key):
     path = DATA / f"desktop-model-{key}.json"
-    value = read_json(path, {"status": "absent"})
+    value = read_json(path, None)
+    if value is None:
+        # Pinned files in the shared model cache are ready for every app-owned data
+        # root (library or teaching example), without a download record of their own.
+        value = {"status": "ready"}
     if value.get("status") == "ready":
         try:
             model_path(key)

@@ -1,6 +1,55 @@
 import { identifier } from './mediawell-research.cjs';
+// Desktop verbs: flags each verb accepts, and how many positional arguments it takes.
+const DESKTOP = {
+  library: { flags: ['--media-kind'], positional: 0 },
+  coverage: { flags: ['--mode', '--media-kind', '--source'], positional: 0 },
+  source: { flags: [], positional: 1 },
+  passages: { flags: [], positional: 1 },
+  'import-preview': { flags: ['--path'], positional: 0 },
+  'import-confirm': { flags: [], positional: 1 },
+  'import-cancel': { flags: [], positional: 1 },
+  process: { flags: [], positional: 1 },
+  'processing-state': { flags: [], positional: 0 },
+  'model-download': { flags: ['--accept-licence'], positional: 1 },
+  'model-cancel': { flags: [], positional: 1 },
+  teaching: { flags: [], positional: [1, 2] },
+};
+function parseDesktop(action, rest) {
+  const spec = DESKTOP[action], values = {}, positional = [], paths = [];
+  let agent;
+  for (let i = 0; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === '--json') continue;
+    if (!arg.startsWith('--')) { positional.push(arg); continue; }
+    if ((arg !== '--agent' && !spec.flags.includes(arg)) || i + 1 === rest.length || rest[i + 1].startsWith('--')) throw new Error('Invalid content option.');
+    const value = rest[++i];
+    if (arg === '--path') paths.push(value);
+    else if (arg === '--agent') { if (agent !== undefined) throw new Error('Invalid content option.'); agent = value; }
+    else { if (Object.hasOwn(values, arg)) throw new Error('Invalid content option.'); values[arg] = value; }
+  }
+  const [min, max] = Array.isArray(spec.positional) ? spec.positional : [spec.positional, spec.positional];
+  if (positional.length < min || positional.length > max) throw new Error('Unexpected content argument.');
+  const request = { action, ...(agent !== undefined ? { agent } : {}) };
+  const input = {};
+  if (values['--media-kind'] !== undefined) input.media_kind = values['--media-kind'];
+  if (values['--mode'] !== undefined) input.mode = values['--mode'];
+  if (values['--source'] !== undefined) { if (!identifier(values['--source'])) throw new Error('Invalid source.'); input.source = values['--source']; }
+  if (action === 'import-preview') { if (!paths.length) throw new Error('Name at least one --path.'); input.paths = paths; }
+  if (['source', 'passages', 'import-confirm', 'import-cancel'].includes(action)) request.id = positional[0];
+  if (action === 'process') input.action = positional[0];
+  if (action === 'model-download') { input.id = positional[0]; input.licence = values['--accept-licence']; }
+  if (action === 'model-cancel') input.id = positional[0];
+  if (action === 'teaching') {
+    if (positional[0] === 'state') { if (positional.length !== 1) throw new Error('Unexpected content argument.'); return { ...request, action: 'teaching-state' }; }
+    input.action = positional[0];
+    if (positional[0] === 'tried') input.chapter = positional[1];
+    else if (positional.length !== 1) throw new Error('Unexpected content argument.');
+  }
+  return Object.keys(input).length ? { ...request, input } : request;
+}
 export function parseContentArgs(args) {
   const [action,...rest]=args, input={agent:'cli',source_ids:[]}, positional=[];
+  if(Object.hasOwn(DESKTOP,action))return parseDesktop(action,rest);
   const options={'--query':'question','--instructions':'instructions','--source':'source_ids','--agent':'agent','--mode':'mode','--media-kind':'media_kind','--limit':'limit','--dimensions':'dimensions'};
   const seen=new Set();
   for(let i=0;i<rest.length;i++) {

@@ -6,6 +6,7 @@ import { SettingsStore } from '@app-patterns/settings/node';
 import { schema, commandAdapter, legacyChord, settingsWriteRule, values, inferenceKeys } from '../shared/mediawell-shell.mjs';
 import { ArchivePreferences } from './archive-preferences.cjs';
 import { randomBytes } from 'node:crypto';
+import { teachingDataRoots } from './mediawell-teaching.mjs';
 
 export async function readPrivateJSON(filename, max = 256 * 1024) {
   let file;
@@ -29,13 +30,16 @@ function readGuard(filename) {
 }
 export function inferenceChangeProblem(support) {
   try {
-    const data = path.join(support, 'data');
-    if (['processing', 'importing', 'pausing'].includes(readGuard(path.join(data, 'desktop-job.json'))?.state)) return 'Wait for the current job or pause it before changing inference settings.';
-    for (const id of ['embedding', 'transcription', 'generation']) if (readGuard(path.join(data, `desktop-model-${id}.json`))?.status === 'downloading') return 'Wait for model downloads before changing inference settings.';
-    const active = readGuard(path.join(data, 'desktop-inference-active.json'));
-    if (active?.count > 0 && Number.isSafeInteger(active.pid) && active.pid > 0) {
-      try { process.kill(active.pid, 0); return 'Wait for the current search or answer before changing inference settings.'; }
-      catch (error) { if (error.code !== 'ESRCH') throw error; }
+    // The engine records its operations in the active app-owned data root: the
+    // library, or the teaching example while it is open (both during a switch).
+    for (const data of teachingDataRoots(support)) {
+      if (['processing', 'importing', 'pausing'].includes(readGuard(path.join(data, 'desktop-job.json'))?.state)) return 'Wait for the current job or pause it before changing inference settings.';
+      for (const id of ['embedding', 'transcription', 'generation']) if (readGuard(path.join(data, `desktop-model-${id}.json`))?.status === 'downloading') return 'Wait for model downloads before changing inference settings.';
+      const active = readGuard(path.join(data, 'desktop-inference-active.json'));
+      if (active?.count > 0 && Number.isSafeInteger(active.pid) && active.pid > 0) {
+        try { process.kill(active.pid, 0); return 'Wait for the current search or answer before changing inference settings.'; }
+        catch (error) { if (error.code !== 'ESRCH') throw error; }
+      }
     }
   } catch { return 'The current engine operation could not be checked. Reopen MediaWell.'; }
   return null;

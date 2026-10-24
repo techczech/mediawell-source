@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import http from 'node:http';
 import { identifier, boundedJson, writeResearchExport, researchMarkdown, checkedDirectory, MAX_BYTES } from './mediawell-research.cjs';
+import { TeachingRefused } from './mediawell-teaching.mjs';
 
 // Refusals that leave the app usable without headless content access. Fixed text:
 // no paths or system detail reach the shell state, logs or CLI.
@@ -13,7 +14,35 @@ const refuse=message=>{throw new ContentAccessUnavailable(message);};
 // character), inside the CLI envelope: question and instructions 2,000 characters,
 // agent 120 characters (envelope and input), 512 source identifiers of at most 100
 // unescaped characters plus quotes and comma, and fixed keys/numbers/enums.
-export const MAX_REQUEST_BYTES=6*(2000+2000+120+120)+512*(100+3)+4096;
+const RESEARCH_REQUEST_BYTES=6*(2000+2000+120+120)+512*(100+3)+4096;
+// An import preview names at most 32 absolute paths of at most 1,023 UTF-8 bytes
+// (macOS PATH_MAX), each escaping to at most six JSON bytes per character.
+export const MAX_IMPORT_PATHS=32, MAX_PATH_BYTES=1023;
+const IMPORT_REQUEST_BYTES=MAX_IMPORT_PATHS*(6*MAX_PATH_BYTES+3)+6*120+4096;
+export const MAX_REQUEST_BYTES=Math.max(RESEARCH_REQUEST_BYTES,IMPORT_REQUEST_BYTES);
+const RESEARCH=['search','ask','summarise-source','summarise-selected','results','result','evidence','cancel','resume','export'];
+// Desktop content operations reuse the engine's typed routes and DTOs, exactly as the
+// managed window calls them. No route, URL, SQL or filesystem location is caller-chosen.
+const DESKTOP=['library','coverage','source','passages','import-preview','import-confirm','import-cancel','process','processing-state','model-download','model-cancel','teaching-state','teaching'];
+export const CONTENT_ACTIONS=[...RESEARCH,...DESKTOP];
+const MEDIA_KINDS=['audio','video','image'], MODES=['text','frame','combined'], PROCESS=['start','pause','resume','reindex'], MODELS=['embedding','transcription','generation'];
+export const IMPORT_EXTENSIONS=['mp4','mov','mkv','webm','m4v','avi','mp3','wav','m4a','flac','ogg','aac','jpg','jpeg','png','webp','gif','bmp','tif','tiff','zip'];
+const CONFIRMATION=/^[a-f0-9]{48}$/;
+const agentName=value=>value===undefined||typeof value==='string'&&value.length>0&&value.length<=120&&!/[\u0000-\u001f\u007f]/.test(value);
+const only=(value,keys)=>value===undefined||value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).every(k=>keys.includes(k));
+// Read-only metadata only: playback/image routes need the window's engine session.
+const metadata=value=>{const {media_url,image_url,frame_url,...rest}=value||{};return rest;};
+// The CLI's named absolute paths authorise only an import preview: never a source,
+// media, export or removal lookup. Mutation still needs that preview's confirmation.
+export async function previewPaths(paths) {
+  if(!Array.isArray(paths)||!paths.length||paths.length>MAX_IMPORT_PATHS||new Set(paths).size!==paths.length)throw new Error('Name between 1 and 32 distinct import paths.');
+  for(const value of paths) {
+    if(typeof value!=='string'||!path.isAbsolute(value)||value.includes('\0')||Buffer.byteLength(value)>MAX_PATH_BYTES||path.normalize(value)!==value||value==='/'||value.endsWith('/'))throw new Error('Use absolute, normalised import paths.');
+    const stat=await fs.lstat(value);
+    if(stat.isSymbolicLink()||!(stat.isDirectory()||stat.isFile()&&IMPORT_EXTENSIONS.includes(path.extname(value).slice(1).toLowerCase())))throw new Error('Select supported media files, a folder or a ZIP archive.');
+  }
+  return paths;
+}
 async function privateSupport(support) {
   const stat=await checkedDirectory(support);
   if(stat.uid!==process.getuid() || stat.mode&0o022)throw new Error('MediaWell application support must be owned by this user and protected from other writers.');
@@ -30,30 +59,86 @@ async function ownerOnlyFolder(folder) {
   if(stat.uid!==process.getuid()||(stat.mode&0o777)!==0o700)refuse('MediaWell content access folder is not owner-only. Remove it to let MediaWell recreate it.');
   return stat;
 }
-export async function contentDispatch(runtime,support,input) {
+export async function contentDispatch(runtime,support,input,teaching=null) {
   if(!input || typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(k=>!['action','input','id','evidence_id','agent'].includes(k)))throw new Error('Invalid content request.');
   const {action,id,evidence_id}=input;
-  if(typeof action!=='string'||!['search','ask','summarise-source','summarise-selected','results','result','evidence','cancel','resume','export'].includes(action))throw new Error('Unknown content operation.');
+  if(typeof action!=='string'||!CONTENT_ACTIONS.includes(action))throw new Error('Unknown content operation.');
+  if(DESKTOP.includes(action))return desktopDispatch(runtime,input,teaching);
   if(!['search','ask','summarise-source','summarise-selected','results'].includes(action)&&!identifier(id))throw new Error('Choose a saved research identifier.');
   if(action==='evidence'&&!identifier(evidence_id))throw new Error('Choose a saved evidence identifier.');
   if(runtime.state.status!=='ready')throw new Error('Start MediaWell and prepare its engine before using content commands.');
-  if(action==='export') {
-    await privateSupport(support);
-    const directory=path.join(support,'research-exports');
-    await fs.mkdir(directory,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e;});
-    await privateSupport(directory);
-    const data=await researchMarkdown(runtime,id);
-    await writeResearchExport(path.join(directory,id+'.md'),id,data);
-    return {saved:true,artifact:'research-exports/'+id+'.md'};
-  }
-  let route='/api/research/', options;
-  if(action==='search') {route+='search';options={method:'POST',body:input.input};}
-  else if(['ask','summarise-source','summarise-selected'].includes(action)) {route+='operations';options={method:'POST',body:{...input.input,operation:action}};}
-  else if(['cancel','resume'].includes(action)) {route+='results/'+id+'/control';options={method:'POST',body:{action,agent:input.agent}};}
-  else route+='results'+(id?'/'+id:'')+(action==='evidence'?'/evidence/'+evidence_id:'');
-  return boundedJson(await runtime.request(route,options));
+  return leased(teaching,async()=>{
+    if(action==='export') {
+      await privateSupport(support);
+      // Results from the teaching example never share a filename with library results.
+      const example=teaching?.project()==='example';
+      let directory=path.join(support,'research-exports');
+      await fs.mkdir(directory,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e;});
+      await privateSupport(directory);
+      if(example) { directory=path.join(directory,'example'); await fs.mkdir(directory,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')throw e;}); await privateSupport(directory); }
+      const data=await researchMarkdown(runtime,id);
+      await writeResearchExport(path.join(directory,id+'.md'),id,data);
+      return {saved:true,artifact:'research-exports/'+(example?'example/':'')+id+'.md'};
+    }
+    let route='/api/research/', options;
+    if(action==='search') {route+='search';options={method:'POST',body:input.input};}
+    else if(['ask','summarise-source','summarise-selected'].includes(action)) {route+='operations';options={method:'POST',body:{...input.input,operation:action}};}
+    else if(['cancel','resume'].includes(action)) {route+='results/'+id+'/control';options={method:'POST',body:{action,agent:input.agent}};}
+    else route+='results'+(id?'/'+id:'')+(action==='evidence'?'/evidence/'+evidence_id:'');
+    return boundedJson(await runtime.request(route,options));
+  });
 }
-export async function startContentBroker({support,runtime}) {
+// Content commands hold the active-project lease: none runs while the app switches
+// between the library and the teaching example, and a switch waits for none.
+const leased=(teaching,work)=>teaching?teaching.guard(work):work();
+async function desktopDispatch(runtime,request,teaching) {
+  const {action,id,input,agent,evidence_id}=request;
+  if(evidence_id!==undefined||!agentName(agent))throw new Error('Invalid content request.');
+  const needsId=['source','passages','import-confirm','import-cancel'].includes(action);
+  if(needsId!==(id!==undefined))throw new Error('Invalid content request.');
+  if(['source','passages'].includes(action)&&!identifier(id))throw new Error('Choose a catalogue source identifier.');
+  if(['import-confirm','import-cancel'].includes(action)&&(typeof id!=='string'||!CONFIRMATION.test(id)))throw new Error('Use the confirmation identifier from an import preview.');
+  const inputKeys={library:['media_kind'],coverage:['mode','media_kind','source'],'import-preview':['paths'],process:['action'],'model-download':['id','licence'],'model-cancel':['id'],teaching:['action','chapter']}[action]||[];
+  if(!only(input,inputKeys)||!inputKeys.length&&input!==undefined)throw new Error('Invalid content request.');
+  const value=input||{};
+  if(value.media_kind!==undefined&&!MEDIA_KINDS.includes(value.media_kind)||value.mode!==undefined&&!MODES.includes(value.mode)||value.source!==undefined&&!identifier(value.source))throw new Error('Invalid content scope.');
+  if(action==='process'&&!PROCESS.includes(value.action))throw new Error('Choose start, pause, resume or reindex.');
+  if(['model-download','model-cancel'].includes(action)&&!MODELS.includes(value.id))throw new Error('Choose a model from the catalogue.');
+  if(action==='model-download'&&(typeof value.licence!=='string'||!value.licence||value.licence.length>64))throw new Error('Accept the model licence by name.');
+  if(action.startsWith('teaching')) {
+    if(!teaching)throw new Error('Get started records are unavailable.');
+    if(action==='teaching-state')return teaching.state();
+    return teaching.change(value,{agent:agent??null});
+  }
+  if(action==='import-preview')await previewPaths(value.paths);
+  if(runtime.state.status!=='ready')throw new Error('Start MediaWell and prepare its engine before using content commands.');
+  const query=Object.entries({mode:value.mode,media_kind:value.media_kind,recording_id:value.source}).filter(([,v])=>v!==undefined);
+  const get=route=>runtime.request(route);
+  const post=(route,body)=>runtime.request(route,{method:'POST',body});
+  return leased(teaching,async()=>{
+    switch(action) {
+      case 'library': return boundedJson(await get('/api/recordings'+(value.media_kind?'?media_kind='+value.media_kind:'')));
+      case 'coverage': return boundedJson(await get('/api/status'+(query.length?'?'+new URLSearchParams(query):'')));
+      case 'source': return metadata(await boundedJson(await get('/api/recordings/'+id+'/source')));
+      case 'passages': { const rows=await boundedJson(await get('/api/recordings/'+id+'/passages')); if(!Array.isArray(rows))throw new Error(); return rows.map(metadata); }
+      case 'import-preview': return boundedJson(await post('/api/desktop/import/preview',{paths:value.paths}));
+      case 'import-confirm': return boundedJson(await post('/api/desktop/import',{confirmation_id:id}));
+      case 'import-cancel': return boundedJson(await post('/api/desktop/import/cancel',{confirmation_id:id}));
+      case 'process': return boundedJson(await post('/api/desktop/process',{action:value.action}));
+      case 'processing-state': return boundedJson(await get('/api/desktop/state'));
+      case 'model-cancel': return boundedJson(await post('/api/desktop/models/cancel',{id:value.id}));
+      case 'model-download': {
+        // The same explicit licence acceptance the Models panel requires, by name.
+        const state=await boundedJson(await get('/api/desktop/state'));
+        const model=Array.isArray(state?.models)?state.models.find(row=>row?.id===value.id):null;
+        if(!model||model.licence&&model.licence!==value.licence)throw new Error('Read and accept this model licence first.');
+        return boundedJson(await post('/api/desktop/models/download',{id:value.id}));
+      }
+    }
+    throw new Error('Unknown content operation.');
+  });
+}
+export async function startContentBroker({support,runtime,teaching=null}) {
   try { await privateSupport(support); } catch { refuse('MediaWell application support is not a private real folder.'); }
   const folder=contentFolder(support), socketPath=path.join(folder,SOCKET);
   if(Buffer.byteLength(socketPath)>103)refuse('The application support path is too long for private content access.');
@@ -73,10 +158,13 @@ export async function startContentBroker({support,runtime}) {
     let bytes=0,parts=[];
     try {
       for await(const part of req){bytes+=part.length;if(bytes>MAX_REQUEST_BYTES)throw new Error();parts.push(part);}
-      const result=await contentDispatch(runtime,support,JSON.parse(Buffer.concat(parts).toString('utf8')));
+      const result=await contentDispatch(runtime,support,JSON.parse(Buffer.concat(parts).toString('utf8')),teaching);
       const body=JSON.stringify(result);if(Buffer.byteLength(body)>MAX_BYTES)throw new Error();
       res.end(body);
-    } catch {res.writeHead(409);res.end(JSON.stringify({error:'MediaWell could not complete the content command. Check its arguments, saved result, engine and destination; exports require a new filename.'}));}
+    } catch(error) {
+      // Get started refusals are fixed, path-free text; everything else stays generic.
+      res.writeHead(409);res.end(JSON.stringify({error:error?.name==='TeachingRefused'||error instanceof TeachingRefused?error.message:'MediaWell could not complete the content command. Check its arguments, saved result, engine and destination; exports require a new filename.'}));
+    }
   });
   server.requestTimeout=5000;server.headersTimeout=5000;
   const same=(a,b)=>a.ino===b.ino&&a.dev===b.dev;
@@ -105,7 +193,7 @@ export async function requestContent(support,input) {
     const body=JSON.stringify(input);
     const req=http.request({socketPath,path:'/content',method:'POST',headers:{Host:'localhost','Content-Type':'application/json','Content-Length':Buffer.byteLength(body)},timeout:35000},res=>{
       const parts=[];let size=0;res.on('data',c=>{size+=c.length;if(size>MAX_BYTES)res.destroy(new Error('Content response too large.'));else parts.push(c);});res.on('error',reject);
-      res.on('end',()=>{try{const value=JSON.parse(Buffer.concat(parts).toString('utf8'));if(res.statusCode!==200)throw new Error(value.error);resolve(value);}catch(e){reject(e);}});
+      res.on('end',()=>{try{const value=JSON.parse(Buffer.concat(parts).toString('utf8'));if(res.statusCode!==200){const error=new Error(typeof value.error==='string'?value.error.slice(0,400):'Refused.');error.code='MEDIAWELL_CONTENT_REFUSED';throw error;}resolve(value);}catch(e){reject(e);}});
     });req.on('error',reject);req.on('timeout',()=>req.destroy(new Error('The content command timed out. Inspect saved results before retrying.')));req.end(body);
   });
 }

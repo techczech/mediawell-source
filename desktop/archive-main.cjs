@@ -84,6 +84,8 @@ async function launch() {
   browserSession.on('will-download', event => event.preventDefault());
   browserSession.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
     const shellFiles = ['archive-bootstrap.html', 'archive-bootstrap.js', 'archive-bootstrap.css'].map(file => bootstrapURL(path.join(__dirname, file)));
+    // A project switch holds engine requests while it checks for running work.
+    if (runtime.suspended && exactOrigin(details.url, runtime.origin)) { callback({ cancel: true }); return; }
     callback({ cancel: !exactOrigin(details.url, runtime.origin) && !shellFiles.includes(details.url) && !details.url.startsWith('devtools://') });
   });
   browserSession.webRequest.onBeforeSendHeaders({ urls: ['<all_urls>'] }, (details, callback) => {
@@ -115,7 +117,17 @@ async function launch() {
   sharedShell = await (await import('./mediawell-shell.mjs')).installMediaWellShell({
     electron, mainWindow: window, runtime, support, hidden: smoke,
     validateMain: event => validateSender(event, window?.webContents, bootstrap, runtime.origin),
+    teachingAssets: app.isPackaged ? path.join(process.resourcesPath, 'teaching-example') : path.join(__dirname, 'teaching-example'),
+    // Nothing from the previous project stays on screen: its source windows close
+    // and the main window shows the engine status page until the next one is ready.
+    beforeProjectSwitch: async () => {
+      mediaWindows?.close();
+      if (!window.isDestroyed() && window.webContents.getURL() !== bootstrap) await window.loadFile(bootstrapFile).catch(() => {});
+    },
   });
+  // Startup recovery already chose the coherent project (the library if the example
+  // could not be verified); the engine starts with that one data root.
+  if (sharedShell.teaching) runtime.useProject(sharedShell.teaching.initialProject);
   trustedContents.add(window.webContents.id);
   mediaWindows = new ArchiveMediaWindows({ BrowserWindow, session: browserSession, runtime, parent: window, hidden: smoke, trustedContents });
   let lastGesture = 0;
@@ -154,8 +166,9 @@ async function launch() {
   handle('archive:runtime-status', (...args) => { noArguments(args); return runtime.status(); });
   handle('archive:prepare-runtime', (...args) => { noArguments(args); void runtime.prepare(); });
   handle('archive:retry-runtime', (...args) => { noArguments(args); void runtime.retry(); });
-  handle('archive:choose-sources', chooseSources);
-  handle('archive:save-export', (...args) => { noArguments(args); return saveExport(); });
+  // Native dialogs hold the active-project lease, so no switch happens under them.
+  handle('archive:choose-sources', (...args) => sharedShell.leased(() => chooseSources(...args)));
+  handle('archive:save-export', (...args) => { noArguments(args); return sharedShell.leased(saveExport); });
   runtime.on('state', state => {
     if (closing || window.isDestroyed()) return;
     if (state.status === 'ready') void window.loadURL(runtime.origin).catch(() => restoreArchiveRenderer({ window, runtime, bootstrapFile }));

@@ -40,6 +40,11 @@ class ArchiveRuntime extends EventEmitter {
     this.engine = null;
     this.closed = false;
     this.operation = null;
+    // The one active app-owned data root: the actual library, or the teaching
+    // example (whose imports are limited to its own seed folder).
+    this.project = { data: path.join(this.support, 'data'), importRoot: null };
+    // While a project switch checks for running work, renderer engine requests wait.
+    this.suspended = false;
     this.state = { status: 'checking', phase: 'checking', progress: null, message: 'Checking this Mac.', error: null, version };
   }
 
@@ -101,7 +106,8 @@ class ArchiveRuntime extends EventEmitter {
       UV_PYTHON_DOWNLOADS: 'never', UV_NO_CONFIG: '1', UV_NO_PROGRESS: '1', UV_LINK_MODE: 'copy',
       UV_CACHE_DIR: path.join(this.support, 'cache/uv'),
       HF_HOME: path.join(this.support, 'models'), HF_HUB_DISABLE_TELEMETRY: '1', DO_NOT_TRACK: '1',
-      SESSION_SEARCH_DESKTOP: '1', SESSION_SEARCH_DATA: path.join(this.support, 'data'),
+      SESSION_SEARCH_DESKTOP: '1', SESSION_SEARCH_DATA: this.project.data,
+      ...(this.project.importRoot ? { SESSION_SEARCH_IMPORT_ROOT: this.project.importRoot } : {}),
       SESSION_SEARCH_VERSION: this.version,
       SESSION_SEARCH_FFMPEG: this.ffmpeg, SESSION_SEARCH_FFPROBE: this.ffprobe,
     };
@@ -210,6 +216,29 @@ class ArchiveRuntime extends EventEmitter {
     });
   }
 
+  useProject(project) {
+    if (this.engine || this.operation) throw new Error('Stop the engine before choosing its data.');
+    this.project = checkedProject(project);
+  }
+
+  // Stops the current engine (and its owned process group) before the next one
+  // starts, so exactly one controller lease exists. Resolves once the new engine
+  // is ready or has reported its error.
+  switchProject(project) {
+    let next;
+    try { next = checkedProject(project); } catch (error) { return Promise.reject(error); }
+    if (this.operation) return Promise.reject(new Error('The engine is busy.'));
+    if (this.closed || !['ready', 'installed', 'error'].includes(this.state.status) || !this.identity || this.state.phase === 'resources') return Promise.reject(new Error('The engine is not prepared.'));
+    this.operation = (async () => {
+      await this.stopEngine();
+      this.suspended = false;
+      this.project = next;
+      this.update('installed', 'installed', 'Switching MediaWell data.');
+      await this.start();
+    })().finally(() => { this.operation = null; });
+    return this.operation;
+  }
+
   retry() {
     if (this.operation) return this.operation;
     this.operation = (async () => {
@@ -258,6 +287,12 @@ class ArchiveRuntime extends EventEmitter {
     this.origin = null;
     await Promise.all([...this.children].map(child => this.terminate(child, child === engine ? 10_000 : 2000)));
   }
+}
+
+function checkedProject(project) {
+  if (!project || !path.isAbsolute(project.data) || project.data.includes('\0') ||
+      (project.importRoot !== null && (!path.isAbsolute(project.importRoot) || project.importRoot.includes('\0')))) throw new TypeError('Invalid engine data root.');
+  return { data: path.resolve(project.data), importRoot: project.importRoot === null ? null : path.resolve(project.importRoot) };
 }
 
 module.exports = { ArchiveRuntime, freePort };

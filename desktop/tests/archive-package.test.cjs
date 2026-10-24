@@ -17,10 +17,31 @@ test('desktop identity, Apple Silicon target and packaging inputs are explicit',
   assert.equal(config.mac.notarize, false);
   assert.equal(config.mac.minimumSystemVersion, '14.0');
   assert.ok(config.mac.target.every(target => target.arch.join() === 'arm64'));
-  const shellFiles = ['shared/mediawell-shell.mjs', 'desktop/mediawell-cli.mjs', 'desktop/mediawell-credentials.mjs', 'desktop/mediawell-settings.mjs', 'desktop/mediawell-settings-broker.mjs', 'desktop/mediawell-shell.mjs', 'desktop/mediawell-content.mjs', 'desktop/mediawell-content-cli.mjs', 'desktop/mediawell-research.cjs', 'desktop/dist/settings.html', 'desktop/dist/mediawell-settings-preload.cjs', 'desktop/dist/mediawell-settings-window.js', 'desktop/dist/mediawell-settings-window.css'];
+  const shellFiles = ['shared/mediawell-shell.mjs', 'desktop/mediawell-cli.mjs', 'desktop/mediawell-credentials.mjs', 'desktop/mediawell-settings.mjs', 'desktop/mediawell-settings-broker.mjs', 'desktop/mediawell-shell.mjs', 'desktop/mediawell-content.mjs', 'desktop/mediawell-content-cli.mjs', 'desktop/mediawell-research.cjs', 'desktop/mediawell-teaching.mjs', 'desktop/dist/settings.html', 'desktop/dist/mediawell-settings-preload.cjs', 'desktop/dist/mediawell-settings-window.js', 'desktop/dist/mediawell-settings-window.css'];
   assert.ok(config.files.every(file => file === 'package.json' || file === 'node_modules/@app-patterns/{commands,settings,settings-electron,settings-react}/**/*' || shellFiles.includes(file) || /^desktop\/archive-[^/]+\.(?:cjs|js|html|css)$/.test(file)));
   for (const file of shellFiles) assert.ok(config.files.includes(file), 'Missing shared shell input: ' + file);
   assert.ok(config.extraResources.every(resource => resource.from.startsWith('desktop/') || resource.from === 'vendor/app-patterns/manifest-mediawell-app-patterns.json'));
+});
+
+test('teaching example resource ships exactly its manifest-listed synthetic seed', async () => {
+  const resource = config.extraResources.find(item => item.to === 'teaching-example');
+  assert.equal(resource.from, 'desktop/teaching-example');
+  const folder = path.join(__dirname, '..', 'teaching-example');
+  const seed = JSON.parse(await fs.readFile(path.join(folder, 'manifest-teaching-example.json'), 'utf8'));
+  assert.equal(seed.format, 'mediawell-teaching-example/1');
+  assert.equal(seed.licence, 'CC0-1.0');
+  assert.deepEqual(seed.files.map(file => file.kind).sort(), ['audio', 'image', 'video']);
+  // Explicit names only: no globs that could pick up private media, caches or weights.
+  assert.deepEqual([...resource.filter].sort(), ['README.md', 'manifest-teaching-example.json', ...seed.files.map(file => file.name)].sort());
+  assert.ok(resource.filter.every(name => !/[*?{]/.test(name)));
+  assert.deepEqual((await fs.readdir(folder)).sort(), [...resource.filter].sort());
+  const { createHash } = require('node:crypto');
+  for (const file of seed.files) {
+    const bytes = await fs.readFile(path.join(folder, file.name));
+    assert.equal(bytes.length, file.size);
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), file.sha256);
+  }
+  assert.deepEqual(await inspectTree(folder), [...resource.filter].sort());
 });
 
 test('package preflight rejects private state, private keys and escaping symlinks', async t => {

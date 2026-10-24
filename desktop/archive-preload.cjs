@@ -17,4 +17,10 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
   runtimeStatus: () => ipcRenderer.invoke('archive:runtime-status'),
   prepareRuntime: () => ipcRenderer.invoke('archive:prepare-runtime'),
   retryRuntime: () => ipcRenderer.invoke('archive:retry-runtime'),
+  // Get started lifecycle. Requests carry only an action and chapter; results are the
+  // committed state. No paths, URLs or media cross this bridge.
+  teaching: Object.freeze({
+    state: () => ipcRenderer.invoke('mediawell:teaching-state'),
+    change: request => ipcRenderer.invoke('mediawell:teaching-change', request),
+  }),
 }));

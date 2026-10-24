@@ -11,6 +11,8 @@ export type TeachingState={
   project: 'library'|'example';
   hidden: boolean;
   tried: ChapterId[];
+  // Native recovery text, fixed and path-free (for example after an interrupted switch).
+  notice?: string;
 };
 export type TeachingRequest={
   action: 'open'|'remove'|'hide'|'show';
@@ -111,7 +113,7 @@ const chapters: {
     { id: 'process',title: 'Process and recover',text: 'Start the queue after preparing models. Pause at a safe source boundary, then resume. Retry failures. If an original moved, add its new location to reconnect it.',commands: ['desktop-archive','desktop-process-start','desktop-process-pause','desktop-process-resume','desktop-process-retry'] },
     { id: 'retrieve',title: 'Retrieve and inspect sources',text: 'Search indexed speech or sampled visuals. Ranked matches can miss evidence. Inspect images at their original dimensions, or play cited audio and video intervals. Change views without losing your question or selection.',commands: ['search','view-library','view-media','inspect'] },
     { id: 'research',title: 'Ask, summarise and save',text: 'Ask about retrieved evidence, summarise one whole source or check several sources for a summary. Research records its original question and evidence snapshot. Check citations, omissions and uncertainty. Save the result as Markdown.',commands: ['view-research','ask','summarise-source','summarise-selected','research-export'] },
-    { id: 'commands',title: 'Use commands, Settings and agent access',text: 'The palette lists every command, including unbound ones. Rebind keys in the palette or Settings. Settings has its own window. The mediawell content CLI exposes search and research while the app runs; other content access is limited to the operations the app makes available.',commands: ['palette','help','settings'] },
+    { id: 'commands',title: 'Use commands, Settings and agent access',text: 'The palette lists every command, including unbound ones. Rebind keys in the palette or Settings. Settings has its own window. While the app runs, the mediawell content CLI offers the same typed operations: library and coverage, source details, import review and confirmation, processing, model downloads, search, research and this Get started lifecycle.',commands: ['palette','help','settings'] },
   ];
 export function TeachingPage({ app,teaching }: {
   app: MediaWellController;
@@ -151,6 +153,10 @@ export function TeachingPage({ app,teaching }: {
         {teaching.state.example==='open'? 'Remove example':'Open example'}
       </button>
       {!teaching.available&&<p>The example is unavailable in this preview. Button visibility and task progress are kept for this session.</p>}
+      {teaching.available&&<p>Opening it switches MediaWell to the example's own catalogue; your library is untouched. Remove example deletes only the example's files and returns to your library.</p>}
+      {teaching.state.notice&&<p role="status">
+        {teaching.state.notice}
+      </p>}
       {teaching.error&&<p role="alert">
         {teaching.error}
       </p>}
