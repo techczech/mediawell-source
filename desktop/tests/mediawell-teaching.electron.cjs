@@ -64,6 +64,9 @@ function engineRuntime() {
     engineRoot: path.join(scratch, 'e'), ffmpeg: '/opt/homebrew/bin/ffmpeg', ffprobe: '/opt/homebrew/bin/ffprobe',
     identity: { version: '0.2.0', engine: 'hidden-test-bridge' },
   });
+  // This hidden runtime has no bundled resources: the engine lease probe uses the test
+  // interpreter (standard library only, isolated) and the copied engine source.
+  value.leaseTools = { python: value.venvPython, engine: value.engineRoot };
   value.update('installed', 'installed', 'Synthetic hidden test engine.');
   value.on('state', state => {
     if (value !== runtime || window.isDestroyed()) return;

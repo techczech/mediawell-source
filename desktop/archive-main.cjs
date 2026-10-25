@@ -5,7 +5,7 @@ const { app, BrowserWindow, dialog, ipcMain, session, Menu, shell } = electron;
 const { randomBytes } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { ArchiveRuntime } = require('./archive-runtime.cjs');
+const { ArchiveRuntime, runtimeActions } = require('./archive-runtime.cjs');
 const { restoreArchiveRenderer } = require('./archive-renderer.cjs');
 const { mediaTarget, ArchiveMediaWindows } = require('./archive-media.cjs');
 const { bootstrapURL, exactOrigin, validateSender, chooseKind, allowNavigation, requestHeaders, modelLicenceURL } = require('./archive-security.cjs');
@@ -265,8 +265,10 @@ async function launch() {
     void restoreArchiveRenderer({ window, runtime, bootstrapFile });
   });
   handle('archive:runtime-status', (...args) => { noArguments(args); return runtime.status(); });
-  handle('archive:prepare-runtime', (...args) => { noArguments(args); void runtime.prepare(); });
-  handle('archive:retry-runtime', (...args) => { noArguments(args); void runtime.retry(); });
+  // Outcomes (including an engine that cannot be proven stopped) arrive as runtime state.
+  const actions = runtimeActions(runtime);
+  handle('archive:prepare-runtime', (...args) => { noArguments(args); actions.prepare(); });
+  handle('archive:retry-runtime', (...args) => { noArguments(args); actions.retry(); });
   // Native dialogs hold the active-project lease, so no switch happens under them.
   handle('archive:choose-sources', (...args) => sharedShell.leased(() => chooseSources(...args)));
   handle('archive:save-export', (...args) => { noArguments(args); return sharedShell.leased(saveExport); });

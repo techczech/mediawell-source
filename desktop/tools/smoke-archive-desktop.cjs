@@ -1,9 +1,11 @@
 'use strict';
 // Hidden checks of the real app (dev Electron, or a packaged MediaWell.app with --app).
-// Every launch gets an isolated private root under the temporary folder; the app may use
-// nothing else for profile, support or a synthetic Archive Search folder. The root is
-// removed after success and after failure. A minimal environment is passed: no tokens,
-// proxies or developer paths. Results (no media, no secrets) go to the log folder.
+// Every launch gets an isolated private root in this project's .build folder; the app may
+// use nothing else for profile, support or a synthetic Archive Search folder. The root's
+// name is short, so its content socket (support/cli/socket) fits the 103-byte limit for
+// socket paths; the harness checks that before it starts. The root is removed after
+// success and after failure. A minimal environment is passed: no tokens, proxies or
+// developer paths. Results (no media, no secrets) go to the log folder.
 //
 //   bootstrap | engine | recovery     one launch each
 //   journeys                          import, views, Settings, CLI, Get started; then restart
@@ -11,7 +13,8 @@
 //   migration-refusal                 an open old app and a loosened file each defer the copy
 //   refusal                           launches without a valid isolated root exit before setup
 //   support-refusal                   a file, a link to the old folder or a shared folder in place
-//                                     of MediaWell's support folder: refused before anything is written
+//                                     of MediaWell's support folder, or of the browser profile folder
+//                                     inside a valid one: refused before anything is written
 //   models                            pinned local models on the synthetic media (downloads)
 const fs = require('node:fs/promises');
 const fss = require('node:fs');
@@ -19,19 +22,22 @@ const path = require('node:path');
 const os = require('node:os');
 const { execFileSync } = require('node:child_process');
 const { launchBounded } = require('./smoke-launch.cjs');
+const { leasesReleased, LEASE_RELEASE_MS } = require('../mediawell-lease.cjs');
 
 const ROOT = path.resolve(__dirname, '../..');
 const CACHE = path.join(ROOT, '.build/cache');
 const LOGS = path.join(ROOT, '.build/preview-delivery/logs');
 const MODES = ['bootstrap', 'engine', 'recovery', 'journeys', 'migration', 'migration-refusal', 'refusal', 'support-refusal', 'models'];
 const RUNTIME_MODES = ['engine', 'recovery', 'journeys', 'restart', 'migrated-engine', 'models'];
+// macOS socket paths hold 103 bytes; the app refuses a longer content socket path.
+const SOCKET_BYTES = 103, CONTENT_SOCKET = 'support/cli/socket';
 
 function target(args) {
   const index = args.indexOf('--app');
-  if (index === -1) return { executable: require(path.join(ROOT, 'node_modules/electron')), prefix: [ROOT], packaged: false };
+  if (index === -1) return { executable: require(path.join(ROOT, 'node_modules/electron')), prefix: [ROOT], packaged: false, resources: process.env.ARCHIVE_SEARCH_RESOURCES || path.join(ROOT, 'desktop/resources') };
   const bundle = args[index + 1];
   if (!bundle || !path.isAbsolute(bundle) || !bundle.endsWith('.app')) throw new Error('--app requires the absolute path to the real packaged MediaWell.app.');
-  return { executable: path.join(bundle, 'Contents/MacOS/MediaWell'), prefix: [], packaged: true };
+  return { executable: path.join(bundle, 'Contents/MacOS/MediaWell'), prefix: [], packaged: true, resources: path.join(bundle, 'Contents/Resources') };
 }
 
 // Bounded: a hang or output flood ends in the owned engines' and then the app's kill.
@@ -47,15 +53,31 @@ function survivors(pids = []) {
   return pids.filter(pid => { try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; } });
 }
 
+// The engine's job supervisor and worker run outside its reported process group. They hold
+// the data roots' engine leases until they have stopped, so every data root under this
+// run's support folder must have its leases released (after the supervisor's bounded
+// cleanup) before the app counts as stopped. The app's own bundled interpreter probes them.
+async function leasesFree(app, root) {
+  const support = path.join(root, 'support'), roots = [path.join(support, 'data')];
+  const teaching = path.join(support, 'teaching');
+  for (const name of await fs.readdir(teaching).catch(() => [])) if (name === 'example' || /^\.removing-[a-f0-9]{32}$/.test(name)) roots.push(path.join(teaching, name, 'data'));
+  const tools = { python: path.join(app.resources, 'runtime/python/bin/python3'), engine: path.join(app.resources, 'engine') };
+  const held = [];
+  for (const data of roots) if (!await leasesReleased(data, tools, { waitMs: LEASE_RELEASE_MS })) held.push(path.relative(root, data));
+  return held;
+}
+
 async function expectRun(app, mode, root, { ok = true } = {}) {
   const run = await launch(app, mode, root);
   if (!run.result) throw new Error(`${mode}: no structured result (exit ${run.code}, signal ${run.signal}, last stage ${run.stages.at(-1) || 'none'}).`);
   if (run.result.ok !== ok || (ok && run.code !== 0)) throw new Error(`${mode}: ${run.result.error || `exit ${run.code}, signal ${run.signal}`} (stages ${run.stages.slice(-4).join(' > ') || 'none'}).`);
   const alive = survivors([...new Set([...(run.result.childPids || []), ...run.owned])]);
   if (alive.length) throw new Error(`${mode}: ${alive.length} owned engine process(es) survived application quit.`);
-  const socket = await fs.lstat(path.join(root, 'support/cli/socket')).catch(() => null);
+  const held = await leasesFree(app, root);
+  if (held.length) throw new Error(`${mode}: an engine lease stayed held after quit (${held.join(', ')}): a job supervisor or worker outlived the engine.`);
+  const socket = await fs.lstat(path.join(root, CONTENT_SOCKET)).catch(() => null);
   if (socket) throw new Error(`${mode}: the content socket remained after quit.`);
-  return { ...run.result, exit: run.code, stages: run.stages, processCleanup: true };
+  return { ...run.result, exit: run.code, stages: run.stages, processCleanup: true, leasesReleased: true };
 }
 
 // APFS clones of the verified project caches: same bytes, no extra space, no relaxed checks.
@@ -142,7 +164,7 @@ async function sequence(app, mode, root) {
       if (variant !== 'loosened-permissions') { await fs.rm(path.join(old, 'SingletonLock')); await fs.symlink(`synthetic-host-${process.pid}`, path.join(old, 'SingletonLock')); }
       if (variant === 'open-old-app') {
         // An open app answers on its singleton socket (a link to a short temporary path).
-        const socket = path.join(os.tmpdir(), `mw-smoke-${process.pid}.sock`);
+        const socket = path.join(root, `mw-${process.pid}.sock`);
         await fs.rm(socket, { force: true });
         server = require('node:net').createServer(connection => connection.destroy());
         await new Promise(resolve => server.listen(socket, resolve));
@@ -152,7 +174,7 @@ async function sequence(app, mode, root) {
       const before = await fixture.digest();
       let run;
       try { run = await expectRun(app, 'migration-refusal', root); }
-      finally { if (server) { server.close(); await fs.rm(path.join(os.tmpdir(), `mw-smoke-${process.pid}.sock`), { force: true }); } }
+      finally { if (server) { server.close(); await fs.rm(path.join(root, `mw-${process.pid}.sock`), { force: true }); } }
       const expected = { 'open-old-app': 'active', 'stale-singleton': 'stale-singleton', 'loosened-permissions': 'permissions' }[variant];
       if (run.migration?.reason !== expected) throw new Error(`migration-refusal: ${variant} deferred as ${run.migration?.reason}, expected ${expected}.`);
       if (JSON.stringify(await fixture.digest()) !== JSON.stringify(before)) throw new Error(`migration-refusal: the Archive Search folder changed (${variant}).`);
@@ -165,17 +187,21 @@ async function sequence(app, mode, root) {
     return results;
   }
   if (mode === 'support-refusal') {
-    for (const variant of ['file', 'link-to-old-folder', 'shared-folder']) {
+    for (const variant of ['file', 'link-to-old-folder', 'shared-folder', 'browser-link-to-old-folder', 'browser-file', 'browser-shared-folder']) {
       const fixture = await legacy(root);
-      const support = path.join(root, 'support');
-      if (variant === 'file') await fs.writeFile(support, 'not a folder', { mode: 0o600 });
-      else if (variant === 'link-to-old-folder') await fs.symlink(path.join(root, 'legacy-support'), support);
-      else { await fs.mkdir(support, { mode: 0o700 }); await fs.chmod(support, 0o775); }
-      const before = { legacy: await fixture.digest(), support: await entryState(support) };
+      const support = path.join(root, 'support'), browser = path.join(support, 'browser');
+      // The profile variants: a valid private support folder whose browser entry is unusable.
+      const entry = variant.startsWith('browser-') ? browser : support, kind = variant.replace(/^browser-/, '');
+      if (entry === browser) await fs.mkdir(support, { mode: 0o700 });
+      if (kind === 'file') await fs.writeFile(entry, 'not a folder', { mode: 0o600 });
+      else if (kind === 'link-to-old-folder') await fs.symlink(path.join(root, 'legacy-support'), entry);
+      else { await fs.mkdir(entry, { mode: 0o700 }); await fs.chmod(entry, 0o775); }
+      const before = { legacy: await fixture.digest(), support: await entryState(support), browser: await entryState(browser) };
       const run = await launch(app, 'support-refusal', root, 120_000);
       if (run.code !== 0 || run.result?.refused !== 'support') throw new Error(`support-refusal: the unusable support folder was not refused (${variant}, exit ${run.code}).`);
       if (JSON.stringify(await fixture.digest()) !== JSON.stringify(before.legacy)) throw new Error(`support-refusal: the Archive Search folder changed (${variant}).`);
       if (JSON.stringify(await entryState(support)) !== JSON.stringify(before.support)) throw new Error(`support-refusal: the support entry changed (${variant}).`);
+      if (JSON.stringify(await entryState(browser)) !== JSON.stringify(before.browser)) throw new Error(`support-refusal: the browser entry changed (${variant}).`);
       // Only the refusal's own private temporary Chromium profile may exist beside them
       // (Chromium writes its last shutdown state there after the app's exit handler).
       const leftovers = (await fs.readdir(root)).filter(name => !['legacy-support', 'originals', 'support'].includes(name));
@@ -208,21 +234,42 @@ async function sequence(app, mode, root) {
   return results;
 }
 
+// A new private root in the project's .build folder with a short random name ('m' and two
+// hex digits), created exclusively; never an existing folder. Resolved, because app-owned
+// folders refuse a support path through a link. Refused if its socket would not fit.
+async function smokeRoot() {
+  const parent = path.join(ROOT, '.build');
+  await fs.mkdir(parent, { recursive: true, mode: 0o700 });
+  for (let attempt = 0; attempt < 64; attempt++) {
+    const candidate = path.join(parent, 'm' + require('node:crypto').randomBytes(1).toString('hex'));
+    try { await fs.mkdir(candidate, { mode: 0o700 }); } catch (error) { if (error.code === 'EEXIST') continue; throw error; }
+    const root = await fs.realpath(candidate);
+    const bytes = Buffer.byteLength(path.join(root, CONTENT_SOCKET));
+    if (bytes > SOCKET_BYTES) { await fs.rmdir(root); throw new Error(`The project path is too long for the app's content socket (${bytes} > ${SOCKET_BYTES} bytes).`); }
+    return { root, socketBytes: bytes };
+  }
+  throw new Error('No free smoke root name in .build.');
+}
+
 async function smoke() {
   const args = process.argv.slice(2);
   const mode = args.find(arg => MODES.includes(arg)) || 'bootstrap';
   const app = target(args);
-  // The resolved path: app-owned folders refuse a support path that passes through a link.
-  const root = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'mediawell-smoke-')));
+  const { root, socketBytes } = await smokeRoot();
   let outcome;
   try {
-    outcome = { ok: true, mode, packaged: app.packaged, results: await sequence(app, mode, root) };
+    outcome = { ok: true, mode, packaged: app.packaged, socketBytes, results: await sequence(app, mode, root) };
   } catch (error) {
-    outcome = { ok: false, mode, packaged: app.packaged, error: error.message };
+    outcome = { ok: false, mode, packaged: app.packaged, socketBytes, error: error.message };
   } finally {
     // Verified downloads are kept even when a later check failed: uv wheels once the
     // runtime install verified them; model files are checked by prepare_model_cache.py.
     try { if (fss.existsSync(path.join(root, 'support/runtime'))) outcome.harvested = harvest(root, { models: mode === 'models' }); } catch {}
+    // Also after a failure or timeout: no escaped job supervisor or worker may still hold
+    // an engine lease when the root is removed (the bounded wait covers its cleanup).
+    const held = await leasesFree(app, root).catch(() => ['unreadable']);
+    outcome.leasesReleasedBeforeRemoval = !held.length;
+    if (held.length) { outcome.ok = false; outcome.error = `${outcome.error ? outcome.error + ' ' : ''}An engine lease stayed held before the root was removed (${held.join(', ')}).`; }
     // Temporary profiles, support, sockets and synthetic folders go in every case.
     await fs.rm(root, { recursive: true, force: true });
     outcome.rootRemoved = !fss.existsSync(root);

@@ -17,7 +17,8 @@ import { loadState } from '@app-patterns/settings';
 import { randomUUID } from 'node:crypto';
 import { schema, commandAdapter } from '../shared/mediawell-shell.mjs';
 import { inventory, unchanged, copyTree, removeCreated, replacePrivate, writePrivate, syncFolder, syncFile, Unsafe } from './mediawell-migration-files.mjs';
-import { readBounded, inferenceActive, verifyRoot } from './mediawell-teaching-files.mjs';
+import { readBounded, inferenceActive, verifyRoot, OWNED, ID } from './mediawell-teaching-files.mjs';
+import { parseTeachingRecord } from './mediawell-teaching.mjs';
 import { readPrivateJSON, seededSettings } from './mediawell-settings.mjs';
 import { createRequire } from 'node:module';
 const { validatePreferences } = createRequire(import.meta.url)('./archive-preferences.cjs');
@@ -260,21 +261,42 @@ async function validateStaged(staged, version) {
 
 // Get started is read strictly by MediaWell: an example root must hold only its seed
 // copies and the enumerated engine artefacts (the teaching module's own verifier), and
-// the folder only the entries that module manages. Anything else refuses the copy
-// before commit, while the old folder can still be tidied and the copy retried.
+// the folder only the entries that module manages. The roots must also agree with the
+// copied record as MediaWell's start-up reads it. A tracked example is at most one root,
+// under its recorded name (or the removal name of the recorded example), owned by the
+// recorded example and at the recorded folder identity, which the copy follows only when
+// the record named the old folder exactly (retargetTeaching). Without a record (or with
+// one MediaWell would set aside) MediaWell adopts one root by its own ownership record.
+// Anything else would be an example MediaWell could neither open nor remove, so it
+// refuses the copy before commit, while the old folder can still be tidied and retried.
 async function checkTeaching(staged) {
   const folder = path.join(staged, 'teaching');
   const entries = await names(folder);
   if (!entries) return;
+  const roots = [];
   for (const name of entries) {
     if (name === 'state.json' || name === '.DS_Store' || /^state\.damaged-\d+\.json$/.test(name)) continue;
     if (/^\.staging-[a-f0-9]{32}$/.test(name)) defer('teaching');
     if (name !== 'example' && !/^\.removing-[a-f0-9]{32}$/.test(name)) defer('teaching-unknown');
-    const root = path.join(folder, name);
+    roots.push(name);
+  }
+  let record;
+  try { record = parseTeachingRecord(readBounded(path.join(folder, 'state.json'), 64 * 1024)); } catch { defer('settings'); }
+  if (roots.length > 1) defer('teaching-unknown');
+  if (!roots.length) return;
+  const [name] = roots, root = path.join(folder, name);
+  let expected;
+  if (record?.exampleId) {
+    const id = record.exampleId;
+    if (name !== `.removing-${id}` && (name !== 'example' || record.rootName !== 'example')) defer('teaching-unknown');
+    expected = { id, root: record.root };
+  } else {
     let owned;
     try { owned = JSON.parse(readBounded(path.join(root, 'owned.json'), 64 * 1024) ?? 'null'); } catch { defer('teaching-unknown'); }
-    try { await verifyRoot(root, { id: owned?.id, root: null }); } catch { defer('teaching-unknown'); }
+    if (owned?.format !== OWNED || !ID.test(owned.id) || name !== 'example' && name !== `.removing-${owned.id}`) defer('teaching-unknown');
+    expected = { id: owned.id, root: null };
   }
+  try { if (!await verifyRoot(root, expected)) defer('teaching-unknown'); } catch { defer('teaching-unknown'); }
 }
 
 // An unfinished Open or Remove in the old record cannot be copied coherently.

@@ -202,7 +202,8 @@ test('T1: the catalogue helper is bounded in time and output, and is killed befo
 }));
 
 test('T4: a live process number in a stale singleton lock still defers, with its own guidance; a listening socket is an open app', async () => {
-  const socketPath = path.join(os.tmpdir(), `mw-singleton-${process.pid}.sock`);
+  // Short and project-owned: socket paths hold 103 bytes whatever TMPDIR is.
+  const socketPath = path.join(ROOT, '.build', `mw-s${process.pid}.sock`);
   await fs.rm(socketPath, { force: true });
   const server = net.createServer(connection => connection.destroy());
   await new Promise(resolve => server.listen(socketPath, resolve));
@@ -222,3 +223,65 @@ test('T5: an engine configuration the shared seeding would refuse defers the cop
   await nothingCommitted(support);
   await unchangedLegacy();
 }, { settings: false, prepare: legacy => fs.writeFile(path.join(legacy, 'data/private-desktop-config.json'), JSON.stringify({ inference_mode: 'remote', remote_url: 'https://worker.invalid', remote_consent: false }), { mode: 0o600 }) }));
+
+// N4: the copied Get started record and its example folder must agree the way MediaWell's
+// start-up reads them. `usable` opens the copy with the real teaching module (recorded fake
+// engine) and removes the example: a copied example must stay usable and removable.
+async function usable(support, id) {
+  const { fakeEngine, settings, start } = require('./fixtures/teaching-fakes.cjs');
+  const teaching = await start(support, fakeEngine().runtime, settings());
+  assert.equal((await teaching.state()).example, 'open');
+  assert.equal(JSON.parse(await fs.readFile(path.join(support, 'teaching/state.json'), 'utf8')).exampleId, id);
+  assert.equal((await teaching.change({ action: 'remove' })).example, 'removed');
+  assert.equal(await fs.lstat(path.join(support, 'teaching/example')).catch(() => null), null, 'the copied example was removed');
+}
+const rewrite = (file, change) => async legacy => {
+  const filename = path.join(legacy, file);
+  await fs.writeFile(filename, JSON.stringify(change(JSON.parse(await fs.readFile(filename, 'utf8')))), { mode: 0o600 });
+};
+
+test('N4: a record naming another example than its folder, or a folder identity the copy cannot follow, refuses before commit; a retry after tidying works', async () => {
+  const other = 'b'.repeat(32);
+  // Mixed restore: the record tracks example e…e, the folder's ownership record says b…b.
+  await fixture(async ({ legacy, support, migrate, unchangedLegacy }) => {
+    await deferred(migrate(), 'teaching-unknown');
+    await nothingCommitted(support);
+    await unchangedLegacy();
+    // Tidied: without the record, MediaWell adopts the folder by its own ownership record.
+    await fs.rm(path.join(legacy, 'teaching/state.json'));
+    assert.equal((await migrate()).outcome, 'migrated');
+    await usable(support, other);
+  }, { prepare: rewrite('teaching/example/owned.json', owned => ({ ...owned, id: other })) });
+  // The record names a folder identity that is not the old folder's: the copy cannot follow it.
+  await fixture(async ({ support, migrate, unchangedLegacy }) => {
+    await deferred(migrate(), 'teaching-unknown');
+    await nothingCommitted(support);
+    await unchangedLegacy();
+  }, { prepare: rewrite('teaching/state.json', record => ({ ...record, root: { dev: '1', ino: '2' } })) });
+  // A removal folder of another example beside the tracked one.
+  await fixture(async ({ support, migrate, unchangedLegacy }) => {
+    await deferred(migrate(), 'teaching-unknown');
+    await nothingCommitted(support);
+    await unchangedLegacy();
+  }, { prepare: async legacy => {
+    const removing = path.join(legacy, `teaching/.removing-${other}`);
+    await fs.mkdir(removing, { mode: 0o700 });
+    await fs.writeFile(path.join(removing, 'owned.json'), JSON.stringify({ format: 'mediawell-teaching-owned/1', id: other, files: [] }), { mode: 0o600 });
+  } });
+});
+
+test('N4: a tracked example and an untracked one MediaWell adopts both migrate and stay usable and removable', async () => {
+  await fixture(async ({ support, migrate, unchangedLegacy }) => {
+    const result = await migrate();
+    assert.equal(result.outcome, 'migrated');
+    assert.equal(result.receipt.teachingRetargeted, true);
+    await unchangedLegacy();
+    await usable(support, 'e'.repeat(32));
+  });
+  // No record (never saved, or set aside): the single example folder is adopted.
+  await fixture(async ({ support, migrate, unchangedLegacy }) => {
+    assert.equal((await migrate()).outcome, 'migrated');
+    await unchangedLegacy();
+    await usable(support, 'e'.repeat(32));
+  }, { prepare: legacy => fs.rm(path.join(legacy, 'teaching/state.json')) });
+});

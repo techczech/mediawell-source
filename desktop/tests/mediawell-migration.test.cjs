@@ -190,7 +190,8 @@ test('links, hard links, special files, unknown entries and loosened permissions
 
 test('an open Archive Search, a held engine lock or a running search defers the copy', async () => {
   // An open app holds its singleton lock and answers on its singleton socket.
-  const socketPath = path.join(require('node:os').tmpdir(), `mw-open-${process.pid}.sock`);
+  // Short and project-owned: socket paths hold 103 bytes whatever TMPDIR is.
+  const socketPath = path.join(ROOT, '.build', `mw-o${process.pid}.sock`);
   await fs.rm(socketPath, { force: true });
   const server = require('node:net').createServer(connection => connection.destroy());
   await new Promise(resolve => server.listen(socketPath, resolve));

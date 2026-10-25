@@ -8,6 +8,8 @@ const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { EngineGate } = require('../../archive-runtime.cjs');
+const { leasesReleased } = require('../../mediawell-lease.cjs');
+const { python } = require('./legacy-support.cjs');
 const root = path.resolve(__dirname, '../../..');
 const assets = path.join(root, 'desktop/teaching-example');
 const seed = JSON.parse(readFileSync(path.join(assets, 'manifest-teaching-example.json'), 'utf8')).files.map(({ name, size, sha256 }) => ({ name, size, sha256 }));
@@ -36,6 +38,8 @@ function fakeEngine(overrides = {}) {
       if (runtime.engine || runtime.operation || runtime.state.status === 'starting') throw new Error('Stop the engine before choosing its data.');
       runtime.project = project;
     },
+    // The real lease probe: the fake engine creates no lease files, so nothing is held.
+    released: data => leasesReleased(data, { python: python(), engine: root }),
     async request(route, options) {
       calls.push({ route, options, data: runtime.project?.data });
       const custom = overrides[route]?.(options, runtime);

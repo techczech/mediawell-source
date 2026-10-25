@@ -55,3 +55,34 @@ test('a parent that is a link, a relative path or a missing parent refuses witho
   assert.deepEqual(prepareSupport(path.join(dir, 'missing/MediaWell')), { ok: false });
   assert.equal(await fs.lstat(path.join(dir, 'missing')).catch(() => null), null);
 });
+
+test('a browser entry inside a valid support folder that is a link to the old folder, a file or a shared folder refuses; nothing is written through it', async t => {
+  const dir = await base(t), support = path.join(dir, 'MediaWell'), legacy = path.join(dir, 'Archive Search'), browser = path.join(support, 'browser');
+  await fs.mkdir(legacy, { mode: 0o700 });
+  await fs.writeFile(path.join(legacy, 'data.txt'), 'old');
+  await fs.mkdir(support, { mode: 0o700 });
+  for (const [label, make] of [
+    ['link to the old folder', () => fs.symlink(legacy, browser)],
+    ['file', () => fs.writeFile(browser, 'not a folder', { mode: 0o600 })],
+    ['shared folder', async () => { await fs.mkdir(browser, { mode: 0o700 }); await fs.chmod(browser, 0o777); }],
+  ]) {
+    await make();
+    const before = [await state(support), await state(browser), await state(legacy)];
+    assert.deepEqual(prepareSupport(support), { ok: false }, label);
+    assert.deepEqual([await state(support), await state(browser), await state(legacy)], before, `${label}: nothing changed`);
+    await fs.rm(browser, { recursive: true, force: true });
+  }
+  await fs.mkdir(browser, { mode: 0o700 });
+  assert.deepEqual(prepareSupport(support, { uid: process.getuid() + 1 }), { ok: false }, 'another owner (simulated)');
+});
+
+test('an absent browser folder and an existing private profile are both accepted unchanged', async t => {
+  const dir = await base(t), support = path.join(dir, 'MediaWell'), browser = path.join(support, 'browser');
+  assert.deepEqual(prepareSupport(support), { ok: true, created: true });
+  assert.equal(await fs.lstat(browser).catch(() => null), null, 'the check creates no profile folder');
+  await fs.mkdir(browser, { mode: 0o700 });
+  await fs.writeFile(path.join(browser, 'Local State'), '{}', { mode: 0o600 });
+  const before = await state(browser);
+  assert.deepEqual(prepareSupport(support), { ok: true, created: false });
+  assert.deepEqual(await state(browser), before);
+});

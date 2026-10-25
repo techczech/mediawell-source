@@ -268,11 +268,40 @@ test('a live leader that never exits and refuses signals fails the stop, keeps t
   assert.equal(runtime.state.phase, 'engine-stop');
   assert.match(runtime.state.message, /could not confirm/);
   assert.throws(() => runtime.useProject({ data: path.join(root, 'elsewhere'), importRoot: null }), /Stop the engine/);
-  await assert.rejects(runtime.retry(), error => error instanceof EngineStopFailed);
+  // Retry reports the same recovery as state and settles (no rejection reaches its caller).
+  await runtime.retry();
+  assert.equal(runtime.state.phase, 'engine-stop');
   assert.equal(spawned(), 1);
   await assert.rejects(runtime.close(), error => error.code === 'ENGINE_STOP_FAILED', 'quit reports the failure');
   assert.ok(runtime.children.has(child));
   runtime.children.clear();
+});
+
+test('Retry from the error screen after an unconfirmed stop: the renderer action settles, no unhandled rejection, no second engine', async t => {
+  const runtimeModule = require('../archive-runtime.cjs');
+  const { root, runtime, calls } = await stopFixture(t, ' 4247  4247 S\n');
+  await runtime.initialise(); await runtime.prepare();
+  const spawned = () => calls.filter(call => call.args.includes('uvicorn')).length;
+  runtime.children.clear();
+  const child = stuckChild(4247); runtime.children.add(child); runtime.engine = child;
+  patchKill(t, 4247, () => 'EPERM');
+  await assert.rejects(runtime.switchProject({ data: path.join(root, 'elsewhere'), importRoot: null }), EngineStopFailed);
+  assert.equal(runtime.state.phase, 'engine-stop');
+  const unhandled = [];
+  const record = reason => unhandled.push(reason);
+  process.on('unhandledRejection', record);
+  t.after(() => process.off('unhandledRejection', record));
+  // The IPC handler's call (archive-main.cjs). Before this repair it was `void runtime.retry()`.
+  const retry = runtimeModule.runtimeActions ? runtimeModule.runtimeActions(runtime).retry : () => { void runtime.retry(); };
+  retry();
+  while (runtime.operation) await delayMs(10);
+  await delayMs(50);
+  assert.deepEqual(unhandled.map(reason => reason?.code), [], 'no rejection escapes the main process');
+  assert.equal(runtime.state.status, 'error');
+  assert.equal(runtime.state.phase, 'engine-stop', 'the unconfirmed stop stays reported');
+  assert.equal(spawned(), 1, 'no second engine');
+  assert.ok(runtime.children.has(child) && runtime.engine === child, 'tracking kept');
+  runtime.children.clear(); runtime.engine = null;
 });
 
 test('a descendant surviving its exited leader fails the stop; the group is later only checked, never signalled', async t => {

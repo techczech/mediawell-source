@@ -7,6 +7,7 @@ const os = require('node:os');
 const { spawn, execFile } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const { createHash, randomBytes } = require('node:crypto');
+const { leasesReleased, LEASE_RELEASE_MS } = require('./mediawell-lease.cjs');
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 // Longest engine start and the grace before its process group is killed.
@@ -130,7 +131,7 @@ async function exists(filename) {
 }
 
 class ArchiveRuntime extends EventEmitter {
-  constructor({ resources, support, version, spawnProcess = spawn, fetchURL = fetch, settingsBroker = null, processList = listProcesses, settleMs = GROUP_SETTLE_MS }) {
+  constructor({ resources, support, version, spawnProcess = spawn, fetchURL = fetch, settingsBroker = null, processList = listProcesses, settleMs = GROUP_SETTLE_MS, leaseMs = LEASE_RELEASE_MS }) {
     super();
     this.resources = path.resolve(resources);
     this.support = path.resolve(support);
@@ -140,8 +141,15 @@ class ArchiveRuntime extends EventEmitter {
     this.settingsBroker = settingsBroker;
     this.processList = processList;
     this.settleMs = settleMs;
+    this.leaseMs = leaseMs;
+    // The engine's leases are probed with the bundled base interpreter and engine source
+    // (known before initialise(), so Get started recovery can use them at startup).
+    this.leaseTools = { python: path.join(this.resources, 'runtime/python/bin/python3'), engine: path.join(this.resources, 'engine') };
     // Owned process groups, kept until each is proven gone (also after its leader exits).
     this.children = new Set();
+    // Data roots whose engine leases were not proven released after their engine stopped
+    // (a job supervisor or worker outside the engine's group may still write them).
+    this.unreleased = new Set();
     this.token = randomBytes(32).toString('hex');
     this.origin = null;
     this.engine = null;
@@ -329,7 +337,7 @@ class ArchiveRuntime extends EventEmitter {
   }
 
   useProject(project) {
-    if (this.engine || this.children.size || this.operation || this.state.status === 'starting') throw new Error('Stop the engine before choosing its data.');
+    if (this.engine || this.children.size || this.unreleased.size || this.operation || this.state.status === 'starting') throw new Error('Stop the engine before choosing its data.');
     this.project = checkedProject(project);
   }
 
@@ -357,8 +365,14 @@ class ArchiveRuntime extends EventEmitter {
     if (this.operation) return this.operation;
     this.operation = (async () => {
       await this.initialise();
-      if (this.state.status === 'installed') await this.start();
-      else await this.installAndStart();
+      try {
+        if (this.state.status === 'installed') await this.start();
+        else await this.installAndStart();
+      } catch (error) {
+        // An engine that cannot be proven stopped has already reported its recovery
+        // (state error/engine-stop, tracking kept): the retry ends there, as Prepare does.
+        if (error?.code !== 'ENGINE_STOP_FAILED') throw error;
+      }
     })().finally(() => { this.operation = null; });
     return this.operation;
   }
@@ -410,9 +424,27 @@ class ArchiveRuntime extends EventEmitter {
     if (!await this.settle(child)) throw new EngineStopFailed();
   }
 
-  // Stops the engine and any owned group still tracked after its leader exited. A stop
-  // that cannot prove every group gone keeps tracking, so nothing switches, starts or
-  // deletes on top of it, and reports the recovery.
+  // Whether no engine lease on `data` is held, waiting up to `waitMs` for a job supervisor
+  // that lost its engine to stop its worker group and release it (mediawell-lease.cjs).
+  // Only meaningful once no engine of this runtime runs on that root.
+  released(data, waitMs = this.leaseMs) {
+    return leasesReleased(data, this.leaseTools, { waitMs });
+  }
+
+  // After the owned groups are proven gone: the active data root and any root not yet
+  // proven released must have no lease held. A root still held stays recorded, so nothing
+  // retargets, starts or deletes until a later stop proves it released.
+  async leasesProvenReleased() {
+    for (const data of new Set([...this.unreleased, this.project.data])) {
+      if (await this.released(data)) this.unreleased.delete(data);
+      else this.unreleased.add(data);
+    }
+    return this.unreleased.size === 0;
+  }
+
+  // Stops the engine and any owned group still tracked after its leader exited, then
+  // proves the engine leases on its data released. A stop that cannot prove both keeps
+  // tracking, so nothing switches, starts or deletes on top of it, and reports the recovery.
   async stopEngine() {
     const child = this.engine;
     this.engine = null;
@@ -420,14 +452,16 @@ class ArchiveRuntime extends EventEmitter {
     const owned = new Set(this.children);
     if (child) owned.add(child);
     const results = await Promise.allSettled([...owned].map(item => this.terminate(item, item === child ? ENGINE_STOP_MS : 2000)));
-    if (results.some(result => result.status === 'rejected')) {
+    const stopped = !results.some(result => result.status === 'rejected');
+    if (!stopped || !await this.leasesProvenReleased()) {
       if (child && !reaped(child)) this.engine = child;
       if (!this.closed) this.update('error', 'engine-stop', ...STOP_FAILED);
       throw new EngineStopFailed();
     }
   }
 
-  // Rejects with EngineStopFailed when an owned group could not be proven gone.
+  // Rejects with EngineStopFailed when an owned group could not be proven gone, or an
+  // engine lease on its data was still held after the bounded wait.
   async close() {
     this.closed = true;
     const engine = this.engine;
@@ -435,7 +469,16 @@ class ArchiveRuntime extends EventEmitter {
     this.origin = null;
     const results = await Promise.allSettled([...this.children].map(child => this.terminate(child, child === engine ? ENGINE_STOP_MS : 2000)));
     if (results.some(result => result.status === 'rejected')) throw new EngineStopFailed();
+    if (!await this.leasesProvenReleased()) throw new EngineStopFailed();
   }
+}
+
+// The renderer's runtime actions (IPC handlers in archive-main.cjs). Each starts work and
+// returns at once; its outcome reaches the renderer as runtime state, so a rejection is
+// settled here and can never become an unhandled rejection of the main process.
+function runtimeActions(runtime) {
+  const background = work => { void work().catch(() => {}); };
+  return { prepare: () => background(() => runtime.prepare()), retry: () => background(() => runtime.retry()) };
 }
 
 function checkedProject(project) {
@@ -444,4 +487,4 @@ function checkedProject(project) {
   return { data: path.resolve(project.data), importRoot: project.importRoot === null ? null : path.resolve(project.importRoot) };
 }
 
-module.exports = { ArchiveRuntime, EngineGate, EngineStopFailed, freePort, groupMembers, ENGINE_START_MS, ENGINE_STOP_MS };
+module.exports = { ArchiveRuntime, EngineGate, EngineStopFailed, runtimeActions, freePort, groupMembers, ENGINE_START_MS, ENGINE_STOP_MS, LEASE_RELEASE_MS };

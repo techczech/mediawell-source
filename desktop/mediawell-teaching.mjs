@@ -8,7 +8,7 @@ import fs from 'node:fs/promises';
 import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { ENGINE_START_MS, ENGINE_STOP_MS } from './archive-runtime.cjs';
+import { ENGINE_START_MS, ENGINE_STOP_MS, LEASE_RELEASE_MS } from './archive-runtime.cjs';
 import { OWNED, ID, readBounded, inferenceActive, writeExclusive, syncFolder, readSeed as readSeedFiles, ownedBytes, verifyRoot, verifyStaging, removeVerified, emptyFolder, sha256 } from './mediawell-teaching-files.mjs';
 
 export const CHAPTERS = ['import', 'models', 'process', 'retrieve', 'research', 'commands'];
@@ -18,9 +18,10 @@ const ROOT_NAME = /^(?:example|\.removing-[a-f0-9]{32})$/;
 // Bounded waits: in-flight renderer requests before a switch, each engine check, the
 // whole seed import (preview, confirmation and its job) measured as one deadline.
 export const LIMITS = { drain: 5_000, check: 10_000, import: 120_000 };
-// The longest Open or Remove: drain, two work checks, a switch (stop and start), the
-// seed import, the switch back after a failure, and a margin for file and record writes.
-export const TEACHING_CHANGE_MS = LIMITS.drain + 2 * LIMITS.check + 2 * (ENGINE_STOP_MS + ENGINE_START_MS) + LIMITS.import + 30_000;
+// The longest Open or Remove: drain, two work checks, a switch (stop, lease release and
+// start), the seed import, the switch back after a failure, the lease check before a
+// removal, and a margin for file and record writes.
+export const TEACHING_CHANGE_MS = LIMITS.drain + 2 * LIMITS.check + 2 * (ENGINE_STOP_MS + LEASE_RELEASE_MS + ENGINE_START_MS) + LEASE_RELEASE_MS + LIMITS.import + 30_000;
 
 // Fixed, path-free text: it reaches the renderer, CLI and logs.
 export class TeachingRefused extends Error {}
@@ -84,6 +85,13 @@ function validState(value) {
       Object.keys(want).every(k => ['want', 'since', 'agent'].includes(k)) && (want.since === null || typeof want.since === 'string' && want.since.length <= 200) &&
       (want.agent === null || typeof want.agent === 'string' && want.agent.length <= 120)) &&
     Array.isArray(value.events) && value.events.length <= MAX_EVENTS && coherent(value);
+}
+// The Get started record as MediaWell's start-up reads it (load() below): the record, or
+// null when there is none or it would be set aside as damaged. The support migration uses
+// it to judge a copied record exactly as MediaWell will.
+export function parseTeachingRecord(raw) {
+  if (raw === null) return null;
+  try { const value = JSON.parse(raw); return validState(value) ? { visibility: null, ...value } : null; } catch { return null; }
 }
 const blank = () => ({ format: FORMAT, revision: 0, example: 'absent', project: 'library', tried: [], exampleId: null, rootName: null, root: null, pending: null, events: [], visibility: null });
 
@@ -202,9 +210,13 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
   }
   // Verified removal of the example root; quarantined first so a half-removed tree is
   // never reopened. Returns false only when no example root remains under either name.
+  // Nothing is renamed or deleted while an engine lease on its data is held: a job
+  // supervisor or worker outside the engine's process group (an engine that crashed, or
+  // one from an earlier MediaWell process) may still be writing it.
   async function removeRoot() {
     const name = await locate();
     if (!name) return false;
+    if (!await runtime.released(path.join(folder, name, 'data'))) refuse(MESSAGES.engineStop);
     if (name !== record.rootName) await save({ ...record, rootName: name });
     let root = path.join(folder, name);
     if (name !== 'example' && await emptyFolder(root)) { await fs.rmdir(root); return true; }
@@ -250,7 +262,8 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
     if (active > 0) return MESSAGES.nativeWork;
     if (runtime.operation) return MESSAGES.busy;
     if (runtime.state.status === 'starting') return MESSAGES.starting;
-    // No engine runs, so none can hold work on this data root.
+    // No engine runs here. Work it started may still hold the data root (a job supervisor
+    // outside its process group); the switch away proves the root's leases released.
     if (runtime.state.status !== 'ready') return runtime.engine ? MESSAGES.unchecked : null;
     try {
       const { boundedJson } = await import('./mediawell-research.cjs');

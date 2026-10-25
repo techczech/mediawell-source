@@ -10,7 +10,7 @@ const path = require('node:path');
 
 const SUPPORT_REFUSED = {
   message: 'MediaWell cannot use its application support folder.',
-  detail: 'The MediaWell item in your Library’s Application Support folder is not a private folder owned by you. MediaWell has not changed it or your Archive Search files. Move it aside, or make it a folder only you can change, then open MediaWell again.',
+  detail: 'The MediaWell item in your Library’s Application Support folder, or the browser folder inside it, is not a private folder owned by you. MediaWell has not changed it or your Archive Search files. Move it aside, or make it a folder only you can change, then open MediaWell again.',
 };
 
 function privateDirectory(stat, uid) {
@@ -19,7 +19,9 @@ function privateDirectory(stat, uid) {
 
 // { ok: true, created } or { ok: false }. Never writes into an existing entry, never
 // follows a link, never changes modes. The parent (Application Support, or a test's
-// isolated root) must be a real folder owned by this user.
+// isolated root) must be a real folder owned by this user. Chromium's profile folder
+// inside it (browser) is checked by the same rule before Electron is pointed at it: it
+// may be absent (Chromium creates it), never a link, a file or a folder others can change.
 function prepareSupport(support, { uid = process.getuid() } = {}) {
   try { return check(support, uid); } catch { return { ok: false }; }
 }
@@ -35,7 +37,10 @@ function check(support, uid) {
     catch (error) { if (error.code !== 'EEXIST') return { ok: false }; }
     stat = fs.lstatSync(support, { throwIfNoEntry: false });
   }
-  return privateDirectory(stat, uid) ? { ok: true, created } : { ok: false };
+  if (!privateDirectory(stat, uid)) return { ok: false };
+  const browser = fs.lstatSync(path.join(support, 'browser'), { throwIfNoEntry: false });
+  if (browser && !privateDirectory(browser, uid)) return { ok: false };
+  return { ok: true, created };
 }
 
 module.exports = { prepareSupport, SUPPORT_REFUSED };
