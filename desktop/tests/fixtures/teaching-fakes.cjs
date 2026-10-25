@@ -65,7 +65,8 @@ function fakeEngine(overrides = {}) {
 }
 
 // Shared Settings stand-in: one boolean, a change identity for latest(), and an
-// injectable write failure.
+// injectable write failure. A retry naming the change it expects (since) is refused
+// as superseded once another change was recorded; a same-value write records nothing.
 function settings(initial = true) {
   const writes = [];
   let visible = initial, changes = 0;
@@ -73,7 +74,12 @@ function settings(initial = true) {
     writes, fail: false,
     get: () => visible,
     latest: () => changes ? 'change-' + changes : null,
-    set: async (next, agent) => { writes.push({ next, agent }); if (value.fail) return { ok: false, code: 'unwritten' }; visible = next; changes++; return { ok: true }; },
+    set: async (next, agent, since) => {
+      writes.push({ next, agent }); if (value.fail) return { ok: false, code: 'unwritten' };
+      if (visible === next) return { ok: true };
+      if (since !== undefined && value.latest() !== since) return { ok: false, code: 'superseded' };
+      visible = next; changes++; return { ok: true };
+    },
     external: next => { visible = next; changes++; },
   };
   return value;

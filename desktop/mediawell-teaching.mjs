@@ -161,17 +161,20 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
 
   // Button visibility a lifecycle change requires. It is committed with the change and
   // written to shared Settings afterwards; a failed write stays pending and is retried
-  // until it lands or anyone changes the setting explicitly.
+  // until it lands or anyone changes the setting explicitly. The intent is formed
+  // against the actual Settings file, and each retry is judged inside the Settings
+  // transaction against the newest change it names: a later choice is never replaced.
   const latest = () => visibility.latest?.() ?? null;
-  const intent = (want, agent) => visibility.get() === want ? null : { want, since: latest(), agent };
+  async function intent(want, agent) {
+    try { await visibility.refresh?.(); } catch {}
+    return visibility.get() === want ? null : { want, since: latest(), agent };
+  }
   async function reconcile() {
     const wanted = record.visibility;
     if (!wanted) return;
-    if (visibility.get() !== wanted.want && latest() === wanted.since) {
-      let result;
-      try { result = await visibility.set(wanted.want, wanted.agent); } catch { result = null; }
-      if (!result?.ok) { notice = NOTICES.visibility; return; }
-    }
+    let result;
+    try { result = await visibility.set(wanted.want, wanted.agent, wanted.since); } catch { result = null; }
+    if (!result?.ok && result?.code !== 'superseded') { notice = NOTICES.visibility; return; }
     if (notice === NOTICES.visibility) notice = null;
     await save({ ...record, visibility: null }).catch(() => {});
   }
@@ -381,7 +384,7 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
         refuse(problem);
       }
       notice = null;
-      await commit(record, 'open', agent, { example: 'open', project: 'example', visibility: intent(true, agent) });
+      await commit(record, 'open', agent, { example: 'open', project: 'example', visibility: await intent(true, agent) });
     } finally { settle(); activating = null; }
     await reconcile();
     return publicState();
@@ -409,7 +412,7 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
       throw error instanceof TeachingRefused ? error : new TeachingRefused(MESSAGES.partialRemove);
     }
     notice = null;
-    await commit(record, 'remove', agent, { example: 'removed', project: 'library', ...gone, visibility: intent(false, agent) });
+    await commit(record, 'remove', agent, { example: 'removed', project: 'library', ...gone, visibility: await intent(false, agent) });
     await reconcile();
     return publicState();
   }
@@ -424,7 +427,10 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
     if (transition) refuse(MESSAGES.busy);
     return serial(async () => {
       if (request.action === 'hide' || request.action === 'show') {
-        // An explicit choice replaces any pending lifecycle visibility.
+        // An interrupted Open or Remove keeps its marker for startup recovery; no
+        // visibility change may commit over it. An explicit choice replaces any
+        // pending lifecycle visibility.
+        if (record.pending) refuse(MESSAGES.busy);
         const next = request.action === 'show';
         if (visibility.get() === next) {
           if (record.visibility) await save({ ...record, visibility: null });
@@ -478,7 +484,7 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
     } else if (pending?.action === 'remove') {
       try {
         await removeRoot();
-        await commit(record, 'remove', null, { example: 'removed', project: 'library', ...gone, visibility: intent(false, null) });
+        await commit(record, 'remove', null, { example: 'removed', project: 'library', ...gone, visibility: await intent(false, null) });
       } catch { notice = NOTICES.removeRetained; await commit(record, 'remove-refused', null, { example: 'open', project: 'library' }); }
     } else if (record.project === 'example') {
       const tree = record.rootName === 'example' && await verified(rootOf(record), record).catch(() => null);

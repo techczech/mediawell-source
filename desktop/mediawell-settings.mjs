@@ -70,10 +70,23 @@ export async function pinOllamaProbe(store, expected, digest) {
     ? result : { ok: false, code: 'rejected', error: staleProbeDetail };
 }
 
+// A lifecycle retry of getStartedVisible carries the newest change of that setting it
+// was formed against. Judged on the locked, freshly read file, like the probe pin, and
+// scoped to its own operation and store: a later explicit change by anyone wins.
+const visibilityWrites = new AsyncLocalStorage();
+const supersededDetail = 'The Get started button setting was changed since. That later choice stands.';
+const latestVisibilityChange = state => {
+  let newest = null;
+  for (const entry of state?.changes || []) if (entry?.key === 'getStartedVisible' && (!newest || entry.at > newest.at)) newest = entry;
+  return newest ? String(newest.id) : null;
+};
+
 export const settingsOptions = (support, version) => {
   const beforeWrite = proposal => {
     const probe = probeWrites.getStore();
     if (probe?.owner === beforeWrite && !sameProbeRecipient(proposal.before, probe.expected)) return { reject: staleProbeDetail };
+    const retry = visibilityWrites.getStore();
+    if (retry?.owner === beforeWrite && latestVisibilityChange(proposal.before) !== retry.since) return { reject: supersededDetail };
     const rejection = settingsWriteRule(proposal);
     if (rejection) return rejection;
     const old = values(proposal.before), next = values(proposal.next);
@@ -133,20 +146,31 @@ export async function openMediaWellSettings({ support, version, watch = true, on
 
 // Get started button visibility is the shared getStartedVisible setting. An agent's
 // change goes through its own attributed store instance on the same locked file.
-// latest() identifies the newest recorded change of that setting, so a lifecycle
-// write still pending after a failure never overrides a later explicit choice.
+// latest() identifies the newest recorded change of that setting. set() without since
+// is an explicit choice; with since (that id, or null) it is a lifecycle retry, written
+// only if no change has been recorded since, else { ok:false, code:'superseded' }. A
+// same-value retry writes nothing (the store skips beforeWrite) and succeeds. Every
+// outcome leaves the app's store holding the file's actual state.
 export function getStartedVisibility(store, support, version) {
+  const write = async (target, owner, next, since) => {
+    if (since === undefined) return target.set('getStartedVisible', next);
+    if (!owner) return { ok: false, code: 'unwritten', error: 'The Get started button setting could not be checked.' };
+    const result = await visibilityWrites.run({ owner, since }, () => target.set('getStartedVisible', next));
+    return !result.ok && result.code === 'rejected' && result.error === supersededDetail ? { ...result, code: 'superseded' } : result;
+  };
   return {
     get: () => !!valueOf(store.view(), schema, 'getStartedVisible'),
-    latest: () => {
-      let newest = null;
-      for (const entry of store.view().changes || []) if (entry?.key === 'getStartedVisible' && (!newest || entry.at > newest.at)) newest = entry;
-      return newest ? String(newest.id) : null;
-    },
-    set: async (next, agent) => {
-      if (!agent) return store.set('getStartedVisible', next);
-      const attributed = new SettingsStore({ ...settingsOptions(support, version), watch: false, who: { kind: 'agent', name: agent } });
-      try { await attributed.ready; return await attributed.set('getStartedVisible', next); }
+    latest: () => latestVisibilityChange(store.view()),
+    refresh: () => store.reload(),
+    set: async (next, agent, since) => {
+      if (!agent) {
+        const result = await write(store, probeOwners.get(store), next, since);
+        if (!result.ok && since !== undefined) await store.reload().catch(() => {});
+        return result;
+      }
+      const opts = settingsOptions(support, version);
+      const attributed = new SettingsStore({ ...opts, watch: false, who: { kind: 'agent', name: agent } });
+      try { await attributed.ready; return await write(attributed, opts.beforeWrite, next, since); }
       finally { await attributed.close(); await store.reload(); }
     },
   };
