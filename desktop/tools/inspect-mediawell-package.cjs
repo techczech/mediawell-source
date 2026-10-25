@@ -1,6 +1,7 @@
 'use strict';
 // Inspects a real packaged MediaWell.app and its ZIP/DMG: bundle identity, version and
-// icon, the ASAR file list against the builder allowlist, staged engine/runtime bytes,
+// icon, the ASAR file list against the builder allowlist, staged engine/runtime files
+// (package-integrity.cjs),
 // notices, the synthetic seed, forbidden content and the ad-hoc code signature. Writes a
 // JSON report (no private data exists in the package to report).
 //   node desktop/tools/inspect-mediawell-package.cjs /absolute/path/MediaWell.app
@@ -9,12 +10,12 @@ const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const asar = require('@electron/asar');
+const { compareResources } = require('./package-integrity.cjs');
 
 const ROOT = path.resolve(__dirname, '../..');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const fileSha = async file => sha(await fs.readFile(file));
 const FORBIDDEN = /(?:^|\/)(?:\.data|\.venv|node_modules\/\.cache|__pycache__|\.git|\.env(?:\..*)?|credentials?|models--[^/]+|keys)(?:\/|$)|\.(?:sqlite3?|pyc|key|safetensors|gguf)$/i;
-const MACHO = bytes => bytes.length > 4 && bytes.readUInt32LE(0) === 0xfeedfacf;
 
 async function walk(root, relative = '') {
   const files = [];
@@ -77,24 +78,21 @@ async function inspect(bundle) {
   const bad = [];
   for (const f of tree) if (FORBIDDEN.test(f.rel) || f.escapes || (f.rel.endsWith('.pem') && (await fs.readFile(path.join(resources, f.rel), 'utf8')).includes('PRIVATE KEY'))) bad.push(f);
   check('no-private-content', !bad.length, bad.slice(0, 10).map(f => f.rel));
-  // Mach-O files are re-signed ad hoc by the builder (covered by the deep signature check);
-  // every other engine and runtime file is the staged file byte for byte.
-  let differing = 0, compared = 0, resigned = 0;
-  const differ = [];
+  // Engine and runtime: both directions against the staged tree under the builder's own
+  // filters, links by target, regular files byte for byte, Mach-O files byte for byte
+  // outside the ad-hoc signature the builder re-applies; runtime files also against the
+  // runtime manifest's recorded hashes.
+  const manifest = JSON.parse(await fs.readFile(path.join(ROOT, 'desktop/resources/runtime/manifest-runtime.json'), 'utf8'));
   for (const part of ['engine', 'runtime']) {
-    for (const f of tree.filter(f => f.rel.startsWith(part + '/') && !f.link)) {
-      compared++;
-      const inside = await fs.readFile(path.join(resources, f.rel));
-      const staged = await fs.readFile(path.join(ROOT, 'desktop/resources', f.rel)).catch(() => null);
-      if (staged && sha(inside) === sha(staged)) continue;
-      if (staged && MACHO(inside) && MACHO(staged)) { resigned++; continue; }
-      differing++; differ.push(f.rel);
-    }
+    const filter = config.extraResources.find(item => item.to === part).filter;
+    const result = await compareResources({ packaged: path.join(resources, part), staged: path.join(ROOT, 'desktop/resources', part), patterns: filter, manifest: part === 'runtime' ? manifest.files : null });
+    check(`staged-${part}`, result.ok, { compared: result.compared, machoEqualOutsideSignature: result.resigned,
+      missing: result.missing.slice(0, 10), extra: result.extra.slice(0, 10), differing: result.differing.slice(0, 10), manifestMismatch: result.manifestMismatch.slice(0, 10) });
   }
-  check('staged-resources', compared > 0 && !differing, { compared, differing, machoResignedByBuilder: resigned, differ: differ.slice(0, 10) });
   const release = JSON.parse(await fs.readFile(path.join(resources, 'engine/release-mediawell.json'), 'utf8'));
   check('engine-release', release.product === 'MediaWell' && release.version === pkg.version && release.contains_private_data === false, release);
-  const manifest = JSON.parse(await fs.readFile(path.join(resources, 'runtime/manifest-runtime.json'), 'utf8'));
+  const packagedManifest = JSON.parse(await fs.readFile(path.join(resources, 'runtime/manifest-runtime.json'), 'utf8'));
+  check('runtime-manifest', JSON.stringify(packagedManifest) === JSON.stringify(manifest));
   report.runtime = { python: manifest.python_version, build: manifest.python_build, python_archive_sha256: manifest.python_archive_sha256, uv: manifest.uv_version, ffmpeg: manifest.ffmpeg_version, ffmpeg_source_sha256: manifest.ffmpeg_source_sha256, files: Object.keys(manifest.files).length };
   check('runtime-pins', manifest.python_version === '3.12.12' && /^uv 0\.9\.5/.test(manifest.uv_version) && manifest.ffmpeg_version === '8.0.1');
   const seed = (await fs.readdir(path.join(resources, 'teaching-example'))).sort();

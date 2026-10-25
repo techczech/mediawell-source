@@ -353,7 +353,8 @@ class MixedMediaTests(unittest.TestCase):
             image=DATA/'still.png'; Image.new('RGB',(17,11),'red').save(image); import_sources([str(image)])
             def encode(inputs,*_,**kwargs): return np.ones((len(inputs),768),dtype=np.float32)
             prompts=[]
-            def generate(prompt,images): prompts.append(prompt); return {'text':'Synthetic image evidence [1].','truncated':False}
+            # The legacy cited-answer route is never schema-constrained.
+            def generate(prompt,images,response_schema=None): assert response_schema is None; prompts.append(prompt); return {'text':'Synthetic image evidence [1].','truncated':False}
             with patch('rag_worker.desktop_inference.local_encode',side_effect=encode),patch('rag_worker.desktop_inference.local_generate',side_effect=generate):
                 run_processing(lambda:False,lambda **_:None)
                 with TestClient(app,base_url='http://127.0.0.1:19876',headers={'Authorization':'Bearer synthetic-launch-token'}) as client:

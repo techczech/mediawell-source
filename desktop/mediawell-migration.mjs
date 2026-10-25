@@ -16,9 +16,9 @@ import { spawn } from 'node:child_process';
 import { loadState } from '@app-patterns/settings';
 import { randomUUID } from 'node:crypto';
 import { schema, commandAdapter } from '../shared/mediawell-shell.mjs';
-import { inventory, unchanged, copyTree, removeCreated, writePrivate, replacePrivate, syncFolder, Unsafe } from './mediawell-migration-files.mjs';
-import { readBounded, inferenceActive } from './mediawell-teaching-files.mjs';
-import { readPrivateJSON } from './mediawell-settings.mjs';
+import { inventory, unchanged, copyTree, removeCreated, replacePrivate, writePrivate, syncFolder, syncFile, Unsafe } from './mediawell-migration-files.mjs';
+import { readBounded, inferenceActive, verifyRoot } from './mediawell-teaching-files.mjs';
+import { readPrivateJSON, seededSettings } from './mediawell-settings.mjs';
 import { createRequire } from 'node:module';
 const { validatePreferences } = createRequire(import.meta.url)('./archive-preferences.cjs');
 
@@ -42,12 +42,18 @@ const BROWSER = new Set(['Cache', 'Code Cache', 'Cookies', 'Cookies-journal', 'C
   'component_crx_cache', 'BrowserMetrics', 'PersistentOriginTrials', 'MediaDeviceSalts', 'MediaDeviceSalts-journal',
   'Extension State', 'Local Extension Settings', 'Sync Data', 'Feature Engagement Tracker', 'Segmentation Platform']);
 const IGNORED_IN_NEW = name => name === 'browser' || name === '.DS_Store' || name === STAGING || name === RECEIPT || name.startsWith(KEPT);
-const DERIVED = (parts, file) => file && (parts.at(-1) === '.DS_Store' || parts.at(-1) === 'session-search.sqlite3-shm');
+// Not copied, but still checked for type: Finder metadata, SQLite's shared-memory index,
+// and the engine's live search marker (a running-process record, checked separately;
+// absent means no search is running, which is true of a new copy).
+const DERIVED = (parts, file) => file && ['.DS_Store', 'session-search.sqlite3-shm', 'desktop-inference-active.json'].includes(parts.at(-1));
 const DATABASE = 'session-search.sqlite3';
 
 export const REASONS = {
   active: 'Archive Search, or its engine, appears to be running. Quit Archive Search, then try again.',
+  'stale-singleton': 'Archive Search may not have closed cleanly, or another program now uses its old process number. Open Archive Search and quit it normally, then try again; if Archive Search is no longer installed, restart this Mac and try again.',
+  'interrupted-work': 'Archive Search has an unfinished import, processing job or model download. Open Archive Search once so that it can recover them, quit it, then try again.',
   teaching: 'Archive Search was part-way through opening or removing its teaching example. Open Archive Search once to let it finish, then try again.',
+  'teaching-unknown': 'The Archive Search teaching example contains files MediaWell does not recognise, so nothing was copied. Remove the teaching example in Archive Search, then try again.',
   unknown: 'The Archive Search folder contains items MediaWell does not recognise, so nothing was copied.',
   link: 'The Archive Search folder contains links, so nothing was copied.',
   hardlink: 'The Archive Search folder contains files with more than one name, so nothing was copied.',
@@ -61,6 +67,7 @@ export const REASONS = {
   'copy-mismatch': 'A copied file did not match its original. Check the disk, then try again.',
   settings: 'Archive Search settings could not be read safely, so nothing was copied.',
   catalogue: 'The Archive Search catalogue could not be checked, so nothing was copied.',
+  slow: 'Checking the Archive Search catalogue did not finish in time, so nothing was copied. Try again.',
   runtime: 'MediaWell is missing the tools it needs to check the Archive Search catalogue. Reinstall MediaWell.',
   collision: 'MediaWell data appeared while the Archive Search library was being copied. Nothing was overwritten.',
   'commit-damaged': 'An interrupted copy of the Archive Search library could not be completed safely. Nothing was overwritten.',
@@ -107,34 +114,57 @@ export async function legacyPlan(legacy) {
 // Support for the headless CLI: an explicit absolute MEDIAWELL_SUPPORT, else the same
 // folder as the app. It never migrates; while an Archive Search library has not been
 // brought over, it refuses rather than starting an empty MediaWell beside it.
+// A copy being assembled or committed (or interrupted) is finished only by the app; no
+// command writes beside it, whatever MediaWell data already exists there. An explicit
+// MEDIAWELL_SUPPORT is checked the same way, and no other folder is read for it.
 export async function cliSupport(env, home) {
+  const pending = text => { const error = new Error(text); error.code = 'MEDIAWELL_MIGRATION_PENDING'; return error; };
+  let support;
   if (env.MEDIAWELL_SUPPORT !== undefined) {
     if (!path.isAbsolute(env.MEDIAWELL_SUPPORT)) throw new Error('MEDIAWELL_SUPPORT must be an absolute app support path.');
-    return env.MEDIAWELL_SUPPORT;
+    support = env.MEDIAWELL_SUPPORT;
+  } else {
+    const locations = supportLocations(path.join(home, 'Library/Application Support'));
+    support = locations.support;
+    if (!await fs.lstat(path.join(support, STAGING)).catch(() => null) && !await hasAppData(support) && (await legacyPlan(locations.legacy))?.copy.length)
+      throw pending('Open MediaWell once so that it can bring over your Archive Search library, then run this command again.');
   }
-  const { support, legacy } = supportLocations(path.join(home, 'Library/Application Support'));
-  if (!await hasAppData(support) && (await legacyPlan(legacy))?.copy.length) {
-    const error = new Error('Open MediaWell once so that it can bring over your Archive Search library, then run this command again.');
-    error.code = 'MEDIAWELL_MIGRATION_PENDING';
-    throw error;
-  }
+  if (await fs.lstat(path.join(support, STAGING)).catch(() => null))
+    throw pending('MediaWell has not finished bringing over your Archive Search library. Open MediaWell once so that it can finish, then run this command again.');
   return support;
 }
 
-// The bundled base interpreter runs the engine's standard-library catalogue helper.
-function helper({ python, engine }, plan) {
+// Helper deadlines: a lock probe is instant; relocation reads every catalogue several
+// times (integrity check, digests before and after), allowed 10 MB/s plus 10 minutes.
+export const HELPER_LIMITS = { input: 1024 * 1024, output: 1024 * 1024, probeMs: 60_000, baseMs: 10 * 60_000, bytesPerMs: 10_000 };
+
+// The bundled base interpreter runs the engine's standard-library catalogue helper. It
+// is bounded in input, output and time; on a timeout or an output flood it is killed and
+// the refusal waits for its exit, so it never writes while a new attempt starts.
+function helper({ python, engine, limits = HELPER_LIMITS }, plan, timeout = limits.probeMs) {
+  const input = JSON.stringify(plan);
+  if (Buffer.byteLength(input) > limits.input) return Promise.reject(new MigrationDeferred('catalogue'));
   return new Promise((resolve, reject) => {
-    const child = spawn(python, ['-I', '-B', '-c', 'import sys; sys.path.insert(0, sys.argv[1]); from rag_worker.desktop_relocation import main; main()', engine], {
-      env: { PATH: '/usr/bin:/bin', LANG: 'en_GB.UTF-8', PYTHONDONTWRITEBYTECODE: '1' }, stdio: ['pipe', 'pipe', 'ignore'], shell: false,
-    });
-    let output = '';
-    child.stdout.setEncoding('utf8').on('data', chunk => { if (output.length < 1_000_000) output += chunk; });
-    child.once('error', () => reject(new MigrationDeferred('runtime')));
+    let child;
+    try {
+      child = spawn(python, ['-I', '-B', '-c', 'import sys; sys.path.insert(0, sys.argv[1]); from rag_worker.desktop_relocation import main; main()', engine], {
+        env: { PATH: '/usr/bin:/bin', LANG: 'en_GB.UTF-8', PYTHONDONTWRITEBYTECODE: '1' }, stdio: ['pipe', 'pipe', 'ignore'], shell: false,
+      });
+    } catch { reject(new MigrationDeferred('runtime')); return; }
+    let output = '', failure = null;
+    const stop = reason => { if (!failure) { failure = reason; child.kill('SIGKILL'); } };
+    const timer = setTimeout(() => stop('slow'), timeout);
+    child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; if (output.length > limits.output) stop('catalogue'); });
+    // The helper may exit before reading its plan (EPIPE); its exit decides.
+    child.stdin.on('error', () => {});
+    child.once('error', () => { clearTimeout(timer); reject(new MigrationDeferred(failure || 'runtime')); });
     child.once('exit', () => {
+      clearTimeout(timer);
+      if (failure) { reject(new MigrationDeferred(failure)); return; }
       try { const result = JSON.parse(output); result.ok ? resolve(result) : reject(new MigrationDeferred(result.error === 'database-busy' ? 'active' : 'catalogue')); }
       catch { reject(new MigrationDeferred('catalogue')); }
     });
-    child.stdin.end(JSON.stringify(plan));
+    child.stdin.end(input);
   });
 }
 
@@ -142,26 +172,55 @@ async function alive(pid) {
   try { process.kill(pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
 }
 
+// Whether a Unix socket answers: refused or absent is no; anything else (including no
+// reply in time, or a path too long to connect to) is treated as yes. Chromium's
+// SingletonSocket is a link to a short temporary path, which is connected to directly.
+// Connecting changes no file.
+async function answers(socket) {
+  const stat = await fs.lstat(socket).catch(() => null);
+  if (!stat) return false;
+  const target = stat.isSymbolicLink() ? path.resolve(path.dirname(socket), await fs.readlink(socket)) : socket;
+  return new Promise(resolve => {
+    const connection = net.connect({ path: target });
+    const done = value => { connection.destroy(); resolve(value); };
+    connection.once('connect', () => done(true));
+    connection.once('error', error => done(error.code !== 'ECONNREFUSED' && error.code !== 'ENOENT'));
+    connection.setTimeout(1500, () => done(true));
+  });
+}
+
 // The old app (its Chromium singleton or content socket), or an engine holding its
-// controller/ingestion lock or recording an active search. Read-only checks.
+// controller/ingestion lock or recording an active search: the deferral reason, or null.
+// A running Archive Search always answers on its singleton socket. A live process number
+// in the singleton lock without that answer is a stale lock or a reused number: still
+// refused (nothing proves Archive Search closed), with guidance of its own.
 async function legacyActive(legacy, dataRoots, tools) {
   const singleton = await fs.readlink(path.join(legacy, 'SingletonLock')).catch(() => null);
   const pid = Number(singleton?.match(/-(\d+)$/)?.[1]);
-  if (Number.isSafeInteger(pid) && pid > 0 && await alive(pid)) return true;
+  if (Number.isSafeInteger(pid) && pid > 0 && await alive(pid))
+    return await answers(path.join(legacy, 'SingletonSocket')) ? 'active' : 'stale-singleton';
   const socket = path.join(legacy, 'cli', 'socket');
-  if ((await fs.lstat(socket).catch(() => null))?.isSocket()) {
-    const answered = await new Promise(resolve => {
-      const connection = net.connect({ path: socket });
-      const done = value => { connection.destroy(); resolve(value); };
-      connection.once('connect', () => done(true));
-      connection.once('error', error => done(error.code !== 'ECONNREFUSED' && error.code !== 'ENOENT'));
-      connection.setTimeout(1500, () => done(true));
-    });
-    if (answered) return true;
-  }
-  for (const data of dataRoots) if (inferenceActive(data)) return true;
+  if ((await fs.lstat(socket).catch(() => null))?.isSocket() && await answers(socket)) return 'active';
+  for (const data of dataRoots) if (inferenceActive(data)) return 'active';
   const locks = dataRoots.flatMap(data => ['desktop-controller.lock', 'ingestion.lock'].map(name => path.join(data, name)));
-  return locks.length ? (await helper(tools, { locks })).held : false;
+  return locks.length && (await helper(tools, { locks })).held ? 'active' : null;
+}
+
+// Engine operation records the new copy must not inherit as unfinished work: the engine
+// recovers them itself on its next start, so Archive Search is asked to do that first.
+// An unreadable record would block MediaWell's own guards, so it refuses as well.
+function interruptedWork(dataRoots) {
+  const record = filename => {
+    let raw;
+    try { raw = readBounded(filename, 16 * 1024); } catch { defer('settings'); }
+    if (raw === null) return null;
+    try { return JSON.parse(raw); } catch { defer('settings'); }
+  };
+  for (const data of dataRoots) {
+    if (['importing', 'processing', 'pausing'].includes(record(path.join(data, 'desktop-job.json'))?.state)) return true;
+    for (const id of ['embedding', 'transcription', 'generation']) if (record(path.join(data, `desktop-model-${id}.json`))?.status === 'downloading') return true;
+  }
+  return false;
 }
 
 // Data roots (folders holding a catalogue) of the inventoried tree.
@@ -184,7 +243,10 @@ async function privateFolder(folder, reason) {
 // Settings, old preferences and engine configuration of the staged copy are read with
 // the app's own rules; nothing here repairs or rewrites them. A settings file the
 // shared store would set aside as damaged, or one from a newer version, refuses the
-// copy. (A damaged Get started record is set aside by MediaWell itself, as before.)
+// copy. Without a shared settings file, MediaWell seeds one from the old preferences
+// and engine configuration when it first opens: that same seeding (and its write rule)
+// runs here on the staged copy, so a refusal happens before commit, not after it.
+// (A damaged Get started record is set aside by MediaWell itself, as before.)
 async function validateStaged(staged, version) {
   try {
     const settings = await readPrivateJSON(path.join(staged, 'preferences/settings.json'));
@@ -192,7 +254,27 @@ async function validateStaged(staged, version) {
     const preferences = await readPrivateJSON(path.join(staged, 'preferences/preferences-archive-search.json'));
     if (preferences !== null) validatePreferences(preferences);
     await readPrivateJSON(path.join(staged, 'data/private-desktop-config.json'));
+    if (settings === null) await seededSettings({ support: staged, version });
   } catch (error) { if (error instanceof MigrationDeferred) throw error; defer('settings'); }
+}
+
+// Get started is read strictly by MediaWell: an example root must hold only its seed
+// copies and the enumerated engine artefacts (the teaching module's own verifier), and
+// the folder only the entries that module manages. Anything else refuses the copy
+// before commit, while the old folder can still be tidied and the copy retried.
+async function checkTeaching(staged) {
+  const folder = path.join(staged, 'teaching');
+  const entries = await names(folder);
+  if (!entries) return;
+  for (const name of entries) {
+    if (name === 'state.json' || name === '.DS_Store' || /^state\.damaged-\d+\.json$/.test(name)) continue;
+    if (/^\.staging-[a-f0-9]{32}$/.test(name)) defer('teaching');
+    if (name !== 'example' && !/^\.removing-[a-f0-9]{32}$/.test(name)) defer('teaching-unknown');
+    const root = path.join(folder, name);
+    let owned;
+    try { owned = JSON.parse(readBounded(path.join(root, 'owned.json'), 64 * 1024) ?? 'null'); } catch { defer('teaching-unknown'); }
+    try { await verifyRoot(root, { id: owned?.id, root: null }); } catch { defer('teaching-unknown'); }
+  }
 }
 
 // An unfinished Open or Remove in the old record cannot be copied coherently.
@@ -253,9 +335,16 @@ async function recoverStaging(support, step) {
   const staging = path.join(support, STAGING);
   if (!await fs.lstat(staging).catch(() => null)) return { kept: [] };
   await privateFolder(staging, 'commit-damaged');
-  let plan = null;
-  try { plan = JSON.parse(readBounded(path.join(staging, 'commit.json'), 1024 * 1024) ?? 'null'); } catch { defer('commit-damaged'); }
-  if (plan?.format === FORMAT && Array.isArray(plan.entries) && plan.receipt) return { receipt: await commit(support, staging, plan, step) };
+  let raw, plan = null;
+  try { raw = readBounded(path.join(staging, 'commit.json'), 1024 * 1024); } catch { defer('commit-damaged'); }
+  if (raw !== null) {
+    try { plan = JSON.parse(raw); } catch { plan = null; }
+    if (plan?.format === FORMAT && Array.isArray(plan.entries) && plan.receipt) return { receipt: await commit(support, staging, plan, step) };
+    // The record is published whole (temporary file, rename), so a process crash cannot
+    // tear it. A damaged one is completed by no guess: if no copied folder was moved yet
+    // it is an interrupted copy and is set aside below; otherwise nothing is touched.
+    for (const name of COPIED) if (await fs.lstat(path.join(support, name)).catch(() => null)) defer('commit-damaged');
+  }
   const kept = KEPT + new Date().toISOString().replace(/[:.]/g, '-');
   await fs.rename(staging, path.join(support, kept));
   return { kept: [kept] };
@@ -268,7 +357,7 @@ async function recoverStaging(support, step) {
  * folder's bytes are never changed. `python`/`engine` locate the bundled base
  * interpreter and the engine source; `step` is a test seam called between stages.
  */
-export async function migrateLegacySupport({ legacy, support, python, engine, version, now = () => new Date(), step = () => {} }) {
+export async function migrateLegacySupport({ legacy, support, python, engine, version, now = () => new Date(), step = () => {}, limits = HELPER_LIMITS }) {
   if (![legacy, support].every(p => typeof p === 'string' && path.isAbsolute(p))) throw new TypeError('Support folders must be absolute.');
   const relation = path.relative(path.resolve(legacy), path.resolve(support));
   if (!relation || !relation.startsWith('..') || !path.relative(path.resolve(support), path.resolve(legacy)).startsWith('..')) throw new TypeError('Support folders must be separate.');
@@ -282,12 +371,14 @@ export async function migrateLegacySupport({ legacy, support, python, engine, ve
   const root = await fs.lstat(legacy);
   if (!root.isDirectory() || root.isSymbolicLink() || root.uid !== process.getuid()) defer('ownership');
   if (root.mode & 0o022) defer('permissions');
-  const tools = { python, engine };
+  const tools = { python, engine, limits };
   let entries;
   try { entries = await inventory(legacy, plan.copy, DERIVED); } catch (error) { if (error instanceof Unsafe) defer(error.reason); throw error; }
   const dataRoots = catalogueFolders(entries).map(parts => path.join(legacy, ...parts));
-  if (await legacyActive(legacy, dataRoots, tools)) defer('active');
+  const busy = await legacyActive(legacy, dataRoots, tools);
+  if (busy) defer(busy);
   if (teachingPending(legacy)) defer('teaching');
+  if (interruptedWork(dataRoots)) defer('interrupted-work');
   const bytes = entries.reduce((sum, entry) => sum + entry.size, 0);
   await fs.mkdir(support, { recursive: true, mode: 0o700 });
   await privateFolder(support, 'support');
@@ -307,27 +398,45 @@ export async function migrateLegacySupport({ legacy, support, python, engine, ve
     catch (error) { if (error instanceof Unsafe) defer(error.reason); throw error; }
     await step('copied');
     if (!await unchanged(legacy, entries, plan.copy, DERIVED)) defer('changed');
-    if (await legacyActive(legacy, dataRoots, tools)) defer('active');
+    const again = await legacyActive(legacy, dataRoots, tools);
+    if (again) defer(again);
     await validateStaged(staged, version);
     const [given, resolved, target] = [path.resolve(legacy), await fs.realpath(legacy), await fs.realpath(support)];
     const databases = catalogueFolders(entries).map(parts => ({ path: path.join(staged, ...parts, DATABASE), old_roots: [given, resolved], new_root: target }));
     // Relocation writes only staged catalogues; created entries keep their names.
-    const catalogues = databases.length ? (await helper(tools, { databases })).databases : [];
+    const catalogueBytes = entries.filter(e => e.file && e.parts.at(-1).startsWith(DATABASE)).reduce((sum, e) => sum + e.size, 0);
+    const catalogues = databases.length ? (await helper(tools, { databases }, limits.baseMs + catalogueBytes / limits.bytesPerMs)).databases : [];
     for (const name of await names(staged)) if (!plan.copy.includes(name)) defer('catalogue');
     const teachingRetargeted = await retargetTeaching(legacy, staged);
+    await checkTeaching(staged);
     await step('validated');
+    // Last source check, after every staged transformation and just before the commit
+    // record exists: the copy is the old folder as it was at this time, recorded as such.
+    if (!await unchanged(legacy, entries, plan.copy, DERIVED)) defer('changed');
+    const last = await legacyActive(legacy, dataRoots, tools);
+    if (last) defer(last);
+    const checkedAt = now().toISOString();
+    // Durability before the record: changed staged files, then every staged folder
+    // (deepest first), with fsync. The receipt follows the folder renames (commit()).
+    for (const database of databases) for (const suffix of ['', '-wal']) await syncFile(database.path + suffix);
+    await syncFile(path.join(staged, 'teaching/state.json'));
+    for (const item of [...created].reverse()) if (!item.file) await syncFolder(item.path);
     const receipt = {
       format: FORMAT, from: LEGACY_PRODUCT, to: PRODUCT, version, migratedAt: now().toISOString(),
       copied: plan.copy, notCopied: plan.regenerated, browserProfileEntries: plan.browser, kept: recovered.kept,
       files: copied.files, bytes: copied.bytes, credentialEnvelopes: entries.filter(e => e.file && e.parts[0] === 'keys' && e.parts.at(-1).endsWith('.key')).length,
-      catalogues: catalogues.map(({ identity, ...counts }) => counts), teachingRetargeted, originalUnchanged: true,
+      catalogues: catalogues.map(({ identity, ...counts }) => counts), teachingRetargeted,
+      // MediaWell never writes the old folder. The copy is the old folder as it was when
+      // last checked; later changes there (if Archive Search is used again) are not in it.
+      sourceCheckedAt: checkedAt,
     };
     const commitPlan = { format: FORMAT, receipt, entries: [] };
     for (const name of plan.copy) {
       const stat = await fs.lstat(path.join(staged, name), { bigint: true });
       commitPlan.entries.push({ name, dev: String(stat.dev), ino: String(stat.ino) });
     }
-    await writePrivate(path.join(staging, 'commit.json'), JSON.stringify(commitPlan));
+    // Published whole: a temporary file, synced, renamed into place, folder synced.
+    await replacePrivate(path.join(staging, 'commit.json'), JSON.stringify(commitPlan));
     await syncFolder(staging);
     committing = true;
     await step('commit');

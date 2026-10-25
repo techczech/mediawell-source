@@ -1,0 +1,33 @@
+{
+ "note": "Raw responses of the pinned local generation model (mlx-community/Qwen2.5-VL-3B-Instruct-4bit) to the synthetic bundled teaching media, captured 2026-10-25 by .build diagnosis. Synthetic content only.",
+ "unconstrained": [
+  {
+   "stage": "span",
+   "allowed": [
+    "ev-d8d56a6332d1406f3d4600f6157a6884ca15985b407565378d3da69fe2203e60"
+   ],
+   "judgement_ids": [],
+   "raw": "{\"claims\":[{\"text\":\"The green lighthouse serves as a navigational aid for ships entering the harbour.\",\"confidence\":\"medium\",\"uncertainty\":\"limits\"}]}",
+   "branch": "schema: claims.0.evidence_ids, abstention and consumed_judgement_ids missing"
+  },
+  {
+   "stage": "span",
+   "allowed": [
+    "ev-45e662c34ac657b53bba27a174d51795a3577d0616c72a9ad3473830c65deffa"
+   ],
+   "judgement_ids": [],
+   "raw": "{\"claims\":[{\"text\":\"The video shows a green lighthouse beside a navy harbor.\",\"confidence\":\"high\"},{\"text\":\"A yellow beam moves across the sky.\",\"confidence\":\"high\"},{\"text\":\"The video well transcribes speech and samples frames from video.\",\"confidence\":\"high\"},{\"text\":\"The video provides a visual representation of the lighthouse and its surroundings.\",\"confidence\":\"high\"},{\"text\":\"The video does not show any people.\",\"confidence\":\"high\"},{\"text\":\"The video does not show any movement of the lighthouse.\",\"confidence\":\"high\"},{\"text\":\"The video does not show any movement of the yellow beam.\",\"confidence\":\"high\"},{\"text\":\"The video does not show any movement of the navy harbor.\",\"confidence\":\"high\"}]}",
+   "branch": "schema: claims missing evidence_ids/uncertainty"
+  }
+ ],
+ "constrained": [
+  {
+   "stage": "span",
+   "allowed": [
+    "ev-d8d56a6332d1406f3d4600f6157a6884ca15985b407565378d3da69fe2203e60"
+   ],
+   "judgement_ids": [],
+   "raw": "{\"claims\": [{\"text\": \"The green lighthouse indicates the direction of the harbour entrance.\", \"evidence_ids\": [\"ev-d8d56a6332d1406f3d4600f6157a6884ca15985b407565378d3da69fe2203e60\"], \"confidence\": \"medium\", \"uncertainty\": \"limits\"}], \"abstention\": null, \"consumed_judgement_ids\": []}"
+  }
+ ]
+}

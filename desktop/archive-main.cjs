@@ -9,6 +9,7 @@ const { ArchiveRuntime } = require('./archive-runtime.cjs');
 const { restoreArchiveRenderer } = require('./archive-renderer.cjs');
 const { mediaTarget, ArchiveMediaWindows } = require('./archive-media.cjs');
 const { bootstrapURL, exactOrigin, validateSender, chooseKind, allowNavigation, requestHeaders, modelLicenceURL } = require('./archive-security.cjs');
+const { prepareSupport, SUPPORT_REFUSED } = require('./mediawell-support.cjs');
 
 const smoke = process.argv.includes('--smoke-test');
 const smokeMode = process.env.ARCHIVE_SEARCH_SMOKE_MODE || 'bootstrap';
@@ -26,9 +27,10 @@ const SMOKE_CIPHER = { isEncryptionAvailable: () => false, encryptString() { thr
 // Archive Search folder it copies once (mediawell-migration.mjs). A hidden test uses an
 // existing, absolute, private isolated root for all three, checked before any of them
 // is touched; without one it exits before the profile, lock or support folder exist.
+// A hidden test has the product's own layout (profile inside support) under its root.
 const smokeRoot = smoke ? isolatedRoot(process.env.ARCHIVE_SEARCH_SMOKE_ROOT) : null;
 const locations = !smoke ? productLocations(app.getPath('appData'))
-  : smokeRoot && { support: path.join(smokeRoot, 'support'), browser: path.join(smokeRoot, 'browser'), legacy: path.join(smokeRoot, 'legacy-support') };
+  : smokeRoot && { support: path.join(smokeRoot, 'support'), browser: path.join(smokeRoot, 'support/browser'), legacy: path.join(smokeRoot, 'legacy-support') };
 
 app.setName('MediaWell');
 app.enableSandbox();
@@ -36,11 +38,34 @@ if (smoke && !smokeRoot) {
   process.stderr.write('ARCHIVE_SMOKE_RESULT {"ok":false,"error":"An absolute isolated smoke root is required."}\n');
   process.stdout.write('ARCHIVE_SMOKE_RESULT {"ok":false,"refused":"smoke-root"}\n');
   app.exit(2);
+} else if (!prepareSupport(locations.support).ok) {
+  refuseSupport();
 } else {
-  if (!smoke) require('node:fs').mkdirSync(locations.support, { recursive: true, mode: 0o700 });
   app.setPath('userData', locations.browser);
   app.setPath('sessionData', locations.browser);
   start();
+}
+
+// The support folder is unusable: nothing is created in it or in the Archive Search
+// folder. Chromium's profile goes to a new private temporary folder (never the default,
+// which is the refused folder itself), removed again at exit; no instance lock is taken.
+function refuseSupport() {
+  const fss = require('node:fs');
+  const profile = fss.mkdtempSync(path.join(smoke ? smokeRoot : require('node:os').tmpdir(), 'mediawell-refused-'));
+  app.setPath('userData', profile);
+  app.setPath('sessionData', profile);
+  // Removed at process exit; Chromium's own last shutdown files (its Local State and GPU
+  // cache) can still appear after that, inside this private temporary folder only.
+  process.once('exit', () => { try { fss.rmSync(profile, { recursive: true, force: true }); } catch {} });
+  app.whenReady().then(async () => {
+    if (smoke) {
+      process.stdout.write(`ARCHIVE_SMOKE_RESULT ${JSON.stringify({ ok: smokeMode === 'support-refusal', mode: smokeMode, packaged: app.isPackaged, refused: 'support' })}\n`);
+      process.exitCode = smokeMode === 'support-refusal' ? 0 : 1;
+    } else {
+      await dialog.showMessageBox({ type: 'error', title: 'MediaWell', message: SUPPORT_REFUSED.message, detail: SUPPORT_REFUSED.detail }).catch(() => {});
+    }
+    app.quit();
+  });
 }
 
 function isolatedRoot(root) {
@@ -72,12 +97,20 @@ else {
     void (async () => {
       // A failed step must not leave the app unable to quit.
       try { mediaWindows?.close(); } catch { step('media-error'); }
-      await runtime?.close().catch(error => step(`engine-error-${error?.code || 'unknown'}`));
-      step('engine-stopped');
+      // Engine stopped only on proof its process group is gone; otherwise say so.
+      let stopped = true;
+      await runtime?.close().catch(error => { stopped = false; step(`engine-error-${error?.code || 'unknown'}`); });
+      step(stopped ? 'engine-stopped' : 'engine-stop-unconfirmed');
       await sharedShell?.close(step).catch(() => step('shell-error'));
       step('shell-closed');
+      if (!stopped && !smoke) {
+        await dialog.showMessageBox({ type: 'warning', title: 'MediaWell', message: 'MediaWell could not confirm that its archive engine stopped.',
+          detail: 'If MediaWell reports that another engine owns its data when you open it again, restart this Mac first. Your library was not changed.' }).catch(() => {});
+      }
       canQuit = true;
-      app.quit();
+      // A hidden run fails visibly (exit 4) rather than reporting a clean stop.
+      if (!stopped && smoke) app.exit(4);
+      else app.quit();
     })();
   });
   app.on('window-all-closed', () => app.quit());
@@ -134,10 +167,13 @@ async function launch() {
   if (smoke && smokeMode === 'migration-refusal') { finishSmoke({ ok: false, error: 'The migration was expected to be deferred.', migration: { outcome: migration.outcome } }); return; }
   if (!smoke && migration.outcome === 'migrated') {
     await dialog.showMessageBox({ type: 'info', title: 'MediaWell', message: 'Your Archive Search library is now in MediaWell.',
-      detail: 'MediaWell copied your library, settings, research and Get started progress. The Archive Search folder was left unchanged as a backup. Prepare the runtime and download models again when MediaWell asks.' +
+      detail: 'MediaWell copied your library, settings, research and Get started progress as they were when the copy finished. MediaWell did not change the Archive Search folder; it stays as a backup, and anything you do in Archive Search from now on is not copied. Prepare the runtime and download models again when MediaWell asks.' +
         (migration.receipt?.credentialEnvelopes ? ' If Settings asks for a saved worker credential, enter it again.' : '') });
   }
   runtime = new ArchiveRuntime({ resources, support, version: app.getVersion() });
+  // The hidden harness learns each owned process group as it starts, so a timed-out run
+  // can still stop exactly these (smoke-launch.cjs).
+  if (smoke) runtime.on('spawned', pid => process.stdout.write(`ARCHIVE_SMOKE_PID ${pid}\n`));
   const trustedContents = new Set();
   const browserSession = session.fromPartition(`archive-search-${process.pid}`);
   browserSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false));

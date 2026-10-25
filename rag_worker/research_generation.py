@@ -34,6 +34,24 @@ class UntrustedOutput(DesktopError):
     pass
 
 
+def response_schema(allowed, judgement_ids):
+    """JSON schema of one ModelJudgement for this call: cited IDs limited to the allowed
+    evidence, consumed IDs to exactly the supplied judgements. Constrains decoding only
+    where a generator supports it; judge() validates every response regardless."""
+    schema = ModelJudgement.model_json_schema()
+    claims = schema['properties']['claims']
+    if allowed:
+        schema['$defs']['Claim']['properties']['evidence_ids']['items'] = {'enum': list(allowed)}
+    else:
+        # Nothing can be cited (all prior judgements abstained): only an abstention is valid.
+        claims['maxItems'] = 0
+    consumed = schema['properties']['consumed_judgement_ids']
+    consumed.update(minItems=len(judgement_ids), maxItems=len(judgement_ids))
+    if judgement_ids:
+        consumed['items'] = {'enum': list(judgement_ids)}
+    return schema
+
+
 def generation_profile():
     route = destination('generation')
     provider = route['provider']
@@ -72,7 +90,12 @@ def judge(generator, stage, request, evidence, prior, images, profile):
     needed = sum(len(p['content'].encode()) for p in prompt) + len(images) * 4096 + 1024 + 1800
     if needed > min(profile.get('context_length', 32768), 32768) or len(images) > 6:
         raise DesktopError('Research judgement exceeds the selected model context. Completed judgements are kept; choose a smaller scope or a suitable model for a new operation.')
-    response = generator(prompt, images)
+    # The pinned local 3B model omits required keys when the schema is described in
+    # prose only (captured 2026-10-25); generators that declare support decode under it.
+    if getattr(generator, 'accepts_response_schema', False):
+        response = generator(prompt, images, response_schema=response_schema(allowed, payload['judgement_ids']))
+    else:
+        response = generator(prompt, images)
     if response.get('truncated') or not isinstance(response.get('text'), str) or len(response['text'].encode()) > 20000:
         raise UntrustedOutput('The model response was truncated or invalid. It has not been accepted as grounded research.')
     expected_model = profile['model'].get('repo', profile['model'].get('id'))

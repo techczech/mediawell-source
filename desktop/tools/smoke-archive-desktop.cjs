@@ -10,17 +10,20 @@
 //   migration                         synthetic Archive Search folder copied; then its engine
 //   migration-refusal                 an open old app and a loosened file each defer the copy
 //   refusal                           launches without a valid isolated root exit before setup
+//   support-refusal                   a file, a link to the old folder or a shared folder in place
+//                                     of MediaWell's support folder: refused before anything is written
 //   models                            pinned local models on the synthetic media (downloads)
 const fs = require('node:fs/promises');
 const fss = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
-const { spawn, execFileSync } = require('node:child_process');
+const { execFileSync } = require('node:child_process');
+const { launchBounded } = require('./smoke-launch.cjs');
 
 const ROOT = path.resolve(__dirname, '../..');
 const CACHE = path.join(ROOT, '.build/cache');
 const LOGS = path.join(ROOT, '.build/preview-delivery/logs');
-const MODES = ['bootstrap', 'engine', 'recovery', 'journeys', 'migration', 'migration-refusal', 'refusal', 'models'];
+const MODES = ['bootstrap', 'engine', 'recovery', 'journeys', 'migration', 'migration-refusal', 'refusal', 'support-refusal', 'models'];
 const RUNTIME_MODES = ['engine', 'recovery', 'journeys', 'restart', 'migrated-engine', 'models'];
 
 function target(args) {
@@ -31,24 +34,13 @@ function target(args) {
   return { executable: path.join(bundle, 'Contents/MacOS/MediaWell'), prefix: [], packaged: true };
 }
 
-function launch(app, mode, root, timeout = 3 * 60 * 60_000) {
+// Bounded: a hang or output flood ends in the owned engines' and then the app's kill.
+async function launch(app, mode, root, timeout = 3 * 60 * 60_000) {
   const env = { HOME: os.homedir(), PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: os.tmpdir(), LANG: 'en_GB.UTF-8', ARCHIVE_SEARCH_SMOKE_MODE: mode };
   if (root !== undefined) env.ARCHIVE_SEARCH_SMOKE_ROOT = root;
-  const child = spawn(app.executable, [...app.prefix, '--smoke-test'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
-  let output = '';
-  child.stdout.setEncoding('utf8').on('data', chunk => { output += chunk; });
-  // Never forward unredacted engine or Electron diagnostics.
-  child.stderr.resume();
-  const timer = setTimeout(() => child.kill('SIGTERM'), timeout);
-  return new Promise((resolve, reject) => {
-    child.once('error', reject);
-    child.once('exit', (code, signal) => {
-      clearTimeout(timer);
-      const line = output.split('\n').find(l => l.startsWith('ARCHIVE_SMOKE_RESULT '));
-      const stages = output.split('\n').filter(l => l.startsWith('ARCHIVE_SMOKE_STAGE ')).map(l => l.slice(20));
-      resolve({ code, signal, result: line ? JSON.parse(line.slice(21)) : null, stages, pid: child.pid });
-    });
-  });
+  const run = await launchBounded(app.executable, [...app.prefix, '--smoke-test'], { cwd: ROOT, env, timeout });
+  if (run.failure) throw new Error(`${mode}: the app ${run.failure === 'launch' ? 'could not start' : run.failure === 'output' ? 'wrote too much output' : 'timed out'} (last stage ${run.stages.at(-1) || 'none'}; killed ${run.killed.length} owned engine group(s)).`);
+  return run;
 }
 
 function survivors(pids = []) {
@@ -59,7 +51,7 @@ async function expectRun(app, mode, root, { ok = true } = {}) {
   const run = await launch(app, mode, root);
   if (!run.result) throw new Error(`${mode}: no structured result (exit ${run.code}, signal ${run.signal}, last stage ${run.stages.at(-1) || 'none'}).`);
   if (run.result.ok !== ok || (ok && run.code !== 0)) throw new Error(`${mode}: ${run.result.error || `exit ${run.code}, signal ${run.signal}`} (stages ${run.stages.slice(-4).join(' > ') || 'none'}).`);
-  const alive = survivors(run.result.childPids);
+  const alive = survivors([...new Set([...(run.result.childPids || []), ...run.owned])]);
   if (alive.length) throw new Error(`${mode}: ${alive.length} owned engine process(es) survived application quit.`);
   const socket = await fs.lstat(path.join(root, 'support/cli/socket')).catch(() => null);
   if (socket) throw new Error(`${mode}: the content socket remained after quit.`);
@@ -120,6 +112,15 @@ async function legacy(root) {
   return { digest: () => treeDigest(path.join(root, 'legacy-support')) };
 }
 
+// What sits at a path, without following a link: type, mode, target or bytes, entries.
+async function entryState(filename) {
+  const stat = await fs.lstat(filename).catch(() => null);
+  if (!stat) return null;
+  if (stat.isSymbolicLink()) return { link: await fs.readlink(filename) };
+  if (stat.isFile()) return { file: (await fs.readFile(filename)).toString('base64'), mode: stat.mode };
+  return { folder: (await fs.readdir(filename)).sort(), mode: stat.mode };
+}
+
 async function sequence(app, mode, root) {
   const results = [];
   if (mode === 'refusal') {
@@ -134,17 +135,57 @@ async function sequence(app, mode, root) {
     return results;
   }
   if (mode === 'migration-refusal') {
-    for (const variant of ['open-old-app', 'loosened-permissions']) {
+    for (const variant of ['open-old-app', 'stale-singleton', 'loosened-permissions']) {
       const fixture = await legacy(root);
       const old = path.join(root, 'legacy-support');
-      if (variant === 'open-old-app') { await fs.rm(path.join(old, 'SingletonLock')); await fs.symlink(`synthetic-host-${process.pid}`, path.join(old, 'SingletonLock')); }
-      else await fs.chmod(path.join(old, 'data/desktop-job.json'), 0o666);
+      let server = null;
+      if (variant !== 'loosened-permissions') { await fs.rm(path.join(old, 'SingletonLock')); await fs.symlink(`synthetic-host-${process.pid}`, path.join(old, 'SingletonLock')); }
+      if (variant === 'open-old-app') {
+        // An open app answers on its singleton socket (a link to a short temporary path).
+        const socket = path.join(os.tmpdir(), `mw-smoke-${process.pid}.sock`);
+        await fs.rm(socket, { force: true });
+        server = require('node:net').createServer(connection => connection.destroy());
+        await new Promise(resolve => server.listen(socket, resolve));
+        await fs.symlink(socket, path.join(old, 'SingletonSocket'));
+      }
+      if (variant === 'loosened-permissions') await fs.chmod(path.join(old, 'data/desktop-job.json'), 0o666);
       const before = await fixture.digest();
-      const run = await expectRun(app, 'migration-refusal', root);
+      let run;
+      try { run = await expectRun(app, 'migration-refusal', root); }
+      finally { if (server) { server.close(); await fs.rm(path.join(os.tmpdir(), `mw-smoke-${process.pid}.sock`), { force: true }); } }
+      const expected = { 'open-old-app': 'active', 'stale-singleton': 'stale-singleton', 'loosened-permissions': 'permissions' }[variant];
+      if (run.migration?.reason !== expected) throw new Error(`migration-refusal: ${variant} deferred as ${run.migration?.reason}, expected ${expected}.`);
       if (JSON.stringify(await fixture.digest()) !== JSON.stringify(before)) throw new Error(`migration-refusal: the Archive Search folder changed (${variant}).`);
-      const support = await fs.readdir(path.join(root, 'support')).catch(() => []);
+      // Its Chromium profile (inside support, as in the product) is not MediaWell data.
+      const support = (await fs.readdir(path.join(root, 'support')).catch(() => [])).filter(name => name !== 'browser');
       if (support.length) throw new Error(`migration-refusal: MediaWell created data beside a deferred copy (${variant}).`);
       results.push({ variant, migration: run.migration, legacyUnchanged: true, supportEmpty: true });
+      for (const name of await fs.readdir(root)) await fs.rm(path.join(root, name), { recursive: true, force: true });
+    }
+    return results;
+  }
+  if (mode === 'support-refusal') {
+    for (const variant of ['file', 'link-to-old-folder', 'shared-folder']) {
+      const fixture = await legacy(root);
+      const support = path.join(root, 'support');
+      if (variant === 'file') await fs.writeFile(support, 'not a folder', { mode: 0o600 });
+      else if (variant === 'link-to-old-folder') await fs.symlink(path.join(root, 'legacy-support'), support);
+      else { await fs.mkdir(support, { mode: 0o700 }); await fs.chmod(support, 0o775); }
+      const before = { legacy: await fixture.digest(), support: await entryState(support) };
+      const run = await launch(app, 'support-refusal', root, 120_000);
+      if (run.code !== 0 || run.result?.refused !== 'support') throw new Error(`support-refusal: the unusable support folder was not refused (${variant}, exit ${run.code}).`);
+      if (JSON.stringify(await fixture.digest()) !== JSON.stringify(before.legacy)) throw new Error(`support-refusal: the Archive Search folder changed (${variant}).`);
+      if (JSON.stringify(await entryState(support)) !== JSON.stringify(before.support)) throw new Error(`support-refusal: the support entry changed (${variant}).`);
+      // Only the refusal's own private temporary Chromium profile may exist beside them
+      // (Chromium writes its last shutdown state there after the app's exit handler).
+      const leftovers = (await fs.readdir(root)).filter(name => !['legacy-support', 'originals', 'support'].includes(name));
+      const profiles = leftovers.filter(name => /^mediawell-refused-[0-9A-Za-z]{6}$/.test(name));
+      for (const name of profiles) {
+        const stat = await fs.lstat(path.join(root, name));
+        if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid() || (stat.mode & 0o077)) throw new Error(`support-refusal: the refusal profile is not private (${variant}).`);
+      }
+      if (leftovers.length !== profiles.length || profiles.length > 1) throw new Error(`support-refusal: files were left beside the refused folder (${variant}).`);
+      results.push({ variant, exit: run.code, refused: run.result.refused, legacyUnchanged: true, supportUnchanged: true, onlyPrivateRefusalProfile: profiles.length <= 1 });
       for (const name of await fs.readdir(root)) await fs.rm(path.join(root, name), { recursive: true, force: true });
     }
     return results;

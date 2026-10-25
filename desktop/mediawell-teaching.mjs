@@ -27,6 +27,7 @@ export class TeachingRefused extends Error {}
 const refuse = message => { throw new TeachingRefused(message); };
 export const MESSAGES = {
   busy: 'MediaWell is switching between your library and the teaching example. Try again when it finishes.',
+  engineStop: 'MediaWell could not confirm that its archive engine stopped, so the teaching example was kept. Quit MediaWell; if this happens again, restart this Mac.',
   engine: 'Prepare and start the MediaWell engine before opening the teaching example.',
   starting: 'MediaWell is still starting its engine. Try again when it is ready.',
   nativeWork: 'Finish the open file dialog, save or content command first, then try again.',
@@ -400,7 +401,7 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
       activating = new Promise(resolve => { settle = resolve; });
       try {
         // Nothing is deleted while an engine may still be writing the example root.
-        if (!await leave(libraryProject())) { await save({ ...record, pending: null }); refuse(MESSAGES.busy); }
+        if (!await leave(libraryProject())) { await save({ ...record, pending: null }); refuse(runtime.state?.phase === 'engine-stop' ? MESSAGES.engineStop : MESSAGES.busy); }
         await save({ ...record, project: 'library' });
       } finally { settle(); activating = null; }
       runtime.gate.open();

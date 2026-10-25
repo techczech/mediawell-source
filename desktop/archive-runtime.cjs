@@ -4,14 +4,44 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const net = require('node:net');
 const os = require('node:os');
-const { spawn } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const { createHash, randomBytes } = require('node:crypto');
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 // Longest engine start and the grace before its process group is killed.
 const ENGINE_START_MS = 90_000, ENGINE_STOP_MS = 10_000;
+// After SIGKILL, how long an owned process group may take to be proven gone.
+const GROUP_SETTLE_MS = 3000;
 const MAX_HELD = 64;
+const STOP_FAILED = ['MediaWell could not confirm that its archive engine stopped.',
+  'Nothing was switched or removed. Quit MediaWell; if it reports this again, restart this Mac before opening MediaWell.'];
+
+// A stop that could not prove the owned process group gone. Tracking is kept.
+class EngineStopFailed extends Error {
+  constructor() { super(STOP_FAILED[0]); this.code = 'ENGINE_STOP_FAILED'; }
+}
+
+// Members of one process group in `ps -A -o pid=,pgid=,stat=` output (pid, group and
+// state letters only; no names or arguments of any process are read).
+function groupMembers(text, pgid) {
+  const members = [];
+  for (const line of String(text).split('\n')) {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\S+)\s*$/.exec(line);
+    if (match && Number(match[2]) === pgid) members.push({ pid: Number(match[1]), stat: match[3] });
+  }
+  return members;
+}
+
+// Bounded process listing; null when it cannot be read (the caller fails closed).
+function listProcesses() {
+  return new Promise(resolve => {
+    execFile('/bin/ps', ['-A', '-o', 'pid=,pgid=,stat='], { timeout: 5000, maxBuffer: 8 * 1024 * 1024, env: { PATH: '/usr/bin:/bin', LANG: 'C' } },
+      (error, stdout) => resolve(error ? null : stdout));
+  });
+}
+
+const reaped = child => child.exitCode !== null || child.signalCode !== null;
 
 // Admission of renderer requests to the active engine (session webRequest hooks).
 // A project switch closes the gate: new requests wait instead of failing, original-
@@ -100,7 +130,7 @@ async function exists(filename) {
 }
 
 class ArchiveRuntime extends EventEmitter {
-  constructor({ resources, support, version, spawnProcess = spawn, fetchURL = fetch, settingsBroker = null }) {
+  constructor({ resources, support, version, spawnProcess = spawn, fetchURL = fetch, settingsBroker = null, processList = listProcesses, settleMs = GROUP_SETTLE_MS }) {
     super();
     this.resources = path.resolve(resources);
     this.support = path.resolve(support);
@@ -108,6 +138,9 @@ class ArchiveRuntime extends EventEmitter {
     this.spawnProcess = spawnProcess;
     this.fetchURL = fetchURL;
     this.settingsBroker = settingsBroker;
+    this.processList = processList;
+    this.settleMs = settleMs;
+    // Owned process groups, kept until each is proven gone (also after its leader exits).
     this.children = new Set();
     this.token = randomBytes(32).toString('hex');
     this.origin = null;
@@ -196,13 +229,16 @@ class ArchiveRuntime extends EventEmitter {
       shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
     });
     this.children.add(child);
+    if (child.pid) this.emit('spawned', child.pid);
     // Raw engine/pip output can contain private paths or credentials; never log it.
     child.stdout?.resume();
     child.stderr?.resume();
-    child.once('error', () => this.children.delete(child));
+    child.once('error', () => { if (!child.pid) this.children.delete(child); });
     child.once('exit', () => {
+      // Descendants can outlive the leader. The group cannot have been reused yet: it
+      // exists while any member does, and its leader was reaped only now.
       this.signalGroup(child, 'SIGKILL');
-      this.children.delete(child);
+      void this.settle(child).catch(() => {});
     });
     return child;
   }
@@ -238,7 +274,8 @@ class ArchiveRuntime extends EventEmitter {
         this.update('installed', 'installed', 'The runtime is installed.');
       }
       if (!this.closed) await this.start();
-    } catch {
+    } catch (error) {
+      if (error?.code === 'ENGINE_STOP_FAILED') return;
       if (!this.closed && this.state.phase === 'verification') this.update('error', 'verification', 'Installed runtime packages could not load.', 'Check that macOS is up to date, then choose Retry to rebuild the runtime.');
       else if (!this.closed) this.update('error', 'installation', 'Runtime setup could not finish.', 'Check your internet connection and free disk space, then choose Retry.');
     }
@@ -292,7 +329,7 @@ class ArchiveRuntime extends EventEmitter {
   }
 
   useProject(project) {
-    if (this.engine || this.operation || this.state.status === 'starting') throw new Error('Stop the engine before choosing its data.');
+    if (this.engine || this.children.size || this.operation || this.state.status === 'starting') throw new Error('Stop the engine before choosing its data.');
     this.project = checkedProject(project);
   }
 
@@ -327,45 +364,77 @@ class ArchiveRuntime extends EventEmitter {
   }
 
   // Signals the owned process group. ESRCH: the group is gone. EPERM: macOS refuses the
-  // group signal (seen after a real model run once only exited members remain); the
-  // shutdown must still finish, so neither case throws. Other errors still do.
+  // group signal (seen after a real model run once only exited members remain). Neither
+  // is taken as proof of anything; groupGone() decides. Returns whether it was sent.
   signalGroup(child, signal) {
-    if (!child.pid) return true;
-    try { process.kill(-child.pid, signal); return true; } catch (error) { if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error; return false; }
+    if (!child.pid) return false;
+    try { process.kill(-child.pid, signal); return true; } catch { return false; }
+  }
+
+  // Positive proof only: the group no longer exists (ESRCH), or every member left is a
+  // zombie (exited, awaiting its parent). A refused probe is resolved by the listing; an
+  // unreadable listing or any live member means the group may still run.
+  async groupGone(pgid) {
+    try { process.kill(-pgid, 0); } catch (error) {
+      if (error.code === 'ESRCH') return true;
+      if (error.code !== 'EPERM') return false;
+    }
+    const text = await this.processList();
+    if (typeof text !== 'string') return false;
+    return groupMembers(text, pgid).every(member => member.stat.startsWith('Z'));
+  }
+
+  // Waits up to settleMs for the group to be gone; only then is it no longer tracked.
+  async settle(child) {
+    if (!child.pid) { this.children.delete(child); return true; }
+    const deadline = Date.now() + this.settleMs;
+    for (;;) {
+      if (await this.groupGone(child.pid)) { this.children.delete(child); return true; }
+      if (Date.now() >= deadline) return false;
+      await delay(100);
+    }
   }
 
   async terminate(child, grace = 2000) {
-    if (!child.pid) { this.children.delete(child); return true; }
-    // Signal the whole owned process group, including model/processing descendants.
-    this.signalGroup(child, 'SIGTERM');
-    if (child.exitCode !== null || child.signalCode !== null) {
+    // Signals reach the group only while its leader is still our unreaped child (its id
+    // cannot be reused), or right after it exits here. A leader that exited earlier was
+    // signalled at its exit; its group is only checked, never signalled again.
+    if (child.pid && !reaped(child)) {
+      this.signalGroup(child, 'SIGTERM');
+      await Promise.race([
+        new Promise(resolve => { child.once('exit', resolve); child.once('error', resolve); }),
+        delay(grace),
+      ]);
       this.signalGroup(child, 'SIGKILL');
-      this.children.delete(child);
-      return true;
     }
-    const finished = await Promise.race([
-      new Promise(resolve => { child.once('exit', () => resolve(true)); child.once('error', () => resolve(true)); }),
-      delay(grace).then(() => false),
-    ]);
-    // The group can outlive its leader, so always signal remaining descendants.
-    this.signalGroup(child, 'SIGKILL');
-    this.children.delete(child);
-    return finished;
+    if (!await this.settle(child)) throw new EngineStopFailed();
   }
 
+  // Stops the engine and any owned group still tracked after its leader exited. A stop
+  // that cannot prove every group gone keeps tracking, so nothing switches, starts or
+  // deletes on top of it, and reports the recovery.
   async stopEngine() {
     const child = this.engine;
     this.engine = null;
     this.origin = null;
-    if (child) await this.terminate(child, ENGINE_STOP_MS);
+    const owned = new Set(this.children);
+    if (child) owned.add(child);
+    const results = await Promise.allSettled([...owned].map(item => this.terminate(item, item === child ? ENGINE_STOP_MS : 2000)));
+    if (results.some(result => result.status === 'rejected')) {
+      if (child && !reaped(child)) this.engine = child;
+      if (!this.closed) this.update('error', 'engine-stop', ...STOP_FAILED);
+      throw new EngineStopFailed();
+    }
   }
 
+  // Rejects with EngineStopFailed when an owned group could not be proven gone.
   async close() {
     this.closed = true;
     const engine = this.engine;
     this.engine = null;
     this.origin = null;
-    await Promise.all([...this.children].map(child => this.terminate(child, child === engine ? ENGINE_STOP_MS : 2000)));
+    const results = await Promise.allSettled([...this.children].map(child => this.terminate(child, child === engine ? ENGINE_STOP_MS : 2000)));
+    if (results.some(result => result.status === 'rejected')) throw new EngineStopFailed();
   }
 }
 
@@ -375,4 +444,4 @@ function checkedProject(project) {
   return { data: path.resolve(project.data), importRoot: project.importRoot === null ? null : path.resolve(project.importRoot) };
 }
 
-module.exports = { ArchiveRuntime, EngineGate, freePort, ENGINE_START_MS, ENGINE_STOP_MS };
+module.exports = { ArchiveRuntime, EngineGate, EngineStopFailed, freePort, groupMembers, ENGINE_START_MS, ENGINE_STOP_MS };

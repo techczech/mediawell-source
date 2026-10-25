@@ -126,8 +126,16 @@ export async function writePrivate(filename, data) {
   try { await handle.writeFile(data); await handle.sync(); } finally { await handle.close(); }
 }
 
+// fsync(2) of a folder or file (macOS: to the drive, not a forced cache flush; see the
+// ADR's durability note). A missing file is skipped.
 export async function syncFolder(folder) {
   const handle = await fs.open(folder, 'r');
+  try { await handle.sync(); } finally { await handle.close(); }
+}
+export async function syncFile(filename) {
+  let handle;
+  try { handle = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW); }
+  catch (error) { if (error.code === 'ENOENT') return; throw error; }
   try { await handle.sync(); } finally { await handle.close(); }
 }
 

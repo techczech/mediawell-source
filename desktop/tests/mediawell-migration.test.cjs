@@ -189,7 +189,17 @@ test('links, hard links, special files, unknown entries and loosened permissions
 });
 
 test('an open Archive Search, a held engine lock or a running search defers the copy', async () => {
-  await refused(async ({ legacy }) => { await fs.rm(path.join(legacy, 'SingletonLock')); await fs.symlink(`synthetic-host-${process.pid}`, path.join(legacy, 'SingletonLock')); }, 'active');
+  // An open app holds its singleton lock and answers on its singleton socket.
+  const socketPath = path.join(require('node:os').tmpdir(), `mw-open-${process.pid}.sock`);
+  await fs.rm(socketPath, { force: true });
+  const server = require('node:net').createServer(connection => connection.destroy());
+  await new Promise(resolve => server.listen(socketPath, resolve));
+  try {
+    await refused(async ({ legacy }) => {
+      await fs.rm(path.join(legacy, 'SingletonLock')); await fs.symlink(`synthetic-host-${process.pid}`, path.join(legacy, 'SingletonLock'));
+      await fs.symlink(socketPath, path.join(legacy, 'SingletonSocket'));
+    }, 'active');
+  } finally { server.close(); await fs.rm(socketPath, { force: true }); }
   await refused(async ({ legacy }) => fs.writeFile(path.join(legacy, 'data/desktop-inference-active.json'), JSON.stringify({ pid: process.pid, count: 1 }), { mode: 0o600 }), 'active');
   let holder;
   try {

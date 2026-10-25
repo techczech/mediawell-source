@@ -182,7 +182,7 @@ def transcribe(recording):
     return cues
 
 
-def local_generate(prompt, images):
+def local_generate(prompt, images, response_schema=None):
     from mlx_vlm import generate, load
     from mlx_vlm.prompt_utils import apply_chat_template
     from mlx_vlm.utils import load_config
@@ -194,17 +194,24 @@ def local_generate(prompt, images):
             _loaded["generation"] = (model, processor, load_config(path))
         model, processor, model_config = _loaded["generation"]
         formatted = apply_chat_template(processor, model_config, prompt, num_images=len(images))
+        constraint = {}
+        if response_schema is not None:
+            # Grammar-constrained decoding (locked mlx_vlm + llguidance): the output can only
+            # be a complete object of this schema, or is cut off at max_tokens (truncated).
+            from mlx_vlm.structured import build_json_schema_logits_processor
+            constraint['logits_processors'] = [build_json_schema_logits_processor(processor.tokenizer, response_schema)]
         result = generate(model, processor, formatted, image=images or None,
-                          max_tokens=1800, temperature=0.1, verbose=False)
+                          max_tokens=1800, temperature=0.1, verbose=False, **constraint)
         if not result.text.strip():
             raise DesktopError("The answer model returned no text. Retry or inspect the retrieved passages.")
         return {"text": result.text, "truncated": result.finish_reason == "length"}
 
 
-def generate(prompt, images):
+def generate(prompt, images, response_schema=None):
     value = destination("generation")
     if value["provider"] == "local":
-        return local_generate(prompt, images)
+        return local_generate(prompt, images, response_schema)
+    # Worker and Ollama protocols carry no schema; their output is validated unconstrained.
     from .inference_http import packed_image, validate_prompt
     validate_prompt(prompt, images)
     with remote_client(value) as client:
@@ -217,3 +224,6 @@ def generate(prompt, images):
     if not isinstance(body.get('text'), str) or not body['text'].strip() or type(body.get('truncated', False)) is not bool:
         raise DesktopError('Worker returned an invalid answer. Test the selected connection and retry.')
     return {'text': body['text'], 'truncated': body.get('truncated', False), 'model': expected['models']['generation']['repo']}
+
+
+generate.accepts_response_schema = True

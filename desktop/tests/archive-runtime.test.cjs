@@ -7,7 +7,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
-const { ArchiveRuntime, EngineGate, freePort } = require('../archive-runtime.cjs');
+const { ArchiveRuntime, EngineGate, EngineStopFailed, freePort, groupMembers } = require('../archive-runtime.cjs');
 
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'archive-runtime-unit-'));
@@ -199,19 +199,123 @@ test('a starting engine keeps its data root: useProject and switchProject refuse
   assert.equal(runtime.project.data, path.join(root, 'elsewhere'));
 });
 
-test('shutdown finishes when macOS refuses the engine process-group signal', async t => {
-  const { runtime } = await fixture(t);
-  const kill = process.kill;
-  const signalled = [];
-  // The owned group refuses signals (EPERM), as observed after a real local-model run.
-  process.kill = (pid, signal) => { signalled.push([pid, signal]); if (pid === -4242) { const error = new Error('Operation not permitted'); error.code = 'EPERM'; throw error; } return kill.call(process, pid, signal); };
-  t.after(() => { process.kill = kill; });
+// Engine stop judgement. Literal `ps -A -o pid=,pgid=,stat=` listings and a patched
+// process.kill stand in for macOS (labelled); the last test uses real owned processes.
+function stuckChild(pid) {
   const child = new EventEmitter();
-  child.pid = 4242; child.exitCode = null; child.signalCode = null;
-  runtime.children.add(child);
-  runtime.engine = child;
-  setTimeout(() => { child.exitCode = 0; child.emit('exit', 0); }, 20);
-  await runtime.close();
-  assert.equal(runtime.children.size, 0);
-  assert.deepEqual(signalled.filter(([pid]) => pid === -4242).map(([, signal]) => signal), ['SIGTERM', 'SIGKILL']);
+  child.pid = pid; child.exitCode = null; child.signalCode = null;
+  child.exit = () => { child.exitCode = 0; child.emit('exit', 0); };
+  return child;
+}
+function patchKill(t, pid, behave) {
+  const kill = process.kill, sent = [];
+  process.kill = (target, signal) => {
+    if (target !== -pid) return kill.call(process, target, signal);
+    sent.push(signal);
+    const code = behave(signal);
+    if (code) { const error = new Error(code); error.code = code; throw error; }
+    return true;
+  };
+  t.after(() => { process.kill = kill; });
+  return sent;
+}
+async function stopFixture(t, listing) {
+  const made = await fixture(t);
+  made.runtime.processList = async () => typeof listing === 'function' ? listing() : listing;
+  made.runtime.settleMs = 150;
+  return made;
+}
+
+test('process-group members are read from pid/pgid/state columns only', () => {
+  const text = '    1     1 Ss  \n 4242  4242 S   \n 4250  4242 R+\n 4251  4242 Z\n 999  4243 S\nnot a row\n';
+  assert.deepEqual(groupMembers(text, 4242), [{ pid: 4242, stat: 'S' }, { pid: 4250, stat: 'R+' }, { pid: 4251, stat: 'Z' }]);
+  assert.deepEqual(groupMembers(text, 7), []);
 });
+
+test('an exited group that refuses signals (EPERM) stops cleanly: zombies or no members are proof', async t => {
+  for (const listing of [' 4242  4242 Z\n 4250  4242 Z\n', ' 1 1 Ss\n']) {
+    const { runtime } = await stopFixture(t, listing);
+    const sent = patchKill(t, 4242, () => 'EPERM');
+    const child = stuckChild(4242);
+    runtime.children.add(child); runtime.engine = child;
+    setTimeout(child.exit, 20);
+    await runtime.close();
+    assert.equal(runtime.children.size, 0);
+    assert.deepEqual(sent.filter(signal => signal !== 0), ['SIGTERM', 'SIGKILL']);
+  }
+  // ESRCH from the probe is proof without a listing.
+  const { runtime } = await stopFixture(t, () => { throw new Error('listing must not be needed'); });
+  patchKill(t, 4243, () => 'ESRCH');
+  const child = stuckChild(4243); runtime.children.add(child); runtime.engine = child; child.exit();
+  await runtime.stopEngine();
+  assert.equal(runtime.children.size, 0);
+});
+
+test('a live leader that never exits and refuses signals fails the stop, keeps tracking and blocks a switch', async t => {
+  const { root, runtime, calls } = await stopFixture(t, ' 4244  4244 S\n');
+  await runtime.initialise(); await runtime.prepare();
+  const spawned = () => calls.filter(call => call.args.includes('uvicorn')).length;
+  assert.equal(spawned(), 1);
+  // The fixture engine has no pid; replace it with an owned, unstoppable one.
+  runtime.children.clear();
+  const child = stuckChild(4244); runtime.children.add(child); runtime.engine = child;
+  patchKill(t, 4244, () => 'EPERM');
+  const library = runtime.project.data;
+  await assert.rejects(runtime.switchProject({ data: path.join(root, 'support/teaching/example/data'), importRoot: path.join(root, 'support/teaching/example/inputs') }), error => error instanceof EngineStopFailed);
+  assert.equal(runtime.project.data, library, 'the runtime is not retargeted');
+  assert.equal(spawned(), 1, 'no second engine');
+  assert.ok(runtime.children.has(child) && runtime.engine === child, 'tracking kept');
+  assert.equal(runtime.state.phase, 'engine-stop');
+  assert.match(runtime.state.message, /could not confirm/);
+  assert.throws(() => runtime.useProject({ data: path.join(root, 'elsewhere'), importRoot: null }), /Stop the engine/);
+  await assert.rejects(runtime.retry(), error => error instanceof EngineStopFailed);
+  assert.equal(spawned(), 1);
+  await assert.rejects(runtime.close(), error => error.code === 'ENGINE_STOP_FAILED', 'quit reports the failure');
+  assert.ok(runtime.children.has(child));
+  runtime.children.clear();
+});
+
+test('a descendant surviving its exited leader fails the stop; the group is later only checked, never signalled', async t => {
+  let listing = ' 4245  4245 Z\n 4260  4245 R\n';
+  const { runtime } = await stopFixture(t, () => listing);
+  const sent = patchKill(t, 4245, signal => (signal === 'SIGTERM' ? (setImmediate(child.exit), null) : null));
+  const child = stuckChild(4245); runtime.children.add(child); runtime.engine = child;
+  await assert.rejects(runtime.stopEngine(), EngineStopFailed);
+  assert.ok(runtime.children.has(child), 'the surviving group stays tracked after its leader exited');
+  assert.equal(runtime.engine, null);
+  assert.throws(() => runtime.useProject({ data: '/tmp/x', importRoot: null }), /Stop the engine/);
+  const signals = sent.filter(signal => signal !== 0).length;
+  listing = ' 4260  4245 Z\n';
+  await runtime.stopEngine();
+  assert.equal(runtime.children.size, 0);
+  assert.equal(sent.filter(signal => signal !== 0).length, signals, 'an exited leader\'s group is never signalled again');
+});
+
+test('an unreadable process listing fails closed', async t => {
+  const { runtime } = await stopFixture(t, null);
+  patchKill(t, 4246, () => 'EPERM');
+  const child = stuckChild(4246); runtime.children.add(child); runtime.engine = child; child.exit();
+  await assert.rejects(runtime.stopEngine(), EngineStopFailed);
+  assert.ok(runtime.children.has(child));
+  runtime.children.clear();
+});
+
+test('real owned processes: a leader and descendant that ignore SIGTERM are killed and proven gone', async t => {
+  const { spawn } = require('node:child_process');
+  const { runtime } = await fixture(t);
+  runtime.settleMs = 3000;
+  const script = "process.on('SIGTERM',()=>{});require('node:child_process').spawn(process.execPath,['-e',\"process.on('SIGTERM',()=>{});setInterval(()=>{},1000)\"],{stdio:'ignore'});setInterval(()=>{},1000);console.log('up')";
+  const child = spawn(process.execPath, ['-e', script], { detached: true, stdio: ['ignore', 'pipe', 'ignore'], env: { PATH: '/usr/bin:/bin' } });
+  t.after(() => { try { process.kill(-child.pid, 'SIGKILL'); } catch {} });
+  await new Promise(resolve => child.stdout.once('data', resolve));
+  await delayMs(200);
+  const members = () => new Promise(resolve => require('node:child_process').execFile('/bin/ps', ['-A', '-o', 'pid=,pgid=,stat='], (e, out) => resolve(groupMembers(out, child.pid).filter(m => !m.stat.startsWith('Z')))));
+  assert.equal((await members()).length, 2, 'leader and descendant run in the owned group');
+  runtime.children.add(child); runtime.engine = child;
+  const started = Date.now();
+  await runtime.stopEngine();
+  assert.ok(Date.now() - started >= 9000, 'SIGTERM was ignored for the full grace');
+  assert.equal(runtime.children.size, 0);
+  assert.deepEqual(await members(), []);
+});
+const delayMs = ms => new Promise(resolve => setTimeout(resolve, ms));

@@ -3,8 +3,10 @@
 // models, local routes only, on the three synthetic bundled media. It uses the typed
 // content seam for downloads (with licence acceptance by name), import, processing,
 // search, a grounded answer, a whole-source summary, evidence and Markdown export.
-// It records identifiers, counts, coverage and model revisions; it judges plumbing,
-// not model quality.
+// It records identifiers, counts, coverage and model revisions. The release claim is a
+// grounded result: both operations must complete with cited, current evidence and full
+// judged coverage, and that result must export. Reference checks are structural; they
+// are not a judgement of factual accuracy or model quality.
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
@@ -14,8 +16,54 @@ const HOUR = 60 * 60_000;
 // Every state other than queued or running is final (complete, partial, no-answer, untrusted, ...).
 const finished = state => typeof state === 'string' && !['queued', 'running'].includes(state);
 
+// A successful grounded result: complete (no omission in this synthetic scope), with
+// claims, each citing only evidence of this result, and every eligible span judged.
+// Refusals (untrusted, no-answer, unsupported, failed, ...) fail the release gate.
+function grounded(value, { eligible } = {}) {
+  assert.equal(value.state, 'complete', `Research ${value.state}: ${String(value.message || '').slice(0, 200)}`);
+  assert.ok(Array.isArray(value.claims) && value.claims.length > 0, 'A complete result has claims.');
+  const known = new Set((value.evidence || []).map(e => e.id));
+  const cited = new Set();
+  for (const claim of value.claims) {
+    assert.ok(typeof claim.text === 'string' && claim.text.trim(), 'Every claim has text.');
+    assert.ok(Array.isArray(claim.evidence_ids) && claim.evidence_ids.length > 0, 'Every claim cites evidence.');
+    for (const id of claim.evidence_ids) { assert.ok(known.has(id), 'Claims cite only evidence of this result.'); cited.add(id); }
+  }
+  const c = value.coverage || {};
+  assert.ok(c.eligible_chunks > 0 && c.judged_chunks === c.eligible_chunks, 'Every eligible span was judged.');
+  assert.deepEqual(c.omissions, [], 'No requested evidence was omitted.');
+  if (eligible !== undefined) assert.equal(c.eligible_chunks, eligible, 'The whole declared scope was eligible.');
+  return [...cited];
+}
+
+// The export of a grounded result keeps its state, its cited evidence and source hashes.
+function exported(markdown, value, cited) {
+  assert.match(markdown, /^State: complete$/m, 'The export is of the successful result.');
+  for (const id of cited) {
+    assert.ok(markdown.includes(`](#${id})`) && markdown.includes(`### ${id}\n`), 'Cited evidence is linked and listed.');
+  }
+  assert.ok((markdown.match(/source_hash: [0-9a-f]{64}/g) || []).length >= cited.length, 'Evidence keeps its source hash.');
+}
+
 async function result(support, id, timeout) {
   return waitFor(async () => { const value = await content(support, 'result', id); return finished(value.state) && value; }, timeout, `research ${id}`);
+}
+
+function describe(value) {
+  return { id: value.id, state: value.state, message: String(value.message || '').slice(0, 300),
+    claims: (value.claims || []).map(c => ({ text: String(c.text).slice(0, 240), evidence: c.evidence_ids, confidence: c.confidence })),
+    abstention: value.abstention ?? null, coverage: value.coverage, model: value.provenance?.inference?.model ?? null };
+}
+
+// Every cited evidence item opens through the typed seam and is still current.
+async function currentEvidence(support, value, cited) {
+  const rows = [];
+  for (const id of cited) {
+    const evidence = await content(support, 'evidence', value.id, id);
+    assert.equal(evidence.current, true, 'Cited evidence is current.');
+    rows.push({ id, current: evidence.current, source: evidence.evidence?.source_id ?? null });
+  }
+  return rows;
 }
 
 async function models({ runtime, support, root, stage }) {
@@ -76,26 +124,27 @@ async function models({ runtime, support, root, stage }) {
   stage('models-ask');
   const ask = await content(support, 'ask', '--query', 'What does the green lighthouse do, according to the harbour master?');
   const answer = await result(support, ask.id, 30 * 60_000);
-  report.answer = { id: answer.id, state: answer.state, message: String(answer.message || '').slice(0, 300), claims: (answer.claims || []).map(c => ({ text: String(c.text).slice(0, 240), evidence: c.evidence_ids })), abstention: answer.abstention ?? null,
-    coverage: answer.coverage, model: answer.provenance?.inference?.model ?? null };
-  const cited = answer.claims?.flatMap(c => c.evidence_ids || [])[0] || answer.evidence?.[0]?.id;
-  if (cited) {
-    const evidence = await content(support, 'evidence', answer.id, cited);
-    report.answer.evidence = { id: cited, current: evidence.current, source: evidence.evidence?.recording_id ?? evidence.recording_id ?? null };
-  }
+  report.answer = describe(answer);
+  const answerCited = grounded(answer);
+  report.answer.evidence = await currentEvidence(support, answer, answerCited);
   stage('models-summary');
+  const videoPassages = await content(support, 'passages', video);
   const summary = await content(support, 'summarise-source', '--source', video, '--instructions', 'Summarise what is said and shown.');
   const summarised = await result(support, summary.id, 30 * 60_000);
-  report.summary = { id: summarised.id, state: summarised.state, message: String(summarised.message || '').slice(0, 300), coverage: summarised.coverage, claims: (summarised.claims || []).map(c => String(c.text).slice(0, 240)), model: summarised.provenance?.inference?.model ?? null };
+  report.summary = describe(summarised);
+  // Whole-source scope: every indexed passage of the video is eligible and judged.
+  const summaryCited = grounded(summarised, { eligible: videoPassages.length });
+  report.summary.evidence = await currentEvidence(support, summarised, summaryCited);
   stage('models-export');
-  // Export the first result that produced claims (the summary or the answer).
-  const exportable = [answer, summarised].find(r => ['complete', 'partial'].includes(r.state)) || summarised;
-  const exported = await content(support, 'export', exportable.id);
-  const markdown = await fs.readFile(path.join(support, exported.artifact), 'utf8');
-  assert.match(markdown, /source_hash:/, 'The Markdown export keeps source-linked citations.');
-  report.export = { result: exportable.id, state: exportable.state, artifact: exported.artifact, bytes: Buffer.byteLength(markdown), citations: (markdown.match(/source_hash:/g) || []).length };
+  report.export = [];
+  for (const [value, cited] of [[answer, answerCited], [summarised, summaryCited]]) {
+    const done = await content(support, 'export', value.id);
+    const markdown = await fs.readFile(path.join(support, done.artifact), 'utf8');
+    exported(markdown, value, cited);
+    report.export.push({ result: value.id, state: value.state, artifact: done.artifact, bytes: Buffer.byteLength(markdown), citations: (markdown.match(/source_hash:/g) || []).length });
+  }
   report.finished = new Date().toISOString();
   return report;
 }
 
-module.exports = { models };
+module.exports = { models, grounded, exported };

@@ -98,6 +98,34 @@ export const settingsOptions = (support, version) => {
   return { dir: path.join(support, 'preferences'), app: schema.app, schema, registry: commandAdapter, appVersion: version, beforeWrite };
 };
 
+// The shared settings a support folder without settings.json would be seeded with, from
+// its old preferences file and engine configuration; null when there is nothing to seed.
+// Throws when the shared write rule refuses the result. Reads only; the migration runs
+// it on a staged copy before commit, the app when it first opens the settings.
+export async function seededSettings({ support, version }) {
+  const old = new ArchivePreferences(support);
+  const legacy = await readPrivateJSON(old.filename);
+  const engine = await readPrivateJSON(path.join(support, 'data/private-desktop-config.json'));
+  if (!legacy && !engine) return null;
+  const { loadState } = await import('@app-patterns/settings');
+  const { randomUUID } = await import('node:crypto');
+  const prefs = legacy ? (await old.load()).prefs : {};
+  const settings = { ...prefs }; delete settings.bindings;
+  for (const key of ['inference_mode', 'remote_url', 'remote_consent']) if (engine && Object.hasOwn(engine, key)) settings[key] = engine[key];
+  const keys = Object.fromEntries(Object.entries(prefs.bindings || {}).map(([id, chord]) => [id === 'help' ? 'cheat' : id, legacyChord(chord)]));
+  const loaded = loadState({ legacy: true }, { schema, appVersion: version, commands: commandAdapter, now: Date.now, newId: randomUUID, migrate: () => ({ settings, keys }) });
+  if (legacy) {
+    const history = (await old.load()).history.filter(entry => entry.key !== 'bindings').map(entry => ({
+      id: randomUUID(), at: Date.parse(entry.at), key: entry.key, from: entry.before, to: entry.after,
+      who: { kind: 'you' }, fromOrigin: 'local', toOrigin: 'local',
+    }));
+    loaded.state.changes = [...loaded.state.changes, ...history].slice(0, 300);
+  }
+  const reject = settingsWriteRule({ before: { settings: {}, keys: {}, changes: [] }, next: loaded.state });
+  if (reject) throw new Error(reject.reject);
+  return loaded.state;
+}
+
 export async function openMediaWellSettings({ support, version, watch = true, onChange }) {
   const opts = settingsOptions(support, version);
   // Only seed a missing shared file. The old file and its history remain intact.
@@ -109,30 +137,12 @@ export async function openMediaWellSettings({ support, version, watch = true, on
     await fs.lstat(filename);
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
-    const old = new ArchivePreferences(support);
-    const legacy = await readPrivateJSON(old.filename);
-    const engine = await readPrivateJSON(path.join(support, 'data/private-desktop-config.json'));
-    if (legacy || engine) {
-      const { loadState } = await import('@app-patterns/settings');
-      const { randomUUID } = await import('node:crypto');
-      const prefs = legacy ? (await old.load()).prefs : {};
-      const settings = { ...prefs }; delete settings.bindings;
-      for (const key of ['inference_mode', 'remote_url', 'remote_consent']) if (engine && Object.hasOwn(engine, key)) settings[key] = engine[key];
-      const keys = Object.fromEntries(Object.entries(prefs.bindings || {}).map(([id, chord]) => [id === 'help' ? 'cheat' : id, legacyChord(chord)]));
-      const loaded = loadState({ legacy: true }, { schema, appVersion: version, commands: commandAdapter, now: Date.now, newId: randomUUID, migrate: () => ({ settings, keys }) });
-      if (legacy) {
-        const history = (await old.load()).history.filter(entry => entry.key !== 'bindings').map(entry => ({
-          id: randomUUID(), at: Date.parse(entry.at), key: entry.key, from: entry.before, to: entry.after,
-          who: { kind: 'you' }, fromOrigin: 'local', toOrigin: 'local',
-        }));
-        loaded.state.changes = [...loaded.state.changes, ...history].slice(0, 300);
-      }
-      const reject = settingsWriteRule({ before: { settings: {}, keys: {}, changes: [] }, next: loaded.state });
-      if (reject) throw new Error(reject.reject);
+    const seeded = await seededSettings({ support, version });
+    if (seeded) {
       const temporary = path.join(opts.dir, `.mediawell-migration-${randomBytes(12).toString('hex')}.tmp`);
       try {
         const file = await fs.open(temporary, 'wx', 0o600);
-        try { await file.writeFile(JSON.stringify(loaded.state)); await file.sync(); } finally { await file.close(); }
+        try { await file.writeFile(JSON.stringify(seeded)); await file.sync(); } finally { await file.close(); }
         try { await fs.link(temporary, filename); } catch (error) { if (error.code !== 'EEXIST') throw error; }
       } finally { await fs.rm(temporary, { force: true }); }
     }
