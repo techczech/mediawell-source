@@ -4,8 +4,9 @@
 // use nothing else for profile, support or a synthetic Archive Search folder. The root's
 // name is short, so its content socket (support/cli/socket) fits the 103-byte limit for
 // socket paths; the harness checks that before it starts. The root is removed after
-// success and after failure. A minimal environment is passed: no tokens, proxies or
-// developer paths. Results (no media, no secrets) go to the log folder.
+// success and after failure once its engine leases are proven released; otherwise it is
+// kept and named in the failed run's log (finishRoot). A minimal environment is passed: no
+// tokens, proxies or developer paths. Results (no media, no secrets) go to the log folder.
 //
 //   bootstrap | engine | recovery     one launch each
 //   journeys                          import, views, Settings, CLI, Get started; then restart
@@ -16,6 +17,7 @@
 //                                     of MediaWell's support folder, or of the browser profile folder
 //                                     inside a valid one: refused before anything is written
 //   models                            pinned local models on the synthetic media (downloads)
+//   --recover <absolute log>          a later check of a root a failed run kept
 const fs = require('node:fs/promises');
 const fss = require('node:fs');
 const path = require('node:path');
@@ -57,13 +59,13 @@ function survivors(pids = []) {
 // the data roots' engine leases until they have stopped, so every data root under this
 // run's support folder must have its leases released (after the supervisor's bounded
 // cleanup) before the app counts as stopped. The app's own bundled interpreter probes them.
-async function leasesFree(app, root) {
+async function leasesFree(app, root, { waitMs = LEASE_RELEASE_MS } = {}) {
   const support = path.join(root, 'support'), roots = [path.join(support, 'data')];
   const teaching = path.join(support, 'teaching');
   for (const name of await fs.readdir(teaching).catch(() => [])) if (name === 'example' || /^\.removing-[a-f0-9]{32}$/.test(name)) roots.push(path.join(teaching, name, 'data'));
   const tools = { python: path.join(app.resources, 'runtime/python/bin/python3'), engine: path.join(app.resources, 'engine') };
   const held = [];
-  for (const data of roots) if (!await leasesReleased(data, tools, { waitMs: LEASE_RELEASE_MS })) held.push(path.relative(root, data));
+  for (const data of roots) if (!await leasesReleased(data, tools, { waitMs })) held.push(path.relative(root, data));
   return held;
 }
 
@@ -246,16 +248,85 @@ async function smokeRoot() {
     const root = await fs.realpath(candidate);
     const bytes = Buffer.byteLength(path.join(root, CONTENT_SOCKET));
     if (bytes > SOCKET_BYTES) { await fs.rmdir(root); throw new Error(`The project path is too long for the app's content socket (${bytes} > ${SOCKET_BYTES} bytes).`); }
-    return { root, socketBytes: bytes };
+    return { root, socketBytes: bytes, owned: await identity(root) };
   }
   throw new Error('No free smoke root name in .build.');
 }
 
+// The folder at a path as this run knows it: device and inode (as strings), not following a link.
+async function identity(root) {
+  const stat = await fs.lstat(root, { bigint: true });
+  return { path: root, dev: String(stat.dev), ino: String(stat.ino) };
+}
+
+/**
+ * The end of every run, and of a later --recover. `owned` is the private root this run
+ * created ({ path, dev, ino }); `unreleased` resolves to the data roots whose engine leases
+ * are still held (it may reject: an unreadable probe counts as held). The root is removed
+ * only when every lease is proven released and the path is still that same real folder.
+ * Otherwise nothing is deleted and no process is signalled: the run fails, the original
+ * error is kept, and the receipt names the retained root for a later --recover once the
+ * supervisor or worker has stopped. Never throws, so the receipt and exit code follow.
+ */
+async function finishRoot(owned, outcome, unreleased) {
+  let held, probeError;
+  try { held = await unreleased(); } catch (error) { held = ['unreadable']; probeError = error.message; }
+  outcome.leasesReleasedBeforeRemoval = !held.length;
+  let problem = held.length ? `An engine lease stayed held (${held.join(', ')}${probeError ? `: ${probeError}` : ''}).` : null;
+  const stat = await fs.lstat(owned.path, { bigint: true }).catch(error => (error.code === 'ENOENT' ? null : error));
+  if (stat instanceof Error) problem ??= `The private root could not be inspected (${stat.code || stat.message}).`;
+  else if (stat && !(stat.isDirectory() && String(stat.dev) === owned.dev && String(stat.ino) === owned.ino && stat.uid === BigInt(process.getuid()))) problem ??= 'The private root is no longer the folder this run created.';
+  else if (stat && !problem) {
+    // Temporary profiles, support, sockets and synthetic folders go together.
+    try { await fs.rm(owned.path, { recursive: true, force: true }); } catch (error) { problem = `The private root could not be removed (${error.code || error.message}).`; }
+  }
+  outcome.rootRemoved = !await fs.lstat(owned.path).then(() => true, error => error.code !== 'ENOENT');
+  if (!outcome.rootRemoved) {
+    outcome.ok = false;
+    outcome.retainedRoot = { ...owned, unreleased: held, ...(probeError ? { probeError } : {}) };
+    outcome.cleanupError = `${problem} The private root was kept for a later --recover: ${owned.path}`;
+    outcome.error = outcome.error ? `${outcome.error} ${outcome.cleanupError}` : outcome.cleanupError;
+  } else if (problem) {
+    // Removed meanwhile by something else after a failed check: report, do not claim the proof.
+    outcome.ok = false;
+    outcome.cleanupError = problem;
+    outcome.error = outcome.error ? `${outcome.error} ${problem}` : problem;
+  }
+  return outcome;
+}
+
+// The root a failed run's receipt kept: only a direct `m` + two hex digits child of the
+// project's .build folder, with its recorded identity (finishRoot checks it again).
+function retainedRoot(receipt, parent = path.join(ROOT, '.build')) {
+  const kept = receipt?.retainedRoot;
+  if (!kept || typeof kept.path !== 'string' || typeof kept.dev !== 'string' || typeof kept.ino !== 'string') throw new Error('The receipt names no retained private root.');
+  if (path.dirname(kept.path) !== parent || !/^m[0-9a-f]{2}$/.test(path.basename(kept.path))) throw new Error('The retained root is not a smoke root in this project\'s .build folder.');
+  return { path: kept.path, dev: kept.dev, ino: kept.ino };
+}
+
+async function writeReceipt(outcome, name) {
+  await fs.mkdir(LOGS, { recursive: true });
+  const log = path.join(LOGS, `smoke-${name}-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
+  await fs.writeFile(log, JSON.stringify(outcome, null, 2) + '\n');
+  process.stdout.write(`${JSON.stringify({ ok: outcome.ok, mode: outcome.mode, log: path.relative(ROOT, log), error: outcome.error })}\n`);
+  if (!outcome.ok) process.exitCode = 1;
+}
+
+// A later check of a retained root: removed only once its leases are proven released.
+async function recover(args) {
+  const receipt = args[args.indexOf('--recover') + 1];
+  if (!receipt || !path.isAbsolute(receipt)) throw new Error('--recover requires the absolute path to a failed run\'s receipt.');
+  const app = target(args), owned = retainedRoot(JSON.parse(await fs.readFile(receipt, 'utf8')), await fs.realpath(path.join(ROOT, '.build')));
+  const outcome = await finishRoot(owned, { ok: true, mode: 'recover', packaged: app.packaged, receipt: path.relative(ROOT, receipt) }, () => leasesFree(app, owned.path));
+  await writeReceipt(outcome, `recover-${app.packaged ? 'packaged' : 'dev'}`);
+}
+
 async function smoke() {
   const args = process.argv.slice(2);
+  if (args.includes('--recover')) return recover(args);
   const mode = args.find(arg => MODES.includes(arg)) || 'bootstrap';
   const app = target(args);
-  const { root, socketBytes } = await smokeRoot();
+  const { root, socketBytes, owned } = await smokeRoot();
   let outcome;
   try {
     outcome = { ok: true, mode, packaged: app.packaged, socketBytes, results: await sequence(app, mode, root) };
@@ -265,20 +336,13 @@ async function smoke() {
     // Verified downloads are kept even when a later check failed: uv wheels once the
     // runtime install verified them; model files are checked by prepare_model_cache.py.
     try { if (fss.existsSync(path.join(root, 'support/runtime'))) outcome.harvested = harvest(root, { models: mode === 'models' }); } catch {}
-    // Also after a failure or timeout: no escaped job supervisor or worker may still hold
-    // an engine lease when the root is removed (the bounded wait covers its cleanup).
-    const held = await leasesFree(app, root).catch(() => ['unreadable']);
-    outcome.leasesReleasedBeforeRemoval = !held.length;
-    if (held.length) { outcome.ok = false; outcome.error = `${outcome.error ? outcome.error + ' ' : ''}An engine lease stayed held before the root was removed (${held.join(', ')}).`; }
-    // Temporary profiles, support, sockets and synthetic folders go in every case.
-    await fs.rm(root, { recursive: true, force: true });
-    outcome.rootRemoved = !fss.existsSync(root);
+    // Also after a failure or timeout: the root goes only once no escaped job supervisor or
+    // worker holds an engine lease in it (the bounded wait covers its cleanup); else kept.
+    await finishRoot(owned, outcome, () => leasesFree(app, root));
   }
-  await fs.mkdir(LOGS, { recursive: true });
-  const log = path.join(LOGS, `smoke-${mode}-${app.packaged ? 'packaged' : 'dev'}-${new Date().toISOString().replace(/[:.]/g, '-')}.json`);
-  await fs.writeFile(log, JSON.stringify(outcome, null, 2) + '\n');
-  process.stdout.write(`${JSON.stringify({ ok: outcome.ok, mode, log: path.relative(ROOT, log), error: outcome.error })}\n`);
-  if (!outcome.ok) process.exitCode = 1;
+  await writeReceipt(outcome, `${mode}-${app.packaged ? 'packaged' : 'dev'}`);
 }
 
-smoke().catch(error => { process.stderr.write(`${error.message}\n`); process.exitCode = 1; });
+if (require.main === module) smoke().catch(error => { process.stderr.write(`${error.message}\n`); process.exitCode = 1; });
+
+module.exports = { finishRoot, leasesFree, retainedRoot, identity };
