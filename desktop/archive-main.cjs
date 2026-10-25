@@ -11,6 +11,7 @@ const { mediaTarget, ArchiveMediaWindows } = require('./archive-media.cjs');
 const { bootstrapURL, exactOrigin, validateSender, chooseKind, allowNavigation, requestHeaders, modelLicenceURL } = require('./archive-security.cjs');
 
 const smoke = process.argv.includes('--smoke-test');
+const smokeMode = process.env.ARCHIVE_SEARCH_SMOKE_MODE || 'bootstrap';
 const bootstrapFile = path.join(__dirname, 'archive-bootstrap.html');
 const bootstrap = bootstrapURL(bootstrapFile);
 let window;
@@ -19,20 +20,43 @@ let mediaWindows;
 let sharedShell;
 let closing = false;
 let canQuit = false;
+const SMOKE_CIPHER = { isEncryptionAvailable: () => false, encryptString() { throw new Error('Unavailable in hidden tests.'); }, decryptString() { throw new Error('Unavailable in hidden tests.'); } };
 
-app.setName('Archive Search');
+// Application support: MediaWell's own folder with its Chromium profile inside, and the
+// Archive Search folder it copies once (mediawell-migration.mjs). A hidden test uses an
+// existing, absolute, private isolated root for all three, checked before any of them
+// is touched; without one it exits before the profile, lock or support folder exist.
+const smokeRoot = smoke ? isolatedRoot(process.env.ARCHIVE_SEARCH_SMOKE_ROOT) : null;
+const locations = !smoke ? productLocations(app.getPath('appData'))
+  : smokeRoot && { support: path.join(smokeRoot, 'support'), browser: path.join(smokeRoot, 'browser'), legacy: path.join(smokeRoot, 'legacy-support') };
+
+app.setName('MediaWell');
 app.enableSandbox();
-if (smoke) {
-  // A hidden test must never touch the user's real application state.
-  if (!process.env.ARCHIVE_SEARCH_SMOKE_ROOT || !path.isAbsolute(process.env.ARCHIVE_SEARCH_SMOKE_ROOT)) {
-    process.stderr.write('ARCHIVE_SMOKE_RESULT {"ok":false,"error":"An absolute isolated smoke root is required."}\n');
-    app.exit(2);
-  } else {
-    app.setPath('userData', path.join(process.env.ARCHIVE_SEARCH_SMOKE_ROOT, 'browser'));
-    app.setPath('sessionData', path.join(process.env.ARCHIVE_SEARCH_SMOKE_ROOT, 'browser'));
-  }
+if (smoke && !smokeRoot) {
+  process.stderr.write('ARCHIVE_SMOKE_RESULT {"ok":false,"error":"An absolute isolated smoke root is required."}\n');
+  process.stdout.write('ARCHIVE_SMOKE_RESULT {"ok":false,"refused":"smoke-root"}\n');
+  app.exit(2);
+} else {
+  if (!smoke) require('node:fs').mkdirSync(locations.support, { recursive: true, mode: 0o700 });
+  app.setPath('userData', locations.browser);
+  app.setPath('sessionData', locations.browser);
+  start();
 }
 
+function isolatedRoot(root) {
+  if (!root || !path.isAbsolute(root) || root.includes('\0')) return null;
+  try {
+    const stat = require('node:fs').lstatSync(root);
+    return stat.isDirectory() && !stat.isSymbolicLink() && stat.uid === process.getuid() && !(stat.mode & 0o022) ? path.resolve(root) : null;
+  } catch { return null; }
+}
+
+function productLocations(appData) {
+  const support = path.join(appData, 'MediaWell');
+  return { support, browser: path.join(support, 'browser'), legacy: path.join(appData, 'Archive Search') };
+}
+
+function start() {
 const primary = app.requestSingleInstanceLock(smoke ? { smoke: true } : {});
 if (!primary) app.quit();
 else {
@@ -42,10 +66,16 @@ else {
     event.preventDefault();
     if (closing) return;
     closing = true;
+    // Hidden runs report each quit step and fail visibly (exit 3) instead of hanging.
+    const step = name => { if (smoke) process.stdout.write(`ARCHIVE_SMOKE_STAGE quit-${name}\n`); };
+    if (smoke) setTimeout(() => { step('timeout'); app.exit(3); }, 60_000).unref();
     void (async () => {
-      mediaWindows?.close();
-      await runtime?.close();
-      await sharedShell?.close();
+      // A failed step must not leave the app unable to quit.
+      try { mediaWindows?.close(); } catch { step('media-error'); }
+      await runtime?.close().catch(error => step(`engine-error-${error?.code || 'unknown'}`));
+      step('engine-stopped');
+      await sharedShell?.close(step).catch(() => step('shell-error'));
+      step('shell-closed');
       canQuit = true;
       app.quit();
     })();
@@ -54,12 +84,13 @@ else {
   process.once('SIGTERM', () => app.quit());
   process.once('SIGINT', () => app.quit());
   app.whenReady().then(launch).catch(async () => {
-    if (smoke) finishSmoke({ ok: false, error: 'Archive Search could not start.' });
+    if (smoke) finishSmoke({ ok: false, error: 'MediaWell could not start.' });
     else {
-      await dialog.showMessageBox({ type: 'error', title: 'Archive Search', message: 'Archive Search could not start.', detail: 'Re-download the application and try again.' });
+      await dialog.showMessageBox({ type: 'error', title: 'MediaWell', message: 'MediaWell could not start.', detail: 'Re-download the application and try again.' });
       app.quit();
     }
   });
+}
 }
 
 function handle(channel, callback) {
@@ -71,11 +102,41 @@ function handle(channel, callback) {
 
 function noArguments(args) { if (args.length) throw new TypeError('This action takes no arguments.'); }
 
+// Brings an Archive Search library over before anything opens MediaWell's folder. A
+// deferral starts nothing: MediaWell offers Try Again or Quit, and a hidden test reports it.
+async function supportReady(resources) {
+  const { migrateLegacySupport, MigrationDeferred, REASONS } = await import('./mediawell-migration.mjs');
+  for (;;) {
+    try {
+      return await migrateLegacySupport({ legacy: locations.legacy, support: locations.support, version: app.getVersion(),
+        python: path.join(resources, 'runtime/python/bin/python3'), engine: path.join(resources, 'engine') });
+    } catch (error) {
+      const reason = error instanceof MigrationDeferred ? error.reason : 'unexpected';
+      if (smoke) return { outcome: 'deferred', reason };
+      const choice = await dialog.showMessageBox({ type: 'warning', title: 'MediaWell', buttons: ['Try Again', 'Quit'], defaultId: 0, cancelId: 1,
+        message: 'MediaWell has not copied your Archive Search library yet.', detail: `${REASONS[reason]} Your Archive Search files have not been changed.` });
+      if (choice.response !== 0) return { outcome: 'deferred', reason };
+    }
+  }
+}
+
 async function launch() {
   if (smoke) app.dock?.hide();
   Menu.setApplicationMenu(null);
-  const support = smoke ? path.join(process.env.ARCHIVE_SEARCH_SMOKE_ROOT, 'support') : path.join(app.getPath('appData'), 'Archive Search');
+  const support = locations.support;
   const resources = app.isPackaged ? process.resourcesPath : (process.env.ARCHIVE_SEARCH_RESOURCES || path.join(__dirname, 'resources'));
+  const migration = await supportReady(resources);
+  if (migration.outcome === 'deferred') {
+    if (smoke) finishSmoke({ ok: smokeMode === 'migration-refusal', mode: smokeMode, packaged: app.isPackaged, migration });
+    else { canQuit = true; app.quit(); }
+    return;
+  }
+  if (smoke && smokeMode === 'migration-refusal') { finishSmoke({ ok: false, error: 'The migration was expected to be deferred.', migration: { outcome: migration.outcome } }); return; }
+  if (!smoke && migration.outcome === 'migrated') {
+    await dialog.showMessageBox({ type: 'info', title: 'MediaWell', message: 'Your Archive Search library is now in MediaWell.',
+      detail: 'MediaWell copied your library, settings, research and Get started progress. The Archive Search folder was left unchanged as a backup. Prepare the runtime and download models again when MediaWell asks.' +
+        (migration.receipt?.credentialEnvelopes ? ' If Settings asks for a saved worker credential, enter it again.' : '') });
+  }
   runtime = new ArchiveRuntime({ resources, support, version: app.getVersion() });
   const trustedContents = new Set();
   const browserSession = session.fromPartition(`archive-search-${process.pid}`);
@@ -83,7 +144,7 @@ async function launch() {
   browserSession.setPermissionCheckHandler(() => false);
   browserSession.on('will-download', event => event.preventDefault());
   browserSession.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
-    const shellFiles = ['archive-bootstrap.html', 'archive-bootstrap.js', 'archive-bootstrap.css'].map(file => bootstrapURL(path.join(__dirname, file)));
+    const shellFiles = ['archive-bootstrap.html', 'archive-bootstrap.js', 'archive-bootstrap.css', 'mediawell-mark.png'].map(file => bootstrapURL(path.join(__dirname, file)));
     // Engine requests pass the runtime's gate: held during a project switch check,
     // counted while running, refused when they belong to an earlier project.
     if (exactOrigin(details.url, runtime.origin)) { runtime.gate.admit(details, callback); return; }
@@ -104,7 +165,7 @@ async function launch() {
     callback({ responseHeaders: headers });
   });
   window = new BrowserWindow({
-    title: 'Archive Search', width: 1440, height: 960, minWidth: 900, minHeight: 620,
+    title: 'MediaWell', width: 1440, height: 960, minWidth: 900, minHeight: 620,
     show: false, backgroundColor: '#f7f7f5',
     webPreferences: {
       preload: path.join(__dirname, 'archive-preload.cjs'), session: browserSession,
@@ -118,7 +179,8 @@ async function launch() {
   // Closing the library still quits the managed app when Settings is open.
   window.on('close', event => { if (!closing) { event.preventDefault(); app.quit(); } });
   sharedShell = await (await import('./mediawell-shell.mjs')).installMediaWellShell({
-    electron, mainWindow: window, runtime, support, hidden: smoke,
+    // Hidden tests never reach the macOS Keychain: saved keys report storage as unavailable.
+    electron: smoke ? { ...electron, safeStorage: SMOKE_CIPHER } : electron, mainWindow: window, runtime, support, hidden: smoke,
     validateMain: event => validateSender(event, window?.webContents, bootstrap, runtime.origin),
     teachingAssets: app.isPackaged ? path.join(process.resourcesPath, 'teaching-example') : path.join(__dirname, 'teaching-example'),
     // Nothing from the previous project stays on screen: its source windows close
@@ -183,7 +245,7 @@ async function launch() {
   await window.loadFile(bootstrapFile);
   if (!smoke) window.show();
   await runtime.initialise();
-  if (smoke) await runSmoke();
+  if (smoke) await runSmoke(migration);
   else if (runtime.state.status === 'installed') await runtime.start();
 }
 
@@ -206,7 +268,7 @@ async function chooseSources(kind, ...extra) {
 
 async function saveExport() {
   if (runtime.state.status !== 'ready') throw new Error('Start the archive engine before exporting.');
-  const selection = await dialog.showSaveDialog(window, { title: 'Export archive catalogue and transcripts', defaultPath: 'archive-search-export.json', filters: [{ name: 'JSON export', extensions: ['json'] }] });
+  const selection = await dialog.showSaveDialog(window, { title: 'Export library catalogue and transcripts', defaultPath: 'mediawell-export.json', filters: [{ name: 'JSON export', extensions: ['json'] }] });
   if (selection.canceled || !selection.filePath) return { saved: false };
   if (path.extname(selection.filePath).toLowerCase() !== '.json') throw new Error('Choose a JSON destination so that a recording cannot be overwritten.');
   let temporary;
@@ -244,10 +306,10 @@ async function saveExport() {
   }
 }
 
-async function runSmoke() {
+async function runSmoke(migration) {
   const { smokeArchiveWindow } = require('./archive-smoke.cjs');
   try {
-    const result = await smokeArchiveWindow({ window, runtime, mediaWindows, sharedShell, mode: process.env.ARCHIVE_SEARCH_SMOKE_MODE || 'bootstrap', packaged: app.isPackaged });
+    const result = await smokeArchiveWindow({ window, runtime, mediaWindows, sharedShell, mode: smokeMode, packaged: app.isPackaged, support: locations.support, migration });
     finishSmoke({ ok: true, ...result });
   } catch (error) {
     finishSmoke({ ok: false, error: error.message });

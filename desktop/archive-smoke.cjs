@@ -12,17 +12,25 @@ async function waitFor(check, timeout = 30_000) {
   throw new Error('The hidden desktop check timed out.');
 }
 
-async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, mode, packaged }) {
+const MODES = ['bootstrap', 'engine', 'recovery', 'journeys', 'restart', 'migration', 'migrated-engine', 'models'];
+
+async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, mode, packaged, support, migration }) {
   const stage = name => process.stdout.write(`ARCHIVE_SMOKE_STAGE ${name}\n`);
+  // Renderer errors (synthetic content only) explain a blank page in a failed check.
+  const consoleErrors = [];
+  window.webContents.on('console-message', details => { if (details.level === 'error' && consoleErrors.length < 6) consoleErrors.push(String(details.message).slice(0, 240)); });
   stage('bootstrap');
-  assert.ok(['bootstrap', 'engine', 'recovery'].includes(mode), 'Unknown hidden smoke mode.');
+  assert.ok(MODES.includes(mode), 'Unknown hidden smoke mode.');
+  const journeys = require('./mediawell-smoke-journeys.cjs');
+  const root = process.env.ARCHIVE_SEARCH_SMOKE_ROOT;
   assert.equal(window.isVisible(), false, 'The smoke window must stay hidden.');
   const prefs = window.webContents.getLastWebPreferences();
   assert.equal(prefs.contextIsolation, true, 'Renderer context isolation must be enabled.');
   assert.equal(prefs.sandbox, true, 'Renderer sandbox must be enabled.');
   assert.equal(prefs.nodeIntegration, false, 'Renderer Node integration must be disabled.');
   assert.equal(window.webContents.getBackgroundThrottling(), false, 'Hidden rendering must keep running.');
-  const result = await window.webContents.executeJavaScript(`(() => ({
+  const result = await window.webContents.executeJavaScript(`(async () => ({
+    mark: await (async () => { const img = document.querySelector('img.mark'); if (img && !img.complete) await new Promise(r => { img.onload = img.onerror = r; }); return img?.naturalWidth || 0; })(),
     title: document.title,
     node: typeof require,
     process: typeof process,
@@ -30,16 +38,24 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
     version: window.archiveDesktop.version,
     setupButton: !!document.getElementById('prepare-runtime'),
   }))()`);
+  assert.equal(result.title, 'MediaWell | Prepare this Mac');
+  assert.equal(result.mark, 64, 'The MediaWell mark renders on the setup page.');
   assert.equal(result.node, 'undefined');
   assert.equal(result.process, 'undefined');
   assert.equal(result.version, runtime.version);
-  assert.deepEqual(result.bridge, ['chooseSources', 'commandContext', 'frameCommand', 'onCommand', 'onShellChanged', 'openSettings', 'prepareRuntime', 'rebindCommand', 'retryRuntime', 'runtimeStatus', 'saveExport', 'shellState', 'version']);
+  assert.deepEqual(result.bridge, ['chooseSources', 'commandContext', 'frameCommand', 'onCommand', 'onShellChanged', 'openSettings', 'prepareRuntime', 'rebindCommand', 'retryRuntime', 'runtimeStatus', 'saveExport', 'saveResearch', 'shellState', 'teaching', 'version']);
   assert.equal(result.setupButton, true);
   if (mode === 'bootstrap') {
     assert.equal(runtime.state.status, 'needs-install', 'Bootstrap must use a complete bundle and a fresh runtime.');
     await waitFor(async () => window.webContents.executeJavaScript(`!document.getElementById('prepare-runtime').disabled`));
     assert.equal(runtime.children.size, 0, 'Setup cannot download or start processes before explicit action.');
-    return { mode, packaged, hidden: true, sandbox: true, bridge: true, runtime: runtime.state.status };
+    return { mode, packaged, hidden: true, sandbox: true, bridge: true, runtime: runtime.state.status, migration: migration?.outcome };
+  }
+  if (mode === 'migration') {
+    stage('migration');
+    const copied = await journeys.migration({ sharedShell, support, migration });
+    assert.equal(runtime.children.size, 0, 'A migration starts no runtime work.');
+    return { mode, packaged, hidden: true, migration: copied };
   }
   // The test deliberately presses the same explicit runtime-download button as a user.
   await waitFor(async () => window.webContents.executeJavaScript(`!document.getElementById('prepare-runtime').disabled`));
@@ -62,7 +78,11 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
   const wrongOrigin = await fetch(`${origin}/api/desktop/state`, { headers: { Authorization: `Bearer ${runtime.token}`, Origin: 'https://example.invalid' }, redirect: 'error' });
   assert.equal(wrongOrigin.status, 403, 'The engine must reject external request origins.');
   const rendered = await window.webContents.executeJavaScript(`({ text: document.body.innerText.length, node: typeof require, tokenInDOM: document.documentElement.outerHTML.includes(${JSON.stringify(runtime.token)}) })`);
-  assert.ok(rendered.text > 30, 'The real engine UI must render.');
+  if (!(rendered.text > 30)) {
+    await delay(5000);
+    const page = await window.webContents.executeJavaScript(`({ url: location.pathname, text: document.body.innerText.slice(0, 160), length: document.body.innerText.length })`);
+    assert.ok(page.length > 30, `The real engine UI must render (${JSON.stringify({ ...page, consoleErrors })}).`);
+  }
   assert.equal(rendered.node, 'undefined');
   assert.equal(rendered.tokenInDOM, false);
   if (process.env.ARCHIVE_SEARCH_SMOKE_SCREENSHOT) {
@@ -134,9 +154,14 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
     assert.equal(engineRecoveredSettings.settings.includeFrames, false);
     assert.equal(engineRecoveredSettings.keys['desktop-archive'], '⌘⌥M');
   }
+  let journey;
+  if (mode === 'journeys') { stage('journeys'); journey = await journeys.journeys({ window, runtime, sharedShell, support, root }); }
+  if (mode === 'restart') { stage('restart'); journey = await journeys.restart({ window, sharedShell, support }); }
+  if (mode === 'migrated-engine') { stage('migrated-engine'); journey = await journeys.migratedEngine({ runtime, support }); }
+  if (mode === 'models') { stage('models'); journey = await require('./mediawell-smoke-models.cjs').models({ window, runtime, sharedShell, support, root, stage }); }
   const childPids = [...runtime.children].map(child => child.pid).filter(Boolean);
   assert.equal(window.isVisible(), false);
-  return { mode, packaged, hidden: true, sandbox: true, bridge: true, runtime: runtime.state.status, authenticatedAPI: true, rejectsUnauthenticated: true, rejectsExternalOrigin: true, ...(mode === 'recovery' ? { rendererRecovery: true, durablePreferences: true, authenticatedMediaOpening: true } : {}), childPids };
+  return { mode, packaged, hidden: true, sandbox: true, bridge: true, runtime: runtime.state.status, authenticatedAPI: true, rejectsUnauthenticated: true, rejectsExternalOrigin: true, ...(mode === 'recovery' ? { rendererRecovery: true, durablePreferences: true, authenticatedMediaOpening: true } : {}), ...(journey ? { journey } : {}), migration: migration?.outcome, childPids };
 }
 
 module.exports = { smokeArchiveWindow };

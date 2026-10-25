@@ -1,0 +1,17 @@
+{
+  "source": "web/src/assets/mediawell-stacked-frames.svg",
+  "design": "docs/design/2026-10-22-mediawell-main-window/logo-options.html (option B, locked)",
+  "sourceSha256": "e6caa0643104dc9594097397fba10a1ec094992aabb8b0fa28a1b91c650e1156",
+  "renderer": "Electron 44.7.2 canvas",
+  "packer": "/usr/bin/iconutil",
+  "files": {
+    "icons/mediawell-16.png": "c3a144c670de270e71be5e55cc43701753487dd8b6bd9086b5c8d87c64032fb8",
+    "icons/mediawell-32.png": "795c3bf6603db68ad2fe8ffe155e26d8f3f489245fd3a52e41c3f8ec52862b73",
+    "icons/mediawell-64.png": "650dccc818255bb4830e13a499246795e696e4e10cb6132d373349056c9140f5",
+    "icons/mediawell-128.png": "6d7f2d37a3317e80fdf5866607c9bf8e34f8b739821c5d3ef52101286aa2180b",
+    "icons/mediawell-256.png": "272e59cc792c285cdd6421566ab4a0065e76b2e010d58d921224208ef673ab2b",
+    "icons/mediawell-512.png": "e2a1a43bd8dceee1e192957f9aa9c769f9ee8f3e7a7c04174cf1d72874455cd1",
+    "icons/mediawell-1024.png": "fb867dc2140917bbabbe1faad68e84fb4c2aedcd88bbb704e29bb46261bf2976",
+    "icon.icns": "0dc9ba8e93d9aa8bd74735445db53724ca2c08fa6478622cfc4e9e324734daad"
+  }
+}

@@ -6,8 +6,9 @@ from .storage import database
 from .desktop_config import DesktopError
 from .embedding_space import index_status
 from .research_types import IDENTIFIER
+from .catalogue_identity import MAX_SOURCES, digest, catalogue_rows, catalogue_fingerprint
+from .catalogue_identity import legacy_rows as _legacy_rows, scope_fingerprint as _scope_fingerprint  # noqa: F401 (existing names)
 
-MAX_SOURCES = 512
 MAX_CHUNKS = 4096
 MAX_SNAPSHOT_BYTES = 24 * 1024 * 1024
 SPAN_BYTES = 1800
@@ -15,10 +16,6 @@ SPAN_BYTES = 1800
 
 class ScopeLimit(DesktopError):
     pass
-
-
-def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 def file_identity(filename):
@@ -51,36 +48,6 @@ def _spans(text):
 
 class SnapshotChanged(DesktopError):
     pass
-
-
-def _legacy_rows(db, ids):
-    # Snapshots saved before scope identities were recorded fingerprinted the
-    # first 513 catalogue rows for whole-library asks. Keep them checkable.
-    if not ids:
-        return db.execute('SELECT * FROM recordings ORDER BY id LIMIT ?', (MAX_SOURCES + 1,)).fetchall()
-    return catalogue_rows(db, ids)
-
-
-def catalogue_rows(db, ids):
-    # Explicit identities only: no catalogue prefix can silently drop a source.
-    if not ids:
-        return []
-    return db.execute('SELECT * FROM recordings WHERE id IN (' + ','.join('?' for _ in ids) + ') ORDER BY id', list(ids)).fetchall()
-
-
-def catalogue_fingerprint(db, ids, rows=None):
-    rows = catalogue_rows(db, ids) if rows is None else rows
-    records = []
-    for row in rows:
-        passages = db.execute('SELECT id,start,end,text,frame FROM passages WHERE recording_id=? ORDER BY start,id', (row['id'],)).fetchall()
-        records.append([dict(row), [dict(p) for p in passages]])
-    return digest(records)
-
-
-def _scope_fingerprint(db, snapshot):
-    if 'scope_ids' in snapshot:
-        return catalogue_fingerprint(db, snapshot['scope_ids'])
-    return catalogue_fingerprint(db, None, _legacy_rows(db, snapshot['source_ids']))
 
 
 def _retrieved_rows(db, retrieved, index):

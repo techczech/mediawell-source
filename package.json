@@ -1,9 +1,9 @@
 {
-  "name": "archive-search-desktop",
-  "productName": "Archive Search",
-  "version": "0.2.0",
+  "name": "mediawell-desktop",
+  "productName": "MediaWell",
+  "version": "0.3.0-alpha.1",
   "private": true,
-  "description": "Private recording search with a managed local runtime",
+  "description": "Local research across audio, video and images with a managed local runtime",
   "author": "techczech Luke\u0161",
   "main": "desktop/archive-main.cjs",
   "scripts": {
@@ -14,7 +14,8 @@
     "desktop:package:dir": "npm run desktop:build-shell && electron-builder --config desktop/archive-builder.cjs --mac dir --arm64 --publish never",
     "desktop:package": "npm run desktop:build-shell && electron-builder --config desktop/archive-builder.cjs --mac zip dmg --arm64 --publish never",
     "desktop:build-shell": "node desktop/tools/build-mediawell-shell.mjs",
-    "desktop:test-shell": "node desktop/tools/test-mediawell-shell.cjs"
+    "desktop:test-shell": "node desktop/tools/test-mediawell-shell.cjs",
+    "desktop:icons": "electron desktop/tools/generate-mediawell-icons.cjs"
   },
   "devDependencies": {
     "electron": "44.7.2",

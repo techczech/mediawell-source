@@ -161,7 +161,7 @@ app.whenReady().then(async () => {
   await other.loadURL(runtime.origin);
   for (const call of ['state()', `change({action:'open'})`]) {
     const refused = await other.webContents.executeJavaScript(`window.archiveDesktop.teaching.${call}.then(() => 'accepted', e => e.message)`);
-    assert.match(refused, /available only in Archive Search/);
+    assert.match(refused, /available only in MediaWell/);
   }
   other.destroy();
   const malformed = await js(`window.archiveDesktop.teaching.change({action:'open',path:'/tmp'}).then(() => 'accepted', e => e.message)`);

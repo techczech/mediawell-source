@@ -1,32 +1,36 @@
 #!/usr/bin/env node
-import path from 'node:path';
 import os from 'node:os';
 import { runSettingsCli } from '@app-patterns/settings/node';
 import { openMediaWellSettings, settingsOptions } from './mediawell-settings.mjs';
 import { commandKinds, registry } from '../shared/mediawell-shell.mjs';
+import { cliSupport } from './mediawell-migration.mjs';
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const version = require('../package.json').version;
-const support = process.env.MEDIAWELL_SUPPORT || path.join(os.homedir(), 'Library/Application Support/Archive Search');
 const [area, ...args] = process.argv.slice(2);
+// The app's own folder (or an explicit absolute MEDIAWELL_SUPPORT); never Archive Search's.
+// Resolved only by commands that use it, so help and discovery read no app data.
+const supportFolder = () => cliSupport(process.env, os.homedir());
 try {
-  if (!path.isAbsolute(support)) throw new Error('MEDIAWELL_SUPPORT must be an absolute app support path.');
   if (area === '--help' || area === 'help' || area === 'content' && (!args.length || args.includes('--help'))) {
     process.stdout.write('MediaWell headless content (requires the running app):\n  content search|ask --query TEXT [--source ID] [--agent NAME] --json\n  content summarise-source --source ID [--instructions TEXT] --json\n  content summarise-selected --source ID --source ID --json\n  content results|result ID|evidence RESULT_ID EVIDENCE_ID --json\n  content cancel|resume|export RESULT_ID [--agent NAME] --json\nExports create research-exports/RESULT_ID.md in application support (research-exports/example/ for the teaching example); existing files are refused.\nLibrary and processing (same operations as the app window; every verb accepts --agent NAME and --json):\n  content library [--media-kind audio|video|image]\n  content coverage [--mode text|frame|combined] [--media-kind KIND] [--source ID]\n  content source ID | content passages ID   (catalogue metadata only; no media playback)\n  content import-preview --path ABSOLUTE_PATH [--path ...]   (up to 32 files, folders or ZIPs; review only)\n  content import-confirm CONFIRMATION_ID | content import-cancel CONFIRMATION_ID\n    Adding to the library needs the confirmation from that preview, in the same running library.\n  content process start|pause|resume|reindex | content processing-state\n  content model-download embedding|transcription|generation --accept-licence LICENCE | content model-cancel MODEL_ID\nGet started and the synthetic teaching example:\n  content teaching state|open|remove|hide|show | content teaching tried import|models|process|retrieve|research|commands\nContent access uses an owner-only socket the running app opens in application support; the app keeps working without it if that cannot start safely.\nSettings: settings list|get|set|reset|changes|export|import|undo-import|rebind|reset-shortcut.\nDiscovery: commands.\n');
   } else if (area === 'content') {
     const { requestContent } = await import('./mediawell-content.mjs');
     const { parseContentArgs } = await import('./mediawell-content-cli.mjs');
-    const result = await requestContent(support, parseContentArgs(args));
+    const result = await requestContent(await supportFolder(), parseContentArgs(args));
     process.stdout.write(JSON.stringify(result) + '\n');
   } else if (area === 'commands') {
     process.stdout.write(JSON.stringify(registry.defs.map(d => ({ id: d.id, label: d.label, ...commandKinds[d.id] }))) + '\n');
   } else if (area === 'settings') {
+    const support = await supportFolder();
     const migration = await openMediaWellSettings({ support, version, watch: false });
     await migration.close();
     process.exitCode = await runSettingsCli(args, { ...settingsOptions(support, version), version, appName: 'MediaWell' }, { stdout: text => process.stdout.write(text), stderr: text => process.stderr.write(text) });
   } else { throw new Error('Use mediawell settings list|get|set|reset|changes|export|import|undo-import|rebind|reset-shortcut, or mediawell commands.'); }
 } catch (error) {
-  process.stderr.write(error?.code === 'MEDIAWELL_CONTENT_UNAVAILABLE'
+  process.stderr.write(error?.code === 'MEDIAWELL_MIGRATION_PENDING' ? error.message + '\n'
+    : /^MEDIAWELL_SUPPORT must/.test(error?.message) ? error.message + '\n'
+    : error?.code === 'MEDIAWELL_CONTENT_UNAVAILABLE'
     ? 'MediaWell content access is unavailable. Start MediaWell; if it is running, its private content endpoint could not start safely and the app reports content access as unavailable.\n'
     : error?.code === 'MEDIAWELL_CONTENT_REFUSED' ? 'MediaWell refused this command: ' + error.message + '\n'
     : error?.code === 'MEDIAWELL_CONTENT_TIMEOUT' ? 'MediaWell did not answer in time. ' + error.message + '\n'

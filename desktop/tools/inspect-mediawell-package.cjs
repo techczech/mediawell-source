@@ -1,0 +1,134 @@
+'use strict';
+// Inspects a real packaged MediaWell.app and its ZIP/DMG: bundle identity, version and
+// icon, the ASAR file list against the builder allowlist, staged engine/runtime bytes,
+// notices, the synthetic seed, forbidden content and the ad-hoc code signature. Writes a
+// JSON report (no private data exists in the package to report).
+//   node desktop/tools/inspect-mediawell-package.cjs /absolute/path/MediaWell.app
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { createHash } = require('node:crypto');
+const { execFileSync } = require('node:child_process');
+const asar = require('@electron/asar');
+
+const ROOT = path.resolve(__dirname, '../..');
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+const fileSha = async file => sha(await fs.readFile(file));
+const FORBIDDEN = /(?:^|\/)(?:\.data|\.venv|node_modules\/\.cache|__pycache__|\.git|\.env(?:\..*)?|credentials?|models--[^/]+|keys)(?:\/|$)|\.(?:sqlite3?|pyc|key|safetensors|gguf)$/i;
+const MACHO = bytes => bytes.length > 4 && bytes.readUInt32LE(0) === 0xfeedfacf;
+
+async function walk(root, relative = '') {
+  const files = [];
+  for (const entry of await fs.readdir(path.join(root, relative), { withFileTypes: true })) {
+    const rel = path.join(relative, entry.name);
+    if (entry.isSymbolicLink()) {
+      const real = await fs.realpath(path.join(root, rel));
+      files.push({ rel, link: true, escapes: !real.startsWith(root + path.sep) });
+    } else if (entry.isDirectory()) files.push(...await walk(root, rel));
+    else files.push({ rel });
+  }
+  return files;
+}
+
+async function inspect(bundle) {
+  const report = { bundle: path.basename(bundle), checks: {} };
+  const check = (name, ok, detail) => { report.checks[name] = { ok: !!ok, ...(detail === undefined ? {} : { detail }) }; if (!ok) report.failed = true; };
+  const pkg = require(path.join(ROOT, 'package.json'));
+  const plist = JSON.parse(execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path.join(bundle, 'Contents/Info.plist')], { encoding: 'utf8' }));
+  report.info = Object.fromEntries(['CFBundleIdentifier', 'CFBundleName', 'CFBundleDisplayName', 'CFBundleExecutable', 'CFBundleShortVersionString', 'CFBundleVersion', 'CFBundleIconFile', 'LSMinimumSystemVersion', 'NSHumanReadableCopyright'].map(k => [k, plist[k]]));
+  check('identity', plist.CFBundleIdentifier === 'uk.org.mediawell.desktop' && plist.CFBundleName === 'MediaWell' && plist.CFBundleDisplayName === 'MediaWell' && plist.CFBundleExecutable === 'MediaWell');
+  check('version', plist.CFBundleShortVersionString === pkg.version && plist.CFBundleVersion === pkg.version, pkg.version);
+  const resources = path.join(bundle, 'Contents/Resources');
+  const icon = await fileSha(path.join(resources, plist.CFBundleIconFile));
+  const provenance = JSON.parse(await fs.readFile(path.join(ROOT, 'desktop/packaging/provenance-mediawell-icon.json'), 'utf8'));
+  check('icon', icon === provenance.files['icon.icns'], icon);
+  // ASAR: exactly the builder allowlist (with framework package contents) and no extras.
+  const archive = path.join(resources, 'app.asar');
+  const listed = asar.listPackage(archive).map(p => p.replace(/^\//, ''));
+  const files = listed.filter(p => { try { return !asar.statFile(archive, p).files; } catch { return false; } });
+  const config = require(path.join(ROOT, 'desktop/archive-builder.cjs'));
+  const explicit = config.files.filter(f => !f.includes('*'));
+  const missing = explicit.filter(f => !files.includes(f));
+  const extra = files.filter(f => !explicit.includes(f) && !/^node_modules\/@app-patterns\/(?:commands|settings|settings-electron|settings-react)\//.test(f));
+  check('asar-allowlist', !missing.length && !extra.length, { files: files.length, missing, extra });
+  const asarDigests = {};
+  for (const f of explicit) {
+    const inside = asar.extractFile(archive, f);
+    asarDigests[f] = sha(inside);
+    if (f !== 'package.json' && sha(await fs.readFile(path.join(ROOT, f))) !== asarDigests[f]) check(`asar-source:${f}`, false);
+  }
+  const packaged = JSON.parse(asar.extractFile(archive, 'package.json'));
+  check('asar-package-version', packaged.version === pkg.version && packaged.productName === 'MediaWell');
+  // Framework files equal the verified installed release contents.
+  const framework = files.filter(f => f.startsWith('node_modules/@app-patterns/'));
+  // electron-builder rewrites dependency package.json files; their identity must still match.
+  let frameworkMismatch = 0, manifestsRewritten = 0;
+  for (const f of framework) {
+    const inside = asar.extractFile(archive, f), source = await fs.readFile(path.join(ROOT, f));
+    if (sha(inside) === sha(source)) continue;
+    if (f.endsWith('/package.json')) {
+      const [a, b] = [JSON.parse(inside), JSON.parse(source)];
+      if (a.name === b.name && a.version === b.version && JSON.stringify(a.exports) === JSON.stringify(b.exports)) { manifestsRewritten++; continue; }
+    }
+    frameworkMismatch++;
+  }
+  check('framework-files', framework.length > 0 && !frameworkMismatch, { files: framework.length, mismatched: frameworkMismatch, manifestsRewrittenByBuilder: manifestsRewritten });
+  // Resources: staged engine and runtime byte for byte, seed and notices, nothing private.
+  const tree = await walk(resources);
+  const bad = [];
+  for (const f of tree) if (FORBIDDEN.test(f.rel) || f.escapes || (f.rel.endsWith('.pem') && (await fs.readFile(path.join(resources, f.rel), 'utf8')).includes('PRIVATE KEY'))) bad.push(f);
+  check('no-private-content', !bad.length, bad.slice(0, 10).map(f => f.rel));
+  // Mach-O files are re-signed ad hoc by the builder (covered by the deep signature check);
+  // every other engine and runtime file is the staged file byte for byte.
+  let differing = 0, compared = 0, resigned = 0;
+  const differ = [];
+  for (const part of ['engine', 'runtime']) {
+    for (const f of tree.filter(f => f.rel.startsWith(part + '/') && !f.link)) {
+      compared++;
+      const inside = await fs.readFile(path.join(resources, f.rel));
+      const staged = await fs.readFile(path.join(ROOT, 'desktop/resources', f.rel)).catch(() => null);
+      if (staged && sha(inside) === sha(staged)) continue;
+      if (staged && MACHO(inside) && MACHO(staged)) { resigned++; continue; }
+      differing++; differ.push(f.rel);
+    }
+  }
+  check('staged-resources', compared > 0 && !differing, { compared, differing, machoResignedByBuilder: resigned, differ: differ.slice(0, 10) });
+  const release = JSON.parse(await fs.readFile(path.join(resources, 'engine/release-mediawell.json'), 'utf8'));
+  check('engine-release', release.product === 'MediaWell' && release.version === pkg.version && release.contains_private_data === false, release);
+  const manifest = JSON.parse(await fs.readFile(path.join(resources, 'runtime/manifest-runtime.json'), 'utf8'));
+  report.runtime = { python: manifest.python_version, build: manifest.python_build, python_archive_sha256: manifest.python_archive_sha256, uv: manifest.uv_version, ffmpeg: manifest.ffmpeg_version, ffmpeg_source_sha256: manifest.ffmpeg_source_sha256, files: Object.keys(manifest.files).length };
+  check('runtime-pins', manifest.python_version === '3.12.12' && /^uv 0\.9\.5/.test(manifest.uv_version) && manifest.ffmpeg_version === '8.0.1');
+  const seed = (await fs.readdir(path.join(resources, 'teaching-example'))).sort();
+  check('synthetic-seed-only', JSON.stringify(seed) === JSON.stringify(['README.md', 'manifest-teaching-example.json', 'synthetic-harbour-briefing.m4a', 'synthetic-harbour-map.png', 'synthetic-lighthouse-walkthrough.mp4']), seed);
+  const notices = (await fs.readdir(path.join(resources, 'runtime/notices'))).sort();
+  const licences = (await fs.readdir(path.join(resources, 'archive-licences'))).sort();
+  check('notices', ['ffmpeg-COPYING.LGPLv2.1', 'ffmpeg-LICENSE.md', 'python-LICENSE.txt', 'uv-LICENSE-MIT', 'uv-LICENSE-APACHE'].every(n => notices.includes(n)) && ['electron-LICENSE', 'electron-LICENSES.chromium.html', 'notice-archive-desktop.md', 'manifest-mediawell-app-patterns.json'].every(n => licences.includes(n)), { notices, licences });
+  const appUpdate = await fs.readFile(path.join(resources, 'app-update.yml'), 'utf8').catch(() => null);
+  report.updateFeedFile = appUpdate === null ? 'absent' : 'present (electron-builder metadata; no updater code reads it)';
+  report.defaultAppAsar = await fs.stat(path.join(resources, 'default_app.asar')).then(() => 'present', () => 'absent');
+  try { execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', bundle], { stdio: 'pipe' }); check('codesign-verify', true); }
+  catch (error) { check('codesign-verify', false, String(error.stderr).slice(0, 300)); }
+  const details = execFileSync('/bin/sh', ['-c', 'codesign -dv "$1" 2>&1', 'sh', bundle], { encoding: 'utf8' });
+  report.signature = details.split('\n').filter(l => /^(Identifier|Format|Signature|TeamIdentifier|CodeDirectory)/.test(l));
+  check('ad-hoc-not-developer-id', /Signature=adhoc/.test(details) && /TeamIdentifier=not set/.test(details));
+  report.gatekeeper = execFileSync('/bin/sh', ['-c', 'spctl -a -vv -t exec "$1" 2>&1 || true', 'sh', bundle], { encoding: 'utf8' }).trim().split('\n').slice(0, 2);
+  const release_dir = path.dirname(path.dirname(bundle));
+  report.artefacts = {};
+  for (const name of (await fs.readdir(release_dir)).filter(n => /^MediaWell-.*\.(?:zip|dmg)$/.test(n))) {
+    const stat = await fs.stat(path.join(release_dir, name));
+    report.artefacts[name] = { bytes: stat.size, sha256: await fileSha(path.join(release_dir, name)) };
+  }
+  report.asarSha256 = await fileSha(archive);
+  report.asarDigests = asarDigests;
+  return report;
+}
+
+(async () => {
+  const bundle = process.argv[2];
+  if (!bundle || !path.isAbsolute(bundle) || !bundle.endsWith('.app')) throw new Error('Give the absolute path of MediaWell.app.');
+  const report = await inspect(bundle);
+  const out = path.join(ROOT, '.build/preview-delivery/logs', 'inspect-package.json');
+  await fs.mkdir(path.dirname(out), { recursive: true });
+  await fs.writeFile(out, JSON.stringify(report, null, 2) + '\n');
+  process.stdout.write(JSON.stringify({ ok: !report.failed, checks: Object.fromEntries(Object.entries(report.checks).map(([k, v]) => [k, v.ok])), report: path.relative(ROOT, out) }) + '\n');
+  if (report.failed) process.exitCode = 1;
+})().catch(error => { process.stderr.write(error.message + '\n'); process.exitCode = 1; });

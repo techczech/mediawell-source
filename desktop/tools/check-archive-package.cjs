@@ -81,7 +81,12 @@ async function beforePack(context) {
   const files = await inspectTree(resources);
   await inspectTree(path.join(root, 'desktop/dist'));
   for (const file of ['settings.html', 'mediawell-settings-preload.cjs', 'mediawell-settings-window.js', 'mediawell-settings-window.css']) await fs.access(path.join(root, 'desktop/dist', file));
-  for (const file of ['runtime/python/bin/python3', 'runtime/bin/uv', 'runtime/bin/ffmpeg', 'runtime/bin/ffprobe', 'engine/rag_worker/api.py', 'engine/web/dist/index.html', 'engine/requirements-desktop.txt']) await fs.access(path.join(resources, file));
+  for (const file of ['runtime/python/bin/python3', 'runtime/bin/uv', 'runtime/bin/ffmpeg', 'runtime/bin/ffprobe', 'runtime/manifest-runtime.json', 'engine/rag_worker/api.py', 'engine/rag_worker/desktop_relocation.py', 'engine/rag_worker/catalogue_identity.py', 'engine/web/dist/index.html', 'engine/requirements-desktop.txt']) await fs.access(path.join(resources, file));
+  // The staged engine must belong to this release, and the icon to the locked design.
+  const pkg = require(path.join(root, 'package.json'));
+  const release = JSON.parse(await fs.readFile(path.join(resources, 'engine/release-mediawell.json'), 'utf8'));
+  if (release.product !== pkg.productName || release.version !== pkg.version || release.contains_private_data !== false) throw new Error('Stage the engine for this release before packaging.');
+  if (!(await fs.readFile(path.join(root, 'desktop/packaging/icon.icns'))).subarray(0, 4).equals(Buffer.from('icns'))) throw new Error('Generate the MediaWell icon before packaging.');
   const runtimeFiles = files.filter(file => file.startsWith(`runtime${path.sep}`));
   if (!runtimeFiles.some(file => /licen[cs]e|copying/i.test(file))) throw new Error('Bundle the runtime licences before packaging.');
   for (const file of ['notice-archive-desktop.md', 'electron-LICENSE', 'electron-LICENSES.chromium.html', 'report-archive-dependencies.json']) await fs.access(path.join(root, 'desktop/packaging', file));

@@ -133,7 +133,7 @@ class ArchiveRuntime extends EventEmitter {
   async initialise() {
     // MLX publishes macOS 14/15/26 alternatives; uv chooses the host-compatible wheel.
     if (process.platform !== 'darwin' || process.arch !== 'arm64' || Number(os.release().split('.')[0]) < 23) {
-      this.update('error', 'unsupported', 'This runtime requires Apple Silicon and macOS 14 or later.', 'Update macOS before preparing Archive Search. No packages were downloaded.');
+      this.update('error', 'unsupported', 'This runtime requires Apple Silicon and macOS 14 or later.', 'Update macOS before preparing MediaWell. No packages were downloaded.');
       return this.status();
     }
     try {
@@ -165,7 +165,7 @@ class ArchiveRuntime extends EventEmitter {
         this.update('needs-install', 'setup', 'Download the verified runtime packages to prepare this Mac.');
       }
     } catch {
-      this.update('error', 'resources', 'The bundled runtime is incomplete.', 'Re-download Archive Search and try again.');
+      this.update('error', 'resources', 'The bundled runtime is incomplete.', 'Re-download MediaWell and try again.');
     }
     return this.status();
   }
@@ -190,7 +190,7 @@ class ArchiveRuntime extends EventEmitter {
   }
 
   launch(executable, args, extraEnv = {}) {
-    if (this.closed) throw new Error('Archive Search is closing.');
+    if (this.closed) throw new Error('MediaWell is closing.');
     const child = this.spawnProcess(executable, args, {
       cwd: this.engineRoot, env: { ...this.environmentVariables(), ...extraEnv },
       shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
@@ -326,9 +326,12 @@ class ArchiveRuntime extends EventEmitter {
     return this.operation;
   }
 
+  // Signals the owned process group. ESRCH: the group is gone. EPERM: macOS refuses the
+  // group signal (seen after a real model run once only exited members remain); the
+  // shutdown must still finish, so neither case throws. Other errors still do.
   signalGroup(child, signal) {
-    if (!child.pid) return;
-    try { process.kill(-child.pid, signal); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    if (!child.pid) return true;
+    try { process.kill(-child.pid, signal); return true; } catch (error) { if (error.code !== 'ESRCH' && error.code !== 'EPERM') throw error; return false; }
   }
 
   async terminate(child, grace = 2000) {

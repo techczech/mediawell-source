@@ -10,17 +10,34 @@ const config = require('../archive-builder.cjs');
 const manifest = require('../../package.json');
 
 test('desktop identity, Apple Silicon target and packaging inputs are explicit', () => {
-  assert.equal(manifest.version, '0.2.0');
-  assert.equal(config.appId, 'uk.org.archive-search.desktop');
-  assert.equal(config.productName, 'Archive Search');
+  assert.equal(manifest.version, '0.3.0-alpha.1');
+  assert.equal(manifest.productName, 'MediaWell');
+  const lock = require('../../package-lock.json');
+  assert.deepEqual([lock.name, lock.version, lock.packages[''].name, lock.packages[''].version], [manifest.name, manifest.version, manifest.name, manifest.version]);
+  assert.equal(config.appId, 'uk.org.mediawell.desktop');
+  assert.equal(config.productName, 'MediaWell');
+  assert.equal(config.artifactName, 'MediaWell-${version}-${arch}.${ext}');
+  assert.equal(config.mac.icon, 'desktop/packaging/icon.icns');
+  assert.ok(config.extraResources.find(r => r.to === 'engine').filter.includes('release-mediawell.json'));
   assert.equal(config.mac.identity, '-');
   assert.equal(config.mac.notarize, false);
   assert.equal(config.mac.minimumSystemVersion, '14.0');
   assert.ok(config.mac.target.every(target => target.arch.join() === 'arm64'));
-  const shellFiles = ['shared/mediawell-shell.mjs', 'desktop/mediawell-cli.mjs', 'desktop/mediawell-credentials.mjs', 'desktop/mediawell-settings.mjs', 'desktop/mediawell-settings-broker.mjs', 'desktop/mediawell-shell.mjs', 'desktop/mediawell-content.mjs', 'desktop/mediawell-content-cli.mjs', 'desktop/mediawell-research.cjs', 'desktop/mediawell-teaching.mjs', 'desktop/mediawell-teaching-files.mjs', 'desktop/dist/settings.html', 'desktop/dist/mediawell-settings-preload.cjs', 'desktop/dist/mediawell-settings-window.js', 'desktop/dist/mediawell-settings-window.css'];
+  const shellFiles = ['shared/mediawell-shell.mjs', 'desktop/mediawell-cli.mjs', 'desktop/mediawell-credentials.mjs', 'desktop/mediawell-settings.mjs', 'desktop/mediawell-settings-broker.mjs', 'desktop/mediawell-shell.mjs', 'desktop/mediawell-content.mjs', 'desktop/mediawell-content-cli.mjs', 'desktop/mediawell-research.cjs', 'desktop/mediawell-teaching.mjs', 'desktop/mediawell-teaching-files.mjs', 'desktop/mediawell-migration.mjs', 'desktop/mediawell-migration-files.mjs', 'desktop/mediawell-mark.png', 'desktop/mediawell-smoke-journeys.cjs', 'desktop/mediawell-smoke-models.cjs', 'desktop/dist/settings.html', 'desktop/dist/mediawell-settings-preload.cjs', 'desktop/dist/mediawell-settings-window.js', 'desktop/dist/mediawell-settings-window.css'];
   assert.ok(config.files.every(file => file === 'package.json' || file === 'node_modules/@app-patterns/{commands,settings,settings-electron,settings-react}/**/*' || shellFiles.includes(file) || /^desktop\/archive-[^/]+\.(?:cjs|js|html|css)$/.test(file)));
   for (const file of shellFiles) assert.ok(config.files.includes(file), 'Missing shared shell input: ' + file);
   assert.ok(config.extraResources.every(resource => resource.from.startsWith('desktop/') || resource.from === 'vendor/app-patterns/manifest-mediawell-app-patterns.json'));
+});
+
+test('the application icon is the recorded rendering of locked logo B', async () => {
+  const { createHash } = require('node:crypto');
+  const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+  const root = path.resolve(__dirname, '../..');
+  const provenance = JSON.parse(await fs.readFile(path.join(root, 'desktop/packaging/provenance-mediawell-icon.json'), 'utf8'));
+  assert.equal(sha(await fs.readFile(path.join(root, provenance.source))), provenance.sourceSha256);
+  for (const [file, digest] of Object.entries(provenance.files)) assert.equal(sha(await fs.readFile(path.join(root, 'desktop/packaging', file))), digest, file);
+  assert.equal(sha(await fs.readFile(path.join(root, 'desktop/mediawell-mark.png'))), provenance.files['icons/mediawell-64.png']);
+  assert.deepEqual([...(await fs.readFile(path.join(root, 'desktop/packaging/icon.icns'))).subarray(0, 4)], [...Buffer.from('icns')]);
 });
 
 test('teaching example resource ships exactly its manifest-listed synthetic seed', async () => {

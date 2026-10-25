@@ -198,3 +198,20 @@ test('a starting engine keeps its data root: useProject and switchProject refuse
   runtime.useProject({ data: path.join(root, 'elsewhere'), importRoot: null });
   assert.equal(runtime.project.data, path.join(root, 'elsewhere'));
 });
+
+test('shutdown finishes when macOS refuses the engine process-group signal', async t => {
+  const { runtime } = await fixture(t);
+  const kill = process.kill;
+  const signalled = [];
+  // The owned group refuses signals (EPERM), as observed after a real local-model run.
+  process.kill = (pid, signal) => { signalled.push([pid, signal]); if (pid === -4242) { const error = new Error('Operation not permitted'); error.code = 'EPERM'; throw error; } return kill.call(process, pid, signal); };
+  t.after(() => { process.kill = kill; });
+  const child = new EventEmitter();
+  child.pid = 4242; child.exitCode = null; child.signalCode = null;
+  runtime.children.add(child);
+  runtime.engine = child;
+  setTimeout(() => { child.exitCode = 0; child.emit('exit', 0); }, 20);
+  await runtime.close();
+  assert.equal(runtime.children.size, 0);
+  assert.deepEqual(signalled.filter(([pid]) => pid === -4242).map(([, signal]) => signal), ['SIGTERM', 'SIGKILL']);
+});

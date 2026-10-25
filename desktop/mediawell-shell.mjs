@@ -168,11 +168,13 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     if (input.type === 'keyDown' && !mainWindow.webContents.getURL().startsWith('http') && registry.commandForChord(registry.bindingsOf(store.view().keys), nativeChord(input)) === 'settings') { event.preventDefault(); host.openSettingsWindow(); }
   });
   return { store, host, broker, slots, snapshot, sendCommand, teaching, leased, contentAccess: () => ({ ...contentAccess }),
-    close: async () => {
+    close: async (step = () => {}) => {
       host.settingsWindow()?.destroy(); host.dispose();
       for (const channel of handles) ipcMain.removeHandler(channel);
       ipcMain.removeListener('mediawell:settings-key', settingsKey);
-      await contentBroker?.close(); await broker.close(); await store.close();
+      await contentBroker?.close(); step('content-closed');
+      await broker.close(); step('broker-closed');
+      await store.close();
     },
   };
 }

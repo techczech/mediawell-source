@@ -24,7 +24,7 @@ async function refresh() {
     if (typeof state.progress === 'number') { progress.max = 1; progress.value = state.progress; }
     else progress.removeAttribute('value');
   } catch {
-    errorText.textContent = 'The desktop connection was interrupted. Close and reopen Archive Search.';
+    errorText.textContent = 'The desktop connection was interrupted. Close and reopen MediaWell.';
     errorText.hidden = false;
   }
 }
@@ -34,7 +34,7 @@ async function act(action) {
   prepare.disabled = true;
   retry.disabled = true;
   try { await action(); }
-  catch { errorText.textContent = 'Setup could not start. Close and reopen Archive Search, then retry.'; errorText.hidden = false; }
+  catch { errorText.textContent = 'Setup could not start. Close and reopen MediaWell, then retry.'; errorText.hidden = false; }
   finally { busy = false; await refresh(); }
 }
 prepare.addEventListener('click', () => act(() => desktop.prepareRuntime()));
