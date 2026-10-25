@@ -30,10 +30,10 @@ const calls: {
 const settings={ settings: {},keys: {},changes: [] } as unknown as SettingsState;
 const listeners=new Set<(s: SettingsState) => void>();
 let research: ResearchResult|null=null;
-let empty=false,failLibrary=false,staleEvidence=false,progressReads=0,sourceFailure=false;
+let empty=false,failLibrary=false,staleEvidence=false,progressReads=0,sourceFailure=false,slowCoverage=false,coverageReads=0;
 let example: TeachingState={ revision: 0,example: 'absent',project: 'library',hidden: false,tried: [] };
 let releaseStart: (() => void)|null=null;
-let holdStart=false;
+let holdStart=false,teachingFailing=false;
 const native: string[]=[];
 window.archiveDesktop={
   version: 'synthetic-renderer',shellState: async () => settings as SettingsState&{
@@ -54,6 +54,11 @@ window.fetch=(async (input,options) => {
   const respond=(value: unknown,status=200) => new Response(JSON.stringify(value),{ status,headers: { 'Content-Type': 'application/json' } });
   if(path==='recordings')
     return failLibrary? respond({ detail: 'Synthetic library unavailable' },503):respond(empty? []:rows);
+  if(path.startsWith('status?')) {
+    coverageReads++;
+    if(slowCoverage)
+      await new Promise(resolve => setTimeout(resolve,400));
+  }
   if(path==='status'||path.startsWith('status?'))
     return respond({ recordings: empty? 0:6,indexed: 3,coverage,errors: 1,duration: 24,indexed_duration: 16,passages: 5,visual_passages: 3,silent_recordings: 1,progress: { state: 'paused' } });
   if(path==='desktop/state')
@@ -103,13 +108,23 @@ Object.assign(window,{
   mediaWellFixture: {
     calls,native,settings,rows,
     setButtonPreference: (visible: boolean) => { settings.settings.getStartedVisible = visible; listeners.forEach(listener => listener({ ...settings })); },
-    update: (change: Record<string,boolean>) => { empty=change.empty??empty; failLibrary=change.failLibrary??failLibrary; staleEvidence=change.staleEvidence??staleEvidence; sourceFailure=change.sourceFailure??sourceFailure; holdStart=change.holdStart??holdStart; },
+    coverageReads: () => coverageReads,
+    update: (change: Record<string,boolean>) => { slowCoverage=change.slowCoverage??slowCoverage; empty=change.empty??empty; failLibrary=change.failLibrary??failLibrary; staleEvidence=change.staleEvidence??staleEvidence; sourceFailure=change.sourceFailure??sourceFailure; holdStart=change.holdStart??holdStart; },
     release: () => { releaseStart?.(); holdStart=false; },
     finish: () => { research!.state='complete'; research!.coverage.judged_chunks=3; research!.claims=[{ text: 'Synthetic provisional finding covering the declared evidence.',evidence_ids: ['fixture-evidence'],confidence: 'medium',uncertainty: 'Synthetic fixture only.' }]; research!.evidence=[{ id: 'fixture-evidence',source_id: 'video',passage_id: 'video-1',title: rows[1].title,media_kind: 'video',start: 4,end: 8 }]; },
     progressReads: () => progressReads,
-    installTeaching: () => {
+    // Like the native adapter, visibility changes write the shared getStartedVisible
+    // setting and the shell snapshot reports it; `failing` rejects later changes.
+    installTeaching: (mode: 'working'|'failing-state'='working') => {
+      const visible=(next: boolean) => { settings.settings.getStartedVisible=next; listeners.forEach(listener => listener({ ...settings })); };
       window.archiveDesktop!.teaching={
-        state: async () => example,change: async (request) => {
+        state: async () => {
+          if(mode==='failing-state')
+            throw new Error('Get started records are unavailable.');
+          return example;
+        },change: async (request) => {
+          if(teachingFailing)
+            throw new Error('Synthetic transient native failure.');
           example={ ...example,revision: example.revision+1 };
           if(request.action==='open') {
             example.example='open';
@@ -118,18 +133,20 @@ Object.assign(window,{
           if(request.action==='remove') {
             example.example='removed';
             example.project='library';
-            example.hidden=true;
+            visible(false);
           }
           if(request.action==='hide')
-            example.hidden=true;
+            visible(false);
           if(request.action==='show')
-            example.hidden=false;
+            visible(true);
           if(request.action==='tried')
             example.tried=[...new Set([...example.tried,request.chapter])];
+          example.hidden=settings.settings.getStartedVisible===false;
           return { ...example };
         }
       };
       listeners.forEach(listener => listener({ ...settings }));
     },
+    failTeaching: (value: boolean) => { teachingFailing=value; },
   }
 });

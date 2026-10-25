@@ -44,7 +44,8 @@ function cli(...args) {
     let out = '', err = '';
     child.stdout.on('data', c => { out += c; }); child.stderr.on('data', c => { err += c; });
     child.once('error', reject);
-    child.once('exit', code => resolve({ code, out, err, json: code === 0 ? JSON.parse(out) : null }));
+    // Settings verbs print history lines rather than JSON.
+    child.once('exit', code => { let json = null; try { json = code === 0 ? JSON.parse(out) : null; } catch {} resolve({ code, out, err, json }); });
   });
 }
 const ok = async (...args) => { const result = await cli(...args); assert.equal(result.code, 0, args.join(' ') + ': ' + result.err); return result.json; };
@@ -91,7 +92,7 @@ async function launchApp() {
 }
 async function closeApp() {
   const pid = runtime.engine?.pid;
-  await shell.close(); await runtime.close();
+  step('closing shell'); await shell.close(); step('closing runtime'); await runtime.close(); step('closed');
   assert.ok(pid && !alive(pid), 'engine process ended');
   assert.throws(() => process.kill(-pid, 0), { code: 'ESRCH' }, 'no engine descendants remain');
   await assert.rejects(fs.lstat(path.join(support, 'cli/socket')), { code: 'ENOENT' });
@@ -121,10 +122,13 @@ app.whenReady().then(async () => {
   const browserSession = session.fromPartition('mediawell-teaching-hidden');
   const trusted = new Set();
   const shellFiles = ['archive-bootstrap.html', 'archive-bootstrap.js', 'archive-bootstrap.css'].map(file => bootstrapURL(path.join(root, 'desktop', file)));
+  // The same admission as the app's main process: the runtime's engine gate.
   browserSession.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
-    if (runtime?.suspended && exactOrigin(details.url, runtime.origin)) { callback({ cancel: true }); return; }
-    callback({ cancel: !exactOrigin(details.url, runtime?.origin) && !shellFiles.includes(details.url) && !details.url.startsWith('devtools://') });
+    if (runtime && exactOrigin(details.url, runtime.origin)) { runtime.gate.admit(details, callback); return; }
+    callback({ cancel: !shellFiles.includes(details.url) && !details.url.startsWith('devtools://') });
   });
+  browserSession.webRequest.onCompleted({ urls: ['<all_urls>'] }, details => runtime?.gate.finished(details));
+  browserSession.webRequest.onErrorOccurred({ urls: ['<all_urls>'] }, details => runtime?.gate.finished(details));
   browserSession.webRequest.onBeforeSendHeaders({ urls: ['<all_urls>'] }, (details, callback) => callback({ requestHeaders: requestHeaders(details, runtime?.origin, runtime?.token, trusted) }));
   const preferences = { preload: path.join(root, 'desktop/archive-preload.cjs'), session: browserSession, sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, additionalArguments: ['--mediawell-app-version=0.2.0'] };
   window = new BrowserWindow({ show: false, width: 1440, height: 960, webPreferences: preferences });
@@ -172,6 +176,34 @@ app.whenReady().then(async () => {
   release(); await lease;
   assert.equal((await ok('content', 'teaching', 'state')).example, 'absent');
   pass('a switch is refused while a native dialog/content lease is held; nothing changes');
+
+  // A renderer POST admitted before the switch check is still running: the switch is
+  // refused; a request made during the check waits and then completes on the same engine.
+  const enginePid = runtime.engine.pid;
+  await js(`window.__slow = fetch('/api/desktop/import/cancel?bridge_delay=7', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ confirmation_id: 'f'.repeat(48) }) }).then(r => r.status, e => 'failed: ' + e.message); true`);
+  await delay(500);
+  const switchAttempt = cli('content', 'teaching', 'open');
+  await delay(1500);
+  await js(`window.__held = fetch('/api/status').then(r => r.status, e => 'failed: ' + e.message); true`);
+  const inFlight = await switchAttempt;
+  assert.equal(inFlight.code, 1); assert.match(inFlight.err, /still finishing a request/);
+  assert.equal(typeof await js('window.__slow'), 'number', 'the running POST completed against the same engine');
+  assert.equal(await js('window.__held'), 200, 'the request held during the check continued after the refusal');
+  assert.equal(runtime.engine.pid, enginePid); assert.equal(runtime.project.data, libraryRoot);
+  assert.equal((await ok('content', 'teaching', 'state')).example, 'absent');
+  pass('an in-flight renderer POST refuses the switch; a request made during the check is held and then completes');
+
+  // SIMULATED marker (no models in this environment): the engine's active search/answer
+  // record with a live process refuses the switch and Settings inference changes.
+  const marker = path.join(libraryRoot, 'desktop-inference-active.json');
+  await fs.writeFile(marker, JSON.stringify({ pid: process.pid, count: 1 }), { mode: 0o600 });
+  const searching = await cli('content', 'teaching', 'open');
+  assert.equal(searching.code, 1); assert.match(searching.err, /current search or answer/);
+  const settingsRefused = await cli('settings', 'set', 'remote_url', 'https://worker.example.test');
+  assert.notEqual(settingsRefused.code, 0); assert.match(settingsRefused.err, /current search or answer/);
+  await fs.rm(marker);
+  assert.equal((await ok('content', 'teaching', 'state')).example, 'absent');
+  pass('an active search marker (simulated) refuses the switch and the Settings CLI inference change');
 
   // Open the example from the actual Get started page.
   const libraryOrigin = runtime.origin, libraryPid = runtime.engine.pid;
@@ -238,10 +270,14 @@ app.whenReady().then(async () => {
 
   // Unknown content makes removal refuse: the library returns and everything is kept.
   await fs.writeFile(path.join(exampleRoot, 'inputs/my-notes.txt'), 'not created by MediaWell');
+  await fs.writeFile(path.join(exampleRoot, 'data/personal-notes.txt'), 'not created by MediaWell');
   const before = (await fs.readdir(path.join(exampleRoot, 'inputs'))).sort();
+  const dataBefore = (await fs.readdir(path.join(exampleRoot, 'data'))).sort();
   const refused = await cli('content', 'teaching', 'remove', '--agent', 'hidden-test');
   assert.equal(refused.code, 1); assert.match(refused.err, /kept the teaching example folder/);
   assert.deepEqual((await fs.readdir(path.join(exampleRoot, 'inputs'))).sort(), before);
+  assert.deepEqual((await fs.readdir(path.join(exampleRoot, 'data'))).sort(), dataBefore, 'real engine data and the unknown file are kept');
+  assert.equal(await fs.readFile(path.join(exampleRoot, 'data/personal-notes.txt'), 'utf8'), 'not created by MediaWell');
   assert.equal(runtime.project.data, libraryRoot);
   await waitFor(async () => window.webContents.getURL().startsWith(runtime.origin) && !(await js(`!!document.querySelector('.mw-example-label')`)) && (await text()).includes('library-copy-of-map'), 'library after refusal', 60_000);
   const retained = await ok('content', 'teaching', 'state');
@@ -250,14 +286,16 @@ app.whenReady().then(async () => {
   await waitFor(async () => (await text()).includes('could not be removed safely'), 'retained notice on Get started');
   await screenshot('get-started-example-retained.png');
   await fs.rm(path.join(exampleRoot, 'inputs/my-notes.txt'));
-  pass('unknown example content is preserved: removal refuses, the actual library returns, the example stays');
+  await fs.rm(path.join(exampleRoot, 'data/personal-notes.txt'));
+  pass('unknown example content (seed folder and engine data folder) is preserved: removal refuses, the actual library returns, the example stays');
 
   // Remove from the title bar: only owned example data goes; the button hides across restart.
   await waitFor(async () => await titleButton() === 'Remove example', 'title-bar Remove example');
   await clickTitle();
   await waitFor(async () => (await ok('content', 'teaching', 'state')).example === 'removed', 'example removed', 60_000);
   await assert.rejects(fs.lstat(exampleRoot), { code: 'ENOENT' });
-  assert.deepEqual(await fs.readdir(path.join(support, 'teaching')), ['state.json']);
+  // The committed removal may still be followed by its visibility bookkeeping write.
+  await waitFor(async () => (await fs.readdir(path.join(support, 'teaching'))).join() === 'state.json', 'only the lifecycle record remains');
   const library = await ok('content', 'library');
   assert.deepEqual(library.map(row => [row.id, row.title]), [[libraryRow.id, 'library-copy-of-map']]);
   assert.equal(createHash('sha256').update(await fs.readFile(userImage)).digest('hex'), userDigest);
@@ -282,6 +320,45 @@ app.whenReady().then(async () => {
   await waitFor(async () => (await text()).includes('How this app works'), 'Get started page after removal');
   await screenshot('get-started-connected-after-removal.png');
   pass('Show restores the button via shared Settings with agent attribution; the page renders the connected lifecycle');
+
+  // The real shared Settings store cannot be written during Remove (owner-only folder
+  // made read-only): the example is removed, the button stays visible with a notice,
+  // and the attributed write lands once Settings is writable again.
+  const reopened = await ok('content', 'teaching', 'open', '--agent', 'hidden-test');
+  assert.equal(reopened.project, 'example');
+  await waitFor(async () => window.webContents.getURL().startsWith(runtime.origin) && (await js(`document.querySelector('.mw-example-label')?.textContent`)) === 'Synthetic teaching example', 'example reopened from the CLI', 60_000);
+  const settingsFolder = path.join(support, 'preferences');
+  let unsaved;
+  await fs.chmod(settingsFolder, 0o500);
+  try { unsaved = await ok('content', 'teaching', 'remove', '--agent', 'hidden-test'); } finally { await fs.chmod(settingsFolder, 0o700); }
+  assert.equal(unsaved.example, 'removed'); assert.equal(unsaved.hidden, false); assert.match(unsaved.notice, /could not be saved yet/);
+  await assert.rejects(fs.lstat(exampleRoot), { code: 'ENOENT' });
+  const settled = await ok('content', 'teaching', 'state');
+  assert.equal(settled.hidden, true); assert.equal(settled.notice, undefined);
+  assert.equal(await ok('settings', 'get', 'getStartedVisible'), false);
+  await waitFor(async () => window.webContents.getURL().startsWith(runtime.origin) && (await titleButton()) !== 'Get started' && (await titleButton()) !== 'Remove example', 'Get started hidden after the retried write', 60_000);
+  pass('a real Settings write failure during Remove is reported, kept pending and retried; removal itself is truthful');
+
+  // Get started records that cannot be opened safely at launch: the library starts,
+  // the page reports the example unavailable with Open disabled; Hide works for the session.
+  await closeApp();
+  step('show button again for the unavailable-records launch');
+  assert.equal((await cli('settings', 'set', 'getStartedVisible', 'true')).code, 0);
+  await fs.chmod(path.join(support, 'teaching'), 0o755);
+  try {
+    await launchApp();
+    assert.equal(shell.teaching, null);
+    assert.equal(runtime.project.data, libraryRoot);
+    await waitFor(async () => await titleButton() === 'Get started', 'title-bar Get started without records');
+    await clickTitle();
+    await waitFor(async () => (await text()).includes('could not open its Get started records'), 'native unavailable copy');
+    assert.equal(await js(`[...document.querySelectorAll('.mw-example button')].find(b => b.textContent.trim() === 'Open example').disabled`), true);
+    assert.ok(!(await text()).includes('switches MediaWell to the example'));
+    await screenshot('get-started-native-unavailable.png');
+    await clickButton('Hide title-bar button');
+    await waitFor(async () => (await titleButton()) !== 'Get started', 'session Hide');
+    pass('unavailable native Get started records disable the example truthfully at launch; the library and session Hide still work');
+  } finally { await fs.chmod(path.join(support, 'teaching'), 0o700); }
 
   await closeApp();
   process.stdout.write('MEDIAWELL_TEACHING_TEST ' + JSON.stringify({ groups: passed.length, passed }) + '\n');

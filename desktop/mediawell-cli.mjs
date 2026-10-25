@@ -29,6 +29,7 @@ try {
   process.stderr.write(error?.code === 'MEDIAWELL_CONTENT_UNAVAILABLE'
     ? 'MediaWell content access is unavailable. Start MediaWell; if it is running, its private content endpoint could not start safely and the app reports content access as unavailable.\n'
     : error?.code === 'MEDIAWELL_CONTENT_REFUSED' ? 'MediaWell refused this command: ' + error.message + '\n'
+    : error?.code === 'MEDIAWELL_CONTENT_TIMEOUT' ? 'MediaWell did not answer in time. ' + error.message + '\n'
     : 'MediaWell could not complete this command. Check --help, start the app for content access, and use a new filename for research export.\n');
   process.exitCode = 1;
 }

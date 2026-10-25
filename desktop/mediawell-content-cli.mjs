@@ -29,7 +29,8 @@ function parseDesktop(action, rest) {
   }
   const [min, max] = Array.isArray(spec.positional) ? spec.positional : [spec.positional, spec.positional];
   if (positional.length < min || positional.length > max) throw new Error('Unexpected content argument.');
-  const request = { action, ...(agent !== undefined ? { agent } : {}) };
+  // Attributed like the research verbs: the CLI is never recorded as the person.
+  const request = { action, agent: agent ?? 'cli' };
   const input = {};
   if (values['--media-kind'] !== undefined) input.media_kind = values['--media-kind'];
   if (values['--mode'] !== undefined) input.mode = values['--mode'];

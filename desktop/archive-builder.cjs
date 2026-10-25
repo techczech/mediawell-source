@@ -16,7 +16,7 @@ module.exports = {
     'desktop/mediawell-cli.mjs', 'desktop/mediawell-credentials.mjs', 'desktop/mediawell-settings.mjs',
     'desktop/mediawell-settings-broker.mjs', 'desktop/mediawell-shell.mjs',
     'desktop/mediawell-content.mjs', 'desktop/mediawell-content-cli.mjs', 'desktop/mediawell-research.cjs',
-    'desktop/mediawell-teaching.mjs',
+    'desktop/mediawell-teaching.mjs', 'desktop/mediawell-teaching-files.mjs',
     'desktop/dist/settings.html', 'desktop/dist/mediawell-settings-preload.cjs',
     'desktop/dist/mediawell-settings-window.js', 'desktop/dist/mediawell-settings-window.css',
     'desktop/archive-main.cjs', 'desktop/archive-preload.cjs',

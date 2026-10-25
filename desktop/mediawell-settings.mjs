@@ -3,6 +3,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { constants, openSync, closeSync, fstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { SettingsStore } from '@app-patterns/settings/node';
+import { valueOf } from '@app-patterns/settings';
 import { schema, commandAdapter, legacyChord, settingsWriteRule, values, inferenceKeys } from '../shared/mediawell-shell.mjs';
 import { ArchivePreferences } from './archive-preferences.cjs';
 import { randomBytes } from 'node:crypto';
@@ -128,6 +129,27 @@ export async function openMediaWellSettings({ support, version, watch = true, on
   await store.ready;
   if (store.problem()) { await store.close(); throw new Error(store.problem().error); }
   return store;
+}
+
+// Get started button visibility is the shared getStartedVisible setting. An agent's
+// change goes through its own attributed store instance on the same locked file.
+// latest() identifies the newest recorded change of that setting, so a lifecycle
+// write still pending after a failure never overrides a later explicit choice.
+export function getStartedVisibility(store, support, version) {
+  return {
+    get: () => !!valueOf(store.view(), schema, 'getStartedVisible'),
+    latest: () => {
+      let newest = null;
+      for (const entry of store.view().changes || []) if (entry?.key === 'getStartedVisible' && (!newest || entry.at > newest.at)) newest = entry;
+      return newest ? String(newest.id) : null;
+    },
+    set: async (next, agent) => {
+      if (!agent) return store.set('getStartedVisible', next);
+      const attributed = new SettingsStore({ ...settingsOptions(support, version), watch: false, who: { kind: 'agent', name: agent } });
+      try { await attributed.ready; return await attributed.set('getStartedVisible', next); }
+      finally { await attributed.close(); await store.reload(); }
+    },
+  };
 }
 
 export async function recordCredentialMigration(support, version) {

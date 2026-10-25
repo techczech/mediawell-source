@@ -17,7 +17,7 @@ async function main() {
     child.stdout.on('data', chunk => { output += chunk; });
     const progress = require('node:fs').createWriteStream(path.join(root, '.build/mediawell-native-onboarding/teaching-hidden-progress.log'));
     child.stderr.on('data', chunk => { errors += chunk; progress.write(String(chunk).split('\n').filter(line => line.startsWith('TEACHING_STEP')).map(line => line + '\n').join('')); });
-    const timeout = setTimeout(() => child.kill('SIGKILL'), 300_000);
+    const timeout = setTimeout(() => child.kill('SIGKILL'), 480_000);
     const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve); }).finally(() => clearTimeout(timeout));
     const result = output.split('\n').find(line => line.startsWith('MEDIAWELL_TEACHING_TEST '));
     process.stdout.write((result || output) + '\n');

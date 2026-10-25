@@ -5,20 +5,22 @@
 // Settings authority. Only content this module created and can verify is ever
 // deleted; anything else makes removal refuse and keeps the example folder.
 import fs from 'node:fs/promises';
-import { constants, openSync, closeSync, fstatSync, readFileSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import path from 'node:path';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
+import { ENGINE_START_MS, ENGINE_STOP_MS } from './archive-runtime.cjs';
+import { OWNED, ID, readBounded, inferenceActive, writeExclusive, syncFolder, readSeed as readSeedFiles, ownedBytes, verifyRoot, verifyStaging, removeVerified, emptyFolder, sha256 } from './mediawell-teaching-files.mjs';
 
 export const CHAPTERS = ['import', 'models', 'process', 'retrieve', 'research', 'commands'];
 const FORMAT = 'mediawell-teaching/1';
-const OWNED = 'mediawell-teaching-owned/1';
-const SEED = 'mediawell-teaching-example/1';
-const SEED_NAME = /^synthetic-[a-z0-9-]{1,80}\.(?:m4a|mp4|png)$/;
-const MAX_SEED_BYTES = 16 * 1024 * 1024;
-const MAX_TREE_ENTRIES = 200_000;
 const MAX_EVENTS = 20;
 const ROOT_NAME = /^(?:example|\.removing-[a-f0-9]{32})$/;
-const ID = /^[a-f0-9]{32}$/;
+// Bounded waits: in-flight renderer requests before a switch, each engine check, the
+// whole seed import (preview, confirmation and its job) measured as one deadline.
+export const LIMITS = { drain: 5_000, check: 10_000, import: 120_000 };
+// The longest Open or Remove: drain, two work checks, a switch (stop and start), the
+// seed import, the switch back after a failure, and a margin for file and record writes.
+export const TEACHING_CHANGE_MS = LIMITS.drain + 2 * LIMITS.check + 2 * (ENGINE_STOP_MS + ENGINE_START_MS) + LIMITS.import + 30_000;
 
 // Fixed, path-free text: it reaches the renderer, CLI and logs.
 export class TeachingRefused extends Error {}
@@ -26,14 +28,18 @@ const refuse = message => { throw new TeachingRefused(message); };
 export const MESSAGES = {
   busy: 'MediaWell is switching between your library and the teaching example. Try again when it finishes.',
   engine: 'Prepare and start the MediaWell engine before opening the teaching example.',
+  starting: 'MediaWell is still starting its engine. Try again when it is ready.',
   nativeWork: 'Finish the open file dialog, save or content command first, then try again.',
+  requests: 'MediaWell is still finishing a request. Wait a moment, then try again.',
   unchecked: 'MediaWell could not check its current work. Wait a moment, then try again.',
   job: 'Pause or finish the current import or processing job first. Your work is kept for when you return.',
   download: 'Wait for the model download to finish, or cancel it, before switching.',
   research: 'Cancel or wait for the running research operation before switching.',
+  search: 'Wait for the current search or answer to finish before switching.',
   absent: 'There is no teaching example to remove.',
   seed: 'The bundled teaching example is incomplete. Reinstall MediaWell to restore it.',
   start: 'The teaching example could not start. Your library is open again.',
+  seedImport: 'The teaching example media could not be added to its catalogue. Your library is open again; choose Open example to retry.',
   unsafeRemove: 'MediaWell kept the teaching example folder because it contains files MediaWell did not create or that were changed. Your library is open; nothing was deleted.',
   partialRemove: 'MediaWell could not finish removing the teaching example. Your library is open; choose Remove example to retry.',
   reopen: 'Remove the teaching example and open it again.',
@@ -45,25 +51,27 @@ export const NOTICES = {
   reopenFailed: 'The teaching example could not be reopened safely, so MediaWell opened your library. Remove the example to clear it.',
   removeRetained: 'The teaching example could not be removed safely. Your library is open; the example folder was kept.',
   damaged: 'The Get started record was damaged and was set aside. Your library is open.',
+  found: 'MediaWell kept a teaching example folder from an interrupted change. Your library is open; choose Remove example to delete it.',
+  visibility: 'The Get started button setting could not be saved yet. MediaWell will retry; you can also change it in Settings.',
 };
 
 export const teachingFolder = support => path.join(support, 'teaching');
 const stateFile = support => path.join(teachingFolder(support), 'state.json');
 const uid = () => process.getuid();
 
-function readBounded(filename, max) {
-  let fd;
-  try {
-    fd = openSync(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
-    const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > max || stat.uid !== uid() || stat.nlink !== 1) throw new Error('unsafe');
-    return readFileSync(fd, 'utf8');
-  } catch (error) { if (error.code === 'ENOENT') return null; throw new Error('unsafe'); }
-  finally { if (fd !== undefined) closeSync(fd); }
+// Every combination a durable write in this module can leave, and no other: the
+// committed states, and the pending open/remove states between their writes.
+function coherent(v) {
+  const tracked = v.exampleId !== null && (v.rootName === 'example' || v.rootName === `.removing-${v.exampleId}`);
+  const untracked = v.exampleId === null && v.rootName === null && v.root === null;
+  if (!v.pending) return v.example === 'open' ? tracked && (v.project === 'library' || v.rootName === 'example') : untracked && v.project === 'library';
+  if (Object.keys(v.pending).some(k => !['action', 'id'].includes(k)) || !ID.test(v.pending.id)) return false;
+  if (v.pending.action === 'remove') return v.example === 'open' && tracked && v.pending.id === v.exampleId && (v.project === 'library' || v.rootName === 'example');
+  return v.project === 'library' && (untracked && v.example !== 'open' || tracked && v.exampleId === v.pending.id);
 }
-
 function validState(value) {
-  const keys = ['format', 'revision', 'example', 'project', 'tried', 'exampleId', 'rootName', 'root', 'pending', 'events'];
+  const keys = ['format', 'revision', 'example', 'project', 'tried', 'exampleId', 'rootName', 'root', 'pending', 'events', 'visibility'];
+  const want = value?.visibility;
   return value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(k => keys.includes(k)) &&
     value.format === FORMAT && Number.isSafeInteger(value.revision) && value.revision >= 0 &&
     ['absent', 'open', 'removed'].includes(value.example) && ['library', 'example'].includes(value.project) &&
@@ -71,21 +79,30 @@ function validState(value) {
     (value.exampleId === null || ID.test(value.exampleId)) && (value.rootName === null || ROOT_NAME.test(value.rootName)) &&
     (value.root === null || value.root && typeof value.root.dev === 'string' && typeof value.root.ino === 'string') &&
     (value.pending === null || value.pending && ['open', 'remove'].includes(value.pending.action)) &&
-    Array.isArray(value.events) && value.events.length <= MAX_EVENTS;
+    (want === undefined || want === null || want && typeof want === 'object' && typeof want.want === 'boolean' &&
+      Object.keys(want).every(k => ['want', 'since', 'agent'].includes(k)) && (want.since === null || typeof want.since === 'string' && want.since.length <= 200) &&
+      (want.agent === null || typeof want.agent === 'string' && want.agent.length <= 120)) &&
+    Array.isArray(value.events) && value.events.length <= MAX_EVENTS && coherent(value);
 }
-const blank = () => ({ format: FORMAT, revision: 0, example: 'absent', project: 'library', tried: [], exampleId: null, rootName: null, root: null, pending: null, events: [] });
+const blank = () => ({ format: FORMAT, revision: 0, example: 'absent', project: 'library', tried: [], exampleId: null, rootName: null, root: null, pending: null, events: [], visibility: null });
 
 // Synchronous read used by guards in this process and the separate Settings CLI:
 // the engine data roots whose operation records decide whether inference may change.
+// Never used is the library alone; an unsafe, unreadable or incoherent record throws,
+// so the guard refuses instead of checking the wrong root.
 export function teachingDataRoots(support) {
-  const library = path.join(support, 'data');
-  try {
-    const value = JSON.parse(readBounded(stateFile(support), 64 * 1024) ?? 'null');
-    if (!validState(value)) return [library];
-    const example = value.rootName ? [path.join(teachingFolder(support), value.rootName, 'data')] : [];
-    if (value.pending) return [library, ...example];
-    return value.project === 'example' ? example : [library];
-  } catch { return [library]; }
+  const library = path.join(support, 'data'), folder = teachingFolder(support);
+  let stat;
+  try { stat = lstatSync(folder); } catch (error) { if (error.code === 'ENOENT') return [library]; throw error; }
+  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== uid() || (stat.mode & 0o777) !== 0o700) throw new Error('The Get started records folder is unsafe.');
+  const raw = readBounded(stateFile(support), 64 * 1024);
+  if (raw === null) return [library];
+  const value = JSON.parse(raw);
+  if (!validState(value)) throw new Error('The Get started record is invalid.');
+  const data = name => path.join(folder, name, 'data');
+  // Between the writes of a switch either engine may hold its data root.
+  if (value.pending) return [library, data('example'), ...[...new Set([value.exampleId, value.pending.id].filter(Boolean))].map(id => data('.removing-' + id))];
+  return value.project === 'example' ? [data(value.rootName)] : [library];
 }
 
 async function privateFolder(folder, create) {
@@ -95,97 +112,11 @@ async function privateFolder(folder, create) {
       await fs.realpath(folder) !== path.resolve(folder)) refuse(MESSAGES.folder);
   return stat;
 }
-
-async function writeExclusive(filename, data) {
-  const file = await fs.open(filename, 'wx', 0o600);
-  try { await file.writeFile(data); await file.sync(); } finally { await file.close(); }
-}
-async function syncFolder(folder) { const handle = await fs.open(folder, 'r'); try { await handle.sync(); } finally { await handle.close(); } }
-const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
-
-// The bundled seed: exact names, sizes and hashes from its manifest; nothing else is copied.
 export async function readSeed(assets) {
-  const raw = await fs.readFile(path.join(assets, 'manifest-teaching-example.json'), 'utf8').catch(() => refuse(MESSAGES.seed));
-  let manifest;
-  try { manifest = JSON.parse(raw); } catch { refuse(MESSAGES.seed); }
-  if (manifest?.format !== SEED || !Array.isArray(manifest.files) || !manifest.files.length || manifest.files.length > 8) refuse(MESSAGES.seed);
-  const names = new Set();
-  for (const file of manifest.files) {
-    if (!SEED_NAME.test(file?.name) || names.has(file.name) || !Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MAX_SEED_BYTES || !/^[a-f0-9]{64}$/.test(file.sha256)) refuse(MESSAGES.seed);
-    names.add(file.name);
-  }
-  return manifest.files.map(({ name, size, sha256: digest }) => ({ name, size, sha256: digest }));
+  try { return await readSeedFiles(assets); } catch { refuse(MESSAGES.seed); }
 }
 
-// Everything under an example root must be ours before anything is removed.
-async function verifyRoot(root, expected) {
-  const stat = await fs.lstat(root, { bigint: true }).catch(() => null);
-  if (!stat) return null;
-  if (!stat.isDirectory() || stat.isSymbolicLink() || Number(stat.uid) !== uid() || await fs.realpath(root) !== path.resolve(root)) refuse(MESSAGES.unsafeRemove);
-  if (expected.root && (String(stat.dev) !== expected.root.dev || String(stat.ino) !== expected.root.ino)) refuse(MESSAGES.unsafeRemove);
-  let owned;
-  try { owned = JSON.parse(readBounded(path.join(root, 'owned.json'), 64 * 1024) ?? 'null'); } catch { refuse(MESSAGES.unsafeRemove); }
-  if (owned?.format !== OWNED || owned.id !== expected.id || !Array.isArray(owned.files) || owned.files.length > 8) refuse(MESSAGES.unsafeRemove);
-  const seed = new Map(owned.files.map(file => [file.name, file]));
-  const files = [path.join(root, 'owned.json')], dirs = [];
-  let count = 0;
-  const finder = name => name === '.DS_Store';
-  const checkFile = async (filename, match) => {
-    const item = await fs.lstat(filename);
-    if (!item.isFile() || item.nlink !== 1 || item.uid !== uid()) refuse(MESSAGES.unsafeRemove);
-    if (match) {
-      if (item.size !== match.size) refuse(MESSAGES.unsafeRemove);
-      const handle = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
-      try { if (sha256(await handle.readFile()) !== match.sha256) refuse(MESSAGES.unsafeRemove); } finally { await handle.close(); }
-    }
-    files.push(filename);
-  };
-  const checkDir = async folder => {
-    const item = await fs.lstat(folder);
-    if (!item.isDirectory() || item.isSymbolicLink() || item.uid !== uid()) refuse(MESSAGES.unsafeRemove);
-    return item;
-  };
-  for (const entry of await fs.readdir(root)) {
-    const filename = path.join(root, entry);
-    if (entry === 'owned.json') continue;
-    if (finder(entry)) { await checkFile(filename); continue; }
-    if (entry === 'inputs') {
-      await checkDir(filename);
-      for (const name of await fs.readdir(filename)) {
-        if (++count > MAX_TREE_ENTRIES) refuse(MESSAGES.unsafeRemove);
-        if (!finder(name) && !seed.has(name)) refuse(MESSAGES.unsafeRemove);
-        await checkFile(path.join(filename, name), seed.get(name));
-      }
-      dirs.push(filename);
-    } else if (entry === 'data') {
-      // Engine-generated derivatives of the owned seed only: the example engine
-      // refuses imports from anywhere else, so its catalogue never names user files.
-      const walk = async (folder, depth) => {
-        if (depth > 32) refuse(MESSAGES.unsafeRemove);
-        await checkDir(folder);
-        for (const name of await fs.readdir(folder)) {
-          if (++count > MAX_TREE_ENTRIES) refuse(MESSAGES.unsafeRemove);
-          const child = path.join(folder, name), item = await fs.lstat(child);
-          if (item.isDirectory() && !item.isSymbolicLink()) await walk(child, depth + 1);
-          else await checkFile(child);
-        }
-        dirs.push(folder);
-      };
-      await walk(filename, 0);
-    } else refuse(MESSAGES.unsafeRemove);
-  }
-  return { stat, files, dirs };
-}
-
-// unlink/rmdir never follow links and rmdir refuses non-empty folders, so content
-// appearing after verification is kept rather than deleted.
-async function removeVerified(root, verified) {
-  for (const filename of verified.files) await fs.unlink(filename).catch(e => { if (e.code !== 'ENOENT') throw e; });
-  for (const folder of verified.dirs) await fs.rmdir(folder);
-  await fs.rmdir(root);
-}
-
-export async function openTeaching({ support, assets, runtime, visibility, beforeSwitch = () => {}, now = () => new Date() }) {
+export async function openTeaching({ support, assets, runtime, visibility, beforeSwitch = () => {}, now = () => new Date(), limits = LIMITS }) {
   const folder = teachingFolder(support);
   let chain = Promise.resolve(), transition = false, activating = null, active = 0, notice = null, record;
 
@@ -204,16 +135,12 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
     let raw;
     try { raw = readBounded(stateFile(support), 64 * 1024); } catch { raw = '{'; }
     if (raw === null) return blank();
-    try { const value = JSON.parse(raw); if (validState(value)) return value; } catch {}
-    // Keep the damaged record for inspection; never overwrite it in place.
+    try { const value = JSON.parse(raw); if (validState(value)) return { visibility: null, ...value }; } catch {}
+    // Keep the damaged record for inspection; never overwrite it in place. Startup
+    // recovery then adopts any example folder through its ownership record.
     await fs.rename(stateFile(support), path.join(folder, `state.damaged-${Date.now()}.json`)).catch(() => {});
     notice = NOTICES.damaged;
-    const recovered = blank();
-    try {
-      const owned = JSON.parse(readBounded(path.join(folder, 'example', 'owned.json'), 64 * 1024) ?? 'null');
-      if (owned?.format === OWNED && ID.test(owned.id)) Object.assign(recovered, { example: 'open', exampleId: owned.id, rootName: 'example' });
-    } catch {}
-    return recovered;
+    return blank();
   }
   const rootOf = value => value.rootName ? path.join(folder, value.rootName) : null;
   const libraryProject = () => ({ data: path.join(support, 'data'), importRoot: null });
@@ -229,69 +156,145 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
       tried: CHAPTERS.filter(c => record.tried.includes(c)), ...(notice ? { notice } : {}) };
   }
   function serial(work) { const run = chain.then(work, work); chain = run.catch(() => {}); return run; }
+  const verified = (root, value) => verifyRoot(root, { id: value.exampleId, root: value.root }).catch(error => refuse(error instanceof TeachingRefused ? error.message : MESSAGES.unsafeRemove));
+  const identity = stat => ({ dev: String(stat.dev), ino: String(stat.ino) });
 
-  // Verified removal of the example root; quarantined first so a half-removed tree
-  // is never reopened. Returns false when there was nothing to remove.
-  async function removeRoot(value) {
-    const root = rootOf(value);
-    if (!root) return false;
-    const verified = await verifyRoot(root, { id: value.exampleId, root: value.root });
-    if (!verified) return false;
-    let target = root;
-    if (value.rootName === 'example') {
-      target = path.join(folder, `.removing-${value.exampleId}`);
-      await fs.rename(root, target);
-      await save({ ...record, rootName: path.basename(target) });
+  // Button visibility a lifecycle change requires. It is committed with the change and
+  // written to shared Settings afterwards; a failed write stays pending and is retried
+  // until it lands or anyone changes the setting explicitly.
+  const latest = () => visibility.latest?.() ?? null;
+  const intent = (want, agent) => visibility.get() === want ? null : { want, since: latest(), agent };
+  async function reconcile() {
+    const wanted = record.visibility;
+    if (!wanted) return;
+    if (visibility.get() !== wanted.want && latest() === wanted.since) {
+      let result;
+      try { result = await visibility.set(wanted.want, wanted.agent); } catch { result = null; }
+      if (!result?.ok) { notice = NOTICES.visibility; return; }
     }
-    const moved = item => target + item.slice(root.length);
-    try { await removeVerified(target, { files: verified.files.map(moved), dirs: verified.dirs.map(moved) }); }
+    if (notice === NOTICES.visibility) notice = null;
+    await save({ ...record, visibility: null }).catch(() => {});
+  }
+  async function setVisible(next, agent) {
+    if (visibility.get() === next) return;
+    let result;
+    try { result = await visibility.set(next, agent); } catch { result = null; }
+    if (!result?.ok) refuse(MESSAGES.settings);
+  }
+
+  // The example root as recorded, or its quarantine name after a crash between the
+  // rename and the record save. The recorded folder identity decides between them.
+  async function locate() {
+    if (!record.rootName) return null;
+    const names = record.rootName === 'example' ? ['example', `.removing-${record.exampleId}`] : [record.rootName];
+    let found = null;
+    for (const name of names) {
+      const stat = await fs.lstat(path.join(folder, name), { bigint: true }).catch(() => null);
+      if (!stat) continue;
+      if (!record.root || identity(stat).dev === record.root.dev && identity(stat).ino === record.root.ino) return name;
+      found ??= name;
+    }
+    return found;
+  }
+  // Verified removal of the example root; quarantined first so a half-removed tree is
+  // never reopened. Returns false only when no example root remains under either name.
+  async function removeRoot() {
+    const name = await locate();
+    if (!name) return false;
+    if (name !== record.rootName) await save({ ...record, rootName: name });
+    let root = path.join(folder, name);
+    if (name !== 'example' && await emptyFolder(root)) { await fs.rmdir(root); return true; }
+    const tree = await verified(root, record);
+    if (!tree) return false;
+    const original = root;
+    if (name === 'example') {
+      root = path.join(folder, `.removing-${record.exampleId}`);
+      // rename() would replace an empty folder of that name; never displace anything.
+      if (await fs.lstat(root).catch(() => null)) refuse(MESSAGES.unsafeRemove);
+      await fs.rename(original, root);
+      await save({ ...record, rootName: path.basename(root) });
+    }
+    const moved = item => item && root + item.slice(original.length);
+    try { await removeVerified(root, { owned: moved(tree.owned), files: tree.files.map(moved), dirs: tree.dirs.map(moved) }); }
     catch { refuse(MESSAGES.partialRemove); }
     return true;
   }
-  async function removeStaging(name) {
-    const staging = path.join(folder, name);
-    try { const verified = await verifyRoot(staging, { id: name.slice('.staging-'.length) }); if (verified) await removeVerified(staging, verified); }
-    catch { /* Unknown staging content is kept. */ }
+  async function removeStaging(name, seed) {
+    const staging = path.join(folder, name), id = name.slice('.staging-'.length);
+    try {
+      // A copy interrupted at any write, or a complete copy from an earlier version.
+      const tree = (seed && await verifyStaging(staging, id, seed, assets).catch(() => null)) || await verifyRoot(staging, { id });
+      if (tree) await removeVerified(staging, tree);
+    } catch { /* Unknown staging content is kept. */ }
+  }
+  // An example folder whose record was never saved (or was set aside): track it by
+  // its ownership record so Remove can verify and delete it.
+  async function adopt(name, id = null) {
+    const root = path.join(folder, name);
+    const stat = await fs.lstat(root, { bigint: true }).catch(() => null);
+    if (!stat?.isDirectory() || stat.isSymbolicLink()) return false;
+    let owned;
+    try { owned = JSON.parse(readBounded(path.join(root, 'owned.json'), 64 * 1024) ?? 'null'); } catch { return false; }
+    if (owned?.format !== OWNED || !ID.test(owned.id) || id && owned.id !== id || name !== 'example' && name !== `.removing-${owned.id}`) return false;
+    const fields = { exampleId: owned.id, rootName: name, root: identity(stat) };
+    if (id) await save({ ...record, ...fields });
+    else { notice = NOTICES.found; await commit(record, 'found', null, { example: 'open', project: 'library', ...fields }); }
+    return true;
   }
 
   async function workProblem() {
     if (active > 0) return MESSAGES.nativeWork;
     if (runtime.operation) return MESSAGES.busy;
-    if (runtime.state.status !== 'ready') return null;
+    if (runtime.state.status === 'starting') return MESSAGES.starting;
+    // No engine runs, so none can hold work on this data root.
+    if (runtime.state.status !== 'ready') return runtime.engine ? MESSAGES.unchecked : null;
     try {
       const { boundedJson } = await import('./mediawell-research.cjs');
-      const state = await boundedJson(await runtime.request('/api/desktop/state', { timeout: 10_000 }));
+      const state = await boundedJson(await runtime.request('/api/desktop/state', { timeout: limits.check }));
       if (['importing', 'processing', 'pausing'].includes(state?.job?.state)) return MESSAGES.job;
       if (!Array.isArray(state?.models)) return MESSAGES.unchecked;
       if (state.models.some(model => model?.status === 'downloading')) return MESSAGES.download;
-      const results = await boundedJson(await runtime.request('/api/research/results', { timeout: 10_000 }));
+      const results = await boundedJson(await runtime.request('/api/research/results', { timeout: limits.check }));
       if (!Array.isArray(results)) return MESSAGES.unchecked;
       if (results.some(item => ['queued', 'running'].includes(item?.state))) return MESSAGES.research;
+      // Ranked search and answers leave no record; the engine's activity marker does.
+      if (runtime.project?.data && inferenceActive(runtime.project.data)) return MESSAGES.search;
     } catch { return MESSAGES.unchecked; }
     return null;
   }
-  // Renderer engine requests stop at the gate while work is checked; the old engine
-  // then stops, so no job can start between the check and the switch.
+  // The gate holds new renderer engine requests (playback continues) while requests
+  // already admitted finish and running work is checked. A refusal releases them.
   async function quiesce() {
-    runtime.suspended = true;
-    const problem = await workProblem();
-    if (problem) { runtime.suspended = false; refuse(problem); }
+    if (active > 0) refuse(MESSAGES.nativeWork);
+    if (runtime.operation) refuse(MESSAGES.busy);
+    runtime.gate.close();
+    try {
+      const problem = await runtime.gate.drain(limits.drain) ? await workProblem() : MESSAGES.requests;
+      if (problem) refuse(problem);
+    } catch (error) { runtime.gate.open(); throw error; }
   }
-  async function activate(project) {
+  async function enter(project) {
     await beforeSwitch();
     try { await runtime.switchProject(project); } catch { return false; }
-    return runtime.state.status === 'ready';
+    return runtime.project.data === project.data && runtime.state.status === 'ready';
+  }
+  // True only when no engine can still run on the example root: the switch stopped
+  // it, or none was running. A switch refused before stopping leaves it untouched.
+  async function leave(project) {
+    await beforeSwitch();
+    try { await runtime.switchProject(project); } catch {}
+    if (runtime.project.data === project.data) return true;
+    try { runtime.useProject(project); return true; } catch { return false; }
   }
 
-  async function seedExample() {
-    const seed = await readSeed(assets);
+  async function seedExample(seed) {
     if (await fs.lstat(path.join(folder, 'example')).catch(() => null)) refuse(MESSAGES.reopen);
     const id = randomBytes(16).toString('hex'), name = `.staging-${id}`, staging = path.join(folder, name);
     await save({ ...record, pending: { action: 'open', id } });
     try {
       await fs.mkdir(staging, { mode: 0o700 });
       // The ownership record comes first, so recovery can verify a partial copy.
-      await writeExclusive(path.join(staging, 'owned.json'), JSON.stringify({ format: OWNED, id, created: now().toISOString(), files: seed }));
+      await writeExclusive(path.join(staging, 'owned.json'), ownedBytes(id, seed));
       for (const sub of ['inputs', 'data']) await fs.mkdir(path.join(staging, sub), { mode: 0o700 });
       for (const file of seed) {
         const source = path.join(assets, file.name);
@@ -304,91 +307,110 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
       await syncFolder(path.join(staging, 'inputs'));
       await fs.rename(staging, path.join(folder, 'example'));
       await syncFolder(folder);
+      const stat = await fs.lstat(path.join(folder, 'example'), { bigint: true });
+      await save({ ...record, exampleId: id, rootName: 'example', root: identity(stat) });
     } catch (error) {
-      await removeStaging(name);
-      await save({ ...record, pending: null });
+      // Undo whichever copy exists; startup recovery handles anything left pending.
+      await removeStaging(name, seed);
+      if (await adopt('example', id).catch(() => false)) {
+        try { await removeRoot(); await save({ ...record, ...gone, pending: null }); }
+        catch { notice = NOTICES.reopenFailed; await commit(record, 'open-failed', null, { example: 'open', project: 'library' }).catch(() => {}); }
+      } else await save({ ...record, pending: null }).catch(() => {});
       throw error instanceof TeachingRefused ? error : new TeachingRefused(MESSAGES.seed);
     }
-    const stat = await fs.lstat(path.join(folder, 'example'), { bigint: true });
-    await save({ ...record, exampleId: id, rootName: 'example', root: { dev: String(stat.dev), ino: String(stat.ino) } });
   }
 
-  // The first catalogue entries use the existing import review and confirmation,
-  // exactly as Add media does. Processing waits for the learner's explicit start.
-  async function importSeed() {
-    if (runtime.state.status !== 'ready') return;
+  // The seed enters the catalogue through the existing import review and single-use
+  // confirmation, exactly as Add media does; processing waits for the learner. Open
+  // commits only once every seed source is catalogued. Seeds already present are
+  // duplicates in the review, so a retry adds only what is missing.
+  async function importSeed(seed) {
     const { boundedJson } = await import('./mediawell-research.cjs');
+    const deadline = Date.now() + limits.import;
+    const left = cap => { const ms = Math.min(cap, deadline - Date.now()); if (ms <= 0) throw new Error('Import deadline passed.'); return ms; };
+    const call = async (route, options = {}, cap = limits.check) => boundedJson(await runtime.request(route, { ...options, timeout: left(cap) }));
+    const names = new Set(seed.map(file => file.name));
+    const missing = async () => {
+      const rows = await call('/api/recordings');
+      if (!Array.isArray(rows)) throw new Error('Invalid catalogue.');
+      const present = new Set(rows.map(row => row?.sha256));
+      return seed.filter(file => !present.has(file.sha256));
+    };
     try {
-      const recordings = await boundedJson(await runtime.request('/api/recordings', { timeout: 10_000 }));
-      if (!Array.isArray(recordings) || recordings.length) return;
-      const preview = await boundedJson(await runtime.request('/api/desktop/import/preview', { method: 'POST', body: { paths: [path.join(rootOf(record), 'inputs')] }, timeout: 60_000 }));
-      await boundedJson(await runtime.request('/api/desktop/import', { method: 'POST', body: { confirmation_id: preview.confirmation_id }, timeout: 30_000 }));
-      for (let i = 0; i < 600; i++) {
-        const state = await boundedJson(await runtime.request('/api/desktop/state', { timeout: 10_000 }));
-        if (!['importing', 'pausing'].includes(state?.job?.state)) return;
-        await new Promise(resolve => setTimeout(resolve, 100));
+      if (!(await missing()).length) return null;
+      const preview = await call('/api/desktop/import/preview', { method: 'POST', body: { paths: [path.join(rootOf(record), 'inputs')] } }, 60_000);
+      const reviewed = new Set(Array.isArray(preview?.items) ? preview.items.map(item => item?.sha256) : []);
+      if (typeof preview?.confirmation_id !== 'string' || !/^[a-f0-9]{48}$/.test(preview.confirmation_id) ||
+          seed.some(file => !reviewed.has(file.sha256)) || (preview.errors || []).some(error => names.has(error?.name))) return MESSAGES.seedImport;
+      await call('/api/desktop/import', { method: 'POST', body: { confirmation_id: preview.confirmation_id } }, 30_000);
+      for (;;) {
+        const state = await call('/api/desktop/state');
+        if (!['importing', 'pausing'].includes(state?.job?.state)) break;
+        await new Promise(resolve => setTimeout(resolve, left(250)));
       }
-    } catch { /* The example stays open; the engine's import report shows what happened. */ }
-  }
-
-  async function setVisible(next, agent) {
-    if (visibility.get() === next) return;
-    const result = await visibility.set(next, agent);
-    if (!result?.ok) refuse(MESSAGES.settings);
+      return (await missing()).length ? MESSAGES.seedImport : null;
+    } catch { return MESSAGES.seedImport; }
   }
 
   async function openExample(value, agent) {
     await quiesce();
     const fresh = !value.rootName;
-    if (fresh) await seedExample();
+    const seed = await readSeed(assets);
+    if (fresh) await seedExample(seed);
     else {
-      if (!await verifyRoot(rootOf(value), { id: value.exampleId, root: value.root }).catch(() => null)) refuse(MESSAGES.reopen);
+      if (!await verified(rootOf(value), value).catch(() => null)) refuse(MESSAGES.reopen);
       await save({ ...record, pending: { action: 'open', id: value.exampleId } });
     }
     let settle;
     activating = new Promise(resolve => { settle = resolve; });
     try {
-      if (!await activate(exampleProject(record))) {
-        // Back to the actual library. A fresh, never-committed example is removed
-        // again; a retained one, or anything unverifiable, is kept and reported.
-        await activate(libraryProject());
+      const problem = await enter(exampleProject(record)) ? await importSeed(seed) : MESSAGES.start;
+      if (problem) {
+        // Back to the actual library once the example engine has stopped; until then
+        // the pending marker stays for startup recovery. A fresh, never-committed
+        // example is removed again; a retained one, or anything unverifiable, is kept.
+        if (!await leave(libraryProject())) refuse(problem);
         try {
           if (!fresh) throw new Error('retained');
-          await removeRoot(record);
+          await removeRoot();
           await commit(record, 'open-failed', agent, { project: 'library', ...gone });
-        } catch { await commit(record, 'open-failed', agent, { example: 'open', project: 'library' }); }
-        refuse(MESSAGES.start);
+        } catch {
+          if (fresh) notice = NOTICES.reopenFailed;
+          await commit(record, 'open-failed', agent, { example: 'open', project: 'library' });
+        }
+        refuse(problem);
       }
       notice = null;
-      await commit(record, 'open', agent, { example: 'open', project: 'example' });
+      await commit(record, 'open', agent, { example: 'open', project: 'example', visibility: intent(true, agent) });
     } finally { settle(); activating = null; }
-    await importSeed();
-    await setVisible(true, agent).catch(() => {});
+    await reconcile();
     return publicState();
   }
 
   async function removeExample(value, agent) {
-    if (value.project === 'example') await quiesce();
+    const running = value.project === 'example';
+    if (running) await quiesce();
     else if (active > 0) refuse(MESSAGES.nativeWork);
     await save({ ...value, pending: { action: 'remove', id: value.exampleId } });
-    if (value.project === 'example') {
+    if (running) {
       let settle;
       activating = new Promise(resolve => { settle = resolve; });
       try {
+        // Nothing is deleted while an engine may still be writing the example root.
+        if (!await leave(libraryProject())) { await save({ ...record, pending: null }); refuse(MESSAGES.busy); }
         await save({ ...record, project: 'library' });
-        // The actual library returns even if its engine then needs Retry.
-        await activate(libraryProject());
       } finally { settle(); activating = null; }
+      runtime.gate.open();
     }
-    try { await removeRoot(record); }
+    try { await removeRoot(); }
     catch (error) {
       notice = NOTICES.removeRetained;
       await commit(record, 'remove-refused', agent, { example: 'open', project: 'library' });
       throw error instanceof TeachingRefused ? error : new TeachingRefused(MESSAGES.partialRemove);
     }
     notice = null;
-    await commit(record, 'remove', agent, { example: 'removed', project: 'library', ...gone });
-    await setVisible(false, agent).catch(() => {});
+    await commit(record, 'remove', agent, { example: 'removed', project: 'library', ...gone, visibility: intent(false, agent) });
+    await reconcile();
     return publicState();
   }
 
@@ -401,63 +423,89 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
     if (agent !== null && (typeof agent !== 'string' || !agent || agent.length > 120 || /[\u0000-\u001f\u007f]/.test(agent))) throw new TypeError('Invalid agent name.');
     if (transition) refuse(MESSAGES.busy);
     return serial(async () => {
+      if (request.action === 'hide' || request.action === 'show') {
+        // An explicit choice replaces any pending lifecycle visibility.
+        const next = request.action === 'show';
+        if (visibility.get() === next) {
+          if (record.visibility) await save({ ...record, visibility: null });
+          if (notice === NOTICES.visibility) notice = null;
+          return publicState();
+        }
+        await setVisible(next, agent);
+        if (notice === NOTICES.visibility) notice = null;
+        await commit(record, request.action, agent, { visibility: null });
+        return publicState();
+      }
+      await reconcile();
       const value = record;
+      if (value.pending) refuse(MESSAGES.busy);
       if (request.action === 'tried') {
         if (value.tried.includes(request.chapter)) return publicState();
         await commit(value, 'tried:' + request.chapter, agent, { tried: CHAPTERS.filter(c => c === request.chapter || value.tried.includes(c)) });
         return publicState();
       }
-      if (request.action === 'hide' || request.action === 'show') {
-        const next = request.action === 'show';
-        if (visibility.get() === next) return publicState();
-        await setVisible(next, agent);
-        await commit(value, request.action, agent, {});
-        return publicState();
-      }
       if (request.action === 'open' && value.project === 'example') return publicState();
       if (request.action === 'remove' && value.example !== 'open') refuse(MESSAGES.absent);
       if (request.action === 'open' && value.rootName && value.rootName !== 'example') refuse(MESSAGES.reopen);
-      if (request.action === 'open' && runtime.state.status !== 'ready') refuse(MESSAGES.engine);
+      if (request.action === 'open' && runtime.state.status !== 'ready') refuse(runtime.state.status === 'starting' ? MESSAGES.starting : MESSAGES.engine);
       transition = true;
       try { return request.action === 'open' ? await openExample(value, agent) : await removeExample(value, agent); }
-      finally { transition = false; runtime.suspended = false; }
+      finally { transition = false; runtime.gate.open(); }
     });
   }
 
-  // Startup: finish or roll back an interrupted transition, then choose the project.
-  // The actual library is the fallback whenever the example cannot be verified.
+  // Startup: finish or roll back an interrupted transition from whichever durable
+  // write it reached, then choose the project. The actual library is the fallback
+  // whenever the example cannot be verified; an untracked example folder is adopted.
   async function recover() {
     record = await load();
-    for (const entry of await fs.readdir(folder)) if (/^\.staging-[a-f0-9]{32}$/.test(entry)) await removeStaging(entry);
+    const seed = await readSeed(assets).catch(() => null);
+    for (const entry of await fs.readdir(folder)) if (/^\.staging-[a-f0-9]{32}$/.test(entry)) await removeStaging(entry, seed);
     const pending = record.pending;
     if (pending?.action === 'open') {
       notice = NOTICES.openInterrupted;
-      const fresh = record.exampleId === pending.id && record.example !== 'open';
+      // Renamed into place before its record was saved: the ownership record names it.
+      if (!record.rootName) await adopt('example', pending.id);
+      const fresh = record.example !== 'open' && record.exampleId === pending.id;
       try {
         if (!fresh) throw new Error('retained');
-        await removeRoot(record);
+        await removeRoot();
         await commit(record, 'open-interrupted', null, { project: 'library', ...gone });
-      } catch { await commit(record, 'open-interrupted', null, record.rootName ? { example: 'open', project: 'library' } : { project: 'library' }); }
+      } catch {
+        if (fresh) notice = NOTICES.reopenFailed;
+        await commit(record, 'open-interrupted', null, record.rootName ? { example: 'open', project: 'library' } : { project: 'library' });
+      }
     } else if (pending?.action === 'remove') {
       try {
-        await removeRoot(record);
-        await commit(record, 'remove', null, { example: 'removed', project: 'library', ...gone });
-        await setVisible(false, null).catch(() => {});
+        await removeRoot();
+        await commit(record, 'remove', null, { example: 'removed', project: 'library', ...gone, visibility: intent(false, null) });
       } catch { notice = NOTICES.removeRetained; await commit(record, 'remove-refused', null, { example: 'open', project: 'library' }); }
     } else if (record.project === 'example') {
-      const verified = record.rootName === 'example' && await verifyRoot(rootOf(record), { id: record.exampleId, root: record.root }).catch(() => null);
-      if (!verified) {
+      const tree = record.rootName === 'example' && await verified(rootOf(record), record).catch(() => null);
+      if (!tree) {
         notice = NOTICES.reopenFailed;
-        const present = record.rootName && await fs.lstat(rootOf(record)).catch(() => null);
-        await commit(record, 'reopen-failed', null, present ? { project: 'library' } : { project: 'library', example: 'absent', ...gone });
+        const present = await locate();
+        await commit(record, 'reopen-failed', null, present ? { project: 'library', rootName: present } : { project: 'library', example: 'absent', ...gone });
       }
     }
+    if (!record.rootName) {
+      const names = (await fs.readdir(folder)).filter(name => name === 'example' || /^\.removing-[a-f0-9]{32}$/.test(name)).sort();
+      for (const name of names) {
+        if (name !== 'example' && await emptyFolder(path.join(folder, name))) { await fs.rmdir(path.join(folder, name)).catch(() => {}); continue; }
+        if (await adopt(name)) break;
+      }
+    }
+    await reconcile();
     return projectFor(record);
   }
 
   const initialProject = await recover();
   return {
-    async state() { await activating; return publicState(); },
+    async state() {
+      await activating;
+      if (record.visibility && !transition) await serial(reconcile);
+      return publicState();
+    },
     change,
     // Native dialogs, saves and content commands hold a lease on the active project:
     // none starts during a switch, and no switch starts while one is running.

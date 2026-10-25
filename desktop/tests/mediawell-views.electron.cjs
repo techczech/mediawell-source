@@ -206,6 +206,46 @@ app.whenReady().then(async () => {
   await waitFor(() => js(`!document.querySelector('.mw-titlebar')?.textContent.includes('Remove example')`));
   assert.equal(await js(`Array.from(document.querySelectorAll('.mw-title-actions button')).some(b=>b.textContent==='Get started')`), false);
   passed.push('teaching is separate from work surfaces, includes six chapters and literal app explanation, disables absent native example operation, hides without opening, reopens through palette and exercises explicit open/remove lifecycle through the typed synthetic adapter');
+  const getStarted = () => js(`Array.from(document.querySelectorAll('.mw-title-actions button')).some(b=>b.textContent==='Get started')`);
+  // Managed visibility follows live Settings alone: a transient native failure after a
+  // native Hide cannot keep the button hidden once Settings shows it again.
+  await click('.mw-title-actions button:nth-last-child(2)');
+  await input('[aria-label="Find a command"]', 'Show Get started button again');
+  await click('.command-row button:first-child');
+  await waitFor(getStarted, 'native Show');
+  await js(`Array.from(document.querySelectorAll('.mw-teaching-top button')).find(b=>b.textContent==='Hide title-bar button').click()`);
+  await waitFor(async () => !await getStarted(), 'native Hide');
+  await js('window.mediaWellFixture.failTeaching(true)');
+  await js('window.mediaWellFixture.setButtonPreference(true)');
+  await waitFor(getStarted, 'Settings re-enabled despite failing native adapter');
+  await js('window.mediaWellFixture.failTeaching(false)');
+  passed.push('managed Get started visibility follows the live shared Settings value after a transient native failure');
+  // Native records that fail to load: unavailable, example disabled, truthful copy;
+  // Hide still works for this session and Settings remains the lasting authority.
+  await js(`window.mediaWellFixture.installTeaching('failing-state')`);
+  await waitFor(() => js(`document.querySelector('.mw-example')?.textContent.includes('could not open its Get started records')`), 'native unavailable copy');
+  assert.equal(await js(`document.querySelector('.mw-example button').disabled`), true);
+  assert.equal(await js(`document.querySelector('.mw-example')?.textContent.includes('switches MediaWell to the example')`), false);
+  await js(`Array.from(document.querySelectorAll('.mw-teaching-top button')).find(b=>b.textContent==='Hide title-bar button').click()`);
+  await waitFor(async () => !await getStarted(), 'session Hide while native records are unavailable');
+  passed.push('a failed native Get started load is reported unavailable with the example disabled; Hide still works for the session');
+  // Coverage: an unchanged scope keeps its counts while a status refresh re-reads them;
+  // a new scope shows the loading text rather than the previous scope's counts.
+  await click('.mw-teaching-top button:first-child');
+  await js('window.mediaWellFixture.update({empty:false,failLibrary:false,slowCoverage:true})');
+  await waitFor(() => js(`document.querySelector('.search-coverage')?.textContent.includes('searchable')`), 'coverage counts');
+  const coverageBefore = await js('window.mediaWellFixture.coverageReads()');
+  await click('.mw-title-actions button:nth-last-child(2)');
+  await input('[aria-label="Find a command"]', 'Refresh archive coverage');
+  await click('.command-row button:first-child');
+  for (let i = 0; i < 8; i++) { assert.ok((await text('.search-coverage')).includes('searchable'), 'unchanged scope never blanks'); await delay(60); }
+  await waitFor(async () => await js('window.mediaWellFixture.coverageReads()') > coverageBefore, 'coverage refetched after status refresh');
+  await input('[aria-label="Media type"]', 'audio');
+  assert.ok((await text('.search-coverage')).includes('Checking coverage for this scope'), 'new scope shows loading, not old counts');
+  await waitFor(() => js(`document.querySelector('.search-coverage')?.textContent.includes('searchable')`), 'new scope counts');
+  await input('[aria-label="Media type"]', '');
+  await js('window.mediaWellFixture.update({slowCoverage:false})');
+  passed.push('scope coverage keeps unchanged-scope counts across status refreshes and shows loading only for a new scope');
   const serious = errors.filter(message => !message.includes('404') && !message.includes('ERR_') && !message.includes('Content-Security-Policy'));
   assert.deepEqual(serious, []);
   process.stdout.write('MEDIAWELL_VIEWS_TEST ' + JSON.stringify({ passed, screenshots: ['library', 'media', 'image-inspection', 'research-desk', 'empty-library', 'get-started'], hidden: !window.isVisible(), input: 'Electron sendInputEvent, mocked bridge/API; real generated WAV/WebM metadata and seeking' }) + '\n');

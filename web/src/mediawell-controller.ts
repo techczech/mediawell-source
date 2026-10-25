@@ -69,9 +69,16 @@ export function useMediaWell() {
     return () => { alive.current=false; clearInterval(timer); selectionEpoch.current++; };
   },[]);
   useEffect(() => { document.title='MediaWell'; },[desktop.state]);
+  const coverageScope=useRef('');
   useEffect(() => {
     let current=true;
-    setCoverage(null);
+    // A new scope never shows the previous scope's counters; an unchanged scope keeps
+    // them until the refreshed counts arrive, so status polls do not blank the line.
+    const key=`${mode}|${mediaKind}|${scope}`;
+    if(coverageScope.current!==key) {
+      coverageScope.current=key;
+      setCoverage(null);
+    }
     void api<Status>(`status?mode=${mode}${mediaKind? `&media_kind=${mediaKind}`:''}${scope? `&recording_id=${encodeURIComponent(scope)}`:''}`)
       .then(s => {
         if(current)

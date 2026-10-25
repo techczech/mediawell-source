@@ -3,14 +3,12 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { installSettingsWith, SafeStorageSlots } from '@app-patterns/settings-electron';
 import { chordFromEvent } from '@app-patterns/commands';
 import { registry, menus, values, schema } from '../shared/mediawell-shell.mjs';
-import { openMediaWellSettings, inferenceChangeProblem, recordCredentialMigration, pinOllamaProbe, settingsOptions } from './mediawell-settings.mjs';
+import { openMediaWellSettings, inferenceChangeProblem, recordCredentialMigration, pinOllamaProbe, getStartedVisibility } from './mediawell-settings.mjs';
 import { migrateEngineCredentials, privateSlots } from './mediawell-credentials.mjs';
 import { startContentBroker, ContentAccessUnavailable } from './mediawell-content.mjs';
 import { saveResearch } from './mediawell-research.cjs';
 import { startSettingsBroker } from './mediawell-settings-broker.mjs';
 import { openTeaching } from './mediawell-teaching.mjs';
-import { valueOf } from '@app-patterns/settings';
-import { SettingsStore } from '@app-patterns/settings/node';
 
 export async function installMediaWellShell({ electron, mainWindow, runtime, support, hidden, validateMain, teachingAssets = null, beforeProjectSwitch = () => {} }) {
   const { app, BrowserWindow, ipcMain, session, safeStorage } = electron;
@@ -32,17 +30,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   } catch (error) { await store.close(); throw error; }
   const broker = await startSettingsBroker(store, slots);
   runtime.settingsBroker = broker;
-  // Get started visibility is the shared getStartedVisible setting. An agent's change
-  // goes through its own attributed store instance on the same locked file.
-  const visibility = {
-    get: () => !!valueOf(store.view(), schema, 'getStartedVisible'),
-    set: async (next, agent) => {
-      if (!agent) return store.set('getStartedVisible', next);
-      const attributed = new SettingsStore({ ...settingsOptions(support, app.getVersion()), watch: false, who: { kind: 'agent', name: agent } });
-      try { await attributed.ready; return await attributed.set('getStartedVisible', next); }
-      finally { await attributed.close(); await store.reload(); }
-    },
-  };
+  const visibility = getStartedVisibility(store, support, app.getVersion());
   // The example is optional: if its records cannot be opened safely the library
   // still starts, and Get started reports that the example is unavailable.
   let teaching = null;

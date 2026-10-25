@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import http from 'node:http';
 import { identifier, boundedJson, writeResearchExport, researchMarkdown, checkedDirectory, MAX_BYTES } from './mediawell-research.cjs';
-import { TeachingRefused } from './mediawell-teaching.mjs';
+import { TeachingRefused, TEACHING_CHANGE_MS } from './mediawell-teaching.mjs';
 
 // Refusals that leave the app usable without headless content access. Fixed text:
 // no paths or system detail reach the shell state, logs or CLI.
@@ -31,7 +31,11 @@ const CONFIRMATION=/^[a-f0-9]{48}$/;
 const agentName=value=>value===undefined||typeof value==='string'&&value.length>0&&value.length<=120&&!/[\u0000-\u001f\u007f]/.test(value);
 const only=(value,keys)=>value===undefined||value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).every(k=>keys.includes(k));
 // Read-only metadata only: playback/image routes need the window's engine session.
-const metadata=value=>{const {media_url,image_url,frame_url,...rest}=value||{};return rest;};
+// Exactly the current public source/passage fields minus their media routes, so a
+// field added to the engine DTO later reaches the CLI only when listed here.
+export const SOURCE_FIELDS=['id','recording_id','title','media_kind','duration','width','height','mime_type','size_bytes','status','sha256','source_name','start','end','text','transcript_source','has_frame','source_available'];
+export const PASSAGE_FIELDS=['id','recording_id','title','start','end','text','media_kind','duration','width','height','mime_type','source_available','has_frame','transcript_source'];
+const metadata=(value,fields)=>{if(!value||typeof value!=='object'||Array.isArray(value))throw new Error('Invalid catalogue response.');return Object.fromEntries(fields.filter(key=>Object.hasOwn(value,key)).map(key=>[key,value[key]]));};
 // The CLI's named absolute paths authorise only an import preview: never a source,
 // media, export or removal lookup. Mutation still needs that preview's confirmation.
 export async function previewPaths(paths) {
@@ -119,8 +123,8 @@ async function desktopDispatch(runtime,request,teaching) {
     switch(action) {
       case 'library': return boundedJson(await get('/api/recordings'+(value.media_kind?'?media_kind='+value.media_kind:'')));
       case 'coverage': return boundedJson(await get('/api/status'+(query.length?'?'+new URLSearchParams(query):'')));
-      case 'source': return metadata(await boundedJson(await get('/api/recordings/'+id+'/source')));
-      case 'passages': { const rows=await boundedJson(await get('/api/recordings/'+id+'/passages')); if(!Array.isArray(rows))throw new Error(); return rows.map(metadata); }
+      case 'source': return metadata(await boundedJson(await get('/api/recordings/'+id+'/source')),SOURCE_FIELDS);
+      case 'passages': { const rows=await boundedJson(await get('/api/recordings/'+id+'/passages')); if(!Array.isArray(rows))throw new Error(); return rows.map(row=>metadata(row,PASSAGE_FIELDS)); }
       case 'import-preview': return boundedJson(await post('/api/desktop/import/preview',{paths:value.paths}));
       case 'import-confirm': return boundedJson(await post('/api/desktop/import',{confirmation_id:id}));
       case 'import-cancel': return boundedJson(await post('/api/desktop/import/cancel',{confirmation_id:id}));
@@ -182,6 +186,11 @@ export async function startContentBroker({support,runtime,teaching=null}) {
   } catch(error) { await close(); throw error instanceof ContentAccessUnavailable?error:new ContentAccessUnavailable('MediaWell content endpoint could not be verified.'); }
   return {socketPath,close};
 }
+// Get started changes can legitimately run as long as their own bounded switch,
+// seed import and rollback; a timeout there is ambiguous, so the caller is told to
+// read the committed state rather than retry blindly.
+const CONTENT_TIMEOUT_MS=35_000, TEACHING_TIMEOUT_MS=TEACHING_CHANGE_MS+15_000;
+export const contentTimeout=input=>String(input?.action).startsWith('teaching')?TEACHING_TIMEOUT_MS:CONTENT_TIMEOUT_MS;
 export async function requestContent(support,input) {
   await privateSupport(support);
   const folder=contentFolder(support),socketPath=path.join(folder,SOCKET);
@@ -191,9 +200,10 @@ export async function requestContent(support,input) {
   if(!stat.isSocket()||stat.uid!==process.getuid()||stat.mode&0o077||stat.nlink!==1)throw new Error('Unsafe content endpoint.');
   return new Promise((resolve,reject)=>{
     const body=JSON.stringify(input);
-    const req=http.request({socketPath,path:'/content',method:'POST',headers:{Host:'localhost','Content-Type':'application/json','Content-Length':Buffer.byteLength(body)},timeout:35000},res=>{
+    const timeout=contentTimeout(input);
+    const req=http.request({socketPath,path:'/content',method:'POST',headers:{Host:'localhost','Content-Type':'application/json','Content-Length':Buffer.byteLength(body)},timeout},res=>{
       const parts=[];let size=0;res.on('data',c=>{size+=c.length;if(size>MAX_BYTES)res.destroy(new Error('Content response too large.'));else parts.push(c);});res.on('error',reject);
       res.on('end',()=>{try{const value=JSON.parse(Buffer.concat(parts).toString('utf8'));if(res.statusCode!==200){const error=new Error(typeof value.error==='string'?value.error.slice(0,400):'Refused.');error.code='MEDIAWELL_CONTENT_REFUSED';throw error;}resolve(value);}catch(e){reject(e);}});
-    });req.on('error',reject);req.on('timeout',()=>req.destroy(new Error('The content command timed out. Inspect saved results before retrying.')));req.end(body);
+    });req.on('error',reject);req.on('timeout',()=>{const error=new Error(String(input?.action).startsWith('teaching')?'The Get started change may still be finishing. Run mediawell content teaching state to see what was committed before retrying.':'The content command timed out. Inspect saved results before retrying.');error.code='MEDIAWELL_CONTENT_TIMEOUT';req.destroy(error);});req.end(body);
   });
 }

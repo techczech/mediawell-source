@@ -31,39 +31,43 @@ export function useTeaching(app: MediaWellController) {
   const adapter=app.desktop.bridge?.teaching;
   const [state,setState]=useState<TeachingState>(initial);
   const [pending,setPending]=useState(false),[error,setError]=useState('');
+  // Native records that could not be loaded leave the example unavailable; the
+  // button and task progress then behave as in the unbridged demo, for this session.
+  const [nativeFailed,setNativeFailed]=useState(false);
+  const session=!adapter||nativeFailed;
   const [settingVisible,setSettingVisible]=useState(true);
   const [sessionHidden,setSessionHidden]=useState(false);
   const previousSetting=useRef<boolean|null>(null);
   useEffect(() => {
     let active=true;
+    // The live shared Settings value is the only visibility authority when managed.
     const adopt=(s: Parameters<typeof valueOf>[0]) => {
       if(!active)
         return;
       const visible=!!valueOf(s,schema,'getStartedVisible');
       setSettingVisible(visible);
-      if(previousSetting.current===false&&visible) {
+      if(previousSetting.current===false&&visible)
         setSessionHidden(false);
-        if(adapter)
-          void adapter.change({ action: 'show' }).then(setState).catch(() => setError('The Get started button could not be restored. Try again.'));
-        else
-          setState(current => ({ ...current,hidden: false }));
-      }
       previousSetting.current=visible;
     };
     const off=app.desktop.bridge?.onShellChanged?.(adopt);
     void app.desktop.bridge?.shellState?.().then(adopt).catch(() => { });
+    setNativeFailed(false);
     if(adapter)
       void adapter.state().then(s => {
         if(active)
           setState(s);
-      }).catch(() => setError('The example state could not be loaded. Reopen Get started to retry.'));
+      }).catch(() => {
+        if(active)
+          setNativeFailed(true);
+      });
     return () => { active=false; off?.(); };
   },[adapter]);
   async function change(request: TeachingRequest) {
     if(pending)
       return;
     setError('');
-    if(!adapter) {
+    if(session) {
       if(request.action==='hide')
         setSessionHidden(true);
       else if(request.action==='show') {
@@ -76,10 +80,11 @@ export function useTeaching(app: MediaWellController) {
     }
     setPending(true);
     try {
-      setState(await adapter.change(request));
-      if(request.action==='open'||request.action==='show')
-        setSessionHidden(false);
-      if(request.action==='show') setSettingVisible(true);
+      const next=await adapter!.change(request);
+      setState(next);
+      // The committed state reports the shared setting at that moment; later
+      // Settings changes replace it through the shell snapshot.
+      setSettingVisible(!next.hidden);
     }
     catch {
       setError('The example action did not complete. Reopen Get started to check its state, then retry.');
@@ -94,11 +99,11 @@ export function useTeaching(app: MediaWellController) {
     { id: 'return-to-work',label: 'Return to library work',shortcut: '',run: () => app.setPanel(null) },
     { id: 'hide-get-started',label: 'Hide Get started button',shortcut: '',run: () => void change({ action: 'hide' }) },
     { id: 'show-get-started',label: 'Show Get started button again',shortcut: '',run: () => { void change({ action: 'show' }); app.setPanel('get-started'); } },
-    ...(adapter? [{ id: state.example==='open'? 'example-remove':'example-open',label: state.example==='open'? 'Remove example':'Open example',shortcut: '',run: () => void change({ action: state.example==='open'? 'remove':'open' }) }]:[]),
+    ...(!session? [{ id: state.example==='open'? 'example-remove':'example-open',label: state.example==='open'? 'Remove example':'Open example',shortcut: '',run: () => void change({ action: state.example==='open'? 'remove':'open' }) }]:[]),
   ];
   return {
-    state,pending,error,change,commands,available: !!adapter,
-    visible: !sessionHidden&&settingVisible&&!state.hidden
+    state,pending,error,change,commands,available: !session,nativeFailed,
+    visible: settingVisible&&!(session&&sessionHidden)
   };
 }
 export type TeachingController=ReturnType<typeof useTeaching>;
@@ -152,7 +157,8 @@ export function TeachingPage({ app,teaching }: {
         onClick={() => void teaching.change({ action: teaching.state.example==='open'? 'remove':'open' })}>
         {teaching.state.example==='open'? 'Remove example':'Open example'}
       </button>
-      {!teaching.available&&<p>The example is unavailable in this preview. Button visibility and task progress are kept for this session.</p>}
+      {!teaching.available&&!teaching.nativeFailed&&<p>The example is unavailable in this preview. Button visibility and task progress are kept for this session.</p>}
+      {teaching.nativeFailed&&<p role="status">The example is unavailable because MediaWell could not open its Get started records. Hiding the button here lasts for this session; turn it off in Settings to keep it hidden. Restart MediaWell to try the records again.</p>}
       {teaching.available&&<p>Opening it switches MediaWell to the example's own catalogue; your library is untouched. Remove example deletes only the example's files and returns to your library.</p>}
       {teaching.state.notice&&<p role="status">
         {teaching.state.notice}

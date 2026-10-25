@@ -84,10 +84,13 @@ async function launch() {
   browserSession.on('will-download', event => event.preventDefault());
   browserSession.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
     const shellFiles = ['archive-bootstrap.html', 'archive-bootstrap.js', 'archive-bootstrap.css'].map(file => bootstrapURL(path.join(__dirname, file)));
-    // A project switch holds engine requests while it checks for running work.
-    if (runtime.suspended && exactOrigin(details.url, runtime.origin)) { callback({ cancel: true }); return; }
-    callback({ cancel: !exactOrigin(details.url, runtime.origin) && !shellFiles.includes(details.url) && !details.url.startsWith('devtools://') });
+    // Engine requests pass the runtime's gate: held during a project switch check,
+    // counted while running, refused when they belong to an earlier project.
+    if (exactOrigin(details.url, runtime.origin)) { runtime.gate.admit(details, callback); return; }
+    callback({ cancel: !shellFiles.includes(details.url) && !details.url.startsWith('devtools://') });
   });
+  browserSession.webRequest.onCompleted({ urls: ['<all_urls>'] }, details => runtime.gate.finished(details));
+  browserSession.webRequest.onErrorOccurred({ urls: ['<all_urls>'] }, details => runtime.gate.finished(details));
   browserSession.webRequest.onBeforeSendHeaders({ urls: ['<all_urls>'] }, (details, callback) => {
     callback({ requestHeaders: requestHeaders(details, runtime.origin, runtime.token, trustedContents) });
   });

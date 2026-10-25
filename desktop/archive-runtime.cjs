@@ -9,6 +9,80 @@ const { EventEmitter } = require('node:events');
 const { createHash, randomBytes } = require('node:crypto');
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+// Longest engine start and the grace before its process group is killed.
+const ENGINE_START_MS = 90_000, ENGINE_STOP_MS = 10_000;
+const MAX_HELD = 64;
+
+// Admission of renderer requests to the active engine (session webRequest hooks).
+// A project switch closes the gate: new requests wait instead of failing, original-
+// recording playback continues, and admitted requests are counted until they finish.
+// Every switch starts a new epoch, so a document loaded for one project can never
+// reach the next engine, even if a port or catalogue ID repeats.
+class EngineGate {
+  constructor(runtime) {
+    this.runtime = runtime;
+    this.closed = false;
+    this.held = [];
+    this.inFlight = new Map();
+    this.documents = new Map();
+    this.waiters = new Set();
+  }
+
+  admit(details, callback) {
+    const epoch = this.runtime.epoch;
+    if (details.resourceType === 'mainFrame') this.documents.set(details.webContentsId, epoch);
+    else if (this.documents.get(details.webContentsId) !== epoch) { callback({ cancel: true }); return; }
+    let playback = false;
+    try { playback = details.resourceType === 'media' && details.method === 'GET' && /^\/api\/media\/[A-Za-z0-9_-]{1,128}$/.test(new URL(details.url).pathname); } catch {}
+    if (this.closed && !playback) {
+      if (this.held.length >= MAX_HELD) callback({ cancel: true });
+      else this.held.push({ details, callback, epoch });
+      return;
+    }
+    this.pass(details, callback, epoch, playback);
+  }
+
+  pass(details, callback, epoch, playback = false) {
+    if (!playback) this.inFlight.set(details.id, epoch);
+    callback({ cancel: false });
+  }
+
+  finished(details) {
+    if (!this.inFlight.delete(details.id)) return;
+    for (const waiter of this.waiters) waiter();
+  }
+
+  busy() {
+    for (const epoch of this.inFlight.values()) if (epoch === this.runtime.epoch) return true;
+    return false;
+  }
+
+  close() { this.closed = true; }
+
+  // Requests held for the current engine continue; anything older is refused.
+  open() {
+    this.closed = false;
+    for (const { details, callback, epoch } of this.held.splice(0)) {
+      if (epoch === this.runtime.epoch) this.pass(details, callback, epoch);
+      else callback({ cancel: true });
+    }
+  }
+
+  cancelHeld() { for (const { callback } of this.held.splice(0)) callback({ cancel: true }); }
+
+  // Resolves true once no admitted request of the current engine is running.
+  async drain(ms) {
+    if (!this.busy()) return true;
+    let waiter, timer;
+    try {
+      return await new Promise(resolve => {
+        waiter = () => { if (!this.busy()) resolve(true); };
+        this.waiters.add(waiter);
+        timer = setTimeout(() => resolve(!this.busy()), ms);
+      });
+    } finally { this.waiters.delete(waiter); clearTimeout(timer); }
+  }
+}
 
 async function freePort() {
   const server = net.createServer();
@@ -43,8 +117,9 @@ class ArchiveRuntime extends EventEmitter {
     // The one active app-owned data root: the actual library, or the teaching
     // example (whose imports are limited to its own seed folder).
     this.project = { data: path.join(this.support, 'data'), importRoot: null };
-    // While a project switch checks for running work, renderer engine requests wait.
-    this.suspended = false;
+    // Renderer request admission; the epoch changes with each project switch.
+    this.epoch = 0;
+    this.gate = new EngineGate(this);
     this.state = { status: 'checking', phase: 'checking', progress: null, message: 'Checking this Mac.', error: null, version };
   }
 
@@ -191,7 +266,7 @@ class ArchiveRuntime extends EventEmitter {
     };
     child.once('error', crash);
     child.once('exit', crash);
-    const deadline = Date.now() + 90_000;
+    const deadline = Date.now() + ENGINE_START_MS;
     while (!this.closed && !failed && Date.now() < deadline) {
       try {
         const response = await this.request('/api/desktop/state', { timeout: 2500 });
@@ -217,7 +292,7 @@ class ArchiveRuntime extends EventEmitter {
   }
 
   useProject(project) {
-    if (this.engine || this.operation) throw new Error('Stop the engine before choosing its data.');
+    if (this.engine || this.operation || this.state.status === 'starting') throw new Error('Stop the engine before choosing its data.');
     this.project = checkedProject(project);
   }
 
@@ -231,7 +306,9 @@ class ArchiveRuntime extends EventEmitter {
     if (this.closed || !['ready', 'installed', 'error'].includes(this.state.status) || !this.identity || this.state.phase === 'resources') return Promise.reject(new Error('The engine is not prepared.'));
     this.operation = (async () => {
       await this.stopEngine();
-      this.suspended = false;
+      // Requests held for the stopped engine never reach the next one.
+      this.epoch++;
+      this.gate.cancelHeld();
       this.project = next;
       this.update('installed', 'installed', 'Switching MediaWell data.');
       await this.start();
@@ -277,7 +354,7 @@ class ArchiveRuntime extends EventEmitter {
     const child = this.engine;
     this.engine = null;
     this.origin = null;
-    if (child) await this.terminate(child, 10_000);
+    if (child) await this.terminate(child, ENGINE_STOP_MS);
   }
 
   async close() {
@@ -285,7 +362,7 @@ class ArchiveRuntime extends EventEmitter {
     const engine = this.engine;
     this.engine = null;
     this.origin = null;
-    await Promise.all([...this.children].map(child => this.terminate(child, child === engine ? 10_000 : 2000)));
+    await Promise.all([...this.children].map(child => this.terminate(child, child === engine ? ENGINE_STOP_MS : 2000)));
   }
 }
 
@@ -295,4 +372,4 @@ function checkedProject(project) {
   return { data: path.resolve(project.data), importRoot: project.importRoot === null ? null : path.resolve(project.importRoot) };
 }
 
-module.exports = { ArchiveRuntime, freePort };
+module.exports = { ArchiveRuntime, EngineGate, freePort, ENGINE_START_MS, ENGINE_STOP_MS };

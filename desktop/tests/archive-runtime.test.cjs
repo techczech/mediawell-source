@@ -7,7 +7,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
-const { ArchiveRuntime, freePort } = require('../archive-runtime.cjs');
+const { ArchiveRuntime, EngineGate, freePort } = require('../archive-runtime.cjs');
 
 async function fixture(t) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'archive-runtime-unit-'));
@@ -128,12 +128,19 @@ test('a project switch stops the current engine before one engine starts on the 
   const order = [], stop = runtime.stopEngine.bind(runtime);
   runtime.stopEngine = async () => { order.push(['stop', engines().length]); return stop(); };
   const example = { data: path.join(root, 'support/teaching/example/data'), importRoot: path.join(root, 'support/teaching/example/inputs') };
-  runtime.suspended = true;
+  // A request held at the closed gate for the old engine is refused once it stops.
+  const held = [];
+  runtime.gate.admit({ id: 1, webContentsId: 3, url: runtime.origin + '/', resourceType: 'mainFrame', method: 'GET' }, value => held.push(value.cancel));
+  runtime.gate.finished({ id: 1 });
+  runtime.gate.close();
+  runtime.gate.admit({ id: 2, webContentsId: 3, url: runtime.origin + '/api/status', resourceType: 'xhr', method: 'GET' }, value => held.push(value.cancel));
+  const epoch = runtime.epoch;
   const switching = runtime.switchProject(example);
   await assert.rejects(runtime.switchProject(example), /busy/);
   await switching;
   assert.ok(order.length >= 1 && order.every(([, spawned]) => spawned === 1), 'the old engine stopped before the second spawn');
-  assert.equal(runtime.suspended, false);
+  assert.deepEqual(held, [false, true]);
+  assert.equal(runtime.epoch, epoch + 1);
   assert.equal(runtime.state.status, 'ready');
   assert.equal(engines().length, 2);
   assert.equal(engines()[1].options.env.SESSION_SEARCH_DATA, example.data);
@@ -141,4 +148,53 @@ test('a project switch stops the current engine before one engine starts on the 
   assert.equal(engines()[1].options.env.HF_HOME, path.join(root, 'support/models'), 'model cache is shared, not copied');
   assert.equal(runtime.children.size, 1, 'exactly one engine is owned');
   await assert.rejects(runtime.switchProject({ data: 'relative/data', importRoot: null }), TypeError);
+});
+
+test('the engine gate holds requests during a check, keeps playback, counts admitted work and refuses stale documents', async () => {
+  const runtime = { epoch: 0 };
+  const gate = new EngineGate(runtime);
+  const decisions = [];
+  const request = (id, extra = {}) => gate.admit({ id, webContentsId: 1, url: 'http://127.0.0.1:9/api/status', resourceType: 'xhr', method: 'GET', ...extra }, value => decisions.push([id, value.cancel]));
+  request(1, { url: 'http://127.0.0.1:9/', resourceType: 'mainFrame' });
+  request(2, { url: 'http://127.0.0.1:9/api/search', method: 'POST' });
+  assert.equal(await gate.drain(30), false, 'an admitted POST is still running');
+  gate.close();
+  request(3);
+  request(4, { url: 'http://127.0.0.1:9/api/media/abc', resourceType: 'media' });
+  request(5, { url: 'http://127.0.0.1:9/api/media/abc', resourceType: 'media', method: 'POST' });
+  assert.deepEqual(decisions, [[1, false], [2, false], [4, false]], 'only original-recording playback passes a closed gate');
+  const drained = gate.drain(1000);
+  gate.finished({ id: 1 }); gate.finished({ id: 2 });
+  assert.equal(await drained, true);
+  gate.open();
+  assert.deepEqual(decisions.slice(3), [[3, false], [5, false]], 'held requests continue when the check refuses');
+  // Bounded hold: beyond the cap a request is refused rather than queued.
+  gate.close();
+  for (let id = 10; id < 80; id++) request(id);
+  assert.equal(decisions.filter(([id, cancel]) => id >= 10 && cancel).length, 70 - 64);
+  gate.cancelHeld();
+  assert.equal(decisions.filter(([id, cancel]) => id >= 10 && cancel).length, 70);
+  gate.open();
+  // After a switch, a document loaded for the previous engine reaches nothing, even on a
+  // repeated origin; a new main-frame load starts a document for the current engine.
+  runtime.epoch++;
+  request(90);
+  request(91, { url: 'http://127.0.0.1:9/', resourceType: 'mainFrame' });
+  request(92);
+  request(93, { webContentsId: undefined });
+  assert.deepEqual(decisions.slice(-4), [[90, true], [91, false], [92, false], [93, true]]);
+});
+
+test('a starting engine keeps its data root: useProject and switchProject refuse until it is ready or stopped', async t => {
+  const { root, runtime } = await fixture(t);
+  await runtime.initialise();
+  await runtime.prepare();
+  await runtime.stopEngine();
+  runtime.update('starting', 'engine', 'Starting your private archive engine.');
+  assert.throws(() => runtime.useProject({ data: path.join(root, 'elsewhere'), importRoot: null }), /Stop the engine/);
+  await assert.rejects(runtime.switchProject({ data: path.join(root, 'elsewhere'), importRoot: null }), /not prepared/);
+  assert.equal(runtime.project.data, path.join(root, 'support/data'));
+  runtime.update('error', 'engine', 'The archive engine stopped.');
+  runtime.useProject({ data: path.join(root, 'elsewhere'), importRoot: null });
+  assert.equal(runtime.project.data, path.join(root, 'elsewhere'));
 });
