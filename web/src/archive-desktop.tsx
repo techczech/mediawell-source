@@ -21,7 +21,6 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
   const awaitingImport = useRef<string | null>(null);
   const [importAttempt, setImportAttempt] = useState(false);
   const [currentImportId, setCurrentImportId] = useState<string | null>(null);
-  const uncertainImport = useRef(false);
   const [notice, setNotice] = useState('');
   const [mode, setMode] = useState<'local' | 'remote'>('local');
   const [url, setUrl] = useState('');
@@ -78,18 +77,20 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
   function observeImport(next: DesktopState) {
     if (!awaitingImport.current) return;
     if (next.job.import_id !== awaitingImport.current) {
-      if (uncertainImport.current && !['importing', 'pausing'].includes(next.job.state)) {
-        awaitingImport.current = null; uncertainImport.current = false;
-        setError('No matching add outcome is available. Inspect the library before reviewing again; the lost response does not prove that nothing changed.');
-      }
+      // The latest-job record can be superseded before a poll observes completion,
+      // even when the original response was received. Retire the local wait without
+      // inventing that earlier outcome or silently blocking future selections.
+      awaitingImport.current = null; setNotice('');
+      setError('No matching add outcome is available. Its exact outcome was not observed. Inspect the library before reviewing again; this does not prove that nothing changed.');
+      void refreshRef.current();
       return;
     }
-    uncertainImport.current = false; setError('');
+    setError('');
     if (['importing', 'pausing'].includes(next.job.state)) {
       setNotice('Adding reviewed sources to the library. Processing has not started.');
       return;
     }
-    awaitingImport.current = null;
+    awaitingImport.current = null; setNotice('');
     const report = next.job.import_report;
     if (next.job.state === 'idle' && next.job.phase === 'import' && report) {
       setNotice(`${report.imported} added, ${report.duplicate} duplicate, ${report.repaired || 0} source locations repaired, ${report.rejected} rejected. ${report.imported ? 'Added to library, waiting for processing. Adding does not make media searchable.' : 'No new sources added. Choose other files or check existing library items.'}`);
@@ -156,7 +157,7 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
     if (!importPreview || working.current || awaitingImport.current) return;
     const confirmation = importPreview.confirmation_id;
     void perform('Add media to library', async () => {
-      awaitingImport.current = confirmation; uncertainImport.current = false; setCurrentImportId(confirmation);
+      awaitingImport.current = confirmation; setCurrentImportId(confirmation);
       setImportPreview(null); setAnalysis(null); selectedPaths.current = [];
       try {
         const next = await desktopApi.import(confirmation);
@@ -165,7 +166,6 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
       } catch {
         // A lost response can follow a committed request. Poll its identity, never
         // claim nothing changed or retry a consumed confirmation automatically.
-        uncertainImport.current = true;
         if (alive.current) setError('The add response was not received. The request may still be running. Refresh status and inspect the library before reviewing again.');
       }
       retry.current = null;
@@ -325,6 +325,7 @@ export function DesktopPanel({ desktop, panel, setPanel, recordings, onProcessin
   const locked = !!pending || !!job && ['importing', 'processing', 'pausing'].includes(job.state);
   const candidateReport = state?.import_report || job?.import_report;
   const report = candidateReport && typeof candidateReport.imported === 'number' ? candidateReport : null;
+  const reportCommitted = job?.state === 'idle' && job.phase === 'import';
   const neededModels = state?.required_local_models || state?.required_processing_models || ['embedding', 'transcription'];
   const packagesMissing = !!state?.models.some(model => neededModels.includes(model.id) && model.packages_ready === false);
   const remoteCredentialMissing = desktop.mode === 'remote' && (desktop.clearToken || !desktop.token && !state?.settings.remote_token_set);
@@ -386,7 +387,7 @@ export function DesktopPanel({ desktop, panel, setPanel, recordings, onProcessin
           {desktop.importPreview.errors?.slice(0,100).map((item,index)=><p className="small" key={index}>{item.name}: {item.reason}</p>)}
           </details>
         </section>}
-        {report && !desktop.analysis && !desktop.importPreview && <section className="import-report" aria-live="polite"><h3>{desktop.currentImportId && desktop.currentImportId === job?.import_id ? 'This add attempt report' : 'Previous import report'}</h3><p>{report.imported} added to library · {report.duplicate} duplicate · {report.rejected} rejected · {report.repaired || 0} source locations repaired</p>{report.errors?.slice(0,20).map((failure, index) => <p key={index} className="small"><strong>{failure.name}</strong>: {failure.reason}</p>)}{!!report.rejected && <p className="small muted">Correct the listed file problems and add the sources again. Existing sources are preserved.</p>}</section>}
+        {report && !desktop.analysis && !desktop.importPreview && <section className="import-report" aria-live="polite"><h3>{desktop.currentImportId && desktop.currentImportId === job?.import_id ? 'This add attempt report' : 'Previous import report'}</h3><p>{reportCommitted ? `${report.imported} added to library · ${report.duplicate} duplicate · ${report.rejected} rejected · ${report.repaired || 0} source locations repaired` : `${report.imported} prepared for addition · ${report.duplicate} duplicate · ${report.rejected} rejected · ${report.repaired || 0} locations prepared for repair. No completed addition is confirmed by this report.`}</p>{report.errors?.slice(0,20).map((failure, index) => <p key={index} className="small"><strong>{failure.name}</strong>: {failure.reason}</p>)}{!!report.rejected && <p className="small muted">Correct the listed file problems and add the sources again. Existing sources are preserved.</p>}</section>}
         <div className="archive-columns"><section className="archive-sources"><h3>Recording sources</h3><label className="filter-input"><input placeholder="Find a title or status…" aria-label="Find an imported recording" value={desktop.filter} onChange={event => desktop.setFilter(event.target.value)}/></label><div className="archive-source-list">{visible.map(recording => <div className="archive-source" key={recording.id}><strong>{recording.title}</strong><span>{recording.media_kind}{recording.media_kind==='image' && ` · ${recording.width} × ${recording.height}`} · {recording.source_available===false ? 'Source missing · Add files to reconnect · ' : ''}{recording.status === 'indexed' ? `${recording.passages} searchable passages` : recording.status === 'error' ? (recording.error || 'Needs attention · reselect a missing source or retry processing') : recording.status === 'pending' ? 'Added · waiting for processing' : recording.status}</span></div>)}{!visible.length && <p className="empty-small">{recordings.length ? 'No titles or statuses match.' : 'Choose recordings to begin.'}</p>}</div></section>
         <section className="archive-queue"><h3>Processing queue</h3><p className="queue-state" role="status">{job?.state === 'pausing' ? 'Pausing after the current recording' : job?.state}</p>{job?.phase && <p className="small muted">{job.phase}</p>}<p className="small">{state.pending_recordings ?? recordings.filter(r => r.status !== 'indexed').length} recordings awaiting processing</p><p className="small muted">Latest operation: {job?.completed || 0} of {job?.queued || 0} completed</p><progress aria-label="Completed recordings" value={job?.completed || 0} max={job?.queued || 1}/>
           {job?.error && <p className="error-message" role="alert">{job.error}</p>}
