@@ -92,3 +92,17 @@ test('export images are synced, with their folder, before the Markdown that refe
   await assert.rejects(research.writeResearchExport(path.join(dir,'note.md'),'research-one',{markdown:'x\n',assets:[{name,data:bytes.toString('base64')}]}));
   assert.deepEqual(await fs.readdir(path.join(dir,'research-one.assets')),[name]);
 }));
+
+test('read-only import analysis uses the same typed content path', async () => {
+  const {parseContentArgs}=await import('../mediawell-content-cli.mjs');
+  const {contentDispatch}=await import('../mediawell-content.mjs');
+  const root=await fs.mkdtemp(path.join(path.resolve(__dirname,'../..'),'.build/mediawell-guided-import/content-'));
+  try {
+    const source=path.join(root,'source.png');await fs.writeFile(source,'synthetic');
+    const request=parseContentArgs(['import-analyse','--path',source,'--json']);
+    const calls=[];
+    const runtime={state:{status:'ready'},request:async(route,options)=>{calls.push({route,options});return new Response(JSON.stringify({counts:{image:1}}));}};
+    assert.deepEqual(await contentDispatch(runtime,root,request),{counts:{image:1}});
+    assert.deepEqual(calls,[{route:'/api/desktop/import/analyse',options:{method:'POST',body:{paths:[source]}}}]);
+  } finally {await fs.rm(root,{recursive:true,force:true});}
+});

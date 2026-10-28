@@ -354,7 +354,7 @@ class DesktopEngineTests(unittest.TestCase):
                     for name, data in members: z.writestr(name, data)
                 try: extract_standard_zip(archive); raise AssertionError("Unsafe ZIP was accepted")
                 except Exception as error: assert not isinstance(error, AssertionError)
-                assert not list((DATA / "imports").iterdir())
+                assert not (DATA / "imports").exists() or not list((DATA / "imports").iterdir())
             entry = zipfile.ZipInfo("link.mp4"); entry.create_system=3; entry.external_attr=(stat.S_IFLNK|0o777)<<16
             with zipfile.ZipFile(archive, "w") as z: z.writestr(entry, "../../outside")
             try: extract_standard_zip(archive); raise AssertionError("Link accepted")

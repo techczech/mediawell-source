@@ -62,6 +62,9 @@ def cleanup_extractions():
 
 def extract_standard_zip(source, cancelled=lambda: False):
     """Never extract links, device files, traversal paths, encrypted or bomb members."""
+    from .import_preflight import zip_members, require_staging_space
+    members_checked = zip_members(source)
+    require_staging_space(sum(m.file_size for m in members_checked if not m.is_dir() and Path(m.filename).suffix.lower() in MEDIA))
     root = DATA / "imports"
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     staging = Path(tempfile.mkdtemp(prefix=".extract-", dir=root))

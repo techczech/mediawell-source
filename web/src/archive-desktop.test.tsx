@@ -42,6 +42,7 @@ window.fetch = (async (input, options) => {
     model.status = path.endsWith('cancel') ? 'absent' : 'downloading';
     return response(fixture);
   }
+  if (path === 'desktop/import/analyse') return response({counts:{audio:0,video:1,image:0},logical_bytes:80,staging_bytes:0,available_bytes:10000,unsupported:0,rejected:0,complete:true,can_review:true,issues:[],limits:{candidates:10000,zip_bytes:107374182400,member_bytes:34359738368}});
   if (path === 'desktop/import/cancel') return response({cancelled:true});
   if (path === 'desktop/import/preview') return response({ confirmation_id: 'synthetic-confirmation', imported: 1, duplicate: 1, repaired: 0, rejected: 1, errors: [{name:'damaged.zip',reason:'Unsupported ZIP.'}], items: [{ id:'still',name:'still.png',media_kind:'image',width:17,height:11,duration:null,size_bytes:80,action:'import' }] });
   if (path === 'recordings/still/passages') return response([]);
@@ -50,7 +51,7 @@ window.fetch = (async (input, options) => {
   if (path === 'desktop/import') {
     assert(body.confirmation_id === 'synthetic-confirmation' && !body.paths, 'Import skipped its confirmation capability');
     fixture.import_report = { imported: 1, duplicate: 1, rejected: 1, errors: [{ name: 'damaged.zip', reason: 'Unsupported ZIP. Select a standard ZIP or recording file.' }] };
-    fixture.job = { state: 'idle', completed: 0, queued: 1, import_report: fixture.import_report };
+    fixture.job = { state: 'idle', phase: 'import', import_id: String(body.confirmation_id), completed: 0, queued: 1, import_report: fixture.import_report };
     recordings = [{ id: 'synthetic-recording', title: 'Synthetic recording', media_kind:'video',width:null,height:null,mime_type:'video/mp4',size_bytes:100,has_video:true,source_available:true,duration: 10, status: 'pending', passages: 0, transcript_source: null, has_audio: true }];
     return response(fixture);
   }
@@ -129,20 +130,23 @@ async function runKeyboardTests() {
   fixture.models[0].status = 'ready';
   await paletteCommand('Refresh model and processing status');
   await paletteCommand('Manage archive and processing queue');
-  for (const label of ['Add files','Add folder','Import ZIP']) {
+  for (const label of ['Choose files…','Choose folder…','Choose ZIP…']) {
     const before=calls.filter(call=>call.path==='desktop/import').length;
     button(label).click(); await settle();
+    assert(dialog()?.textContent?.includes('Selected, not yet added'), 'Selection analysis was not shown');
+    button('Review files').click(); await settle();
     assert(dialog()?.textContent?.includes('Review media import'), 'Import preview was not shown');
     assert(calls.filter(call=>call.path==='desktop/import').length===before, 'Selection wrote the catalogue before confirmation');
     assert(dialog()?.textContent?.includes('17 × 11'), 'Preview omitted true image dimensions');
     button('Add to library').click(); await settle();
   }
-  button('Add files').click(); await settle();
+  button('Choose files…').click(); await settle();
+  button('Review files').click(); await settle();
   const beforeCancel=calls.filter(call=>call.path==='desktop/import').length;
   button('Cancel import').click(); await settle();
   assert(calls.filter(call=>call.path==='desktop/import').length===beforeCancel, 'Cancel submitted an import');
   assert(['files', 'folder', 'archive'].every(kind => native.includes(kind)), 'Native source kinds differ from preload contract');
-  assert(dialog()?.textContent?.includes('1 imported · 1 duplicate · 1 rejected'), 'Import report missing aggregate counts');
+  assert(dialog()?.textContent?.includes('1 added to library · 1 duplicate · 1 rejected'), 'Import report missing aggregate counts');
   assert(dialog()?.textContent?.includes('damaged.zip'), 'Rejected source missing from aggregate report');
   button('Start processing').click(); await settle();
   button('Pause after recording').click(); await settle();

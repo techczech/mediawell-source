@@ -105,7 +105,7 @@ function LibraryTable({ app }: {
       <p>
         {app.recordings.length? 'Change the type or title filter to see more items.':'Add audio, video or images, review the import, then prepare and process them.'}
       </p>
-      <button onClick={() => app.desktop.execute('desktop-import-files')}>
+      <button onClick={() => app.desktop.execute('desktop-archive')}>
         <Plus size={16} />Add media</button>
     </div>}
   </section>;
@@ -311,7 +311,7 @@ export default function MediaWellApp() {
             </button>)}
           </div>}
           <OperationalState app={app} />
-          <button className="mw-add" onClick={() => app.desktop.execute('desktop-import-files')}>
+          <button className="mw-add" onClick={() => app.desktop.execute('desktop-archive')}>
             <Plus size={16} />Add media</button>
         </aside>
         <main className="mw-primary">
@@ -417,6 +417,7 @@ export default function MediaWellApp() {
       desktopState={app.desktop} />
     <DesktopPanel
       desktop={app.desktop}
+      onProcessingSetup={() => app.commands.find(command => command.id === 'desktop-processing-setup')?.run()}
       panel={app.panel}
       setPanel={app.setPanel}
       recordings={app.recordings} />

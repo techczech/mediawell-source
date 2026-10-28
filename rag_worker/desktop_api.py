@@ -139,17 +139,36 @@ def model_cancel(request: ModelRequest):
     return safe_control(operation)
 
 
+def validate_import_paths(paths):
+    from .import_preflight import real_path
+    if any(not path or len(path) > 8192 or "\x00" in path for path in paths):
+        raise DesktopError('Select valid original media paths.')
+    owned = import_root()
+    if owned is not None and any(not real_path(Path(path)) or not Path(path).resolve().is_relative_to(owned) for path in paths):
+        raise DesktopError("The teaching example accepts only its own synthetic media. Remove the example to add your media to your library.")
+    if any(not real_path(Path(path)) for path in paths):
+        raise DesktopError('Select absolute original media paths without links.')
+
+
+@router.post('/import/analyse')
+def analyse_import(request: ImportPreviewRequest):
+    def operation():
+        validate_import_paths(request.paths)
+        from .import_preflight import analyse_sources
+        return analyse_sources(request.paths)
+    return safe_control(operation)
+
+
 @router.post("/import/preview")
 def preview_import(request: ImportPreviewRequest):
     def operation():
         if manager.busy():
             raise DesktopError("Wait for the current job before reviewing an import.")
-        if any(not path or len(path) > 8192 or "\x00" in path for path in request.paths):
-            raise DesktopError("Select valid media files, a folder or a standard ZIP.")
-        owned = import_root()
-        if owned is not None and any(not Path(path).is_absolute() or Path(path).is_symlink() or
-                                     not Path(path).resolve().is_relative_to(owned) for path in request.paths):
-            raise DesktopError("The teaching example accepts only its own synthetic media. Remove the example to add your media to your library.")
+        validate_import_paths(request.paths)
+        from .import_preflight import analyse_sources
+        analysis = analyse_sources(request.paths)
+        if not analysis['can_review']:
+            raise DesktopError('Selection cannot be reviewed. Run selection analysis and choose a smaller, readable selection with sufficient ZIP staging space.')
         from .desktop_import import import_sources
         report = import_sources(request.paths, preview=True)
         confirmation_id = secrets.token_hex(24)
@@ -166,7 +185,7 @@ def import_recordings(request: ImportRequest):
         plan = confirmed_plan(request.confirmation_id)
         if plan is None or request.paths is not None or time.time() - plan.get('created', 0) > 900:
             raise DesktopError("Review the media import and confirm Add to library before importing.")
-        manager.start("import", {"paths": plan['paths'], "expected": plan['expected']})
+        manager.start("import", {"paths": plan['paths'], "expected": plan['expected'], "import_id": request.confirmation_id})
         plan_path.unlink(missing_ok=True)
         return state()
     return safe_control(operation)

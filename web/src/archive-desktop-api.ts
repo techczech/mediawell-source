@@ -21,9 +21,11 @@ export type ConnectionTest = {ok:boolean;detail:string;roles?:Partial<Record<Inf
 export type DesktopModel = {
   id: string; name: string; purpose: string; size_bytes: number;
   status: 'absent' | 'downloading' | 'ready' | 'error';
+  packages_ready?: boolean; package_detail?: string;
   error?: string; downloaded_bytes?: number; total_bytes?: number;
   licence?: string; licence_url?: string; completed_files?: number; total_files?: number;
 };
+export type ImportAnalysis = {counts:Record<'audio'|'video'|'image',number>;logical_bytes:number;staging_bytes:number;available_bytes:number|null;unsupported:number;rejected:number;complete:boolean;can_review:boolean;issues:{name:string;reason:string}[];limits:{candidates:number;zip_bytes:number;member_bytes:number}};
 export type ImportItem = MediaFields & {id:string;name:string;sha256:string;action:'import'|'duplicate'|'repair'};
 export type ImportReport = { repaired?:number; items?:ImportItem[]; imported: number; duplicate: number; rejected: number; errors?: { name: string; reason: string }[] };
 export type ImportPreview = ImportReport & {confirmation_id:string;items:ImportItem[]};
@@ -40,7 +42,7 @@ export type DesktopState = {
   settings: InferenceSettings;
   job: {
     state: 'idle' | 'importing' | 'processing' | 'pausing' | 'paused' | 'error';
-    phase?: string; completed: number; queued: number; error?: string; import_report?: ImportReport;
+    import_id?: string; phase?: string; completed: number; queued: number; error?: string; import_report?: ImportReport;
   };
   import_report?: ImportReport;
   history: { at?: string; time?: number; inference_mode?: string; remote_url?: string; remote_consent?: boolean }[];
@@ -70,6 +72,7 @@ export const desktopApi = {
   state: () => api<DesktopState>('desktop/state'),
   download: (id: string) => api<DesktopState>('desktop/models/download', { id }),
   cancel: (id: string) => api<DesktopState>('desktop/models/cancel', { id }),
+  analyseImport: (paths: string[]) => api<ImportAnalysis>('desktop/import/analyse', { paths }),
   previewImport: (paths: string[]) => api<ImportPreview>('desktop/import/preview', { paths }),
   cancelImport: (confirmation_id: string) => api<{cancelled:boolean}>('desktop/import/cancel', { confirmation_id }),
   import: (confirmation_id: string) => api<DesktopState>('desktop/import', { confirmation_id }),

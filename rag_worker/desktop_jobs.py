@@ -118,7 +118,8 @@ class JobManager:
             else:
                 previous = self.job()
                 private_json(DATA / JOB, IDLE | {"state": "importing" if operation == "import" else "processing",
-                                               "phase": "starting", "import_report": previous.get("import_report", {})})
+                                               "phase": "starting", "import_id": payload.get("import_id") if operation == "import" and isinstance(payload, dict) else None,
+                                               "import_report": {} if operation == "import" else previous.get("import_report", {})})
             (DATA / "desktop-pause-request").unlink(missing_ok=True)
             try:
                 child_env = os.environ.copy()
@@ -230,7 +231,7 @@ def main():
         previous = read_json(DATA / JOB, {})
         if cancelled() and fields.get("state") in {"processing", "importing"}:
             fields["state"] = "pausing"
-        value = IDLE | {"import_report": previous.get("import_report", {})} | fields
+        value = IDLE | {"import_id": previous.get("import_id"), "import_report": previous.get("import_report", {})} | fields
         private_json(DATA / JOB, value)
         progress(**{k: v for k, v in value.items() if k != "import_report"})
 

@@ -5,6 +5,7 @@ const DESKTOP = {
   coverage: { flags: ['--mode', '--media-kind', '--source'], positional: 0 },
   source: { flags: [], positional: 1 },
   passages: { flags: [], positional: 1 },
+  'import-analyse': { flags: ['--path'], positional: 0 },
   'import-preview': { flags: ['--path'], positional: 0 },
   'import-confirm': { flags: [], positional: 1 },
   'import-cancel': { flags: [], positional: 1 },
@@ -35,7 +36,7 @@ function parseDesktop(action, rest) {
   if (values['--media-kind'] !== undefined) input.media_kind = values['--media-kind'];
   if (values['--mode'] !== undefined) input.mode = values['--mode'];
   if (values['--source'] !== undefined) { if (!identifier(values['--source'])) throw new Error('Invalid source.'); input.source = values['--source']; }
-  if (action === 'import-preview') { if (!paths.length) throw new Error('Name at least one --path.'); input.paths = paths; }
+  if (['import-analyse', 'import-preview'].includes(action)) { if (!paths.length) throw new Error('Name at least one --path.'); input.paths = paths; }
   if (['source', 'passages', 'import-confirm', 'import-cancel'].includes(action)) request.id = positional[0];
   if (action === 'process') input.action = positional[0];
   if (action === 'model-download') { input.id = positional[0]; input.licence = values['--accept-licence']; }

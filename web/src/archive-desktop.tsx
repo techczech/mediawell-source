@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Archive, Check, Download, FolderPlus, LoaderCircle, RefreshCw, Settings2 } from 'lucide-react';
 import { Modal } from './session-commands';
 import type { Command, Recording } from './session-types';
-import { bytes, desktopApi, inferenceInput, type DesktopState, type SourceKind, type ImportPreview } from './archive-desktop-api';
+import { bytes, desktopApi, inferenceInput, type DesktopState, type SourceKind, type ImportPreview, type ImportAnalysis } from './archive-desktop-api';
 
 type DesktopPanel = 'archive' | 'models' | 'inference';
 type TestResult = { ok: boolean; detail: string };
@@ -15,6 +15,13 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
   const [pending, setPending] = useState('');
   const [error, setError] = useState('');
   const [importPreview, setImportPreview] = useState<ImportPreview | null>(null);
+  const [analysis, setAnalysis] = useState<ImportAnalysis | null>(null);
+  const selectedPaths = useRef<string[]>([]);
+  const selection = useRef(0);
+  const awaitingImport = useRef<string | null>(null);
+  const [importAttempt, setImportAttempt] = useState(false);
+  const [currentImportId, setCurrentImportId] = useState<string | null>(null);
+  const uncertainImport = useRef(false);
   const [notice, setNotice] = useState('');
   const [mode, setMode] = useState<'local' | 'remote'>('local');
   const [url, setUrl] = useState('');
@@ -46,6 +53,7 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
       const next = await desktopApi.state();
       if (!alive.current || request !== revision.current) return;
       setState(next);
+      observeImport(next);
       if (connectionFailed.current) { connectionFailed.current = false; setError(''); retry.current = null; }
       if (!initialised.current) {
         initialised.current = true; syncSettings(next.settings);
@@ -67,6 +75,29 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
     return () => { alive.current = false; clearInterval(timer); };
   }, [bridge]);
 
+  function observeImport(next: DesktopState) {
+    if (!awaitingImport.current) return;
+    if (next.job.import_id !== awaitingImport.current) {
+      if (uncertainImport.current && !['importing', 'pausing'].includes(next.job.state)) {
+        awaitingImport.current = null; uncertainImport.current = false;
+        setError('No matching add outcome is available. Inspect the library before reviewing again; the lost response does not prove that nothing changed.');
+      }
+      return;
+    }
+    uncertainImport.current = false; setError('');
+    if (['importing', 'pausing'].includes(next.job.state)) {
+      setNotice('Adding reviewed sources to the library. Processing has not started.');
+      return;
+    }
+    awaitingImport.current = null;
+    const report = next.job.import_report;
+    if (next.job.state === 'idle' && next.job.phase === 'import' && report) {
+      setNotice(`${report.imported} added, ${report.duplicate} duplicate, ${report.repaired || 0} source locations repaired, ${report.rejected} rejected. ${report.imported ? 'Added to library, waiting for processing. Adding does not make media searchable.' : 'No new sources added. Choose other files or check existing library items.'}`);
+    } else {
+      setError('Adding stopped before a successful outcome was confirmed. Check the library and current report before reviewing again. ' + (next.job.error || ''));
+    }
+    void refreshRef.current();
+  }
   async function perform(label: string, operation: () => Promise<void>) {
     if (working.current) return;
     working.current = true; connectionFailed.current = false; revision.current++; setPending(label); setError(''); setNotice('');
@@ -80,35 +111,85 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
     }
     finally { working.current = false; if (alive.current) setPending(''); }
   }
-  const importSources = (kind: SourceKind) => void perform('Review media import', async () => {
-    if (!bridge) return;
-    const paths = await bridge.chooseSources(kind);
-    if (!paths.length) { setNotice('No sources selected.'); return; }
-    setImportPreview(await desktopApi.previewImport(paths));
+  const importSources = (kind: SourceKind) => {
     setPanel('archive');
-  });
+    if (working.current || awaitingImport.current || state?.job.state === 'importing') return;
+    void perform('Choose media sources', async () => {
+      if (!bridge) return;
+      const paths = await bridge.chooseSources(kind);
+      if (!alive.current) return;
+      if (!paths.length) {
+        setNotice(importPreview ? 'Selection cancelled. Your previous review remains available; nothing new was added.' : analysis ? 'Selection cancelled. Your previous selection remains; nothing was added.' : 'Selection cancelled. No sources were added. Choose files, a folder or a ZIP to begin.');
+        retry.current = null; return;
+      }
+      const current = ++selection.current;
+      // The old token can no longer be confirmed from this selection.
+      const previous = importPreview?.confirmation_id;
+      setImportPreview(null); setAnalysis(null); setImportAttempt(true);
+      selectedPaths.current = paths;
+      if (previous) await desktopApi.cancelImport(previous);
+      if (!alive.current || current !== selection.current) return;
+      setPending('Checking selection metadata');
+      try {
+        const result = await desktopApi.analyseImport(paths);
+        if (!alive.current || current !== selection.current) return;
+        setAnalysis(result); retry.current = null;
+      } catch (failure) {
+        if (!alive.current || current !== selection.current) return;
+        throw failure;
+      }
+    });
+  };
+  const reviewImport = () => {
+    setPanel('archive');
+    if (!analysis?.can_review || !selectedPaths.current.length) return;
+    const current = selection.current;
+    const paths = [...selectedPaths.current];
+    void perform('Review files · verifying sources', async () => {
+      const preview = await desktopApi.previewImport(paths);
+      if (!alive.current || current !== selection.current) return;
+      setImportPreview(preview); retry.current = null;
+    });
+  };
   const confirmImport = () => {
-    if (!importPreview) return;
+    setPanel('archive');
+    if (!importPreview || working.current || awaitingImport.current) return;
     const confirmation = importPreview.confirmation_id;
     void perform('Add media to library', async () => {
-      setState(await desktopApi.import(confirmation));
-      setImportPreview(null);
-      setNotice('Confirmed sources are being added. Choose Start processing when ready.');
-      await refreshRef.current();
+      awaitingImport.current = confirmation; uncertainImport.current = false; setCurrentImportId(confirmation);
+      setImportPreview(null); setAnalysis(null); selectedPaths.current = [];
+      try {
+        const next = await desktopApi.import(confirmation);
+        if (!alive.current) return;
+        setState(next); observeImport(next);
+      } catch {
+        // A lost response can follow a committed request. Poll its identity, never
+        // claim nothing changed or retry a consumed confirmation automatically.
+        uncertainImport.current = true;
+        if (alive.current) setError('The add response was not received. The request may still be running. Refresh status and inspect the library before reviewing again.');
+      }
+      retry.current = null;
     });
   };
   const cancelImport = () => {
-    if (!importPreview) return;
-    const confirmation = importPreview.confirmation_id;
+    setPanel('archive');
+    if (working.current && !importPreview) {
+      ++selection.current; setAnalysis(null); selectedPaths.current = [];
+      retry.current = null;
+      setNotice('Selection analysis discarded. No sources were added. Waiting for the read-only check to finish.');
+      return;
+    }
+    const confirmation = importPreview?.confirmation_id;
     void perform('Cancel media import', async () => {
-      await desktopApi.cancelImport(confirmation); setImportPreview(null);
-      setNotice('Import cancelled. No sources were added.'); retry.current = null;
+      if (confirmation) await desktopApi.cancelImport(confirmation);
+      ++selection.current; setImportPreview(null); setAnalysis(null); selectedPaths.current = [];
+      setNotice('Selection cancelled. No sources were added. Choose files to begin again.'); retry.current = null;
     });
   };
-  const process = (action: 'start' | 'pause' | 'resume' | 'reindex') => void perform(action === 'pause' ? 'Pause processing' : action === 'resume' ? 'Resume processing' : action === 'reindex' ? 'Reindex library' : 'Start processing', async () => {
+  const process = (action: 'start' | 'pause' | 'resume' | 'reindex') => { setPanel('archive'); void perform(action === 'pause' ? 'Pause processing' : action === 'resume' ? 'Resume processing' : action === 'reindex' ? 'Reindex library' : 'Start processing', async () => {
     setState(await desktopApi.process(action));
     await refreshRef.current();
-  });
+  }); };
   const download = (id: string) => {
     const model = state?.models.find(item => item.id === id);
     if (!model || model.status === 'ready' || model.status === 'downloading') return;
@@ -151,6 +232,7 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
     { id: 'desktop-archive', label: 'Manage archive and processing queue', shortcut: '', run: () => open('archive') },
     { id: 'desktop-models', label: 'Manage models on this Mac', shortcut: '', run: () => open('models') },
     { id: 'desktop-inference', label: 'Configure local or remote inference', shortcut: '', run: () => open('inference') },
+    { id: 'desktop-import-review', label: 'Review selected media files', shortcut: '', run: reviewImport },
     { id: 'desktop-import-confirm', label: 'Add reviewed media to library', shortcut: '', run: confirmImport },
     { id: 'desktop-import-cancel', label: 'Cancel reviewed media import', shortcut: '', run: cancelImport },
     { id: 'desktop-import-files', label: 'Import media files', shortcut: '', run: () => importSources('files') },
@@ -180,7 +262,7 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
   function execute(id: string) { commands.find(command => command.id === id)?.run(); }
   const remote = state?.settings.inference_mode === 'remote';
   const readiness = !!state && (state.processing_ready ?? (remote ? state.settings.remote_consent : (state.required_processing_models || ['embedding', 'transcription']).every(id => state.models.some(model => model.id === id && model.status === 'ready'))));
-  return { bridge, state, pending, error, notice, importPreview, mode, url, token, clearToken, consent, testResult, filter, licences, inferenceBusy,
+  return { bridge, state, pending, error, notice, importPreview, analysis, importAttempt, currentImportId, mode, url, token, clearToken, consent, testResult, filter, licences, inferenceBusy,
     reindexReview, setReindexReview, confirmReindex: () => { setReindexReview(false); process('reindex'); }, setFilter, setLicences, commands, execute, remote, readiness, discardCredential, editDraft, setMode, setUrl, setToken, setConsent, setClearToken,
     hasRetry: !!retry.current };
 }
@@ -214,12 +296,22 @@ export function DesktopProgress({ desktop }: { desktop: DesktopController }) {
   const active = state && ['importing', 'processing', 'pausing', 'paused', 'error'].includes(state.job.state);
   if (readiness && !active && !error) return null;
   return <div className="desktop-progress-strip" role="status">
-    <span>{error || (!state ? 'Connecting to the archive engine…' : !readiness ? 'Prepare this Mac: download models or configure your inference worker.' : `${state.job.state} · ${state.job.completed} completed · ${Math.max(0, state.job.queued - state.job.completed)} remaining`)}</span>
-    <button disabled={!!pending} onClick={() => execute(error ? desktop.hasRetry ? 'desktop-retry' : 'desktop-refresh' : !readiness ? 'desktop-models' : 'desktop-archive')}>{error ? desktop.hasRetry ? 'Retry action' : 'Refresh status' : !readiness ? 'Set up models' : 'Manage queue'}</button>
+    <span>{error || (!state ? 'Connecting to the archive engine…' : !readiness ? 'Added sources are waiting for processing. Manage recordings shows the required setup.' : `${state.job.state} · ${state.job.completed} completed · ${Math.max(0, state.job.queued - state.job.completed)} remaining`)}</span>
+    <button disabled={!!pending} onClick={() => execute(error && !desktop.importAttempt ? desktop.hasRetry ? 'desktop-retry' : 'desktop-refresh' : 'desktop-archive')}>{error ? desktop.hasRetry ? 'Retry action' : 'Refresh status' : !readiness ? 'Review processing setup' : 'Manage queue'}</button>
   </div>;
 }
 
-export function DesktopPanel({ desktop, panel, setPanel, recordings }: { desktop: DesktopController; panel: string | null; setPanel: (panel: string | null) => void; recordings: Recording[] }) {
+export function DesktopPanel({ desktop, panel, setPanel, recordings, onProcessingSetup }: { desktop: DesktopController; panel: string | null; setPanel: (panel: string | null) => void; recordings: Recording[]; onProcessingSetup?: () => void }) {
+  const body = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (panel !== 'archive') return;
+    const frame = requestAnimationFrame(() => {
+      if (!body.current) return;
+      body.current.scrollTop = 0;
+      body.current.focus({preventScroll:true});
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [panel, desktop.pending, desktop.error, desktop.notice, desktop.analysis, desktop.importPreview]);
   const previousPanel = useRef(panel);
   useEffect(() => {
     if (previousPanel.current === 'inference' && panel !== 'inference') desktop.discardCredential();
@@ -233,13 +325,22 @@ export function DesktopPanel({ desktop, panel, setPanel, recordings }: { desktop
   const locked = !!pending || !!job && ['importing', 'processing', 'pausing'].includes(job.state);
   const candidateReport = state?.import_report || job?.import_report;
   const report = candidateReport && typeof candidateReport.imported === 'number' ? candidateReport : null;
+  const neededModels = state?.required_local_models || state?.required_processing_models || ['embedding', 'transcription'];
+  const packagesMissing = !!state?.models.some(model => neededModels.includes(model.id) && model.packages_ready === false);
   const remoteCredentialMissing = desktop.mode === 'remote' && (desktop.clearToken || !desktop.token && !state?.settings.remote_token_set);
   const visible = recordings.filter(recording => `${recording.title} ${recording.status}`.toLowerCase().includes(desktop.filter.toLowerCase()));
   return <Modal open={open} onClose={() => setPanel(null)} title={open ? panelNames[panel as DesktopPanel] : 'MediaWell'}>
-    <div className={`modal-body desktop-body ${panel === 'archive' ? 'desktop-archive-body' : ''}`}>
+    <div ref={body} tabIndex={-1} className={`modal-body desktop-body ${panel === 'archive' ? 'desktop-archive-body' : ''}`}>
       {error && <div className="error-message" role="alert">{error}<button disabled={!!pending} onClick={() => execute(desktop.hasRetry ? 'desktop-retry' : 'desktop-refresh')}>{desktop.hasRetry ? 'Retry action' : 'Refresh status'}</button></div>}
       {pending && <p className="desktop-notice" role="status"><LoaderCircle className="spin" size={16}/>{pending}…</p>}
       {notice && <p className="desktop-notice" role="status"><Check size={16}/>{notice}</p>}
+      {state && panel === 'archive' && !desktop.analysis && !desktop.importPreview && !pending && !!state.pending_recordings && <section className="import-next-step" aria-label="Added sources awaiting processing">
+        <p>{state.pending_recordings} sources are in the library and waiting for processing. They are not yet searchable.</p>
+        {desktop.readiness ? <button className="primary-button" disabled={locked || downloading} onClick={() => execute(job?.state === 'paused' ? 'desktop-process-resume' : 'desktop-process-start')}>{job?.state === 'paused' ? 'Resume processing' : 'Start processing'}</button> : <>
+          <p>{packagesMissing ? 'Local processing packages are missing. Open Processing setup first; model weights are a separate step in Models.' : 'Processing needs prepared models and a ready inference destination. Check Processing setup, Models and Inference settings below.'}</p>
+          {onProcessingSetup && <button className="secondary-button" onClick={() => { setPanel(null); onProcessingSetup(); }}>Open Processing setup</button>}
+        </>}
+      </section>}
       {!state && <div className="empty-state"><h3>Connecting to the archive engine</h3><p>The runtime is managed by MediaWell. Retry if the engine is unavailable.</p><button onClick={() => execute('desktop-refresh')}>Retry connection</button></div>}
       {state && panel === 'models' && <>
         <RoleDestinations state={state}/>
@@ -259,21 +360,40 @@ export function DesktopPanel({ desktop, panel, setPanel, recordings }: { desktop
       {state && panel === 'archive' && <>
         {state.embedding_index?.reindex_required && <p role="alert" className="error-message">This index uses an incompatible or unknown embedding space. Reindex explicitly before searching or processing.</p>}
         {desktop.reindexReview && <section aria-label="Review library reindex"><h3>Reindex this library?</h3><p>Every source becomes unavailable to search until it is rebuilt with the selected embedding contract. Source and evidence identifiers are preserved. This uses the selected transcription and embedding destinations and their transfer consent.</p><button disabled={locked || !!desktop.importPreview} onClick={desktop.confirmReindex}>Reindex library</button><button onClick={()=>desktop.setReindexReview(false)}>Cancel reindex</button></section>}
-        <p className="small muted desktop-intro">Add audio, video or image files, a folder, or a standard ZIP. Originals stay in place; ZIP contents are copied into private app storage. Processing starts only when you choose it.</p>
-        <div className="desktop-actions"><button className="secondary-button" disabled={locked} onClick={() => execute('desktop-import-files')}><FolderPlus size={15}/>Add files</button><button className="secondary-button" disabled={locked} onClick={() => execute('desktop-import-folder')}>Add folder</button><button className="secondary-button" disabled={locked} onClick={() => execute('desktop-import-zip')}>Import ZIP</button></div>
-        {desktop.importPreview && <section className="import-report" aria-label="Review media import"><h3>Review media import</h3><p>{desktop.importPreview.imported} new · {desktop.importPreview.duplicate} duplicate · {desktop.importPreview.repaired || 0} source locations repaired · {desktop.importPreview.rejected} rejected</p>
+        <p className="small muted desktop-intro">Add audio, video or image files, a folder, or a standard ZIP. Originals stay in place; ZIP contents are copied into private app storage. Choosing selects sources; Review files verifies them; Add to library confirms them. Processing is a separate step that makes added media searchable.</p>
+        <div className="desktop-actions"><button className="secondary-button" disabled={locked} data-import-choose="files" onClick={() => execute('desktop-import-files')}><FolderPlus size={15}/>Choose files…</button><button className="secondary-button" disabled={locked} onClick={() => execute('desktop-import-folder')}>Choose folder…</button><button className="secondary-button" disabled={locked} onClick={() => execute('desktop-import-zip')}>Choose ZIP…</button></div>
+        {desktop.analysis && !desktop.importPreview && <section className="import-report" aria-label="Selection analysis">
+          <h3>Selected, not yet added</h3>
+          <p>{!desktop.analysis.complete && 'At least '}{desktop.analysis.counts.audio} audio, {desktop.analysis.counts.video} video, {desktop.analysis.counts.image} images by file extension. These are preliminary counts; Review files checks whether media can be read.</p>
+          <p>{desktop.analysis.logical_bytes.toLocaleString()} logical bytes. {desktop.analysis.unsupported} unsupported entries skipped; {desktop.analysis.rejected} rejected.</p>
+          <p>{desktop.analysis.staging_bytes.toLocaleString()} bytes minimum ZIP staging; reference files need 0 copy bytes. {desktop.analysis.available_bytes === null ? 'App-data free space is unknown.' : `${desktop.analysis.available_bytes.toLocaleString()} bytes available on the app-data filesystem.`} Preview, index and peak processing overhead are unknown.</p>
+          <p>Current limits: 10,000 candidates; ZIP 100 GiB unpacked, 32 GiB per member. Select a subfolder if a limit is reached.</p>
+          {!Object.values(desktop.analysis.counts).some(Boolean) && <p>No supported media found. Nothing was added. Choose audio, video or raster image files.</p>}
+          <div className="desktop-actions"><button data-import-review className="primary-button" disabled={locked || !desktop.analysis.can_review} onClick={() => execute('desktop-import-review')}>Review files</button><button className="secondary-button" disabled={!!pending} onClick={() => execute('desktop-import-cancel')}>Discard selection</button></div>
+          {!desktop.analysis.can_review && <p>Review is unavailable for this selection. Check the issues below and choose a smaller or readable selection.</p>}
+          <div className="import-details">{desktop.analysis.issues.slice(0,20).map((issue,index)=><p key={index}>{issue.name}: {issue.reason}</p>)}</div>
+        </section>}
+        {pending === 'Checking selection metadata' && <button className="secondary-button" onClick={() => execute('desktop-import-cancel')}>Discard selection analysis</button>}
+        {desktop.importPreview && <section className="import-report" aria-label="Review media import"><h3>Selected, not yet added · Review media import</h3><p>{desktop.importPreview.imported} new · {desktop.importPreview.duplicate} duplicate · {desktop.importPreview.repaired || 0} source locations repaired · {desktop.importPreview.rejected} rejected</p>
           <p className="small muted">Audio is transcribed. Video is searched through speech and sampled frames. Still images are indexed visually. No processing starts until you choose Start processing.</p>
           <p className="small">{bytes(desktop.importPreview.items.reduce((total,item)=>total+(item.size_bytes||0),0))} selected. Processing time is not estimated. ZIP sources are copied; other originals stay in place.</p>
+          <div className="desktop-actions"><button data-import-confirm className="primary-button" disabled={locked || !(desktop.importPreview.imported || desktop.importPreview.repaired)} onClick={()=>execute('desktop-import-confirm')}>Add to library</button><button className="secondary-button" disabled={!!pending} onClick={()=>execute('desktop-import-cancel')}>Cancel import</button></div>
+          {locked && <p>Add to library is unavailable while another action or library job is running. Wait for it to finish.</p>}
+          {!(desktop.importPreview.imported || desktop.importPreview.repaired) && <p>Add to library is unavailable: {desktop.importPreview.duplicate ? 'these sources are already in the library. Nothing new will be added. Check their processing status below.' : 'no readable supported files passed review. Nothing was added. Choose other files or correct the listed problems.'}</p>}
+          <details className="import-details"><summary>Verified files and issues</summary>
           {desktop.importPreview.items.slice(0,100).map((item,index)=><p className="small" key={index}><strong>{item.name}</strong> · {item.media_kind}{item.media_kind==='image' ? ` · ${item.width} × ${item.height}` : ''} · {bytes(item.size_bytes||0)} · {item.action}</p>)}
           {desktop.importPreview.items.length>100 && <p className="small">Showing the first 100 of {desktop.importPreview.items.length} items.</p>}
-          {desktop.importPreview.errors?.map((item,index)=><p className="small" key={index}>{item.name}: {item.reason}</p>)}
-          <div className="desktop-actions"><button className="primary-button" disabled={locked || !(desktop.importPreview.imported || desktop.importPreview.repaired)} onClick={()=>execute('desktop-import-confirm')}>Add to library</button><button className="secondary-button" disabled={!!pending} onClick={()=>execute('desktop-import-cancel')}>Cancel import</button></div>
+          {desktop.importPreview.errors?.slice(0,100).map((item,index)=><p className="small" key={index}>{item.name}: {item.reason}</p>)}
+          </details>
         </section>}
-        {report && <section className="import-report" aria-live="polite"><h3>Latest import report</h3><p>{report.imported} imported · {report.duplicate} duplicate · {report.rejected} rejected · {report.repaired || 0} source locations repaired</p>{report.errors?.map((failure, index) => <p key={index} className="small"><strong>{failure.name}</strong>: {failure.reason}</p>)}{!!report.rejected && <p className="small muted">Correct the listed file problems and add the sources again. Existing sources are preserved.</p>}</section>}
-        <div className="archive-columns"><section className="archive-sources"><h3>Recording sources</h3><label className="filter-input"><input placeholder="Find a title or status…" aria-label="Find an imported recording" value={desktop.filter} onChange={event => desktop.setFilter(event.target.value)}/></label><div className="archive-source-list">{visible.map(recording => <div className="archive-source" key={recording.id}><strong>{recording.title}</strong><span>{recording.media_kind}{recording.media_kind==='image' && ` · ${recording.width} × ${recording.height}`} · {recording.source_available===false ? 'Source missing · Add files to reconnect · ' : ''}{recording.status === 'indexed' ? `${recording.passages} searchable passages` : recording.status === 'error' ? (recording.error || 'Needs attention · reselect a missing source or retry processing') : recording.status}</span></div>)}{!visible.length && <p className="empty-small">{recordings.length ? 'No titles or statuses match.' : 'Choose recordings to begin.'}</p>}</div></section>
+        {report && !desktop.analysis && !desktop.importPreview && <section className="import-report" aria-live="polite"><h3>{desktop.currentImportId && desktop.currentImportId === job?.import_id ? 'This add attempt report' : 'Previous import report'}</h3><p>{report.imported} added to library · {report.duplicate} duplicate · {report.rejected} rejected · {report.repaired || 0} source locations repaired</p>{report.errors?.slice(0,20).map((failure, index) => <p key={index} className="small"><strong>{failure.name}</strong>: {failure.reason}</p>)}{!!report.rejected && <p className="small muted">Correct the listed file problems and add the sources again. Existing sources are preserved.</p>}</section>}
+        <div className="archive-columns"><section className="archive-sources"><h3>Recording sources</h3><label className="filter-input"><input placeholder="Find a title or status…" aria-label="Find an imported recording" value={desktop.filter} onChange={event => desktop.setFilter(event.target.value)}/></label><div className="archive-source-list">{visible.map(recording => <div className="archive-source" key={recording.id}><strong>{recording.title}</strong><span>{recording.media_kind}{recording.media_kind==='image' && ` · ${recording.width} × ${recording.height}`} · {recording.source_available===false ? 'Source missing · Add files to reconnect · ' : ''}{recording.status === 'indexed' ? `${recording.passages} searchable passages` : recording.status === 'error' ? (recording.error || 'Needs attention · reselect a missing source or retry processing') : recording.status === 'pending' ? 'Added · waiting for processing' : recording.status}</span></div>)}{!visible.length && <p className="empty-small">{recordings.length ? 'No titles or statuses match.' : 'Choose recordings to begin.'}</p>}</div></section>
         <section className="archive-queue"><h3>Processing queue</h3><p className="queue-state" role="status">{job?.state === 'pausing' ? 'Pausing after the current recording' : job?.state}</p>{job?.phase && <p className="small muted">{job.phase}</p>}<p className="small">{state.pending_recordings ?? recordings.filter(r => r.status !== 'indexed').length} recordings awaiting processing</p><p className="small muted">Latest operation: {job?.completed || 0} of {job?.queued || 0} completed</p><progress aria-label="Completed recordings" value={job?.completed || 0} max={job?.queued || 1}/>
           {job?.error && <p className="error-message" role="alert">{job.error}</p>}
-          {!desktop.readiness && <p className="small muted">Prepare the models or configure your inference worker before processing.</p>}
+          {!desktop.readiness && <div className="processing-gate" role="status"><p>Added to library does not mean searchable. Start processing is unavailable: {packagesMissing ? 'local processing packages are missing. Open Processing setup first, then prepare model weights in Models.' : state.embedding_index?.reindex_required ? 'the search index needs an explicit reindex review.' : 'required models or inference destinations are not ready. Check Processing setup, then Models or Inference settings.'}</p>
+          {onProcessingSetup && <button className="secondary-button" onClick={() => { setPanel(null); onProcessingSetup(); }}>Open Processing setup</button>}
+          <button className="secondary-button" onClick={() => execute('desktop-models')}>Manage models</button><button className="secondary-button" onClick={() => execute('desktop-inference')}>Inference settings</button></div>}
+          {desktop.readiness && (locked || downloading || desktop.importPreview || !state.pending_recordings) && <p className="small">Start processing is unavailable: {pending ? 'wait for the current action.' : locked ? 'a library job is already running.' : downloading ? 'wait for the model download.' : desktop.importPreview ? 'confirm or cancel the reviewed selection first.' : 'there are no queued sources. Choose files and add them to the library first.'}</p>}
           <div className="desktop-actions">{job?.state === 'processing' || job?.state === 'pausing' ? <button className="secondary-button" disabled={!!pending || job.state === 'pausing'} onClick={() => execute('desktop-process-pause')}>Pause after recording</button> : <button className="primary-button" disabled={locked || downloading || !desktop.readiness || !!desktop.importPreview || !(state.pending_recordings ?? recordings.filter(r => r.status !== 'indexed').length) && job?.state !== 'error' && job?.state !== 'paused'} onClick={() => execute(job?.state === 'paused' ? 'desktop-process-resume' : job?.state === 'error' ? 'desktop-process-retry' : 'desktop-process-start')}>{job?.state === 'paused' ? 'Resume processing' : job?.state === 'error' ? 'Retry processing' : 'Start processing'}</button>}</div>
           <p className="small muted">Pause stops at a safe recording boundary. Resume keeps completed work. If a source moved, add its new location using Add files.</p>
         </section></div>

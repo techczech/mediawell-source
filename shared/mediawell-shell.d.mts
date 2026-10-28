@@ -10,7 +10,7 @@ export function settingsWriteRule(input: { before: SettingsState; next: Settings
 export function workerAddress(value: string): string | null;
 export function normaliseWorkerAddress(value: string): string;
 export function legacyChord(value: string): string;
-export type ContentVerb = 'research/search' | 'research/operations' | 'research/results/{id}' | 'research/results/{id}/markdown' | 'research/results/{id}/control' | 'recordings/{id}/source' | 'desktop/import/preview' | 'desktop/import' | 'desktop/import/cancel' | 'desktop/process' | 'desktop/export';
+export type ContentVerb = 'research/search' | 'research/operations' | 'research/results/{id}' | 'research/results/{id}/markdown' | 'research/results/{id}/control' | 'recordings/{id}/source' | 'desktop/import/analyse' | 'desktop/import/preview' | 'desktop/import' | 'desktop/import/cancel' | 'desktop/process' | 'desktop/export';
 export const contentVerbs: Record<string, ContentVerb>;
 export const commandKinds: Record<string, { kind: string; verb?: string; reason?: string }>;
 

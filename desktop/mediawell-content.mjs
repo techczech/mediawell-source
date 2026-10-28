@@ -23,7 +23,7 @@ export const MAX_REQUEST_BYTES=Math.max(RESEARCH_REQUEST_BYTES,IMPORT_REQUEST_BY
 const RESEARCH=['search','ask','summarise-source','summarise-selected','results','result','evidence','cancel','resume','export'];
 // Desktop content operations reuse the engine's typed routes and DTOs, exactly as the
 // managed window calls them. No route, URL, SQL or filesystem location is caller-chosen.
-const DESKTOP=['library','coverage','source','passages','import-preview','import-confirm','import-cancel','process','processing-state','model-download','model-cancel','teaching-state','teaching'];
+const DESKTOP=['library','coverage','source','passages','import-analyse','import-preview','import-confirm','import-cancel','process','processing-state','model-download','model-cancel','teaching-state','teaching'];
 // Processing setup: the same typed operations as the window (mediawell-runtime-setup.mjs).
 const SETUP=['runtime-setup'];
 export const CONTENT_ACTIONS=[...RESEARCH,...DESKTOP,...SETUP];
@@ -110,7 +110,7 @@ async function desktopDispatch(runtime,request,teaching,setup=null) {
   if(needsId!==(id!==undefined))throw new Error('Invalid content request.');
   if(['source','passages'].includes(action)&&!identifier(id))throw new Error('Choose a catalogue source identifier.');
   if(['import-confirm','import-cancel'].includes(action)&&(typeof id!=='string'||!CONFIRMATION.test(id)))throw new Error('Use the confirmation identifier from an import preview.');
-  const inputKeys={library:['media_kind'],coverage:['mode','media_kind','source'],'import-preview':['paths'],process:['action'],'model-download':['id','licence'],'model-cancel':['id'],teaching:['action','chapter']}[action]||[];
+  const inputKeys={library:['media_kind'],coverage:['mode','media_kind','source'],'import-analyse':['paths'],'import-preview':['paths'],process:['action'],'model-download':['id','licence'],'model-cancel':['id'],teaching:['action','chapter']}[action]||[];
   if(!only(input,inputKeys)||!inputKeys.length&&input!==undefined)throw new Error('Invalid content request.');
   const value=input||{};
   if(value.media_kind!==undefined&&!MEDIA_KINDS.includes(value.media_kind)||value.mode!==undefined&&!MODES.includes(value.mode)||value.source!==undefined&&!identifier(value.source))throw new Error('Invalid content scope.');
@@ -122,7 +122,7 @@ async function desktopDispatch(runtime,request,teaching,setup=null) {
     if(action==='teaching-state')return teaching.state();
     return teaching.change(value,{agent:agent??null});
   }
-  if(action==='import-preview')await previewPaths(value.paths);
+  if(['import-analyse','import-preview'].includes(action))await previewPaths(value.paths);
   if(runtime.state.status!=='ready')throw new Error('Start MediaWell and prepare its engine before using content commands.');
   const query=Object.entries({mode:value.mode,media_kind:value.media_kind,recording_id:value.source}).filter(([,v])=>v!==undefined);
   const get=route=>runtime.request(route);
@@ -133,6 +133,7 @@ async function desktopDispatch(runtime,request,teaching,setup=null) {
       case 'coverage': return boundedJson(await get('/api/status'+(query.length?'?'+new URLSearchParams(query):'')));
       case 'source': return metadata(await boundedJson(await get('/api/recordings/'+id+'/source')),SOURCE_FIELDS);
       case 'passages': { const rows=await boundedJson(await get('/api/recordings/'+id+'/passages')); if(!Array.isArray(rows))throw new Error(); return rows.map(row=>metadata(row,PASSAGE_FIELDS)); }
+      case 'import-analyse': return boundedJson(await post('/api/desktop/import/analyse',{paths:value.paths}));
       case 'import-preview': return boundedJson(await post('/api/desktop/import/preview',{paths:value.paths}));
       case 'import-confirm': return boundedJson(await post('/api/desktop/import',{confirmation_id:id}));
       case 'import-cancel': return boundedJson(await post('/api/desktop/import/cancel',{confirmation_id:id}));
