@@ -88,7 +88,7 @@ async function pythonIdentity(resources) {
 }
 
 async function readBounded(filename, limit) {
-  const handle = await fs.open(filename, fss.constants.O_RDONLY | fss.constants.O_NOFOLLOW);
+  const handle = await fs.open(filename, fss.constants.O_RDONLY | fss.constants.O_NOFOLLOW | fss.constants.O_NONBLOCK);
   try {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size > limit) throw new Error('Unexpected record.');
@@ -98,7 +98,7 @@ async function readBounded(filename, limit) {
 
 // `ident` is the [device, inode] of the file actually read (decimal strings).
 async function hashFile(filename) {
-  const handle = await fs.open(filename, fss.constants.O_RDONLY | fss.constants.O_NOFOLLOW);
+  const handle = await fs.open(filename, fss.constants.O_RDONLY | fss.constants.O_NOFOLLOW | fss.constants.O_NONBLOCK);
   try {
     const before = await handle.stat({ bigint: true });
     if (!before.isFile()) throw new Error('Not a regular file.');

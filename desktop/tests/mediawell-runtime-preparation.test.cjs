@@ -518,3 +518,52 @@ test('R1: renaming aside, a partial download, the install tool and an opened rem
   assert.deepEqual(await Promise.all([s.base, s.search].map(w => facts(path.join(outside, w.filename)))), before);
   assert.deepEqual(await fs.readdir(path.join(folder, 'wheels-moved')), [], 'the wheels written here were removed from the folder that was opened');
 });
+
+// F2: special-file substitution must settle without any reader/writer supplied by
+// another process. The fallback descriptor below only releases the old broken path
+// after the assertion fails, so a red run leaves neither a pending open nor a FIFO.
+for (const variant of ['download partial', 'reuse partial', 'reuse source', 'record read', 'file hash', 'wheel directory']) {
+  test('F2: a substituted FIFO refuses promptly for ' + variant, async t => {
+    const s = await setup(t);
+    const fss = require('node:fs');
+    const partial = path.join(s.dir, 'fifo-partial');
+    const source = path.join(s.dir, 'fifo-reuse-source');
+    await fs.writeFile(partial, '');
+    await fs.writeFile(source, s.base.data);
+    const original = await fs.stat(partial, { bigint: true });
+    const ident = [String(original.dev), String(original.ino)];
+    const fifo = variant === 'reuse source' ? source : partial;
+    await fs.unlink(fifo);
+    require('node:child_process').execFileSync('/usr/bin/mkfifo', [fifo], {
+      env: { PATH: '/usr/bin:/bin', HOME: s.dir, TMPDIR: s.dir, XDG_CACHE_HOME: s.dir, XDG_DATA_HOME: s.dir },
+    });
+    let settled = false, timer, recovery;
+    const artifact = { ...s.artifact(s.base), reuse: { path: source } };
+    const { readBounded, hashFile } = require('../mediawell-runtime-environments.cjs');
+    const operation = variant === 'download partial' ? s.preparation.fetchVerified(artifact, partial, new AbortController().signal, ident)
+      : variant === 'record read' ? readBounded(fifo, 16)
+      : variant === 'file hash' ? hashFile(fifo)
+      : variant === 'wheel directory' ? wheelContents(fifo)
+      : s.preparation.copyVerified(artifact, partial, ident);
+    const completion = operation.then(
+      () => { settled = true; return { error: null }; },
+      error => { settled = true; return { error }; },
+    );
+    try {
+      const result = await Promise.race([
+        completion,
+        new Promise(resolve => { timer = setTimeout(() => resolve(null), 1000); }),
+      ]);
+      assert.ok(result, 'special-file reopen must not wait for another FIFO endpoint');
+      assert.ok(result.error, 'a special entry must be refused');
+      if (variant === 'reuse source') assert.equal(result.error.code, 'reuse-changed');
+      else if (variant.endsWith('partial')) assert.equal(result.error.code, 'stage-changed');
+      assert.ok((await fs.lstat(fifo)).isFIFO(), 'the substituted FIFO was not replaced');
+      if (variant === 'reuse source') assert.equal((await fs.stat(partial)).size, 0, 'no reused bytes written');
+    } finally {
+      clearTimeout(timer);
+      if (!settled) recovery = fss.openSync(fifo, fss.constants.O_RDWR | fss.constants.O_NONBLOCK);
+      try { await completion; } finally { if (recovery !== undefined) fss.closeSync(recovery); }
+    }
+  });
+}

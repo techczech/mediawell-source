@@ -107,9 +107,10 @@ const identOf = stat => [String(stat.dev), String(stat.ino)];
 // writing without creating, truncating or following anything; refused unless it is that
 // same file, so no byte is written anywhere else.
 async function openCreated(filename, ident) {
-  const handle = await fs.open(filename, fss.constants.O_WRONLY | fss.constants.O_NOFOLLOW).catch(() => null);
+  const handle = await fs.open(filename, fss.constants.O_WRONLY | fss.constants.O_NOFOLLOW | fss.constants.O_NONBLOCK).catch(() => null);
   if (!handle) throw changedStage();
-  if (!sameIdent(identOf(await handle.stat({ bigint: true })), ident)) { await handle.close(); throw changedStage(); }
+  const stat = await handle.stat({ bigint: true });
+  if (!stat.isFile() || !sameIdent(identOf(stat), ident)) { await handle.close(); throw changedStage(); }
   return handle;
 }
 
@@ -136,9 +137,11 @@ async function httpsTransport(url, { signal, allowedHosts = ALLOWED_HOSTS }) {
 // Exact uncompressed payload of a local wheel from its ZIP central directory (no
 // extraction). Names must be relative and normalised.
 async function wheelContents(filename) {
-  const handle = await fs.open(filename, fss.constants.O_RDONLY | fss.constants.O_NOFOLLOW);
+  const handle = await fs.open(filename, fss.constants.O_RDONLY | fss.constants.O_NOFOLLOW | fss.constants.O_NONBLOCK);
   try {
-    const { size } = await handle.stat();
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw new Error('Not a regular archive.');
+    const { size } = stat;
     const read = async (position, length) => {
       if (position < 0 || length < 0 || position + length > size) throw new Error('Truncated archive.');
       const buffer = Buffer.alloc(length);
@@ -460,7 +463,7 @@ class RuntimePreparation extends EventEmitter {
   async copyVerified(artifact, partial, ident) {
     const source = artifact.reuse?.path;
     if (typeof source !== 'string' || !path.isAbsolute(source)) throw new PreparationFailed('reuse-refused', 'A reused package source is not available.');
-    const input = await fs.open(source, fss.constants.O_RDONLY | fss.constants.O_NOFOLLOW).catch(() => null);
+    const input = await fs.open(source, fss.constants.O_RDONLY | fss.constants.O_NOFOLLOW | fss.constants.O_NONBLOCK).catch(() => null);
     if (!input) throw new PreparationFailed('reuse-changed', 'A reused package is no longer available. Check again to plan its download.');
     const output = await openCreated(partial, ident).catch(async error => { await input.close(); throw error; });
     const hash = createHash('sha256');
