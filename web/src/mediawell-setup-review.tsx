@@ -1,5 +1,5 @@
 import { AlertTriangle, Check, RefreshCw, Server } from 'lucide-react';
-import { ROLE_TEXT, ROLES, ackCopy, approximate, blockCopy, componentState, exactBytes, formatBytes, issues, planKind, provider, totalText, type PlanView, type Role } from './mediawell-setup-model';
+import { ROLE_TEXT, ROLES, ackCopy, approximate, blockCopy, componentState, exactBytes, formatBytes, issues, modelInventoryText, planKind, provider, totalText, type PlanView, type Role } from './mediawell-setup-model';
 import type { RuntimeSetup } from './mediawell-setup';
 
 const roleList = (roles: Role[]) => roles.map(role => ROLE_TEXT[role].label).join(', ');
@@ -60,13 +60,13 @@ function Models({ plan }: { plan: PlanView }) {
   if (!rows.length) return null;
   return <section aria-label="Models for these tasks">
     <h4>Models: a separate step</h4>
-    <p className="muted small">This step does not download model files. Each is downloaded later in Models, after you read and accept its licence.</p>
+    <p className="muted small">This step does not download model files. Setup checks only its preparation inventory, not the complete model store. Models and readiness below reports the engine’s existing copies. Missing models can be downloaded in Models after you read and accept their licences.</p>
     <ul className="mw-setup-packages">
       {rows.map(role => {
         const model = plan.models[role];
         return <li key={role}>
           <div><strong>{ROLE_TEXT[role].label}</strong> <small>{model.repo}</small></div>
-          <small>{approximate(model.catalogueEstimateBytes)} · {model.licence ? `Licence: ${model.licence}` : 'Licence not recorded in the plan'} · {model.state === 'compatible' ? 'A matching copy is already on this Mac' : 'Not on this Mac yet'}</small>
+          <small>{approximate(model.catalogueEstimateBytes)} · {model.licence ? `Licence: ${model.licence}` : 'Licence not recorded in the plan'} · {modelInventoryText(model.state)}</small>
         </li>;
       })}
     </ul>

@@ -24,10 +24,19 @@ export function useRuntimeSetup(afterSwitch: () => void) {
   const lock = useRef(false);        // one begin/resume/cancel/discard/activate/inspect/recheck at a time
   const pausing = useRef(false);
   const planEpoch = useRef(0);       // bumped whenever the choice or plan is replaced
+  const outcomeRef = useRef<ActivationOutcome | null>(null);
+  const outcomeSeq = useRef(0);      // accepted backend snapshots outrank an older operation reply
   const eventSeq = useRef(0);        // bumped by every pushed state
   const stateReq = useRef(0);        // latest state() request wins
   const alive = useRef(true);
   const afterSwitchRef = useRef(afterSwitch); afterSwitchRef.current = afterSwitch;
+
+  const acceptOutcome = useCallback((next: ActivationOutcome | null) => {
+    const previous = outcomeRef.current;
+    // A snapshot can have been captured before a completed reply; no outcome is not a newer result.
+    if (previous && (!next || Date.parse(next.at) < Date.parse(previous.at))) return;
+    outcomeRef.current = next; setOutcome(next);
+  }, []);
 
   const refreshState = useCallback(async () => {
     if (!bridge) return;
@@ -36,19 +45,20 @@ export function useRuntimeSetup(afterSwitch: () => void) {
       const next = await bridge.state();
       if (!alive.current || request !== stateReq.current || seen !== eventSeq.current) return;
       if (isRefused(next)) { setNotice({ kind: 'error', text: next.refused.message }); return; }
+      outcomeSeq.current++; acceptOutcome(next.lastOutcome);
       setSetup(next); setAvailability('available');
     } catch {
       if (alive.current && request === stateReq.current) setAvailability(previous => previous === 'available' ? previous : 'unavailable');
     }
-  }, [bridge]);
+  }, [bridge, acceptOutcome]);
 
   useEffect(() => {
     alive.current = true;
     if (!bridge) return;
-    const off = bridge.onChanged(next => { if (!alive.current) return; eventSeq.current++; setSetup(next); setAvailability('available'); });
+    const off = bridge.onChanged(next => { if (!alive.current) return; eventSeq.current++; outcomeSeq.current++; acceptOutcome(next.lastOutcome); setSetup(next); setAvailability('available'); });
     void refreshState();
     return () => { alive.current = false; off(); };
-  }, [bridge, refreshState]);
+  }, [bridge, refreshState, acceptOutcome]);
 
   const resetPlan = () => { planEpoch.current++; setPlan(null); setAcknowledged([]); setNotice(null); };
   function setRoles(next: Role[]) { setRolesState(next); resetPlan(); setNotice(null); }
@@ -72,7 +82,10 @@ export function useRuntimeSetup(afterSwitch: () => void) {
     if (!bridge || lock.current) return;
     lock.current = true; setBusy(name); setNotice(null);
     try { await work(); }
-    catch { if (alive.current) setNotice({ kind: 'error', text: 'MediaWell could not complete that step. Nothing was changed. Try again.' }); }
+    catch {
+      await refreshState();
+      if (alive.current) setNotice({ kind: 'error', text: 'MediaWell could not confirm whether that step completed. Check the preparation status before trying again.' });
+    }
     finally { lock.current = false; if (alive.current) setBusy(''); }
   }
 
@@ -123,7 +136,10 @@ export function useRuntimeSetup(afterSwitch: () => void) {
       const result = await bridge.pause(job.job);
       if (isRefused(result)) setNotice({ kind: 'error', text: result.refused.message });
       await refreshState();
-    } catch { if (alive.current) setNotice({ kind: 'error', text: 'MediaWell could not pause that preparation. Try again.' }); }
+    } catch {
+      await refreshState();
+      if (alive.current) setNotice({ kind: 'error', text: 'MediaWell could not confirm whether that preparation paused. Check its status before trying again.' });
+    }
     finally { pausing.current = false; }
   }
 
@@ -143,10 +159,16 @@ export function useRuntimeSetup(afterSwitch: () => void) {
 
   const activate = (job: JobProgress) => run('activate', async () => {
     setOutcome(null);
+    const seen = outcomeSeq.current;
     const result = await bridge!.activate(job.job);
     if (!alive.current) return;
     if (isRefused(result)) { setNotice({ kind: 'error', text: `${result.refused.message} Your current Library is unchanged.` }); await refreshState(); return; }
-    setOutcome(result);
+    // The response may trail a newer event or snapshot from another admitted client.
+    const latest = outcomeRef.current;
+    if (seen === outcomeSeq.current || !latest || Date.parse(result.at) > Date.parse(latest.at)) {
+      outcomeSeq.current++; acceptOutcome(result);
+    }
+    stateReq.current++; // invalidate any state read begun before this reply
     // A new engine is serving the library: reload it and the engine status once.
     if (result.outcome !== 'failed') afterSwitchRef.current();
     await refreshState();
@@ -157,7 +179,7 @@ export function useRuntimeSetup(afterSwitch: () => void) {
   const jobs = visibleJobs(setup);
   const running = jobs.find(isRunning) ?? null;
   return { available: availability, open, openPanel, closePanel, setup, jobs, running, roles, toggleRole, plan, acknowledged, toggleAcknowledge,
-    busy, notice, outcome: outcome ?? (setup?.lastOutcome ?? null), outcomeText: (outcome ?? setup?.lastOutcome) ? activationText((outcome ?? setup?.lastOutcome)!) : null,
+    busy, notice, outcome, outcomeText: outcome ? activationText(outcome) : null,
     removal, unavailableText: UNAVAILABLE, dismissPlan: resetPlan, check, recheck, begin, pause, resume, remove, activate,
     canBegin: canBegin(plan, acknowledged, !!running) };
 }

@@ -38,7 +38,6 @@ function JobCard({ job, setup, blocked }: { job: JobProgress; setup: RuntimeSetu
       <p className="small">MediaWell did not create these or they changed, so it left them alone. Removing the preparation deletes only what MediaWell made.</p>
       <ul>{job.retained.map(name => <li key={name}><code>{name}</code></li>)}</ul></details>}
     <Detail job={job} />
-    {setup.removal?.job === job.job && <p role="status" className="small">{setup.removal.text}</p>}
     <div className="mw-setup-actions">
       {running && <button onClick={() => void setup.pause(job)}><Pause size={14} />Pause</button>}
       {['paused', 'interrupted', 'failed'].includes(job.state) && <button disabled={still} onClick={() => void setup.resume(job)}><Play size={14} />Resume</button>}
@@ -63,10 +62,11 @@ export function SetupJobs({ setup, workBlock }: { setup: RuntimeSetup; workBlock
       <h3>Preparations</h3>
       {setup.jobs.map(job => job.state === 'active' ? null : <JobCard key={job.job} job={job} setup={setup} blocked={workBlock} />)}
     </section>}
+    {setup.removal && <p role="status" className="small">{setup.removal.text}</p>}
     {text && setup.outcome && <section className={`mw-setup-outcome ${text.ok ? 'mw-setup-ok' : 'mw-setup-warn'}`} role="status" aria-label="Last switch">
       <h4>{text.ok ? <Check size={15} /> : <AlertTriangle size={15} />}{text.title}</h4>
       <p className="small">{text.body}</p>
-      {setup.outcome.outcome === 'failed' && <p className="small muted">Prepared packages are kept; use Switch to these packages to try again.</p>}
+      {['failed', 'recovered'].includes(setup.outcome.outcome) && setup.jobs.some(job => job.job === setup.outcome?.job && job.state === 'failed') && <p className="small muted">Choose Resume to check the kept preparation again. When it is verified, choose Switch to these packages.</p>}
       <small className="muted">{stamp(setup.outcome.at)}</small>
     </section>}
   </>;

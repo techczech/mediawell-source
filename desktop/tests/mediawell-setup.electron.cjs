@@ -256,6 +256,66 @@ app.whenReady().then(async () => {
   assert.equal(await trigger(), 'Processing · preparing', 'an older state response never overwrites a newer pushed state');
   passed.push('missing or failing bridge is truthfully unavailable with no fake plan; an older state response cannot overwrite a newer event');
 
+
+  // Review regressions use production components with adverse bridge replies and snapshots.
+  const repairFailures = [];
+  async function regression(name, check) {
+    try { await load(''); await openByCommand(); await check(); passed.push(name); }
+    catch (error) { repairFailures.push(name + ': ' + error.message); }
+  }
+  await regression('newer pushed outcomes replace an earlier local activation, including after reopen', async () => {
+    await fx(`setJob('verified')`); await press('Switch to these packages'); await waitText('The prepared packages are now running');
+    await fx(`fx.state.lastOutcome = {outcome:'failed',running:null,detail:'Neither runtime started',at:'2026-10-28T11:00:00Z',job:'f'.repeat(32)}`);
+    await fx(`setJob('failed', {code:'start-failed', reason:'Neither runtime started.'})`); await delay(100);
+    assert(await js(`document.querySelector('[aria-label="Last switch"]').textContent.includes('Neither runtime started')`), 'new backend failure must replace old local success');
+    await closeLater(); await openByCommand();
+    assert(!(await panel()).includes('The prepared packages are now running'));
+  });
+  await regression('newer authority arriving during activation is not replaced by the older operation reply', async () => {
+    await fx(`setJob('verified')`);
+    await js(`(() => { const b=window.archiveDesktop.runtimeSetup, original=b.activate; b.activate=async id=>{ const old=await original(id); window.setupFixture.fx.state.lastOutcome={outcome:'failed',running:null,detail:'Later failure',at:'2026-10-28T11:00:00Z',job:id}; window.setupFixture.setJob('failed'); return old; }; })()`);
+    await press('Switch to these packages');
+    assert(await js(`document.querySelector('[aria-label="Last switch"]').textContent.includes('Neither runtime started')`), 'a stale reply must not undo a newer authoritative outcome');
+  });
+  await regression('an unrelated snapshot cannot discard a newer completed reply when the follow-up read fails', async () => {
+    await fx(`setJob('verified')`);
+    await js(`(() => { const b=window.archiveDesktop.runtimeSetup, original=b.activate; b.activate=async id=>{ const result=await original(id); window.setupFixture.fx.state.lastOutcome={outcome:'recovered',running:{kind:'bundled-base',id:'base'},detail:'Earlier result',at:'2026-10-28T09:00:00Z',job:id}; window.setupFixture.emit(); b.state=async()=>{throw new Error('Synthetic read unavailable')}; return result; }; })()`);
+    await press('Switch to these packages');
+    assert((await panel()).includes('The prepared packages are now running'), 'the completed reply is newer than the unrelated snapshot outcome');
+    await fx('emit()'); await delay(80);
+    assert((await panel()).includes('The prepared packages are now running'), 'a later-delivered older snapshot cannot replace the newer completed outcome');
+  });
+  await regression('ambiguous begin failure reconciles state and reports uncertainty without a no-change promise', async () => {
+    await press('Check what is needed'); await allAcknowledge(); const before=await calls('state');
+    await js(`void (window.archiveDesktop.runtimeSetup.begin=async()=>{ window.setupFixture.setJob('downloading'); throw new Error('Synthetic response loss'); })`);
+    await press('Prepare packages'); await waitFor(async () => !(await has('Starting preparation…')));
+    const text=await panel();
+    assert(!text.includes('Nothing was changed'), 'a rejected response cannot promise no change');
+    assert(text.includes('could not confirm') && text.includes('Downloading packages'), 'unknown outcome and current state must both be shown');
+    assert((await calls('state'))>before, 'reconcile state after response loss');
+  });
+  await regression('model setup inventory never claims physical absence or engine readiness', async () => {
+    await js(`(() => { const b=window.archiveDesktop.runtimeSetup, original=b.inspect; b.inspect=async roles=>{ const p=await original(roles); p.models.embedding.state='checking'; p.models.transcription.state='incompatible'; return p; }; })()`);
+    await press('Check what is needed');
+    const text=await panel(); assert(!text.includes('Not on this Mac yet'), 'unverified inventory is not physical absence');
+    assert(text.includes('Verification not complete') && text.includes('do not match'), 'checking and incompatible states stay distinct');
+    assert(text.includes('Models and readiness') && text.includes('Ready on this Mac'), 'existing engine model readiness remains separate');
+  });
+  await regression('failed activation offers Resume then verification before a new Switch', async () => {
+    await fx(`setJob('verified')`); await fx(`fx.activation='failed'`); await press('Switch to these packages'); await waitText('Neither runtime started');
+    const text=await panel(); assert(!text.includes('use Switch to these packages to try again'), 'no unavailable Switch instruction');
+    assert(text.includes('Choose Resume') && text.includes('verified'), 'explain available re-verification path');
+    assert((await buttons()).some(b=>b==='Resume'));
+    await press('Resume'); await fx(`setJob('verified')`); await waitText('Switch to these packages');
+  });
+  await regression('complete removal keeps its confirmation after the job card disappears and panel reopens', async () => {
+    await fx(`setJob('interrupted')`); await press('Remove this preparation'); await press('Remove');
+    await waitFor(async()=>!(await js(`!!document.querySelector('.mw-setup-job')`)));
+    assert((await panel()).includes('Removed. Nothing was kept.'), 'complete removal confirmation survives card removal');
+    await closeLater(); await openByCommand(); assert((await panel()).includes('Removed. Nothing was kept.'));
+  });
+  assert.deepEqual(repairFailures, [], 'runtime setup review regressions');
+
   const serious = errors.filter(message => !message.includes('404') && !message.includes('ERR_') && !message.includes('Content-Security-Policy') && !message.includes('Unimplemented'));
   assert.deepEqual(serious, []);
   process.stdout.write('MEDIAWELL_SETUP_TEST ' + JSON.stringify({ passed, screenshots: shots, hidden: !window.isVisible() }, null, 2) + '\n');

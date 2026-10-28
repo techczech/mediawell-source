@@ -111,7 +111,7 @@ export function activationText(outcome: ActivationOutcome): { title: string; bod
     case 'activated': return { ok: true, title: 'The prepared packages are now running', body: 'The library engine restarted with the new packages. Your library, originals and saved research were not changed. Models are still separate: prepare them next.' };
     case 'activated-unrecorded': return { ok: true, title: 'The prepared packages are running, but not recorded', body: 'The packages are running now. MediaWell could not save the record of the switch, so the previous runtime starts next time you open MediaWell. Prepare again then.' };
     case 'recovered': return { ok: false, title: 'The new packages did not start; your previous runtime is running', body: 'MediaWell restored the runtime that worked before. The prepared packages were kept. Your library was not changed.' };
-    default: return { ok: false, title: 'Neither runtime started', body: 'Choose Retry. Your library and original files were not changed.' };
+    default: return { ok: false, title: 'Neither runtime started', body: 'Your library and original files were not changed. The preparation is kept for you to check again.' };
   }
 }
 
@@ -124,4 +124,18 @@ export function componentState(state: string, reused: boolean): string {
   if (reused) return 'Verified copy already on this Mac — reused, no download';
   if (state === 'incompatible' || state === 'changed') return 'A copy was found but does not match, so it will not be used — to download';
   return 'To download';
+}
+
+/** The setup inventory is narrower than the engine model store and cannot establish absence from the Mac. */
+export function modelInventoryText(state: string): string {
+  const states: Record<string, string> = {
+    compatible: 'Matching files verified in the setup inventory; check Models for readiness',
+    checking: 'Verification not complete in the setup inventory',
+    found: 'Files found in the setup inventory; compatibility not yet verified',
+    partial: 'Only some matching files found in the setup inventory',
+    changed: 'Files changed; the setup inventory cannot verify them',
+    incompatible: 'Files in the setup inventory do not match this plan',
+    absent: 'No matching files in the setup inventory; check Models for download and readiness',
+  };
+  return states[state] ?? 'Model verification is not established in the setup inventory';
 }
