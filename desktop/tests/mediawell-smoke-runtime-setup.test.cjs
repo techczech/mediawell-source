@@ -41,10 +41,69 @@ test('every hidden mode the app accepts has a launcher entry, and only two fetch
   assert.ok(tool.RUNTIME_MODES.includes('runtime-setup') && tool.RUNTIME_MODES.includes('runtime-setup-restart'));
 });
 
-test('the offline profile denies outside addresses and DNS and allows loopback', () => {
-  const probe = `import socket\nserver = socket.socket(); server.bind(("127.0.0.1", 0)); server.listen(1)\nsocket.create_connection(server.getsockname(), timeout=3).close()\ntry:\n    socket.create_connection(("93.184.216.34", 443), timeout=3)\nexcept OSError:\n    print("denied")\nelse:\n    raise SystemExit("reachable")\n`;
-  const out = execFileSync('/usr/bin/sandbox-exec', ['-p', smoke.NETWORK_PROFILE, '/usr/bin/python3', '-c', probe], { encoding: 'utf8', timeout: 30_000 });
-  assert.match(out, /denied/);
+function offlineControl(execFileOverride) {
+  const fs = require('node:fs'), vm = require('node:vm');
+  const file = path.join(__dirname, '../archive-smoke.cjs'), module = { exports: {} };
+  const realRequire = Module.createRequire(file);
+  const requireFixture = name => name === 'node:child_process' && execFileOverride
+    ? { ...realRequire(name), execFile: execFileOverride } : realRequire(name);
+  vm.runInNewContext(fs.readFileSync(file, 'utf8') + '\nmodule.exports.control = denyNetwork;', { module, require: requireFixture, setTimeout });
+  return module.exports.control;
+}
+const bundledPython = path.join(__dirname, '../resources/runtime/python/bin/python3');
+
+test('the offline control proves EPERM for IP and resolver transport and retains DNS error evidence', async () => {
+  const result = await offlineControl()({ python: bundledPython });
+  assert.equal(result.offline, true);
+  assert.equal(result.control.baseline.loopback, 'connected');
+  assert.equal(result.control.baseline.dnsTransport.reachable, true);
+  assert.equal(result.control.policy.loopback, 'connected');
+  assert.equal(result.control.policy.ip.errno, 1);
+  assert.equal(result.control.policy.dnsTransport.errno, 1);
+  assert.equal(result.control.policy.dnsResolution.failed, true);
+  assert.equal(typeof result.control.policy.dnsResolution.error.errno, 'number');
+  assert.equal(result.control.policy.dnsResolution.error.type, 'gaierror');
+});
+
+test('ordinary IP and DNS failures cannot qualify as policy denial', async t => {
+  const realExec = require('node:child_process').execFile;
+  const cases = [
+    ['connection refused', 'raise ConnectionRefusedError(errno.ECONNREFUSED, "fixture refusal")', null],
+    ['network unreachable', 'raise OSError(errno.ENETUNREACH, "fixture unreachable")', null],
+    ['timeout', 'raise TimeoutError(errno.ETIMEDOUT, "fixture timeout")', null],
+    ['ordinary DNS error with reachable resolver transport', null, 'return None'],
+    ['ordinary DNS error with refused resolver transport', null, 'raise ConnectionRefusedError(errno.ECONNREFUSED, "fixture resolver refusal")'],
+    ['missing resolver transport', null, 'raise FileNotFoundError(errno.ENOENT, "fixture missing resolver")'],
+  ];
+  for (const [name, ip, resolver] of cases) await t.test(name, async () => {
+    const control = offlineControl((executable, args, options, callback) => {
+      const injected = [...args], at = injected.indexOf('-c') + 1;
+      if (injected.at(-1) !== 'baseline') {
+        const prefix = `import socket, errno
+_original_connection = socket.create_connection
+_original_connect = socket.socket.connect
+_original_dns = socket.getaddrinfo
+def connection(address, *args, **kwargs):
+    if address[0] == '93.184.216.34':
+        ${ip || 'return _original_connection(address, *args, **kwargs)'}
+    return _original_connection(address, *args, **kwargs)
+def connect(self, address):
+    if address == '/private/var/run/mDNSResponder':
+        ${resolver || 'return _original_connect(self, address)'}
+    return _original_connect(self, address)
+def dns(*args, **kwargs):
+    if args[0] == 'example.com': raise socket.gaierror(socket.EAI_NONAME, 'fixture ordinary DNS failure')
+    return _original_dns(*args, **kwargs)
+socket.create_connection = connection
+socket.socket.connect = connect
+socket.getaddrinfo = dns
+`;
+        injected[at] = prefix + injected[at];
+      }
+      return realExec(executable, injected, options, callback);
+    });
+    await assert.rejects(control({ python: bundledPython }), /offline control failed/i);
+  });
 });
 
 const plan = (over = {}) => ({

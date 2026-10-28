@@ -20,34 +20,83 @@ const SETUP_BRIDGE = ['activate', 'begin', 'cancel', 'discard', 'inspect', 'onCh
 // Loopback and local sockets only; mDNSResponder (DNS) is denied too.
 const NETWORK_PROFILE = '(version 1)(allow default)(deny network*)(allow network-bind (local ip "localhost:*"))(allow network-inbound (local ip "localhost:*"))(allow network-outbound (remote ip "localhost:*"))' +
   '(allow network* (local unix-socket))(allow network* (remote unix-socket))(deny network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))';
-// Probe run by the bundled interpreter under the profile: loopback works, anything else is refused.
-const NETWORK_PROBE = `import socket
-server = socket.socket(); server.bind(("127.0.0.1", 0)); server.listen(1)
-client = socket.create_connection(server.getsockname(), timeout=3); client.close()
+// The baseline connects only to loopback and the local macOS resolver socket, sending no
+// DNS request. Policy proof requires EPERM on that otherwise reachable transport; a normal
+// getaddrinfo error alone is not evidence of DNS denial.
+const NETWORK_PROBE = `import errno, json, socket, sys
+mode = sys.argv[1]
+report = {"mode": mode, "platform": sys.platform, "failures": []}
+def details(error):
+    return {"type": type(error).__name__, "errno": error.errno}
+def emit():
+    report["ok"] = not report["failures"]
+    print(json.dumps(report, sort_keys=True))
+    raise SystemExit(0 if report["ok"] else 1)
+server = socket.socket()
 try:
-    socket.create_connection(("93.184.216.34", 443), timeout=3)
+    server.bind(("127.0.0.1", 0)); server.listen(1)
+    client = socket.create_connection(server.getsockname(), timeout=3); client.close()
+    report["loopback"] = "connected"
 except OSError as error:
-    print("denied", error.errno)
-else:
-    raise SystemExit("outside network was reachable")
+    report["loopback"] = details(error); report["failures"].append("loopback positive control failed")
+finally:
+    server.close()
+resolver = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+resolver.settimeout(3)
+try:
+    resolver.connect("/private/var/run/mDNSResponder")
+    report["dnsTransport"] = {"reachable": True, "denied": False}
+except OSError as error:
+    report["dnsTransport"] = {"reachable": False, "denied": isinstance(error, PermissionError) and error.errno == errno.EPERM, **details(error)}
+finally:
+    resolver.close()
+if mode == "baseline":
+    if not report["dnsTransport"]["reachable"]: report["failures"].append("resolver transport positive control failed")
+    emit()
+if mode != "policy":
+    report["failures"].append("unknown control mode"); emit()
+if not report["dnsTransport"]["denied"]: report["failures"].append("resolver transport was not denied by policy")
+try:
+    client = socket.create_connection(("93.184.216.34", 443), timeout=3); client.close()
+    report["ip"] = {"denied": False}
+except OSError as error:
+    report["ip"] = {"denied": isinstance(error, PermissionError) and error.errno == errno.EPERM, **details(error)}
+if not report["ip"]["denied"]: report["failures"].append("outside IP was not denied by policy")
 try:
     socket.getaddrinfo("example.com", 443)
-except OSError:
-    print("dns-denied")
-else:
-    raise SystemExit("dns was reachable")
+    report["dnsResolution"] = {"failed": False}
+except OSError as error:
+    report["dnsResolution"] = {"failed": True, "error": details(error)}
+if not report["dnsResolution"]["failed"]: report["failures"].append("DNS resolution succeeded despite the policy")
+emit()
 `;
 
-// Starts everything the runtime spawns (its engine, health checks and lease probes) under
-// NETWORK_PROFILE, after proving with the bundled interpreter that the profile denies the
-// network and allows loopback. A failed control fails the run; there is no unsandboxed fallback.
+// Only the runtime spawn hook is sandboxed, not Electron or the outer lease-cleanup
+// launcher. The baseline proves resolver availability; policy evidence is retained whole.
 async function denyNetwork(runtime) {
   const { spawn, execFile } = require('node:child_process');
-  const out = await new Promise((resolve, reject) => execFile('/usr/bin/sandbox-exec', ['-p', NETWORK_PROFILE, runtime.python, '-I', '-B', '-X', 'pycache_prefix=/dev/null', '-c', NETWORK_PROBE], { timeout: 30_000, env: { PATH: '/usr/bin:/bin' } }, (error, stdout, stderr) => (error ? reject(new Error(`The offline control failed: ${String(stderr || error.message).slice(0, 200)}`)) : resolve(stdout))));
-  assert.match(out, /denied \d+/);
-  assert.match(out, /dns-denied/);
+  const probe = mode => new Promise((resolve, reject) => {
+    const args = ['-I', '-B', '-X', 'pycache_prefix=/dev/null', '-c', NETWORK_PROBE, mode];
+    const executable = mode === 'policy' ? '/usr/bin/sandbox-exec' : runtime.python;
+    const command = mode === 'policy' ? ['-p', NETWORK_PROFILE, runtime.python, ...args] : args;
+    execFile(executable, command, { timeout: 30_000, maxBuffer: 64 * 1024, env: { PATH: '/usr/bin:/bin' } }, (error, stdout, stderr) => {
+      if (error) { reject(new Error(`The offline control failed (${mode}): ${String(stdout || stderr || error.message).trim().slice(0, 1500)}`)); return; }
+      try {
+        const evidence = JSON.parse(stdout);
+        assert.equal(evidence.mode, mode); assert.equal(evidence.platform, 'darwin');
+        assert.equal(evidence.ok, true); assert.equal(evidence.loopback, 'connected');
+        resolve(evidence);
+      } catch (error) { reject(new Error(`The offline control failed (${mode}): ${error.message}`)); }
+    });
+  });
+  const baseline = await probe('baseline');
+  assert.equal(baseline.dnsTransport.reachable, true);
+  const policy = await probe('policy');
+  assert.equal(policy.ip.denied, true); assert.equal(policy.ip.errno, 1);
+  assert.equal(policy.dnsTransport.denied, true); assert.equal(policy.dnsTransport.errno, 1);
+  assert.equal(policy.dnsResolution.failed, true);
   runtime.spawnProcess = (executable, args, options) => spawn('/usr/bin/sandbox-exec', ['-p', NETWORK_PROFILE, executable, ...args], options);
-  return { offline: true, control: out.trim().split('\n') };
+  return { offline: true, control: { baseline, policy } };
 }
 
 // The bundled basic engine opens the Library with no download: it is selected at startup,
