@@ -12,7 +12,70 @@ async function waitFor(check, timeout = 30_000) {
   throw new Error('The hidden desktop check timed out.');
 }
 
-const MODES = ['bootstrap', 'engine', 'recovery', 'journeys', 'restart', 'migration', 'migrated-engine', 'models'];
+const MODES = ['bootstrap', 'engine', 'recovery', 'journeys', 'restart', 'migration', 'migrated-engine', 'models', 'runtime-setup', 'runtime-setup-restart'];
+// The exact bridge the renderer may hold (archive-preload.cjs); any other name is a failure.
+const BRIDGE = ['chooseSources', 'commandContext', 'frameCommand', 'onCommand', 'onShellChanged', 'openSettings', 'prepareRuntime', 'rebindCommand', 'retryRuntime', 'runtimeSetup', 'runtimeStatus', 'saveExport', 'saveResearch', 'shellState', 'teaching', 'version'];
+const SETUP_BRIDGE = ['activate', 'begin', 'cancel', 'discard', 'inspect', 'onChanged', 'pause', 'recheck', 'resume', 'state'];
+
+// Loopback and local sockets only; mDNSResponder (DNS) is denied too.
+const NETWORK_PROFILE = '(version 1)(allow default)(deny network*)(allow network-bind (local ip "localhost:*"))(allow network-inbound (local ip "localhost:*"))(allow network-outbound (remote ip "localhost:*"))' +
+  '(allow network* (local unix-socket))(allow network* (remote unix-socket))(deny network-outbound (remote unix-socket (path-literal "/private/var/run/mDNSResponder")))';
+// Probe run by the bundled interpreter under the profile: loopback works, anything else is refused.
+const NETWORK_PROBE = `import socket
+server = socket.socket(); server.bind(("127.0.0.1", 0)); server.listen(1)
+client = socket.create_connection(server.getsockname(), timeout=3); client.close()
+try:
+    socket.create_connection(("93.184.216.34", 443), timeout=3)
+except OSError as error:
+    print("denied", error.errno)
+else:
+    raise SystemExit("outside network was reachable")
+try:
+    socket.getaddrinfo("example.com", 443)
+except OSError:
+    print("dns-denied")
+else:
+    raise SystemExit("dns was reachable")
+`;
+
+// Starts everything the runtime spawns (its engine, health checks and lease probes) under
+// NETWORK_PROFILE, after proving with the bundled interpreter that the profile denies the
+// network and allows loopback. A failed control fails the run; there is no unsandboxed fallback.
+async function denyNetwork(runtime) {
+  const { spawn, execFile } = require('node:child_process');
+  const out = await new Promise((resolve, reject) => execFile('/usr/bin/sandbox-exec', ['-p', NETWORK_PROFILE, runtime.python, '-I', '-c', NETWORK_PROBE], { timeout: 30_000, env: { PATH: '/usr/bin:/bin' } }, (error, stdout, stderr) => (error ? reject(new Error(`The offline control failed: ${String(stderr || error.message).slice(0, 200)}`)) : resolve(stdout))));
+  assert.match(out, /denied \d+/);
+  assert.match(out, /dns-denied/);
+  runtime.spawnProcess = (executable, args, options) => spawn('/usr/bin/sandbox-exec', ['-p', NETWORK_PROFILE, executable, ...args], options);
+  return { offline: true, control: out.trim().split('\n') };
+}
+
+// The bundled basic engine opens the Library with no download: it is selected at startup,
+// nothing has started before the app starts it, and the app then starts it by itself exactly
+// as archive-main.cjs does for an installed runtime (`await runtime.start()`), without any
+// press of a setup button. `expect` is the environment this launch must select.
+async function startLikeTheApp({ window, runtime, support, expect }) {
+  const fs = require('node:fs/promises');
+  const path = require('node:path');
+  assert.equal(runtime.state.status, 'installed', `The ${expect.kind} runtime must be ready to start without a download.`);
+  assert.equal(runtime.selection?.kind, expect.kind);
+  assert.ok(runtime.selection.groups.includes('base'), 'Every selected runtime includes the base group.');
+  if (expect.groups) for (const group of expect.groups) assert.ok(runtime.selection.groups.includes(group), `The selected runtime includes ${group}.`);
+  assert.equal(runtime.children.size, 0, 'Nothing runs before the app starts the engine.');
+  await runtime.start();
+  assert.equal(runtime.state.status, 'ready', `The engine must start from the ${expect.kind} runtime (${runtime.state.error || runtime.state.message}).`);
+  await waitFor(async () => window.webContents.getURL() === `${runtime.origin}/` && !window.webContents.isLoading());
+  // Library first: no setup page, no setup button, and no package installed or fetched.
+  const page = await window.webContents.executeJavaScript(`({ title: document.title, setupButton: !!document.getElementById('prepare-runtime'), rows: document.querySelectorAll('.recording-row').length })`);
+  assert.notEqual(page.title, 'MediaWell | Prepare this Mac');
+  assert.equal(page.setupButton, false);
+  const entries = async folder => (await fs.readdir(path.join(support, folder)).catch(() => [])).filter(name => !name.startsWith('.'));
+  const environments = (await entries('runtime')).filter(name => /^\d+\.\d+\.\d+.*-[0-9a-f]{16}$/.test(name));
+  assert.deepEqual(environments, [], 'No full runtime environment was installed.');
+  if (expect.kind === 'bundled-base') assert.deepEqual(await entries('cache/uv'), [], 'No package was downloaded or cached.');
+  assert.equal(runtime.environmentState().kind, expect.kind);
+  return { selection: runtime.environmentState(), library: page.rows, setupPage: false, downloadedPackages: false };
+}
 
 async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, mode, packaged, support, migration }) {
   const stage = name => process.stdout.write(`ARCHIVE_SMOKE_STAGE ${name}\n`);
@@ -36,35 +99,34 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
     process: typeof process,
     bridge: Object.keys(window.archiveDesktop).sort(),
     version: window.archiveDesktop.version,
+    setupBridge: Object.keys(window.archiveDesktop.runtimeSetup || {}).sort(),
     setupButton: !!document.getElementById('prepare-runtime'),
   }))()`);
+  // The bootstrap page is the transient first screen (archive-main.cjs loads it, then starts
+  // the engine); its static title and mark are checked before the engine starts.
   assert.equal(result.title, 'MediaWell | Prepare this Mac');
-  assert.equal(result.mark, 64, 'The MediaWell mark renders on the setup page.');
+  assert.equal(result.mark, 64, 'The MediaWell mark renders on the bootstrap page.');
   assert.equal(result.node, 'undefined');
   assert.equal(result.process, 'undefined');
   assert.equal(result.version, runtime.version);
-  assert.deepEqual(result.bridge, ['chooseSources', 'commandContext', 'frameCommand', 'onCommand', 'onShellChanged', 'openSettings', 'prepareRuntime', 'rebindCommand', 'retryRuntime', 'runtimeStatus', 'saveExport', 'saveResearch', 'shellState', 'teaching', 'version']);
+  assert.deepEqual(result.bridge, BRIDGE);
+  assert.deepEqual(result.setupBridge, SETUP_BRIDGE, 'The processing setup bridge is exactly the typed operations.');
   assert.equal(result.setupButton, true);
-  if (mode === 'bootstrap') {
-    assert.equal(runtime.state.status, 'needs-install', 'Bootstrap must use a complete bundle and a fresh runtime.');
-    await waitFor(async () => window.webContents.executeJavaScript(`!document.getElementById('prepare-runtime').disabled`));
-    assert.equal(runtime.children.size, 0, 'Setup cannot download or start processes before explicit action.');
-    return { mode, packaged, hidden: true, sandbox: true, bridge: true, runtime: runtime.state.status, migration: migration?.outcome };
-  }
   if (mode === 'migration') {
     stage('migration');
     const copied = await journeys.migration({ sharedShell, support, migration });
     assert.equal(runtime.children.size, 0, 'A migration starts no runtime work.');
     return { mode, packaged, hidden: true, migration: copied };
   }
-  // The test deliberately presses the same explicit runtime-download button as a user.
-  await waitFor(async () => window.webContents.executeJavaScript(`!document.getElementById('prepare-runtime').disabled`));
-  await window.webContents.executeJavaScript(`document.getElementById('prepare-runtime').click()`);
-  stage('runtime-setup');
-  await waitFor(async () => {
-    if (runtime.state.status === 'error') throw new Error(`${runtime.state.message} ${runtime.state.error}`);
-    return runtime.state.status === 'ready';
-  }, 15 * 60_000);
+  stage('start');
+  const network = process.env.ARCHIVE_SEARCH_SMOKE_OFFLINE === '1' ? await denyNetwork(runtime) : { offline: false };
+  const staged = mode === 'runtime-setup-restart';
+  const base = await startLikeTheApp({ window, runtime, support, expect: staged ? { kind: 'staged', groups: ['local_search'] } : { kind: 'bundled-base', groups: ['base'] } });
+  if (mode === 'bootstrap') {
+    const readiness = await window.webContents.executeJavaScript(`fetch('/api/desktop/state').then(r => r.json()).then(s => ({ processing: s.processing_ready, packages: Object.fromEntries(s.models.map(m => [m.id, m.packages_ready])) }))`);
+    assert.deepEqual(readiness, { processing: false, packages: { embedding: false, transcription: false, generation: false } }, 'The basic engine holds no optional packages.');
+    return { mode, packaged, hidden: true, sandbox: true, bridge: true, runtime: runtime.state.status, base, network, readiness, migration: migration?.outcome, childPids: [...runtime.children].map(child => child.pid).filter(Boolean) };
+  }
   await waitFor(async () => window.webContents.getURL() === `${runtime.origin}/` && !window.webContents.isLoading());
   const state = await window.webContents.executeJavaScript(`fetch('/api/desktop/state').then(async r => ({ status: r.status, body: await r.json() }))`);
   assert.equal(state.status, 200, 'Renderer requests must receive the bearer header.');
@@ -158,10 +220,19 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
   if (mode === 'journeys') { stage('journeys'); journey = await journeys.journeys({ window, runtime, sharedShell, support, root }); }
   if (mode === 'restart') { stage('restart'); journey = await journeys.restart({ window, sharedShell, support }); }
   if (mode === 'migrated-engine') { stage('migrated-engine'); journey = await journeys.migratedEngine({ runtime, support }); }
-  if (mode === 'models') { stage('models'); journey = await require('./mediawell-smoke-models.cjs').models({ window, runtime, sharedShell, support, root, stage }); }
+  if (mode === 'runtime-setup') { stage('runtime-setup'); journey = await require('./mediawell-smoke-runtime-setup.cjs').runtimeSetup({ window, runtime, support, root, stage }); }
+  if (mode === 'runtime-setup-restart') { stage('runtime-setup-restart'); journey = await require('./mediawell-smoke-runtime-setup.cjs').restart({ window, runtime, support, stage }); }
+  if (mode === 'models') {
+    // The model journey needs every optional package; the basic engine has none, so the
+    // three roles are prepared and activated through the same bridge and CLI first.
+    stage('models-packages');
+    const setup = require('./mediawell-smoke-runtime-setup.cjs');
+    const prepared = await setup.prepareAndActivate({ t: setup.toolkit({ window, runtime, support }), window, runtime, support, roles: setup.ROLES, stage });
+    journey = { packages: prepared.report, ...(await require('./mediawell-smoke-models.cjs').models({ window, runtime, sharedShell, support, root, stage })) };
+  }
   const childPids = [...runtime.children].map(child => child.pid).filter(Boolean);
   assert.equal(window.isVisible(), false);
-  return { mode, packaged, hidden: true, sandbox: true, bridge: true, runtime: runtime.state.status, authenticatedAPI: true, rejectsUnauthenticated: true, rejectsExternalOrigin: true, ...(mode === 'recovery' ? { rendererRecovery: true, durablePreferences: true, authenticatedMediaOpening: true } : {}), ...(journey ? { journey } : {}), migration: migration?.outcome, childPids };
+  return { mode, packaged, hidden: true, sandbox: true, bridge: true, runtime: runtime.state.status, base, network, authenticatedAPI: true, rejectsUnauthenticated: true, rejectsExternalOrigin: true, ...(mode === 'recovery' ? { rendererRecovery: true, durablePreferences: true, authenticatedMediaOpening: true } : {}), ...(journey ? { journey } : {}), migration: migration?.outcome, childPids };
 }
 
-module.exports = { smokeArchiveWindow };
+module.exports = { smokeArchiveWindow, MODES, BRIDGE, SETUP_BRIDGE, NETWORK_PROFILE };

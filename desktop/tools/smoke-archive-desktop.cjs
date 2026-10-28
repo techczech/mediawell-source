@@ -8,15 +8,29 @@
 // kept and named in the failed run's log (finishRoot). A minimal environment is passed: no
 // tokens, proxies or developer paths. Results (no media, no secrets) go to the log folder.
 //
-//   bootstrap | engine | recovery     one launch each
+//   bootstrap | engine | recovery     one launch each; the bundled basic engine opens the Library
+//                                     with no download, as the app starts it (no setup button)
 //   journeys                          import, views, Settings, CLI, Get started; then restart
+//   runtime-setup                     optional local packages through the real bridge and CLI:
+//                                     review, begin, pause/resume, verify, activate, Library
+//                                     reconnection on the same synthetic sources (real pinned
+//                                     wheels from the pinned host; no model file); then a
+//                                     restart on the activated runtime (runtime-setup-restart)
 //   migration                         synthetic Archive Search folder copied; then its engine
 //   migration-refusal                 an open old app and a loosened file each defer the copy
 //   refusal                           launches without a valid isolated root exit before setup
 //   support-refusal                   a file, a link to the old folder or a shared folder in place
 //                                     of MediaWell's support folder, or of the browser profile folder
 //                                     inside a valid one: refused before anything is written
-//   models                            pinned local models on the synthetic media (downloads)
+//   models                            optional packages (as runtime-setup), then pinned local models
+//                                     on the synthetic media (downloads; not run for 0.3.0-alpha.2)
+//
+// Every launch except runtime-setup and models asks the app (ARCHIVE_SEARCH_SMOKE_OFFLINE)
+// to start its engine and their helpers under a macOS sandbox profile that denies all
+// network except loopback and local sockets (archive-smoke.cjs, after a positive control):
+// the basic engine, recovery, journeys and the restart on an activated runtime must need no
+// network. (Chromium's own sandbox cannot start inside a sandbox profile, so the app
+// itself is not wrapped; it makes no request the session blocker does not cancel.)
 //   --recover <absolute log>          a later check of a root a failed run kept
 const fs = require('node:fs/promises');
 const fss = require('node:fs');
@@ -29,8 +43,11 @@ const { leasesReleased, LEASE_RELEASE_MS } = require('../mediawell-lease.cjs');
 const ROOT = path.resolve(__dirname, '../..');
 const CACHE = path.join(ROOT, '.build/cache');
 const LOGS = path.join(ROOT, '.build/preview-delivery/logs');
-const MODES = ['bootstrap', 'engine', 'recovery', 'journeys', 'migration', 'migration-refusal', 'refusal', 'support-refusal', 'models'];
-const RUNTIME_MODES = ['engine', 'recovery', 'journeys', 'restart', 'migrated-engine', 'models'];
+const MODES = ['bootstrap', 'engine', 'recovery', 'journeys', 'migration', 'migration-refusal', 'refusal', 'support-refusal', 'runtime-setup', 'models'];
+const RUNTIME_MODES = ['engine', 'recovery', 'journeys', 'restart', 'migrated-engine', 'runtime-setup', 'runtime-setup-restart', 'models'];
+// The two modes that fetch from the network by design (pinned package host, model hosts).
+const NETWORK_MODES = ['runtime-setup', 'models'];
+const offline = mode => !NETWORK_MODES.includes(mode);
 // macOS socket paths hold 103 bytes; the app refuses a longer content socket path.
 const SOCKET_BYTES = 103, CONTENT_SOCKET = 'support/cli/socket';
 
@@ -44,7 +61,7 @@ function target(args) {
 
 // Bounded: a hang or output flood ends in the owned engines' and then the app's kill.
 async function launch(app, mode, root, timeout = 3 * 60 * 60_000) {
-  const env = { HOME: os.homedir(), PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: os.tmpdir(), LANG: 'en_GB.UTF-8', ARCHIVE_SEARCH_SMOKE_MODE: mode };
+  const env = { HOME: os.homedir(), PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: os.tmpdir(), LANG: 'en_GB.UTF-8', ARCHIVE_SEARCH_SMOKE_MODE: mode, ...(offline(mode) ? { ARCHIVE_SEARCH_SMOKE_OFFLINE: '1' } : {}) };
   if (root !== undefined) env.ARCHIVE_SEARCH_SMOKE_ROOT = root;
   const run = await launchBounded(app.executable, [...app.prefix, '--smoke-test'], { cwd: ROOT, env, timeout });
   if (run.failure) throw new Error(`${mode}: the app ${run.failure === 'launch' ? 'could not start' : run.failure === 'output' ? 'wrote too much output' : 'timed out'} (last stage ${run.stages.at(-1) || 'none'}; killed ${run.killed.length} owned engine group(s)).`);
@@ -91,15 +108,14 @@ function clone(from, to) {
 }
 function seed(root, { models = false } = {}) {
   const support = path.join(root, 'support');
-  const seeded = { uv: clone(path.join(CACHE, 'uv-wheels'), path.join(support, 'cache/uv')) };
+  // The bundled basic engine needs no package cache; a retained uv wheel cache is not seeded.
+  const seeded = {};
   if (models) seeded.models = clone(path.join(CACHE, 'models/hub'), path.join(support, 'models/hub'));
   return seeded;
 }
-// After a successful run, keep newly verified downloads as reusable project caches.
+// After a successful run, keep newly verified model downloads as reusable project caches.
 function harvest(root, { models = false } = {}) {
   const support = path.join(root, 'support'), kept = {};
-  const installed = fss.existsSync(path.join(support, 'runtime')) && fss.readdirSync(path.join(support, 'runtime')).some(name => fss.existsSync(path.join(support, 'runtime', name, 'archive-runtime-ready.json')));
-  if (installed && !fss.existsSync(path.join(CACHE, 'uv-wheels'))) kept.uv = clone(path.join(support, 'cache/uv'), path.join(CACHE, 'uv-wheels'));
   if (models && fss.existsSync(path.join(support, 'models/hub'))) {
     // Rebuilt in the standard layout: each snapshot entry links to blobs/<content address>,
     // whose bytes are cloned from the final target (newer clients keep a shared store).
@@ -232,6 +248,8 @@ async function sequence(app, mode, root) {
   const seeded = RUNTIME_MODES.includes(mode) ? seed(root, { models }) : {};
   results.push({ ...(await expectRun(app, mode, root)), seeded });
   if (mode === 'journeys') results.push(await expectRun(app, 'restart', root));
+  // The activated runtime is recorded in the root: a new launch must start on it by itself.
+  if (mode === 'runtime-setup') results.push(await expectRun(app, 'runtime-setup-restart', root));
   if (RUNTIME_MODES.includes(mode)) results.push({ harvested: harvest(root, { models }) });
   return results;
 }
@@ -333,8 +351,8 @@ async function smoke() {
   } catch (error) {
     outcome = { ok: false, mode, packaged: app.packaged, socketBytes, error: error.message };
   } finally {
-    // Verified downloads are kept even when a later check failed: uv wheels once the
-    // runtime install verified them; model files are checked by prepare_model_cache.py.
+    // Verified model downloads are kept even when a later check failed (checked by
+    // prepare_model_cache.py); optional package wheels stay in the disposable root.
     try { if (fss.existsSync(path.join(root, 'support/runtime'))) outcome.harvested = harvest(root, { models: mode === 'models' }); } catch {}
     // Also after a failure or timeout: the root goes only once no escaped job supervisor or
     // worker holds an engine lease in it (the bounded wait covers its cleanup); else kept.
@@ -345,4 +363,4 @@ async function smoke() {
 
 if (require.main === module) smoke().catch(error => { process.stderr.write(`${error.message}\n`); process.exitCode = 1; });
 
-module.exports = { finishRoot, leasesFree, retainedRoot, identity };
+module.exports = { finishRoot, leasesFree, retainedRoot, identity, offline, NETWORK_MODES, MODES, RUNTIME_MODES };
