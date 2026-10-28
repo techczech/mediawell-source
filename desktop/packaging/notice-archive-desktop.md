@@ -4,7 +4,7 @@ version: 0.3.0-alpha.2
 status: private-preview
 ---
 
-MediaWell is a private preview, ad-hoc signed without Developer ID and without notarisation. It is not a notarised public release. macOS may require an explicit security approval on another Mac.
+MediaWell is a private preview. The release notes state the signing and notarisation status of each downloadable build. macOS may require an explicit security approval on another Mac.
 
 Electron is distributed under the MIT licence. Its licence and Chromium third-party notices accompany this notice. The dependency report records the exact build-tool releases and npm integrity values. Build-only npm packages are not copied into the app.
 
