@@ -50,4 +50,3 @@ class GuidedImportEngineTests(unittest.TestCase):
                 assert db.execute('SELECT status FROM recordings').fetchone()[0]=='pending'
             manager.close()
         ''')
-
