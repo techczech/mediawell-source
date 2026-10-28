@@ -24,7 +24,9 @@ const RESEARCH=['search','ask','summarise-source','summarise-selected','results'
 // Desktop content operations reuse the engine's typed routes and DTOs, exactly as the
 // managed window calls them. No route, URL, SQL or filesystem location is caller-chosen.
 const DESKTOP=['library','coverage','source','passages','import-preview','import-confirm','import-cancel','process','processing-state','model-download','model-cancel','teaching-state','teaching'];
-export const CONTENT_ACTIONS=[...RESEARCH,...DESKTOP];
+// Processing setup: the same typed operations as the window (mediawell-runtime-setup.mjs).
+const SETUP=['runtime-setup'];
+export const CONTENT_ACTIONS=[...RESEARCH,...DESKTOP,...SETUP];
 const MEDIA_KINDS=['audio','video','image'], MODES=['text','frame','combined'], PROCESS=['start','pause','resume','reindex'], MODELS=['embedding','transcription','generation'];
 export const IMPORT_EXTENSIONS=['mp4','mov','mkv','webm','m4v','avi','mp3','wav','m4a','flac','ogg','aac','jpg','jpeg','png','webp','gif','bmp','tif','tiff','zip'];
 const CONFIRMATION=/^[a-f0-9]{48}$/;
@@ -63,15 +65,21 @@ async function ownerOnlyFolder(folder) {
   if(stat.uid!==process.getuid()||(stat.mode&0o777)!==0o700)refuse('MediaWell content access folder is not owner-only. Remove it to let MediaWell recreate it.');
   return stat;
 }
-export async function contentDispatch(runtime,support,input,teaching=null) {
+export async function contentDispatch(runtime,support,input,teaching=null,setup=null) {
   if(!input || typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(k=>!['action','input','id','evidence_id','agent'].includes(k)))throw new Error('Invalid content request.');
   const {action,id,evidence_id}=input;
   if(typeof action!=='string'||!CONTENT_ACTIONS.includes(action))throw new Error('Unknown content operation.');
-  if(DESKTOP.includes(action))return desktopDispatch(runtime,input,teaching);
+  if(action==='runtime-setup') {
+    // Not under the content lease: an activation takes the exclusive boundary itself.
+    if(id!==undefined||evidence_id!==undefined||!agentName(input.agent))throw new Error('Invalid content request.');
+    if(!setup)throw new Error('Runtime preparation is unavailable.');
+    return setup.respond(input.input);
+  }
+  if(DESKTOP.includes(action))return desktopDispatch(runtime,input,teaching,setup);
   if(!['search','ask','summarise-source','summarise-selected','results'].includes(action)&&!identifier(id))throw new Error('Choose a saved research identifier.');
   if(action==='evidence'&&!identifier(evidence_id))throw new Error('Choose a saved evidence identifier.');
   if(runtime.state.status!=='ready')throw new Error('Start MediaWell and prepare its engine before using content commands.');
-  return leased(teaching,async()=>{
+  return leased(setup?.lease??teaching,async()=>{
     if(action==='export') {
       await privateSupport(support);
       // Results from the teaching example never share a filename with library results.
@@ -94,8 +102,8 @@ export async function contentDispatch(runtime,support,input,teaching=null) {
 }
 // Content commands hold the active-project lease: none runs while the app switches
 // between the library and the teaching example, and a switch waits for none.
-const leased=(teaching,work)=>teaching?teaching.guard(work):work();
-async function desktopDispatch(runtime,request,teaching) {
+const leased=(owner,work)=>owner?owner.guard(work):work();
+async function desktopDispatch(runtime,request,teaching,setup=null) {
   const {action,id,input,agent,evidence_id}=request;
   if(evidence_id!==undefined||!agentName(agent))throw new Error('Invalid content request.');
   const needsId=['source','passages','import-confirm','import-cancel'].includes(action);
@@ -119,7 +127,7 @@ async function desktopDispatch(runtime,request,teaching) {
   const query=Object.entries({mode:value.mode,media_kind:value.media_kind,recording_id:value.source}).filter(([,v])=>v!==undefined);
   const get=route=>runtime.request(route);
   const post=(route,body)=>runtime.request(route,{method:'POST',body});
-  return leased(teaching,async()=>{
+  return leased(setup?.lease??teaching,async()=>{
     switch(action) {
       case 'library': return boundedJson(await get('/api/recordings'+(value.media_kind?'?media_kind='+value.media_kind:'')));
       case 'coverage': return boundedJson(await get('/api/status'+(query.length?'?'+new URLSearchParams(query):'')));
@@ -142,7 +150,7 @@ async function desktopDispatch(runtime,request,teaching) {
     throw new Error('Unknown content operation.');
   });
 }
-export async function startContentBroker({support,runtime,teaching=null}) {
+export async function startContentBroker({support,runtime,teaching=null,setup=null}) {
   try { await privateSupport(support); } catch { refuse('MediaWell application support is not a private real folder.'); }
   const folder=contentFolder(support), socketPath=path.join(folder,SOCKET);
   if(Buffer.byteLength(socketPath)>103)refuse('The application support path is too long for private content access.');
@@ -162,12 +170,12 @@ export async function startContentBroker({support,runtime,teaching=null}) {
     let bytes=0,parts=[];
     try {
       for await(const part of req){bytes+=part.length;if(bytes>MAX_REQUEST_BYTES)throw new Error();parts.push(part);}
-      const result=await contentDispatch(runtime,support,JSON.parse(Buffer.concat(parts).toString('utf8')),teaching);
+      const result=await contentDispatch(runtime,support,JSON.parse(Buffer.concat(parts).toString('utf8')),teaching,setup);
       const body=JSON.stringify(result);if(Buffer.byteLength(body)>MAX_BYTES)throw new Error();
       res.end(body);
     } catch(error) {
       // Get started refusals are fixed, path-free text; everything else stays generic.
-      res.writeHead(409);res.end(JSON.stringify({error:error?.name==='TeachingRefused'||error instanceof TeachingRefused?error.message:'MediaWell could not complete the content command. Check its arguments, saved result, engine and destination; exports require a new filename.'}));
+      res.writeHead(409);res.end(JSON.stringify({error:error?.name==='TeachingRefused'||error?.name==='RuntimeSetupRefused'||error instanceof TeachingRefused?error.message:'MediaWell could not complete the content command. Check its arguments, saved result, engine and destination; exports require a new filename.'}));
     }
   });
   server.requestTimeout=5000;server.headersTimeout=5000;
@@ -190,7 +198,7 @@ export async function startContentBroker({support,runtime,teaching=null}) {
 // seed import and rollback; a timeout there is ambiguous, so the caller is told to
 // read the committed state rather than retry blindly.
 const CONTENT_TIMEOUT_MS=35_000, TEACHING_TIMEOUT_MS=TEACHING_CHANGE_MS+15_000;
-export const contentTimeout=input=>String(input?.action).startsWith('teaching')?TEACHING_TIMEOUT_MS:CONTENT_TIMEOUT_MS;
+export const contentTimeout=input=>String(input?.action).startsWith('teaching')||input?.action==='runtime-setup'&&input?.input?.operation==='activate'?TEACHING_TIMEOUT_MS:CONTENT_TIMEOUT_MS;
 export async function requestContent(support,input) {
   await privateSupport(support);
   const folder=contentFolder(support),socketPath=path.join(folder,SOCKET);

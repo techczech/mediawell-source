@@ -57,6 +57,29 @@ export const NOTICES = {
   visibility: 'The Get started button setting could not be saved yet. MediaWell will retry; you can also change it in Settings.',
 };
 
+// Work in the running engine that a switch would interrupt, as fixed text; null when the
+// engine is idle. Shared with runtime package activation (mediawell-runtime-setup.mjs).
+export async function engineWorkProblem(runtime, limits = LIMITS) {
+  if (runtime.operation) return MESSAGES.busy;
+  if (runtime.state.status === 'starting') return MESSAGES.starting;
+  // No engine runs here. Work it started may still hold the data root (a job supervisor
+  // outside its process group); the switch away proves the root's leases released.
+  if (runtime.state.status !== 'ready') return runtime.engine ? MESSAGES.unchecked : null;
+  try {
+    const { boundedJson } = await import('./mediawell-research.cjs');
+    const state = await boundedJson(await runtime.request('/api/desktop/state', { timeout: limits.check }));
+    if (['importing', 'processing', 'pausing'].includes(state?.job?.state)) return MESSAGES.job;
+    if (!Array.isArray(state?.models)) return MESSAGES.unchecked;
+    if (state.models.some(model => model?.status === 'downloading')) return MESSAGES.download;
+    const results = await boundedJson(await runtime.request('/api/research/results', { timeout: limits.check }));
+    if (!Array.isArray(results)) return MESSAGES.unchecked;
+    if (results.some(item => ['queued', 'running'].includes(item?.state))) return MESSAGES.research;
+    // Ranked search and answers leave no record; the engine's activity marker does.
+    if (runtime.project?.data && inferenceActive(runtime.project.data)) return MESSAGES.search;
+  } catch { return MESSAGES.unchecked; }
+  return null;
+}
+
 export const teachingFolder = support => path.join(support, 'teaching');
 const stateFile = support => path.join(teachingFolder(support), 'state.json');
 const uid = () => process.getuid();
@@ -260,24 +283,7 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
 
   async function workProblem() {
     if (active > 0) return MESSAGES.nativeWork;
-    if (runtime.operation) return MESSAGES.busy;
-    if (runtime.state.status === 'starting') return MESSAGES.starting;
-    // No engine runs here. Work it started may still hold the data root (a job supervisor
-    // outside its process group); the switch away proves the root's leases released.
-    if (runtime.state.status !== 'ready') return runtime.engine ? MESSAGES.unchecked : null;
-    try {
-      const { boundedJson } = await import('./mediawell-research.cjs');
-      const state = await boundedJson(await runtime.request('/api/desktop/state', { timeout: limits.check }));
-      if (['importing', 'processing', 'pausing'].includes(state?.job?.state)) return MESSAGES.job;
-      if (!Array.isArray(state?.models)) return MESSAGES.unchecked;
-      if (state.models.some(model => model?.status === 'downloading')) return MESSAGES.download;
-      const results = await boundedJson(await runtime.request('/api/research/results', { timeout: limits.check }));
-      if (!Array.isArray(results)) return MESSAGES.unchecked;
-      if (results.some(item => ['queued', 'running'].includes(item?.state))) return MESSAGES.research;
-      // Ranked search and answers leave no record; the engine's activity marker does.
-      if (runtime.project?.data && inferenceActive(runtime.project.data)) return MESSAGES.search;
-    } catch { return MESSAGES.unchecked; }
-    return null;
+    return engineWorkProblem(runtime, limits);
   }
   // The gate holds new renderer engine requests (playback continues) while requests
   // already admitted finish and running work is checked. A refusal releases them.
@@ -527,6 +533,18 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
       return publicState();
     },
     change,
+    // Runtime package activation (mediawell-runtime-setup.mjs) holds the same boundary as
+    // Open and Remove: no Get started change, dialog, save or content command runs while it
+    // does, and its work starts only after admitted requests drained and no engine work runs.
+    async exclusive(work) {
+      if (transition) refuse(MESSAGES.busy);
+      return serial(async () => {
+        if (record.pending || transition) refuse(MESSAGES.busy);
+        transition = true;
+        try { await quiesce(); return await work(); }
+        finally { transition = false; runtime.gate.open(); }
+      });
+    },
     // Native dialogs, saves and content commands hold a lease on the active project:
     // none starts during a switch, and no switch starts while one is running.
     async guard(work) {

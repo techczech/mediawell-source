@@ -1,0 +1,397 @@
+// Trusted backend for processing setup: plan, prepare and activate optional local package
+// groups beside the open Library. The renderer and CLI send only operation names, role
+// names and the opaque plan/review/job identifiers this module issued; every path, root,
+// Settings destination, disk, hardware and endpoint fact is established here.
+//
+//   inspect  plan the selected roles' local packages from Settings, inventory and fresh
+//            measurements; returns a review identity and the uncertainties to acknowledge
+//   recheck  plan the same request again (a new plan handle when anything changed)
+//   begin    recompute the plan; start only when it still has the reviewed identity, is not
+//            blocked, and every listed uncertainty was acknowledged
+//   pause / resume / cancel / discard   one preparation job (resume rechecks its files,
+//            free space and that the pinned requirements are unchanged)
+//   activate switch the engine to a verified prepared environment at an idle boundary
+//            (the Get started switch boundary: no dialog, save, content command, request,
+//            import, processing, model download, research or search running)
+//   state    active environment, jobs, the last activation outcome
+//
+// Model files are not part of preparation: each still needs its explicit licence
+// acceptance in Models. Local inference memory stays unqualified; `ready` is never set
+// by a plan, only by the running engine's own readiness.
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { EventEmitter } from 'node:events';
+import { randomBytes } from 'node:crypto';
+import plannerModule from './mediawell-runtime-planner.cjs';
+import inventoryModule from './mediawell-runtime-inventory.cjs';
+import environmentsModule from './mediawell-runtime-environments.cjs';
+import preparationModule from './mediawell-runtime-preparation.cjs';
+import hostModule from './mediawell-runtime-host.cjs';
+import { engineWorkProblem, TeachingRefused, MESSAGES as TEACHING, LIMITS } from './mediawell-teaching.mjs';
+
+const { buildMediaWellRuntimeCatalog, planMediaWellRuntime, identity } = plannerModule;
+const { scanMediaWellRuntimeCandidates } = inventoryModule;
+const { environmentIdentity, pythonIdentity, reference, readBounded, verifyTree, ENGINE_CONTRACT, STAGE_ID } = environmentsModule;
+const { RuntimePreparation, PreparationFailed, publicProgress } = preparationModule;
+const { measureComputer, measureDestination } = hostModule;
+
+export const ROLES = ['embedding', 'transcription', 'generation'];
+export const SETUP_OPERATIONS = ['state', 'inspect', 'recheck', 'begin', 'pause', 'resume', 'cancel', 'discard', 'activate'];
+const HANDLE = /^[a-f0-9]{32}$/, REVIEW = /^[a-f0-9]{64}$/, CODE = /^[a-z][a-z-]{0,47}$/;
+const MAX_PLANS = 8;
+
+// Fixed, path-free text: it reaches the renderer, CLI and logs.
+export class RuntimeSetupRefused extends Error {
+  constructor(code, message, detail = {}) { super(message); this.name = 'RuntimeSetupRefused'; this.code = code; this.detail = detail; }
+}
+export const SETUP_MESSAGES = {
+  busy: 'MediaWell is switching its library or runtime. Try again when it finishes.',
+  job: 'A runtime preparation is already running. Pause or cancel it first.',
+  planUnknown: 'This plan is no longer available. Check again to review a current plan.',
+  planChanged: 'Something changed since this plan was reviewed. Review the new plan before continuing.',
+  blocked: 'This plan cannot be prepared on this Mac as it stands. Its reasons are listed with it.',
+  nothing: 'The selected roles need nothing beyond the basic engine that is already included.',
+  covered: 'The running engine already includes these packages.',
+  acknowledge: 'Confirm each listed uncertainty before preparation starts.',
+  jobUnknown: 'There is no such runtime preparation.',
+  notResumable: 'This preparation cannot be resumed. Cancel it and check again.',
+  requirementsChanged: 'The pinned requirements changed since this preparation started. Cancel it and check again.',
+  notVerified: 'Only a fully prepared and verified runtime can be activated.',
+  changed: 'The prepared runtime changed or could not be verified, so it was not used. It was kept.',
+  engineStop: 'MediaWell could not confirm that its archive engine stopped, so nothing was switched or removed. Quit MediaWell; if this happens again, restart this Mac.',
+  referenced: 'This runtime is the active or previous one and is kept.',
+  unavailable: 'Runtime preparation is unavailable in this copy of MediaWell.',
+};
+const refuse = (code, detail) => { throw new RuntimeSetupRefused(code, SETUP_MESSAGES[code] || code, detail); };
+const fromTeaching = message => message === TEACHING.busy ? SETUP_MESSAGES.busy : message;
+
+// Effective destination of a role in the existing Settings (no second preference store).
+export function settingsDestination(values, role) {
+  const route = values?.[role + '_route'] ?? 'inherit';
+  return route === 'inherit' ? (values?.inference_mode === 'remote' ? 'worker' : 'local') : route;
+}
+
+// Dialogs, saves and content commands hold `guard`; activation holds `exclusive`. With the
+// Get started records available the boundary is theirs; otherwise this one replicates it.
+export function createRuntimeLease({ runtime, teaching = null, limits = LIMITS }) {
+  let active = 0, exclusive = false;
+  return {
+    async guard(work) {
+      if (exclusive) refuse('busy');
+      active++;
+      try { return await (teaching ? teaching.guard(work) : work()); } finally { active--; }
+    },
+    async exclusive(work) {
+      if (exclusive) refuse('busy');
+      if (active > 0) throw new RuntimeSetupRefused('native-work', TEACHING.nativeWork);
+      exclusive = true;
+      try {
+        if (teaching) return await teaching.exclusive(work);
+        if (runtime.operation) refuse('busy');
+        runtime.gate.close();
+        try {
+          if (!await runtime.gate.drain(limits.drain)) throw new RuntimeSetupRefused('requests', TEACHING.requests);
+          const problem = await engineWorkProblem(runtime, limits);
+          if (problem) throw new RuntimeSetupRefused('work', fromTeaching(problem));
+          return await work();
+        } finally { runtime.gate.open(); }
+      } catch (error) {
+        if (error instanceof TeachingRefused || error?.name === 'TeachingRefused') throw new RuntimeSetupRefused('work', fromTeaching(error.message));
+        throw error;
+      } finally { exclusive = false; }
+    },
+    active: () => active,
+    exclusiveHeld: () => exclusive,
+  };
+}
+
+function validated(request) {
+  if (!request || typeof request !== 'object' || Array.isArray(request)) throw new TypeError('Invalid runtime setup request.');
+  const { operation } = request;
+  if (!SETUP_OPERATIONS.includes(operation)) throw new TypeError('Unknown runtime setup operation.');
+  const keys = { state: [], inspect: ['roles'], recheck: ['plan'], begin: ['plan', 'review', 'acknowledge'], pause: ['job'], resume: ['job'], cancel: ['job'], discard: ['job'], activate: ['job'] }[operation];
+  if (Object.keys(request).some(key => key !== 'operation' && !keys.includes(key)) || keys.some(key => request[key] === undefined)) throw new TypeError('Invalid runtime setup request.');
+  if (request.roles !== undefined && (!Array.isArray(request.roles) || !request.roles.length || request.roles.length > ROLES.length || new Set(request.roles).size !== request.roles.length || request.roles.some(role => !ROLES.includes(role)))) throw new TypeError('Choose embedding, transcription or generation.');
+  if (request.plan !== undefined && (typeof request.plan !== 'string' || !HANDLE.test(request.plan))) throw new TypeError('Invalid plan.');
+  if (request.job !== undefined && (typeof request.job !== 'string' || !STAGE_ID.test(request.job))) throw new TypeError('Invalid preparation.');
+  if (request.review !== undefined && (typeof request.review !== 'string' || !REVIEW.test(request.review))) throw new TypeError('Invalid plan review.');
+  if (request.acknowledge !== undefined && (!Array.isArray(request.acknowledge) || request.acknowledge.length > 32 || request.acknowledge.some(code => typeof code !== 'string' || !CODE.test(code)))) throw new TypeError('Invalid acknowledgement.');
+  return request;
+}
+
+export async function createRuntimeSetup({ runtime, support, resources = runtime.resources, settings, teaching = null, beforeSwitch = async () => {}, catalogue = null, transport, measure = {}, preparation: preparationOptions = {}, limits = LIMITS }) {
+  const environments = runtime.environments;
+  const python = path.join(resources, 'runtime/python/bin/python3');
+  const source = catalogue ?? JSON.parse(await readBounded(path.join(resources, 'engine/runtime-catalogue-mediawell.json'), 16 * 1024 * 1024));
+  const catalog = buildMediaWellRuntimeCatalog({ manifest: source.manifest, models: source.models, engineContract: ENGINE_CONTRACT });
+  const pythonId = await pythonIdentity(resources);
+  const preparation = new RuntimePreparation({ environments, python, uv: path.join(resources, 'runtime/bin/uv'), ...(transport ? { transport } : {}), ...preparationOptions });
+  await preparation.recoverInterrupted();
+  const events = new EventEmitter();
+  const lease = createRuntimeLease({ runtime, teaching, limits });
+  const plans = new Map();
+  let lastOutcome = null, activating = false;
+  const changed = async () => { try { events.emit('changed', await state()); } catch {} };
+  preparation.on('progress', () => { void changed(); });
+  runtime.on?.('state', () => { if (!activating) void changed(); });
+
+  const computerOf = measure.computer ?? (() => measureComputer({ python: pythonId, libraryAvailable: Boolean(runtime.selection) }));
+  const destinationOf = measure.destination ?? (retained => measureDestination(environments.stages, { retainedActiveBytes: retained }));
+
+  // Verified wheels in MediaWell's own preparations are reuse candidates; every one is
+  // hashed now and copied with re-verification at apply time, never moved or linked.
+  async function inventory() {
+    await fs.mkdir(environments.stages, { recursive: true, mode: 0o700 });
+    const root = { id: 'mediawell-preparations', path: await fs.realpath(environments.stages), ownership: 'mediawell', provenance: 'MediaWell runtime preparations' };
+    const candidates = [];
+    for (const record of await preparation.list()) {
+      if (!record.artifacts || ['retained', 'unreadable'].includes(record.state)) continue;
+      for (const artifact of catalog.artifacts.filter(a => a.kind === 'wheel')) {
+        if (record.verified?.[artifact.sha256] && record.artifacts.some(a => a.filename === artifact.filename)) candidates.push({ rootId: root.id, relativePath: `${record.id}/wheels/${artifact.filename}`, artifactId: artifact.id, layout: 'archive' });
+      }
+    }
+    return { root, snapshot: await scanMediaWellRuntimeCandidates({ catalog, roots: [root], candidates, verifyHashes: true }) };
+  }
+
+  async function compute(requested) {
+    const values = settings();
+    const local = requested.filter(role => settingsDestination(values, role) === 'local');
+    const elsewhere = Object.fromEntries(requested.filter(role => !local.includes(role)).map(role => [role, settingsDestination(values, role)]));
+    const active = runtime.environmentState();
+    const retained = runtime.selection?.kind === 'staged' ? runtime.selection.regularBytes ?? null : 0;
+    const [computer, disk, { root, snapshot }] = await Promise.all([computerOf(), destinationOf(retained), inventory()]);
+    const plan = planMediaWellRuntime({ catalog, roles: local, destinations: Object.fromEntries(local.map(role => [role, { provider: 'local' }])), inventory: snapshot, computer, disk });
+    const settingsRevision = identity(Object.fromEntries(['inference_mode', ...ROLES.map(role => role + '_route')].map(key => [key, values?.[key] ?? null])));
+    // What the person reviewed: every decision-relevant input, but not volatile readings.
+    // Free space and memory pressure count only through the reasons they produce (a plan
+    // that becomes blocked, or stops being blocked, has a different review identity).
+    const review = identity({ contract: 'mediawell-runtime-review/1', catalog: plan.catalogId, groups: plan.groups, roles: plan.roles, inventory: snapshot.id,
+      components: plan.components.map(c => ({ id: c.id, missing: c.missingNetworkBytes, reuse: c.verifiedReuse ? { relativePath: c.verifiedReuse.relativePath, bytes: c.verifiedReuse.regularBytes } : null })),
+      reasons: plan.reasons.map(r => [r.code, r.severity, r.role ?? null]), computer: { os: computer.os, architecture: computer.architecture, osVersion: computer.osVersion, pythonAbi: computer.pythonAbi, backends: computer.backends, memoryBytes: computer.memoryBytes },
+      disk: { destinationRootId: disk.destinationRootId, writable: disk.writable }, requested: [...requested].sort(), elsewhere, settingsRevision, active: active.identity, python: pythonId });
+    return { plan, review, requested: [...requested].sort(), elsewhere, local, root, active, computer, disk };
+  }
+
+  function store(entry) {
+    const handle = randomBytes(16).toString('hex');
+    plans.set(handle, { ...entry, createdAt: Date.now() });
+    while (plans.size > MAX_PLANS) plans.delete(plans.keys().next().value);
+    return view(handle, entry);
+  }
+
+  const covers = (active, groups) => groups.every(group => active.groups.includes(group));
+  const wheels = plan => plan.components.filter(c => c.kind === 'wheel');
+  function view(handle, { plan, review, elsewhere, active }) {
+    const packages = wheels(plan);
+    const uncertainties = [...new Set(plan.reasons.filter(r => r.severity !== 'blocking').map(r => r.code))].sort();
+    const blocked = plan.reasons.filter(r => r.severity === 'blocking');
+    const nothing = plan.groups.length === 1;
+    const coveredNow = covers(active, plan.groups);
+    return {
+      plan: handle, review, state: plan.state, ready: false,
+      canBegin: !blocked.length && !nothing && !coveredNow,
+      nothingToPrepare: nothing, alreadyActive: coveredNow,
+      groups: plan.groups, active: { kind: active.kind, groups: active.groups },
+      roles: { ...plan.roles, ...Object.fromEntries(Object.entries(elsewhere).map(([role, destination]) => [role, { provider: destination, state: 'settings-destination', note: 'Settings sends this role elsewhere; nothing is prepared for it here.' }])) },
+      packages: {
+        count: packages.length,
+        downloadBytes: packages.reduce((n, c) => n + c.missingNetworkBytes, 0),
+        reusedBytes: packages.filter(c => c.verifiedReuse).reduce((n, c) => n + c.downloadBytes, 0),
+        archiveBytes: plan.stagingArchiveBytes,
+        installedBytes: plan.additionalInstalledBytes,
+        components: packages.map(c => ({ name: c.name, version: c.version, purpose: c.purpose, bytes: c.downloadBytes, state: c.inventoryState, reused: Boolean(c.verifiedReuse) })).sort((a, b) => a.name.localeCompare(b.name)),
+      },
+      models: Object.fromEntries(Object.entries(plan.modelInventory).map(([role, inventory]) => [role, { ...catalog.models[role], state: inventory.state, preparation: 'Downloaded separately after accepting its licence in Models.' }])),
+      totals: { networkBytes: plan.networkBytes, additionalInstalledBytes: plan.additionalInstalledBytes, peakAdditionalBytes: plan.peakAdditionalBytes },
+      destination: { label: 'MediaWell application support', writable: plan.reasons.every(r => r.code !== 'destination-not-writable') },
+      memory: plan.memory,
+      reasons: plan.reasons.map(r => ({ code: r.code, severity: r.severity, detail: r.detail, ...(r.role ? { role: r.role } : {}) })),
+      acknowledge: uncertainties,
+    };
+  }
+
+  async function inspect({ roles }) { return store(await compute(roles)); }
+
+  async function recheck({ plan }) {
+    const entry = plans.get(plan);
+    if (!entry) refuse('planUnknown');
+    const fresh = await compute(entry.requested);
+    return { changed: fresh.review !== entry.review, ...store(fresh) };
+  }
+
+  // The preparation still working, if any. A run that has already saved its final state
+  // is awaited (it is only finishing), so its result is never mistaken for a running job.
+  async function runningJob() {
+    for (const [id, active] of [...preparation.running]) {
+      const record = await preparation.load(id).catch(() => null);
+      if (record && !['queued', 'checking', 'downloading', 'measuring', 'installing', 'testing', 'recording'].includes(record.state)) { await active.promise.catch(() => {}); continue; }
+      return id;
+    }
+    return null;
+  }
+
+  function launch(id) {
+    void preparation.run(id).then(() => changed(), () => changed());
+  }
+
+  async function begin({ plan, review, acknowledge }) {
+    const entry = plans.get(plan);
+    if (!entry) refuse('planUnknown');
+    if (await runningJob()) refuse('job');
+    const fresh = await compute(entry.requested);
+    if (entry.review !== review || fresh.review !== review) {
+      const next = store(fresh);
+      throw new RuntimeSetupRefused('planChanged', SETUP_MESSAGES.planChanged, { plan: next });
+    }
+    const shown = view(plan, fresh);
+    if (fresh.plan.reasons.some(r => r.severity === 'blocking')) refuse('blocked');
+    if (shown.nothingToPrepare) refuse('nothing');
+    if (shown.alreadyActive) refuse('covered');
+    const given = [...new Set(acknowledge)].sort();
+    if (given.length !== acknowledge.length || given.join() !== shown.acknowledge.join()) refuse('acknowledge');
+    const artifacts = wheels(fresh.plan).map(c => ({ name: c.name, version: c.version, filename: c.filename, source: c.source, sha256: c.sha256, downloadBytes: c.downloadBytes, groups: c.groups,
+      ...(c.verifiedReuse ? { reuse: { path: path.join(fresh.root.path, c.verifiedReuse.relativePath) } } : {}) }));
+    const record = await preparation.create({ planId: fresh.plan.id, target: catalog.target, python: pythonId, groups: fresh.plan.groups, artifacts, acknowledged: given });
+    record.roles = fresh.local;
+    await preparation.save(record);
+    plans.delete(plan);
+    launch(record.id);
+    return publicProgress(record);
+  }
+
+  async function job(id) {
+    try { return await preparation.load(id); } catch { refuse('jobUnknown'); }
+  }
+
+  async function resume({ job: id }) {
+    const record = await job(id);
+    if (!['paused', 'interrupted', 'failed'].includes(record.state)) refuse('notResumable');
+    const busy = await runningJob();
+    if (busy && busy !== id) refuse('job');
+    // The pinned closure for these groups must still be the one being prepared.
+    const current = catalog.artifacts.filter(a => a.kind === 'wheel' && a.groups.some(g => record.groups.includes(g)));
+    if (environmentIdentity({ target: catalog.target, python: pythonId, artifacts: current }) !== record.identity) refuse('requirementsChanged');
+    const values = settings();
+    if ((record.roles || []).some(role => settingsDestination(values, role) !== 'local')) refuse('requirementsChanged');
+    if (busy !== id) {
+      // Queued before returning, so no caller reads the old paused state as the outcome.
+      record.state = 'queued'; record.reason = null; record.code = null;
+      await preparation.save(record);
+      launch(id);
+    }
+    return publicProgress(record);
+  }
+
+  async function pause({ job: id }) { await job(id); preparation.pause(id); return publicProgress(await job(id)); }
+
+  async function cancel({ job: id }) {
+    const record = await job(id);
+    if (['verified', 'active'].includes(record.state)) refuse('referenced');
+    return preparation.cancel(id);
+  }
+
+  async function referenced(id) {
+    const record = await environments.readRecord().catch(() => null);
+    return [record?.active, record?.previous, record?.pending?.target].some(r => r?.kind === 'staged' && r.id === id) || runtime.selection?.id === id;
+  }
+
+  // Removes a preparation that is neither running, active nor the recorded previous one.
+  async function discard({ job: id }) {
+    const record = await job(id);
+    if (await runningJob() === id) refuse('job');
+    if (await referenced(id)) refuse('referenced');
+    if (['verified', 'active'].includes(record.state)) {
+      const receipt = JSON.parse(await readBounded(path.join(preparation.folder(id), 'environment.json'), 64 * 1024 * 1024).catch(() => 'null'));
+      if (!receipt?.files || await verifyTree(path.join(preparation.folder(id), 'environment'), receipt.files)) {
+        record.state = 'retained'; record.reason = 'MediaWell kept a prepared runtime that changed.';
+        await preparation.save(record);
+        return { removed: false, retained: ['environment'] };
+      }
+      record.state = 'retired';
+      await preparation.save(record);
+    }
+    return preparation.discard(id);
+  }
+
+  async function activate({ job: id }) {
+    if (await runningJob()) refuse('job');
+    const record = await job(id);
+    if (record.state !== 'verified') refuse('notVerified');
+    const target = await environments.staged(id, { full: true });
+    if (target.problem || target.identity !== record.identity) refuse('changed');
+    const outcome = await lease.exclusive(async () => {
+      activating = true;
+      try {
+        const previous = runtime.selection;
+        const before = await environments.readRecord().catch(() => null);
+        const base = before && !before.damaged ? before : {};
+        const startedAt = new Date().toISOString();
+        // Intent first: until confirmed, the recorded active environment stays the current one.
+        await environments.writeRecord({ ...base, active: reference(previous), previous: base.previous ?? null, pending: { target: reference(target), at: startedAt } });
+        try { await runtime.activateEnvironment(target, { beforeSwitch }); }
+        catch (error) {
+          const after = await environments.readRecord().catch(() => null);
+          await environments.writeRecord({ ...(after && !after.damaged ? after : base), pending: null, receipts: [...(after?.receipts || []), { at: new Date().toISOString(), event: 'activation-refused', target: reference(target), reason: error?.code === 'ENGINE_STOP_FAILED' ? 'engine-stop' : 'busy' }] }).catch(() => {});
+          if (error?.code === 'ENGINE_STOP_FAILED') refuse('engineStop');
+          refuse('busy');
+        }
+        const running = runtime.selection, ready = runtime.state.status === 'ready';
+        if (running?.id === target.id && ready) {
+          let durable = true;
+          try {
+            const after = await environments.readRecord();
+            await environments.writeRecord({ ...after, active: reference(target), previous: reference(previous), pending: null, receipts: [...(after.receipts || []), { at: new Date().toISOString(), event: 'activated', from: reference(previous), to: reference(target) }] });
+          } catch { durable = false; }
+          record.state = 'active';
+          await preparation.save(record).catch(() => {});
+          // The superseded prepared runtime stays verified on disk as the recorded previous one.
+          if (previous?.kind === 'staged') {
+            const prior = await preparation.load(previous.id).catch(() => null);
+            if (prior?.state === 'active') { prior.state = 'verified'; await preparation.save(prior).catch(() => {}); }
+          }
+          return { outcome: durable ? 'activated' : 'activated-unrecorded', running: reference(target), detail: durable ? 'The prepared runtime is running.' : 'The prepared runtime is running, but its record could not be saved; the previous runtime starts next time.' };
+        }
+        record.state = 'failed'; record.code = 'start-failed'; record.reason = 'The prepared runtime did not start. The previous runtime was restored and this one was kept.';
+        await preparation.save(record).catch(() => {});
+        if (running && running.id !== target.id && ready) return { outcome: 'recovered', running: reference(running), detail: record.reason };
+        return { outcome: 'failed', running: running ? reference(running) : null, detail: 'Neither the prepared nor the previous runtime started. Choose Retry; your library was not changed.' };
+      } finally { activating = false; }
+    });
+    lastOutcome = { ...outcome, at: new Date().toISOString(), job: id };
+    void changed();
+    return lastOutcome;
+  }
+
+  async function state() {
+    const record = await environments.readRecord().catch(() => null);
+    const jobs = (await preparation.list()).filter(r => r.format).map(publicProgress).sort((a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt))).slice(0, 10);
+    return { active: runtime.environmentState(), running: [...preparation.running.keys()][0] ?? null, jobs, lastOutcome,
+      receipts: (record && !record.damaged ? record.receipts || [] : []).slice(-5).map(r => ({ at: r.at, event: r.event })), pendingActivation: Boolean(record?.pending) };
+  }
+
+  const operations = { state, inspect, recheck, begin, pause, resume, cancel, discard, activate };
+  async function dispatch(request) {
+    const value = validated(request);
+    try { return await operations[value.operation](value); }
+    catch (error) {
+      if (error instanceof PreparationFailed) throw new RuntimeSetupRefused(error.code, error.message);
+      throw error;
+    }
+  }
+
+  // For the window and CLI: a refusal arrives as a value with its code (and, for
+  // planChanged, the fresh plan), because IPC and the content socket keep only messages.
+  async function respond(request) {
+    try { return await dispatch(request); }
+    catch (error) {
+      if (error instanceof RuntimeSetupRefused) return { refused: { code: error.code, message: error.message, ...(error.detail?.plan ? { plan: error.detail.plan } : {}) } };
+      throw error;
+    }
+  }
+
+  return {
+    dispatch, respond, lease, on: (name, listener) => events.on(name, listener), off: (name, listener) => events.off(name, listener),
+    async close() { for (const id of preparation.running.keys()) preparation.pause(id); await Promise.allSettled([...preparation.running.values()].map(j => j.promise)); },
+    preparation,
+  };
+}

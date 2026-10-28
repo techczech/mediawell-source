@@ -1,0 +1,215 @@
+'use strict';
+// Environment identity, startup selection, the activation record and failed-start
+// recovery. The engine process is a recorded fake (spawn/fetch stand-ins); the bundled
+// basic engine and staged environments are small synthetic folders with real manifests.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
+const { createHash } = require('node:crypto');
+const { ArchiveRuntime } = require('../archive-runtime.cjs');
+const { RuntimeEnvironments, environmentIdentity, pythonIdentity, ENVIRONMENT_FORMAT } = require('../mediawell-runtime-environments.cjs');
+const { scratch, root } = require('./fixtures/runtime-wheels.cjs');
+
+const sha = data => createHash('sha256').update(data).digest('hex');
+const target = { os: 'darwin', architecture: 'arm64', python_abi: 'cp312', minimum_os: '14.0' };
+const baseArtifacts = [{ name: 'mw-base', version: '1', filename: 'mw_base-1-py3-none-any.whl', sha256: sha('base'), download_bytes: 4 }];
+const LOCK = 'example==1.0 --hash=sha256:1234';
+
+async function writeTree(folder, files) {
+  const manifest = {};
+  for (const [rel, text] of Object.entries(files)) {
+    await fs.mkdir(path.dirname(path.join(folder, rel)), { recursive: true });
+    await fs.writeFile(path.join(folder, rel), text);
+    manifest[rel] = { sha256: sha(text), bytes: Buffer.byteLength(text) };
+  }
+  return manifest;
+}
+
+// Resources with a bundled basic engine (synthetic), plus the earlier installer inputs.
+async function resourcesFixture(dir, { base = true } = {}) {
+  const resources = path.join(dir, 'resources');
+  for (const name of ['runtime/python/bin/python3', 'runtime/bin/uv', 'runtime/bin/ffmpeg', 'runtime/bin/ffprobe', 'engine/rag_worker/api.py', 'engine/web/dist/index.html']) {
+    await fs.mkdir(path.dirname(path.join(resources, name)), { recursive: true });
+    await fs.writeFile(path.join(resources, name), '', { mode: 0o700 });
+  }
+  await fs.writeFile(path.join(resources, 'engine/requirements-desktop.txt'), LOCK);
+  await fs.copyFile(path.join(root, 'desktop/resources/runtime/manifest-runtime.json'), path.join(resources, 'runtime/manifest-runtime.json'));
+  const python = await pythonIdentity(resources);
+  if (base) {
+    const folder = path.join(resources, 'runtime/base-engine');
+    const files = await writeTree(folder, { 'boot/sitecustomize.py': '# boot\n', 'site-packages/mw_base/__init__.py': 'X = 1\n' });
+    await fs.writeFile(path.join(folder, 'manifest-base-engine.json'), JSON.stringify({ format: 'mediawell-base-engine/1', target, engine_contract: 'archive-search/1', python, groups: ['base'], artifacts: baseArtifacts, files, regular_bytes: 13 }));
+  }
+  return { resources, python };
+}
+
+async function stagedFixture(support, python, { id = 'b'.repeat(32), groups = ['base', 'local_search'], code = 'Y = 1\n' } = {}) {
+  const folder = path.join(support, 'runtime/environments', id);
+  await fs.mkdir(folder, { recursive: true, mode: 0o700 });
+  for (const part of ['runtime', 'runtime/environments']) await fs.chmod(path.join(support, part), 0o700);
+  const files = await writeTree(path.join(folder, 'environment'), { 'boot/sitecustomize.py': '# boot\n', 'site-packages/mw_search/__init__.py': code });
+  const artifacts = [...baseArtifacts, { name: 'mw-search', version: '1', sha256: sha('search' + id) }];
+  const identity = environmentIdentity({ target, python, artifacts });
+  await fs.writeFile(path.join(folder, 'environment.json'), JSON.stringify({ format: ENVIRONMENT_FORMAT, id, identity, target, python, engineContract: 'archive-search/1', groups, artifacts, files, regularBytes: 20 }));
+  return { id, folder, identity };
+}
+
+// ArchiveRuntime with a recorded fake engine. `refuse(env)` decides whether the fake
+// engine (identified by its PYTHONPATH) reaches readiness.
+function fakeRuntime({ resources, support, version = '0.3.0', refuse = () => false }) {
+  const calls = [];
+  const runtime = new ArchiveRuntime({ resources, support, version, settleMs: 50, leaseMs: 0, spawnProcess: (executable, args, options) => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough(); child.stderr = new PassThrough();
+    child.pid = undefined; child.exitCode = null; child.signalCode = null;
+    calls.push({ executable, args, options, child });
+    setImmediate(() => { if (!args.includes('uvicorn') || refuse(options.env)) { child.exitCode = args.includes('uvicorn') ? 3 : 0; child.emit('exit', child.exitCode); } });
+    return child;
+  }, fetchURL: async () => {
+    const engine = calls.filter(c => c.args.includes('uvicorn')).at(-1);
+    if (!engine || refuse(engine.options.env)) throw new Error('connection refused');
+    return { ok: true, json: async () => ({ version }) };
+  } });
+  runtime.released = async () => true;
+  return { runtime, calls, engines: () => calls.filter(c => c.args.includes('uvicorn')) };
+}
+
+test('dependency identity ignores app version and resource location but not artifacts or Python', () => {
+  const python = { version: '3.12.12', build: '20251014', archive_sha256: sha('python') };
+  const one = environmentIdentity({ target, python, artifacts: baseArtifacts });
+  assert.equal(environmentIdentity({ target, python, artifacts: [...baseArtifacts].reverse() }), one);
+  assert.notEqual(environmentIdentity({ target, python, artifacts: [{ ...baseArtifacts[0], sha256: sha('other') }] }), one);
+  assert.notEqual(environmentIdentity({ target, python: { ...python, build: '20260101' }, artifacts: baseArtifacts }), one);
+  assert.notEqual(environmentIdentity({ target, python, engineContract: 'archive-search/2', artifacts: baseArtifacts }), one);
+});
+
+test('the bundled basic engine starts the library with the bundled interpreter and no installation', async t => {
+  const dir = await scratch(t, 're-');
+  const { resources } = await resourcesFixture(dir);
+  const { runtime, calls, engines } = fakeRuntime({ resources, support: path.join(dir, 'support') });
+  t.after(() => runtime.close());
+  await runtime.initialise();
+  assert.equal(runtime.state.status, 'installed', 'no download is offered or needed');
+  assert.equal(runtime.environmentState().kind, 'bundled-base');
+  await runtime.prepare();
+  assert.equal(runtime.state.status, 'ready');
+  assert.equal(calls.length, 1, 'no venv, uv or import-check process ran');
+  const [engine] = engines();
+  assert.equal(engine.executable, path.join(resources, 'runtime/python/bin/python3'));
+  assert.deepEqual(engine.args.slice(0, 3), ['-s', '-m', 'uvicorn']);
+  assert.equal(engine.options.env.PYTHONPATH, path.join(resources, 'runtime/base-engine/boot'));
+  assert.equal(engine.options.env.SESSION_SEARCH_FFMPEG, path.join(resources, 'runtime/bin/ffmpeg'), 'bundled media tools are kept');
+  assert.ok(!engine.options.env.PATH.includes('runtime/' + '0.3.0'), 'no virtualenv is on PATH');
+});
+
+test('a version-only update or a moved app keeps the same environments; a damaged base is refused', async t => {
+  const dir = await scratch(t, 're-');
+  const { resources, python } = await resourcesFixture(dir);
+  const support = path.join(dir, 'support');
+  await fs.mkdir(support, { mode: 0o700 });
+  const staged = await stagedFixture(support, python);
+  const environments = new RuntimeEnvironments({ resources, support });
+  await environments.writeRecord({ active: { kind: 'staged', id: staged.id }, previous: null, pending: null });
+  const baseBefore = (await environments.bundledBase()).identity;
+  const first = fakeRuntime({ resources, support, version: '0.3.0' });
+  await first.runtime.initialise();
+  const before = first.runtime.environmentState();
+  const moved = path.join(dir, 'moved');
+  await fs.rename(resources, moved);
+  const second = fakeRuntime({ resources: moved, support, version: '0.4.0' });
+  await second.runtime.initialise();
+  assert.equal(before.kind, 'staged');
+  assert.deepEqual(second.runtime.environmentState(), before, 'same staged environment after a version change and a move');
+  assert.equal((await new RuntimeEnvironments({ resources: moved, support }).bundledBase()).identity, baseBefore, 'the bundled engine identity does not include its location');
+  await fs.appendFile(path.join(moved, 'runtime/base-engine/site-packages/mw_base/__init__.py'), '# changed\n');
+  assert.equal((await new RuntimeEnvironments({ resources: moved, support }).bundledBase()).problem, 'changed');
+});
+
+test('an earlier full environment is reused after a version-only update, never after a lock change', async t => {
+  const dir = await scratch(t, 're-');
+  const { resources } = await resourcesFixture(dir, { base: false });
+  const support = path.join(dir, 'support');
+  const old = fakeRuntime({ resources, support, version: '0.2.0' });
+  await old.runtime.initialise();
+  assert.equal(old.runtime.state.status, 'needs-install', 'without a bundled engine the earlier installer path remains');
+  // The earlier release's marker for its full virtualenv.
+  await fs.mkdir(path.join(old.runtime.environment, 'bin'), { recursive: true });
+  await fs.mkdir(path.join(old.runtime.environment, 'lib/python3.12/site-packages'), { recursive: true });
+  await fs.writeFile(path.join(old.runtime.environment, 'bin/python3'), '');
+  await fs.writeFile(old.runtime.marker, JSON.stringify(old.runtime.identity));
+  const next = fakeRuntime({ resources, support, version: '0.3.0' });
+  await next.runtime.initialise();
+  assert.equal(next.runtime.state.status, 'installed', 'the same locked inputs under a new app version are reused');
+  assert.equal(next.runtime.environmentState().kind, 'legacy-full');
+  await next.runtime.start();
+  assert.equal(next.engines()[0].options.env.PYTHONPATH, path.join(support, 'runtime/boot', next.runtime.selection.id), 'started through an owned boot folder when its interpreter link does not resolve');
+  await next.runtime.close();
+  await fs.appendFile(path.join(resources, 'engine/requirements-desktop.txt'), '\nanother==2 --hash=sha256:9876');
+  const changed = fakeRuntime({ resources, support, version: '0.3.0' });
+  await changed.runtime.initialise();
+  assert.equal(changed.runtime.state.status, 'needs-install', 'a changed lock is not reused');
+});
+
+test('startup keeps the confirmed environment when an activation was interrupted, and falls back from a broken one', async t => {
+  const dir = await scratch(t, 're-');
+  const { resources, python } = await resourcesFixture(dir);
+  const support = path.join(dir, 'support');
+  await fs.mkdir(support, { mode: 0o700 });
+  const a = await stagedFixture(support, python, { id: 'a'.repeat(32) });
+  const b = await stagedFixture(support, python, { id: 'b'.repeat(32) });
+  const environments = new RuntimeEnvironments({ resources, support });
+  await environments.writeRecord({ active: { kind: 'staged', id: a.id }, previous: null, pending: { target: { kind: 'staged', id: b.id } } });
+  let chosen = await environments.select();
+  assert.equal(chosen.selection.id, a.id, 'an unconfirmed activation never starts at the next launch');
+  let record = await environments.readRecord();
+  assert.equal(record.pending, null);
+  assert.ok(record.receipts.some(r => r.event === 'activation-interrupted'));
+  await environments.writeRecord({ ...record, active: { kind: 'staged', id: b.id }, previous: { kind: 'staged', id: a.id } });
+  await fs.appendFile(path.join(b.folder, 'environment/site-packages/mw_search/__init__.py'), 'changed\n');
+  chosen = await environments.select();
+  assert.equal(chosen.selection.id, a.id, 'a changed active environment falls back to its recorded predecessor');
+  record = await environments.readRecord();
+  assert.deepEqual(record.active, { kind: 'staged', id: a.id, identity: a.identity });
+  assert.ok(record.receipts.some(r => r.event === 'environment-unusable' && r.problem === 'changed'));
+  await fs.writeFile(environments.recordFile, '{not json');
+  chosen = await environments.select();
+  assert.equal(chosen.selection.kind, 'bundled-base', 'a damaged record starts the bundled basic engine');
+  await assert.doesNotReject(fs.access(b.folder), 'nothing is deleted by selection');
+});
+
+test('a prepared environment that fails to start is replaced once by the previous one, after the stop is proven', async t => {
+  const dir = await scratch(t, 're-');
+  const { resources, python } = await resourcesFixture(dir);
+  const support = path.join(dir, 'support');
+  await fs.mkdir(support, { mode: 0o700 });
+  const bad = await stagedFixture(support, python, { id: 'c'.repeat(32) });
+  const environments = new RuntimeEnvironments({ resources, support });
+  await environments.writeRecord({ active: { kind: 'staged', id: bad.id }, previous: null, pending: null });
+  const { runtime, engines } = fakeRuntime({ resources, support, refuse: env => env.PYTHONPATH.includes(bad.id) });
+  t.after(() => runtime.close());
+  await runtime.initialise();
+  assert.equal(runtime.environmentState().kind, 'staged');
+  await runtime.start();
+  assert.equal(runtime.state.status, 'ready');
+  assert.equal(runtime.environmentState().kind, 'bundled-base');
+  assert.equal(engines().length, 2, 'one failed start, then exactly one fallback engine');
+  const record = await environments.readRecord();
+  assert.equal(record.active.kind, 'bundled-base');
+  assert.equal(record.failed.id, bad.id);
+  assert.ok(record.receipts.some(r => r.event === 'start-failed'));
+  await assert.doesNotReject(fs.access(bad.folder), 'the failed environment is kept');
+  // A stop that cannot be proven starts nothing else.
+  const second = fakeRuntime({ resources, support, refuse: () => true });
+  await environments.writeRecord({ ...record, active: { kind: 'staged', id: bad.id } });
+  await second.runtime.initialise();
+  // The first stop (before starting) succeeds; the stop after the failed start is unproven.
+  let stops = 0;
+  const stop = second.runtime.stopEngine.bind(second.runtime);
+  second.runtime.stopEngine = async () => { if (++stops === 2) { const error = new Error('unproven'); error.code = 'ENGINE_STOP_FAILED'; throw error; } return stop(); };
+  await assert.rejects(second.runtime.start(), /unproven/);
+  assert.equal(second.engines().length, 1, 'no fallback engine starts over an unproven stop');
+  assert.equal((await environments.readRecord()).active.id, bad.id, 'and nothing is recorded as switched');
+});

@@ -89,6 +89,22 @@ def pinned_tools():
     return PYTHON_ROOT, UV_TOOL
 
 
+def base_engine():
+    """desktop/tools/stage-mediawell-base-engine.py, loaded by path (hyphenated name)."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location('stage_base_engine', ROOT / 'desktop/tools/stage-mediawell-base-engine.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def runtime_catalogue():
+    """Pinned package groups and model identities the app's runtime planner reads."""
+    groups = json.loads((ROOT / 'desktop-runtime/manifest-mediawell-runtime-groups.json').read_text())
+    models = json.loads((ROOT / 'docs/design/2026-10-26-mediawell-runtime-setup/spec-mediawell-runtime-groups.json').read_text())['models']
+    return {'manifest': groups, 'models': models}
+
+
 def empty_generated(path):
     # Only these two generated directories are replaceable by this script.
     if path not in (RESOURCES / 'engine', RESOURCES / 'runtime') or path.is_symlink():
@@ -165,6 +181,10 @@ def stage_runtime(python_root, uv):
             raise ValueError('uv licence files must accompany the build tool')
         shutil.copy2(path, notices / ('uv-' + name))
     shutil.copy2(target / 'python/lib/python3.12/LICENSE.txt', notices / 'python-LICENSE.txt')
+    # The basic engine (base closure only) starts the library offline; optional groups are
+    # prepared later in app-owned environments. Its files are in the manifest below.
+    base_engine().stage(target / 'base-engine', CACHE / 'base-engine-wheels', target / 'python/bin/python3', bin_dir / 'uv',
+                        allow_download=True, python_identity={'version': PYTHON_VERSION, 'build': PYTHON_BUILD, 'archive_sha256': PYTHON_SHA256})
     # Validate relocation before packaging; never inherit Homebrew discovery.
     run([target / 'python/bin/python3', '-I', '-c', 'import ssl,sqlite3,venv; print("Bundled Python ready")'])
     run([bin_dir / 'ffprobe', '-version'], stdout=subprocess.DEVNULL)
@@ -192,6 +212,7 @@ def stage_engine():
             raise ValueError('Web build symlinks are not allowed')
     shutil.copytree(web, target / 'web/dist')
     shutil.copy2(ROOT / 'desktop-runtime/requirements-desktop.txt', target / 'requirements-desktop.txt')
+    (target / 'runtime-catalogue-mediawell.json').write_text(json.dumps(runtime_catalogue(), indent=1) + '\n')
     (target / 'release-mediawell.json').write_text(json.dumps({'product': PACKAGE['productName'], 'version': PACKAGE['version'],
                                                             'app_id': 'uk.org.mediawell.desktop', 'contains_private_data': False}) + '\n')
     for forbidden in ('.data', '.venv', 'node_modules', 'session-search.sqlite3'):

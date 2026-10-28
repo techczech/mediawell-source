@@ -8,6 +8,7 @@ const { spawn, execFile } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const { createHash, randomBytes } = require('node:crypto');
 const { leasesReleased, LEASE_RELEASE_MS } = require('./mediawell-lease.cjs');
+const { RuntimeEnvironments, reference } = require('./mediawell-runtime-environments.cjs');
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 // Longest engine start and the grace before its process group is killed.
@@ -145,6 +146,13 @@ class ArchiveRuntime extends EventEmitter {
     // The engine's leases are probed with the bundled base interpreter and engine source
     // (known before initialise(), so Get started recovery can use them at startup).
     this.leaseTools = { python: path.join(this.resources, 'runtime/python/bin/python3'), engine: path.join(this.resources, 'engine') };
+    // The package environment the engine starts with (mediawell-runtime-environments.cjs):
+    // the bundled basic engine, an activated staged environment or an earlier full one.
+    // Null only for resources without a bundled basic engine (the earlier full-install path).
+    this.environments = new RuntimeEnvironments({ resources: this.resources, support: this.support });
+    this.selection = null;
+    this.spec = null;
+    this.recovering = false;
     // Owned process groups, kept until each is proven gone (also after its leader exits).
     this.children = new Set();
     // Data roots whose engine leases were not proven released after their engine stopped
@@ -198,6 +206,15 @@ class ArchiveRuntime extends EventEmitter {
       this.venvPython = path.join(this.environment, 'bin/python3');
       this.marker = path.join(this.environment, 'archive-runtime-ready.json');
       for (const dir of ['data', 'models', 'runtime', 'cache']) await fs.mkdir(path.join(this.support, dir), { recursive: true, mode: 0o700 });
+      // The bundled basic engine, an activated staged environment or a compatible earlier
+      // full environment starts without any download. Nothing is installed here.
+      const { selection } = await this.environments.select({ requirements: lock, runtimeManifest });
+      this.selection = selection;
+      this.spec = null;
+      if (selection) {
+        this.update('installed', 'installed', 'The archive engine is ready to start.');
+        return this.status();
+      }
       let marker;
       try { marker = JSON.parse(await fs.readFile(this.marker, 'utf8')); } catch { /* First run or interrupted install. */ }
       if (JSON.stringify(marker) === JSON.stringify(this.identity) && await exists(this.venvPython)) {
@@ -217,7 +234,7 @@ class ArchiveRuntime extends EventEmitter {
       HOME: process.env.HOME || this.support,
       TMPDIR: process.env.TMPDIR || '/tmp',
       LANG: 'en_GB.UTF-8',
-      PATH: [path.join(this.resources, 'runtime/bin'), path.join(this.environment, 'bin'), '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(path.delimiter),
+      PATH: [path.join(this.resources, 'runtime/bin'), ...(this.spec ? this.spec.pathEntries : [path.join(this.environment, 'bin')]), '/usr/bin', '/bin', '/usr/sbin', '/sbin'].join(path.delimiter),
       PYTHONNOUSERSITE: '1', PYTHONUNBUFFERED: '1', PYTHONDONTWRITEBYTECODE: '1',
       UV_PYTHON_DOWNLOADS: 'never', UV_NO_CONFIG: '1', UV_NO_PROGRESS: '1', UV_LINK_MODE: 'copy',
       UV_CACHE_DIR: path.join(this.support, 'cache/uv'),
@@ -279,6 +296,8 @@ class ArchiveRuntime extends EventEmitter {
         this.update('installing', 'verification', 'Checking the installed runtime.', null, 0.95);
         await this.run(this.venvPython, ['-c', 'import uvicorn, fastapi, numpy, torch, mlx.core, parakeet_mlx, sentence_transformers, mlx_vlm']);
         await fs.writeFile(this.marker, JSON.stringify(this.identity), { mode: 0o600 });
+        this.selection = null;
+        this.spec = null;
         this.update('installed', 'installed', 'The runtime is installed.');
       }
       if (!this.closed) await this.start();
@@ -293,11 +312,17 @@ class ArchiveRuntime extends EventEmitter {
     if (this.closed || this.state.status === 'ready') return;
     await this.stopEngine();
     this.update('starting', 'engine', 'Starting your private archive engine.');
+    const selection = this.selection;
+    // Without a selection (the earlier full-install path) the engine runs in its virtualenv.
+    let spec;
+    try { spec = selection ? await this.environments.launchSpec(selection) : { executable: this.venvPython, prefix: [], env: {}, pathEntries: [path.join(this.environment, 'bin')] }; }
+    catch { if (!this.closed) this.update('error', 'engine', 'The archive engine could not start.', 'Choose Retry. Your recordings and index are preserved.'); return; }
+    this.spec = spec;
     const port = await freePort();
     this.origin = `http://127.0.0.1:${port}`;
     this.token = randomBytes(32).toString('hex');
-    const child = this.launch(this.venvPython, ['-m', 'uvicorn', 'rag_worker.api:app', '--host', '127.0.0.1', '--port', String(port), '--no-access-log', '--log-level', 'error'], {
-      SESSION_SEARCH_PORT: String(port), SESSION_SEARCH_TOKEN: this.token,
+    const child = this.launch(spec.executable, [...spec.prefix, '-m', 'uvicorn', 'rag_worker.api:app', '--host', '127.0.0.1', '--port', String(port), '--no-access-log', '--log-level', 'error'], {
+      ...spec.env, SESSION_SEARCH_PORT: String(port), SESSION_SEARCH_TOKEN: this.token,
       ...(this.settingsBroker ? { SESSION_SEARCH_SETTINGS_ORIGIN: this.settingsBroker.origin, SESSION_SEARCH_SETTINGS_TOKEN: this.settingsBroker.token } : {}),
     });
     this.engine = child;
@@ -323,8 +348,54 @@ class ArchiveRuntime extends EventEmitter {
       } catch { /* A listening port is not readiness. Wait for the authenticated API. */ }
       await delay(200);
     }
+    // An engine that cannot be proven stopped throws here: nothing else starts on top of it.
     await this.stopEngine();
+    if (!this.closed && selection && await this.recoverFromFailedStart(selection)) return;
     if (!this.closed) this.update('error', 'engine', 'The archive engine could not start.', 'Choose Retry. If this continues, prepare the runtime again.');
+  }
+
+  // A prepared or earlier environment that failed to start (after its engine was proven
+  // stopped) is replaced, once, by the recorded working one or the bundled basic engine.
+  // The failed environment is kept on disk and named in the activation record.
+  async recoverFromFailedStart(failed) {
+    if (this.recovering || failed.kind === 'bundled-base') return false;
+    let fallback;
+    try { fallback = await this.environments.afterFailedStart(failed); } catch { return false; }
+    if (!fallback || this.closed) return false;
+    this.recovering = true;
+    try {
+      this.selection = fallback;
+      this.update('installed', 'installed', 'The prepared runtime did not start. Starting the previous one.');
+      await this.start();
+    } finally { this.recovering = false; }
+    return this.state.status === 'ready';
+  }
+
+  // Current package environment, without paths.
+  environmentState() {
+    const selection = this.selection;
+    return selection ? { kind: selection.kind, groups: [...selection.groups], identity: selection.identity, ...(selection.kind === 'staged' ? { environment: selection.id } : {}) } : { kind: this.identity ? 'installer' : 'unknown', groups: [], identity: null };
+  }
+
+  // Switches the engine to a verified environment at a boundary the caller has made idle
+  // (mediawell-runtime-setup.cjs): the engine is proven stopped first (otherwise nothing
+  // switched), requests held for it are refused, and the target starts on the same data
+  // root. A target that fails to start falls back through recoverFromFailedStart().
+  activateEnvironment(target, { beforeSwitch = async () => {} } = {}) {
+    if (this.operation) return Promise.reject(new Error('The engine is busy.'));
+    if (this.closed || !['ready', 'installed', 'error'].includes(this.state.status) || this.state.phase === 'resources' || this.state.phase === 'engine-stop') return Promise.reject(new Error('The engine is not prepared.'));
+    this.operation = (async () => {
+      await beforeSwitch();
+      await this.stopEngine();
+      this.epoch++;
+      this.gate.cancelHeld();
+      this.selection = target;
+      this.spec = null;
+      this.update('installed', 'installed', 'Switching MediaWell to the prepared runtime.');
+      await this.start();
+      return { running: reference(this.selection), ready: this.state.status === 'ready' };
+    })().finally(() => { this.operation = null; });
+    return this.operation;
   }
 
   async request(route, { timeout = 30_000, method = 'GET', body } = {}) {

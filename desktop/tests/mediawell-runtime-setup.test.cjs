@@ -1,0 +1,277 @@
+'use strict';
+// The processing-setup backend end to end with synthetic wheels: plan review and
+// acknowledgement, real staged preparation (bundled uv and Python), idle activation and
+// recovery. The archive engine is a recorded fake (spawn/fetch stand-ins) so busy work,
+// an unprovable stop and a failed start can be produced exactly; the real-engine proof
+// is mediawell-runtime-engine.test.cjs.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const { EventEmitter } = require('node:events');
+const { PassThrough } = require('node:stream');
+const { ArchiveRuntime } = require('../archive-runtime.cjs');
+const { RuntimeEnvironments } = require('../mediawell-runtime-environments.cjs');
+const { scratch, buildWheel, manifestOf, transportOf, root } = require('./fixtures/runtime-wheels.cjs');
+
+const bundled = path.join(root, 'desktop/resources/runtime');
+const tools = { python: path.join(bundled, 'python/bin/python3'), uv: path.join(bundled, 'bin/uv') };
+const computer = async () => ({ os: 'darwin', architecture: 'arm64', osVersion: '26.5', pythonAbi: 'cp312', backends: ['cpu', 'mlx'], memoryBytes: 17179869184, memoryPressure: 'normal', libraryAvailable: true });
+const models = { embedding: { repo: 'fixture/embedding', revision: 'a'.repeat(40), licence: 'CC0-1.0', files: ['model.safetensors'] } };
+
+async function harness(t, { refuse = () => false, engineState = () => ({ job: { state: 'idle' }, models: [] }), settings = { inference_mode: 'local' } } = {}) {
+  const dir = await scratch(t, 'rs-');
+  const resources = path.join(dir, 'resources'), support = path.join(dir, 'support');
+  for (const name of ['runtime/python/bin/python3', 'runtime/bin/uv', 'runtime/bin/ffmpeg', 'runtime/bin/ffprobe', 'engine/rag_worker/api.py', 'engine/web/dist/index.html']) {
+    await fs.mkdir(path.dirname(path.join(resources, name)), { recursive: true });
+    await fs.writeFile(path.join(resources, name), '', { mode: 0o700 });
+  }
+  await fs.writeFile(path.join(resources, 'engine/requirements-desktop.txt'), 'example==1.0 --hash=sha256:1234');
+  await fs.copyFile(path.join(bundled, 'manifest-runtime.json'), path.join(resources, 'runtime/manifest-runtime.json'));
+  const wheels = path.join(dir, 'wheels');
+  const base = await buildWheel(wheels, { name: 'mw-fixture-base', module: 'mw_fixture_base' });
+  const search = await buildWheel(wheels, { name: 'mw-fixture-search', module: 'mw_fixture_search' });
+  const manifest = manifestOf({ base: [base], local_search: [search] });
+  // The bundled basic engine: a synthetic folder with a real manifest.
+  const { pythonIdentity } = require('../mediawell-runtime-environments.cjs');
+  const python = await pythonIdentity(resources);
+  const baseFolder = path.join(resources, 'runtime/base-engine');
+  await fs.mkdir(path.join(baseFolder, 'boot'), { recursive: true });
+  await fs.writeFile(path.join(baseFolder, 'boot/sitecustomize.py'), '# boot\n');
+  const { createHash } = require('node:crypto');
+  await fs.writeFile(path.join(baseFolder, 'manifest-base-engine.json'), JSON.stringify({ format: 'mediawell-base-engine/1', target: manifest.target, engine_contract: 'archive-search/1', python, groups: ['base'],
+    artifacts: [{ name: base.name, version: base.version, sha256: base.sha256 }], files: { 'boot/sitecustomize.py': { sha256: createHash('sha256').update('# boot\n').digest('hex'), bytes: 7 } } }));
+  const calls = [];
+  const runtime = new ArchiveRuntime({ resources, support, version: '0.3.0', settleMs: 50, leaseMs: 0, spawnProcess: (executable, args, options) => {
+    const child = new EventEmitter();
+    child.stdout = new PassThrough(); child.stderr = new PassThrough(); child.pid = undefined; child.exitCode = null; child.signalCode = null;
+    calls.push({ executable, args, options, child });
+    setImmediate(() => { if (refuse(options.env)) { child.exitCode = 3; child.emit('exit', 3); } });
+    return child;
+  }, fetchURL: async url => {
+    const engine = calls.at(-1);
+    if (!engine || refuse(engine.options.env)) throw new Error('refused');
+    const route = new URL(url).pathname;
+    const body = route === '/api/desktop/state' ? { version: '0.3.0', ...engineState() } : route === '/api/research/results' ? [] : {};
+    return new Response(JSON.stringify(body), { status: 200 });
+  } });
+  runtime.released = async () => true;
+  t.after(() => runtime.close());
+  await runtime.initialise();
+  await runtime.start();
+  const values = { ...settings };
+  const transport = transportOf([base, search]);
+  const { createRuntimeSetup } = await import('../mediawell-runtime-setup.mjs');
+  const setup = await createRuntimeSetup({ runtime, support, resources, settings: () => values, catalogue: { manifest, models }, transport, measure: { computer },
+    preparation: { ...tools, groupImports: { base: ['mw_fixture_base'], local_search: ['mw_fixture_search'] } } });
+  t.after(() => setup.close());
+  const call = request => setup.dispatch(request);
+  const settle = async job => {
+    for (let i = 0; i < 400; i++) {
+      const found = (await call({ operation: 'state' })).jobs.find(j => j.job === job);
+      if (found && !['queued', 'checking', 'downloading', 'measuring', 'installing', 'testing', 'recording'].includes(found.state)) return found;
+      await new Promise(r => setTimeout(r, 25));
+    }
+    throw new Error('preparation did not settle');
+  };
+  const prepared = async () => {
+    const plan = await call({ operation: 'inspect', roles: ['embedding'] });
+    const progress = await call({ operation: 'begin', plan: plan.plan, review: plan.review, acknowledge: plan.acknowledge });
+    assert.equal((await settle(progress.job)).state, 'verified');
+    return { plan, job: progress.job };
+  };
+  const engines = () => calls.filter(c => c.args.includes('uvicorn'));
+  return { dir, support, resources, runtime, setup, call, settle, prepared, values, transport, engines, base, search, environments: new RuntimeEnvironments({ resources, support }) };
+}
+
+test('a role that Settings sends elsewhere adds no package group, and nothing beyond base is prepared', async t => {
+  const h = await harness(t, { settings: { inference_mode: 'local', embedding_route: 'worker' } });
+  const plan = await h.call({ operation: 'inspect', roles: ['embedding'] });
+  assert.deepEqual(plan.groups, ['base']);
+  assert.equal(plan.nothingToPrepare, true);
+  assert.equal(plan.canBegin, false);
+  assert.equal(plan.roles.embedding.state, 'settings-destination');
+  assert.deepEqual(Object.keys(plan.models), []);
+  await assert.rejects(h.call({ operation: 'begin', plan: plan.plan, review: plan.review, acknowledge: plan.acknowledge }), { code: 'nothing' });
+  assert.equal(h.transport.calls.length, 0);
+});
+
+test('begin recomputes the plan: a stale review, missing acknowledgement or invented handle starts nothing', async t => {
+  const h = await harness(t);
+  const plan = await h.call({ operation: 'inspect', roles: ['embedding'] });
+  assert.equal(plan.ready, false);
+  assert.equal(plan.canBegin, true);
+  assert.deepEqual(plan.groups, ['base', 'local_search']);
+  for (const code of ['memory-unqualified', 'model-manifest-unknown', 'installed-size-unknown', 'peak-size-unknown']) assert.ok(plan.acknowledge.includes(code), code);
+  assert.equal(plan.models.embedding.preparation, 'Downloaded separately after accepting its licence in Models.');
+  assert.ok(!JSON.stringify(plan).includes(h.support), 'no local path reaches the renderer');
+  await assert.rejects(h.call({ operation: 'begin', plan: plan.plan, review: plan.review, acknowledge: plan.acknowledge.slice(1) }), { code: 'acknowledge' });
+  await assert.rejects(h.call({ operation: 'begin', plan: 'f'.repeat(32), review: plan.review, acknowledge: plan.acknowledge }), { code: 'planUnknown' });
+  await assert.rejects(h.call({ operation: 'begin', plan: plan.plan, review: plan.review, acknowledge: plan.acknowledge, roles: ['embedding'] }), TypeError, 'unexpected fields are refused');
+  await assert.rejects(h.call({ operation: 'inspect', roles: ['../embedding'] }), TypeError);
+  h.values.embedding_route = 'worker';
+  const refused = await h.call({ operation: 'begin', plan: plan.plan, review: plan.review, acknowledge: plan.acknowledge }).catch(e => e);
+  assert.equal(refused.code, 'planChanged');
+  assert.notEqual(refused.detail.plan.review, plan.review);
+  assert.deepEqual(refused.detail.plan.groups, ['base'], 'the new plan follows the changed Settings');
+  assert.equal(h.transport.calls.length, 0);
+  assert.equal((await h.call({ operation: 'state' })).jobs.length, 0);
+});
+
+test('a prepared environment activates at an idle boundary; the previous one is recorded and kept', async t => {
+  const h = await harness(t);
+  const { job } = await h.prepared();
+  assert.equal(h.runtime.environmentState().kind, 'bundled-base', 'preparation never switches the running engine');
+  const outcome = await h.call({ operation: 'activate', job });
+  assert.equal(outcome.outcome, 'activated');
+  assert.equal(h.runtime.state.status, 'ready');
+  assert.deepEqual(h.runtime.environmentState().groups, ['base', 'local_search']);
+  assert.equal(h.engines().length, 2, 'one engine stopped, exactly one started');
+  assert.ok(h.engines()[1].options.env.PYTHONPATH.includes(job));
+  const record = await h.environments.readRecord();
+  assert.equal(record.active.id, job);
+  assert.equal(record.previous.kind, 'bundled-base');
+  assert.equal(record.pending, null);
+  await assert.rejects(h.call({ operation: 'discard', job }), { code: 'referenced' });
+  await assert.rejects(h.call({ operation: 'cancel', job }), { code: 'referenced' });
+  // A second plan for the same role is already covered by the running engine.
+  const again = await h.call({ operation: 'inspect', roles: ['embedding'] });
+  assert.equal(again.alreadyActive, true);
+  assert.equal(again.packages.reusedBytes, h.base.download_bytes + h.search.download_bytes, 'verified owned wheels are planned as reuse');
+});
+
+test('activation refuses while a dialog, request or engine job is running, and switches nothing', async t => {
+  let job = 'importing';
+  const h = await harness(t, { engineState: () => ({ job: { state: job }, models: [] }) });
+  const { job: id } = await h.prepared();
+  await assert.rejects(h.call({ operation: 'activate', job: id }), error => error.code === 'work' && /Pause or finish the current import/.test(error.message));
+  assert.equal(h.runtime.gate.closed, false, 'the request gate reopens after a refusal');
+  job = 'idle';
+  let release;
+  const dialog = h.setup.lease.guard(() => new Promise(resolve => { release = resolve; }));
+  await assert.rejects(h.call({ operation: 'activate', job: id }), { code: 'native-work' });
+  release(); await dialog;
+  h.runtime.gate.inFlight.set(99, h.runtime.epoch);
+  await assert.rejects(h.call({ operation: 'activate', job: id }), { code: 'requests' });
+  h.runtime.gate.inFlight.clear();
+  assert.equal(h.engines().length, 1);
+  assert.equal(h.runtime.environmentState().kind, 'bundled-base');
+  assert.equal((await h.environments.readRecord())?.pending ?? null, null);
+  // While an activation holds the boundary, a dialog or content command is refused.
+  let inside;
+  const original = h.runtime.activateEnvironment.bind(h.runtime);
+  h.runtime.activateEnvironment = async (...args) => { inside = await h.setup.lease.guard(async () => 'ran').catch(e => e.code); return original(...args); };
+  assert.equal((await h.call({ operation: 'activate', job: id })).outcome, 'activated');
+  assert.equal(inside, 'busy');
+});
+
+test('an unproven engine stop refuses activation without switching, deleting or confirming anything', async t => {
+  const h = await harness(t);
+  const { job } = await h.prepared();
+  const stop = h.runtime.stopEngine.bind(h.runtime);
+  h.runtime.stopEngine = async () => { const error = new Error('unproven'); error.code = 'ENGINE_STOP_FAILED'; throw error; };
+  await assert.rejects(h.call({ operation: 'activate', job }), { code: 'engineStop' });
+  assert.equal(h.runtime.environmentState().kind, 'bundled-base');
+  assert.equal(h.engines().length, 1, 'no second engine');
+  const record = await h.environments.readRecord();
+  assert.equal(record.pending, null);
+  assert.equal(record.active.kind, 'bundled-base');
+  assert.ok(record.receipts.some(r => r.event === 'activation-refused' && r.reason === 'engine-stop'));
+  assert.equal((await h.call({ operation: 'state' })).jobs[0].state, 'verified', 'the prepared runtime is kept for a later attempt');
+  h.runtime.stopEngine = stop;
+});
+
+test('a prepared environment that fails to start restores the previous runtime and is kept, not used', async t => {
+  let job;
+  const h = await harness(t, { refuse: env => Boolean(job) && String(env.PYTHONPATH).includes(job) });
+  ({ job } = await h.prepared());
+  const outcome = await h.call({ operation: 'activate', job });
+  assert.equal(outcome.outcome, 'recovered');
+  assert.equal(h.runtime.state.status, 'ready');
+  assert.equal(h.runtime.environmentState().kind, 'bundled-base');
+  assert.equal(h.engines().length, 3, 'old stopped, prepared failed, previous restarted');
+  const record = await h.environments.readRecord();
+  assert.equal(record.active.kind, 'bundled-base');
+  assert.equal(record.failed.id, job);
+  const state = await h.call({ operation: 'state' });
+  assert.equal(state.jobs[0].state, 'failed');
+  assert.equal(state.jobs[0].code, 'start-failed');
+  await assert.doesNotReject(fs.access(path.join(h.support, 'runtime/environments', job, 'environment.json')), 'kept for inspection');
+});
+
+test('a prepared environment changed after verification is never activated', async t => {
+  const h = await harness(t);
+  const { job } = await h.prepared();
+  await fs.appendFile(path.join(h.support, 'runtime/environments', job, 'environment/site-packages/mw_fixture_search/__init__.py'), '# changed\n');
+  await assert.rejects(h.call({ operation: 'activate', job }), { code: 'changed' });
+  assert.equal(h.engines().length, 1);
+});
+
+test('resume refuses when Settings no longer send the role here; a fresh plan reuses verified wheels', async t => {
+  const h = await harness(t);
+  const plan = await h.call({ operation: 'inspect', roles: ['embedding'] });
+  const progress = await h.call({ operation: 'begin', plan: plan.plan, review: plan.review, acknowledge: plan.acknowledge });
+  await h.settle(progress.job);
+  // Pretend it was paused before installation, then Settings changed.
+  const record = await h.setup.preparation.load(progress.job);
+  record.state = 'paused';
+  await h.setup.preparation.save(record);
+  h.values.embedding_route = 'worker';
+  await assert.rejects(h.call({ operation: 'resume', job: progress.job }), { code: 'requirementsChanged' });
+  h.values.embedding_route = 'local';
+  assert.equal((await h.call({ operation: 'resume', job: progress.job })).job, progress.job);
+  assert.equal((await h.settle(progress.job)).state, 'verified');
+  assert.equal(h.transport.calls.length, 2, 'resume rehashed and reused both wheels');
+  await assert.rejects(h.call({ operation: 'resume', job: 'e'.repeat(32) }), { code: 'jobUnknown' });
+});
+
+test('with Get started records, activation holds their switch boundary in both directions', async () => {
+  const { fixture, fakeEngine, settings, start } = require('./fixtures/teaching-fakes.cjs');
+  await fixture(async support => {
+    const { runtime } = fakeEngine();
+    const teaching = await start(support, runtime, settings());
+    const { createRuntimeLease } = await import('../mediawell-runtime-setup.mjs');
+    const { MESSAGES } = await import('../mediawell-teaching.mjs');
+    const lease = createRuntimeLease({ runtime, teaching });
+    let release;
+    const dialog = lease.guard(() => new Promise(resolve => { release = resolve; }));
+    await assert.rejects(lease.exclusive(async () => 'switched'), { code: 'native-work' });
+    release(); await dialog;
+    runtime.job = 'importing';
+    await assert.rejects(lease.exclusive(async () => 'switched'), error => error.code === 'work' && error.message === MESSAGES.job);
+    assert.equal(runtime.gate.closed, false);
+    runtime.job = 'idle';
+    let during;
+    assert.equal(await lease.exclusive(async () => {
+      assert.equal(runtime.gate.closed, true, 'renderer requests are held during the switch');
+      during = { open: await teaching.change({ action: 'open' }).catch(e => e.message), guard: await teaching.guard(async () => 'ran').catch(e => e.message), lease: await lease.guard(async () => 'ran').catch(e => e.code) };
+      return 'switched';
+    }), 'switched');
+    assert.deepEqual(during, { open: MESSAGES.busy, guard: MESSAGES.busy, lease: 'busy' });
+    assert.equal(runtime.gate.closed, false);
+    assert.equal(await lease.guard(async () => 'ran'), 'ran');
+  });
+});
+
+test('headless content access offers the same setup operations, outside the content lease', async t => {
+  const h = await harness(t);
+  const { contentDispatch } = await import('../mediawell-content.mjs');
+  const { parseContentArgs } = await import('../mediawell-content-cli.mjs');
+  const request = parseContentArgs(['runtime-setup', 'inspect', '--role', 'embedding', '--json']);
+  const plan = await contentDispatch(h.runtime, h.support, request, null, h.setup);
+  assert.equal(plan.canBegin, true);
+  const begun = await contentDispatch(h.runtime, h.support, parseContentArgs(['runtime-setup', 'begin', plan.plan, '--review', plan.review, ...plan.acknowledge.flatMap(code => ['--acknowledge', code])]), null, h.setup);
+  assert.equal((await h.settle(begun.job)).state, 'verified');
+  const outcome = await contentDispatch(h.runtime, h.support, parseContentArgs(['runtime-setup', 'activate', begun.job, '--agent', 'unit-agent']), null, h.setup);
+  assert.equal(outcome.outcome, 'activated', 'an agent activation is not blocked by its own content lease');
+  await assert.rejects(contentDispatch(h.runtime, h.support, { action: 'runtime-setup', input: { operation: 'inspect', roles: ['embedding'], path: '/tmp' } }, null, h.setup), TypeError);
+  assert.throws(() => parseContentArgs(['runtime-setup', 'inspect', '--path', '/tmp']), /Invalid runtime setup option/);
+  await assert.rejects(contentDispatch(h.runtime, h.support, request, null, null), /unavailable/);
+  // Refusals keep their code and the fresh plan across the socket (and IPC): returned as values.
+  const stale = await contentDispatch(h.runtime, h.support, parseContentArgs(['runtime-setup', 'inspect', '--role', 'embedding']), null, h.setup);
+  h.values.embedding_route = 'worker';
+  const refusal = await contentDispatch(h.runtime, h.support, parseContentArgs(['runtime-setup', 'begin', stale.plan, '--review', stale.review, ...stale.acknowledge.flatMap(code => ['--acknowledge', code])]), null, h.setup);
+  assert.equal(refusal.refused.code, 'planChanged');
+  assert.deepEqual(refusal.refused.plan.groups, ['base']);
+  assert.equal(JSON.parse(JSON.stringify(refusal)).refused.plan.review, refusal.refused.plan.review, 'serialisable as the socket sends it');
+});

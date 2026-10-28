@@ -17,6 +17,20 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
   runtimeStatus: () => ipcRenderer.invoke('archive:runtime-status'),
   prepareRuntime: () => ipcRenderer.invoke('archive:prepare-runtime'),
   retryRuntime: () => ipcRenderer.invoke('archive:retry-runtime'),
+  // Processing setup: operation names, role names and the opaque plan/review/job
+  // identifiers the main process issued. No paths, hashes or destinations cross here.
+  runtimeSetup: Object.freeze({
+    state: () => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'state' }),
+    inspect: roles => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'inspect', roles }),
+    recheck: plan => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'recheck', plan }),
+    begin: (plan, review, acknowledge) => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'begin', plan, review, acknowledge }),
+    pause: job => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'pause', job }),
+    resume: job => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'resume', job }),
+    cancel: job => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'cancel', job }),
+    discard: job => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'discard', job }),
+    activate: job => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'activate', job }),
+    onChanged: listener => { const receive = (_event, state) => listener(state); ipcRenderer.on('mediawell:runtime-setup-changed', receive); return () => ipcRenderer.removeListener('mediawell:runtime-setup-changed', receive); },
+  }),
   // Get started lifecycle. Requests carry only an action and chapter; results are the
   // committed state. No paths, URLs or media cross this bridge.
   teaching: Object.freeze({

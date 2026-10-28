@@ -38,9 +38,20 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     try { teaching = await openTeaching({ support, assets: teachingAssets, runtime, visibility, beforeSwitch: () => beforeProjectSwitch() }); }
     catch { process.stderr.write('MediaWell: Get started records are unavailable.\n'); }
   }
+  // Processing setup backend (mediawell-runtime-setup.mjs). Optional like content access:
+  // without it the library still opens on its current runtime.
+  let runtimeSetup = null;
+  try {
+    const { createRuntimeSetup } = await import('./mediawell-runtime-setup.mjs');
+    runtimeSetup = await createRuntimeSetup({ runtime, support, settings: () => values(store.view()), teaching, beforeSwitch: () => beforeProjectSwitch() });
+    runtimeSetup.on('changed', state => { if (!mainWindow.isDestroyed()) mainWindow.webContents.send('mediawell:runtime-setup-changed', state); });
+  } catch { process.stderr.write('MediaWell: runtime preparation is unavailable.\n'); }
+  // Dialogs, saves and content commands hold the active-project lease; with runtime setup
+  // available that lease also excludes a runtime activation.
+  const leased = work => runtimeSetup ? runtimeSetup.lease.guard(work) : teaching ? teaching.guard(work) : work();
   let contentBroker = null;
   try {
-    contentBroker = await startContentBroker({ support, runtime, teaching });
+    contentBroker = await startContentBroker({ support, runtime, teaching, setup: runtimeSetup });
     contentAccess = { available: true };
   } catch (error) {
     // Settings, credential and data guards above remain fatal. Only the optional
@@ -101,7 +112,6 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     ipcMain.handle(channel, (event, ...args) => { validate(event); return fn(...args); }); handles.push(channel);
   }
   const noArgs = args => { if (args.length) throw new TypeError('This action takes no arguments.'); };
-  const leased = work => teaching ? teaching.guard(work) : work();
   handle('mediawell:save-research', validateMain, (id, ...args) => {
     noArgs(args); return leased(() => saveResearch({ runtime, dialog: electron.dialog, window: mainWindow, resultId: id }));
   });
@@ -114,6 +124,10 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     noArgs(args); if (!teaching) throw new Error('Get started records are unavailable.'); return teaching.change(request);
   });
   handle('mediawell:shell-state', validateMain, (...args) => { noArgs(args); return snapshot(); });
+  // One typed operation per call; the module validates every field and owns all authority.
+  handle('mediawell:runtime-setup', validateMain, (request, ...args) => {
+    noArgs(args); if (!runtimeSetup) throw new Error('Runtime preparation is unavailable.'); return runtimeSetup.respond(request);
+  });
   handle('mediawell:open-settings', validateMain, (section, ...args) => {
     noArgs(args);
     if (section !== undefined && !['general', 'onboarding', 'appearance', 'search', 'inference', 'shortcuts', 'accounts', 'changes', 'about', 'connection'].includes(section)) throw new TypeError('Unknown Settings section.');
@@ -167,12 +181,13 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   mainWindow.webContents.on('before-input-event', (event, input) => {
     if (input.type === 'keyDown' && !mainWindow.webContents.getURL().startsWith('http') && registry.commandForChord(registry.bindingsOf(store.view().keys), nativeChord(input)) === 'settings') { event.preventDefault(); host.openSettingsWindow(); }
   });
-  return { store, host, broker, slots, snapshot, sendCommand, teaching, leased, contentAccess: () => ({ ...contentAccess }),
+  return { store, host, broker, slots, snapshot, sendCommand, teaching, leased, runtimeSetup, contentAccess: () => ({ ...contentAccess }),
     close: async (step = () => {}) => {
       host.settingsWindow()?.destroy(); host.dispose();
       for (const channel of handles) ipcMain.removeHandler(channel);
       ipcMain.removeListener('mediawell:settings-key', settingsKey);
       await contentBroker?.close(); step('content-closed');
+      await runtimeSetup?.close(); step('runtime-setup-closed');
       await broker.close(); step('broker-closed');
       await store.close();
     },

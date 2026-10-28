@@ -18,6 +18,8 @@ module.exports = {
     'desktop/mediawell-content.mjs', 'desktop/mediawell-content-cli.mjs', 'desktop/mediawell-research.cjs',
     'desktop/mediawell-teaching.mjs', 'desktop/mediawell-teaching-files.mjs',
     'desktop/mediawell-migration.mjs', 'desktop/mediawell-migration-files.mjs', 'desktop/mediawell-support.cjs', 'desktop/mediawell-lease.cjs',
+    'desktop/mediawell-runtime-environments.cjs', 'desktop/mediawell-runtime-preparation.cjs', 'desktop/mediawell-runtime-host.cjs',
+    'desktop/mediawell-runtime-planner.cjs', 'desktop/mediawell-runtime-inventory.cjs', 'desktop/mediawell-runtime-setup.mjs',
     'desktop/dist/settings.html', 'desktop/dist/mediawell-settings-preload.cjs',
     'desktop/dist/mediawell-settings-window.js', 'desktop/dist/mediawell-settings-window.css',
     'desktop/archive-main.cjs', 'desktop/archive-preload.cjs',
@@ -29,7 +31,7 @@ module.exports = {
   extraResources: [
     { from: 'vendor/app-patterns/manifest-mediawell-app-patterns.json', to: 'archive-licences/manifest-mediawell-app-patterns.json' },
     { from: 'desktop/resources/runtime', to: 'runtime', filter: ['**/*', '!**/__pycache__/**', '!**/*.pyc', '!**/.DS_Store'] },
-    { from: 'desktop/resources/engine', to: 'engine', filter: ['rag_worker/**/*.py', 'web/dist/**/*', 'requirements-desktop.txt', 'release-mediawell.json', 'LICENSE*', 'licences/**/*', 'licenses/**/*'] },
+    { from: 'desktop/resources/engine', to: 'engine', filter: ['rag_worker/**/*.py', 'web/dist/**/*', 'requirements-desktop.txt', 'runtime-catalogue-mediawell.json', 'release-mediawell.json', 'LICENSE*', 'licences/**/*', 'licenses/**/*'] },
     // Synthetic, self-authored CC0 teaching seed: explicit names only, never private media.
     { from: 'desktop/teaching-example', to: 'teaching-example', filter: ['manifest-teaching-example.json', 'README.md', 'synthetic-harbour-briefing.m4a', 'synthetic-lighthouse-walkthrough.mp4', 'synthetic-harbour-map.png'] },
     { from: 'desktop/packaging', to: 'archive-licences', filter: ['notice-archive-desktop.md', 'electron-LICENSE', 'electron-LICENSES.chromium.html', 'report-archive-dependencies.json', 'provenance-mediawell-icon.json'] },
