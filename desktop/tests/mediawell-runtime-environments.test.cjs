@@ -11,11 +11,13 @@ const { PassThrough } = require('node:stream');
 const { createHash } = require('node:crypto');
 const { ArchiveRuntime } = require('../archive-runtime.cjs');
 const { RuntimeEnvironments, environmentIdentity, pythonIdentity, ENVIRONMENT_FORMAT } = require('../mediawell-runtime-environments.cjs');
-const { scratch, root } = require('./fixtures/runtime-wheels.cjs');
+const { scratch, root, manifestOf, writeCatalogue } = require('./fixtures/runtime-wheels.cjs');
 
 const sha = data => createHash('sha256').update(data).digest('hex');
 const target = { os: 'darwin', architecture: 'arm64', python_abi: 'cp312', minimum_os: '14.0' };
-const baseArtifacts = [{ name: 'mw-base', version: '1', filename: 'mw_base-1-py3-none-any.whl', sha256: sha('base'), download_bytes: 4 }];
+const wheel = (name, version, seed) => ({ name, version, filename: `${name.replace(/-/g, '_')}-${version}-py3-none-any.whl`, sha256: sha(seed), download_bytes: 4, source: `https://files.pythonhosted.org/packages/fixture/${name.replace(/-/g, '_')}-${version}-py3-none-any.whl` });
+const baseArtifacts = [wheel('mw-base', '1', 'base')];
+const searchArtifact = wheel('mw-search', '1', 'search');
 const LOCK = 'example==1.0 --hash=sha256:1234';
 
 async function writeTree(folder, files) {
@@ -36,6 +38,7 @@ async function resourcesFixture(dir, { base = true } = {}) {
     await fs.writeFile(path.join(resources, name), '', { mode: 0o700 });
   }
   await fs.writeFile(path.join(resources, 'engine/requirements-desktop.txt'), LOCK);
+  await writeCatalogue(resources, manifestOf({ base: baseArtifacts, local_search: [searchArtifact] }));
   await fs.copyFile(path.join(root, 'desktop/resources/runtime/manifest-runtime.json'), path.join(resources, 'runtime/manifest-runtime.json'));
   const python = await pythonIdentity(resources);
   if (base) {
@@ -51,7 +54,7 @@ async function stagedFixture(support, python, { id = 'b'.repeat(32), groups = ['
   await fs.mkdir(folder, { recursive: true, mode: 0o700 });
   for (const part of ['runtime', 'runtime/environments']) await fs.chmod(path.join(support, part), 0o700);
   const files = await writeTree(path.join(folder, 'environment'), { 'boot/sitecustomize.py': '# boot\n', 'site-packages/mw_search/__init__.py': code });
-  const artifacts = [...baseArtifacts, { name: 'mw-search', version: '1', sha256: sha('search' + id) }];
+  const artifacts = [...baseArtifacts, searchArtifact].map(a => ({ name: a.name, version: a.version, sha256: a.sha256 }));
   const identity = environmentIdentity({ target, python, artifacts });
   await fs.writeFile(path.join(folder, 'environment.json'), JSON.stringify({ format: ENVIRONMENT_FORMAT, id, identity, target, python, engineContract: 'archive-search/1', groups, artifacts, files, regularBytes: 20 }));
   return { id, folder, identity };
@@ -212,4 +215,68 @@ test('a prepared environment that fails to start is replaced once by the previou
   await assert.rejects(second.runtime.start(), /unproven/);
   assert.equal(second.engines().length, 1, 'no fallback engine starts over an unproven stop');
   assert.equal((await environments.readRecord()).active.id, bad.id, 'and nothing is recorded as switched');
+});
+
+// Safety regressions (independent review 2026-10-28, S3/S5).
+test('S3: after a coherent dependency update with the same app version, an older staged environment is not reused', async t => {
+  const dir = await scratch(t, 're-');
+  const { resources, python } = await resourcesFixture(dir);
+  const support = path.join(dir, 'support');
+  await fs.mkdir(support, { mode: 0o700 });
+  const staged = await stagedFixture(support, python);
+  const environments = new RuntimeEnvironments({ resources, support });
+  await environments.writeRecord({ active: { kind: 'staged', id: staged.id }, previous: null, pending: null });
+  assert.equal((await environments.select({ requirements: Buffer.from(LOCK) })).selection.id, staged.id, 'current closure: reused');
+  // The new release pins mw-search 2.0; the lock changes, the marketing version does not.
+  await writeCatalogue(resources, manifestOf({ base: baseArtifacts, local_search: [wheel('mw-search', '2.0', 'search-2')] }));
+  await fs.writeFile(path.join(resources, 'engine/requirements-desktop.txt'), LOCK + '\nmw-search==2.0');
+  const updated = new RuntimeEnvironments({ resources, support });
+  assert.equal((await updated.staged(staged.id, { full: true })).problem, 'outdated');
+  const { selection, receipts } = await updated.select({ requirements: Buffer.from(LOCK + '\nmw-search==2.0') });
+  assert.equal(selection.kind, 'bundled-base');
+  assert.ok(receipts.some(r => r.event === 'environment-unusable' && r.problem === 'outdated'));
+  await assert.doesNotReject(fs.access(path.join(staged.folder, 'environment.json')), 'kept on disk');
+  const runtime = fakeRuntime({ resources, support, version: '0.3.0' });
+  await runtime.runtime.initialise();
+  assert.equal(runtime.runtime.environmentState().kind, 'bundled-base');
+});
+
+test('S5: a parseable but damaged receipt, record or base manifest is unusable, kept, and selection continues', async t => {
+  const dir = await scratch(t, 're-');
+  const { resources, python } = await resourcesFixture(dir);
+  const support = path.join(dir, 'support');
+  await fs.mkdir(support, { mode: 0o700 });
+  const good = await stagedFixture(support, python, { id: 'a'.repeat(32) });
+  const bad = await stagedFixture(support, python, { id: 'b'.repeat(32) });
+  const environments = new RuntimeEnvironments({ resources, support });
+  const receiptFile = path.join(bad.folder, 'environment.json');
+  const receipt = JSON.parse(await fs.readFile(receiptFile, 'utf8'));
+  for (const damage of [{ artifacts: [null] }, { artifacts: [{ name: 1 }] }, { files: { '../x': { sha256: sha('x'), bytes: 1 } } }, { files: { a: null } }, { groups: null }, { target: 7 }]) {
+    await fs.writeFile(receiptFile, JSON.stringify({ ...receipt, ...damage }));
+    await environments.writeRecord({ active: { kind: 'staged', id: bad.id }, previous: { kind: 'staged', id: good.id }, pending: null });
+    const { selection, receipts } = await environments.select();
+    assert.equal(selection.id, good.id, JSON.stringify(damage) + ': the healthy previous environment starts');
+    assert.ok(receipts.some(r => r.event === 'environment-unusable' && r.problem === 'receipt'), JSON.stringify(damage));
+    await environments.writeRecord({ active: { kind: 'staged', id: bad.id }, previous: null, pending: null });
+    assert.equal((await environments.select()).selection.kind, 'bundled-base', JSON.stringify(damage) + ': or the bundled engine');
+    assert.deepEqual(JSON.parse(await fs.readFile(receiptFile, 'utf8')), { ...receipt, ...damage }, 'the damaged receipt is kept as found');
+  }
+  // Activation records whose fields have the wrong types are damaged records.
+  for (const damage of [{ active: 5 }, { receipts: {} }, { pending: { target: 'x' } }, { previous: { kind: 'staged', id: '../x' } }]) {
+    await fs.writeFile(environments.recordFile, JSON.stringify({ format: 'mediawell-runtime-activation/1', revision: 3, active: { kind: 'staged', id: good.id }, ...damage }));
+    assert.deepEqual(await environments.readRecord(), { damaged: true }, JSON.stringify(damage));
+    assert.equal((await environments.select()).selection.kind, 'bundled-base');
+    assert.equal((await environments.afterFailedStart({ kind: 'staged', id: bad.id })).kind, 'bundled-base');
+  }
+  // A damaged bundled manifest does not abort startup when a staged environment is usable,
+  // and leaves nothing selectable (not a thrown error) when it is the only candidate.
+  const baseManifest = path.join(resources, 'runtime/base-engine/manifest-base-engine.json');
+  const manifest = JSON.parse(await fs.readFile(baseManifest, 'utf8'));
+  await fs.writeFile(baseManifest, JSON.stringify({ ...manifest, artifacts: [null] }));
+  await environments.writeRecord({ active: { kind: 'staged', id: good.id }, previous: null, pending: null });
+  assert.equal((await environments.select()).selection.id, good.id);
+  await fs.writeFile(environments.recordFile, '{}');
+  const none = await environments.select();
+  assert.equal(none.selection, null);
+  assert.ok(none.receipts.some(r => r.event === 'bundled-base-unusable' && r.problem === 'manifest'));
 });

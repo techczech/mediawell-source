@@ -75,6 +75,12 @@ function manifestOf(groups, { realBase = false } = {}) {
   return { schema_version: 1, target: realManifest.target, lock_sha256: sha('fixture-lock'), groups: definitions, artifacts: [...artifacts.values()].sort((a, b) => a.name.localeCompare(b.name)) };
 }
 
+// The app's runtime catalogue (what a staged environment must still match) in resources.
+async function writeCatalogue(resources, manifest, models = {}) {
+  await fs.mkdir(path.join(resources, 'engine'), { recursive: true });
+  await fs.writeFile(path.join(resources, 'engine/runtime-catalogue-mediawell.json'), JSON.stringify({ manifest, models }));
+}
+
 // Download transport serving pinned URLs from memory or the owned real-base cache.
 function transportOf(wheels, { cache = null, mutate = {} } = {}) {
   const calls = [];
@@ -95,4 +101,4 @@ function transportOf(wheels, { cache = null, mutate = {} } = {}) {
   return transport;
 }
 
-module.exports = { scratch, buildWheel, manifestOf, transportOf, sha, root, realManifest };
+module.exports = { scratch, buildWheel, manifestOf, transportOf, writeCatalogue, sha, root, realManifest };

@@ -12,6 +12,16 @@
 // resource path nor its marketing version is part of their identity. Identity is the
 // pinned artifact set, Python build, target and engine contract only.
 //
+// Every kind runs with PYTHONPYCACHEPREFIX=/dev/null (launchSpec): Python then never
+// reads a __pycache__ folder beside a source, so executed bytes are the verified files.
+// Any unrecorded file, a bytecode cache included, makes an environment unusable.
+//
+// A staged environment is reused only while its receipt's artifact identity equals the
+// current catalogue's closure for its groups (same Python, target and engine contract):
+// a coherent dependency update makes an older stage unusable even when the app's
+// marketing version is unchanged. Every persisted record is shape-checked; a damaged one
+// is treated as unusable, kept on disk, and selection continues to the next candidate.
+//
 // Durability: records are written to a new exclusive file, fsynced, renamed over the old
 // one and the folder fsynced. macOS fsync does not force the drive's own cache
 // (F_FULLFSYNC is unavailable to Node), so a power loss can still return the previous
@@ -21,7 +31,7 @@ const fs = require('node:fs/promises');
 const fss = require('node:fs');
 const path = require('node:path');
 const { createHash, randomBytes } = require('node:crypto');
-const { identity: canonicalIdentity } = require('./mediawell-runtime-planner.cjs');
+const { identity: canonicalIdentity, buildMediaWellRuntimeCatalog } = require('./mediawell-runtime-planner.cjs');
 
 const ENGINE_CONTRACT = 'archive-search/1';
 const ENVIRONMENT_FORMAT = 'mediawell-runtime-environment/1';
@@ -30,6 +40,39 @@ const RECORD_FORMAT = 'mediawell-runtime-activation/1';
 const STAGE_ID = /^[a-f0-9]{32}$/;
 const MAX_RECORD = 256 * 1024, MAX_RECEIPT = 64 * 1024 * 1024, MAX_RECEIPTS = 20;
 const sha = data => createHash('sha256').update(data).digest('hex');
+const HASH = /^[a-f0-9]{64}$/;
+const isObject = value => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+const isBytes = n => Number.isSafeInteger(n) && n >= 0;
+const safeRelative = rel => typeof rel === 'string' && rel.length > 0 && rel.length <= 4096 && !rel.startsWith('/') && !rel.includes('\\') && !rel.includes('\0') && rel.split('/').every(part => part && part !== '.' && part !== '..');
+// Executed-byte names: never read from a cache (prefix) and never accepted unrecorded.
+const BYTECODE = rel => rel.endsWith('.pyc') || rel.split('/').includes('__pycache__');
+// Engine processes (and their supervisor/worker children, which inherit it) look for
+// bytecode caches only under this prefix, where none can exist.
+const NO_BYTECODE = Object.freeze({ PYTHONDONTWRITEBYTECODE: '1', PYTHONPYCACHEPREFIX: '/dev/null' });
+const CATALOGUE = 'engine/runtime-catalogue-mediawell.json';
+
+// Persistent shapes. A record that parses but does not have exactly the expected types is
+// damaged, never partly trusted.
+const validArtifacts = list => Array.isArray(list) && list.length > 0 && list.length <= 4096 && list.every(a => isObject(a) && typeof a.name === 'string' && a.name && typeof a.version === 'string' && a.version && HASH.test(a.sha256));
+const validFiles = files => isObject(files) && Object.entries(files).every(([rel, f]) => safeRelative(rel) && isObject(f) && HASH.test(f.sha256) && isBytes(f.bytes));
+const validTarget = target => isObject(target) && ['os', 'architecture', 'python_abi', 'minimum_os'].every(key => typeof target[key] === 'string');
+const validGroups = groups => Array.isArray(groups) && groups.length > 0 && groups.every(g => typeof g === 'string' && /^[a-z_]{1,32}$/.test(g)) && groups.includes('base');
+function validReceipt(receipt, id) {
+  return isObject(receipt) && receipt.format === ENVIRONMENT_FORMAT && receipt.id === id && receipt.engineContract === ENGINE_CONTRACT && HASH.test(receipt.identity)
+    && validTarget(receipt.target) && validGroups(receipt.groups) && validArtifacts(receipt.artifacts) && validFiles(receipt.files) && (receipt.regularBytes === undefined || receipt.regularBytes === null || isBytes(receipt.regularBytes));
+}
+function validBaseManifest(manifest) {
+  return isObject(manifest) && manifest.format === BASE_FORMAT && manifest.engine_contract === ENGINE_CONTRACT && validTarget(manifest.target) && validArtifacts(manifest.artifacts) && validFiles(manifest.files)
+    && isObject(manifest.python) && (manifest.regular_bytes === undefined || manifest.regular_bytes === null || isBytes(manifest.regular_bytes));
+}
+const validReference = ref => isObject(ref) && (ref.kind === 'bundled-base' ? ref.id === 'bundled-base' : ref.kind === 'staged' ? STAGE_ID.test(ref.id) : ref.kind === 'legacy-full' && typeof ref.id === 'string' && /^legacy-[a-f0-9]{16}$/.test(ref.id))
+  && (ref.identity === undefined || ref.identity === null || typeof ref.identity === 'string');
+const optionalReference = ref => ref === undefined || ref === null || validReference(ref);
+function validRecord(record) {
+  return isObject(record) && record.format === RECORD_FORMAT && Number.isSafeInteger(record.revision) && optionalReference(record.active) && optionalReference(record.previous) && optionalReference(record.failed)
+    && (record.pending === undefined || record.pending === null || (isObject(record.pending) && optionalReference(record.pending.target)))
+    && (record.receipts === undefined || (Array.isArray(record.receipts) && record.receipts.every(isObject)));
+}
 
 // The reusable dependency identity. App version and resource location are excluded.
 function environmentIdentity({ target, python, engineContract = ENGINE_CONTRACT, artifacts }) {
@@ -53,34 +96,34 @@ async function readBounded(filename, limit) {
   } finally { await handle.close(); }
 }
 
+// `ident` is the [device, inode] of the file actually read (decimal strings).
 async function hashFile(filename) {
   const handle = await fs.open(filename, fss.constants.O_RDONLY | fss.constants.O_NOFOLLOW);
   try {
-    const before = await handle.stat();
+    const before = await handle.stat({ bigint: true });
     if (!before.isFile()) throw new Error('Not a regular file.');
     const hash = createHash('sha256');
     for await (const chunk of handle.createReadStream({ autoClose: false })) hash.update(chunk);
-    return { sha256: hash.digest('hex'), bytes: before.size, nlink: before.nlink };
+    return { sha256: hash.digest('hex'), bytes: Number(before.size), nlink: Number(before.nlink), ident: [String(before.dev), String(before.ino)] };
   } finally { await handle.close(); }
 }
 
 // Exact file set check of an environment folder: every recorded file present with its
 // length (and, when `full`, its SHA-256); no other regular file, link or special entry.
-// Bytecode caches are ignored (the engine runs with PYTHONDONTWRITEBYTECODE, and the
-// packager excludes them). Returns null when intact, otherwise a short problem code.
+// A bytecode cache is executable bytes: unless recorded (and so hash-verified) it makes
+// the tree unusable ('bytecode'), even though engines never read caches (NO_BYTECODE).
+// Returns null when intact, otherwise a short problem code.
 async function verifyTree(root, files, { full = false, ignore = () => false } = {}) {
   const seen = new Set();
   const walk = async rel => {
     for (const entry of await fs.readdir(path.join(root, rel), { withFileTypes: true })) {
       const child = rel ? `${rel}/${entry.name}` : entry.name;
       if (ignore(child)) continue;
-      if (entry.name === '__pycache__' && entry.isDirectory()) continue;
       if (entry.isSymbolicLink()) throw Object.assign(new Error(), { problem: 'link' });
       if (entry.isDirectory()) { await walk(child); continue; }
       if (!entry.isFile()) throw Object.assign(new Error(), { problem: 'special' });
-      if (entry.name.endsWith('.pyc')) continue;
-      const expected = files[child];
-      if (!expected) throw Object.assign(new Error(), { problem: 'extra' });
+      const expected = Object.hasOwn(files, child) ? files[child] : null;
+      if (!expected) throw Object.assign(new Error(), { problem: BYTECODE(child) ? 'bytecode' : 'extra' });
       seen.add(child);
       const stat = await fs.lstat(path.join(root, child));
       if (stat.size !== expected.bytes) throw Object.assign(new Error(), { problem: 'changed' });
@@ -116,6 +159,19 @@ class RuntimeEnvironments {
     this.stages = path.join(this.root, 'environments');
     this.recordFile = path.join(this.root, 'active-runtime.json');
     this.python = path.join(this.resources, 'runtime/python/bin/python3');
+    this.closure = null;
+  }
+
+  // The current app's required package closure (its runtime catalogue). Null when it
+  // cannot be read: then no staged environment can be shown to be current.
+  async currentCatalog() {
+    this.closure ??= (async () => {
+      try {
+        const source = JSON.parse(await readBounded(path.join(this.resources, CATALOGUE), 16 * 1024 * 1024));
+        return buildMediaWellRuntimeCatalog({ manifest: source?.manifest, models: isObject(source?.models) ? source.models : {}, engineContract: ENGINE_CONTRACT });
+      } catch { return null; }
+    })();
+    return this.closure;
   }
 
   stagePath(id) { if (!STAGE_ID.test(id)) throw new TypeError('Invalid environment.'); return path.join(this.stages, id); }
@@ -127,24 +183,28 @@ class RuntimeEnvironments {
     let manifest;
     try { manifest = JSON.parse(await readBounded(path.join(root, 'manifest-base-engine.json'), MAX_RECEIPT)); } catch { return null; }
     const python = await pythonIdentity(this.resources).catch(() => null);
-    if (manifest?.format !== BASE_FORMAT || !python || manifest.engine_contract !== ENGINE_CONTRACT || !Array.isArray(manifest.artifacts) || !manifest.files || typeof manifest.files !== 'object') return { kind: 'bundled-base', problem: 'manifest' };
+    if (!python || !validBaseManifest(manifest)) return { kind: 'bundled-base', problem: 'manifest' };
     if (['version', 'build', 'archive_sha256'].some(key => manifest.python?.[key] !== python[key])) return { kind: 'bundled-base', problem: 'python' };
     const problem = await verifyTree(root, manifest.files, { full, ignore: rel => rel === 'manifest-base-engine.json' });
     const identity = environmentIdentity({ target: manifest.target, python, artifacts: manifest.artifacts });
     return { kind: 'bundled-base', id: 'bundled-base', identity, groups: ['base'], boot: path.join(root, 'boot'), root, regularBytes: manifest.regular_bytes ?? null, problem };
   }
 
-  // An app-owned staged environment with a complete verified receipt.
+  // An app-owned staged environment with a complete verified receipt whose artifacts are
+  // still the current catalogue's closure for its groups.
   async staged(id, { full = false } = {}) {
-    if (!STAGE_ID.test(id)) return { kind: 'staged', id, problem: 'id' };
+    if (typeof id !== 'string' || !STAGE_ID.test(id)) return { kind: 'staged', id, problem: 'id' };
     if (!await ownedChain(this.support, ['runtime', 'environments', id], this.uid)) return { kind: 'staged', id, problem: 'ownership' };
     const root = this.stagePath(id);
     let receipt;
     try { receipt = JSON.parse(await readBounded(path.join(root, 'environment.json'), MAX_RECEIPT)); } catch { return { kind: 'staged', id, problem: 'receipt' }; }
     const python = await pythonIdentity(this.resources).catch(() => null);
-    if (receipt?.format !== ENVIRONMENT_FORMAT || receipt.id !== id || !python || receipt.engineContract !== ENGINE_CONTRACT || !Array.isArray(receipt.artifacts) || !receipt.files || typeof receipt.files !== 'object') return { kind: 'staged', id, problem: 'receipt' };
+    if (!python || !validReceipt(receipt, id)) return { kind: 'staged', id, problem: 'receipt' };
     const identity = environmentIdentity({ target: receipt.target, python, artifacts: receipt.artifacts });
     if (identity !== receipt.identity) return { kind: 'staged', id, problem: 'python' };
+    const catalog = await this.currentCatalog();
+    if (!catalog) return { kind: 'staged', id, problem: 'catalogue' };
+    if (requiredIdentity(catalog, python, receipt.groups) !== identity) return { kind: 'staged', id, problem: 'outdated' };
     const problem = await verifyTree(path.join(root, 'environment'), receipt.files, { full });
     return { kind: 'staged', id, identity, groups: receipt.groups, boot: path.join(root, 'environment/boot'), root, regularBytes: receipt.regularBytes ?? null, problem };
   }
@@ -181,7 +241,7 @@ class RuntimeEnvironments {
   // a legacy virtualenv still resolves to it. Never Homebrew or a developer environment.
   async launchSpec(selection) {
     if (selection.kind === 'legacy-full') {
-      if (selection.direct) return { executable: path.join(selection.environment, 'bin/python3'), prefix: [], env: {}, pathEntries: [path.join(selection.environment, 'bin')] };
+      if (selection.direct) return { executable: path.join(selection.environment, 'bin/python3'), prefix: [], env: { ...NO_BYTECODE }, pathEntries: [path.join(selection.environment, 'bin')] };
       const boot = path.join(this.root, 'boot', selection.id);
       await fs.mkdir(boot, { recursive: true, mode: 0o700 });
       if (!await ownedChain(this.support, ['runtime', 'boot', selection.id], this.uid)) throw new Error('The runtime boot folder is not private.');
@@ -189,15 +249,15 @@ class RuntimeEnvironments {
       const text = `# Generated by MediaWell for an earlier runtime.\nimport site\nsite.addsitedir(${JSON.stringify(selection.site)})\n`;
       const current = await readBounded(file, 64 * 1024).catch(() => null);
       if (current !== text) await writeAtomic(file, text);
-      return { executable: this.python, prefix: ['-s'], env: { PYTHONPATH: boot }, pathEntries: [] };
+      return { executable: this.python, prefix: ['-s'], env: { PYTHONPATH: boot, ...NO_BYTECODE }, pathEntries: [] };
     }
-    return { executable: this.python, prefix: ['-s'], env: { PYTHONPATH: selection.boot }, pathEntries: [] };
+    return { executable: this.python, prefix: ['-s'], env: { PYTHONPATH: selection.boot, ...NO_BYTECODE }, pathEntries: [] };
   }
 
   async readRecord() {
     try {
       const record = JSON.parse(await readBounded(this.recordFile, MAX_RECORD));
-      if (record?.format === RECORD_FORMAT && Number.isSafeInteger(record.revision)) return record;
+      if (validRecord(record)) return record;
       return { damaged: true };
     } catch (error) { return error.code === 'ENOENT' ? null : { damaged: true }; }
   }
@@ -208,6 +268,14 @@ class RuntimeEnvironments {
     const next = { ...record, format: RECORD_FORMAT, revision: (record.revision || 0) + 1, receipts: (record.receipts || []).slice(-MAX_RECEIPTS) };
     await writeAtomic(this.recordFile, JSON.stringify(next, null, 1) + '\n');
     return next;
+  }
+
+  // One candidate's verified selection or its problem; a failure while resolving it (a
+  // damaged file, an unreadable folder) is that candidate's problem, never the caller's.
+  async resolveSafely(candidate) {
+    if (!validReference(candidate)) return { kind: 'unknown', problem: 'reference' };
+    try { return await this.resolve(candidate); }
+    catch { return { kind: candidate.kind, id: candidate.id, problem: 'unreadable' }; }
   }
 
   async resolve(reference) {
@@ -230,11 +298,11 @@ class RuntimeEnvironments {
     let fallback = null, previous = null;
     for (const [slot, candidate] of [['active', record?.active], ['previous', record?.previous]]) {
       if (!candidate || reference(candidate).id === failedId) continue;
-      const resolved = await this.resolve(candidate);
+      const resolved = await this.resolveSafely(candidate);
       if (resolved && !resolved.problem) { fallback = resolved; previous = slot === 'active' ? record.previous : null; break; }
     }
     if (!fallback && failed.kind !== 'bundled-base') {
-      const base = await this.bundledBase({ full: true });
+      const base = await this.bundledBase({ full: true }).catch(() => null);
       if (base && !base.problem) fallback = base;
     }
     if (!fallback) return null;
@@ -258,7 +326,7 @@ class RuntimeEnvironments {
     let selection = null, from = null;
     for (const [slot, candidate] of [['active', record?.active], ['previous', record?.previous]]) {
       if (!candidate) continue;
-      const resolved = await this.resolve(candidate);
+      const resolved = await this.resolveSafely(candidate);
       if (resolved && !resolved.problem) { selection = resolved; from = slot; break; }
       note('environment-unusable', { target: candidate, problem: resolved?.problem || 'unknown' });
     }
@@ -267,7 +335,7 @@ class RuntimeEnvironments {
       if (selection) from = 'legacy';
     }
     if (!selection) {
-      const base = await this.bundledBase();
+      const base = await this.bundledBase().catch(() => ({ kind: 'bundled-base', problem: 'unreadable' }));
       if (base && !base.problem) { selection = base; from = 'base'; }
       else if (base) note('bundled-base-unusable', { problem: base.problem });
     }
@@ -282,6 +350,12 @@ class RuntimeEnvironments {
   }
 }
 
+// Identity of the current catalogue's closure for these groups (what a stage must equal).
+function requiredIdentity(catalog, python, groups) {
+  const artifacts = catalog.artifacts.filter(a => a.kind === 'wheel' && a.groups.some(g => groups.includes(g)));
+  return environmentIdentity({ target: catalog.target, python, engineContract: catalog.engineContract, artifacts });
+}
+
 function reference(selection) {
   if (!selection) return null;
   if (selection.kind === 'staged') return { kind: 'staged', id: selection.id, identity: selection.identity ?? null };
@@ -289,18 +363,23 @@ function reference(selection) {
   return { kind: 'bundled-base', id: 'bundled-base', identity: selection.identity ?? null };
 }
 
-// New exclusive temporary file, fsync, rename over the target, fsync the folder.
+// New exclusive temporary file, fsync, rename over the target, fsync the folder. Returns
+// the written file's [device, inode].
 async function writeAtomic(filename, text) {
   const temporary = path.join(path.dirname(filename), `.${path.basename(filename)}.${randomBytes(8).toString('hex')}.tmp`);
   const handle = await fs.open(temporary, 'wx', 0o600);
+  let ident;
   try {
     await handle.writeFile(text);
     await handle.sync();
+    const stat = await handle.stat({ bigint: true });
+    ident = [String(stat.dev), String(stat.ino)];
   } finally { await handle.close(); }
   try { await fs.rename(temporary, filename); }
   catch (error) { await fs.rm(temporary, { force: true }); throw error; }
   const folder = await fs.open(path.dirname(filename), 'r');
   try { await folder.sync(); } catch { /* Not all filesystems sync folders. */ } finally { await folder.close(); }
+  return ident;
 }
 
-module.exports = { RuntimeEnvironments, environmentIdentity, pythonIdentity, verifyTree, hashFile, readBounded, writeAtomic, ownedChain, reference, ENGINE_CONTRACT, ENVIRONMENT_FORMAT, RECORD_FORMAT, STAGE_ID, sha };
+module.exports = { RuntimeEnvironments, environmentIdentity, requiredIdentity, pythonIdentity, verifyTree, hashFile, readBounded, writeAtomic, ownedChain, reference, validReceipt, validRecord, validReference, safeRelative, BYTECODE, NO_BYTECODE, ENGINE_CONTRACT, ENVIRONMENT_FORMAT, RECORD_FORMAT, STAGE_ID, sha };

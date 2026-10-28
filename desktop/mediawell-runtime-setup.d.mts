@@ -75,7 +75,7 @@ export interface JobProgress {
     freeBytes: number;
     measuredAt: string;
   };
-  installed: null | { regularBytes: { exact: number; scope: string }; files: number };
+  installed: null | { regularBytes: { exact: number; scope: string }; files: number; bytecode?: number };
   health: null | { ok: boolean };
   retained: string[];
   updatedAt: string | null;

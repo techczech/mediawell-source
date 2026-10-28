@@ -13,6 +13,7 @@ const { PassThrough } = require('node:stream');
 const { ArchiveRuntime } = require('../archive-runtime.cjs');
 const { RuntimeEnvironments } = require('../mediawell-runtime-environments.cjs');
 const { scratch, buildWheel, manifestOf, transportOf, root } = require('./fixtures/runtime-wheels.cjs');
+const { writeCatalogue } = require('./fixtures/runtime-wheels.cjs');
 
 const bundled = path.join(root, 'desktop/resources/runtime');
 const tools = { python: path.join(bundled, 'python/bin/python3'), uv: path.join(bundled, 'bin/uv') };
@@ -32,6 +33,7 @@ async function harness(t, { refuse = () => false, engineState = () => ({ job: { 
   const base = await buildWheel(wheels, { name: 'mw-fixture-base', module: 'mw_fixture_base' });
   const search = await buildWheel(wheels, { name: 'mw-fixture-search', module: 'mw_fixture_search' });
   const manifest = manifestOf({ base: [base], local_search: [search] });
+  await writeCatalogue(resources, manifest, models);
   // The bundled basic engine: a synthetic folder with a real manifest.
   const { pythonIdentity } = require('../mediawell-runtime-environments.cjs');
   const python = await pythonIdentity(resources);
@@ -274,4 +276,70 @@ test('headless content access offers the same setup operations, outside the cont
   assert.equal(refusal.refused.code, 'planChanged');
   assert.deepEqual(refusal.refused.plan.groups, ['base']);
   assert.equal(JSON.parse(JSON.stringify(refusal)).refused.plan.review, refusal.refused.plan.review, 'serialisable as the socket sends it');
+});
+
+// Safety regressions (independent review 2026-10-28, S3/S6).
+test('S3: after a coherent dependency update, the running older packages do not cover the plan', async t => {
+  const h = await harness(t);
+  const { job } = await h.prepared();
+  assert.equal((await h.call({ operation: 'activate', job })).outcome, 'activated');
+  assert.equal((await h.call({ operation: 'inspect', roles: ['embedding'] })).alreadyActive, true, 'same catalogue: covered');
+  const updatedSearch = await buildWheel(path.join(h.dir, 'updated-wheels'), { name: 'mw-fixture-search', version: '2.0', module: 'mw_fixture_search' });
+  const manifest = manifestOf({ base: [h.base], local_search: [updatedSearch] });
+  const { createRuntimeSetup } = await import('../mediawell-runtime-setup.mjs');
+  const updated = await createRuntimeSetup({ runtime: h.runtime, support: h.support, resources: h.resources, settings: () => h.values, catalogue: { manifest, models }, transport: transportOf([h.base, updatedSearch]), measure: { computer },
+    preparation: { ...tools, groupImports: { base: ['mw_fixture_base'], local_search: ['mw_fixture_search'] } } });
+  t.after(() => updated.close());
+  const plan = await updated.dispatch({ operation: 'inspect', roles: ['embedding'] });
+  assert.equal(plan.alreadyActive, false);
+  assert.equal(plan.canBegin, true);
+  assert.deepEqual(plan.packages.components.map(c => [c.name, c.version]), [['mw-fixture-base', '1.0'], ['mw-fixture-search', '2.0']]);
+  // On disk, the same update makes the next start fall back instead of reusing it.
+  await writeCatalogue(h.resources, manifest, models);
+  assert.equal((await new RuntimeEnvironments({ resources: h.resources, support: h.support }).staged(job)).problem, 'outdated');
+});
+
+test('S6: two concurrent begins for one reviewed plan admit exactly one preparation', async t => {
+  const h = await harness(t);
+  const plan = await h.call({ operation: 'inspect', roles: ['embedding'] });
+  const request = { operation: 'begin', plan: plan.plan, review: plan.review, acknowledge: plan.acknowledge };
+  const results = await Promise.allSettled([h.call(request), h.call(request), h.setup.respond(request)]);
+  const admitted = results.filter(r => r.status === 'fulfilled' && r.value.job);
+  assert.equal(admitted.length, 1, JSON.stringify(results));
+  assert.equal(results[1].reason.code, 'lifecycle');
+  assert.equal(results[2].value.refused.code, 'lifecycle');
+  assert.equal((await h.setup.preparation.list()).length, 1, 'one stage on disk');
+  assert.equal((await h.settle(admitted[0].value.job)).state, 'verified');
+  // The consumed plan admits nothing more; a fresh plan is admitted (the slot was released).
+  await assert.rejects(h.call(request), { code: 'planUnknown' });
+  const again = await h.call({ operation: 'inspect', roles: ['embedding'] });
+  const second = await h.call({ operation: 'begin', plan: again.plan, review: again.review, acknowledge: again.acknowledge });
+  assert.equal((await h.settle(second.job)).state, 'verified');
+});
+
+test('S6: a failed admission releases the slot, and activation excludes every other lifecycle step', async t => {
+  const h = await harness(t);
+  const create = h.setup.preparation.create.bind(h.setup.preparation);
+  h.setup.preparation.create = async () => { throw new Error('synthetic failure'); };
+  const plan = await h.call({ operation: 'inspect', roles: ['embedding'] });
+  await assert.rejects(h.call({ operation: 'begin', plan: plan.plan, review: plan.review, acknowledge: plan.acknowledge }), /synthetic failure/);
+  h.setup.preparation.create = create;
+  const progress = await h.call({ operation: 'begin', plan: plan.plan, review: plan.review, acknowledge: plan.acknowledge });
+  assert.equal((await h.settle(progress.job)).state, 'verified', 'the same reviewed plan is admitted after the failure');
+  const other = await h.call({ operation: 'inspect', roles: ['embedding'] });
+  // Hold the activation inside its idle boundary while every other step is attempted.
+  let release, entered;
+  const inside = new Promise(resolve => { entered = resolve; });
+  const original = h.runtime.activateEnvironment.bind(h.runtime);
+  h.runtime.activateEnvironment = async (...args) => { entered(); await new Promise(resolve => { release = resolve; }); return original(...args); };
+  const activation = h.call({ operation: 'activate', job: progress.job });
+  await inside;
+  for (const request of [{ operation: 'begin', plan: other.plan, review: other.review, acknowledge: other.acknowledge }, { operation: 'resume', job: progress.job }, { operation: 'cancel', job: progress.job }, { operation: 'discard', job: progress.job }, { operation: 'activate', job: progress.job }]) {
+    await assert.rejects(h.call(request), { code: 'lifecycle' }, request.operation);
+  }
+  assert.equal((await h.call({ operation: 'state' })).jobs.length, 1, 'state and pause stay available; nothing new was created');
+  release();
+  assert.equal((await activation).outcome, 'activated');
+  h.runtime.activateEnvironment = original;
+  await assert.rejects(h.call({ operation: 'discard', job: progress.job }), { code: 'referenced' }, 'admitted again once the activation settled');
 });

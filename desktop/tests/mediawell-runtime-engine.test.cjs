@@ -50,6 +50,18 @@ async function ownedEnvironment(t) {
   return { dir, support };
 }
 
+// A staged environment is used only while it matches the app's catalogue, so a test with
+// its own synthetic groups needs resources whose catalogue lists them. The retained tree is
+// overlaid by links, never changed; only the catalogue file is this test's own.
+async function overlay(dir, manifest) {
+  const top = path.join(dir, 'resources');
+  await fs.mkdir(path.join(top, 'engine'), { recursive: true });
+  for (const name of await fs.readdir(resources)) if (name !== 'engine') await fs.symlink(path.join(resources, name), path.join(top, name));
+  for (const name of await fs.readdir(path.join(resources, 'engine'))) if (name !== 'runtime-catalogue-mediawell.json') await fs.symlink(path.join(resources, 'engine', name), path.join(top, 'engine', name));
+  await fs.writeFile(path.join(top, 'engine/runtime-catalogue-mediawell.json'), JSON.stringify({ manifest, models }));
+  return top;
+}
+
 async function json(runtime, route, options) {
   const response = await runtime.request(route, options);
   return { status: response.status, body: await response.json() };
@@ -124,6 +136,7 @@ test('real engine: prepare, activate at idle, recover from a failed start and re
   const fault = await buildWheel(wheels, { name: 'mw-fixture-fault', module: 'mw_fixture_fault', extra: { 'mw_fixture_fault.pth': "import os; os.environ.get('SESSION_SEARCH_DESKTOP') == '1' and os._exit(3)\n" } });
   const manifest = manifestOf({ base: [], local_search: [search], local_speech: [fault] }, { realBase: true });
   const transport = transportOf([search, fault], { cache });
+  const resources = await overlay(dir, manifest);
   const runtime = new ArchiveRuntime({ resources, support, version: '0.3.0-alpha.1', spawnProcess: sandboxed });
   t.after(() => runtime.close().catch(() => {}));
   await runtime.initialise();

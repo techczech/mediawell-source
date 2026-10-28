@@ -15,6 +15,11 @@
 //            import, processing, model download, research or search running)
 //   state    active environment, jobs, the last activation outcome
 //
+// begin, resume, cancel, discard and activate are admitted one at a time: the slot is
+// taken before the first asynchronous step and released when the operation settles,
+// so two calls can never both pass the one-job, free-space or idle checks. A running
+// preparation continues outside the slot; pause is always immediate.
+//
 // Model files are not part of preparation: each still needs its explicit licence
 // acceptance in Models. Local inference memory stays unqualified; `ready` is never set
 // by a plan, only by the running engine's own readiness.
@@ -31,7 +36,7 @@ import { engineWorkProblem, TeachingRefused, MESSAGES as TEACHING, LIMITS } from
 
 const { buildMediaWellRuntimeCatalog, planMediaWellRuntime, identity } = plannerModule;
 const { scanMediaWellRuntimeCandidates } = inventoryModule;
-const { environmentIdentity, pythonIdentity, reference, readBounded, verifyTree, ENGINE_CONTRACT, STAGE_ID } = environmentsModule;
+const { environmentIdentity, requiredIdentity, pythonIdentity, reference, readBounded, verifyTree, validReceipt, ENGINE_CONTRACT, STAGE_ID } = environmentsModule;
 const { RuntimePreparation, PreparationFailed, publicProgress } = preparationModule;
 const { measureComputer, measureDestination } = hostModule;
 
@@ -52,6 +57,7 @@ export const SETUP_MESSAGES = {
   blocked: 'This plan cannot be prepared on this Mac as it stands. Its reasons are listed with it.',
   nothing: 'The selected roles need nothing beyond the basic engine that is already included.',
   covered: 'The running engine already includes these packages.',
+  lifecycle: 'Another runtime setup step is still finishing. Try again when it finishes.',
   acknowledge: 'Confirm each listed uncertainty before preparation starts.',
   jobUnknown: 'There is no such runtime preparation.',
   notResumable: 'This preparation cannot be resumed. Cancel it and check again.',
@@ -179,7 +185,11 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     return view(handle, entry);
   }
 
-  const covers = (active, groups) => groups.every(group => active.groups.includes(group));
+  // Covered only by the current closure of those groups: a staged or bundled environment
+  // whose artifacts differ from this catalogue's is not (an earlier full environment is
+  // reused only while its lock is unchanged, so its groups stand).
+  const current = active => active.kind === 'legacy-full' || (typeof active.identity === 'string' && active.identity === requiredIdentity(catalog, pythonId, active.groups));
+  const covers = (active, groups) => groups.every(group => active.groups.includes(group)) && current(active);
   const wheels = plan => plan.components.filter(c => c.kind === 'wheel');
   function view(handle, { plan, review, elsewhere, active }) {
     const packages = wheels(plan);
@@ -302,7 +312,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     if (await referenced(id)) refuse('referenced');
     if (['verified', 'active'].includes(record.state)) {
       const receipt = JSON.parse(await readBounded(path.join(preparation.folder(id), 'environment.json'), 64 * 1024 * 1024).catch(() => 'null'));
-      if (!receipt?.files || await verifyTree(path.join(preparation.folder(id), 'environment'), receipt.files)) {
+      if (!validReceipt(receipt, id) || await verifyTree(path.join(preparation.folder(id), 'environment'), receipt.files)) {
         record.state = 'retained'; record.reason = 'MediaWell kept a prepared runtime that changed.';
         await preparation.save(record);
         return { removed: false, retained: ['environment'] };
@@ -370,13 +380,19 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
   }
 
   const operations = { state, inspect, recheck, begin, pause, resume, cancel, discard, activate };
+  const LIFECYCLE = new Set(['begin', 'resume', 'cancel', 'discard', 'activate']);
+  let admitted = false;
   async function dispatch(request) {
     const value = validated(request);
+    // Taken synchronously, before this call's first await (see the header).
+    const exclusive = LIFECYCLE.has(value.operation);
+    if (exclusive && admitted) refuse('lifecycle');
+    if (exclusive) admitted = true;
     try { return await operations[value.operation](value); }
     catch (error) {
       if (error instanceof PreparationFailed) throw new RuntimeSetupRefused(error.code, error.message);
       throw error;
-    }
+    } finally { if (exclusive) admitted = false; }
   }
 
   // For the window and CLI: a refusal arrives as a value with its code (and, for

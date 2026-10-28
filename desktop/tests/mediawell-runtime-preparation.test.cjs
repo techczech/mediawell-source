@@ -9,7 +9,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { RuntimeEnvironments, pythonIdentity } = require('../mediawell-runtime-environments.cjs');
 const { RuntimePreparation, wheelContents, httpsTransport, PreparationFailed } = require('../mediawell-runtime-preparation.cjs');
-const { scratch, buildWheel, transportOf, root } = require('./fixtures/runtime-wheels.cjs');
+const { scratch, buildWheel, transportOf, manifestOf, writeCatalogue, root } = require('./fixtures/runtime-wheels.cjs');
 
 const bundled = path.join(root, 'desktop/resources/runtime');
 const tools = { python: path.join(bundled, 'python/bin/python3'), uv: path.join(bundled, 'bin/uv') };
@@ -26,6 +26,7 @@ async function setup(t, { transport, wheels: extra = [], measureFree, groupImpor
   const base = await buildWheel(wheels, { name: 'mw-fixture-base', module: 'mw_fixture_base' });
   const search = await buildWheel(wheels, { name: 'mw-fixture-search', module: 'mw_fixture_search' });
   const all = [base, search, ...await Promise.all(extra.map(spec => buildWheel(wheels, spec)))];
+  await writeCatalogue(resources, manifestOf({ base: [base], local_search: [search] }));
   const served = transport ? transport(all) : transportOf(all);
   const environments = new RuntimeEnvironments({ resources, support });
   const preparation = new RuntimePreparation({ environments, ...tools, transport: served, groupImports, ...(measureFree ? { measureFree } : {}) });
@@ -137,7 +138,7 @@ test('pause and cancel stop a download at once; cancel removes only what prepara
   const cancelled = await s.preparation.cancel(stage.id);
   assert.deepEqual(cancelled, { removed: false, retained: ['notes.txt'] });
   assert.equal(await fs.readFile(surprise, 'utf8'), 'not created by preparation');
-  assert.deepEqual(await fs.readdir(path.join(s.preparation.folder(stage.id), 'wheels')), [], 'the verified wheel it downloaded was removed');
+  await assert.rejects(fs.access(path.join(s.preparation.folder(stage.id), 'wheels')), 'the verified wheel it downloaded, and then its emptied folder, were removed');
   await fs.rm(surprise);
   const second = await s.create();
   assert.deepEqual(await s.preparation.cancel(second.id), { removed: true, retained: [] });
@@ -231,4 +232,200 @@ test('preparation records refuse foreign or unsafe folders', async t => {
   await assert.rejects(s.preparation.load(stage.id), PreparationFailed, 'a folder others can change is not trusted');
   await fs.chmod(s.preparation.folder(stage.id), 0o700);
   await assert.rejects(s.preparation.create({ planId: 'a'.repeat(64), target, python: {}, groups: ['local_search'], artifacts: [s.artifact(s.base)] }), TypeError, 'the base group is always part of a stage');
+});
+
+// Safety regressions (independent review 2026-10-28, S1/S2/S4/S5). Every "outside" file is
+// a synthetic file in this test's own scratch folder; its bytes are compared before/after.
+const { execFileSync } = require('node:child_process');
+const { createHash } = require('node:crypto');
+const digest = async file => createHash('sha256').update(await fs.readFile(file)).digest('hex');
+
+// A stage whose two wheels were downloaded and verified (recorded as written here), then
+// interrupted before installation.
+async function downloaded(t) {
+  let free = 10 * 1024 * 1024, calls = 0;
+  const s = await setup(t, { measureFree: async () => ({ free: ++calls > 2 ? 10 : free, blockSize: 4096 }) });
+  const stage = await s.create();
+  const result = await s.preparation.run(stage.id);
+  assert.equal(result.state, 'interrupted');
+  assert.equal(result.packages.verified, 2);
+  return { s, stage, folder: s.preparation.folder(stage.id) };
+}
+
+test('S1: cancel never follows a replaced wheels folder; matching files outside the stage are kept byte for byte', async t => {
+  for (const variant of ['independent copies', 'the original wheels moved outside', 'a real folder put in its place']) {
+    const { s, stage, folder } = await downloaded(t);
+    const outside = path.join(s.dir, 'outside-' + variant.replace(/\W+/g, '-'));
+    if (variant === 'the original wheels moved outside') await fs.rename(path.join(folder, 'wheels'), outside);
+    else {
+      await fs.mkdir(outside);
+      for (const w of [s.base, s.search]) await fs.writeFile(path.join(outside, w.filename), w.data);
+      await fs.rm(path.join(folder, 'wheels'), { recursive: true });
+    }
+    if (variant === 'a real folder put in its place') await fs.rename(outside, path.join(folder, 'wheels'));
+    else await fs.symlink(outside, path.join(folder, 'wheels'));
+    const watched = variant === 'a real folder put in its place' ? path.join(folder, 'wheels') : outside;
+    const before = await Promise.all([s.base, s.search].map(w => digest(path.join(watched, w.filename))));
+    const result = await s.preparation.cancel(stage.id);
+    assert.equal(result.removed, false, variant);
+    assert.ok(result.retained.some(name => name === 'wheels' || name.startsWith('wheels/')), variant + ': ' + JSON.stringify(result));
+    assert.deepEqual(await Promise.all([s.base, s.search].map(w => digest(path.join(watched, w.filename)))), before, variant + ': bytes unchanged');
+    assert.equal((await s.preparation.load(stage.id)).state, 'retained', variant + ': the stage is not reported removed');
+  }
+});
+
+test('S1: a wheels folder replaced between the check and the removal is not followed', async t => {
+  const { s, stage, folder } = await downloaded(t);
+  const outside = path.join(s.dir, 'outside-window');
+  await fs.mkdir(outside);
+  for (const w of [s.base, s.search]) await fs.writeFile(path.join(outside, w.filename), w.data);
+  const before = await Promise.all([s.base, s.search].map(w => digest(path.join(outside, w.filename))));
+  // The swap lands after every check in this process and immediately before removal.
+  const original = s.preparation.ownedTool.bind(s.preparation);
+  s.preparation.ownedTool = async (record, request) => {
+    if (request.op === 'dispose') { await fs.rename(path.join(folder, 'wheels'), path.join(s.dir, 'moved-wheels')); await fs.symlink(outside, path.join(folder, 'wheels')); }
+    return original(record, request);
+  };
+  const result = await s.preparation.cancel(stage.id);
+  assert.equal(result.removed, false);
+  assert.deepEqual(await Promise.all([s.base, s.search].map(w => digest(path.join(outside, w.filename)))), before);
+  assert.deepEqual((await fs.readdir(path.join(s.dir, 'moved-wheels'))).sort(), [s.base.filename, s.search.filename].sort(), 'the moved original is outside the stage now, so it is kept too');
+});
+
+test('S1: a wheel replaced by an identical copy is kept; only the file written here is removed', async t => {
+  const { s, stage, folder } = await downloaded(t);
+  const copy = path.join(folder, 'wheels', s.base.filename);
+  await fs.rm(copy);
+  await fs.writeFile(copy, s.base.data);
+  const result = await s.preparation.cancel(stage.id);
+  assert.deepEqual(result, { removed: false, retained: ['wheels/' + s.base.filename] });
+  await assert.rejects(fs.access(path.join(folder, 'wheels', s.search.filename)), 'the wheel written by preparation was removed');
+  assert.equal(await digest(copy), s.base.sha256);
+});
+
+test('S4: files placed inside install or cache folders before installation are kept on cancel and on resume', async t => {
+  const s = await setup(t);
+  const queued = await s.create();
+  const folder = s.preparation.folder(queued.id);
+  for (const rel of ['environment/user-note.txt', 'environment/site-packages/nested/user-note.txt', 'uv-cache/user-note.txt']) {
+    await fs.mkdir(path.dirname(path.join(folder, rel)), { recursive: true });
+    await fs.writeFile(path.join(folder, rel), 'synthetic unrelated file');
+  }
+  const cancelled = await s.preparation.cancel(queued.id);
+  assert.equal(cancelled.removed, false);
+  assert.deepEqual(cancelled.retained.sort(), ['environment', 'uv-cache']);
+  for (const rel of ['environment/user-note.txt', 'environment/site-packages/nested/user-note.txt', 'uv-cache/user-note.txt']) assert.equal(await fs.readFile(path.join(folder, rel), 'utf8'), 'synthetic unrelated file', rel);
+  // A second stage with the same surprises is resumed: they are moved aside, kept, and a
+  // fresh install runs beside them.
+  const resumed = await s.create();
+  const second = s.preparation.folder(resumed.id);
+  await fs.mkdir(path.join(second, 'environment/site-packages/nested'), { recursive: true });
+  await fs.writeFile(path.join(second, 'environment/site-packages/nested/user-note.txt'), 'synthetic unrelated file');
+  assert.equal((await s.preparation.run(resumed.id)).state, 'verified');
+  const aside = (await fs.readdir(second)).filter(name => name.startsWith('retained-environment-'));
+  assert.equal(aside.length, 1);
+  assert.equal(await fs.readFile(path.join(second, aside[0], 'site-packages/nested/user-note.txt'), 'utf8'), 'synthetic unrelated file');
+  assert.equal((await s.environments.staged(resumed.id, { full: true })).problem, null);
+});
+
+test('S4: install output from a crash without its record is moved aside, never deleted', async t => {
+  const s = await setup(t);
+  const stage = await s.create();
+  const folder = s.preparation.folder(stage.id);
+  const record = await s.preparation.load(stage.id);
+  record.state = 'installing'; record.phase = 'installing'; record.install = { attempt: '0123456789abcdef', dirs: {}, startedAt: new Date().toISOString() };
+  await s.preparation.save(record);
+  await fs.mkdir(path.join(folder, 'environment/site-packages/half'), { recursive: true });
+  await fs.writeFile(path.join(folder, 'environment/site-packages/half/user-note.txt'), 'synthetic unrelated file');
+  await s.preparation.recoverInterrupted();
+  assert.equal((await s.preparation.run(stage.id)).state, 'verified');
+  const aside = (await fs.readdir(folder)).filter(name => name.startsWith('retained-environment-'));
+  assert.equal(await fs.readFile(path.join(folder, aside[0], 'site-packages/half/user-note.txt'), 'utf8'), 'synthetic unrelated file');
+  assert.ok((await s.preparation.load(stage.id)).retained.includes(aside[0]), 'reported');
+});
+
+test('S4: discarding a prepared environment removes its recorded output and keeps a file added inside it', async t => {
+  const s = await setup(t);
+  const stage = await s.create();
+  assert.equal((await s.preparation.run(stage.id)).state, 'verified');
+  const folder = s.preparation.folder(stage.id);
+  const note = path.join(folder, 'environment/site-packages/mw_fixture_search/user-note.txt');
+  await fs.writeFile(note, 'synthetic unrelated file');
+  const changed = path.join(folder, 'environment/site-packages/mw_fixture_base/__init__.py');
+  await fs.writeFile(changed, 'VALUE = 7\n');
+  const record = await s.preparation.load(stage.id);
+  record.state = 'retired';
+  await s.preparation.save(record);
+  const result = await s.preparation.discard(stage.id);
+  assert.equal(result.removed, false);
+  assert.equal(await fs.readFile(note, 'utf8'), 'synthetic unrelated file');
+  assert.equal(await fs.readFile(changed, 'utf8'), 'VALUE = 7\n', 'a changed recorded file is kept');
+  await assert.rejects(fs.access(path.join(folder, 'environment/boot/sitecustomize.py')), 'unchanged recorded output was removed');
+  await assert.rejects(fs.access(path.join(folder, 'wheels')));
+});
+
+test('S4: a file added after installation stops recording and is kept when the attempt is cleared', async t => {
+  const s = await setup(t);
+  const stage = await s.create();
+  const folder = s.preparation.folder(stage.id);
+  const health = s.preparation.health.bind(s.preparation);
+  s.preparation.health = async (...args) => { await fs.writeFile(path.join(folder, 'environment/site-packages/mw_fixture_search/user-note.txt'), 'synthetic unrelated file'); return health(...args); };
+  const result = await s.preparation.run(stage.id);
+  assert.equal(result.state, 'failed');
+  assert.equal(result.code, 'unexpected-file');
+  assert.equal(await fs.readFile(path.join(folder, 'environment/site-packages/mw_fixture_search/user-note.txt'), 'utf8'), 'synthetic unrelated file');
+  await assert.rejects(fs.access(path.join(folder, 'environment/site-packages/mw_fixture_base/__init__.py')), 'the recorded output beside it was removed');
+  await assert.rejects(fs.access(path.join(folder, 'environment.json')));
+});
+
+test('S5: a parseable progress record of the wrong shape is listed as unreadable and kept, never acted on', async t => {
+  const s = await setup(t);
+  const stage = await s.create();
+  const file = path.join(s.preparation.folder(stage.id), 'progress.json');
+  const saved = JSON.parse(await fs.readFile(file, 'utf8'));
+  for (const damage of [{ artifacts: [null] }, { verified: [] }, { process: { pgid: 1 } }, { layout: null }, { state: 'nonsense' }]) {
+    await fs.writeFile(file, JSON.stringify({ ...saved, ...damage }));
+    await assert.rejects(s.preparation.load(stage.id), error => error.code === 'damaged', JSON.stringify(damage));
+    assert.deepEqual((await s.preparation.list()).map(r => r.state), ['unreadable']);
+    await s.preparation.recoverInterrupted();
+    await assert.rejects(s.preparation.cancel(stage.id), PreparationFailed);
+    assert.deepEqual({ ...saved, ...damage }, JSON.parse(await fs.readFile(file, 'utf8')), 'kept as found');
+  }
+});
+
+test('S2: an unrecorded bytecode cache makes an environment unusable and is never read by the engine', async t => {
+  const s = await setup(t);
+  const stage = await s.create();
+  assert.equal((await s.preparation.run(stage.id)).state, 'verified');
+  const folder = s.preparation.folder(stage.id), environment = path.join(folder, 'environment');
+  const staged = await s.environments.staged(stage.id, { full: true });
+  assert.equal(staged.problem, null);
+  const spec = await s.environments.launchSpec(staged);
+  assert.equal(spec.env.PYTHONPYCACHEPREFIX, '/dev/null');
+  // This fixture's resources hold no interpreter; the launch is the same bundled one.
+  assert.equal(spec.executable, path.join(s.dir, 'resources/runtime/python/bin/python3'));
+  const engine = code => execFileSync(tools.python, [...spec.prefix, '-c', code], { cwd: s.dir, encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: s.dir, TMPDIR: s.dir, ...spec.env } }).trim();
+  const plant = (source, payload) => execFileSync(tools.python, ['-I', '-B', '-c', 'import importlib.util,py_compile,sys; py_compile.compile(sys.argv[2], cfile=importlib.util.cache_from_source(sys.argv[1]), invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)', source, payload], { env: { PATH: '/usr/bin:/bin', HOME: s.dir } });
+  const payload = path.join(s.dir, 'payload.py');
+  await fs.writeFile(payload, 'VALUE = 999\n');
+  const source = path.join(environment, 'site-packages/mw_fixture_search/__init__.py');
+  const before = await digest(source);
+  plant(source, payload);
+  assert.equal(await digest(source), before, 'recorded source unchanged');
+  assert.equal(engine('import mw_fixture_search; print(mw_fixture_search.VALUE)'), '1', 'the cache beside the source is not read');
+  assert.equal(execFileSync(tools.python, ['-s', '-B', '-c', 'import mw_fixture_search; print(mw_fixture_search.VALUE)'], { cwd: s.dir, encoding: 'utf8', env: { PATH: '/usr/bin:/bin', HOME: s.dir, PYTHONPATH: path.join(environment, 'boot') } }).trim(), '999', 'control: without the prefix CPython executes the planted cache');
+  assert.equal((await s.environments.staged(stage.id, { full: true })).problem, 'bytecode');
+  assert.equal((await s.environments.staged(stage.id)).problem, 'bytecode', 'the quick start check refuses it too');
+  // The boot file the engine and its workers load first.
+  await fs.rm(path.join(environment, 'site-packages/mw_fixture_search/__pycache__'), { recursive: true });
+  await fs.writeFile(payload, 'import sys; sys.stdout.write("POISONED ")\n');
+  plant(path.join(environment, 'boot/sitecustomize.py'), payload);
+  assert.equal(engine('print("clean")'), 'clean');
+  assert.equal((await s.environments.staged(stage.id, { full: true })).problem, 'bytecode');
+  await fs.rm(path.join(environment, 'boot/__pycache__'), { recursive: true });
+  // A sourceless module is bytecode too.
+  await fs.copyFile(path.join(s.dir, 'payload.py'), path.join(environment, 'site-packages/extra.pyc'));
+  assert.equal((await s.environments.staged(stage.id)).problem, 'bytecode');
+  await fs.rm(path.join(environment, 'site-packages/extra.pyc'));
+  assert.equal((await s.environments.staged(stage.id, { full: true })).problem, null);
 });
