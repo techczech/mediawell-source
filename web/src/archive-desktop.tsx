@@ -52,8 +52,9 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
       const next = await desktopApi.state();
       if (!alive.current || request !== revision.current) return;
       setState(next);
-      observeImport(next);
+      // Clear the recovered connection error before a new job-outcome warning.
       if (connectionFailed.current) { connectionFailed.current = false; setError(''); retry.current = null; }
+      observeImport(next);
       if (!initialised.current) {
         initialised.current = true; syncSettings(next.settings);
       }

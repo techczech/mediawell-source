@@ -35,6 +35,7 @@ app.whenReady().then(async()=>{
  }
  if(route==='desktop/import/preview'&&test.mode==='duplicates')return respond({confirmation_id:'duplicate',imported:0,duplicate:1,repaired:0,rejected:0,items:[],errors:[]});
  if(route==='desktop/import') {test.added=true;test.token=JSON.parse(options.body).confirmation_id;if(test.mode==='lost')throw Error('Synthetic response lost after acceptance');return respond({version:'test',models:[],settings:{inference_mode:'local'},job:{import_id:JSON.parse(options.body).confirmation_id,state:'importing',completed:0,queued:1},history:[]});}
+ if(route==='desktop/state'&&test.mode==='progress'&&test.stage==='offline')throw Error('Synthetic status connection failed');
  if(route==='desktop/state'&&test.mode==='packages')return respond({version:'test',models:[{id:'embedding',name:'Search',purpose:'Search',status:'absent',size_bytes:1,packages_ready:false}],settings:{inference_mode:'local'},processing_ready:false,required_local_models:['embedding'],pending_recordings:52,job:{state:'idle',completed:0,queued:0},history:[]});
  if(route==='desktop/state'&&test.added&&test.mode==='progress')return respond({version:'test',models:[],settings:{inference_mode:'local'},pending_recordings:0,job:{import_id:test.stage==='superseded'?null:test.token,state:test.stage==='failed'?'error':test.stage==='superseded'?'idle':'importing',phase:test.stage==='superseded'?'process':test.stage==='failed'?'':'hashing',completed:1,queued:2,error:test.stage==='failed'?'Synthetic final validation failed':undefined,import_report:{imported:1,duplicate:0,repaired:0,rejected:0,errors:[]}},history:[]});
  if(route==='desktop/state'&&test.added)return respond({version:'test',models:[],settings:{inference_mode:'local'},pending_recordings:1,job:{import_id:test.token,state:'idle',phase:'import',completed:1,queued:1,import_report:{imported:1,duplicate:0,repaired:0,rejected:0,errors:[]}},history:[]});
@@ -103,6 +104,19 @@ app.whenReady().then(async()=>{
  await wait(`!!document.querySelector('[aria-label="Selection analysis"]')`);
  assert.equal(await js(`window.importTest.calls.filter(x=>x==='picker').length`),pickerBefore+1,'superseded acknowledged import releases selection');
  await click('[role=dialog] .import-report button.secondary-button');
+ // Retire the connection error before observing recovered import outcomes.
+ for(const [outcome,message] of [['superseded','No matching add outcome'],['failed','Adding stopped']]) {
+  await js(`window.importTest.mode='progress';window.importTest.stage='active'`);
+  await click(choose);await click('[data-import-review]');await click('[data-import-confirm]');
+  await wait(`document.querySelector('.queue-state')?.textContent==='importing'`);
+  await js(`window.importTest.stage='offline'`);
+  await wait(`document.querySelector('[role=dialog] .error-message')?.textContent.includes('Cannot reach the archive engine')`);
+  await js(`window.importTest.stage=${JSON.stringify(outcome)}`);
+  await wait(`document.querySelector('[role=dialog] .error-message')?.textContent.includes(${JSON.stringify(message)})`);
+  await delay(2200);
+  assert.match(await js(`document.querySelector('[role=dialog] .error-message')?.textContent||''`),new RegExp(message),'recovered import outcome warning survives later polls');
+  assert.equal(await js(`Array.from(document.querySelectorAll('.desktop-notice')).some(e=>e.textContent.includes('Adding reviewed sources'))`),false);
+ }
  await js(`window.importTest.mode='packages'`);
  await wait(`document.querySelector('[role=dialog]').textContent.includes('local processing packages are missing')`);
  assert.match(await js(`document.querySelector('[role=dialog]').textContent`),/52 recordings awaiting processing/);
