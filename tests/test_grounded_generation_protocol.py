@@ -120,7 +120,7 @@ structured = types.ModuleType('mlx_vlm.structured')
 structured.build_json_schema_logits_processor = lambda tokenizer, schema: ('processor', tokenizer, schema['title'])
 sys.modules.update({'mlx_vlm': mlx_vlm, 'mlx_vlm.prompt_utils': prompt_utils, 'mlx_vlm.utils': utils, 'mlx_vlm.structured': structured})
 from rag_worker import desktop_inference
-with patch('rag_worker.desktop_inference.model_path', return_value='/synthetic'):
+with patch('rag_worker.desktop_inference.require_packages'), patch('rag_worker.desktop_inference.model_path', return_value='/synthetic'):
     desktop_inference.local_generate([{'role': 'user', 'content': 'x'}], [])
     assert 'logits_processors' not in calls['generate']
     desktop_inference.local_generate([{'role': 'user', 'content': 'x'}], [], {'title': 'ModelJudgement'})

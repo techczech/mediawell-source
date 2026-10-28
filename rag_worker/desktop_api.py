@@ -111,7 +111,7 @@ def state():
             route_ready = False
     models = [model_state(key) for key in CATALOGUE]
     index = index_status()
-    ready = index["compatible"] and route_ready and all(any(row['id'] == role and row['status'] == 'ready' for row in models) for role in local_models)
+    ready = index["compatible"] and route_ready and all(any(row['id'] == role and row['status'] == 'ready' and row.get('packages_ready', False) for row in models) for role in local_models)
     return {"processing_ready": ready, "required_local_models": local_models,
             "role_destinations": public_routes(current), "embedding_index": index, "coverage": coverage(), "required_processing_models": roles, "version": os.environ.get("SESSION_SEARCH_VERSION", "0.1.0"),
             "models": models, "settings": public_settings(),

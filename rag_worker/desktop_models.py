@@ -1,5 +1,6 @@
 """Pinned public model catalogue; downloads never execute repository code."""
 import os
+import importlib.util
 from pathlib import Path
 import signal
 
@@ -22,6 +23,21 @@ CATALOGUE = {
 }
 
 
+# Check top-level modules without importing frameworks or touching model caches.
+PACKAGE_GROUPS = {
+    'embedding': ('local_search', ('torch', 'torchvision', 'transformers', 'sentence_transformers')),
+    'transcription': ('local_speech', ('parakeet_mlx', 'librosa', 'soundfile', 'mlx')),
+    'generation': ('local_generation', ('mlx_vlm', 'mlx')),
+}
+
+
+def require_packages(role):
+    group, modules = PACKAGE_GROUPS[role]
+    missing = [name for name in modules if importlib.util.find_spec(name) is None]
+    if missing:
+        raise DesktopError(f"Local {role} processing packages are unavailable ({group}: {', '.join(missing)}). Prepare this local capability before retrying.")
+
+
 def identity():
     return {"protocol": "archive-search/1", "dimensions": 768,
             "models": {key: {"repo": row["repo"], "revision": row["revision"]} for key, row in CATALOGUE.items()}}
@@ -39,6 +55,11 @@ def model_path(key):
 
 
 def model_state(key):
+    package_detail = None
+    try:
+        require_packages(key)
+    except DesktopError as exc:
+        package_detail = str(exc)
     path = DATA / f"desktop-model-{key}.json"
     value = read_json(path, None)
     if value is None:
@@ -51,11 +72,13 @@ def model_state(key):
         except Exception:
             value = {"status": "absent"}
     row = CATALOGUE[key]
-    return {"id": key, **{k: row[k] for k in ("name", "purpose", "size_bytes", "licence", "licence_url")}, **value}
+    return {"id": key, **{k: row[k] for k in ("name", "purpose", "size_bytes", "licence", "licence_url")}, **value,
+            "packages_ready": package_detail is None, "package_group": PACKAGE_GROUPS[key][0], "package_detail": package_detail}
 
 
 def require_models(keys):
     for key in keys:
+        require_packages(key)
         try:
             model_path(key)
         except Exception:

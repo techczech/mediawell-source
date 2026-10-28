@@ -60,7 +60,7 @@ class MixedMediaTests(unittest.TestCase):
             with wave.open(str(audio),'wb') as out:
                 out.setparams((1,2,16000,0,'NONE','not compressed')); out.writeframes(bytes(32000))
             video=folder/'video.mp4'
-            subprocess.run(['ffmpeg','-nostdin','-v','error','-f','lavfi','-i','color=c=blue:s=32x24:d=1','-c:v','mpeg4',str(video)],check=True)
+            subprocess.run(['ffmpeg','-nostdin','-v','error','-f','rawvideo','-pixel_format','rgb24','-video_size','32x24','-framerate','1','-i','pipe:0','-c:v','mpeg4',str(video)],input=bytes([0,0,255])*32*24,check=True)
             original={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in folder.iterdir()}
             report=import_sources([str(folder)])
             assert report['imported']==3 and report['rejected']==0, report

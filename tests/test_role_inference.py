@@ -306,7 +306,7 @@ class RoleInferenceTests(unittest.TestCase):
                 except DesktopError as e: assert 'unsupported' in str(e)
             value['embedding_route']='local'; save_settings(value)
             image=DATA/'synthetic.png'; Image.new('RGB',(8,8)).save(image); import_sources([str(image)])
-            def model_state(role): return {'id':role,'status':'ready' if role=='embedding' else 'absent'}
+            def model_state(role): return {'id':role,'status':'ready' if role=='embedding' else 'absent','packages_ready':True}
             with patch('rag_worker.desktop_api.model_state',side_effect=model_state):
                 status=state()
                 assert status['processing_ready']
@@ -353,7 +353,7 @@ class RoleInferenceTests(unittest.TestCase):
             (DATA/'transcripts').mkdir()
             (DATA/'transcripts/r.json').write_text(json.dumps({'source_sha256':'hash','engine':'Parakeet automatic transcript','cues':[{'start':0,'end':1,'text':'Synthetic'}]}))
             save_settings(dict(inference_mode='local',remote_url='',remote_token='',remote_consent=False,transcription_route='ollama',embedding_route='local'))
-            with patch('rag_worker.desktop_api.model_state',side_effect=lambda role:{'id':role,'status':'ready' if role=='embedding' else 'absent'}):
+            with patch('rag_worker.desktop_api.model_state',side_effect=lambda role:{'id':role,'status':'ready' if role=='embedding' else 'absent','packages_ready':True}):
                 current=state()
                 assert current['required_processing_models']==['embedding']
                 assert current['processing_ready']

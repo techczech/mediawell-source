@@ -11,7 +11,7 @@ import httpx
 import numpy as np
 
 from .desktop_config import DesktopError, config, remote_url
-from .desktop_models import identity, model_path
+from .desktop_models import identity, model_path, require_packages
 from .storage import DATA
 
 _lock = threading.RLock()
@@ -64,6 +64,7 @@ def test_connection(value, roles=None):
         try:
             route = route_for(value, role)
             if route['provider'] == 'local':
+                require_packages(role)
                 results[role] = dict(ok=True, provider='local', ready=model_state(role)['status'] == 'ready',
                                      capabilities=[role] + (['vision'] if role in {'embedding', 'generation'} else []))
             else:
@@ -106,6 +107,7 @@ def _post(client, operation, expected=None, **payload):
 
 
 def local_encode(inputs, query=False, batch_size=8):
+    require_packages("embedding")
     from .embeddings import normalise
     with _lock:
         if "embedding" not in _loaded:
@@ -148,6 +150,7 @@ def encode(inputs, query=False, batch_size=8):
 
 
 def local_transcribe(path):
+    require_packages("transcription")
     with _lock:
         if "transcription" not in _loaded:
             from parakeet_mlx import from_pretrained
@@ -183,6 +186,7 @@ def transcribe(recording):
 
 
 def local_generate(prompt, images, response_schema=None):
+    require_packages("generation")
     from mlx_vlm import generate, load
     from mlx_vlm.prompt_utils import apply_chat_template
     from mlx_vlm.utils import load_config

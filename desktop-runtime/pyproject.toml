@@ -22,3 +22,10 @@ dependencies = [
 
 [tool.uv]
 exclude-newer = "2026-10-15T00:00:00Z"
+
+# Exported against uv.lock without changing the full inference dependency set above.
+[tool.mediawell.runtime-groups]
+base = ["fastapi", "uvicorn", "httpx", "pydantic", "numpy", "pillow", "huggingface-hub", "webvtt-py"]
+local_search = ["sentence-transformers", "torch", "torchvision", "transformers"]
+local_speech = ["parakeet-mlx", "librosa", "soundfile"]
+local_generation = ["mlx-vlm"]
