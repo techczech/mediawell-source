@@ -9,7 +9,8 @@ const fss = require('node:fs');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
-const { compareResources, withoutSignature } = require('../tools/package-integrity.cjs');
+const { compareResources } = require('../tools/package-integrity.cjs');
+const { nativeIdentity } = require('../mediawell-native-identity.cjs');
 
 const ROOT = path.resolve(__dirname, '../..');
 const BIN = path.join(ROOT, 'desktop/resources/runtime/bin');
@@ -46,7 +47,7 @@ test('a genuine ad-hoc re-signing passes; identical outside the signature, diffe
   const result = await compare();
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.resigned, 1);
-  assert.ok(withoutSignature(await fs.readFile(path.join(packaged, 'bin/ffprobe'))));
+  assert.ok(nativeIdentity(await fs.readFile(path.join(packaged, 'bin/ffprobe'))).native);
 });
 
 test('an omitted file, an extra file and a filtered file are judged by the builder filter in both directions', { skip: !available && 'staged runtime absent' }, async t => {
@@ -77,6 +78,15 @@ test('a changed payload byte fails after re-signing', { skip: !available && 'sta
   bytes[0x8000] ^= 0xff;
   await fs.writeFile(file, bytes);
   resign('bin/ffprobe');
+  const result = await compare();
+  assert.equal(result.ok, false); assert.deepEqual(result.differing, ['bin/ffprobe']);
+});
+
+test('bytes appended after a re-signed tool\'s signature fail', { skip: !available && 'staged runtime absent' }, async t => {
+  const { packaged, resign, compare } = await trees(t);
+  resign('bin/ffprobe');
+  const file = path.join(packaged, 'bin/ffprobe');
+  await fs.writeFile(file, Buffer.concat([await fs.readFile(file), Buffer.alloc(4096, 0x90)]));
   const result = await compare();
   assert.equal(result.ok, false); assert.deepEqual(result.differing, ['bin/ffprobe']);
 });

@@ -43,6 +43,7 @@ const { spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { identity: canonicalIdentity, buildMediaWellRuntimeCatalog } = require('./mediawell-runtime-planner.cjs');
 const { writeOwnedFile, NO_BYTECODE } = require('./mediawell-runtime-owned-files.cjs');
+const { validNativeRecord, matchesNative, readRegular, nativeReadLimit } = require('./mediawell-native-identity.cjs');
 
 const ENGINE_CONTRACT = 'archive-search/1';
 const ENVIRONMENT_FORMAT = 'mediawell-runtime-environment/1';
@@ -65,6 +66,9 @@ const CATALOGUE = 'engine/runtime-catalogue-mediawell.json';
 // damaged, never partly trusted.
 const validArtifacts = list => Array.isArray(list) && list.length > 0 && list.length <= 4096 && list.every(a => isObject(a) && typeof a.name === 'string' && a.name && typeof a.version === 'string' && a.version && HASH.test(a.sha256));
 const validFiles = files => isObject(files) && Object.entries(files).every(([rel, f]) => safeRelative(rel) && isObject(f) && HASH.test(f.sha256) && isBytes(f.bytes));
+// The bundled base may also record a native file's signature-independent identity next to
+// its raw hash and length; a record of any other shape makes the manifest damaged.
+const validBaseFiles = files => validFiles(files) && Object.values(files).every(f => f.native === undefined || validNativeRecord(f.native, f.bytes));
 const validTarget = target => isObject(target) && ['os', 'architecture', 'python_abi', 'minimum_os'].every(key => typeof target[key] === 'string');
 const validGroups = groups => Array.isArray(groups) && groups.length > 0 && groups.every(g => typeof g === 'string' && /^[a-z_]{1,32}$/.test(g)) && groups.includes('base');
 function validReceipt(receipt, id) {
@@ -72,7 +76,7 @@ function validReceipt(receipt, id) {
     && validTarget(receipt.target) && validGroups(receipt.groups) && validArtifacts(receipt.artifacts) && validFiles(receipt.files) && (receipt.regularBytes === undefined || receipt.regularBytes === null || isBytes(receipt.regularBytes));
 }
 function validBaseManifest(manifest) {
-  return isObject(manifest) && manifest.format === BASE_FORMAT && manifest.engine_contract === ENGINE_CONTRACT && validTarget(manifest.target) && validArtifacts(manifest.artifacts) && validFiles(manifest.files)
+  return isObject(manifest) && manifest.format === BASE_FORMAT && manifest.engine_contract === ENGINE_CONTRACT && validTarget(manifest.target) && validArtifacts(manifest.artifacts) && validBaseFiles(manifest.files)
     && isObject(manifest.python) && (manifest.regular_bytes === undefined || manifest.regular_bytes === null || isBytes(manifest.regular_bytes));
 }
 const validReference = ref => isObject(ref) && (ref.kind === 'bundled-base' ? ref.id === 'bundled-base' : ref.kind === 'staged' ? STAGE_ID.test(ref.id) : ref.kind === 'legacy-full' && typeof ref.id === 'string' && /^legacy-[a-f0-9]{16}$/.test(ref.id))
@@ -122,8 +126,11 @@ async function hashFile(filename) {
 // length (and, when `full`, its SHA-256); no other regular file, link or special entry.
 // A bytecode cache is executable bytes: unless recorded (and so hash-verified) it makes
 // the tree unusable ('bytecode'), even though engines never read caches (NO_BYTECODE).
+// With `native` (the bundled base only), a file whose record carries a native identity
+// may instead differ from its raw hash only in its code signature: such a file is read
+// and checked whenever its length differs, and in full whenever `full`.
 // Returns null when intact, otherwise a short problem code.
-async function verifyTree(root, files, { full = false, ignore = () => false } = {}) {
+async function verifyTree(root, files, { full = false, ignore = () => false, native = false } = {}) {
   const seen = new Set();
   const walk = async rel => {
     for (const entry of await fs.readdir(path.join(root, rel), { withFileTypes: true })) {
@@ -136,6 +143,10 @@ async function verifyTree(root, files, { full = false, ignore = () => false } = 
       if (!expected) throw Object.assign(new Error(), { problem: BYTECODE(child) ? 'bytecode' : 'extra' });
       seen.add(child);
       const stat = await fs.lstat(path.join(root, child));
+      if (native && expected.native) {
+        if ((full || stat.size !== expected.bytes) && !await nativeIntact(path.join(root, child), expected)) throw Object.assign(new Error(), { problem: 'changed' });
+        continue;
+      }
       if (stat.size !== expected.bytes) throw Object.assign(new Error(), { problem: 'changed' });
       if (full && (await hashFile(path.join(root, child))).sha256 !== expected.sha256) throw Object.assign(new Error(), { problem: 'changed' });
     }
@@ -145,6 +156,15 @@ async function verifyTree(root, files, { full = false, ignore = () => false } = 
     for (const rel of Object.keys(files)) if (!seen.has(rel)) return 'missing';
     return null;
   } catch (error) { return error.problem || 'unreadable'; }
+}
+
+// A recorded native file: its exact raw bytes, or the same content under another signature.
+async function nativeIntact(filename, expected) {
+  let bytes;
+  try { bytes = await readRegular(filename, nativeReadLimit(expected.native, expected.bytes)); }
+  catch (error) { if (error.tooLarge) return false; throw error; }
+  if (bytes.length === expected.bytes && sha(bytes) === expected.sha256) return true;
+  return matchesNative(bytes, expected.native);
 }
 
 const privateDirectory = (stat, uid) => stat.isDirectory() && !stat.isSymbolicLink() && stat.uid === uid && !(stat.mode & 0o022);
@@ -191,6 +211,8 @@ class RuntimeEnvironments {
 
   // The basic engine shipped in the app. Its complete file manifest is verified by
   // length at every start and by SHA-256 when `full` (before it is used as a fallback).
+  // Native files the manifest gives a native identity may carry the package's signature
+  // instead of the staged one (verifyTree `native`); nothing else gets that allowance.
   async bundledBase({ full = false } = {}) {
     const root = path.join(this.resources, 'runtime/base-engine');
     let manifest;
@@ -198,7 +220,7 @@ class RuntimeEnvironments {
     const python = await pythonIdentity(this.resources).catch(() => null);
     if (!python || !validBaseManifest(manifest)) return { kind: 'bundled-base', problem: 'manifest' };
     if (['version', 'build', 'archive_sha256'].some(key => manifest.python?.[key] !== python[key])) return { kind: 'bundled-base', problem: 'python' };
-    const problem = await verifyTree(root, manifest.files, { full, ignore: rel => rel === 'manifest-base-engine.json' });
+    const problem = await verifyTree(root, manifest.files, { full, ignore: rel => rel === 'manifest-base-engine.json', native: true });
     const identity = environmentIdentity({ target: manifest.target, python, artifacts: manifest.artifacts });
     return { kind: 'bundled-base', id: 'bundled-base', identity, groups: ['base'], boot: path.join(root, 'boot'), root, regularBytes: manifest.regular_bytes ?? null, problem };
   }

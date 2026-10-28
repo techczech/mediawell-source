@@ -4,6 +4,8 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { satisfies } = require('semver');
+const { RuntimeEnvironments, verifyTree } = require('../mediawell-runtime-environments.cjs');
+const { nativeIdentity, readRegular } = require('../mediawell-native-identity.cjs');
 
 async function inspectTree(root, current = root) {
   const files = [];
@@ -74,6 +76,27 @@ async function verifyFramework(root) {
   return report;
 }
 
+// The staged basic engine before it is packaged: valid for the app's own check, every file
+// byte-identical to its manifest entry, and every native file carrying the native
+// identity of these exact bytes (packaging re-signs native files; without that record the
+// packaged base would fail its startup check). Returns the number of native files.
+async function verifyBundledBase(resources) {
+  const root = path.join(resources, 'runtime/base-engine');
+  const base = await new RuntimeEnvironments({ resources, support: path.join(resources, '.no-support') }).bundledBase({ full: true });
+  if (!base || base.problem) throw new Error(`The staged basic engine does not verify (${base ? base.problem : 'no manifest'}); stage it again.`);
+  const manifest = JSON.parse(await fs.readFile(path.join(root, 'manifest-base-engine.json'), 'utf8'));
+  if (await verifyTree(root, manifest.files, { full: true, ignore: rel => rel === 'manifest-base-engine.json' })) throw new Error('The staged basic engine differs from its manifest; stage it again.');
+  let natives = 0;
+  for (const [rel, entry] of Object.entries(manifest.files)) {
+    const found = nativeIdentity(await readRegular(path.join(root, rel), 2 ** 31 - 1));
+    if (!found) { if (entry.native) throw new Error(`Native identity recorded for a file that is not native: ${rel}`); continue; }
+    const recorded = entry.native;
+    if (!found.native || !recorded || recorded.format !== found.native.format || recorded.sha256 !== found.native.sha256 || recorded.covered !== found.native.covered) throw new Error(`Native file without its recorded native identity: ${rel}; stage the basic engine again.`);
+    natives++;
+  }
+  return natives;
+}
+
 async function beforePack(context) {
   const root = context.packager.projectDir;
   await verifyFramework(root);
@@ -87,6 +110,7 @@ async function beforePack(context) {
   const release = JSON.parse(await fs.readFile(path.join(resources, 'engine/release-mediawell.json'), 'utf8'));
   if (release.product !== pkg.productName || release.version !== pkg.version || release.contains_private_data !== false) throw new Error('Stage the engine for this release before packaging.');
   if (!(await fs.readFile(path.join(root, 'desktop/packaging/icon.icns'))).subarray(0, 4).equals(Buffer.from('icns'))) throw new Error('Generate the MediaWell icon before packaging.');
+  await verifyBundledBase(resources);
   const runtimeFiles = files.filter(file => file.startsWith(`runtime${path.sep}`));
   if (!runtimeFiles.some(file => /licen[cs]e|copying/i.test(file))) throw new Error('Bundle the runtime licences before packaging.');
   for (const file of ['notice-archive-desktop.md', 'electron-LICENSE', 'electron-LICENSES.chromium.html', 'report-archive-dependencies.json']) await fs.access(path.join(root, 'desktop/packaging', file));
@@ -94,4 +118,4 @@ async function beforePack(context) {
   if (artifact.version !== require(path.join(root, 'package.json')).devDependencies.electron || !/^[a-f0-9]{64}$/.test(artifact.sha256)) throw new Error('Run the checksum-verified Electron download before packaging.');
 }
 
-module.exports = { beforePack, inspectTree, verifyFramework };
+module.exports = { beforePack, inspectTree, verifyFramework, verifyBundledBase };

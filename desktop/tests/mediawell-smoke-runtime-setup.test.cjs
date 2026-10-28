@@ -77,3 +77,54 @@ test('waiting for a state fails at once on a preparation that can no longer reac
   assert.equal(setup.judge(job('verified'), 'verified'), true);
   for (const state of ['failed', 'interrupted', 'cancelled', 'retained']) assert.throws(() => setup.judge({ ...job(state), code: 'x' }, 'verified'), new RegExp(state));
 });
+
+test('the offline control preserves every bundled Python fixture byte and creates no bytecode', { timeout: 60_000 }, async () => {
+  const fs = require('node:fs/promises');
+  const { createHash } = require('node:crypto');
+  const vm = require('node:vm');
+  const root = path.resolve(__dirname, '../..');
+  const dir = await fs.mkdtemp(path.join(root, '.build/smoke-python-preservation-'));
+  const source = path.join(root, 'desktop/resources/runtime/python');
+  async function entries(folder, relative = '', removeCaches = false) {
+    const result = {};
+    for (const entry of await fs.readdir(path.join(folder, relative), { withFileTypes: true })) {
+      const name = path.join(relative, entry.name), file = path.join(folder, name);
+      if (removeCaches && (entry.name === '__pycache__' || entry.name.endsWith('.pyc'))) { await fs.rm(file, { recursive: true }); continue; }
+      if (entry.isDirectory()) Object.assign(result, await entries(folder, name, removeCaches));
+      else result[name] = entry.isSymbolicLink() ? await fs.readlink(file) : createHash('sha256').update(await fs.readFile(file)).digest('hex');
+    }
+    return result;
+  }
+  try {
+    const pythonRoot = path.join(dir, 'python');
+    execFileSync('/bin/cp', ['-c', '-R', source, pythonRoot]);
+    await entries(pythonRoot, '', true);
+    const before = await entries(pythonRoot);
+    const module = { exports: {} };
+    vm.runInNewContext(await fs.readFile(path.join(__dirname, '../archive-smoke.cjs'), 'utf8') + '\nmodule.exports.control = denyNetwork;', { module, require, setTimeout });
+    const result = await module.exports.control({ python: path.join(pythonRoot, 'bin/python3') });
+    assert.equal(result.offline, true);
+    const after = await entries(pythonRoot);
+    const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(name => before[name] !== after[name]);
+    assert.deepEqual(changed, [], 'the probe must not add pyc files inside the package');
+  } finally { await fs.rm(dir, { recursive: true, force: true }); }
+});
+
+test('packaged smoke fails closed on seal changes and verifies after a failed journey too', async () => {
+  const fs = require('node:fs/promises'), vm = require('node:vm');
+  const file = path.join(__dirname, '../tools/smoke-archive-desktop.cjs');
+  async function run(failAt, workFails = false) {
+    const order = [];
+    const realRequire = Module.createRequire(file);
+    const requireFixture = name => name === 'node:child_process' ? { execFileSync: () => { order.push('verify'); if (order.filter(x => x === 'verify').length === failAt) throw new Error('Synthetic broken seal'); } } : realRequire(name);
+    const module = { exports: {} };
+    vm.runInNewContext(await fs.readFile(file, 'utf8') + '\nmodule.exports.protectedRun = withBundleSeal;', { module, require: requireFixture, __dirname: path.dirname(file), process, setTimeout });
+    let error;
+    try { await module.exports.protectedRun({ packaged: true, resources: '/fixture/MediaWell.app/Contents/Resources' }, async () => { order.push('work'); if (workFails) throw new Error('Synthetic journey failed'); return 'ok'; }); } catch (e) { error = e.message; }
+    return { order, error };
+  }
+  assert.deepEqual(await run(0), { order: ['verify', 'work', 'verify'], error: undefined });
+  assert.deepEqual(await run(1), { order: ['verify'], error: 'Synthetic broken seal' });
+  assert.deepEqual(await run(2), { order: ['verify', 'work', 'verify'], error: 'Synthetic broken seal' });
+  assert.deepEqual(await run(0, true), { order: ['verify', 'work', 'verify'], error: 'Synthetic journey failed' });
+});

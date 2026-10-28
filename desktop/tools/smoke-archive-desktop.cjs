@@ -339,6 +339,16 @@ async function recover(args) {
   await writeReceipt(outcome, `recover-${app.packaged ? 'packaged' : 'dev'}`);
 }
 
+// Running a packaged check must not invalidate the signed bundle under test.
+async function withBundleSeal(app, work) {
+  if (!app.packaged) return work();
+  const bundle = path.dirname(path.dirname(app.resources));
+  const verify = () => execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', bundle], { timeout: 60_000, stdio: 'pipe' });
+  verify();
+  try { return await work(); }
+  finally { verify(); }
+}
+
 async function smoke() {
   const args = process.argv.slice(2);
   if (args.includes('--recover')) return recover(args);
@@ -347,7 +357,7 @@ async function smoke() {
   const { root, socketBytes, owned } = await smokeRoot();
   let outcome;
   try {
-    outcome = { ok: true, mode, packaged: app.packaged, socketBytes, results: await sequence(app, mode, root) };
+    outcome = { ok: true, mode, packaged: app.packaged, socketBytes, results: await withBundleSeal(app, () => sequence(app, mode, root)), ...(app.packaged ? { bundleSeal: { before: true, after: true } } : {}) };
   } catch (error) {
     outcome = { ok: false, mode, packaged: app.packaged, socketBytes, error: error.message };
   } finally {

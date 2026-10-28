@@ -3,14 +3,16 @@
 // icon, the ASAR file list against the builder allowlist, staged engine/runtime files
 // (package-integrity.cjs),
 // notices, the synthetic seed, forbidden content and the ad-hoc code signature. Writes a
-// JSON report (no private data exists in the package to report).
-//   node desktop/tools/inspect-mediawell-package.cjs /absolute/path/MediaWell.app
+// JSON report (no private data exists in the package to report). The packaged bundled
+// base is also verified in full by the app's own RuntimeEnvironments.bundledBase.
+//   node desktop/tools/inspect-mediawell-package.cjs /absolute/path/MediaWell.app [--out .build/…/report.json]
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const asar = require('@electron/asar');
 const { compareResources } = require('./package-integrity.cjs');
+const { RuntimeEnvironments } = require('../mediawell-runtime-environments.cjs');
 
 const ROOT = path.resolve(__dirname, '../..');
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -83,12 +85,17 @@ async function inspect(bundle) {
   // outside the ad-hoc signature the builder re-applies; runtime files also against the
   // runtime manifest's recorded hashes.
   const manifest = JSON.parse(await fs.readFile(path.join(ROOT, 'desktop/resources/runtime/manifest-runtime.json'), 'utf8'));
+  const baseManifest = JSON.parse(await fs.readFile(path.join(ROOT, 'desktop/resources/runtime/base-engine/manifest-base-engine.json'), 'utf8'));
   for (const part of ['engine', 'runtime']) {
     const filter = config.extraResources.find(item => item.to === part).filter;
-    const result = await compareResources({ packaged: path.join(resources, part), staged: path.join(ROOT, 'desktop/resources', part), patterns: filter, manifest: part === 'runtime' ? manifest.files : null });
-    check(`staged-${part}`, result.ok, { compared: result.compared, machoEqualOutsideSignature: result.resigned,
+    const result = await compareResources({ packaged: path.join(resources, part), staged: path.join(ROOT, 'desktop/resources', part), patterns: filter, manifest: part === 'runtime' ? manifest.files : null,
+      native: part === 'runtime' ? { prefix: 'base-engine/', files: baseManifest.files } : null });
+    check(`staged-${part}`, result.ok, { compared: result.compared, machoEqualOutsideSignature: result.resigned, baseNativeMatchingRecordedIdentity: result.nativeVerified,
       missing: result.missing.slice(0, 10), extra: result.extra.slice(0, 10), differing: result.differing.slice(0, 10), manifestMismatch: result.manifestMismatch.slice(0, 10) });
   }
+  // The app's own startup check of the packaged basic engine, every file read in full.
+  const base = await new RuntimeEnvironments({ resources, support: path.join(ROOT, '.build/inspect-no-support') }).bundledBase({ full: true });
+  check('bundled-base', base && base.problem === null, { problem: base ? base.problem : 'missing', nativeRecords: Object.values(baseManifest.files).filter(f => f.native).length });
   const release = JSON.parse(await fs.readFile(path.join(resources, 'engine/release-mediawell.json'), 'utf8'));
   check('engine-release', release.product === 'MediaWell' && release.version === pkg.version && release.contains_private_data === false, release);
   const packagedManifest = JSON.parse(await fs.readFile(path.join(resources, 'runtime/manifest-runtime.json'), 'utf8'));
@@ -121,10 +128,12 @@ async function inspect(bundle) {
 }
 
 (async () => {
-  const bundle = process.argv[2];
+  const [bundle, flag, target] = process.argv.slice(2);
   if (!bundle || !path.isAbsolute(bundle) || !bundle.endsWith('.app')) throw new Error('Give the absolute path of MediaWell.app.');
+  if (flag !== undefined && (flag !== '--out' || !target)) throw new Error('Usage: inspect-mediawell-package.cjs <MediaWell.app> [--out <report.json under .build>]');
+  const out = target ? path.resolve(target) : path.join(ROOT, '.build/preview-delivery/logs', 'inspect-package.json');
+  if (!out.startsWith(path.join(ROOT, '.build') + path.sep)) throw new Error('Reports are written under the repository .build folder.');
   const report = await inspect(bundle);
-  const out = path.join(ROOT, '.build/preview-delivery/logs', 'inspect-package.json');
   await fs.mkdir(path.dirname(out), { recursive: true });
   await fs.writeFile(out, JSON.stringify(report, null, 2) + '\n');
   process.stdout.write(JSON.stringify({ ok: !report.failed, checks: Object.fromEntries(Object.entries(report.checks).map(([k, v]) => [k, v.ok])), report: path.relative(ROOT, out) }) + '\n');

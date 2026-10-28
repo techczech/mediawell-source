@@ -11,6 +11,13 @@ offline, hash-locked and binary-only. No resolver, index query, source build, mo
 download or existing environment is used. A wheel download (with --allow-download) is
 limited to the locked files.pythonhosted.org URL and its exact locked length.
 
+Packaging re-signs nested native libraries, so each native file's manifest entry also
+records a signature-independent content identity (`native`), computed from these staged
+bytes by desktop/tools/record-mediawell-native-identity.cjs with the app's own
+implementation. Node.js is required for that step (--node, MEDIAWELL_NODE or PATH). A
+native file outside the supported layout stops staging; its raw hash alone would not
+survive packaging.
+
 `--assemble-dev-resources DIR` builds a complete disposable resources tree for local
 proof runs (bundled tools copied read-only from desktop/resources/runtime, the engine
 staged from current source). It refuses any target outside the repository's .build.
@@ -30,6 +37,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
+NATIVE_TOOL = ROOT / 'desktop/tools/record-mediawell-native-identity.cjs'
 MANIFEST = ROOT / 'desktop-runtime/manifest-mediawell-runtime-groups.json'
 FORMAT = 'mediawell-base-engine/1'
 ENGINE_CONTRACT = 'archive-search/1'
@@ -116,6 +124,29 @@ def tree_files(root):
     return files
 
 
+def node_binary(node=None):
+    found = node or os.environ.get('MEDIAWELL_NODE') or shutil.which('node')
+    if not found:
+        raise ValueError('Node.js is required to record native identities; give --node')
+    return found
+
+
+def record_native(root, files, node):
+    """Adds each native file's identity to its entry, from the app's own implementation."""
+    out = subprocess.run([node_binary(node), str(NATIVE_TOOL), str(root)], input=json.dumps(sorted(files)),
+                         env={'PATH': '/usr/bin:/bin', 'LANG': 'C'}, cwd=ROOT, capture_output=True, text=True, timeout=300)
+    if out.returncode:
+        raise ValueError('Native identity recording failed: ' + out.stderr.strip()[:300])
+    found = json.loads(out.stdout)
+    for rel, item in found.items():
+        if rel not in files or item.get('sha256') != files[rel]['sha256'] or item.get('bytes') != files[rel]['bytes']:
+            raise ValueError('Native identity was computed from other bytes: ' + rel)
+        if 'native' not in item:
+            raise ValueError(f"Unsupported native file layout ({item.get('unsupported')}): {rel}")
+        files[rel]['native'] = item['native']
+    return len(found)
+
+
 def isolated_env(work, python_bin):
     env = {'PATH': f'{python_bin}:/usr/bin:/bin', 'HOME': str(work / 'home'), 'TMPDIR': str(work / 'tmp'),
            'XDG_CACHE_HOME': str(work / 'cache'), 'UV_CACHE_DIR': str(work / 'uv-cache'), 'UV_NO_CONFIG': '1',
@@ -126,7 +157,7 @@ def isolated_env(work, python_bin):
     return env
 
 
-def stage(output, cache, python, uv, allow_download=False, log=None, python_identity=None):
+def stage(output, cache, python, uv, allow_download=False, log=None, python_identity=None, node=None):
     """Build `output` (…/runtime/base-engine) atomically; returns the receipt."""
     output, cache, python, uv = (Path(p).absolute() for p in (output, cache, python, uv))
     if output.is_symlink() or output.exists() and not (output / 'manifest-base-engine.json').is_file():
@@ -188,6 +219,7 @@ def stage(output, cache, python, uv, allow_download=False, log=None, python_iden
                 data = (building / rel).read_bytes()
                 if str(work).encode() in data or str(cache).encode() in data or str(ROOT).encode() in data:
                     raise ValueError('Build path recorded in staged file: ' + rel)
+            native_files = record_native(building, files, node)
             receipt = {'format': FORMAT, 'target': manifest['target'], 'lock_sha256': manifest['lock_sha256'],
                        'engine_contract': ENGINE_CONTRACT, 'groups': ['base'],
                        'python': python_identity,
@@ -207,10 +239,10 @@ def stage(output, cache, python, uv, allow_download=False, log=None, python_iden
         finally:
             if building.exists():
                 shutil.rmtree(building)
-    return receipt | {'downloaded_bytes': record['downloaded_bytes'], 'reused_archive_bytes': record['reused_archive_bytes']}
+    return receipt | {'downloaded_bytes': record['downloaded_bytes'], 'reused_archive_bytes': record['reused_archive_bytes'], 'native_files': native_files}
 
 
-def assemble_dev_resources(target, cache, allow_download, log):
+def assemble_dev_resources(target, cache, allow_download, log, node=None):
     """A disposable complete resources tree under .build for proof runs only."""
     target = Path(target).absolute()
     if not target.is_relative_to(ROOT / '.build') or target.is_symlink():
@@ -237,7 +269,7 @@ def assemble_dev_resources(target, cache, allow_download, log):
     shutil.copy2(ROOT / 'desktop-runtime/requirements-desktop.txt', engine / 'requirements-desktop.txt')
     models = json.loads((ROOT / 'docs/design/2026-10-26-mediawell-runtime-setup/spec-mediawell-runtime-groups.json').read_text())['models']
     (engine / 'runtime-catalogue-mediawell.json').write_text(json.dumps({'manifest': json.loads(MANIFEST.read_text()), 'models': models}, indent=1) + '\n')
-    receipt = stage(runtime / 'base-engine', cache, runtime / 'python/bin/python3', runtime / 'bin/uv', allow_download, log)
+    receipt = stage(runtime / 'base-engine', cache, runtime / 'python/bin/python3', runtime / 'bin/uv', allow_download, log, node=node)
     return receipt
 
 
@@ -250,12 +282,13 @@ if __name__ == '__main__':
     parser.add_argument('--allow-download', action='store_true')
     parser.add_argument('--assemble-dev-resources', metavar='DIR')
     parser.add_argument('--log')
+    parser.add_argument('--node', help='Node.js for native identities (default: MEDIAWELL_NODE, then PATH)')
     args = parser.parse_args()
     with open(args.log, 'w') if args.log else open(os.devnull, 'w') as log:
         if args.assemble_dev_resources:
-            result = assemble_dev_resources(args.assemble_dev_resources, args.cache, args.allow_download, log)
+            result = assemble_dev_resources(args.assemble_dev_resources, args.cache, args.allow_download, log, args.node)
         else:
             if not (args.output and args.python and args.uv):
                 parser.error('--output, --python and --uv are required')
-            result = stage(args.output, args.cache, args.python, args.uv, args.allow_download, log)
+            result = stage(args.output, args.cache, args.python, args.uv, args.allow_download, log, node=args.node)
     print(json.dumps({k: v for k, v in result.items() if k not in ('files', 'artifacts')}, indent=1, sort_keys=True))

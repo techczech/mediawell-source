@@ -43,7 +43,7 @@ else:
 // network and allows loopback. A failed control fails the run; there is no unsandboxed fallback.
 async function denyNetwork(runtime) {
   const { spawn, execFile } = require('node:child_process');
-  const out = await new Promise((resolve, reject) => execFile('/usr/bin/sandbox-exec', ['-p', NETWORK_PROFILE, runtime.python, '-I', '-c', NETWORK_PROBE], { timeout: 30_000, env: { PATH: '/usr/bin:/bin' } }, (error, stdout, stderr) => (error ? reject(new Error(`The offline control failed: ${String(stderr || error.message).slice(0, 200)}`)) : resolve(stdout))));
+  const out = await new Promise((resolve, reject) => execFile('/usr/bin/sandbox-exec', ['-p', NETWORK_PROFILE, runtime.python, '-I', '-B', '-X', 'pycache_prefix=/dev/null', '-c', NETWORK_PROBE], { timeout: 30_000, env: { PATH: '/usr/bin:/bin' } }, (error, stdout, stderr) => (error ? reject(new Error(`The offline control failed: ${String(stderr || error.message).slice(0, 200)}`)) : resolve(stdout))));
   assert.match(out, /denied \d+/);
   assert.match(out, /dns-denied/);
   runtime.spawnProcess = (executable, args, options) => spawn('/usr/bin/sandbox-exec', ['-p', NETWORK_PROFILE, executable, ...args], options);
