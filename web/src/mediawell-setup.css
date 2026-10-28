@@ -1,0 +1,78 @@
+/* Processing setup: a temporary panel beside the Library. Uses the app's own colour variables. */
+.mw-workspace.mw-setup-open>.mw-evidence { display:none }
+.mw-setup {
+  width:min(430px,38%);
+  min-width:320px;
+  flex:none;
+  display:flex;
+  flex-direction:column;
+  min-height:0;
+  background:var(--soft);
+  border-left:1px solid var(--line)
+}
+.mw-setup-head {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  gap:8px;
+  padding:10px 14px;
+  background:var(--surface);
+  border-bottom:1px solid var(--line)
+}
+.mw-setup-head h2 { display:flex; align-items:center; gap:7px; font-size:14px; margin:0 }
+.mw-setup-head h2:focus-visible { outline:2px solid var(--green); outline-offset:3px }
+.mw-setup-body { flex:1; min-height:0; overflow:auto; padding:12px 14px 24px; display:flex; flex-direction:column; gap:14px; overscroll-behavior:contain }
+.mw-setup h3 { font-size:13px; margin:0 0 3px }
+.mw-setup h4 { display:flex; align-items:center; gap:6px; font-size:12px; margin:0 0 5px }
+.mw-setup p { margin:0; line-height:1.5; overflow-wrap:anywhere }
+.mw-setup small { font-size:11px; color:var(--muted) }
+.mw-setup section,.mw-setup article { display:flex; flex-direction:column; gap:7px }
+.mw-setup-choose fieldset,.mw-setup-ack { border:0; margin:0; padding:0; min-width:0; display:flex; flex-direction:column; gap:7px }
+.mw-setup-ack { border:1px solid var(--line); border-radius:6px; padding:9px; background:var(--surface) }
+.mw-setup-ack legend { font-weight:650; font-size:12px; padding:0 3px }
+.mw-setup label { display:flex; gap:9px; align-items:flex-start; padding:8px 9px; border:1px solid var(--line); border-radius:6px; background:var(--surface); line-height:1.45 }
+.mw-setup label:has(input:checked) { border-color:var(--green); background:var(--selected) }
+.mw-setup label input { margin-top:3px; flex:none }
+.mw-setup label>span { display:flex; flex-direction:column; gap:2px; min-width:0 }
+.mw-setup-block { display:block; font-size:11px; color:var(--muted); line-height:1.5 }
+.mw-setup-actions { display:flex; flex-wrap:wrap; gap:7px }
+.mw-app .mw-setup button.mw-setup-primary { background:var(--green); color:#fff; border-color:var(--green) }
+:root[data-theme=dark] .mw-app .mw-setup button.mw-setup-primary { color:#10232d }
+.mw-app .mw-setup button:disabled { opacity:.55 }
+.mw-setup-roles,.mw-setup-packages { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:6px }
+.mw-setup-roles li,.mw-setup-packages li { display:flex; flex-direction:column; gap:2px; padding:7px 9px; border:1px solid var(--line); border-radius:6px; background:var(--surface) }
+.mw-setup-packages li p { color:var(--muted); font-size:11px }
+.mw-setup-figures { margin:0; display:flex; flex-direction:column; border:1px solid var(--line); border-radius:6px; background:var(--surface) }
+.mw-setup-figures>div { display:flex; justify-content:space-between; gap:12px; padding:6px 9px; border-bottom:1px solid var(--line) }
+.mw-setup-figures>div:last-child { border-bottom:0 }
+.mw-setup-figures dt { color:var(--muted); font-size:11px; flex:0 0 42% }
+.mw-setup-figures dd { margin:0; text-align:right; font-size:12px; font-variant-numeric:tabular-nums; overflow-wrap:anywhere }
+.mw-setup-figures dd small { display:inline }
+.mw-setup-details>summary { cursor:pointer; font-size:11px; color:var(--green) }
+.mw-setup-details[open]>summary { margin-bottom:5px }
+.mw-setup-blocked { border:1px solid #d4a889; background:#fbefe7; color:#6e3a1f; border-radius:6px; padding:10px }
+:root[data-theme=dark] .mw-setup-blocked { background:#3a2a22; color:#f0cbb4; border-color:#7a5238 }
+.mw-setup-blocked small { color:inherit }
+.mw-setup-notice { padding:8px 10px; border-radius:6px; border:1px solid var(--line); background:var(--surface) }
+.mw-setup-notice-error { border-color:#d4a889; background:#fbefe7; color:#6e3a1f }
+:root[data-theme=dark] .mw-setup-notice-error { background:#3a2a22; color:#f0cbb4; border-color:#7a5238 }
+.mw-setup-result,.mw-setup-ok { display:flex; align-items:center; gap:7px; padding:9px 10px; border:1px solid var(--green); border-radius:6px; background:var(--selected); flex-direction:row }
+.mw-setup-ok,.mw-setup-warn { flex-direction:column; align-items:flex-start }
+.mw-setup-warn { border:1px solid #d4a889; border-radius:6px; padding:9px 10px; background:#fbefe7; color:#6e3a1f }
+:root[data-theme=dark] .mw-setup-warn { background:#3a2a22; color:#f0cbb4 }
+.mw-setup-job { border:1px solid var(--line); border-radius:6px; padding:10px; background:var(--surface) }
+.mw-setup-job header { display:flex; justify-content:space-between; align-items:center; gap:8px }
+.mw-setup-job header h4 { margin:0 }
+.mw-setup-pill { display:inline-flex; align-items:center; gap:5px; font-size:10px; padding:2px 8px; border:1px solid var(--line); border-radius:12px; background:var(--soft); color:var(--muted); white-space:nowrap }
+.mw-setup-job-verified .mw-setup-pill,.mw-setup-job-downloading .mw-setup-pill { color:var(--green); border-color:var(--green) }
+.mw-setup-job progress { width:100%; height:6px; accent-color:var(--green) }
+.mw-setup-reason { display:flex; gap:6px; align-items:flex-start; color:#6e3a1f }
+:root[data-theme=dark] .mw-setup-reason { color:#f0cbb4 }
+.mw-setup-reason svg { flex:none; margin-top:2px }
+.mw-setup-confirm { display:flex; flex-wrap:wrap; gap:7px; padding:8px; border:1px dashed var(--line); border-radius:6px }
+.mw-setup-confirm p { flex-basis:100% }
+.mw-setup-models { border-top:1px solid var(--line); padding-top:12px }
+.mw-setup code { font-size:11px; overflow-wrap:anywhere }
+.mw-title-actions>button[aria-expanded=true] { background:var(--selected) }
+@media(max-width:1150px) { .mw-setup { width:min(380px,42%); min-width:290px } }
+@media(prefers-reduced-motion:reduce) { .mw-setup .spin { animation:none } }

@@ -49,7 +49,6 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
       if (connectionFailed.current) { connectionFailed.current = false; setError(''); retry.current = null; }
       if (!initialised.current) {
         initialised.current = true; syncSettings(next.settings);
-        if (next.processing_ready === false || next.processing_ready === undefined && next.settings.inference_mode === 'local' && next.models.some(model => model.status !== 'ready')) setPanel('models');
       }
     } catch {
       if (alive.current && request === revision.current) {

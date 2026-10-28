@@ -102,7 +102,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     event.returnValue = false;
     if (!host.isSettingsWindowSender(event) || args.length !== 1 || typeof args[0] !== 'string' || args[0].length > 20) return;
     const id = registry.commandForChord(registry.bindingsOf(store.view().keys), args[0]);
-    if (!['settings', 'cheat', 'export-settings', 'import-settings', 'palette'].includes(id)) return;
+    if (!['settings', 'cheat', 'export-settings', 'import-settings', 'palette', 'desktop-processing-setup'].includes(id)) return;
     event.returnValue = true;
     sendCommand(id);
   };

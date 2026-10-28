@@ -27,6 +27,7 @@ const definitions = [
   ['copy', 'Copy source reference', 'Sources', ''],
   ['refresh', 'Refresh archive coverage', 'Sources', ''],
   ['desktop-archive', 'Manage archive and processing queue', 'Sources', ''],
+  ['desktop-processing-setup', 'Processing setup', 'Models', ''],
   ['desktop-models', 'Manage models on this Mac', 'Models', ''],
   ['desktop-inference', 'Configure local or remote inference', 'Models', ''],
   ['desktop-import-confirm', 'Add reviewed media to library', 'Sources', ''],

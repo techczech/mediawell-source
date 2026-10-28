@@ -1,4 +1,4 @@
-import { Film,HelpCircle,Images,LayoutList,Library,ListChecks,MessageSquare,Plus,Radio,Search,Settings2,X } from 'lucide-react';
+import { Film,HelpCircle,Images,LayoutList,Library,ListChecks,MessageSquare,Plus,Radio,Search,Settings2,Wrench,X } from 'lucide-react';
 import { registry } from '../../shared/mediawell-shell.mjs';
 import { DesktopPanel } from './archive-desktop';
 import { CommandPanel } from './session-commands';
@@ -7,6 +7,7 @@ import { stamp,type MediaKind } from './session-types';
 import { useMediaWell,type MediaWellController } from './mediawell-controller';
 import { EvidenceList,MediaIcon,SourceInspection } from './mediawell-evidence';
 import { TeachingPage,useTeaching } from './mediawell-onboarding';
+import { SetupPanel } from './mediawell-setup-panel';
 import './mediawell-views.css';
 import logo from './assets/mediawell-logo';
 function LibraryTable({ app }: {
@@ -109,6 +110,17 @@ function LibraryTable({ app }: {
     </div>}
   </section>;
 }
+/** Why a prepared runtime cannot be switched to right now; the backend still decides. */
+function setupWorkBlock(app: MediaWellController) {
+  const job=app.desktop.state?.job.state;
+  if(app.busy)
+    return 'Wait for the current search or answer to finish, then switch.';
+  if(job&&['importing','processing','pausing'].includes(job))
+    return 'Pause or finish processing first, then switch.';
+  if(app.desktop.state?.models.some(model => model.status==='downloading'))
+    return 'Wait for the model download to finish, then switch.';
+  return null;
+}
 function OperationalState({ app }: {
   app: MediaWellController;
 }) {
@@ -140,6 +152,7 @@ function OperationalState({ app }: {
     </p>):<p>
       {state? 'Review saved destinations in Settings.':'Checking saved routes…'}
     </p>}
+    <button onClick={() => app.setup.openPanel()}>Processing setup</button>
     <button onClick={() => execute('desktop-models')}>Prepare models</button>
     <button onClick={() => execute('desktop-inference')}>Role Settings</button>
   </section>;
@@ -233,6 +246,12 @@ export default function MediaWellApp() {
           <HelpCircle size={14} />
           {teaching.state.example==='open'? 'Remove example':'Get started'}
         </button>}
+        <button
+          data-setup-trigger
+          aria-expanded={app.setup.open}
+          onClick={() => app.setup.openPanel()}>
+          <Wrench size={14} />Processing{app.setup.running? ' · preparing':''}
+        </button>
         <button onClick={() => app.setPanel('commands')}>
           <Search size={14} />Commands <kbd>
             {bindings.palette||'Unassigned'}
@@ -245,7 +264,7 @@ export default function MediaWellApp() {
     </header>
     {page? <TeachingPage app={app} teaching={teaching} />:<>
 
-      <div className="mw-workspace">
+      <div className={`mw-workspace${app.setup.open? ' mw-setup-open':''}`}>
 
         <aside className="mw-rail">
           <h2>Workspace</h2>
@@ -347,6 +366,12 @@ export default function MediaWellApp() {
             </>}
           </div>
         </main>
+        <SetupPanel
+          setup={app.setup}
+          desktopState={app.desktop.state}
+          openSettings={section => void app.desktop.bridge?.openSettings?.(section)}
+          openModels={() => app.desktop.execute('desktop-models')}
+          workBlock={setupWorkBlock(app)} />
         {app.inspector&&<aside className="source-panel mw-evidence">
           <h2 className="mw-panel-heading">
             {app.view==='media'? app.selected?.media_kind==='image'? 'Image evidence':'Transcript and evidence':'Evidence'}

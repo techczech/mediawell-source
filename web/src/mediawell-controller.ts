@@ -3,6 +3,7 @@ import { api,type Command,type Coverage,type MediaKind,type Passage,type Recordi
 import { useArchiveDesktop } from './archive-desktop';
 import { usePreferences } from './session-commands';
 import { useResearch,type ResearchOperation } from './mediawell-research';
+import { useRuntimeSetup } from './mediawell-setup';
 export type LibraryView='library'|'research'|'media';
 export function useMediaWell() {
   const preferences=usePreferences();
@@ -62,6 +63,8 @@ export function useMediaWell() {
     }
   }
   const desktop=useArchiveDesktop(setPanel,refresh,busy);
+  // After the engine switches, reload the library and the engine's own status once.
+  const setup=useRuntimeSetup(() => { void refresh(); desktop.execute('desktop-refresh'); });
   useEffect(() => {
     alive.current=true;
     void refresh();
@@ -178,6 +181,7 @@ export function useMediaWell() {
     { id: 'help',label: 'Show keyboard shortcuts',shortcut: '',run: () => setPanel('help') },
     { id: 'context',label: 'Show source actions',shortcut: '',run: () => setPanel('context') },
     { id: 'settings',label: 'Open settings',shortcut: '',run: () => void desktop.bridge?.openSettings?.() },
+    { id: 'desktop-processing-setup',label: 'Processing setup',shortcut: '',run: () => { setPanel(current => current==='get-started'? null:current); setup.openPanel(); } },
     { id: 'search',label: 'Search all recordings',shortcut: '',run: () => { setPanel(null); requestAnimationFrame(() => queryInput.current?.focus()); } },
     { id: 'library',label: 'Find a recording',shortcut: '',run: () => { setPanel(null); setView('library'); requestAnimationFrame(() => libraryInput.current?.focus()); } },
     ...(['library','research','media'] as const).map(value => ({ id: `view-${value}`,label: `Show ${value} view`,shortcut: '',run: () => switchView(value) })),
@@ -212,7 +216,7 @@ export function useMediaWell() {
     preferences,view,switchView,panel,setPanel,heading,status,recordings,visible,loading,error,setError,
     query,setQuery,queryInput,filter,setFilter,libraryInput,mediaKind,setMediaKind,mode,setMode,scope,setScope,sort,setSort,
     results,passages,selected,source,sourceId,playbackTime,setPlaybackTime,sourceLoading,selectSource,choose,coverage,searchLabel,searchSnapshot,search,busy,
-    summarySelection,toggleSummary,instructions,setInstructions,startResearch,inspector,player,desktop,research,commands,refresh
+    summarySelection,toggleSummary,instructions,setInstructions,startResearch,inspector,player,desktop,research,setup,commands,refresh
   };
 }
 export type MediaWellController=ReturnType<typeof useMediaWell>;
