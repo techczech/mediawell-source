@@ -111,7 +111,7 @@ async function runKeyboardTests() {
     assert(dialog()?.textContent?.includes('Keyboard shortcuts'), 'Help does not work while typing');
     return ['Unbridged web demo has no desktop UI or API calls', 'Settings and keyboard help work with zero recordings'];
   }
-  assert(dialog()?.textContent?.includes('Prepare this Mac'), 'Missing first-run model onboarding');
+  assert(!dialog(), 'First-run package or model setup must not block the Library');
   await key('f', { metaKey: true, shiftKey: true });
   assert(!dialog() && document.activeElement?.getAttribute('aria-label') === 'Search question', 'Desktop dialog trapped the global search command');
   await paletteCommand('Manage models on this Mac');

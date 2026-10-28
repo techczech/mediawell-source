@@ -6,16 +6,18 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const root = path.resolve(__dirname, '../..');
 async function main() {
-  await fs.mkdir(path.join(root, '.build/mediawell-native-onboarding'), { recursive: true });
+  const evidence = path.resolve(process.env.MEDIAWELL_TEACHING_EVIDENCE || path.join(root, '.build/mediawell-native-onboarding'));
+  if (!evidence.startsWith(path.join(root, '.build') + path.sep)) throw new Error('Evidence must stay inside project .build.');
+  await fs.mkdir(evidence, { recursive: true });
   await fs.access(path.join(root, 'web/dist/index.html'));
   await fs.access(path.join(root, '.build/engine-tests/bin/python'));
   const scratch = await fs.mkdtemp(path.join(root, '.build/n-'));
   let child;
   try {
-    child = spawn(require('electron'), [path.join(root, 'desktop/tests/mediawell-teaching.electron.cjs')], { cwd: root, env: { ...process.env, ELECTRON_RUN_AS_NODE: '', MEDIAWELL_TEACHING_TEST_ROOT: scratch, MEDIAWELL_NODE: process.execPath }, stdio: ['ignore', 'pipe', 'pipe'] });
+    child = spawn(require('electron'), [path.join(root, 'desktop/tests/mediawell-teaching.electron.cjs')], { cwd: root, env: { ...process.env, ELECTRON_RUN_AS_NODE: '', MEDIAWELL_TEACHING_TEST_ROOT: scratch, MEDIAWELL_NODE: process.execPath, MEDIAWELL_TEACHING_EVIDENCE: evidence }, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '', errors = '';
     child.stdout.on('data', chunk => { output += chunk; });
-    const progress = require('node:fs').createWriteStream(path.join(root, '.build/mediawell-native-onboarding/teaching-hidden-progress.log'));
+    const progress = require('node:fs').createWriteStream(path.join(evidence, 'teaching-hidden-progress.log'));
     child.stderr.on('data', chunk => { errors += chunk; progress.write(String(chunk).split('\n').filter(line => line.startsWith('TEACHING_STEP')).map(line => line + '\n').join('')); });
     const timeout = setTimeout(() => child.kill('SIGKILL'), 480_000);
     const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve); }).finally(() => clearTimeout(timeout));

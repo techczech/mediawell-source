@@ -17,7 +17,8 @@ const { validateSender, requestHeaders, bootstrapURL, exactOrigin } = require('.
 const { ArchiveRuntime } = require('../archive-runtime.cjs');
 const root = path.resolve(__dirname, '../..');
 const scratch = process.env.MEDIAWELL_TEACHING_TEST_ROOT;
-const evidence = path.join(root, '.build/mediawell-native-onboarding');
+const evidence = path.resolve(process.env.MEDIAWELL_TEACHING_EVIDENCE || path.join(root, '.build/mediawell-native-onboarding'));
+if (!evidence.startsWith(path.join(root, '.build') + path.sep)) throw new Error('Evidence must stay inside project .build.');
 if (!scratch || !scratch.startsWith(path.join(root, '.build/n-'))) throw new Error('Isolated project scratch required.');
 app.setPath('userData', path.join(scratch, 'p'));
 app.setPath('sessionData', path.join(scratch, 'p'));
