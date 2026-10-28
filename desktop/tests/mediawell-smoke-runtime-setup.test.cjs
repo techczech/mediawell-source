@@ -102,7 +102,9 @@ socket.getaddrinfo = dns
       }
       return realExec(executable, injected, options, callback);
     });
-    await assert.rejects(control({ python: bundledPython }), /offline control failed/i);
+    await assert.rejects(control({ python: bundledPython }), ip
+      ? /outside IP was not denied by policy/
+      : /resolver transport was not denied by policy/);
   });
 });
 
