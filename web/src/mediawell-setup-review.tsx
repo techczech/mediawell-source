@@ -43,8 +43,8 @@ function Figures({ plan }: { plan: PlanView }) {
 
 function Packages({ plan }: { plan: PlanView }) {
   if (!plan.packages.count) return null;
-  return <section aria-label="Packages in this plan">
-    <h4>{plan.packages.count} package{plan.packages.count === 1 ? '' : 's'}</h4>
+  return <details className="mw-setup-details" aria-label="Packages in this plan">
+    <summary>{plan.packages.count} package{plan.packages.count === 1 ? '' : 's'}: names, versions and sizes</summary>
     <ul className="mw-setup-packages">
       {plan.packages.components.map(component => <li key={`${component.name}-${component.version}`}>
         <div><strong>{component.name}</strong> <small>{component.version}</small></div>
@@ -52,7 +52,7 @@ function Packages({ plan }: { plan: PlanView }) {
         <small>{formatBytes(component.bytes)} · {exactBytes(component.bytes)} · {componentState(component.state, component.reused)}</small>
       </li>)}
     </ul>
-  </section>;
+  </details>;
 }
 
 function Models({ plan }: { plan: PlanView }) {
@@ -85,7 +85,7 @@ export function SetupReview({ setup, openSettings }: { setup: RuntimeSetup; open
     <RoleRows plan={plan} />
     {kind === 'covered' && <p className="mw-setup-result" role="status"><Check size={15} />The running engine already includes these packages. There is nothing to prepare.</p>}
     {kind === 'nothing' && <p className="mw-setup-result" role="status"><Check size={15} />{allElsewhere ? 'These tasks run on the destinations you chose in Settings, so no local packages are added. ' : ''}They need nothing beyond the basic engine included with MediaWell. There is nothing to prepare.</p>}
-    {kind !== 'covered' && kind !== 'nothing' && <><Packages plan={plan} /><Figures plan={plan} /></>}
+    {kind !== 'covered' && kind !== 'nothing' && <Figures plan={plan} />}
     <Models plan={plan} />
     {blockers.length > 0 && <section className="mw-setup-blocked" role="alert" aria-label="Why this cannot start">
       <h4><AlertTriangle size={15} />Cannot prepare this on this Mac yet</h4>
@@ -111,5 +111,6 @@ export function SetupReview({ setup, openSettings }: { setup: RuntimeSetup; open
     </div>
     {kind === 'start' && !setup.canBegin && <p className="small muted" role="status">{setup.running ? 'Another preparation is running. Pause or finish it first.' : waiting ? `Confirm ${waiting} more item${waiting === 1 ? '' : 's'} above to continue.` : 'Review the plan again.'}</p>}
     {kind === 'start' && <p className="small muted">This prepares packages only. It does not process your media and does not download models.</p>}
+    {kind !== 'covered' && kind !== 'nothing' && <Packages plan={plan} />}
   </section>;
 }

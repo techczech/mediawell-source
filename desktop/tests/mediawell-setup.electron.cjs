@@ -92,6 +92,12 @@ app.whenReady().then(async () => {
   let review = await panel();
   assert(review.includes('Will run on this Mac'), 'review describes the destination before preparation');
   assert(!review.includes('Prepared on this Mac'), 'a pre-download review must not claim the packages are prepared');
+  const packageDisclosure = () => js(`(() => { const p=document.querySelector('[aria-label="Packages in this plan"]'); const button=[...document.querySelectorAll('.mw-setup-review button')].find(b=>b.textContent==='Prepare packages'); return { tag:p?.tagName, open:p?.open, afterActions:!!p&&!!button&&!!(button.compareDocumentPosition(p)&Node.DOCUMENT_POSITION_FOLLOWING), rows:p?.querySelectorAll('li').length }; })()`);
+  assert.deepEqual(await packageDisclosure(), {tag:'DETAILS',open:false,afterActions:true,rows:2}, 'package details start collapsed after the review actions');
+  await js(`document.querySelector('[aria-label="Packages in this plan"] summary').click()`);
+  assert.equal((await packageDisclosure()).open,true,'package names, versions and sizes remain inspectable');
+  await js(`document.querySelector('[aria-label="Packages in this plan"] summary').click()`);
+
   for (const expected of ['Packages to download now', '412.3 MB', '412,345,678 bytes', 'Unknown (at least 700.0 MB is known)', '1.10 GB', '17.18 GB in total', 'Total memory is not a test', 'Models: a separate step', 'About 1.53 GB (catalogue estimate)', 'Licence not recorded in the plan', 'This step does not download model files', 'Nothing has been downloaded'])
     assert(review.includes(expected), 'review shows: ' + expected);
   assert(!/Extra installed space\s*0/.test(review), 'unknown installed size is never zero');
