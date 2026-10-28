@@ -343,3 +343,104 @@ test('S6: a failed admission releases the slot, and activation excludes every ot
   h.runtime.activateEnvironment = original;
   await assert.rejects(h.call({ operation: 'discard', job: progress.job }), { code: 'referenced' }, 'admitted again once the activation settled');
 });
+
+// Residual review 2026-10-28, R2: close() shuts admission at once and resolves only after
+// the admitted step and every launched preparation have settled; nothing is downloaded,
+// installed or started afterwards. Steps are held at a promise barrier, never a timer.
+const held = () => { let enter, release; const entered = new Promise(r => { enter = r; }), gate = new Promise(r => { release = r; }); return { entered, gate, enter, release }; };
+const turns = async n => { for (let i = 0; i < n; i++) await new Promise(r => setImmediate(r)); };
+// Starts close and reports whether it resolved while the held step was still waiting.
+async function closeWhileHeld(h, barrier) {
+  let resolved = false;
+  const closing = h.setup.close().then(() => { resolved = true; });
+  await turns(20);
+  const early = resolved;
+  barrier.release();
+  return { early, closing };
+}
+
+test('R2: close waits for an admitted begin, which then starts nothing; every later step is refused', async t => {
+  for (const variant of ['created during close', 'admission fails during close']) {
+    const h = await harness(t);
+    const plan = await h.call({ operation: 'inspect', roles: ['embedding'] });
+    const request = { operation: 'begin', plan: plan.plan, review: plan.review, acknowledge: plan.acknowledge };
+    const prep = h.setup.preparation, create = prep.create.bind(prep), barrier = held();
+    prep.create = async (...args) => { barrier.enter(); await barrier.gate; if (variant === 'admission fails during close') throw new Error('synthetic failure'); return create(...args); };
+    const begin = h.call(request).then(value => value, error => error);
+    await barrier.entered;
+    const { early, closing } = await closeWhileHeld(h, barrier);
+    assert.equal(early, false, variant + ': close waits for the admitted step');
+    const refused = await begin;
+    await closing;
+    assert.equal(prep.running.size, 0, variant);
+    assert.equal(h.transport.calls.length, 0, variant + ': nothing was downloaded');
+    if (variant === 'created during close') {
+      assert.equal(refused.code, 'closed');
+      const [stage] = await prep.list();
+      assert.equal(stage.state, 'paused', 'kept and resumable, never started');
+      assert.deepEqual((await fs.readdir(prep.folder(stage.id))).sort(), ['owned.json', 'progress.json', 'wheels'], 'nothing was installed');
+    } else assert.match(refused.message, /synthetic failure/);
+    for (const later of [request, { operation: 'inspect', roles: ['embedding'] }, { operation: 'resume', job: 'a'.repeat(32) }, { operation: 'cancel', job: 'a'.repeat(32) }, { operation: 'discard', job: 'a'.repeat(32) }, { operation: 'activate', job: 'a'.repeat(32) }]) {
+      await assert.rejects(h.call(later), { code: 'closed' }, variant + ': ' + later.operation);
+    }
+    assert.ok(Array.isArray((await h.call({ operation: 'state' })).jobs), 'state stays available');
+    await h.setup.close();
+    assert.equal(h.transport.calls.length, 0);
+    assert.equal(h.engines().length, 1, 'no engine was started');
+  }
+});
+
+test('R2: close at the resume boundary or during activation starts no preparation and no second engine', async t => {
+  {
+    const h = await harness(t);
+    const plan = await h.call({ operation: 'inspect', roles: ['embedding'] });
+    const prep = h.setup.preparation, run = prep.run.bind(prep);
+    prep.run = () => Promise.resolve();
+    const { job } = await h.call({ operation: 'begin', plan: plan.plan, review: plan.review, acknowledge: plan.acknowledge });
+    prep.run = run;
+    const record = await prep.load(job);
+    record.state = 'paused';
+    await prep.save(record);
+    const load = prep.load.bind(prep), barrier = held();
+    let armed = true;
+    prep.load = async id => { if (armed) { armed = false; barrier.enter(); await barrier.gate; } return load(id); };
+    const resumed = h.call({ operation: 'resume', job }).then(value => value, error => error);
+    await barrier.entered;
+    const { early, closing } = await closeWhileHeld(h, barrier);
+    assert.equal(early, false);
+    assert.equal((await resumed).code, 'closed');
+    await closing;
+    assert.equal(prep.running.size, 0);
+    assert.equal((await load(job)).state, 'paused', 'still resumable');
+    assert.equal(h.transport.calls.length, 0, 'nothing was downloaded');
+  }
+  for (const moment of ['before the switch', 'during the switch']) {
+    const h = await harness(t);
+    const { job } = await h.prepared();
+    const barrier = held();
+    const environments = h.runtime.environments, staged = environments.staged.bind(environments), activate = h.runtime.activateEnvironment.bind(h.runtime);
+    if (moment === 'before the switch') environments.staged = async (id, options) => { if (options?.full) { barrier.enter(); await barrier.gate; } return staged(id, options); };
+    else h.runtime.activateEnvironment = async (...args) => { barrier.enter(); await barrier.gate; return activate(...args); };
+    const activation = h.call({ operation: 'activate', job }).then(value => value, error => error);
+    await barrier.entered;
+    const { early, closing } = await closeWhileHeld(h, barrier);
+    assert.equal(early, false, moment + ': close waits for the admitted activation');
+    const outcome = await activation;
+    await closing;
+    const engines = h.engines().length;
+    const record = await h.environments.readRecord();
+    if (moment === 'before the switch') {
+      assert.equal(outcome.code, 'closed');
+      assert.equal(engines, 1, 'nothing was switched');
+      assert.equal(record?.pending ?? null, null);
+    } else {
+      assert.equal(outcome.outcome, 'activated', 'a switch already under way completes');
+      assert.equal(engines, 2, 'one engine stopped, exactly one started');
+      assert.equal(record.active.id, job);
+      assert.equal(record.pending, null);
+    }
+    await assert.rejects(h.call({ operation: 'activate', job }), { code: 'closed' });
+    await h.setup.close();
+    assert.equal(h.engines().length, engines, moment + ': no engine started after close');
+  }
+});

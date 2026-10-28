@@ -20,6 +20,15 @@
 // so two calls can never both pass the one-job, free-space or idle checks. A running
 // preparation continues outside the slot; pause is always immediate.
 //
+// close() shuts admission at once (every later call except state and pause is refused
+// 'closed'), then awaits the step already admitted, pauses and awaits every launched
+// preparation, and only then resolves. An admitted step re-checks closure after each
+// asynchronous step and before anything it would start: a begin whose stage was created
+// meanwhile keeps it paused (resumable) and launches nothing; a resume launches nothing;
+// an activation not yet switching clears its intent and switches nothing. An activation
+// already switching is awaited, so close resolves with exactly one engine in a known
+// state. Nothing is downloaded, installed or started after close has resolved.
+//
 // Model files are not part of preparation: each still needs its explicit licence
 // acceptance in Models. Local inference memory stays unqualified; `ready` is never set
 // by a plan, only by the running engine's own readiness.
@@ -58,6 +67,7 @@ export const SETUP_MESSAGES = {
   nothing: 'The selected roles need nothing beyond the basic engine that is already included.',
   covered: 'The running engine already includes these packages.',
   lifecycle: 'Another runtime setup step is still finishing. Try again when it finishes.',
+  closed: 'MediaWell is closing, so this runtime setup step was not started. Open MediaWell again to continue.',
   acknowledge: 'Confirm each listed uncertainty before preparation starts.',
   jobUnknown: 'There is no such runtime preparation.',
   notResumable: 'This preparation cannot be resumed. Cancel it and check again.',
@@ -136,7 +146,9 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
   const events = new EventEmitter();
   const lease = createRuntimeLease({ runtime, teaching, limits });
   const plans = new Map();
-  let lastOutcome = null, activating = false;
+  let lastOutcome = null, activating = false, closed = false;
+  // Refuses once close() has begun: called after every await that precedes a start.
+  const open = () => { if (closed) refuse('closed'); };
   const changed = async () => { try { events.emit('changed', await state()); } catch {} };
   preparation.on('progress', () => { void changed(); });
   runtime.on?.('state', () => { if (!activating) void changed(); });
@@ -241,6 +253,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
   }
 
   function launch(id) {
+    open();
     void preparation.run(id).then(() => changed(), () => changed());
   }
 
@@ -259,11 +272,18 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     if (shown.alreadyActive) refuse('covered');
     const given = [...new Set(acknowledge)].sort();
     if (given.length !== acknowledge.length || given.join() !== shown.acknowledge.join()) refuse('acknowledge');
+    open();
     const artifacts = wheels(fresh.plan).map(c => ({ name: c.name, version: c.version, filename: c.filename, source: c.source, sha256: c.sha256, downloadBytes: c.downloadBytes, groups: c.groups,
       ...(c.verifiedReuse ? { reuse: { path: path.join(fresh.root.path, c.verifiedReuse.relativePath) } } : {}) }));
     const record = await preparation.create({ planId: fresh.plan.id, target: catalog.target, python: pythonId, groups: fresh.plan.groups, artifacts, acknowledged: given });
     record.roles = fresh.local;
     await preparation.save(record);
+    // Shutdown began while the stage was being created: kept and resumable, never started.
+    if (closed) {
+      record.state = 'paused'; record.reason = 'MediaWell closed before this preparation started.';
+      await preparation.save(record).catch(() => {});
+      refuse('closed');
+    }
     plans.delete(plan);
     launch(record.id);
     return publicProgress(record);
@@ -284,9 +304,12 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     const values = settings();
     if ((record.roles || []).some(role => settingsDestination(values, role) !== 'local')) refuse('requirementsChanged');
     if (busy !== id) {
+      open();
       // Queued before returning, so no caller reads the old paused state as the outcome.
+      const before = { state: record.state, reason: record.reason ?? null, code: record.code ?? null };
       record.state = 'queued'; record.reason = null; record.code = null;
       await preparation.save(record);
+      if (closed) { Object.assign(record, before); await preparation.save(record).catch(() => {}); refuse('closed'); }
       launch(id);
     }
     return publicProgress(record);
@@ -330,6 +353,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     const target = await environments.staged(id, { full: true });
     if (target.problem || target.identity !== record.identity) refuse('changed');
     const outcome = await lease.exclusive(async () => {
+      open();
       activating = true;
       try {
         const previous = runtime.selection;
@@ -338,12 +362,13 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
         const startedAt = new Date().toISOString();
         // Intent first: until confirmed, the recorded active environment stays the current one.
         await environments.writeRecord({ ...base, active: reference(previous), previous: base.previous ?? null, pending: { target: reference(target), at: startedAt } });
-        try { await runtime.activateEnvironment(target, { beforeSwitch }); }
+        try { open(); await runtime.activateEnvironment(target, { beforeSwitch }); }
         catch (error) {
+          const reason = error?.code === 'ENGINE_STOP_FAILED' ? 'engine-stop' : error?.code === 'closed' ? 'closing' : 'busy';
           const after = await environments.readRecord().catch(() => null);
-          await environments.writeRecord({ ...(after && !after.damaged ? after : base), pending: null, receipts: [...(after?.receipts || []), { at: new Date().toISOString(), event: 'activation-refused', target: reference(target), reason: error?.code === 'ENGINE_STOP_FAILED' ? 'engine-stop' : 'busy' }] }).catch(() => {});
-          if (error?.code === 'ENGINE_STOP_FAILED') refuse('engineStop');
-          refuse('busy');
+          await environments.writeRecord({ ...(after && !after.damaged ? after : base), pending: null, receipts: [...(after?.receipts || []), { at: new Date().toISOString(), event: 'activation-refused', target: reference(target), reason }] }).catch(() => {});
+          if (reason === 'engine-stop') refuse('engineStop');
+          refuse(reason === 'closing' ? 'closed' : 'busy');
         }
         const running = runtime.selection, ready = runtime.state.status === 'ready';
         if (running?.id === target.id && ready) {
@@ -381,18 +406,37 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
 
   const operations = { state, inspect, recheck, begin, pause, resume, cancel, discard, activate };
   const LIFECYCLE = new Set(['begin', 'resume', 'cancel', 'discard', 'activate']);
-  let admitted = false;
+  let admitted = false, closing = null;
+  const inFlight = new Set();
   async function dispatch(request) {
     const value = validated(request);
+    if (closed && !['state', 'pause'].includes(value.operation)) refuse('closed');
     // Taken synchronously, before this call's first await (see the header).
     const exclusive = LIFECYCLE.has(value.operation);
     if (exclusive && admitted) refuse('lifecycle');
     if (exclusive) admitted = true;
-    try { return await operations[value.operation](value); }
-    catch (error) {
-      if (error instanceof PreparationFailed) throw new RuntimeSetupRefused(error.code, error.message);
-      throw error;
-    } finally { if (exclusive) admitted = false; }
+    const work = (async () => {
+      try { return await operations[value.operation](value); }
+      catch (error) {
+        if (error instanceof PreparationFailed) throw new RuntimeSetupRefused(error.code, error.message);
+        throw error;
+      } finally { if (exclusive) admitted = false; }
+    })();
+    inFlight.add(work);
+    try { return await work; } finally { inFlight.delete(work); }
+  }
+
+  // See the header. Every call returns the same settlement.
+  function close() {
+    closed = true;
+    closing ??= (async () => {
+      const pauseAll = () => { for (const id of preparation.running.keys()) preparation.pause(id); };
+      pauseAll();
+      await Promise.allSettled([...inFlight]);
+      pauseAll();
+      await Promise.allSettled([...preparation.running.values()].map(j => j.promise));
+    })();
+    return closing;
   }
 
   // For the window and CLI: a refusal arrives as a value with its code (and, for
@@ -407,7 +451,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
 
   return {
     dispatch, respond, lease, on: (name, listener) => events.on(name, listener), off: (name, listener) => events.off(name, listener),
-    async close() { for (const id of preparation.running.keys()) preparation.pause(id); await Promise.allSettled([...preparation.running.values()].map(j => j.promise)); },
+    close,
     preparation,
   };
 }

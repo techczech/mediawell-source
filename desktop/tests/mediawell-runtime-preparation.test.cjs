@@ -121,7 +121,8 @@ test('pause and cancel stop a download at once; cancel removes only what prepara
   const blocked = new Promise(resolve => { release = resolve; });
   const s = await setup(t, { transport: all => transportOf(all, { mutate: { [all[1].source]: async (data, { signal }) => ({ length: data.length, body: (async function* () {
     yield data.subarray(0, 8);
-    await new Promise(resolve => { signal.addEventListener('abort', resolve, { once: true }); blocked.then(resolve); });
+    // Also when the pause landed before this wait began (an abort event fires only once).
+    if (!signal.aborted) await new Promise(resolve => { signal.addEventListener('abort', resolve, { once: true }); blocked.then(resolve); });
     yield data.subarray(8);
   })() }) } }) });
   const stage = await s.create();
@@ -428,4 +429,92 @@ test('S2: an unrecorded bytecode cache makes an environment unusable and is neve
   assert.equal((await s.environments.staged(stage.id)).problem, 'bytecode');
   await fs.rm(path.join(environment, 'site-packages/extra.pyc'));
   assert.equal((await s.environments.staged(stage.id, { full: true })).problem, null);
+});
+
+// Residual review 2026-10-28, R1: every write is bound to the recorded stage folder. A stage
+// (or its wheels folder) replaced by a link after its checks is never written through.
+// Swaps are scheduled after load, by wrapping a step, or inside the owned helper itself
+// (its script argument gets the swap immediately before a named statement); the helper's
+// own code is otherwise unchanged. "Outside" files are synthetic, in this test's scratch.
+const fss = require('node:fs');
+const { spawn } = require('node:child_process');
+const swapped = (folder, outside) => { fss.renameSync(folder, folder + '-moved'); fss.symlinkSync(outside, folder); };
+const pythonSwap = (condition, folder, outside) => `if ${condition} and not os.path.lexists(${JSON.stringify(folder + '-moved')}):\n    os.rename(${JSON.stringify(folder)}, ${JSON.stringify(folder + '-moved')}); os.symlink(${JSON.stringify(outside)}, ${JSON.stringify(folder)})`;
+function scheduleInHelper(s, marker, code) {
+  s.preparation.files.spawnProcess = (executable, args, options) => {
+    const i = args.indexOf('-c');
+    if (i >= 0 && args[i + 1].includes(marker)) {
+      const pad = marker.match(/^ */)[0];
+      args = [...args];
+      args[i + 1] = args[i + 1].replace(marker, code.split('\n').map(line => pad + line).join('\n') + '\n' + marker);
+    }
+    return spawn(executable, args, options);
+  };
+}
+const facts = async file => { const stat = await fs.lstat(file, { bigint: true }); return [await digest(file), String(stat.mtimeNs), String(stat.ino)]; };
+const tree = async dir => {
+  const out = [];
+  const walk = async rel => { for (const name of (await fs.readdir(path.join(dir, rel))).sort()) { const child = rel ? `${rel}/${name}` : name; out.push(child); if ((await fs.lstat(path.join(dir, child))).isDirectory()) await walk(child); } };
+  await walk('');
+  return out;
+};
+
+test('R1: a stage replaced after its checks is never written through; an independent record outside keeps its bytes and time', async t => {
+  for (const window of ['after load', 'before the temporary record', 'before the rename']) {
+    const s = await setup(t);
+    const stage = await s.create();
+    const folder = s.preparation.folder(stage.id), outside = path.join(s.dir, 'outside');
+    await fs.mkdir(outside);
+    await fs.writeFile(path.join(outside, 'progress.json'), 'independent synthetic record\n');
+    const before = await facts(path.join(outside, 'progress.json'));
+    if (window === 'after load') {
+      const load = s.preparation.load.bind(s.preparation);
+      let armed = true;
+      s.preparation.load = async id => { const record = await load(id); if (armed) { armed = false; swapped(folder, outside); } return record; };
+    } else scheduleInHelper(s, window === 'before the rename' ? '        try: os.rename(temporary, name' : "        temporary = '.' + name + '.'", pythonSwap("name == 'progress.json'", folder, outside));
+    const result = await s.preparation.cancel(stage.id).then(value => value, error => error);
+    assert.ok(result instanceof PreparationFailed && ['stage-changed', 'not-owned'].includes(result.code), window + ': ' + JSON.stringify(result));
+    assert.ok(fss.lstatSync(folder).isSymbolicLink(), window + ': swapped');
+    assert.deepEqual(await facts(path.join(outside, 'progress.json')), before, window + ': the outside record is unchanged');
+    assert.deepEqual(await fs.readdir(outside), ['progress.json'], window + ': nothing was created outside');
+    // Inside the helper the write had already bound the recorded stage: it landed there.
+    if (window !== 'after load') assert.equal(JSON.parse(await fs.readFile(path.join(folder + '-moved', 'progress.json'))).state, 'cancelled', window);
+  }
+});
+
+test('R1: renaming aside, a partial download, the install tool and an opened removal stay inside the recorded stage', async t => {
+  for (const variant of ['rename aside', 'partial download', 'install tool']) {
+    const s = await setup(t);
+    const stage = await s.create();
+    const folder = s.preparation.folder(stage.id), outside = path.join(s.dir, 'outside');
+    await fs.mkdir(path.join(outside, variant === 'rename aside' ? 'environment' : 'wheels'), { recursive: true });
+    await fs.writeFile(path.join(outside, variant === 'rename aside' ? 'environment/note.txt' : 'wheels/note.txt'), 'independent synthetic note\n');
+    const before = await tree(outside);
+    if (variant === 'rename aside') {
+      await fs.mkdir(path.join(folder, 'environment'));
+      const setAside = s.preparation.setAside.bind(s.preparation);
+      s.preparation.setAside = async record => { swapped(folder, outside); return setAside(record); };
+    } else if (variant === 'partial download') {
+      const fetchVerified = s.preparation.fetchVerified.bind(s.preparation);
+      s.preparation.fetchVerified = async (...args) => { swapped(folder, outside); return fetchVerified(...args); };
+    } else scheduleInHelper(s, '    os.fchdir(stage)', pythonSwap("req['op'] == 'exec'", folder, outside));
+    const result = await s.preparation.run(stage.id);
+    assert.equal(result.state, 'failed', variant);
+    assert.ok(fss.lstatSync(folder).isSymbolicLink(), variant + ': swapped');
+    assert.deepEqual(await tree(outside), before, variant + ': nothing outside was created, renamed or changed');
+    if (variant === 'install tool') assert.ok(fss.existsSync(path.join(folder + '-moved', 'environment/site-packages/mw_fixture_base/__init__.py')), 'the tool wrote inside the recorded stage');
+  }
+  // Removal through an already opened wheels folder: its name is replaced after the helper
+  // entered it. The independent copies behind the new link stay; the owned wheels go.
+  const { s, stage, folder } = await downloaded(t);
+  const outside = path.join(s.dir, 'outside-copies');
+  await fs.mkdir(outside);
+  for (const w of [s.base, s.search]) await fs.writeFile(path.join(outside, w.filename), w.data);
+  const before = await Promise.all([s.base, s.search].map(w => facts(path.join(outside, w.filename))));
+  scheduleInHelper(s, '            st = os.stat(name, dir_fd=fd, follow_symlinks=False)', pythonSwap("head == 'wheels'", path.join(folder, 'wheels'), outside));
+  const result = await s.preparation.cancel(stage.id);
+  assert.equal(result.removed, false);
+  assert.ok(result.retained.includes('wheels'), JSON.stringify(result));
+  assert.deepEqual(await Promise.all([s.base, s.search].map(w => facts(path.join(outside, w.filename)))), before);
+  assert.deepEqual(await fs.readdir(path.join(folder, 'wheels-moved')), [], 'the wheels written here were removed from the folder that was opened');
 });

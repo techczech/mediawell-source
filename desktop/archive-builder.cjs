@@ -18,7 +18,7 @@ module.exports = {
     'desktop/mediawell-content.mjs', 'desktop/mediawell-content-cli.mjs', 'desktop/mediawell-research.cjs',
     'desktop/mediawell-teaching.mjs', 'desktop/mediawell-teaching-files.mjs',
     'desktop/mediawell-migration.mjs', 'desktop/mediawell-migration-files.mjs', 'desktop/mediawell-support.cjs', 'desktop/mediawell-lease.cjs',
-    'desktop/mediawell-runtime-environments.cjs', 'desktop/mediawell-runtime-preparation.cjs', 'desktop/mediawell-runtime-host.cjs',
+    'desktop/mediawell-runtime-environments.cjs', 'desktop/mediawell-runtime-preparation.cjs', 'desktop/mediawell-runtime-owned-files.cjs', 'desktop/mediawell-runtime-host.cjs',
     'desktop/mediawell-runtime-planner.cjs', 'desktop/mediawell-runtime-inventory.cjs', 'desktop/mediawell-runtime-setup.mjs',
     'desktop/dist/settings.html', 'desktop/dist/mediawell-settings-preload.cjs',
     'desktop/dist/mediawell-settings-window.js', 'desktop/dist/mediawell-settings-window.css',

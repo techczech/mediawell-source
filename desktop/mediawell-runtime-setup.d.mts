@@ -98,7 +98,7 @@ export interface SetupState {
   pendingActivation: boolean;
 }
 
-/** A refusal, returned as a value: fixed path-free text; `planChanged` carries the fresh plan to review. */
+/** A refusal, returned as a value: fixed path-free text; `planChanged` carries the fresh plan to review. After the backend's `close()` began, every operation except `state` and `pause` is refused with code `closed`. */
 export interface Refused { refused: { code: string; message: string; plan?: PlanView } }
 export type Result<T> = Promise<T | Refused>;
 
