@@ -33,6 +33,7 @@ app.whenReady().then(async()=>{
  if(test.failAfterHold){test.failAfterHold=false;throw Error('Discarded analysis failed late');}
  return respond({counts:{audio:0,video:0,image:test.mode==='empty'?0:1},logical_bytes:123,staging_bytes:0,available_bytes:9999,unsupported:2,rejected:0,complete:true,can_review:test.mode!=='empty',issues:[],limits:{candidates:10000,zip_bytes:107374182400,member_bytes:34359738368}});
  }
+ if(route==='desktop/import/preview'&&test.mode==='finishing'&&!test.finishingRefused){test.finishingRefused=true;return new Response(JSON.stringify({detail:'Wait for the current job before reviewing an import.'}),{status:409,headers:{'Content-Type':'application/json'}});}
  if(route==='desktop/import/preview'&&test.mode==='duplicates')return respond({confirmation_id:'duplicate',imported:0,duplicate:1,repaired:0,rejected:0,items:[],errors:[]});
  if(route==='desktop/import') {test.added=true;test.token=JSON.parse(options.body).confirmation_id;if(test.mode==='lost')throw Error('Synthetic response lost after acceptance');return respond({version:'test',models:[],settings:{inference_mode:'local'},job:{import_id:JSON.parse(options.body).confirmation_id,state:'importing',completed:0,queued:1},history:[]});}
  if(route==='desktop/state'&&test.mode==='progress'&&test.stage==='offline')throw Error('Synthetic status connection failed');
@@ -117,6 +118,15 @@ app.whenReady().then(async()=>{
   assert.match(await js(`document.querySelector('[role=dialog] .error-message')?.textContent||''`),new RegExp(message),'recovered import outcome warning survives later polls');
   assert.equal(await js(`Array.from(document.querySelectorAll('.desktop-notice')).some(e=>e.textContent.includes('Adding reviewed sources'))`),false);
  }
+ // A terminal report may precede the supervisor's release of its writer slot.
+ await js(`window.importTest.mode='finishing';window.importTest.finishingRefused=false`);
+ await click(choose);await click('[data-import-review]');
+ await wait(`document.querySelector('[role=dialog] .error-message')?.textContent.includes('Wait for the current job')`);
+ assert(await js(`!!document.querySelector('[aria-label="Selection analysis"]')`),'busy review retains selected paths and analysis');
+ await js(`Array.from(document.querySelectorAll('[role=dialog] .error-message button')).find(b=>b.textContent==='Retry action').click()`);
+ await wait(`!!document.querySelector('[data-import-confirm]')`);
+ assert.equal(await js(`!!document.querySelector('.desktop-body > .error-message')`),false,'review retry clears busy refusal');
+ await click('[role=dialog] .import-report button.secondary-button');
  await js(`window.importTest.mode='packages'`);
  await wait(`document.querySelector('[role=dialog]').textContent.includes('local processing packages are missing')`);
  assert.match(await js(`document.querySelector('[role=dialog]').textContent`),/52 recordings awaiting processing/);
