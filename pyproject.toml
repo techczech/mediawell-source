@@ -11,4 +11,8 @@ dependencies = [
 
 [tool.uv]
 exclude-newer = "2026-10-15T00:00:00Z"
+# Security-age exception (2026-10-28): the global freeze predates these fixes. Each cutoff admits only the
+# verified fixed release (OSV GHSA-332p-7hrc-92wf/GHSA-5x8w-8jj5-q52h Pillow 13.0.0; GHSA-6q48-6c7w-9gw2 and
+# PYSEC-2026-4320 certifi 2026.10.19; GHSA-2g95-wg33-c5x2 filelock 4.2.1), not newer releases.
+exclude-newer-package = { pillow = "2026-10-17T00:00:00Z", certifi = "2026-10-21T00:00:00Z", filelock = "2026-10-18T00:00:00Z" }
 

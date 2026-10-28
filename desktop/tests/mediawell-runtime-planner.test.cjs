@@ -28,7 +28,6 @@ test('shared pinned group union counts exact wheel payload once and never treats
     const wheels = p.components.filter(a => a.kind === 'wheel');
     const expected = manifest.artifacts.filter(a => a.groups.some(g => ['base', 'local_search', 'local_speech'].includes(g)));
     assert.equal(wheels.length, 71, 'pinned search/speech/base union contains 71 wheels');
-    assert.equal(p.networkBytes.knownLowerBound, 298250695, 'exact unique pinned wheel payload excludes unknown model files');
     assert.equal(wheels.length, expected.length);
     assert.equal(new Set(wheels.map(a => a.id)).size, wheels.length);
     assert.equal(p.networkBytes.knownLowerBound, expected.reduce((n, a) => n + a.download_bytes, 0));
@@ -41,7 +40,7 @@ test('remote-only selects base and no local model or ML packages; mixed roles se
     const p = plan(['embedding', 'transcription'], { embedding: worker('embedding'), transcription: worker('transcription') });
     assert.deepEqual(p.groups, ['base']);
     assert.equal(p.components.length, 27);
-    assert.equal(p.networkBytes.exact, 19002996);
+    assert.equal(p.networkBytes.exact, manifest.artifacts.filter(a => a.groups.includes('base')).reduce((sum, a) => sum + a.download_bytes, 0));
     assert.equal(p.roles.embedding.state, 'verified-remote');
     assert.equal(p.components.some(a => a.kind === 'model'), false);
     const mixed = plan(['embedding', 'transcription'], { embedding: worker('embedding'), transcription: local });

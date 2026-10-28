@@ -3,7 +3,7 @@
 module.exports = {
   appId: 'uk.org.mediawell.desktop',
   productName: 'MediaWell',
-  electronVersion: '44.7.2',
+  electronVersion: '44.9.1',
   electronDist: 'node_modules/electron/dist',
   asar: true,
   npmRebuild: false,

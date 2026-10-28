@@ -11,10 +11,10 @@
       "version": "0.4.1",
       "integrity": "sha512-QzzOvkN87Am3N0G4a8NVJVqVD/wIfQXZsDT29P2RTLY+c6gHPrfbJDrntP6cERKkjOZgTf5C/0FxO21AKZp8nw=="
     },
-    "app-patterns-settings-electron-0.4.2.tgz": {
+    "app-patterns-settings-electron-0.4.3.tgz": {
       "name": "@app-patterns/settings-electron",
-      "version": "0.4.2",
-      "integrity": "sha512-BeRYC+9o30jpAvTSmyA/2mRWKcnVivQKSxLZd+E1oRBvUxstp5suQNAjnkZhHw7SQ8LolCf4wgvkklxEUxvHUg=="
+      "version": "0.4.3",
+      "integrity": "sha512-4Gm/+RdGzXdmT2BJcAnGuER/yty4Qovag7jbR+dp+IrRMnCXjliFAyzIA0syCmrEJRExSKSEsGkJqixabGU7+A=="
     },
     "app-patterns-settings-react-0.4.2.tgz": {
       "name": "@app-patterns/settings-react",

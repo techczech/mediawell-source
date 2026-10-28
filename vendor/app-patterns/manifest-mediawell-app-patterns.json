@@ -1,5 +1,5 @@
 {
-  "sourceCommit": "83771127cd6c1ff5c741b2057358f7a292e1ce47",
+  "sourceCommit": "dff2798c8a50c6a40f7bf94459cb3ee2713a53d3",
   "packages": {
     "@app-patterns/commands": {
       "version": "0.4.2",
@@ -22,14 +22,14 @@
       "packedAt": "2026-10-21T08:04:12.306Z"
     },
     "@app-patterns/settings-electron": {
-      "version": "0.4.2",
-      "file": "app-patterns-settings-electron-0.4.2.tgz",
-      "integrity": "sha512-BeRYC+9o30jpAvTSmyA/2mRWKcnVivQKSxLZd+E1oRBvUxstp5suQNAjnkZhHw7SQ8LolCf4wgvkklxEUxvHUg==",
-      "contentsDigest": "sha256-9Q7kvh5EaaVgF6MHu3LVmOohhbSEI+Tbo/YjslOXMSg=",
+      "version": "0.4.3",
+      "file": "app-patterns-settings-electron-0.4.3.tgz",
+      "integrity": "sha512-4Gm/+RdGzXdmT2BJcAnGuER/yty4Qovag7jbR+dp+IrRMnCXjliFAyzIA0syCmrEJRExSKSEsGkJqixabGU7+A==",
+      "contentsDigest": "sha256-ZFTaJ6tVb35tOgbRhYj6jTNMb2XaRQgXG0MIr/pNQ5A=",
       "frameworkPeers": {},
-      "commit": "f31633ebaa1f65cc4b38400bc1e5090688430bbf",
+      "commit": "1cae8073ba512d129ed6f424ecf85038add43330",
       "commitDirty": false,
-      "packedAt": "2026-10-23T13:22:03.628Z"
+      "packedAt": "2026-10-28T04:59:25.352Z"
     },
     "@app-patterns/settings-react": {
       "version": "0.4.2",
@@ -97,5 +97,18 @@
       }
     },
     "verification": "All four obsolete 0.3.0 archives matched SHA-512 in the prior receipt and canonical released manifest before pruning; recoverable from parent Git history."
+  },
+  "supersededSinceLastRelease": {
+    "@app-patterns/settings-electron": {
+      "version": "0.4.2",
+      "file": "app-patterns-settings-electron-0.4.2.tgz",
+      "integrity": "sha512-BeRYC+9o30jpAvTSmyA/2mRWKcnVivQKSxLZd+E1oRBvUxstp5suQNAjnkZhHw7SQ8LolCf4wgvkklxEUxvHUg==",
+      "contentsDigest": "sha256-9Q7kvh5EaaVgF6MHu3LVmOohhbSEI+Tbo/YjslOXMSg=",
+      "frameworkPeers": {},
+      "commit": "f31633ebaa1f65cc4b38400bc1e5090688430bbf",
+      "commitDirty": false,
+      "packedAt": "2026-10-23T13:22:03.628Z",
+      "verification": "0.4.2 archive matched its SHA-512 in vendored.json and the canonical released manifest before removal; peer electron \">=30 <43 || 44.7.2\" did not admit the fixed Electron 44.9.1. Recoverable from parent Git history."
+    }
   }
 }

@@ -31,7 +31,10 @@ except ImportError:
 
 ROOT = Path(__file__).resolve().parents[2]
 RUNTIME = ROOT / 'desktop-runtime'
-SCRATCH = ROOT / '.build/runtime-base-qualification'
+# MEDIAWELL_QUALIFICATION_SCRATCH selects another directory beneath .build; the default is unchanged.
+SCRATCH = Path(os.environ.get('MEDIAWELL_QUALIFICATION_SCRATCH') or ROOT / '.build/runtime-base-qualification').resolve()
+if (ROOT / '.build').resolve() not in SCRATCH.parents:
+    raise SystemExit('Qualification scratch must be beneath .build')
 BUNDLED = ROOT / 'desktop/resources/runtime'
 HEAVY = {'torch', 'torchvision', 'transformers', 'sentence-transformers', 'mlx', 'mlx-vlm', 'parakeet-mlx', 'librosa', 'soundfile'}
 TARGET = dict(os_name='posix', sys_platform='darwin', platform_machine='arm64',

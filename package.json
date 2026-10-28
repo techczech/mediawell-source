@@ -18,13 +18,13 @@
     "desktop:icons": "electron desktop/tools/generate-mediawell-icons.cjs"
   },
   "devDependencies": {
-    "electron": "44.7.2",
+    "electron": "44.9.1",
     "electron-builder": "26.17.0"
   },
   "dependencies": {
     "@app-patterns/commands": "file:./vendor/app-patterns/app-patterns-commands-0.4.2.tgz",
     "@app-patterns/settings": "file:./vendor/app-patterns/app-patterns-settings-0.4.1.tgz",
-    "@app-patterns/settings-electron": "file:./vendor/app-patterns/app-patterns-settings-electron-0.4.2.tgz",
+    "@app-patterns/settings-electron": "file:./vendor/app-patterns/app-patterns-settings-electron-0.4.3.tgz",
     "@app-patterns/settings-react": "file:./vendor/app-patterns/app-patterns-settings-react-0.4.2.tgz"
   },
   "bin": {
@@ -33,7 +33,7 @@
   "overrides": {
     "@app-patterns/commands": "file:./vendor/app-patterns/app-patterns-commands-0.4.2.tgz",
     "@app-patterns/settings": "file:./vendor/app-patterns/app-patterns-settings-0.4.1.tgz",
-    "@app-patterns/settings-electron": "file:./vendor/app-patterns/app-patterns-settings-electron-0.4.2.tgz",
+    "@app-patterns/settings-electron": "file:./vendor/app-patterns/app-patterns-settings-electron-0.4.3.tgz",
     "@app-patterns/settings-react": "file:./vendor/app-patterns/app-patterns-settings-react-0.4.2.tgz"
   }
 }
