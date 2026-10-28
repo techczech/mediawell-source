@@ -12,7 +12,8 @@ const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const { ArchiveRuntime } = require('../archive-runtime.cjs');
 const { RuntimeEnvironments } = require('../mediawell-runtime-environments.cjs');
-const { scratch, buildWheel, manifestOf, transportOf, root } = require('./fixtures/runtime-wheels.cjs');
+const fss = require('node:fs');
+const { scratch, buildWheel, manifestOf, transportOf, root, beforeRuntimeWrite, facts } = require('./fixtures/runtime-wheels.cjs');
 const { writeCatalogue } = require('./fixtures/runtime-wheels.cjs');
 
 const bundled = path.join(root, 'desktop/resources/runtime');
@@ -23,7 +24,10 @@ const models = { embedding: { repo: 'fixture/embedding', revision: 'a'.repeat(40
 async function harness(t, { refuse = () => false, engineState = () => ({ job: { state: 'idle' }, models: [] }), settings = { inference_mode: 'local' } } = {}) {
   const dir = await scratch(t, 'rs-');
   const resources = path.join(dir, 'resources'), support = path.join(dir, 'support');
-  for (const name of ['runtime/python/bin/python3', 'runtime/bin/uv', 'runtime/bin/ffmpeg', 'runtime/bin/ffprobe', 'engine/rag_worker/api.py', 'engine/web/dist/index.html']) {
+  // Runtime records are written by the bundled interpreter: the repository's, linked.
+  await fs.mkdir(path.join(resources, 'runtime'), { recursive: true });
+  await fs.symlink(path.dirname(path.dirname(tools.python)), path.join(resources, 'runtime/python'));
+  for (const name of ['runtime/bin/uv', 'runtime/bin/ffmpeg', 'runtime/bin/ffprobe', 'engine/rag_worker/api.py', 'engine/web/dist/index.html']) {
     await fs.mkdir(path.dirname(path.join(resources, name)), { recursive: true });
     await fs.writeFile(path.join(resources, name), '', { mode: 0o700 });
   }
@@ -442,5 +446,51 @@ test('R2: close at the resume boundary or during activation starts no preparatio
     await assert.rejects(h.call({ operation: 'activate', job }), { code: 'closed' });
     await h.setup.close();
     assert.equal(h.engines().length, engines, moment + ': no engine started after close');
+  }
+});
+
+// F1: an activation's intent, confirmation, refusal and failed-start records are written
+// only through the runtime folder MediaWell recorded. Immediately before the named record
+// write, the real runtime folder is moved aside and its name replaced by a link to (or by)
+// an independent folder holding its own active-runtime.json.
+test('F1: activation never writes its record through a replaced runtime folder; the moved stage and engine are kept', async t => {
+  const cases = [
+    ['intent', 1, 'link'], ['intent', 1, 'folder'], ['confirmation', 2, 'link'], ['confirmation', 2, 'folder'],
+    ['refusal', 2, 'link'], ['failed-start recovery', 2, 'link'], ['failed-start recovery', 2, 'folder'],
+  ];
+  for (const [label, n, by] of cases) {
+    let job = null;
+    const failing = label === 'failed-start recovery';
+    const h = await harness(t, { refuse: env => failing && Boolean(job) && String(env.PYTHONPATH).includes(job) });
+    ({ job } = await h.prepared());
+    if (label === 'refusal') h.runtime.activateEnvironment = () => Promise.reject(new Error('The engine is busy.'));
+    const runtimeFolder = path.join(h.support, 'runtime'), moved = runtimeFolder + '-moved', other = path.join(h.dir, 'outside-runtime');
+    await fs.mkdir(other, { mode: 0o700 });
+    await fs.writeFile(path.join(other, 'active-runtime.json'), 'independent activation history\n');
+    const before = await facts(path.join(other, 'active-runtime.json'));
+    const window = beforeRuntimeWrite(h.runtime.environments, n, () => { fss.renameSync(runtimeFolder, moved); by === 'link' ? fss.symlinkSync(other, runtimeFolder) : fss.renameSync(other, runtimeFolder); });
+    let result;
+    try { result = await h.call({ operation: 'activate', job }); } catch (error) { result = { error: error.code || error.message }; } finally { window.restore(); }
+    const name = `${label} (${by})`;
+    t.diagnostic(`${name}: ${JSON.stringify({ result: result.outcome || result.error, engines: h.engines().length, engine: h.runtime.state.status, running: h.runtime.environmentState().kind })}`);
+    assert.ok(window.fired() && fss.existsSync(moved), name + ': the window was reached and the folder replaced');
+    assert.deepEqual(await facts(path.join(by === 'link' ? other : runtimeFolder, 'active-runtime.json')), before, name + ': the independent record keeps its bytes, inode and time');
+    assert.deepEqual(await fs.readdir(by === 'link' ? other : runtimeFolder), ['active-runtime.json'], name + ': nothing else was written there');
+    await assert.doesNotReject(fs.access(path.join(moved, 'environments', job, 'environment.json')), name + ': the moved stage is kept');
+    if (label === 'intent') {
+      assert.ok(result.error, name + ': refused before any switch');
+      assert.equal(h.engines().length, 1, name + ': the original engine still runs');
+      assert.equal(h.runtime.environmentState().kind, 'bundled-base');
+    } else if (label === 'confirmation') {
+      assert.equal(result.outcome, 'activated-unrecorded', name + ': running, and truthfully not recorded');
+      const record = JSON.parse(await fs.readFile(path.join(moved, 'active-runtime.json'), 'utf8'));
+      assert.equal(record.pending.target.id, job, name + ': the intent stays in the owned (moved) folder only');
+    } else if (label === 'refusal') {
+      assert.equal(result.error, 'busy');
+      assert.equal(h.engines().length, 1);
+    } else {
+      assert.notEqual(result.outcome, 'activated', name + ': never reported as activated');
+      assert.notEqual(result.outcome, 'recovered', name + ': the fallback is not started without its record');
+    }
   }
 });

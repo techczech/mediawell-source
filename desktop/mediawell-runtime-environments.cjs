@@ -23,15 +23,26 @@
 // is treated as unusable, kept on disk, and selection continues to the next candidate.
 //
 // Durability: records are written to a new exclusive file, fsynced, renamed over the old
-// one and the folder fsynced. macOS fsync does not force the drive's own cache
-// (F_FULLFSYNC is unavailable to Node), so a power loss can still return the previous
-// record. Nothing here deletes the previous working environment, so that older record
-// always names an environment that still exists.
+// one and the folder fsynced. macOS fsync does not force the drive's own cache (the
+// writer does not use F_FULLFSYNC), so a power loss can still return the previous
+// record. Nothing here deletes the previous working environment, so that older
+// record always names an environment that still exists.
+//
+// Writes under <support>/runtime (the activation record; an earlier full environment's
+// boot file) go only through writeOwnedFile (mediawell-runtime-owned-files.cjs): the
+// bundled interpreter opens support, runtime and any boot folder through descriptors
+// without following links and writes through them. The runtime folder's [device, inode]
+// is recorded the first time this instance sees it (startup selection, a stage check or
+// its first write); a later write refuses unless that same folder is still in place. A
+// write already under way follows that folder object if it is moved; a pathname is never
+// treated as a stable identity. Reads stay path-based behind the ownership checks.
 const fs = require('node:fs/promises');
 const fss = require('node:fs');
 const path = require('node:path');
-const { createHash, randomBytes } = require('node:crypto');
+const { spawn } = require('node:child_process');
+const { createHash } = require('node:crypto');
 const { identity: canonicalIdentity, buildMediaWellRuntimeCatalog } = require('./mediawell-runtime-planner.cjs');
+const { writeOwnedFile, NO_BYTECODE } = require('./mediawell-runtime-owned-files.cjs');
 
 const ENGINE_CONTRACT = 'archive-search/1';
 const ENVIRONMENT_FORMAT = 'mediawell-runtime-environment/1';
@@ -46,9 +57,8 @@ const isBytes = n => Number.isSafeInteger(n) && n >= 0;
 const safeRelative = rel => typeof rel === 'string' && rel.length > 0 && rel.length <= 4096 && !rel.startsWith('/') && !rel.includes('\\') && !rel.includes('\0') && rel.split('/').every(part => part && part !== '.' && part !== '..');
 // Executed-byte names: never read from a cache (prefix) and never accepted unrecorded.
 const BYTECODE = rel => rel.endsWith('.pyc') || rel.split('/').includes('__pycache__');
-// Engine processes (and their supervisor/worker children, which inherit it) look for
-// bytecode caches only under this prefix, where none can exist.
-const NO_BYTECODE = Object.freeze({ PYTHONDONTWRITEBYTECODE: '1', PYTHONPYCACHEPREFIX: '/dev/null' });
+// NO_BYTECODE (defined with the owned-file helper, re-exported here): engine processes
+// look for bytecode caches only under a prefix where none can exist.
 const CATALOGUE = 'engine/runtime-catalogue-mediawell.json';
 
 // Persistent shapes. A record that parses but does not have exactly the expected types is
@@ -151,10 +161,13 @@ async function ownedChain(base, parts, uid = process.getuid()) {
 }
 
 class RuntimeEnvironments {
-  constructor({ resources, support, uid = process.getuid() }) {
+  constructor({ resources, support, uid = process.getuid(), spawnProcess = spawn }) {
     this.resources = path.resolve(resources);
     this.support = path.resolve(support);
     this.uid = uid;
+    this.spawnProcess = spawnProcess;
+    // The runtime folder this instance writes through (see the header); null until seen.
+    this.rootIdent = null;
     this.root = path.join(this.support, 'runtime');
     this.stages = path.join(this.root, 'environments');
     this.recordFile = path.join(this.root, 'active-runtime.json');
@@ -194,6 +207,7 @@ class RuntimeEnvironments {
   // still the current catalogue's closure for its groups.
   async staged(id, { full = false } = {}) {
     if (typeof id !== 'string' || !STAGE_ID.test(id)) return { kind: 'staged', id, problem: 'id' };
+    await this.bindRoot();
     if (!await ownedChain(this.support, ['runtime', 'environments', id], this.uid)) return { kind: 'staged', id, problem: 'ownership' };
     const root = this.stagePath(id);
     let receipt;
@@ -243,18 +257,16 @@ class RuntimeEnvironments {
     if (selection.kind === 'legacy-full') {
       if (selection.direct) return { executable: path.join(selection.environment, 'bin/python3'), prefix: [], env: { ...NO_BYTECODE }, pathEntries: [path.join(selection.environment, 'bin')] };
       const boot = path.join(this.root, 'boot', selection.id);
-      await fs.mkdir(boot, { recursive: true, mode: 0o700 });
-      if (!await ownedChain(this.support, ['runtime', 'boot', selection.id], this.uid)) throw new Error('The runtime boot folder is not private.');
-      const file = path.join(boot, 'sitecustomize.py');
       const text = `# Generated by MediaWell for an earlier runtime.\nimport site\nsite.addsitedir(${JSON.stringify(selection.site)})\n`;
-      const current = await readBounded(file, 64 * 1024).catch(() => null);
-      if (current !== text) await writeAtomic(file, text);
+      // Made (private) when missing; left as it is when it already holds this text.
+      await this.writeOwned(['runtime', 'boot', selection.id], 'sitecustomize.py', text, { same: true });
       return { executable: this.python, prefix: ['-s'], env: { PYTHONPATH: boot, ...NO_BYTECODE }, pathEntries: [] };
     }
     return { executable: this.python, prefix: ['-s'], env: { PYTHONPATH: selection.boot, ...NO_BYTECODE }, pathEntries: [] };
   }
 
   async readRecord() {
+    await this.bindRoot();
     try {
       const record = JSON.parse(await readBounded(this.recordFile, MAX_RECORD));
       if (validRecord(record)) return record;
@@ -262,12 +274,27 @@ class RuntimeEnvironments {
     } catch (error) { return error.code === 'ENOENT' ? null : { damaged: true }; }
   }
 
+  // Intent, confirmation, refusal, recovery and fallback records alike (see the header).
   async writeRecord(record) {
-    await fs.mkdir(this.root, { recursive: true, mode: 0o700 });
-    if (!await ownedChain(this.support, ['runtime'], this.uid)) throw new Error('The runtime folder is not private.');
     const next = { ...record, format: RECORD_FORMAT, revision: (record.revision || 0) + 1, receipts: (record.receipts || []).slice(-MAX_RECEIPTS) };
-    await writeAtomic(this.recordFile, JSON.stringify(next, null, 1) + '\n');
+    await this.writeOwned(['runtime'], 'active-runtime.json', JSON.stringify(next, null, 1) + '\n');
     return next;
+  }
+
+  // Records the runtime folder's identity once, when it is a private folder of this user.
+  async bindRoot() {
+    if (this.rootIdent) return;
+    const stat = await fs.lstat(this.root, { bigint: true }).catch(() => null);
+    if (stat?.isDirectory() && Number(stat.uid) === this.uid && !(Number(stat.mode) & 0o022)) this.rootIdent ??= [String(stat.dev), String(stat.ino)];
+  }
+
+  // A missing runtime (or boot) folder is made; the first write records the runtime folder.
+  async writeOwned(parts, name, text, { same = false } = {}) {
+    let answer;
+    try { answer = await writeOwnedFile({ python: this.python, base: this.support, parts, name, text, expect: this.rootIdent, create: true, same, spawnProcess: this.spawnProcess }); }
+    catch { throw new Error('The runtime folder changed, is not private or could not be checked. Nothing was recorded.'); }
+    this.rootIdent ??= answer.folder;
+    return answer;
   }
 
   // One candidate's verified selection or its problem; a failure while resolving it (a
@@ -363,23 +390,4 @@ function reference(selection) {
   return { kind: 'bundled-base', id: 'bundled-base', identity: selection.identity ?? null };
 }
 
-// New exclusive temporary file, fsync, rename over the target, fsync the folder. Returns
-// the written file's [device, inode].
-async function writeAtomic(filename, text) {
-  const temporary = path.join(path.dirname(filename), `.${path.basename(filename)}.${randomBytes(8).toString('hex')}.tmp`);
-  const handle = await fs.open(temporary, 'wx', 0o600);
-  let ident;
-  try {
-    await handle.writeFile(text);
-    await handle.sync();
-    const stat = await handle.stat({ bigint: true });
-    ident = [String(stat.dev), String(stat.ino)];
-  } finally { await handle.close(); }
-  try { await fs.rename(temporary, filename); }
-  catch (error) { await fs.rm(temporary, { force: true }); throw error; }
-  const folder = await fs.open(path.dirname(filename), 'r');
-  try { await folder.sync(); } catch { /* Not all filesystems sync folders. */ } finally { await folder.close(); }
-  return ident;
-}
-
-module.exports = { RuntimeEnvironments, environmentIdentity, requiredIdentity, pythonIdentity, verifyTree, hashFile, readBounded, writeAtomic, ownedChain, reference, validReceipt, validRecord, validReference, safeRelative, BYTECODE, NO_BYTECODE, ENGINE_CONTRACT, ENVIRONMENT_FORMAT, RECORD_FORMAT, STAGE_ID, sha };
+module.exports = { RuntimeEnvironments, environmentIdentity, requiredIdentity, pythonIdentity, verifyTree, hashFile, readBounded, ownedChain, reference, validReceipt, validRecord, validReference, safeRelative, BYTECODE, NO_BYTECODE, ENGINE_CONTRACT, ENVIRONMENT_FORMAT, RECORD_FORMAT, STAGE_ID, sha };

@@ -101,4 +101,37 @@ function transportOf(wheels, { cache = null, mutate = {} } = {}) {
   return transport;
 }
 
-module.exports = { scratch, buildWheel, manifestOf, transportOf, writeCatalogue, sha, root, realManifest };
+// Runtime-record windows (activation record, legacy boot file). Runs `swap` (synchronous)
+// once, immediately before the n-th such write from now touches the filesystem: the
+// earlier path-based writer's temporary open, or the start of the descriptor writer's
+// helper (RuntimeEnvironments spawns nothing else). With `inside` (Python), the swap runs
+// in the helper instead, after it has opened its folders. `fired()`: the window was hit.
+const AFTER_OPEN = "name, data = req['name'], req['text'].encode()";
+function beforeRuntimeWrite(environments, n, swap, { inside = null } = {}) {
+  const fsp = require('node:fs/promises');
+  const open = fsp.open, spawnProcess = environments.spawnProcess;
+  let count = 0, fired = false;
+  const due = () => ++count === n;
+  fsp.open = async function (name, ...rest) {
+    if (!inside && /\/\.(active-runtime\.json|sitecustomize\.py)\.[a-f0-9]{16}\.tmp$/.test(String(name)) && due()) { fired = true; swap(); }
+    return open.call(this, name, ...rest);
+  };
+  if (spawnProcess) environments.spawnProcess = (executable, args, options) => {
+    if (due()) {
+      fired = true;
+      if (!inside) swap();
+      else if (args.some(arg => arg.includes(AFTER_OPEN))) args = args.map(arg => arg.replace(AFTER_OPEN, inside + '\n' + AFTER_OPEN));
+      else throw new Error('helper window not found');
+    }
+    return spawnProcess(executable, args, options);
+  };
+  return { fired: () => fired, restore: () => { fsp.open = open; if (spawnProcess) environments.spawnProcess = spawnProcess; } };
+}
+
+// What must stay identical for a file MediaWell does not own: bytes, inode and time.
+async function facts(file) {
+  const stat = await fs.lstat(file, { bigint: true });
+  return { bytes: await fs.readFile(file, 'utf8'), ino: String(stat.ino), mtime: String(stat.mtimeNs) };
+}
+
+module.exports = { scratch, buildWheel, manifestOf, transportOf, writeCatalogue, sha, root, realManifest, beforeRuntimeWrite, facts };

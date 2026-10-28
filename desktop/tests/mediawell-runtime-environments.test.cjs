@@ -11,7 +11,8 @@ const { PassThrough } = require('node:stream');
 const { createHash } = require('node:crypto');
 const { ArchiveRuntime } = require('../archive-runtime.cjs');
 const { RuntimeEnvironments, environmentIdentity, pythonIdentity, ENVIRONMENT_FORMAT } = require('../mediawell-runtime-environments.cjs');
-const { scratch, root, manifestOf, writeCatalogue } = require('./fixtures/runtime-wheels.cjs');
+const fss = require('node:fs');
+const { scratch, root, manifestOf, writeCatalogue, beforeRuntimeWrite, facts } = require('./fixtures/runtime-wheels.cjs');
 
 const sha = data => createHash('sha256').update(data).digest('hex');
 const target = { os: 'darwin', architecture: 'arm64', python_abi: 'cp312', minimum_os: '14.0' };
@@ -31,9 +32,15 @@ async function writeTree(folder, files) {
 }
 
 // Resources with a bundled basic engine (synthetic), plus the earlier installer inputs.
-async function resourcesFixture(dir, { base = true } = {}) {
+// Runtime records are written by the bundled interpreter, so `python` links the
+// repository's real one (read only); `python: false` leaves a placeholder that cannot run.
+async function resourcesFixture(dir, { base = true, python: real = true } = {}) {
   const resources = path.join(dir, 'resources');
-  for (const name of ['runtime/python/bin/python3', 'runtime/bin/uv', 'runtime/bin/ffmpeg', 'runtime/bin/ffprobe', 'engine/rag_worker/api.py', 'engine/web/dist/index.html']) {
+  if (real) {
+    await fs.mkdir(path.join(resources, 'runtime'), { recursive: true });
+    await fs.symlink(path.join(root, 'desktop/resources/runtime/python'), path.join(resources, 'runtime/python'));
+  }
+  for (const name of [...(real ? [] : ['runtime/python/bin/python3']), 'runtime/bin/uv', 'runtime/bin/ffmpeg', 'runtime/bin/ffprobe', 'engine/rag_worker/api.py', 'engine/web/dist/index.html']) {
     await fs.mkdir(path.dirname(path.join(resources, name)), { recursive: true });
     await fs.writeFile(path.join(resources, name), '', { mode: 0o700 });
   }
@@ -279,4 +286,127 @@ test('S5: a parseable but damaged receipt, record or base manifest is unusable, 
   const none = await environments.select();
   assert.equal(none.selection, null);
   assert.ok(none.receipts.some(r => r.event === 'bundled-base-unusable' && r.problem === 'manifest'));
+});
+
+// F1: runtime records and boot files are written only through the runtime folder this
+// instance recorded, opened without following links. `outside` is an independent folder
+// with files MediaWell did not create; `replace` moves the real runtime folder aside and
+// puts a link to `outside` (or `outside` itself) in its place.
+async function outsideFixture(t, { base = true, python = true } = {}) {
+  const dir = await scratch(t, 're-');
+  const fixture = await resourcesFixture(dir, { base, python });
+  const support = path.join(dir, 'support'), outside = path.join(dir, 'outside');
+  await fs.mkdir(support, { mode: 0o700 });
+  await fs.mkdir(outside, { mode: 0o700 });
+  for (const name of ['active-runtime.json', 'sitecustomize.py']) await fs.writeFile(path.join(outside, name), `independent ${name}\n`);
+  const runtime = path.join(support, 'runtime'), moved = runtime + '-moved';
+  const replace = (folder = runtime, by = 'link') => { fss.renameSync(folder, folder + '-moved'); by === 'link' ? fss.symlinkSync(outside, folder) : fss.renameSync(outside, folder); };
+  const outsideFacts = async (folder = outside) => ({ record: await facts(path.join(folder, 'active-runtime.json')), boot: await facts(path.join(folder, 'sitecustomize.py')), names: (await fs.readdir(folder)).sort() });
+  return { ...fixture, dir, support, outside, runtime, moved, replace, outsideFacts };
+}
+
+test('F1: startup fallback and failed-start records are never written through a replaced runtime folder', async t => {
+  for (const by of ['link', 'folder']) {
+    for (const step of ['select', 'afterFailedStart']) {
+      const f = await outsideFixture(t);
+      const bad = await stagedFixture(f.support, f.python, { id: 'c'.repeat(32) });
+      const writer = new RuntimeEnvironments({ resources: f.resources, support: f.support });
+      await writer.writeRecord({ active: { kind: 'staged', id: bad.id }, previous: null, pending: null });
+      await fs.appendFile(path.join(bad.folder, 'environment/site-packages/mw_search/__init__.py'), 'changed\n');
+      const environments = new RuntimeEnvironments({ resources: f.resources, support: f.support });
+      await environments.readRecord();
+      const before = await f.outsideFacts();
+      const recordBefore = await facts(environments.recordFile);
+      const window = beforeRuntimeWrite(environments, 1, () => f.replace(f.runtime, by));
+      let outcome;
+      try { outcome = step === 'select' ? await environments.select() : await environments.afterFailedStart({ kind: 'staged', id: bad.id }); } catch (error) { outcome = { error }; } finally { window.restore(); }
+      assert.ok(window.fired() && fss.existsSync(f.moved), `${by}/${step}: the window was reached and the folder replaced`);
+      assert.deepEqual(await f.outsideFacts(by === 'link' ? f.outside : f.runtime), before, `${by}/${step}: the independent files keep their bytes, inode and time`);
+      assert.deepEqual(await facts(path.join(f.moved, 'active-runtime.json')), recordBefore, `${by}/${step}: nothing was written once the folder was replaced`);
+      if (step === 'select') assert.equal(outcome.selection.kind, 'bundled-base', 'the startup decision stands for this run');
+      else assert.ok(outcome.error, 'the failed-start record is refused, so no fallback is reported as recorded');
+      await assert.doesNotReject(fs.access(path.join(f.moved, 'environments', bad.id, 'environment.json')), 'the moved stage is kept');
+    }
+  }
+});
+
+test('F1: a legacy boot file is never written through a replaced runtime or boot folder, and a linked boot folder is refused', async t => {
+  const legacy = { kind: 'legacy-full', id: 'legacy-0123456789abcdef', site: '/earlier/site-packages', direct: false };
+  for (const [label, n, replaced] of [['runtime', 1, 'runtime'], ['boot', 2, 'boot'], ['environment boot', 2, 'boot/legacy-0123456789abcdef']]) {
+    const f = await outsideFixture(t, { base: false });
+    const environments = new RuntimeEnvironments({ resources: f.resources, support: f.support });
+    await environments.writeRecord({ active: null, previous: null, pending: null });
+    if (n === 2) await environments.launchSpec(legacy);
+    const folder = replaced === 'runtime' ? f.runtime : path.join(f.runtime, replaced);
+    const before = await f.outsideFacts();
+    const bootBefore = n === 2 ? await facts(path.join(f.runtime, 'boot', legacy.id, 'sitecustomize.py')) : null;
+    // The second write replaces a boot file with different text (a moved earlier environment).
+    const window = beforeRuntimeWrite(environments, 1, () => f.replace(folder, 'link'));
+    let failure = null;
+    try { await environments.launchSpec(n === 2 ? { ...legacy, site: '/moved/site-packages' } : legacy); } catch (error) { failure = error; } finally { window.restore(); }
+    assert.ok(window.fired() && fss.lstatSync(folder).isSymbolicLink(), label + ': the window was reached and the folder replaced');
+    assert.deepEqual(await f.outsideFacts(), before, label + ': the independent files and folder keep their bytes, inode, time and names');
+    assert.ok(failure, label + ': the boot write is refused');
+    assert.match(failure.message, /^The runtime folder/, label + ': refused by the owned writer');
+    if (bootBefore) assert.deepEqual(await facts(path.join(folder + '-moved', ...(replaced === 'boot' ? [legacy.id] : []), 'sitecustomize.py')), bootBefore, label + ': the owned boot file is unchanged');
+  }
+  // Already a link when the engine starts (not a race): nothing is made through it.
+  const f = await outsideFixture(t, { base: false });
+  const environments = new RuntimeEnvironments({ resources: f.resources, support: f.support });
+  await fs.mkdir(f.runtime, { mode: 0o700 });
+  await fs.symlink(f.outside, path.join(f.runtime, 'boot'));
+  const before = await f.outsideFacts();
+  await assert.rejects(environments.launchSpec(legacy));
+  assert.deepEqual(await f.outsideFacts(), before, 'no folder or file is created through a linked boot folder');
+});
+
+test('a missing runtime folder is made private by the first record; a write under way follows the folder it opened', async t => {
+  const f = await outsideFixture(t);
+  const environments = new RuntimeEnvironments({ resources: f.resources, support: f.support });
+  await fs.chmod(f.support, 0o755);
+  assert.equal((await environments.readRecord()), null);
+  const first = await environments.writeRecord({ active: null, previous: null, pending: null });
+  const stat = await fs.lstat(f.runtime);
+  assert.ok(stat.isDirectory() && (stat.mode & 0o777) === 0o700, 'made private');
+  assert.deepEqual(await environments.readRecord(), first);
+  // The runtime folder is replaced after the helper opened it: the record lands in the
+  // folder it opened (now moved), never in the replacement; the next write refuses.
+  const before = await f.outsideFacts();
+  const swap = `os.rename(${JSON.stringify(f.runtime)}, ${JSON.stringify(f.moved)}); os.symlink(${JSON.stringify(f.outside)}, ${JSON.stringify(f.runtime)})`;
+  const window = beforeRuntimeWrite(environments, 1, null, { inside: swap });
+  let second;
+  try { second = await environments.writeRecord({ ...first, pending: { target: null } }); } finally { window.restore(); }
+  assert.ok(window.fired());
+  assert.deepEqual(await f.outsideFacts(), before, 'the independent files keep their bytes, inode and time');
+  assert.deepEqual(JSON.parse(await fs.readFile(path.join(f.moved, 'active-runtime.json'), 'utf8')), second, 'written into the folder the helper opened');
+  await assert.rejects(environments.writeRecord(second), 'a link in its place is refused');
+  await fs.unlink(f.runtime);
+  await fs.mkdir(f.runtime, { mode: 0o700 });
+  await assert.rejects(environments.writeRecord(second), 'another private folder in its place is not the recorded one');
+  assert.deepEqual(await fs.readdir(f.runtime), [], 'and nothing was written into it');
+  assert.deepEqual(await f.outsideFacts(), before);
+});
+
+test('a read-only runtime folder or an unavailable bundled interpreter refuses the record; nothing falls back to a path write', async t => {
+  const f = await outsideFixture(t);
+  const environments = new RuntimeEnvironments({ resources: f.resources, support: f.support });
+  const first = await environments.writeRecord({ active: null, previous: null, pending: null });
+  const before = await facts(environments.recordFile);
+  await fs.chmod(f.runtime, 0o500);
+  try {
+    await assert.rejects(environments.writeRecord(first));
+    assert.deepEqual(await facts(environments.recordFile), before, 'the record is unchanged');
+    assert.deepEqual(await fs.readdir(f.runtime), ['active-runtime.json'], 'no temporary is left');
+  } finally { await fs.chmod(f.runtime, 0o700); }
+  // A copy whose bundled interpreter cannot run: no record, no boot file, no folder.
+  const g = await outsideFixture(t, { python: false });
+  const broken = new RuntimeEnvironments({ resources: g.resources, support: g.support });
+  await assert.rejects(broken.writeRecord({ active: null, previous: null, pending: null }));
+  await assert.rejects(broken.launchSpec({ kind: 'legacy-full', id: 'legacy-0123456789abcdef', site: '/earlier/site-packages', direct: false }));
+  assert.deepEqual(await fs.readdir(g.support), [], 'nothing was written by another route');
+  const staged = await stagedFixture(g.support, g.python, { id: 'd'.repeat(32) });
+  await fs.writeFile(path.join(g.runtime, 'active-runtime.json'), JSON.stringify({ format: 'mediawell-runtime-activation/1', revision: 1, active: { kind: 'staged', id: 'e'.repeat(32) }, previous: { kind: 'staged', id: staged.id }, pending: null }));
+  const recorded = await facts(path.join(g.runtime, 'active-runtime.json'));
+  assert.equal((await broken.select()).selection.id, staged.id, 'startup still chooses; its fallback record is not written');
+  assert.deepEqual(await facts(path.join(g.runtime, 'active-runtime.json')), recorded);
 });

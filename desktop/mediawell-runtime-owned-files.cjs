@@ -30,8 +30,18 @@
 // rename or unlink can still have that entry renamed or removed, never one outside it.
 // The install tool itself follows links it meets inside the stage. Reads (records,
 // wheel hashes, the import check) stay path-based behind the same ownership checks.
+//
+// RECORD (below) does the same for the files RuntimeEnvironments writes directly under
+// <support>/runtime: the activation record and an earlier full environment's boot file.
+// See writeOwnedFile.
+//
+// This module requires no other MediaWell module (environments.cjs requires it).
 const { spawn } = require('node:child_process');
-const { NO_BYTECODE } = require('./mediawell-runtime-environments.cjs');
+
+// Engine processes (and their supervisor/worker children, which inherit it) look for
+// bytecode caches only under this prefix, where none can exist. Re-exported by
+// mediawell-runtime-environments.cjs.
+const NO_BYTECODE = Object.freeze({ PYTHONDONTWRITEBYTECODE: '1', PYTHONPYCACHEPREFIX: '/dev/null' });
 
 class PreparationStopped extends Error { constructor(kind) { super(kind); this.kind = kind; } }
 class PreparationFailed extends Error { constructor(code, detail) { super(detail); this.code = code; } }
@@ -349,4 +359,97 @@ function entryOperations(entries, roots = {}) {
 
 const snapshotDirs = snapshot => ({ ...snapshot.dirs, ...Object.fromEntries(snapshot.entries.filter(e => e[1] === 'd').map(e => [e[0], [e[2], e[3]]])) });
 
-module.exports = { OwnedStageFiles, runOwned, written, entryOperations, snapshotDirs, changedStage, PreparationFailed, PreparationStopped };
+// Input on stdin: the support folder, the folder names below it, the first one's recorded
+// [device, inode] (`expect`, null when none is recorded yet), whether missing folders may
+// be made (`create`), the file name and text, and `same` (leave a file that already holds
+// exactly this text). Each folder is opened with O_NOFOLLOW|O_DIRECTORY through its
+// parent's descriptor and must be a private folder of this user; a link, another user's
+// or a group-writable folder, or a first folder that is not the recorded one refuses
+// before anything is written. The file is then replaced through the last descriptor:
+// exclusive temporary, fsync, rename in that folder, folder fsync.
+const RECORD = String.raw`
+import json, os, stat, sys
+req = json.loads(sys.stdin.read())
+uid = os.getuid()
+FOLDER = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+ident = lambda st: [str(st.st_dev), str(st.st_ino)]
+private = lambda st: stat.S_ISDIR(st.st_mode) and st.st_uid == uid and not st.st_mode & 0o022
+def done(value):
+    print(json.dumps(value)); sys.stdout.flush(); sys.exit(0)
+def enter(parent, name):
+    try: return os.open(name, FOLDER, dir_fd=parent)
+    except FileNotFoundError:
+        if not req['create']: raise
+    try: os.mkdir(name, 0o700, dir_fd=parent)
+    except FileExistsError: pass
+    return os.open(name, FOLDER, dir_fd=parent)
+try:
+    folder = os.open(req['base'], FOLDER)
+    if not private(os.fstat(folder)): raise PermissionError('base')
+    bound = None
+    for part in req['parts']:
+        child = enter(folder, part); os.close(folder); folder = child
+        st = os.fstat(folder)
+        if not private(st): raise PermissionError('folder')
+        if bound is None:
+            bound = ident(st)
+            if req['expect'] is not None and bound != req['expect']: raise PermissionError('replaced')
+except OSError:
+    done({'ok': False, 'problem': 'folder'})
+name, data = req['name'], req['text'].encode()
+if req['same']:
+    current = None
+    try:
+        f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        try:
+            if stat.S_ISREG(os.fstat(f).st_mode):
+                current = b''
+                while len(current) <= len(data):
+                    chunk = os.read(f, len(data) + 1 - len(current))
+                    if not chunk: break
+                    current += chunk
+        finally: os.close(f)
+    except OSError: pass
+    if current == data: done({'ok': True, 'folder': bound, 'unchanged': True})
+temporary = '.' + name + '.' + os.urandom(8).hex() + '.tmp'
+made = None
+try:
+    f = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder)
+    try:
+        made = ident(os.fstat(f))
+        view = memoryview(data)
+        while view: view = view[os.write(f, view):]
+        os.fsync(f)
+    finally: os.close(f)
+    os.rename(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)
+except OSError:
+    try:
+        if made is not None and ident(os.stat(temporary, dir_fd=folder, follow_symlinks=False)) == made: os.unlink(temporary, dir_fd=folder)
+    except OSError: pass
+    done({'ok': False, 'problem': 'write'})
+try: os.fsync(folder)
+except OSError: pass
+done({'ok': True, 'folder': bound, 'file': made})
+`;
+const RECORD_TIMEOUT = 30_000, RECORD_OUTPUT = 64 * 1024;
+const NAME = /^(?!\.\.?$)[^/\0]{1,255}$/;
+const isIdent = value => Array.isArray(value) && value.length === 2 && value.every(v => typeof v === 'string' && /^[0-9]{1,24}$/.test(v));
+
+// One file directly in <base>/<parts...>, written by the bundled interpreter through
+// checked folder descriptors (RECORD). Resolves to { folder, file?, unchanged? }, where
+// `folder` is the first part's [device, inode]; rejects when the helper cannot run or
+// refuses. There is no path-based fallback: without the helper nothing is written.
+// A write already inside the helper follows the folder it opened even if that folder is
+// then moved; the next write refuses unless its first folder is still `expect`.
+async function writeOwnedFile({ python, base, parts, name, text, expect = null, create = false, same = false, spawnProcess = spawn }) {
+  if (!Array.isArray(parts) || !parts.length || ![...parts, name].every(part => typeof part === 'string' && NAME.test(part)) || typeof text !== 'string' || (expect !== null && !isIdent(expect))) throw new TypeError('Invalid owned file.');
+  const result = await runOwned(spawnProcess, python, ['-I', '-S', '-B', '-c', RECORD], {
+    cwd: '/', env: { PATH: '/usr/bin:/bin', LANG: 'en_GB.UTF-8', ...NO_BYTECODE }, timeout: RECORD_TIMEOUT, capture: RECORD_OUTPUT,
+    input: JSON.stringify({ base, parts, name, text, expect, create: Boolean(create), same: Boolean(same) }) });
+  let answer = null;
+  try { answer = JSON.parse(result.output.trim().split('\n').at(-1)); } catch {}
+  if (result.code !== 0 || result.overflow || !answer?.ok || !isIdent(answer.folder)) throw new Error('The runtime folder changed or is not private. Nothing was written.');
+  return answer;
+}
+
+module.exports = { OwnedStageFiles, runOwned, written, entryOperations, snapshotDirs, changedStage, writeOwnedFile, NO_BYTECODE, PreparationFailed, PreparationStopped };
