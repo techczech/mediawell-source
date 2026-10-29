@@ -86,3 +86,28 @@ manifest.write_bytes(original)
 assert get(route).status_code==200
 browse_api.close()
 ''')
+
+
+class SavedRowShapeTests(unittest.TestCase):
+    def test_complete_row_shape(self):
+        from rag_worker.browse_workspaces import WorkspaceOperations
+        from rag_worker.browse_locations import BrowseError
+        row = dict(locationId='a'*32, itemId='b'*32, revision='c'*64,
+                   sourceNames=['picture.png'], contentHash='d'*64, name='picture.png', folder='',
+                   kind='image', availability='available', sizeBytes=10, width=None, height=None,
+                   duration=None, catalogueId=None, previewState='not-prepared')
+        self.assertEqual(WorkspaceOperations._validate_row(row), row)
+        self.assertEqual(WorkspaceOperations._validate_row({**row, 'kind': 'unsupported'})['kind'], 'unsupported')
+        for key, value in [('name', {}), ('folder', []), ('kind', []), ('kind', 'invented'),
+                           ('availability', 'invented'), ('sizeBytes', {}), ('sizeBytes', float('nan')),
+                           ('sizeBytes', True), ('width', -1), ('height', '10'), ('duration', float('inf')),
+                           ('catalogueId', {}), ('previewState', [])]:
+            with self.subTest(key=key, value=value):
+                with self.assertRaises(BrowseError):
+                    WorkspaceOperations._validate_row({**row, key: value})
+
+    def test_persistence_json_refuses_non_finite(self):
+        from rag_worker.browse_store import _decode
+        for value in ('NaN', 'Infinity', '-Infinity', '{"x": NaN}'):
+            with self.assertRaises(ValueError):
+                _decode(value)

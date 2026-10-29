@@ -36,6 +36,14 @@ def _receipt(value):
     return (*_identity(value), value.st_uid, stat.S_IMODE(value.st_mode))
 
 
+def _invalid_constant(value):
+    raise ValueError('non-finite JSON constant')
+
+
+def _decode(value):
+    return json.loads(value, parse_constant=_invalid_constant)
+
+
 def _json(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode()
 
@@ -200,7 +208,7 @@ class BrowseStore:
         name = (self._manifests() if names is None else names).get(workspace)
         if name is None:
             raise ValueError('unknown workspace')
-        value = json.loads(self._read(name, 256 * 1024))
+        value = _decode(self._read(name, 256 * 1024))
         if not isinstance(value, dict):
             raise ValueError('manifest must be an object')
         if not isinstance(value.get('pages'), list) or len(value['pages']) > 2048:
@@ -279,7 +287,7 @@ class BrowseStore:
         data = self._read('page-' + key)
         if hashlib.sha256(data).hexdigest() != key:
             raise ValueError('page changed')
-        rows = json.loads(data)
+        rows = _decode(data)
         if not isinstance(rows, list) or not 1 <= len(rows) <= PAGE_ITEMS or any(not isinstance(row, dict) for row in rows):
             raise ValueError('invalid page')
         return rows

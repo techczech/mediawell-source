@@ -1,4 +1,5 @@
 """Explicit saved metadata operations. Saved references never confer source authority."""
+import math
 import json
 import os
 import threading
@@ -107,6 +108,28 @@ class WorkspaceOperations:
             if not isinstance(row, dict):
                 raise ValueError('row schema')
             SavedRef.model_validate({key: row[key] for key in ('locationId', 'itemId', 'revision')})
+            if (not isinstance(row.get('name'), str) or not row['name'] or len(row['name']) > 1024
+                    or not isinstance(row.get('folder'), str) or len(row['folder']) > 32768
+                    or '\x00' in row['name'] or '\x00' in row['folder']):
+                raise ValueError('display strings')
+            for field, choices in (
+                    ('kind', ('image', 'audio', 'video', 'text', 'document', 'unsupported')),
+                    ('availability', ('available', 'missing', 'changed', 'unreadable', 'offline')),
+                    ('previewState', ('available', 'not-prepared', 'unsupported', 'failed'))):
+                if not isinstance(row.get(field), str) or row[field] not in choices:
+                    raise ValueError('display enum')
+            if type(row.get('sizeBytes')) is not int or row['sizeBytes'] < 0:
+                raise ValueError('size')
+            for field in ('width', 'height'):
+                value = row[field]
+                if value is not None and (type(value) is not int or value <= 0):
+                    raise ValueError('dimensions')
+            duration = row['duration']
+            if duration is not None and (type(duration) not in (int, float) or not math.isfinite(duration) or duration < 0):
+                raise ValueError('duration')
+            catalogue = row['catalogueId']
+            if catalogue is not None and (not isinstance(catalogue, str) or not catalogue or len(catalogue) > 128):
+                raise ValueError('catalogue reference')
             names = row.get('sourceNames')
             digest = row.get('contentHash')
             if (not isinstance(names, list) or not names
