@@ -241,6 +241,18 @@ class LocationRegistry:
                     'foundBytes': location.found_bytes, 'skipped': location.skipped,
                     'limitReached': location.paused == 'batch'}
 
+    def availability(self, location_id):
+        """A checked answer to "is the granted folder still there": the granted path must still
+        name the bound folder. Walks directory names only; no file is opened, listed, hashed
+        or read, and discovery's metadata state is not consulted as proof."""
+        location = self._location(location_id)
+        try:
+            location.root.verify()
+            root = 'available'
+        except SourceRefused:
+            root = 'unavailable'
+        return {'locationId': location.id, 'engineEpoch': self.epoch, 'root': root}
+
     def page(self, location_id, cursor=None, limit=PAGE_DEFAULT):
         location = self._location(location_id)
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= PAGE_MAX:

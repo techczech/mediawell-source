@@ -117,6 +117,11 @@ def location_state(location_id: str = LocationId):
     return _call(registry.state, location_id)
 
 
+@router.get('/locations/{location_id}/availability')
+def location_availability(location_id: str = LocationId):
+    return _call(registry.availability, location_id)
+
+
 @router.get('/locations/{location_id}/items')
 def location_items(location_id: str = LocationId, cursor: str | None = Query(default=None, pattern=CURSOR),
                    limit: int = Query(default=PAGE_DEFAULT, ge=1, le=PAGE_MAX)):

@@ -105,6 +105,13 @@ function checkedInput(action, input) {
 
 export function createBrowseAuthority({ runtime, dialog = null, window = null, leased = work => work() }) {
   const ready = () => { if (runtime.state?.status !== 'ready') throw new BrowseRefused('Start MediaWell and prepare its engine before browsing a folder.'); };
+  // Owner binding for the window's unsaved grants. A grant opened by the window's dialog lives
+  // only as long as the renderer page that holds its list: when that page goes away (reload,
+  // crash, close) nothing is left to close it, and the engine caps grants at eight. Grants made
+  // through the CLI's explicit folder are never owned here and are never released by it.
+  const owned = new Set();
+  let ownerEpoch = 0;
+  const revoke = locationId => runtime.browseControl('revoke', { locationId });
 
   async function grant(value) {
     const root = await checkedBrowseRoot(value);
@@ -149,22 +156,43 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
     openFolder: () => leased(async () => {
       ready();
       if (!dialog) throw new BrowseRefused('Folder browsing is unavailable.');
+      const epoch = ownerEpoch;
       const choice = await dialog.showOpenDialog(window, { title: 'Open folder', buttonLabel: 'Open', properties: ['openDirectory', 'dontAddToRecent'] });
       if (choice.canceled || !choice.filePaths?.length) return { opened: false };
       if (choice.filePaths.length !== 1) throw new BrowseRefused(ROOT_REFUSED);
-      return { opened: true, location: await grant(choice.filePaths[0]) };
+      const location = await grant(choice.filePaths[0]);
+      if (epoch !== ownerEpoch) {
+        // The page that asked has gone away while the dialog was open: nothing could ever close this grant.
+        await revoke(location.locationId).catch(() => {});
+        return { opened: false };
+      }
+      owned.add(location.locationId);
+      return { opened: true, location };
     }),
     close: locationId => leased(async () => {
       if (typeof locationId !== 'string' || !ID.test(locationId)) throw new BrowseRefused('Use a folder identifier issued by MediaWell.');
       ready();
-      return pick(await engineJson(await runtime.browseControl('revoke', { locationId })), ['locationId', 'revoked']);
+      const result = pick(await engineJson(await revoke(locationId)), ['locationId', 'revoked']);
+      owned.delete(locationId);
+      return result;
     }),
+    // The window's page is gone (reload, crash, close): revoke the grants it opened and any
+    // opened by a dialog still on screen. CLI grants are not in `owned` and stay.
+    async releaseOwned() {
+      ownerEpoch++;
+      const held = [...owned];
+      owned.clear();
+      let revoked = 0;
+      if (runtime.state?.status !== 'ready') return revoked;
+      for (const locationId of held) { try { await revoke(locationId); revoked++; } catch { /* already revoked or the engine stopped */ } }
+      return revoked;
+    },
     // Headless operations; the content broker already holds the active-project lease.
     async dispatch({ action, input }) {
       const value = checkedInput(action, input);
       if (action === 'browse-open') return grant(value.path);
       ready();
-      if (action === 'browse-close') return pick(await engineJson(await runtime.browseControl('revoke', { locationId: value.location })), ['locationId', 'revoked']);
+      if (action === 'browse-close') return pick(await engineJson(await revoke(value.location)), ['locationId', 'revoked']);
       return read(action, value);
     },
   };
@@ -184,4 +212,16 @@ export function installBrowseIpc({ ipcMain, validateMain, authority }) {
     return authority.close(args[0]);
   });
   return ['mediawell:browse-open', 'mediawell:browse-close'];
+}
+
+// Binds the window's unsaved grants to the page that holds them: a main-frame navigation
+// (reload), a crashed renderer or a destroyed window revokes them. Same-document navigation
+// (hash changes) and sub-frames leave them alone.
+export function bindBrowseOwner({ contents, authority }) {
+  const release = () => { void authority.releaseOwned().catch(() => {}); };
+  if (!contents?.on) return release;
+  contents.on('did-start-navigation', details => { if (details?.isMainFrame && !details.isSameDocument) release(); });
+  contents.on('render-process-gone', release);
+  contents.on('destroyed', release);
+  return release;
 }

@@ -42,7 +42,7 @@ app.whenReady().then(async () => {
   await fs.writeFile(path.join(tree, 'set-00', 'notes.txt'), 'synthetic notes');
   const total = 4002;
   runtime = new ArchiveRuntime({ resources, support: path.join(scratch, 'support'), version: 'browse-real',
-    spawnProcess: (executable, args, options) => require('node:child_process').spawn(executable, args, { ...options, env: { ...options.env, PYTHONDONTWRITEBYTECODE: '1' } }) });
+    spawnProcess: (executable, args, options) => require('node:child_process').spawn(executable, /python/.test(executable) ? ['-B', ...args] : args, { ...options, env: { ...options.env, PYTHONDONTWRITEBYTECODE: '1' } }) });
   await runtime.initialise();
   await runtime.start();
   assert.equal(runtime.state.status, 'ready', JSON.stringify(runtime.state));

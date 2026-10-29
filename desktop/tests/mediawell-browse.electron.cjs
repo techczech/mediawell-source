@@ -59,11 +59,12 @@ function route(req, res) {
   if (p === '/__fixture/close') { sim.closed.push(url.searchParams.get('id')); return send(200, { locationId: url.searchParams.get('id'), revoked: true }); }
   let m;
   if (p.startsWith('/api/images/')) return send(200, svg(p.split('/').pop()), 'image/svg+xml');
-  if ((m = p.match(/^\/api\/browse\/locations\/([0-9a-f]{32})(?:\/(items|stop|resume))?$/))) {
+  if ((m = p.match(/^\/api\/browse\/locations\/([0-9a-f]{32})(?:\/(items|stop|resume|availability))?$/))) {
     const location = sim.locations.get(m[1]);
     if (!location || location.down) return send(404, { detail: 'This folder or item is not open in MediaWell. Open the folder again.' });
     if (location.fail) return send(500, { detail: 'MediaWell could not finish reading this folder.' });
     if (!m[2]) return send(200, state(location));
+    if (m[2] === 'availability') return send(200, { locationId: location.id, engineEpoch: location.epoch, root: location.rootGone ? 'unavailable' : 'available' });
     if (m[2] === 'stop') {
       clearInterval(location.timer);
       if (location.discovery === 'running') { location.discovery = 'stopping'; setTimeout(() => { if (location.discovery === 'stopping') location.discovery = 'stopped'; }, location.stopDelay); }
@@ -120,11 +121,13 @@ app.whenReady().then(async () => {
   assert.equal(await js('typeof require'), 'undefined');
 
   // 1. The imported library appears through the same browse surface; nothing is imported or started.
-  assert.equal(await q('.mw-browse-inspector h2'), 'Selected source');
+  // Repair (review SPEC-6): with no selection there is no inspector column. Was: `assert.equal(await q('.mw-browse-inspector h2'), 'Selected source')`.
+  assert.equal(await js(`document.querySelector('.mw-browse-inspector')`), null, 'no empty inspector column before a selection');
   assert((await text()).includes('Imported library'));
   assert((await text()).includes('Synthetic pending photograph') && (await text()).includes('pending'));
   await waitFor(() => js(`document.querySelectorAll('.mw-tile img').length===2`), 'catalogue image previews through /api/images');
   await click('.mw-tile[data-id="pending"]');
+  assert.equal(await q('.mw-browse-inspector h2'), 'Selected source');
   assert.equal(await q('.mw-browse-inspector h3'), 'Synthetic pending photograph');
   assert((await q('.mw-browse-inspector')).includes('Library state') && (await q('.mw-browse-inspector')).includes('pending'));
   await shot('imported-library-selected');
@@ -253,7 +256,8 @@ app.whenReady().then(async () => {
   assert.equal(await cards(), 5);
   assert.equal(await js(`document.querySelector('.mw-tile[data-id="${tileId}"]')`), null);
   assert.equal(await js(`document.querySelectorAll('.mw-tile[aria-pressed="true"]').length`), 0, 'no unrelated item was selected');
-  assert.match(await q('.mw-browse-inspector'), /Select a source/);
+  // Repair (review SPEC-6): the cleared selection leaves no empty inspector. Was: `assert.match(await q('.mw-browse-inspector'), /Select a source/)`.
+  assert.equal(await js(`document.querySelector('.mw-browse-inspector')`), null);
   passed.push('disconnected keeps found items with a reconnect action and its own copy; failure shows its reason with Try again; an epoch change refreshes rows and clears the selection');
 
   // 9. Native Open folder with a refusal shows the fixed text and changes nothing.

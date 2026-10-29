@@ -232,6 +232,14 @@ export default function MediaWellApp() {
   const name=app.view==='browse'? 'Browse':app.view==='library'? 'Library':app.view==='research'? 'Research Desk':'Media';
   const commands=[...app.commands,...teaching.commands];
   const page=app.panel==='get-started';
+  const views=[{ id: 'browse',label: 'Browse',Icon: FolderOpen },{ id: 'library',label: 'Library',Icon: LayoutList },{ id: 'research',label: 'Research Desk',Icon: MessageSquare },{ id: 'media',label: 'Media',Icon: Film }] as const;
+  const viewButtons=views.map(({ id,label,Icon }) => <button
+    key={id}
+    aria-current={app.view===id? 'page':undefined}
+    onClick={() => app.switchView(id)}>
+    <Icon size={17} />
+    {label}
+  </button>);
   return <div className={`mw-app mw-view-${app.view}`}>
 
     <header className="mw-titlebar">
@@ -240,6 +248,9 @@ export default function MediaWellApp() {
       </span>
       </strong>
       {teaching.state.project==='example'&&<span className="mw-example-label">Synthetic teaching example</span>}
+      {app.view==='browse'&&!page&&<nav className="mw-viewtabs" aria-label="Workspace views">
+        {viewButtons}
+      </nav>}
       <div className="mw-title-actions">
         {teaching.visible&&<button
           onClick={() => teaching.state.example==='open'? void teaching.change({ action: 'remove' }):app.setPanel('get-started')}
@@ -267,18 +278,12 @@ export default function MediaWellApp() {
 
       <div className={`mw-workspace${app.setup.open? ' mw-setup-open':''}`}>
 
-        <aside className="mw-rail">
+        {app.view!=='browse'&&<aside className="mw-rail">
           <h2>Workspace</h2>
           <nav aria-label="Workspace views">
-            {([{ id: 'browse',label: 'Browse',Icon: FolderOpen },{ id: 'library',label: 'Library',Icon: LayoutList },{ id: 'research',label: 'Research Desk',Icon: MessageSquare },{ id: 'media',label: 'Media',Icon: Film }] as const).map(({ id,label,Icon }) => <button
-              key={id}
-              aria-current={app.view===id? 'page':undefined}
-              onClick={() => app.switchView(id)}>
-              <Icon size={17} />
-              {label}
-            </button>)}
+            {viewButtons}
           </nav>
-          {app.view!=='browse'&&<>
+          <>
           <h3>Library</h3>
           <label className="mw-filter">
             <Search size={14} />
@@ -312,11 +317,11 @@ export default function MediaWellApp() {
               {r.title}
             </button>)}
           </div>}
-          </>}
+          </>
           <OperationalState app={app} />
           <button className="mw-add" onClick={() => app.desktop.execute('desktop-archive')}>
             <Plus size={16} />Add media</button>
-        </aside>
+        </aside>}
         <main className="mw-primary">
           <h1 ref={app.heading} tabIndex={-1} className={app.view==='browse'? 'mw-sr-only':'mw-view-heading'}>
             {name}
@@ -336,7 +341,7 @@ export default function MediaWellApp() {
           {app.busy&&<p className="mw-working" role="status">
             {app.research.busy? 'Research is reading and reconciling the declared evidence scope…':'Finding ranked evidence…'}
           </p>}
-          {app.view==='browse'&&<MediaBrowser browse={app.browse} onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }} />}
+          {app.view==='browse'&&<MediaBrowser browse={app.browse} onManageLibrary={() => app.desktop.execute('desktop-archive')} onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }} />}
           {app.view!=='browse'&&<div className="mw-primary-scroll">
 
             {app.view==='library'&&<LibraryTable app={app} />}
@@ -415,7 +420,8 @@ export default function MediaWellApp() {
       setPanel={app.setPanel}
       commands={commands}
       preferences={app.preferences}
-      selected={!!app.selected}
+      selected={app.commandSelected}
+      disabled={app.commandDisabled}
       query={app.query}
       busy={app.busy}
       desktopState={app.desktop} />

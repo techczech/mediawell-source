@@ -4,7 +4,7 @@ import { registry, makeCommandContext } from '../../shared/mediawell-shell.mjs';
 import type { Command } from './session-types';
 import { Modal, type usePreferences } from './session-commands';
 
-export function MediaWellCommandPanel({ panel, setPanel, commands, preferences, selected, query = '', busy = false, desktopState }: { panel: string | null; setPanel(v: string | null): void; commands: Command[]; preferences: ReturnType<typeof usePreferences>; selected: boolean; query?: string; busy?: boolean; desktopState?: unknown }) {
+export function MediaWellCommandPanel({ panel, setPanel, commands, preferences, selected, disabled, query = '', busy = false, desktopState }: { panel: string | null; setPanel(v: string | null): void; commands: Command[]; preferences: ReturnType<typeof usePreferences>; selected: boolean; disabled?: Record<string, string>; query?: string; busy?: boolean; desktopState?: unknown }) {
   const bridge = window.archiveDesktop!;
   const [filter, setFilter] = useState('');
   const [highlight, setHighlight] = useState(0);
@@ -19,7 +19,7 @@ export function MediaWellCommandPanel({ panel, setPanel, commands, preferences, 
   handlers.set('import-settings', () => { void bridge.frameCommand!('import-settings'); });
   handlers.set('find', () => setPanel('find'));
   handlers.set('rebind-command', () => { if (rows[highlight]) setRebind(rows[highlight].def.id); });
-  const context = makeCommandContext({ selected, available: [...handlers.keys()].filter(id => registry.isCommandId(id)), query, busy, desktop: desktopState });
+  const context = makeCommandContext({ selected, available: [...handlers.keys()].filter(id => registry.isCommandId(id)), query, busy, desktop: desktopState, extraDisabled: disabled });
   const owns = ['commands', 'help', 'context', 'find'].includes(panel || '');
   const rows = registry.paletteList(context, filter).filter(row => panel !== 'context' || commands.some(command => command.id === row.def.id && command.context));
   function run(id: string) {

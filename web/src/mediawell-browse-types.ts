@@ -47,6 +47,10 @@ export type BrowsePage = {
   inventoryComplete: boolean;
 };
 
+/** The engine's checked answer to "does the granted path still name the bound folder". It is not
+ *  derived from discovery metadata and reads directory names only, never a file. */
+export type BrowseAvailability = { locationId: string; engineEpoch: string; root: 'available' | 'unavailable' };
+
 export type BrowseOpenResult = { opened: false } | { opened: true; location: BrowseLocationState };
 
 /** Size ceilings shared with the engine and the content socket. */

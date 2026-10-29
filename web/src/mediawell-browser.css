@@ -59,3 +59,10 @@
 @media (max-width:1050px){.mw-locations{width:150px}.mw-collection-header,.mw-collection-tools{padding-left:14px;padding-right:14px}.mw-browse-inspector{width:240px}}
 @media (max-width:760px){.mw-locations{width:112px}.mw-browse-inspector{width:204px}.mw-footer-right{display:none}.mw-collection-tools{flex-wrap:wrap}.mw-search{flex-basis:100%}}
 @media (max-width:540px){.mw-locations{display:none}.mw-browse-inspector{width:43%}}
+/* Browse has one left rail (Locations). The workspace views sit in the title bar here, so there is no second rail. */
+.mw-viewtabs{display:flex;gap:2px;margin-left:14px}
+.mw-app .mw-viewtabs button{border-color:transparent;background:transparent;padding:5px 9px;font-size:12px}
+.mw-app .mw-viewtabs button[aria-current=page]{background:var(--selected);border-color:var(--line);font-weight:650}
+.mw-app .mw-manage-library{margin-top:auto;border-color:transparent;background:transparent;justify-content:flex-start;font-size:12px;padding:7px 8px}
+.mw-manage-library+.mw-rail-status{margin-top:0}
+@media (max-width:760px){.mw-viewtabs button{padding:5px 6px}}

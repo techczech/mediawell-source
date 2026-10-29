@@ -1,0 +1,349 @@
+'use strict';
+// Repair checks for the folder gallery at the real renderer: the actual app, its real command
+// registry and keyboard dispatcher, a simulated engine with the same routes as rag_worker/browse_api.py,
+// a bridge that rejects like the real IPC call, and the real main-process authority (runtime and dialog
+// stubbed) bound to the real window. Hidden window; never shown. Every section prints its own line and
+// a failed assertion exits non-zero after all sections ran, so one run lists every defect.
+const { app, BrowserWindow } = require('electron');
+const fs = require('node:fs/promises');
+const path = require('node:path');
+const http = require('node:http');
+const { pathToFileURL } = require('node:url');
+const assert = require('node:assert/strict');
+const root = path.resolve(__dirname, '../..');
+const scratch = process.env.MEDIAWELL_BROWSE_TEST_ROOT;
+const shots = process.env.MEDIAWELL_BROWSE_SCREENS;
+if (!scratch || !scratch.startsWith(path.join(root, '.build/repairs/')) || !shots) throw new Error('Isolated project scratch required.');
+app.setPath('userData', path.join(scratch, 'profile'));
+app.setPath('sessionData', path.join(scratch, 'profile'));
+app.enableSandbox();
+const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const hex = (n, width) => n.toString(16).padStart(width, '0');
+const svg = label => `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="440"><rect width="640" height="440" fill="#cfdfdf"/><circle cx="320" cy="190" r="110" fill="#286758"/><text x="320" y="400" font-size="30" text-anchor="middle" fill="#2c3d3a">${label}</text></svg>`;
+
+// ---- Simulated engine ----
+const sim = { locations: new Map(), next: 1, scenario: 'small', listLog: [], closed: [], revoked: [], ignoreRendererClose: false, availCalls: 0 };
+const item = (location, n) => {
+  const kind = n % 10 === 9 ? 'document' : 'image';
+  return { locationId: location.id, itemId: hex(location.serial * 1e6 + n, 32), revision: hex(n + 1, 64), name: `synthetic-${String(n).padStart(5, '0')}.${kind === 'document' ? 'pdf' : 'png'}`, folder: '', kind,
+    availability: 'available', sizeBytes: 2000 + n, width: kind === 'image' ? 640 : null, height: kind === 'image' ? 440 : null, duration: null, catalogueId: null, previewState: kind === 'image' ? 'not-prepared' : 'unsupported' };
+};
+function make({ target = 12, interval = 20, name = 'Synthetic folder', previewRefuse = null } = {}) {
+  const serial = sim.next++;
+  const location = { id: hex(serial, 32), serial, epoch: 'epoch-1', name, items: [], discovery: 'running', down: false, rootGone: false, previewRefuse, timer: null };
+  location.timer = setInterval(() => {
+    for (let i = 0; i < 25 && location.items.length < target; i++) location.items.push(item(location, location.items.length));
+    if (location.items.length >= target) { clearInterval(location.timer); location.discovery = 'complete'; }
+  }, interval);
+  sim.locations.set(location.id, location);
+  return location;
+}
+const stateOf = location => ({ locationId: location.id, engineEpoch: location.epoch, name: location.name, displayPath: '/synthetic/' + location.name, discovery: location.discovery,
+  inventoryComplete: location.discovery === 'complete', foundCount: location.items.length, foundBytes: location.items.reduce((sum, row) => sum + row.sizeBytes, 0), skipped: 0, limitReached: false });
+const cursorFor = (start, location) => hex(start, 8) + hex(location.serial, 32);
+let authority = null; // the real main-process authority, for the owner-binding section
+
+async function route(req, res) {
+  const url = new URL(req.url, 'http://x');
+  const send = (status, value, type = 'application/json') => { res.writeHead(status, { 'Content-Type': type }); res.end(type === 'application/json' ? JSON.stringify(value) : value); };
+  const p = url.pathname;
+  if (p === '/__fixture/open') {
+    if (sim.scenario === 'cancel') return send(200, { opened: false });
+    if (sim.scenario === 'refuse') return send(409, { detail: 'Close a browsed folder before opening another.' });
+    if (sim.scenario === 'native') {
+      try { return send(200, await authority.openFolder()); } catch (error) { return send(409, { detail: error.message }); }
+    }
+    const options = sim.scenario === 'refused-previews' ? { target: 12, previewRefuse: 'The source changed since it was listed. Open the folder again to refresh it.', name: 'Changed sources' } : { target: 12, name: 'Synthetic small' };
+    return send(200, { opened: true, location: stateOf(make(options)) });
+  }
+  if (p === '/__fixture/close') {
+    const id = url.searchParams.get('id');
+    if (sim.ignoreRendererClose) return send(200, { locationId: id, revoked: false }); // unload: the asynchronous cleanup never completed
+    sim.closed.push(id);
+    if (authority) { try { return send(200, await authority.close(id)); } catch (error) { return send(409, { detail: error.message }); } }
+    sim.locations.delete(id);
+    return send(200, { locationId: id, revoked: true });
+  }
+  let m;
+  if (p.startsWith('/api/images/')) return send(200, svg(p.split('/').pop()), 'image/svg+xml');
+  if ((m = p.match(/^\/api\/browse\/locations\/([0-9a-f]{32})(?:\/(items|stop|resume|availability))?$/))) {
+    const location = sim.locations.get(m[1]);
+    if (!location || location.down) return send(404, { detail: 'This folder or item is not open in MediaWell. Open the folder again.' });
+    if (!m[2]) return send(200, stateOf(location));
+    if (m[2] === 'availability') { sim.availCalls++; return send(200, { locationId: location.id, engineEpoch: location.epoch, root: location.rootGone ? 'unavailable' : 'available' }); }
+    if (m[2] === 'stop' || m[2] === 'resume') return send(200, stateOf(location));
+    const limit = Number(url.searchParams.get('limit') || 100);
+    const cursor = url.searchParams.get('cursor');
+    const from = cursor ? parseInt(cursor.slice(0, 8), 16) : 0;
+    const items = location.items.slice(from, from + limit);
+    const end = from + items.length, complete = location.discovery === 'complete';
+    sim.listLog.push({ id: location.id, complete, t: Date.now() });
+    return send(200, { locationId: location.id, engineEpoch: location.epoch, items, cursor: complete && end >= location.items.length ? null : cursorFor(end, location),
+      foundCount: location.items.length, discovery: location.discovery, inventoryComplete: complete });
+  }
+  if ((m = p.match(/^\/api\/browse\/items\/([0-9a-f]{32})\/([0-9a-f]{32})\/preview$/))) {
+    const location = sim.locations.get(m[1]);
+    if (!location || location.down) return send(404, { detail: 'This folder or item is not open in MediaWell. Open the folder again.' });
+    if (location.rootGone) return send(409, { detail: 'The folder is unavailable or was replaced. Open it again.' });
+    if (location.previewRefuse) return send(409, { detail: location.previewRefuse });
+    return send(200, svg(m[2].slice(-6)), 'image/svg+xml');
+  }
+  const file = p.slice(1) || 'index.html';
+  if (!['index.html', 'fixture.js', 'fixture.css'].includes(file)) return send(404, { detail: 'not found' });
+  fs.readFile(path.join(scratch, file)).then(data => { res.writeHead(200, { 'Content-Type': file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html' }); res.end(data); });
+}
+
+const results = [];
+let window, server, base;
+app.whenReady().then(async () => {
+  app.dock?.hide();
+  server = http.createServer((req, res) => { route(req, res).catch(error => { res.writeHead(500); res.end(String(error)); }); });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  base = `http://127.0.0.1:${server.address().port}/`;
+  window = new BrowserWindow({ width: 1440, height: 900, show: false, webPreferences: { sandbox: true, nodeIntegration: false, contextIsolation: true, backgroundThrottling: false } });
+  window.webContents.on('console-message', details => { if (details.level === 'error') console.error('renderer:', details.message); });
+  const js = source => window.webContents.executeJavaScript(source);
+  const q = (selector, expr = 'textContent') => js(`document.querySelector(${JSON.stringify(selector)})?.${expr}`);
+  const waitFor = async (check, name, ms = 9000) => { const until = Date.now() + ms; while (Date.now() < until) { if (await check()) return; await delay(40); } throw new Error('Timed out waiting for ' + name); };
+  const click = async selector => { assert(await js(`!!document.querySelector(${JSON.stringify(selector)})`), 'missing ' + selector); await js(`document.querySelector(${JSON.stringify(selector)}).click()`); await delay(70); };
+  const clickText = async (selector, text) => { assert(await js(`[...document.querySelectorAll(${JSON.stringify(selector)})].some(e=>e.textContent.includes(${JSON.stringify(text)}))`), `missing ${selector} "${text}"`);
+    await js(`[...document.querySelectorAll(${JSON.stringify(selector)})].find(e=>e.textContent.includes(${JSON.stringify(text)})).click()`); await delay(70); };
+  const shot = async name => { await delay(250); await fs.writeFile(path.join(shots, name + '.png'), (await window.webContents.capturePage()).toPNG()); };
+  const text = () => js(`document.querySelector('.mw-browser')?.innerText ?? ''`);
+  const tiles = () => js(`document.querySelectorAll('.mw-tile').length`);
+  const fresh = async (size = [1440, 900]) => { window.setContentSize(...size); sim.scenario = 'small'; sim.ignoreRendererClose = false; await window.loadURL(base); await waitFor(() => js(`document.querySelectorAll('.mw-tile').length===3`), 'imported library tiles'); };
+  const openSmall = async scenario => { sim.scenario = scenario || 'small'; await click('.mw-open-folder'); await waitFor(() => js(`document.querySelectorAll('.mw-location').length===2`), 'folder location'); await waitFor(() => text().then(t => /\b12 items\b/.test(t)), '12 items'); };
+  const contextKey = () => js(`(()=>{const t=document.querySelector('.mw-tile[aria-pressed="true"]')||document.querySelector('.mw-tile');t.focus();t.dispatchEvent(new KeyboardEvent('keydown',{code:'KeyK',key:'k',metaKey:true,bubbles:true,cancelable:true}));})()`);
+  const dialogTitle = () => q('.modal .modal-heading', 'textContent');
+  const dialogRows = () => js(`[...document.querySelectorAll('.modal .command-row')].map(r => ({ label: r.querySelector('button').textContent, disabled: r.querySelector('button').disabled }))`);
+  const closeDialog = async () => { await js(`document.querySelector('.modal [aria-label="Close dialog"]')?.click()`); await waitFor(() => js(`!document.querySelector('.modal')`), 'dialog closed'); };
+  const section = async (name, body) => {
+    try { await body(); results.push({ name, ok: true }); console.log('PASS', name); }
+    catch (error) { results.push({ name, ok: false }); console.log('FAIL', name, '::', String(error.message).split('\n').slice(0, 3).join(' | ')); }
+  };
+  const nav = label => clickText('nav[aria-label="Workspace views"] button', label);
+  const calls = () => js(`window.mediaWellRepairFixture.calls.slice()`);
+
+  await fresh();
+  assert.equal(window.isVisible(), false);
+  assert.equal(await js('typeof require'), 'undefined');
+
+  await section('SPEC-1 (renderer, simulated engine) a completed folder sends no list request after it completes', async () => {
+    await fresh();
+    await openSmall();
+    await delay(300);
+    const settled = sim.listLog.length;
+    await delay(900);
+    assert.equal(sim.listLog.length, settled, `${sim.listLog.length - settled} list requests after complete`);
+  });
+
+  await section('SPEC-6 one Locations rail, no empty inspector, routes reachable, at 1440 and 1000', async () => {
+    for (const [width, height] of [[1440, 900], [1000, 760]]) {
+      await fresh([width, height]);
+      const probe = () => js(`({ rails: document.querySelectorAll('.mw-rail').length, locations: document.querySelectorAll('.mw-locations').length,
+        leftRails: document.querySelectorAll('aside.mw-rail, aside.mw-locations').length, inspector: !!document.querySelector('.mw-browse-inspector'),
+        emptyColumn: document.querySelector('.mw-browse-inspector')?.getBoundingClientRect().width ?? 0, overflow: document.documentElement.scrollWidth > window.innerWidth,
+        views: [...document.querySelectorAll('nav[aria-label="Workspace views"] button')].map(b => b.textContent.trim()) })`);
+      let p = await probe();
+      assert.equal(p.leftRails, 1, `${width}: left rails ${p.leftRails}`);
+      assert.equal(p.rails, 0, `${width}: outer workspace rail present in Browse`);
+      assert.equal(p.locations, 1);
+      assert.equal(p.inspector, false, `${width}: inspector column with no selection`);
+      assert.equal(p.overflow, false);
+      assert.deepEqual(p.views, ['Browse', 'Library', 'Research Desk', 'Media'], 'workspace routes stay reachable');
+      await shot(`initial-${width}`);
+      await click('.mw-tile[data-id="image"]');
+      p = await probe();
+      assert.equal(p.inspector, true, `${width}: inspector appears with a selection`);
+      assert.ok(p.emptyColumn >= 200, 'inspector has its width: ' + p.emptyColumn);
+      assert.equal(p.overflow, false);
+      await shot(`selected-${width}`);
+      await js(`document.querySelector('.mw-tile[data-id="image"]').focus();document.querySelector('.mw-tile[data-id="image"]').dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true,cancelable:true}))`);
+      await delay(100);
+      p = await probe();
+      assert.equal(p.inspector, false, `${width}: cleared selection leaves an empty inspector`);
+      await nav('Library');
+      await waitFor(() => js(`document.querySelectorAll('.recording-row').length===3`), 'Library route');
+      assert.equal(await js(`document.querySelectorAll('.mw-rail').length`), 1, 'the workspace rail returns outside Browse');
+      await nav('Browse');
+      await waitFor(() => js(`!!document.querySelector('.mw-browser')`), 'Browse route');
+    }
+  });
+
+  await section('SPEC-7 a native refusal over a populated gallery shows the fixed text and keeps the collection; a cancel is silent', async () => {
+    await fresh();
+    await openSmall();
+    const before = await tiles();
+    sim.scenario = 'refuse';
+    await click('.mw-open-folder');
+    await waitFor(() => js(`[...document.querySelectorAll('[role=alert]')].some(e => e.textContent.includes('Close a browsed folder before opening another.'))`), 'refusal alert');
+    const alert = await js(`[...document.querySelectorAll('[role=alert]')].map(e => e.textContent)`);
+    assert.ok(alert.every(t => !/Error invoking|BrowseRefused/.test(t)), 'sanitised: ' + alert);
+    assert.equal(await tiles(), before, 'prior collection retained');
+    await shot('refusal-over-gallery');
+    sim.scenario = 'cancel';
+    await click('.mw-open-folder');
+    await delay(250);
+    assert.equal(await js(`document.querySelectorAll('[role=alert]').length`), 0, 'a new attempt clears the old refusal and a cancel adds none');
+    assert.equal(await tiles(), before);
+  });
+
+  await section('SPEC-4 a moved folder is reported unavailable (rail, banner, inspector), never "connected"', async () => {
+    await fresh();
+    await openSmall();
+    await waitFor(() => text().then(t => /Folder connected/.test(t)), 'connected before the move');
+    const location = [...sim.locations.values()].find(l => l.name === 'Synthetic small');
+    location.rootGone = true; // discovery state still says complete; the checked answer says the folder is gone
+    await clickText('.mw-location > button:first-child', 'Imported library');
+    await delay(60);
+    await clickText('.mw-location > button:first-child', 'Synthetic small');
+    await waitFor(() => text().then(t => /Folder unavailable/.test(t)), 'unavailable status');
+    const t = await text();
+    assert.ok(!/Folder connected/.test(t), 'still claims connected');
+    assert.match(await q('.mw-banner.warning'), /moved, renamed or replaced/);
+    await click('.mw-tile');
+    assert.match(await q('.mw-browse-inspector'), /Original unavailable/);
+    await shot('moved-folder-unavailable');
+  });
+
+  await section('SPEC-4 a refused preview shows the engine\'s recovery text and asks for a fresh folder check', async () => {
+    await fresh();
+    sim.scenario = 'refused-previews';
+    await click('.mw-open-folder');
+    await waitFor(() => js(`document.querySelectorAll('.mw-location').length===2`), 'folder');
+    await waitFor(() => text().then(t => /The source changed since it was listed/.test(t)), 'refusal text on the tiles');
+    const before = sim.availCalls;
+    await click('.mw-tile');
+    await waitFor(() => js(`/Open the folder again to refresh it/.test(document.querySelector('.mw-browse-inspector')?.innerText || '')`), 'refusal text in the inspector');
+    await waitFor(() => sim.availCalls > before, 'availability recheck after a refused preview', 3000);
+  });
+
+  await section('STANDARDS-1 A: no earlier selection; a gallery selection governs the real Command-K registry path', async () => {
+    await fresh();
+    await openSmall();
+    await click('.mw-tile[data-id]:not([data-id="image"]):not([data-id="pending"]):not([data-id="audio"])');
+    await contextKey();
+    await waitFor(async () => (await dialogTitle()) === 'Source actions', 'source actions panel', 2500);
+    const rows = await dialogRows();
+    const labels = rows.map(r => r.label);
+    assert.ok(labels.includes('Inspect selected source') && !rows.find(r => r.label === 'Inspect selected source').disabled, 'inspect available: ' + labels);
+    assert.ok(!labels.includes('Copy source reference') && !labels.includes('Select current source for summary'), 'folder items have no library reference: ' + labels);
+    await shot('context-actions-folder');
+    await clickText('.modal .command-row button', 'Inspect selected source');
+    await waitFor(() => js(`!document.querySelector('.modal')`), 'panel closes');
+    await delay(200);
+    assert.match(await q('.mw-browse-inspector h3'), /^synthetic-/);
+    assert.ok(await js(`!!document.querySelector('.mw-browser')`), 'stays in Browse');
+  });
+
+  await section('STANDARDS-1 B: a stale Library selection never receives the gallery selection\'s commands', async () => {
+    await fresh();
+    await openSmall();
+    await nav('Library');
+    await waitFor(() => js(`document.querySelectorAll('.recording-row').length===3`), 'Library rows');
+    await js(`document.querySelector('.recording-row[title="Synthetic artwork photograph"]').click()`);
+    await waitFor(async () => (await calls()).includes('recordings/image/passages'), 'library source selected');
+    const callsBefore = (await calls()).filter(c => /passages|source/.test(c)).length;
+    await nav('Browse');
+    await waitFor(() => js(`!!document.querySelector('.mw-browser')`), 'Browse');
+    await clickText('.mw-location > button:first-child', 'Synthetic small');
+    await waitFor(() => js(`document.querySelectorAll('.mw-tile').length>=12`), 'folder tiles');
+    const target = await js(`[...document.querySelectorAll('.mw-tile')].find(t => t.dataset.id !== 'image').dataset.id`);
+    await click(`.mw-tile[data-id="${target}"]`);
+    await contextKey();
+    await waitFor(async () => (await dialogTitle()) === 'Source actions', 'source actions panel', 2500);
+    await clickText('.modal .command-row button', 'Inspect selected source');
+    await delay(300);
+    const name = await js(`document.querySelector('.mw-tile[data-id="${target}"] strong').textContent`);
+    assert.equal(await q('.mw-browse-inspector h3'), name, 'inspector shows the gallery selection');
+    assert.equal(await js(`!!document.querySelector('.mw-browser')`), true, 'did not jump to the Media view');
+    assert.equal((await calls()).filter(c => /passages|source/.test(c)).length, callsBefore, 'no legacy-source request');
+  });
+
+  await section('STANDARDS-1 C: an imported-library item in the gallery uses its own canonical id', async () => {
+    await fresh();
+    await openSmall();
+    await nav('Library');
+    await js(`document.querySelector('.recording-row[title="Synthetic radio discussion"]').click()`);
+    await waitFor(async () => (await calls()).includes('recordings/audio/passages'), 'older Library selection');
+    await nav('Browse');
+    await clickText('.mw-location > button:first-child', 'Imported library');
+    await click('.mw-tile[data-id="image"]');
+    await contextKey();
+    await waitFor(async () => (await dialogTitle()) === 'Source actions', 'source actions panel', 2500);
+    const labels = (await dialogRows()).map(r => r.label);
+    assert.ok(labels.includes('Inspect selected source') && labels.includes('Copy source reference') && labels.includes('Select current source for summary'), labels.join(', '));
+    await clickText('.modal .command-row button', 'Select current source for summary');
+    await delay(250);
+    assert.match(await js(`document.querySelector('.mw-footer').innerText`), /1 sources selected for summary/);
+    await nav('Library');
+    assert.equal(await js(`document.querySelector('input[aria-label="Select Synthetic artwork photograph for summary"]').checked`), true, 'summary selection is the canonical id image');
+    assert.equal(await js(`document.querySelector('input[aria-label="Select Synthetic radio discussion for summary"]').checked`), false, 'not the stale Library source');
+    await nav('Browse');
+    await clickText('.mw-location > button:first-child', 'Imported library');
+    await click('.mw-tile[data-id="image"]');
+    await contextKey();
+    await waitFor(async () => (await dialogTitle()) === 'Source actions', 'panel again', 2500);
+    await clickText('.modal .command-row button', 'Inspect selected source');
+    await waitFor(async () => (await calls()).includes('recordings/image/passages'), 'inspect reads the canonical id', 3000);
+    assert.equal(await js(`document.querySelector('nav[aria-label="Workspace views"] button[aria-current="page"]').textContent.trim()`), 'Media');
+  });
+
+  await section('STANDARDS-1 D: Library keeps its own source commands outside Browse', async () => {
+    await fresh();
+    await nav('Library');
+    await js(`document.querySelector('.recording-row[title="Synthetic artwork photograph"]').click()`);
+    await waitFor(async () => (await calls()).includes('recordings/image/passages'), 'library source');
+    await js(`document.querySelector('.recording-row[title="Synthetic artwork photograph"]').focus();document.querySelector('.recording-row[title="Synthetic artwork photograph"]').dispatchEvent(new KeyboardEvent('keydown',{code:'KeyK',key:'k',metaKey:true,bubbles:true,cancelable:true}))`);
+    await waitFor(async () => (await dialogTitle()) === 'Source actions', 'panel in Library', 2500);
+    const labels = (await dialogRows()).map(r => r.label);
+    assert.ok(labels.includes('Inspect selected source'), labels.join(', '));
+    await closeDialog();
+  });
+
+  // ---- Native owner binding: the real authority and the real window events (runtime and dialog stubbed) ----
+  await section('SPEC-5 a reloaded page releases the unsaved grants it opened and never a grant the CLI owns', async () => {
+    const moduleUrl = pathToFileURL(process.env.MEDIAWELL_BROWSE_MODULE || path.join(root, 'desktop/mediawell-browse.mjs')).href;
+    const mod = await import(moduleUrl);
+    assert.equal(typeof mod.bindBrowseOwner, 'function', 'bindBrowseOwner is exported');
+    const folder = await fs.mkdtemp(path.join(scratch, 'granted-'));
+    const runtime = { state: { status: 'ready' }, browseControl: async (operation, body) => {
+      if (operation === 'grant') return new Response(JSON.stringify(stateOf(make({ target: 12, name: path.basename(body.path) }))), { status: 200 });
+      sim.revoked.push(body.locationId); sim.locations.delete(body.locationId);
+      return new Response(JSON.stringify({ locationId: body.locationId, revoked: true }), { status: 200 });
+    } };
+    authority = mod.createBrowseAuthority({ runtime, dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: [folder] }) }, window: null });
+    mod.bindBrowseOwner({ contents: window.webContents, authority });
+    try {
+      await fresh();
+      sim.scenario = 'native';
+      sim.ignoreRendererClose = true; // the page's own asynchronous close does not complete at unload
+      await click('.mw-open-folder');
+      await waitFor(() => js(`document.querySelectorAll('.mw-location').length===2`), 'native folder');
+      const owned = [...sim.locations.keys()].at(-1);
+      const cli = (await authority.dispatch({ action: 'browse-open', input: { path: folder } })).locationId;
+      await js(`location.hash = '#same-document'`);
+      await delay(250);
+      assert.deepEqual(sim.revoked, [], 'a same-document navigation releases nothing');
+      await window.loadURL(base); // reload: main-frame navigation
+      await waitFor(() => sim.revoked.includes(owned), 'owned grant revoked by main when the page was reloaded', 3000);
+      assert.ok(!sim.revoked.includes(cli), 'the CLI grant is not the page\'s to release');
+      assert.ok(sim.locations.has(cli));
+      // A grant that arrives from a dialog opened by the page that has since gone is closed at once.
+      let release;
+      const slow = mod.createBrowseAuthority({ runtime, dialog: { showOpenDialog: () => new Promise(resolve => { release = () => resolve({ canceled: false, filePaths: [folder] }); }) }, window: null });
+      const opening = slow.openFolder();
+      await delay(30);
+      await slow.releaseOwned();
+      release();
+      const late = await opening;
+      assert.deepEqual(late, { opened: false });
+      assert.ok(sim.revoked.length >= 2, 'the late grant was revoked');
+    } finally { authority = null; await fs.rm(folder, { recursive: true, force: true }); }
+  });
+
+  const failed = results.filter(r => !r.ok);
+  console.log(`MEDIAWELL_REPAIRS ${results.length - failed.length}/${results.length} passed`);
+  server.close(); window.destroy();
+  app.exit(failed.length ? 1 : 0);
+}).catch(error => { console.error(error.stack); app.exit(1); });

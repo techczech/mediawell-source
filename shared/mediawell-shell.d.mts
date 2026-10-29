@@ -14,6 +14,6 @@ export type ContentVerb = 'research/search' | 'research/operations' | 'research/
 export const contentVerbs: Record<string, ContentVerb>;
 export const commandKinds: Record<string, { kind: string; verb?: string; reason?: string }>;
 
-export function makeCommandContext(input: {available: string[]; selected: boolean; query: string; busy: boolean; desktop?: any}): ShellContext;
+export function makeCommandContext(input: {available: string[]; selected: boolean; query: string; busy: boolean; desktop?: any; extraDisabled?: Record<string, string>}): ShellContext;
 
 export const inferenceKeys: string[];

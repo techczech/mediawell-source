@@ -9,7 +9,7 @@ import { startContentBroker, ContentAccessUnavailable } from './mediawell-conten
 import { saveResearch } from './mediawell-research.cjs';
 import { startSettingsBroker } from './mediawell-settings-broker.mjs';
 import { openTeaching } from './mediawell-teaching.mjs';
-import { createBrowseAuthority, installBrowseIpc } from './mediawell-browse.mjs';
+import { bindBrowseOwner, createBrowseAuthority, installBrowseIpc } from './mediawell-browse.mjs';
 
 export async function installMediaWellShell({ electron, mainWindow, runtime, support, hidden, validateMain, teachingAssets = null, beforeProjectSwitch = () => {} }) {
   const { app, BrowserWindow, ipcMain, session, safeStorage } = electron;
@@ -53,6 +53,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   // Folder browsing: native grants from the window's dialog or the CLI's explicit folder,
   // under the same active-project lease; reads take issued references only.
   const browse = createBrowseAuthority({ runtime, dialog: electron.dialog, window: mainWindow, leased });
+  bindBrowseOwner({ contents: mainWindow.webContents, authority: browse });
   let contentBroker = null;
   try {
     contentBroker = await startContentBroker({ support, runtime, teaching, setup: runtimeSetup, browse });

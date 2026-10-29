@@ -17,8 +17,10 @@ export const itemMeta = (item: CollectionItem): string => {
 };
 
 /** Why there is no picture, in plain words; null when a picture is expected. */
-export function previewNote(item: CollectionItem, failed: boolean): string | null {
+export function previewNote(item: CollectionItem, failed: boolean, rootUnavailable = false, refusal?: string): string | null {
   if (item.availability !== 'available') return AVAILABILITY[item.availability];
+  if (rootUnavailable) return 'Folder unavailable';
+  if (refusal) return refusal;
   if (item.kind === 'image') return failed || item.previewState === 'failed' ? 'Preview could not be made' : item.previewState === 'unsupported' ? 'No preview for this image type' : null;
   if (item.kind === 'document') return 'No reader for documents yet';
   if (item.kind === 'text') return 'Text file';
@@ -44,9 +46,9 @@ export function usePreview(queue: PreviewQueue, id: string, url: string | null) 
   return result;
 }
 
-function Card({ item, queue, selected, tab, onSelect }: { item: CollectionItem; queue: PreviewQueue; selected: boolean; tab: boolean; onSelect: () => void }) {
+function Card({ item, queue, selected, tab, rootUnavailable, onSelect }: { item: CollectionItem; queue: PreviewQueue; selected: boolean; tab: boolean; rootUnavailable: boolean; onSelect: () => void }) {
   const preview = usePreview(queue, item.id, item.previewUrl);
-  const note = previewNote(item, preview?.state === 'failed');
+  const note = preview?.state === 'ready' ? null : previewNote(item, preview?.state === 'failed', rootUnavailable, preview?.state === 'failed' ? preview.refusal : undefined);
   return <button
     type="button" className={`mw-tile${selected ? ' selected' : ''}`} data-id={item.id} aria-pressed={selected} tabIndex={tab ? 0 : -1}
     style={{ height: ROW }} onClick={onSelect} title={item.name}>
@@ -62,8 +64,8 @@ function Card({ item, queue, selected, tab, onSelect }: { item: CollectionItem; 
   </button>;
 }
 
-export function SourceGrid({ items, selectedId, queue, onSelect, onClear, label }: {
-  items: CollectionItem[]; selectedId: string | null; queue: PreviewQueue; onSelect: (id: string) => void; onClear: () => void; label: string;
+export function SourceGrid({ items, selectedId, queue, onSelect, onClear, label, rootUnavailable = false }: {
+  items: CollectionItem[]; selectedId: string | null; queue: PreviewQueue; onSelect: (id: string) => void; onClear: () => void; label: string; rootUnavailable?: boolean;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const [box, setBox] = useState({ width: 900, height: 600 });
@@ -110,7 +112,7 @@ export function SourceGrid({ items, selectedId, queue, onSelect, onClear, label 
   return <div ref={scroller} className="mw-gallery-scroll" onScroll={event => setTop(event.currentTarget.scrollTop)} onKeyDown={key} role="group" aria-label={label}>
     <div className="mw-gallery-spacer" style={{ height: range.totalHeight, paddingTop: range.padTop }}>
       <div className="mw-gallery-grid" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, gap: CARD.gap }} data-mounted={mounted.length}>
-        {mounted.map(item => <Card key={item.id} item={item} queue={queue} selected={item.id === selectedId} tab={item.id === tabId} onSelect={() => onSelect(item.id)} />)}
+        {mounted.map(item => <Card key={item.id} item={item} queue={queue} selected={item.id === selectedId} tab={item.id === tabId} rootUnavailable={rootUnavailable} onSelect={() => onSelect(item.id)} />)}
       </div>
     </div>
   </div>;

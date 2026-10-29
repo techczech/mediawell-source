@@ -4,7 +4,13 @@
 export const PREVIEW_CONCURRENCY = 4;
 export const PREVIEW_RETAINED = { entries: 300, bytes: 64 * 1024 * 1024 } as const;
 
-export type PreviewResult = { state: 'ready'; url: string } | { state: 'failed' };
+/** The engine refused a checked preview. `detail` is its fixed, path-free text (moved, changed,
+ *  replaced or unreadable source), safe to show as recovery guidance. */
+export class PreviewRefused extends Error {
+  constructor(readonly status: number, readonly detail: string | null) { super('preview refused'); this.name = 'PreviewRefused'; }
+}
+
+export type PreviewResult = { state: 'ready'; url: string } | { state: 'failed'; refusal?: string };
 type Waiter = (result: PreviewResult) => void;
 type Job = { key: string; url: string; waiters: Set<Waiter>; controller: AbortController | null; running: boolean };
 
@@ -17,7 +23,11 @@ export type PreviewDeps = {
 export const browserPreviewDeps: PreviewDeps = {
   fetchImage: async (url, signal) => {
     const response = await fetch(url, { signal });
-    if (!response.ok) throw new Error('preview refused');
+    if (!response.ok) {
+      let detail: string | null = null;
+      try { const body = await response.json(); if (typeof body?.detail === 'string' && body.detail.length <= 300) detail = body.detail; } catch { /* keep the generic text */ }
+      throw new PreviewRefused(response.status, detail);
+    }
     return response.blob();
   },
   createURL: blob => URL.createObjectURL(blob),
@@ -33,6 +43,8 @@ export class PreviewQueue {
   private disposed = false;
   /** Highest number of simultaneous requests seen; for the bounded-concurrency check. */
   peak = 0;
+  /** Called when the engine refuses a preview of a source (moved, changed, replaced): the caller rechecks the folder. */
+  onRefused: ((status: number) => void) | null = null;
   constructor(private deps: PreviewDeps = browserPreviewDeps, private concurrency = PREVIEW_CONCURRENCY) {}
 
   get retained() { return { entries: this.kept.size, bytes: this.keptBytes }; }
@@ -90,7 +102,10 @@ export class PreviewQueue {
       const blob = await this.deps.fetchImage(job.url, job.controller!.signal);
       if (this.jobs.get(job.key) !== job || job.controller!.signal.aborted || this.disposed) result = { state: 'failed' }; // stale: dropped
       else { result = { state: 'ready', url: this.keep(job.key, blob) }; }
-    } catch { result = { state: 'failed' }; }
+    } catch (error) {
+      result = error instanceof PreviewRefused && error.detail ? { state: 'failed', refusal: error.detail } : { state: 'failed' };
+      if (error instanceof PreviewRefused && this.jobs.get(job.key) === job && !this.disposed) this.onRefused?.(error.status);
+    }
     finally { this.active--; }
     if (this.jobs.get(job.key) === job) {
       this.jobs.delete(job.key);

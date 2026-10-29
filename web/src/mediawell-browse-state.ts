@@ -46,15 +46,20 @@ export type Collection = {
   items: CollectionItem[];
   cursor: string | null;
   discovery: BrowseDiscovery;
+  /** The engine finished discovery. It says nothing about how many pages this window has loaded. */
   inventoryComplete: boolean;
+  /** Every page up to the end of a completed inventory has been loaded: only then are the rows held the whole collection. */
+  retrieved: boolean;
   foundCount: number;
   foundBytes: number;
-  /** Bytes of the rows held so far; the larger of this and the engine's count is shown. */
+  /** Bytes of the rows held so far. */
   listedBytes: number;
   skipped: number;
   limitReached: boolean;
   /** The location can no longer be reached (engine restarted, folder gone). */
   disconnected: boolean;
+  /** The engine's checked answer about the granted folder itself; 'unknown' until asked. Not discovery metadata. */
+  root: 'unknown' | 'available' | 'unavailable';
   failure: string | null;
 };
 
@@ -75,7 +80,9 @@ export const initialBrowseState: BrowseState = { collections: {}, order: [], act
 
 export type BrowseAction =
   | { type: 'opened'; location: BrowseLocationState }
-  | { type: 'page'; page: BrowsePage }
+  /** `keepFlags`: the page started before a newer state answer, so it adds rows but does not move discovery flags. */
+  | { type: 'page'; page: BrowsePage; keepFlags?: boolean }
+  | { type: 'root'; key: string; root: 'available' | 'unavailable' }
   | { type: 'location'; location: BrowseLocationState }
   | { type: 'catalogue'; items: CollectionItem[] }
   | { type: 'activate'; key: string }
@@ -97,20 +104,20 @@ export function folderItem(row: BrowseItem, previewUrl: string | null): Collecti
 
 const folderCollection = (location: BrowseLocationState): Collection => ({
   key: location.locationId, source: 'folder', title: location.name, path: location.displayPath, locationId: location.locationId,
-  engineEpoch: location.engineEpoch, items: [], cursor: null, discovery: location.discovery, inventoryComplete: location.inventoryComplete,
+  engineEpoch: location.engineEpoch, items: [], cursor: null, discovery: location.discovery, inventoryComplete: location.inventoryComplete, retrieved: false,
   foundCount: location.foundCount, foundBytes: location.foundBytes, listedBytes: 0, skipped: location.skipped, limitReached: location.limitReached,
-  disconnected: false, failure: null,
+  disconnected: false, root: 'unknown', failure: null,
 });
 
 const withState = (collection: Collection, location: BrowseLocationState): Collection => ({
-  ...collection, discovery: location.discovery, inventoryComplete: location.inventoryComplete, foundCount: location.foundCount,
+  ...collection, discovery: location.discovery, inventoryComplete: location.inventoryComplete, retrieved: collection.retrieved && location.discovery === 'complete', foundCount: location.foundCount,
   foundBytes: location.foundBytes, skipped: location.skipped, limitReached: location.limitReached, disconnected: false, failure: null,
 });
 
 /** Engine epoch change: the old cursor and rows belong to a previous engine. They are dropped
  *  rather than matched by position, and a selection is kept only if its id is issued again. */
 function resetEpoch(collection: Collection, epoch: string): Collection {
-  return { ...collection, engineEpoch: epoch, items: [], cursor: null, inventoryComplete: false, foundCount: 0, foundBytes: 0, listedBytes: 0 };
+  return { ...collection, engineEpoch: epoch, items: [], cursor: null, inventoryComplete: false, retrieved: false, foundCount: 0, foundBytes: 0, listedBytes: 0 };
 }
 
 const clear = (state: BrowseState, patch: Partial<BrowseState> = {}): BrowseState => ({ ...state, selectedId: null, ...patch });
@@ -142,8 +149,11 @@ export function browseReducer(state: BrowseState, action: BrowseAction): BrowseS
       const known = new Set(base.items.map(item => item.id));
       const fresh = action.page.items.filter(row => !known.has(row.itemId)).map(row => folderItem(row, previewUrl(row)));
       const items = fresh.length ? [...base.items, ...fresh] : base.items;
-      const collection: Collection = { ...base, engineEpoch: action.page.engineEpoch, items, cursor: action.page.cursor, discovery: action.page.discovery,
-        inventoryComplete: action.page.inventoryComplete, foundCount: Math.max(action.page.foundCount, items.length), disconnected: false, failure: null,
+      const flags = action.keepFlags && base.engineEpoch === action.page.engineEpoch
+        ? { discovery: base.discovery, inventoryComplete: base.inventoryComplete, foundCount: Math.max(base.foundCount, items.length), disconnected: base.disconnected, failure: base.failure }
+        : { discovery: action.page.discovery, inventoryComplete: action.page.inventoryComplete, foundCount: Math.max(action.page.foundCount, items.length), disconnected: false, failure: null };
+      const collection: Collection = { ...base, ...flags, engineEpoch: action.page.engineEpoch, items, cursor: action.page.cursor,
+        retrieved: action.page.cursor === null && flags.discovery === 'complete',
         listedBytes: base.listedBytes + fresh.reduce((sum, row) => sum + (row.sizeBytes ?? 0), 0) };
       return { ...next, collections: { ...next.collections, [current.key]: collection } };
     }
@@ -151,8 +161,8 @@ export function browseReducer(state: BrowseState, action: BrowseAction): BrowseS
       const previous = state.collections[CATALOGUE_KEY];
       const collection: Collection = {
         key: CATALOGUE_KEY, source: 'catalogue', title: 'Imported library', path: '', locationId: null, engineEpoch: null, items: action.items, cursor: null,
-        discovery: 'complete', inventoryComplete: true, foundCount: action.items.length, foundBytes: action.items.reduce((sum, item) => sum + (item.sizeBytes ?? 0), 0),
-        listedBytes: 0, skipped: 0, limitReached: false, disconnected: false, failure: null,
+        discovery: 'complete', inventoryComplete: true, retrieved: true, foundCount: action.items.length, foundBytes: action.items.reduce((sum, item) => sum + (item.sizeBytes ?? 0), 0),
+        listedBytes: 0, skipped: 0, limitReached: false, disconnected: false, root: 'available', failure: null,
       };
       const selected = state.selectedId && state.activeKey === CATALOGUE_KEY && !action.items.some(item => item.id === state.selectedId);
       return { ...state, collections: { ...state.collections, [CATALOGUE_KEY]: previous ? { ...previous, ...collection } : collection },
@@ -166,6 +176,10 @@ export function browseReducer(state: BrowseState, action: BrowseAction): BrowseS
       const order = state.order.filter(key => key !== action.key);
       return { ...state, collections: rest, order, activeKey: state.activeKey === action.key ? order[0] ?? null : state.activeKey,
         selectedId: state.activeKey === action.key ? null : state.selectedId };
+    }
+    case 'root': {
+      const current = state.collections[action.key];
+      return current && current.root !== action.root ? { ...state, collections: { ...state.collections, [action.key]: { ...current, root: action.root } } } : state;
     }
     case 'disconnected': {
       const current = state.collections[action.key];
@@ -200,12 +214,13 @@ export function visibleItems(collection: Collection | null, query: string, sort:
   return rows.map(({ item }) => item);
 }
 
-export type ViewState = 'no-folder' | 'searching' | 'empty' | 'no-matches' | 'stopped' | 'failed' | 'disconnected' | 'populated';
+export type ViewState = 'no-folder' | 'searching' | 'empty' | 'no-matches' | 'stopped' | 'failed' | 'disconnected' | 'unavailable' | 'populated';
 
 /** The distinct states the surface distinguishes; each has its own copy and recovery. */
 export function viewState(collection: Collection | null, visibleCount: number): ViewState {
   if (!collection) return 'no-folder';
   if (collection.disconnected) return 'disconnected';
+  if (collection.root === 'unavailable' && !collection.items.length) return 'unavailable';
   if (collection.failure || collection.discovery === 'failed') return 'failed';
   if (collection.items.length && !visibleCount) return 'no-matches';
   if (collection.items.length) return 'populated';
@@ -217,9 +232,21 @@ export function viewState(collection: Collection | null, visibleCount: number): 
 export const fileSize = (bytes: number | null): string => bytes === null ? 'Size not reported'
   : bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : bytes >= 1e3 ? `${Math.round(bytes / 1e3)} KB` : `${bytes} bytes`;
 
+/** Rows held, said truthfully: an exact total only when every page of a finished inventory is held. A finished
+ *  scan with pages still to load gives its final total and how many are loaded; the filter covers loaded rows only. */
 export const countLabel = (collection: Collection, visible: number, query: string): string => {
-  const total = collection.inventoryComplete ? `${collection.items.length} items` : `${collection.items.length} found so far`;
-  return query.trim() ? `${visible} of ${total}` : total;
+  const held = collection.items.length;
+  const filtered = !!query.trim();
+  if (collection.retrieved) return filtered ? `${visible} of ${held} items` : `${held} items`;
+  if (collection.inventoryComplete) return filtered ? `${visible} of ${held} loaded (${collection.foundCount} found)` : `${held} of ${collection.foundCount} loaded`;
+  return filtered ? `${visible} of ${held} found so far` : `${held} found so far`;
+};
+
+/** Bytes said truthfully: the engine's authoritative total (refreshed from its state) beside what is loaded. */
+export const bytesLabel = (collection: Collection): string => {
+  if (collection.retrieved) return fileSize(Math.max(collection.foundBytes, collection.listedBytes));
+  if (collection.inventoryComplete) return `${fileSize(collection.listedBytes)} loaded of ${fileSize(collection.foundBytes)}`;
+  return `${fileSize(Math.max(collection.foundBytes, collection.listedBytes))} found so far`;
 };
 
 export const selectedItem = (collection: Collection | null, id: string | null): CollectionItem | null =>

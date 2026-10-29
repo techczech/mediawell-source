@@ -149,8 +149,9 @@ export function legacyChord(text) {
 export const contentVerbs = { run: 'research/search', ask: 'research/operations', 'summarise-source':'research/operations', 'summarise-selected':'research/operations', 'research-refresh':'research/results/{id}', 'research-export':'research/results/{id}/markdown', 'research-cancel':'research/results/{id}/control', 'research-resume':'research/results/{id}/control', inspect: 'recordings/{id}/source', 'desktop-import-review': 'desktop/import/preview', 'desktop-import-files': 'desktop/import/analyse', 'desktop-import-folder': 'desktop/import/analyse', 'desktop-import-zip': 'desktop/import/analyse', 'desktop-import-confirm': 'desktop/import', 'desktop-import-cancel': 'desktop/import/cancel', 'desktop-reindex': 'desktop/process', 'desktop-process-start': 'desktop/process', 'desktop-process-pause': 'desktop/process', 'desktop-process-resume': 'desktop/process', 'desktop-process-retry': 'desktop/process', 'desktop-export': 'desktop/export' };
 export const commandKinds = Object.fromEntries(registry.defs.map(d => [d.id, contentVerbs[d.id] ? { kind: 'content', verb: contentVerbs[d.id] } : { kind: d.group === 'App' ? 'settings' : 'view', reason: 'ui-navigation' }]));
 
-export function makeCommandContext({ available, selected, query, busy, desktop }) {
-  const disabled = {};
+export function makeCommandContext({ available, selected, query, busy, desktop, extraDisabled }) {
+  // `extraDisabled`: reasons the active view gives for actions its current selection cannot take.
+  const disabled = { ...extraDisabled };
   const off = (ids, reason) => { for (const id of ids) disabled[id] = reason; };
   if (!query?.trim()) off(['run', 'ask'], 'Enter a search question first.');
   if (busy) off(['run', 'ask','summarise-source','summarise-selected','summary-select','research-export','research-resume'], 'Wait for the current operation.');

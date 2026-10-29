@@ -127,7 +127,7 @@ export function TeachingPage({ app,teaching }: {
   const bindings=registry.bindingsOf(app.preferences.prefs.bindings);
   const all=[...app.commands,...teaching.commands];
   const context=makeCommandContext({
-    selected: !!app.selected,query: app.query,busy: app.busy,desktop: app.desktop,
+    selected: app.commandSelected,extraDisabled: app.commandDisabled,query: app.query,busy: app.busy,desktop: app.desktop,
     available: all.map(c => c.id==='help'? 'cheat':c.id)
   });
   const commandRows=registry.paletteList(context);
@@ -142,7 +142,7 @@ export function TeachingPage({ app,teaching }: {
 
     <div className="mw-teaching-top">
       <button onClick={() => app.setPanel(null)}>
-        <ArrowLeft size={16} />Return to {app.view==='library'? 'Library':app.view==='media'? 'Media':'Research Desk'}
+        <ArrowLeft size={16} />Return to {app.view==='browse'? 'Browse':app.view==='library'? 'Library':app.view==='media'? 'Media':'Research Desk'}
       </button>
       <button onClick={() => void teaching.change({ action: 'hide' })}>Hide title-bar button</button>
     </div>

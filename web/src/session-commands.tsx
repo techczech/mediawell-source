@@ -64,7 +64,7 @@ export function Modal({open,onClose,title,children,afterClose}:{open:boolean;onC
  return <Dialog.Root open={open} onOpenChange={o=>!o&&onClose()}><Dialog.Portal><Dialog.Overlay className="overlay"/><Dialog.Content className="modal" aria-describedby={undefined} onCloseAutoFocus={e=>{if(afterClose?.())e.preventDefault()}}><div className="modal-heading"><Dialog.Title>{title}</Dialog.Title><Dialog.Close className="icon-button" aria-label="Close dialog"><X size={20}/></Dialog.Close></div>{children}</Dialog.Content></Dialog.Portal></Dialog.Root>
 }
 
-export function CommandPanel(props: {panel:string|null;setPanel:(v:string|null)=>void;commands:Command[];preferences:ReturnType<typeof usePreferences>;settingsContent?:(filter:string)=>React.ReactNode;desktop?:boolean;selected?:boolean;query?:string;busy?:boolean;desktopState?:unknown}){
+export function CommandPanel(props: {panel:string|null;setPanel:(v:string|null)=>void;commands:Command[];preferences:ReturnType<typeof usePreferences>;settingsContent?:(filter:string)=>React.ReactNode;desktop?:boolean;selected?:boolean;disabled?:Record<string,string>;query?:string;busy?:boolean;desktopState?:unknown}){
  if(window.archiveDesktop?.shellState)return <MediaWellCommandPanel {...props} selected={!!props.selected}/>;
  return <LegacyCommandPanel {...props}/>;
 }

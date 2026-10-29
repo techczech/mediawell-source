@@ -242,3 +242,53 @@ test('previews: shared requests share one fetch; retained URLs are bounded, evic
   assert.ok(open > 0 && q.retained.entries === 0);
   q2.dispose();
 });
+
+// ---- Review repairs (2026-10-29) ----
+test('a finished scan with pages still to load is labelled as loaded, not as an exact total (SPEC-2)', async () => {
+  const s = await load('mediawell-browse-state');
+  let state = s.browseReducer(s.initialBrowseState, { type: 'opened', location: location({ discovery: 'complete', inventoryComplete: true, foundCount: 5, foundBytes: 5000 }) });
+  state = s.browseReducer(state, { type: 'page', page: page([row(1)], { discovery: 'complete', inventoryComplete: true, foundCount: 5 }) });
+  let c = state.collections[state.activeKey];
+  assert.equal(c.retrieved, false);
+  assert.equal(s.countLabel(c, 1, ''), '1 of 5 loaded');
+  assert.equal(s.countLabel(c, 1, 'photo'), '1 of 1 loaded (5 found)');
+  assert.equal(s.bytesLabel(c), '1 KB loaded of 5 KB');
+  state = s.browseReducer(state, { type: 'page', page: page([row(2), row(3), row(4), row(5)], { discovery: 'complete', inventoryComplete: true, foundCount: 5, cursor: null }) });
+  c = state.collections[state.activeKey];
+  assert.equal(c.retrieved, true);
+  assert.equal(s.countLabel(c, 5, ''), '5 items');
+  assert.equal(s.bytesLabel(c), '5 KB');
+});
+
+test('a completed empty-looking open is not retrieved until its last page arrives, and a state refresh keeps that truth (SPEC-2)', async () => {
+  const s = await load('mediawell-browse-state');
+  let state = s.browseReducer(s.initialBrowseState, { type: 'opened', location: location({ discovery: 'complete', inventoryComplete: true, foundCount: 12 }) });
+  assert.equal(state.collections[state.activeKey].retrieved, false, 'complete before the first page is not "all loaded"');
+  state = s.browseReducer(state, { type: 'location', location: location({ discovery: 'complete', inventoryComplete: true, foundCount: 12, foundBytes: 9000 }) });
+  const c = state.collections[state.activeKey];
+  assert.equal(c.foundBytes, 9000, 'bytes come from the refreshed engine state');
+  assert.equal(s.countLabel(c, 0, ''), '0 of 12 loaded');
+});
+
+test('a page that started before a newer state answer adds rows but does not move discovery flags (SPEC-3)', async () => {
+  const s = await load('mediawell-browse-state');
+  let state = s.browseReducer(s.initialBrowseState, { type: 'opened', location: location() });
+  state = s.browseReducer(state, { type: 'location', location: location({ discovery: 'stopped', foundCount: 2 }) });
+  state = s.browseReducer(state, { type: 'page', page: page([row(1), row(2)], { discovery: 'running' }), keepFlags: true });
+  const c = state.collections[state.activeKey];
+  assert.equal(c.items.length, 2);
+  assert.equal(c.discovery, 'stopped');
+});
+
+test('the checked folder answer is its own state: unavailable has its own view and never reads as disconnected or empty (SPEC-4)', async () => {
+  const s = await load('mediawell-browse-state');
+  let state = s.browseReducer(s.initialBrowseState, { type: 'opened', location: location({ discovery: 'complete', inventoryComplete: true }) });
+  assert.equal(state.collections[state.activeKey].root, 'unknown');
+  state = s.browseReducer(state, { type: 'root', key: state.activeKey, root: 'unavailable' });
+  assert.equal(s.viewState(state.collections[state.activeKey], 0), 'unavailable');
+  state = s.browseReducer(state, { type: 'page', page: page([row(1)], { discovery: 'complete', inventoryComplete: true, cursor: null }) });
+  assert.equal(s.viewState(state.collections[state.activeKey], 1), 'populated', 'found rows stay on screen');
+  assert.equal(state.collections[state.activeKey].root, 'unavailable', 'a page does not claim the folder is back');
+  state = s.browseReducer(state, { type: 'root', key: state.activeKey, root: 'available' });
+  assert.equal(state.collections[state.activeKey].root, 'available');
+});

@@ -178,6 +178,30 @@ export function useMediaWell() {
   const source=recordings.find(r => r.id===sourceId);
   const visible=recordings.filter(r => (!mediaKind||r.media_kind===mediaKind)&&`${r.title} ${r.status} ${r.mime_type||''}`.toLowerCase().includes(filter.toLowerCase()))
     .sort((a,b) => sort==='duration'? (b.duration??-1)-(a.duration??-1):sort==='status'? a.status.localeCompare(b.status)||a.title.localeCompare(b.title):a.title.localeCompare(b.title));
+  // The selection that source commands act on belongs to the active view. In Browse it is the
+  // gallery's selection, never the Library's: a source chosen earlier in another view cannot be
+  // inspected, copied or put into a summary from here.
+  const gallery=view==='browse'? browse.selected:null;
+  const commandSelected=view==='browse'? !!gallery:!!selected;
+  const folderItem=gallery?.source==='folder';
+  const commandDisabled: Record<string,string>=folderItem? {
+    copy: 'Folder items have no library reference yet. Register the source first.',
+    'summary-select': 'Folder items cannot be summarised until they are in the library.'
+  }:{};
+  const galleryCommands: Command[]=gallery? [
+    { id: 'inspect',label: 'Inspect selected source',shortcut: '',context: true,run: () => {
+      if(gallery.source==='folder')
+        browse.setInspector(true);
+      else {
+        void selectSource(gallery.catalogueId??gallery.id);
+        switchView('media');
+      }
+    } },
+    ...(gallery.source==='catalogue'? [
+      { id: 'copy',label: 'Copy source reference',shortcut: '',context: true,run: () => { void navigator.clipboard.writeText(`${gallery.name} · ${gallery.kind==='image'? `${gallery.width} × ${gallery.height}`:`${Math.round(gallery.duration??0)} seconds`}`).catch(() => setError('The source reference could not be copied.')); } },
+      { id: 'summary-select',label: 'Select current source for summary',shortcut: '',context: true,run: () => toggleSummary(gallery.catalogueId??gallery.id) },
+    ]:[]),
+  ]:[];
   const commands: Command[]=[
     { id: 'palette',label: 'Open command palette',shortcut: '',run: () => setPanel('commands') },
     { id: 'help',label: 'Show keyboard shortcuts',shortcut: '',run: () => setPanel('help') },
@@ -195,7 +219,7 @@ export function useMediaWell() {
     ...(browse.canOpen? [{ id: 'browse-open',label: 'Open folder',shortcut: '',run: () => { switchView('browse'); void browse.openFolder(); } }]:[]),
     ...(browse.active?.source==='folder'&&browse.active.discovery==='running'? [{ id: 'browse-stop',label: 'Stop looking for files',shortcut: '',run: () => void browse.stop() }]:[]),
     ...(browse.active?.source==='folder'&&browse.active.discovery==='stopped'&&!browse.active.inventoryComplete&&!browse.active.disconnected? [{ id: 'browse-resume',label: 'Resume looking for files',shortcut: '',run: () => void browse.resume() }]:[]),
-    ...(selected? [
+    ...(view==='browse'? galleryCommands:selected? [
       { id: 'inspect',label: 'Inspect selected source',shortcut: '',run: () => { setInspector(true); switchView('media'); },context: true },
       { id: 'copy',label: 'Copy source reference',shortcut: '',run: () => { void navigator.clipboard.writeText(`${selected.title} · ${selected.media_kind==='image'? `${selected.width} × ${selected.height}`:`${selected.start}–${selected.end} seconds`}`).catch(() => setError('The source reference could not be copied.')); },context: true },
       ...(selected.media_kind!=='image'? [{
@@ -209,7 +233,7 @@ export function useMediaWell() {
     ]:[]),
     ...(scope? [{ id: 'summarise-source',label: 'Summarise whole source',shortcut: '',run: () => void startResearch('summarise-source') }]:[]),
     ...(summarySelection.length? [{ id: 'summarise-selected',label: 'Summarise selected sources',shortcut: '',run: () => void startResearch('summarise-selected') }]:[]),
-    ...(sourceId? [{ id: 'summary-select',label: 'Select current source for summary',shortcut: '',run: () => toggleSummary(sourceId),context: true }]:[]),
+    ...(view!=='browse'&&sourceId? [{ id: 'summary-select',label: 'Select current source for summary',shortcut: '',run: () => toggleSummary(sourceId),context: true }]:[]),
     ...(research.result? [
       { id: 'research-refresh',label: 'Refresh research',shortcut: '',run: () => void research.inspect(research.result!.id) },
       ...(!research.busy? [{ id: 'research-export',label: 'Save research as Markdown',shortcut: '',run: () => void research.save() }]:[]),
@@ -221,7 +245,7 @@ export function useMediaWell() {
     preferences,view,switchView,panel,setPanel,heading,status,recordings,visible,loading,error,setError,
     query,setQuery,queryInput,filter,setFilter,libraryInput,mediaKind,setMediaKind,mode,setMode,scope,setScope,sort,setSort,
     results,passages,selected,source,sourceId,playbackTime,setPlaybackTime,sourceLoading,selectSource,choose,coverage,searchLabel,searchSnapshot,search,busy,
-    summarySelection,toggleSummary,instructions,setInstructions,startResearch,inspector,player,desktop,research,setup,commands,refresh,browse
+    summarySelection,toggleSummary,instructions,setInstructions,startResearch,inspector,player,desktop,research,setup,commands,refresh,browse,commandSelected,commandDisabled
   };
 }
 export type MediaWellController=ReturnType<typeof useMediaWell>;
