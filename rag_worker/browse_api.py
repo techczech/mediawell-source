@@ -20,6 +20,8 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 
+from .browse_workspaces import WorkspaceOperations, RememberRequest, ViewRequest
+from .storage import DATA
 from .browse_associations import TextAssociations
 from .browse_locations import BrowseError, LocationRegistry, PAGE_DEFAULT, PAGE_MAX
 from .browse_sources import BrowseSources, READ_MAX_BYTES
@@ -36,11 +38,13 @@ CURSOR = r'^[0-9a-f]{40}$'
 registry = LocationRegistry(import_root=os.environ.get('SESSION_SEARCH_IMPORT_ROOT') or None)
 sources = BrowseSources(registry, ffprobe=os.environ.get('SESSION_SEARCH_FFPROBE') or None)
 associations = TextAssociations(registry, sources)
+workspaces = WorkspaceOperations(DATA, registry, associations)
 control = APIRouter(prefix='/api/browse-control')
 router = APIRouter(prefix='/api/browse')
 
 
 def close():
+    workspaces.close()
     associations.clear()
     registry.close()
     sources.close()
@@ -214,3 +218,69 @@ def item_association(location_id: str = LocationId, item_id: str = ItemId, revis
 @router.get('/items/{location_id}/{item_id}/associated-text')
 def item_associated_text(location_id: str = LocationId, item_id: str = ItemId, revision: str = Revision):
     return _call(associations.text, (location_id, item_id, revision))
+
+
+@router.post('/remember')
+async def workspace_remember(request: Request):
+    body = await _body(request, RememberRequest)
+    return _call(workspaces.remember, body.locationId, body.view)
+
+
+@router.get('/workspaces')
+def workspace_list(offset: int = Query(default=0, ge=0, le=100000),
+                   limit: int = Query(default=50, ge=1, le=100)):
+    return _call(workspaces.list, offset, limit)
+
+
+@router.get('/workspaces/{workspace_id}')
+def workspace_load(workspace_id: str = Path(pattern=ID),
+                   offset: int = Query(default=0, ge=0),
+                   limit: int = Query(default=250, ge=1, le=250),
+                   generation: str | None = Query(default=None, pattern=r'^[0-9]{12}$')):
+    return _call(workspaces.load, workspace_id, offset, limit, generation)
+
+
+@router.post('/workspaces/{workspace_id}/append')
+async def workspace_append(request: Request, workspace_id: str = Path(pattern=ID)):
+    body = await _body(request, RememberRequest)
+    return _call(workspaces.remember, body.locationId, body.view, workspace_id)
+
+
+@router.post('/workspaces/{workspace_id}/view')
+async def workspace_view(request: Request, workspace_id: str = Path(pattern=ID)):
+    body = await _body(request, ViewRequest)
+    return _call(workspaces.view, workspace_id, body.view)
+
+
+class RecoveryRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    locationId: StrictStr = Field(pattern=ID)
+    offset: int = Field(default=0, ge=0)
+    limit: int = Field(default=250, ge=1, le=250)
+
+
+@control.post('/workspaces/{workspace_id}/reopen')
+async def workspace_reopen(request: Request, workspace_id: str = Path(pattern=ID)):
+    _authorised(request)
+    await _empty(request)
+    return _call(workspaces.recovery.reopen, workspace_id)
+
+
+@control.post('/workspaces/{workspace_id}/recover')
+async def workspace_recover(request: Request, workspace_id: str = Path(pattern=ID)):
+    _authorised(request)
+    body = await _body(request, RecoveryRequest)
+    return _call(workspaces.recovery.recover, workspace_id, body.locationId, body.offset, body.limit)
+
+
+@router.post('/workspaces/{workspace_id}/previews/{item_id}')
+async def workspace_preview_save(request: Request, workspace_id: str = Path(pattern=ID), item_id: str = Path(pattern=ID)):
+    body = await _body(request, RevokeRequest)
+    data, mime = _call(workspaces.recovery.preview, workspace_id, item_id, sources, body.locationId)
+    return Response(data, media_type=mime)
+
+
+@router.get('/workspaces/{workspace_id}/previews/{item_id}')
+def workspace_preview_load(workspace_id: str = Path(pattern=ID), item_id: str = Path(pattern=ID)):
+    data, mime = _call(workspaces.recovery.preview, workspace_id, item_id, sources)
+    return Response(data, media_type=mime, headers={'X-MediaWell-Representation': 'saved-preview'})
