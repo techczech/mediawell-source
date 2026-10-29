@@ -100,7 +100,7 @@ class SavedRowShapeTests(unittest.TestCase):
         self.assertEqual(WorkspaceOperations._validate_row({**row, 'kind': 'unsupported'})['kind'], 'unsupported')
         for key, value in [('name', {}), ('folder', []), ('kind', []), ('kind', 'invented'),
                            ('availability', 'invented'), ('sizeBytes', {}), ('sizeBytes', float('nan')),
-                           ('sizeBytes', True), ('width', -1), ('height', '10'), ('duration', float('inf')),
+                           ('sizeBytes', True), ('width', -1), ('height', '10'), ('duration', float('inf')), ('duration', 10**400),
                            ('catalogueId', {}), ('previewState', [])]:
             with self.subTest(key=key, value=value):
                 with self.assertRaises(BrowseError):

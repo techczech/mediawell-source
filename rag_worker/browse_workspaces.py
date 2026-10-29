@@ -137,7 +137,7 @@ class WorkspaceOperations:
                     or (digest is not None and (not isinstance(digest, str) or len(digest) != 64
                         or any(c not in '0123456789abcdef' for c in digest)))):
                 raise ValueError('source mapping schema')
-        except (KeyError, TypeError, ValueError):
+        except (KeyError, TypeError, ValueError, OverflowError):
             raise BrowseError(409, REFUSED) from None
         return row
 
