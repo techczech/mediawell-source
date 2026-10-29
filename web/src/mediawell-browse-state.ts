@@ -77,6 +77,7 @@ export type BrowseState = Selection & {
   collections: Record<string, Collection>;
   order: string[];
   activeKey: string | null;
+  contextRevision: number;
   query: string;
   sort: BrowseSort;
   mode: BrowseMode;
@@ -87,12 +88,12 @@ export type BrowseState = Selection & {
   notice: string | null;
 };
 
-export const initialBrowseState: BrowseState = { collections: {}, order: [], activeKey: null, query: '', sort: 'folder', ...noSelection,
+export const initialBrowseState: BrowseState = { collections: {}, order: [], activeKey: null, contextRevision: 0, query: '', sort: 'folder', ...noSelection,
   mode: 'gallery', inspector: 'details', galleryPosition: null, notice: null };
 
 export type BrowseAction =
   | { type: 'workspace-offline'; key: string; previews: Record<string, string | null> }
-  | { type: 'workspace'; collection: Collection; view: { query: string; selectedIds: string[]; activeId: string | null; anchorId: string | null; mode: BrowseMode; sort: BrowseSort; inspector: InspectorView; galleryPosition: GalleryPosition | null } }
+  | { type: 'workspace'; contextRevision?: number; collection: Collection; view: { query: string; selectedIds: string[]; activeId: string | null; anchorId: string | null; mode: BrowseMode; sort: BrowseSort; inspector: InspectorView; galleryPosition: GalleryPosition | null } }
   | { type: 'opened'; location: BrowseLocationState }
   /** `keepFlags`: the page started before a newer state answer, so it adds rows but does not move discovery flags. */
   | { type: 'page'; page: BrowsePage; keepFlags?: boolean }
@@ -151,6 +152,16 @@ const selecting = (state: BrowseState, selection: Selection, reveal = false): Br
 });
 
 export function browseReducer(state: BrowseState, action: BrowseAction): BrowseState {
+  if (action.type === 'workspace' && action.contextRevision !== undefined && action.contextRevision !== state.contextRevision) return state;
+  const next = reduceBrowse(state, action);
+  // Intent and authority changes count even when React batches A -> B -> A.
+  // Appending discovery pages and rendering the same view do not change intent.
+  const changesContext = ['opened', 'activate', 'close', 'failed', 'disconnected', 'select', 'toggle', 'extend', 'step', 'mode', 'open', 'inspector', 'query', 'sort'].includes(action.type)
+    || (action.type === 'workspace' && action.contextRevision === undefined);
+  return next !== state && changesContext ? { ...next, contextRevision: state.contextRevision + 1 } : next;
+}
+
+function reduceBrowse(state: BrowseState, action: BrowseAction): BrowseState {
   switch (action.type) {
     case 'workspace-offline': {
       const collection = state.collections[action.key];

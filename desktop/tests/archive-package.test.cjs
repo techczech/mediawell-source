@@ -25,7 +25,7 @@ test('desktop identity, Apple Silicon target and packaging inputs are explicit',
   assert.equal(config.mac.notarize, false);
   assert.equal(config.mac.minimumSystemVersion, '14.0');
   assert.ok(config.mac.target.every(target => target.arch.join() === 'arm64'));
-  const shellFiles = ['shared/mediawell-shell.mjs', 'desktop/mediawell-cli.mjs', 'desktop/mediawell-credentials.mjs', 'desktop/mediawell-settings.mjs', 'desktop/mediawell-settings-broker.mjs', 'desktop/mediawell-shell.mjs', 'desktop/mediawell-content.mjs', 'desktop/mediawell-content-cli.mjs', 'desktop/mediawell-research.cjs', 'desktop/mediawell-browse.mjs', 'desktop/mediawell-teaching.mjs', 'desktop/mediawell-teaching-files.mjs', 'desktop/mediawell-migration.mjs', 'desktop/mediawell-migration-files.mjs', 'desktop/mediawell-support.cjs', 'desktop/mediawell-lease.cjs', 'desktop/mediawell-runtime-environments.cjs', 'desktop/mediawell-native-identity.cjs', 'desktop/mediawell-runtime-preparation.cjs', 'desktop/mediawell-runtime-owned-files.cjs', 'desktop/mediawell-runtime-host.cjs', 'desktop/mediawell-runtime-planner.cjs', 'desktop/mediawell-runtime-inventory.cjs', 'desktop/mediawell-runtime-setup.mjs', 'desktop/mediawell-mark.png', 'desktop/mediawell-smoke-journeys.cjs', 'desktop/mediawell-smoke-models.cjs', 'desktop/mediawell-smoke-runtime-setup.cjs', 'desktop/dist/settings.html', 'desktop/dist/mediawell-settings-preload.cjs', 'desktop/dist/mediawell-settings-window.js', 'desktop/dist/mediawell-settings-window.css'];
+  const shellFiles = ['shared/mediawell-shell.mjs', 'desktop/mediawell-cli.mjs', 'desktop/mediawell-credentials.mjs', 'desktop/mediawell-settings.mjs', 'desktop/mediawell-settings-broker.mjs', 'desktop/mediawell-shell.mjs', 'desktop/mediawell-content.mjs', 'desktop/mediawell-content-cli.mjs', 'desktop/mediawell-research.cjs', 'desktop/mediawell-browse.mjs', 'desktop/mediawell-workspaces.mjs', 'desktop/mediawell-teaching.mjs', 'desktop/mediawell-teaching-files.mjs', 'desktop/mediawell-migration.mjs', 'desktop/mediawell-migration-files.mjs', 'desktop/mediawell-support.cjs', 'desktop/mediawell-lease.cjs', 'desktop/mediawell-runtime-environments.cjs', 'desktop/mediawell-native-identity.cjs', 'desktop/mediawell-runtime-preparation.cjs', 'desktop/mediawell-runtime-owned-files.cjs', 'desktop/mediawell-runtime-host.cjs', 'desktop/mediawell-runtime-planner.cjs', 'desktop/mediawell-runtime-inventory.cjs', 'desktop/mediawell-runtime-setup.mjs', 'desktop/mediawell-mark.png', 'desktop/mediawell-smoke-journeys.cjs', 'desktop/mediawell-smoke-models.cjs', 'desktop/mediawell-smoke-runtime-setup.cjs', 'desktop/dist/settings.html', 'desktop/dist/mediawell-settings-preload.cjs', 'desktop/dist/mediawell-settings-window.js', 'desktop/dist/mediawell-settings-window.css'];
   assert.ok(config.files.every(file => file === 'package.json' || file === 'node_modules/@app-patterns/{commands,settings,settings-electron,settings-react}/**/*' || shellFiles.includes(file) || /^desktop\/archive-[^/]+\.(?:cjs|js|html|css)$/.test(file)));
   for (const file of shellFiles) assert.ok(config.files.includes(file), 'Missing shared shell input: ' + file);
   assert.ok(config.extraResources.every(resource => resource.from.startsWith('desktop/') || resource.from === 'vendor/app-patterns/manifest-mediawell-app-patterns.json'));
@@ -135,4 +135,16 @@ test('framework preflight verifies both installs and refuses archive, installed-
   manifest.dependencies['@app-patterns/commands']='file:vendor/app-patterns/app-patterns-commands-0.4.2.tgz';
   await fs.writeFile(nested,JSON.stringify(manifest));
   await assert.rejects(verifyFramework(fixture),/Framework reference/);
+});
+
+
+test('packaged module inputs include their mandatory local ESM imports', async () => {
+  const root = path.resolve(__dirname, '../..');
+  for (const file of config.files.filter(name => /\.(?:mjs|cjs)$/.test(name))) {
+    const source = await fs.readFile(path.join(root, file), 'utf8');
+    for (const match of source.matchAll(/(?:from\s*|import\s*)['"](\.{1,2}\/[^'"]+)['"]/g)) {
+      const dependency = path.posix.normalize(path.posix.join(path.posix.dirname(file), match[1]));
+      assert.ok(config.files.includes(dependency), `${file} requires missing package input ${dependency}`);
+    }
+  }
 });
