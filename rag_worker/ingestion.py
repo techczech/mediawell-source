@@ -104,6 +104,8 @@ def visual_coverage(chunks, duration):
 
 
 def transcribe(recording, asr):
+    from .source_bindings import refuse_path_processing
+    refuse_path_processing(recording)
     path = DATA / "transcripts" / f"{recording['id']}.json"
     if path.exists():
         cached = json.loads(path.read_text())
@@ -138,6 +140,8 @@ def transcribe(recording, asr):
 
 
 def extract_frame(recording, sample_time, frame):
+    from .source_bindings import refuse_path_processing
+    refuse_path_processing(recording)
     def valid(path):
         if not path.is_file() or not path.stat().st_size:
             return False

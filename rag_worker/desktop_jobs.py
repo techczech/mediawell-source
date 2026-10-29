@@ -175,11 +175,23 @@ def _run_processing(cancelled, update):
             break
         try:
             update(state="processing", phase="transcription", completed=done, queued=len(rows))
+            from .source_bindings import binding_for, open_bound
+            binding = binding_for(recording['id'])
+            if binding is not None:
+                with open_bound(binding):
+                    pass
+                if recording['media_kind'] != 'image':
+                    from .source_bindings import refuse_path_processing
+                    refuse_path_processing(recording)
             source = Path(recording["path"])
             if not source.is_file():
                 raise DesktopError("Source is missing. Select the recording again in Add recordings.")
-            with source.open("rb") as stream:
-                current_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+            if binding is not None:
+                with open_bound(binding) as handle:
+                    current_sha = handle.sha256()
+            else:
+                with source.open("rb") as stream:
+                    current_sha = hashlib.file_digest(stream, "sha256").hexdigest()
             if current_sha != recording["sha256"]:
                 raise DesktopError("Source changed since import. Add the changed recording again before processing.")
             transcript = None if recording["media_kind"] == "image" else transcribe(recording, [])

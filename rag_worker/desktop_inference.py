@@ -161,6 +161,8 @@ def local_transcribe(path):
 
 
 def transcribe(recording):
+    from .source_bindings import refuse_path_processing
+    refuse_path_processing(recording)
     value = destination("transcription")
     if value["provider"] == "local":
         return local_transcribe(recording["path"])

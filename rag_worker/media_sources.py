@@ -21,6 +21,18 @@ def source_available(path):
 
 
 def read_image(path, expected_sha=None):
+    from .source_bindings import binding_for, open_bound
+    binding = binding_for(path=path)
+    if binding is not None:
+        from .source_handles import SourceRefused
+        try:
+            with open_bound(binding) as handle:
+                content = handle.read_all(MAX_IMAGE_BYTES)
+                if expected_sha and hashlib.sha256(content).hexdigest() != expected_sha:
+                    raise ValueError('Source changed since import')
+                return content
+        except SourceRefused:
+            raise ValueError('Source changed since import') from None
     # O_NOFOLLOW + fstat + a bounded read avoids following a replaced leaf symlink
     # or streaming unbounded content after the source has changed since import.
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -75,6 +87,15 @@ def image_jpeg(content, max_edge=2048):
 
 
 def source_matches(path, sha256):
+    from .source_bindings import binding_for, open_bound
+    from .source_handles import SourceRefused
+    binding = binding_for(path=path)
+    if binding is not None:
+        try:
+            with open_bound(binding) as handle:
+                return handle.sha256() == sha256
+        except (SourceRefused, OSError):
+            return False
     try:
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, 'rb') as stream:

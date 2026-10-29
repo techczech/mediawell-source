@@ -63,3 +63,16 @@ def migrate_mixed_media(db):
         raise
     finally:
         db.execute('PRAGMA foreign_keys=ON')
+
+
+def migrate_browse_registration(db):
+    """Add registration receipts without rebuilding or rewriting existing evidence."""
+    db.execute('CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+    db.execute("INSERT OR IGNORE INTO metadata VALUES('browse_registration_schema','1')")
+    db.execute('''CREATE TABLE IF NOT EXISTS import_operations (
+        operation_id TEXT PRIMARY KEY, engine_epoch TEXT NOT NULL, token_hash TEXT NOT NULL,
+        expires REAL NOT NULL, state TEXT NOT NULL, prepared TEXT NOT NULL,
+        failures TEXT NOT NULL, job_id TEXT, outcome TEXT)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS canonical_source_bindings (
+        recording_id TEXT PRIMARY KEY REFERENCES recordings(id), sha256 TEXT NOT NULL,
+        binding TEXT NOT NULL)''')

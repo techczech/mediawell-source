@@ -19,11 +19,30 @@ class ScopeLimit(DesktopError):
 
 
 def file_identity(filename):
-    value = Path(filename).stat()
+    from .source_bindings import binding_for, open_bound
+    from .source_handles import SourceRefused
+    binding = binding_for(path=filename)
+    if binding is not None:
+        try:
+            with open_bound(binding) as handle:
+                value = handle.stat
+        except SourceRefused:
+            raise OSError('Source is unavailable.') from None
+    else:
+        value = Path(filename).stat()
     return [value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns]
 
 
 def file_hash(filename):
+    from .source_bindings import binding_for, open_bound
+    from .source_handles import SourceRefused
+    binding = binding_for(path=filename)
+    if binding is not None:
+        try:
+            with open_bound(binding) as handle:
+                return handle.sha256()
+        except SourceRefused:
+            raise OSError('Source is unavailable.') from None
     sha = hashlib.sha256()
     with Path(filename).open('rb') as stream:
         while block := stream.read(1024 * 1024):

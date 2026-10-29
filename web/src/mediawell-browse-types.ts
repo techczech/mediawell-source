@@ -82,3 +82,24 @@ export type WorkspaceView = { layout: 'grid' | 'picture'; filter: string; sort: 
 export type SavedWorkspace = { workspaceId: string; view: WorkspaceView; root: { name: string; foundCount: number; inventoryComplete: boolean; discovery: BrowseDiscovery } };
 export type WorkspacePage = SavedWorkspace & { generation: string; nextOffset: number | null; items: BrowseItem[] };
 export type RecoveryPage = { bindings: { saved: BrowseItemRef; fresh: BrowseItemRef }[]; nextOffset: number | null };
+
+/** Registration captures at most 512 issued references. Retain operationId before confirm;
+ * only the committed mapping may become the input of a selected task. */
+export type RegistrationFailure = { source: BrowseItemRef; reason: string };
+export type RegistrationReview = {
+  operationId: string; confirmation: string; expiresAt: number;
+  selection: BrowseItemRef[]; ready: number; failures: RegistrationFailure[];
+};
+export type RegistrationAuthority = { operationId: string; confirmation: string };
+export type RegistrationOutcome = {
+  operationId: string; state: 'reviewed' | 'admitted' | 'cancelled' | 'interrupted' | 'failed' | 'committed';
+  jobId: string | null;
+  mapping: { source: BrowseItemRef; catalogueId: string; action: 'added' | 'duplicate' | 'repaired' }[];
+  counts: { added: number; duplicates: number; repaired: number }; failures: RegistrationFailure[];
+};
+export type RegistrationOperations = {
+  review(selection: readonly BrowseItemRef[]): Promise<RegistrationReview>;
+  confirm(authority: RegistrationAuthority): Promise<RegistrationOutcome>;
+  cancel(authority: RegistrationAuthority): Promise<RegistrationOutcome>;
+  outcome(operationId: string): Promise<RegistrationOutcome>;
+};

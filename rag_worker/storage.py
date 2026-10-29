@@ -70,6 +70,8 @@ def initialise():
         migrate_embedding_provenance(db)
         from .research_storage import migrate_research
         migrate_research(db)
+        from .storage_migrations import migrate_browse_registration
+        migrate_browse_registration(db)
 
 
 def write_json(path: Path, value):

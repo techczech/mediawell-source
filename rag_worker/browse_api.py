@@ -284,3 +284,45 @@ async def workspace_preview_save(request: Request, workspace_id: str = Path(patt
 def workspace_preview_load(workspace_id: str = Path(pattern=ID), item_id: str = Path(pattern=ID)):
     data, mime = _call(workspaces.recovery.preview, workspace_id, item_id, sources)
     return Response(data, media_type=mime, headers={'X-MediaWell-Representation': 'saved-preview'})
+
+
+# Fixed operation seam shared by future UI and CLI adapters. No caller paths.
+from .browse_registration import (RegistrationOperations, RegistrationReviewRequest,
+                                  RegistrationAuthorityRequest)
+registration = RegistrationOperations(registry, ffprobe=sources.ffprobe)
+
+
+def _registration_call(operation, *args):
+    try:
+        return operation(*args)
+    except BrowseError as error:
+        _refuse(error)
+    except Exception:
+        raise HTTPException(503, 'Registration could not complete. Query its operation outcome before reviewing again.') from None
+
+
+@router.post('/registration/review')
+async def registration_review(request: Request):
+    body = await _body(request, RegistrationReviewRequest)
+    # Run deep work outside the event loop, so other browse routes remain responsive.
+    from starlette.concurrency import run_in_threadpool
+    return await run_in_threadpool(_registration_call, registration.review, body.selection)
+
+
+@router.post('/registration/confirm')
+async def registration_confirm(request: Request):
+    body = await _body(request, RegistrationAuthorityRequest)
+    from starlette.concurrency import run_in_threadpool
+    return await run_in_threadpool(_registration_call, registration.confirm, body.operationId, body.confirmation)
+
+
+@router.post('/registration/cancel')
+async def registration_cancel(request: Request):
+    body = await _body(request, RegistrationAuthorityRequest)
+    from starlette.concurrency import run_in_threadpool
+    return await run_in_threadpool(_registration_call, registration.cancel, body.operationId, body.confirmation)
+
+
+@router.get('/registration/{operation_id}')
+def registration_outcome(operation_id: str = Path(pattern=ID)):
+    return _registration_call(registration.outcome, operation_id)

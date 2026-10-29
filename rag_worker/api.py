@@ -232,6 +232,9 @@ def media(recording_id: str):
             raise HTTPException(409, "Image changed or exceeds inspection limits. Add the source again.") from None
         return Response(content, media_type=row['mime_type'])
     if DESKTOP:
+        from .source_bindings import binding_for
+        if binding_for(recording_id) is not None:
+            raise HTTPException(409, "Checked sound/video streaming is not available yet.")
         import mimetypes
         return FileResponse(row["path"], media_type=mimetypes.guess_type(row["path"])[0] or "application/octet-stream")
     return FileResponse(row["path"], media_type="video/mp4")
