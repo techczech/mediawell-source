@@ -100,7 +100,13 @@ class TextAssociations:
             if error.detail == REFUSALS['changed'][1]:
                 raise BrowseError(*TEXT_CHANGED) from None
             raise
-        return {'association': self._public(record, 'available'), 'mime': 'text/plain', 'text': body['text']}
+        # Linearize attribution after the potentially slow text read. Unlink/relink and
+        # forget share this lock; neither can leave a captured, superseded record current.
+        with self._lock:
+            if self._links.get(record.target[:2]) is not record:
+                raise BrowseError(*NO_LINK)
+            with self.registry.open_source(*record.target), self.registry.open_source(*record.text):
+                return {'association': self._public(record, 'available'), 'mime': 'text/plain', 'text': body['text']}
 
     def forget(self, location_id):
         """Drops every link that names a folder whose grant ended."""

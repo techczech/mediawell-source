@@ -99,6 +99,47 @@ class AssociationTests(unittest.TestCase):
         self.assertIsNone(self.links.association(self.ref(self.items['quay.png']))['association'], 'one link does not spread to neighbours')
         self.assertEqual(self.snapshot(), self.before, 'linking and reading changed no file')
 
+    def _read_race(self, change):
+        from rag_worker.browse_locations import BrowseError
+        from unittest.mock import patch
+        picture, notes = self.ref(self.items['lighthouse.png']), self.ref(self.items['survey.md'])
+        if change == 'revoke':
+            other = self.base / 'independent-text'
+            other.mkdir()
+            (other / 'notes.txt').write_text(NOTES, encoding='utf-8')
+            notes = self.ref(self.items_of(self.grant(other))[0])
+        self.links.link(picture, notes, True)
+        original = self.sources.text
+        def reading(*args):
+            body = original(*args)
+            if change == 'replace':
+                (self.root / 'lighthouse.png').write_bytes(b'replacement')
+            elif change == 'revoke':
+                self.registry.revoke(self.location)
+                self.links.forget(self.location)
+            elif change == 'unlink':
+                self.links.unlink(picture)
+            else:
+                # Avoid re-entering the patched text method while confirming the replacement.
+                with patch.object(self.sources, 'text', original):
+                    self.links.link(picture, self.ref(self.items['lighthouse.txt']), True)
+            return body
+        with patch.object(self.sources, 'text', side_effect=reading):
+            with self.assertRaises(BrowseError):
+                self.links.text(picture)
+
+    def test_target_replacement_during_text_read(self):
+        self._read_race('replace')
+
+    def test_target_revocation_during_cross_folder_text_read(self):
+        self._read_race('revoke')
+
+    def test_unlink_during_text_read(self):
+        self._read_race('unlink')
+
+    def test_relink_during_text_read(self):
+        self._read_race('relink')
+
     def test_kinds_and_self_links_are_refused(self):
         from rag_worker.browse_locations import BrowseError
         picture, notes = self.ref(self.items['lighthouse.png']), self.ref(self.items['survey.md'])
