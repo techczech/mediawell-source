@@ -41,6 +41,7 @@ def start():
 
 def close():
     registry.close()
+    sources.close()
 
 
 def _refuse(error):

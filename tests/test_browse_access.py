@@ -26,6 +26,9 @@ BUNDLED_FFPROBE = ROOT / 'desktop' / 'resources' / 'runtime' / 'bin' / 'ffprobe'
 HEX32 = re.compile(r'^[0-9a-f]{32}$')
 HEX64 = re.compile(r'^[0-9a-f]{64}$')
 SENTINEL = b'OUTSIDE-SENTINEL-' + b'x' * 64
+# A minimal ISO media header (ftyp box) followed by padding: content the original-byte
+# reader recognises as video. Zero bytes named .mp4 are not media and are refused.
+CLIP = (b'\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp42').ljust(2048, b'\x00')
 
 
 def scratch():
@@ -92,7 +95,7 @@ class BrowseFixture(unittest.TestCase):
         png(self.root / 'top.png')
         png(self.root / 'album' / 'photo.png', colour='blue')
         (self.root / 'notes.txt').write_text('Plain notes about the album.\n', encoding='utf-8')
-        (self.root / 'clip.mp4').write_bytes(b'\x00' * 2048)
+        (self.root / 'clip.mp4').write_bytes(CLIP)
         (self.root / 'page.html').write_text('<script>alert(1)</script>')
         self.cache = self.base / 'data' / 'browse-cache'
         from rag_worker.browse_locations import LocationRegistry
@@ -434,7 +437,7 @@ class ReaderTests(BrowseFixture):
         self.assertFalse(chunk['eof'])
         self.assertEqual(chunk['mime'], 'video/mp4')
         import base64
-        self.assertEqual(base64.b64decode(chunk['data']), b'\x00' * 1000)
+        self.assertEqual(base64.b64decode(chunk['data']), CLIP[:1000])
         tail = self.sources.read(location, item, revision, 2000, 1000)
         self.assertEqual(tail['length'], 48)
         self.assertTrue(tail['eof'])
@@ -519,14 +522,16 @@ class PreviewTests(BrowseFixture):
         sources = BrowseSources(self.registry, self.cache, budget=3000)
         for item in items:
             sources.preview(item['locationId'], item['itemId'], item['revision'])
-        entries = [entry for entry in self.cache.iterdir() if entry != foreign]
+        journals = {'receipts-a.log', 'receipts-b.log'}
+        entries = [entry for entry in self.cache.iterdir() if entry != foreign and entry.name not in journals]
+        self.assertTrue(entries)
         self.assertTrue(all(re.fullmatch(r'p-[0-9a-f]{64}\.jpg', entry.name) for entry in entries), entries)
         self.assertTrue(all(stat.S_IMODE(entry.stat().st_mode) == 0o600 for entry in entries))
         self.assertLessEqual(sum(entry.stat().st_size for entry in entries), 3000)
         self.assertEqual(foreign.read_bytes(), b'not owned by the preview cache')
         self.assertEqual(stat.S_IMODE(self.cache.stat().st_mode), 0o700)
         sources.purge()
-        self.assertEqual(list(self.cache.iterdir()), [foreign])
+        self.assertEqual(sorted(entry.name for entry in self.cache.iterdir()), sorted(journals | {foreign.name}))
 
     def test_symlinked_cache_folder_is_never_written(self):
         from rag_worker.browse_sources import BrowseSources

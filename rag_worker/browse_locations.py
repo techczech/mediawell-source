@@ -6,6 +6,13 @@ Discovery is metadata only: it opens directories and reads their entries' no-fol
 It never opens, hashes, decodes or probes a file, writes nothing and touches no catalogue.
 Item identities are random, issued once per discovered file, and never derived from a
 name, index or path; a cursor is bound to its location and this engine.
+
+Discovery is progressive without a total cap: one run records at most DISCOVERY_BATCH new
+items, then pauses (`limitReached`) with its frontier and the names already recorded from a
+partly listed folder retained. Asking for the page that reaches the end of the found items,
+or resume, continues the next batch from exactly there: earlier items keep their identities
+and append order, and nothing is recorded twice or skipped. A person's stop is not
+continued by paging; only resume continues it.
 """
 from collections import deque
 import json
@@ -26,7 +33,8 @@ PAGE_DEFAULT, PAGE_MAX = 100, 250
 # Serialised page budget, below the 4 MiB browse response ceiling.
 PAGE_BYTES = 3 * 1024 * 1024
 MAX_LOCATIONS = 8
-MAX_ITEMS = 100_000
+# New items one discovery run records before pausing for the consumer (not a total limit).
+DISCOVERY_BATCH = 100_000
 MAX_DEPTH = 64
 DISCOVERY_WORKERS = 2
 
@@ -62,6 +70,7 @@ REFUSALS = {
     'unavailable': (409, 'The folder is unavailable or was replaced. Open it again.'),
     'too-large': (413, 'The source exceeds the size MediaWell reads for this view.'),
     'unsupported': (415, 'This file kind is not supported for this view.'),
+    'not-media': (415, 'This file is not a supported picture, sound or video, so MediaWell does not read it.'),
     'cancelled': (409, 'The operation was cancelled.'),
 }
 
@@ -71,15 +80,22 @@ def refusal(reason):
 
 
 class _Item:
-    __slots__ = ('id', 'names', 'ancestors', 'name', 'folder', 'kind', 'size', 'revision', 'width', 'height', 'preview')
+    __slots__ = ('id', 'names', 'ancestors', 'kind', 'size', 'revision', 'width', 'height', 'preview')
 
     def __init__(self, names, ancestors, size, revision):
         self.id = secrets.token_hex(16)
         self.names, self.ancestors = names, ancestors
-        self.name, self.folder = names[-1], '/'.join(names[:-1])
         self.kind, self.size, self.revision = kind_of(names[-1]), size, revision
         self.width = self.height = None
         self.preview = 'not-prepared' if self.kind == 'image' else 'unsupported'
+
+    @property
+    def name(self):
+        return self.names[-1]
+
+    @property
+    def folder(self):
+        return '/'.join(self.names[:-1])
 
 
 class _Location:
@@ -87,11 +103,13 @@ class _Location:
         self.id = secrets.token_hex(16)
         self.registry, self.root = registry, root
         self.lock = threading.Lock()
-        self.items, self.order, self.known = {}, [], set()
-        # Directories still to list: names below the root, their recorded identities, depth.
-        self.frontier = deque([((), (), 0)])
-        self.discovery, self.limited, self.revoked = 'running', False, False
-        self.found_bytes = self.skipped = 0
+        self.items, self.order = {}, []
+        # Directories still to list: names below the root, their recorded identities, depth, and
+        # for a folder whose listing was interrupted the entry names already handled in it.
+        self.frontier = deque([((), (), 0, None)])
+        # 'batch' while paused after a full discovery batch; continued on demand or by resume.
+        self.discovery, self.paused, self.revoked = 'running', None, False
+        self.found_bytes = self.skipped = self.batch = 0
         self.cancel = threading.Event()
         self.worker = None
 
@@ -105,11 +123,11 @@ def _display(parts):
 
 
 class LocationRegistry:
-    def __init__(self, *, import_root=None, max_locations=MAX_LOCATIONS, max_items=MAX_ITEMS, max_depth=MAX_DEPTH):
+    def __init__(self, *, import_root=None, max_locations=MAX_LOCATIONS, batch_items=DISCOVERY_BATCH, max_depth=MAX_DEPTH):
         self.epoch = secrets.token_hex(16)
         self._key = secrets.token_bytes(32)
         self._import_root = import_root
-        self._max_locations, self._max_items, self._max_depth = max_locations, max_items, max_depth
+        self._max_locations, self._batch_items, self._max_depth = max_locations, batch_items, max_depth
         self._locations = {}
         self._lock = threading.Lock()
         self._closed = False
@@ -211,7 +229,8 @@ class LocationRegistry:
             return {'locationId': location.id, 'engineEpoch': self.epoch, 'name': location.root.name,
                     'displayPath': _display(location.root.parts), 'discovery': location.discovery,
                     'inventoryComplete': location.discovery == 'complete', 'foundCount': len(location.order),
-                    'foundBytes': location.found_bytes, 'skipped': location.skipped, 'limitReached': location.limited}
+                    'foundBytes': location.found_bytes, 'skipped': location.skipped,
+                    'limitReached': location.paused == 'batch'}
 
     def page(self, location_id, cursor=None, limit=PAGE_DEFAULT):
         location = self._location(location_id)
@@ -238,7 +257,13 @@ class LocationRegistry:
                 items.append(row)
                 used += size
             end, total, finished = start + len(items), len(location.order), location.discovery == 'complete'
-            state = location.discovery
+            demand = end >= total and location.discovery == 'stopped' and location.paused == 'batch'
+        if demand:
+            # The consumer reached the end of a paused batch: discover the next one.
+            self._continue(location)
+        with location.lock:
+            state, finished = location.discovery, location.discovery == 'complete'
+            total = len(location.order)
         return {'locationId': location.id, 'engineEpoch': self.epoch, 'items': items,
                 'cursor': None if finished and end >= total else self._cursor(location, end),
                 'foundCount': total, 'discovery': state, 'inventoryComplete': finished}
@@ -260,6 +285,8 @@ class LocationRegistry:
     def stop(self, location_id):
         location = self._location(location_id)
         with location.lock:
+            # A person's stop: paging to the end no longer continues it; resume does.
+            location.paused = None
             if location.discovery == 'running':
                 location.discovery = 'stopping'
                 location.cancel.set()
@@ -270,18 +297,24 @@ class LocationRegistry:
         with self._lock:
             if self._closed:
                 raise BrowseError(503, 'MediaWell is closing.')
+        self._continue(location)
+        return self.state(location_id)
+
+    def _continue(self, location):
+        with self._lock:
+            if self._closed:
+                return
             with location.lock:
-                ready = location.discovery in ('stopped', 'failed') and not location.limited and not location.revoked
+                ready = location.discovery in ('stopped', 'failed') and not location.revoked and bool(location.frontier)
             if ready:
                 self._start(location)
-        return self.state(location_id)
 
     # Discovery worker --------------------------------------------------------------------
     def _start(self, location):
         """Called with the registry lock held, so no worker starts after close()."""
         with location.lock:
             location.cancel = threading.Event()
-            location.discovery = 'running'
+            location.discovery, location.paused, location.batch = 'running', None, 0
             cancel = location.cancel
         worker = threading.Thread(target=self._discover, args=(location, cancel), name='mediawell-browse-discovery', daemon=True)
         location.worker = worker
@@ -315,25 +348,31 @@ class LocationRegistry:
             with location.lock:
                 if not location.frontier:
                     return 'complete'
-                names, identities, depth = location.frontier.popleft()
+                names, identities, depth, handled = location.frontier.popleft()
             try:
                 directory = location.root.open_directory(names, identities)
             except SourceRefused as error:
                 if not names or error.reason == 'unavailable':
                     with location.lock:
-                        location.frontier.appendleft((names, identities, depth))
+                        location.frontier.appendleft((names, identities, depth, handled))
                     return 'failed'
                 with location.lock:
                     location.skipped += 1
                 continue
-            finished = False
+            # Names in this folder already recorded (or counted as skipped) by an earlier run.
+            handled = set(handled) if handled else set()
+            finished = full = False
             try:
                 with os.scandir(directory) as entries:
                     for entry in entries:
                         if cancel.is_set():
                             break
+                        if entry.name in handled:
+                            continue
                         if not self._entry(location, entry, names, identities, depth):
+                            full = True
                             break
+                        handled.add(entry.name)
                     else:
                         finished = True
             except OSError:
@@ -343,22 +382,18 @@ class LocationRegistry:
             finally:
                 os.close(directory)
             if not finished:
-                # Listed again on resume; already discovered children are skipped by name.
+                # Continued later from this folder; its handled names are skipped then.
                 with location.lock:
-                    location.frontier.appendleft((names, identities, depth))
-                    if location.limited:
-                        return 'stopped'
+                    location.frontier.appendleft((names, identities, depth, frozenset(handled)))
+                    if full and not cancel.is_set():
+                        location.paused = 'batch'
                 return 'stopped'
 
     def _entry(self, location, entry, names, identities, depth):
-        """Records one directory entry; False once the item limit is reached."""
+        """Records one directory entry; False (entry not recorded) once this run's batch is full."""
         name = entry.name
         if name.startswith('.'):
             return True
-        child = names + (name,)
-        with location.lock:
-            if child in location.known:
-                return True
         if not valid_name(name):
             with location.lock:
                 location.skipped += 1
@@ -369,23 +404,22 @@ class LocationRegistry:
             with location.lock:
                 location.skipped += 1
             return True
+        child = names + (name,)
         with location.lock:
             if stat.S_ISDIR(info.st_mode):
-                location.known.add(child)
                 if depth + 1 > self._max_depth:
                     location.skipped += 1
                 else:
-                    location.frontier.append((child, identities + ((info.st_dev, info.st_ino),), depth + 1))
+                    location.frontier.append((child, identities + ((info.st_dev, info.st_ino),), depth + 1, None))
                 return True
             if not stat.S_ISREG(info.st_mode):
                 location.skipped += 1
                 return True
-            if len(location.order) >= self._max_items:
-                location.limited = True
+            if location.batch >= self._batch_items:
                 return False
             item = _Item(child, identities, info.st_size, location.root.revision(info))
-            location.known.add(child)
             location.items[item.id] = item
             location.order.append(item.id)
             location.found_bytes += info.st_size
+            location.batch += 1
         return True

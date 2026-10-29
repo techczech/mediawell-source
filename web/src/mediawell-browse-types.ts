@@ -32,6 +32,8 @@ export type BrowseLocationState = {
   foundCount: number;
   foundBytes: number;
   skipped: number;
+  /** Discovery paused after one bounded batch (100,000 new items); not a total limit. Paging to
+   *  the end of the found items, or resume, continues it. False after a person's stop. */
   limitReached: boolean;
 };
 
