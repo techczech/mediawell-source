@@ -72,8 +72,12 @@ class TextAssociations:
             self._prune()
             if key not in self._links and len(self._links) >= self._max:
                 raise BrowseError(*FULL)
-            self._links[key] = record
-        return self._public(record)
+            # Confirmation publishes only a pair still valid after the bounded text read.
+            # Forget/unlink share this mutation lock; ended grants cannot be reinserted.
+            with self.registry.open_source(*record.target), self.registry.open_source(*record.text):
+                result = self._public(record, 'available')
+                self._links[key] = record
+                return result
 
     def unlink(self, target):
         target_location, target_item = self.registry.resolve(*target)

@@ -140,6 +140,34 @@ class AssociationTests(unittest.TestCase):
     def test_relink_during_text_read(self):
         self._read_race('relink')
 
+    def _confirmation_race(self, change):
+        from rag_worker.browse_locations import BrowseError
+        from unittest.mock import patch
+        picture = self.ref(self.items['lighthouse.png'])
+        other = self.base / 'confirmation-text'
+        other.mkdir()
+        (other / 'notes.txt').write_text(NOTES, encoding='utf-8')
+        notes = self.ref(self.items_of(self.grant(other))[0])
+        original = self.sources.text
+        def reading(*args):
+            body = original(*args)
+            if change == 'replace':
+                (self.root / 'lighthouse.png').write_bytes(b'replaced during confirmation')
+            else:
+                self.registry.revoke(self.location)
+                self.links.forget(self.location)
+            return body
+        with patch.object(self.sources, 'text', side_effect=reading):
+            with self.assertRaises(BrowseError):
+                self.links.link(picture, notes, True)
+        self.assertNotIn(picture[:2], self.links._links)
+
+    def test_target_replacement_during_confirmation_refuses_insert(self):
+        self._confirmation_race('replace')
+
+    def test_target_revocation_during_confirmation_refuses_insert(self):
+        self._confirmation_race('revoke')
+
     def test_kinds_and_self_links_are_refused(self):
         from rag_worker.browse_locations import BrowseError
         picture, notes = self.ref(self.items['lighthouse.png']), self.ref(self.items['survey.md'])
