@@ -1,7 +1,7 @@
 // Typed client for the engine's fixed /api/browse routes and the imported-library adapter.
 // Folder grants come only from the native dialog (window.archiveDesktop.browse); these calls
 // take issued references, never a path. The window's session supplies engine authentication.
-import type { BrowseAvailability, BrowseLocationState, BrowsePage } from './mediawell-browse-types';
+import type { BrowseAvailability, BrowseItemRef, BrowseLocationState, BrowsePage, BrowseText, LinkedText, TextLink, TextLinkState } from './mediawell-browse-types';
 import { CATALOGUE_KEY, type CollectionItem } from './mediawell-browse-state';
 import type { Recording } from './session-types';
 
@@ -9,10 +9,10 @@ export class BrowseRequestError extends Error {
   constructor(message: string, readonly status: number) { super(message); this.name = 'BrowseRequestError'; }
 }
 
-async function call<T>(path: string, post = false, signal?: AbortSignal): Promise<T> {
+async function call<T>(path: string, post: boolean | object = false, signal?: AbortSignal): Promise<T> {
   let response: Response;
   try {
-    response = await fetch(`/api/browse/${path}`, post ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}', signal } : { signal });
+    response = await fetch(`/api/browse/${path}`, post ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: post === true ? '{}' : JSON.stringify(post), signal } : { signal });
   } catch { throw new BrowseRequestError(signal?.aborted ? 'The request was cancelled.' : 'MediaWell could not be reached.', signal?.aborted ? -1 : 0); }
   if (!response.ok) {
     let message = 'MediaWell could not complete this folder request.';
@@ -29,7 +29,17 @@ export const browseApi = {
     call<BrowsePage>(`locations/${location}/items?limit=${limit}${cursor ? `&cursor=${cursor}` : ''}`, false, signal),
   stop: (location: string, signal?: AbortSignal) => call<BrowseLocationState>(`locations/${location}/stop`, true, signal),
   resume: (location: string, signal?: AbortSignal) => call<BrowseLocationState>(`locations/${location}/resume`, true, signal),
+  /** A text item's own content: strict UTF-8, at most 512 KiB, shown as plain text. */
+  text: (ref: BrowseItemRef, signal?: AbortSignal) => call<BrowseText>(`${item(ref)}/text?revision=${ref.revision}`, false, signal),
+  association: (ref: BrowseItemRef, signal?: AbortSignal) => call<TextLinkState>(`${item(ref)}/association?revision=${ref.revision}`, false, signal),
+  linkedText: (ref: BrowseItemRef, signal?: AbortSignal) => call<LinkedText>(`${item(ref)}/associated-text?revision=${ref.revision}`, false, signal),
+  /** Only after the person confirmed this exact pair; the engine refuses anything else. */
+  link: (target: BrowseItemRef, text: BrowseItemRef) => call<TextLink>('associations', { target: refOf(target), text: refOf(text), confirmed: true }),
+  unlink: (target: BrowseItemRef) => call<{ target: BrowseItemRef; removed: boolean }>('associations/remove', { target: refOf(target) }),
 };
+
+function item(ref: BrowseItemRef) { return `items/${ref.locationId}/${ref.itemId}`; }
+const refOf = (ref: BrowseItemRef): BrowseItemRef => ({ locationId: ref.locationId, itemId: ref.itemId, revision: ref.revision });
 
 /** An engine that restarted or revoked the grant no longer knows the location: reconnect, not empty. */
 export const isCancelled = (error: unknown) => error instanceof BrowseRequestError && error.status === -1;

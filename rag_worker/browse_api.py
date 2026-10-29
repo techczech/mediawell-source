@@ -5,7 +5,9 @@ authentication it requires the per-engine control capability that the Electron m
 process generated for this engine (SESSION_SEARCH_BROWSE_CONTROL). The capability is
 removed from this process's environment at import, so no worker or tool inherits it.
 Without a well-formed capability every grant is refused; all other routes keep working.
-`/api/browse/*` accepts only issued opaque references, never a path.
+`/api/browse/*` accepts only issued opaque references, never a path. Accompanying-text links
+(browse_associations) join two issued references on an explicit confirmation and last only
+as long as this engine and both folders' grants; they are not remembered.
 Previews are cached in this engine's memory only; engine start touches no cache files.
 """
 import hmac
@@ -14,8 +16,11 @@ import re
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import Response
+from typing import Literal
+
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 
+from .browse_associations import TextAssociations
 from .browse_locations import BrowseError, LocationRegistry, PAGE_DEFAULT, PAGE_MAX
 from .browse_sources import BrowseSources, READ_MAX_BYTES
 
@@ -30,11 +35,13 @@ CURSOR = r'^[0-9a-f]{40}$'
 
 registry = LocationRegistry(import_root=os.environ.get('SESSION_SEARCH_IMPORT_ROOT') or None)
 sources = BrowseSources(registry, ffprobe=os.environ.get('SESSION_SEARCH_FFPROBE') or None)
+associations = TextAssociations(registry, sources)
 control = APIRouter(prefix='/api/browse-control')
 router = APIRouter(prefix='/api/browse')
 
 
 def close():
+    associations.clear()
     registry.close()
     sources.close()
 
@@ -89,9 +96,11 @@ async def revoke(request: Request):
     _authorised(request)
     body = await _body(request, RevokeRequest)
     try:
-        return registry.revoke(body.locationId)
+        result = registry.revoke(body.locationId)
     except BrowseError as error:
         _refuse(error)
+    associations.forget(body.locationId)
+    return result
 
 
 LocationId = Path(pattern=ID)
@@ -160,3 +169,48 @@ def item_read(location_id: str = LocationId, item_id: str = ItemId, revision: st
 @router.get('/items/{location_id}/{item_id}/text')
 def item_text(location_id: str = LocationId, item_id: str = ItemId, revision: str = Revision):
     return _call(sources.text, location_id, item_id, revision)
+
+
+class ItemRef(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    locationId: StrictStr = Field(pattern=ID)
+    itemId: StrictStr = Field(pattern=ID)
+    revision: StrictStr = Field(pattern=REVISION)
+
+    def key(self):
+        return self.locationId, self.itemId, self.revision
+
+
+class LinkRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    target: ItemRef
+    text: ItemRef
+    # The person confirmed this pair; nothing else creates a link.
+    confirmed: Literal[True]
+
+
+class UnlinkRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    target: ItemRef
+
+
+@router.post('/associations')
+async def link_text(request: Request):
+    body = await _body(request, LinkRequest)
+    return _call(associations.link, body.target.key(), body.text.key(), body.confirmed)
+
+
+@router.post('/associations/remove')
+async def unlink_text(request: Request):
+    body = await _body(request, UnlinkRequest)
+    return _call(associations.unlink, body.target.key())
+
+
+@router.get('/items/{location_id}/{item_id}/association')
+def item_association(location_id: str = LocationId, item_id: str = ItemId, revision: str = Revision):
+    return _call(associations.association, (location_id, item_id, revision))
+
+
+@router.get('/items/{location_id}/{item_id}/associated-text')
+def item_associated_text(location_id: str = LocationId, item_id: str = ItemId, revision: str = Revision):
+    return _call(associations.text, (location_id, item_id, revision))

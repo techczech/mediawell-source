@@ -1,10 +1,13 @@
 // Browse state shared by the folder gallery and the imported-library adapter.
 //
 // Pure: no fetch, no DOM. One reducer holds every opened collection; filter, sort and the
-// visible ordering are derived here once and fed to the grid. Identities are the ids the
+// visible ordering are derived here once and fed to the gallery, the picture strip and
+// Previous/Next. One selection (mediawell-browse-selection) serves both layouts; switching
+// between them never makes a second one. Identities are the ids the
 // engine issued (or the canonical catalogue id); a name, an index or a path is never an
 // identity. Filename filtering and sorting use the displayed name only and never inference.
 import type { BrowseDiscovery, BrowseItem, BrowseLocationState, BrowsePage } from './mediawell-browse-types';
+import { extend, noSelection, retain, selectOne, step, toggle, type Selection } from './mediawell-browse-selection';
 
 export type CollectionSource = 'folder' | 'catalogue';
 export type ItemKind = BrowseItem['kind'];
@@ -64,19 +67,28 @@ export type Collection = {
 };
 
 export type BrowseSort = 'folder' | 'name' | 'kind';
+export type BrowseMode = 'gallery' | 'picture-strip';
+export type InspectorView = 'closed' | 'details' | 'text';
+/** Where the gallery was when Picture and strip opened: the first item in view, how far its row
+ *  was scrolled past, and which filter/sort that described. Restored by id, never by index. */
+export type GalleryPosition = { anchorId: string | null; offset: number; queryRevision: string };
 
-export type BrowseState = {
+export type BrowseState = Selection & {
   collections: Record<string, Collection>;
   order: string[];
   activeKey: string | null;
   query: string;
   sort: BrowseSort;
-  selectedId: string | null;
+  mode: BrowseMode;
+  /** The person's choice; the inspector shows only while something is selected. */
+  inspector: InspectorView;
+  galleryPosition: GalleryPosition | null;
   /** Set when a refresh dropped the selection; shown once, never silently re-pointed. */
   notice: string | null;
 };
 
-export const initialBrowseState: BrowseState = { collections: {}, order: [], activeKey: null, query: '', sort: 'folder', selectedId: null, notice: null };
+export const initialBrowseState: BrowseState = { collections: {}, order: [], activeKey: null, query: '', sort: 'folder', ...noSelection,
+  mode: 'gallery', inspector: 'details', galleryPosition: null, notice: null };
 
 export type BrowseAction =
   | { type: 'opened'; location: BrowseLocationState }
@@ -89,7 +101,15 @@ export type BrowseAction =
   | { type: 'close'; key: string }
   | { type: 'disconnected'; key: string }
   | { type: 'failed'; key: string; message: string }
-  | { type: 'select'; id: string | null }
+  /** A plain click (`reveal`: also shows the inspector) or a keyboard move; null clears everything. */
+  | { type: 'select'; id: string | null; reveal?: boolean }
+  | { type: 'toggle'; id: string }
+  | { type: 'extend'; id: string; order: readonly string[] }
+  | { type: 'step'; delta: number; order: readonly string[] }
+  /** Picture and strip needs an active item; `position` records the gallery being left. */
+  | { type: 'mode'; mode: BrowseMode; position?: GalleryPosition }
+  | { type: 'open'; id: string; position?: GalleryPosition }
+  | { type: 'inspector'; inspector: InspectorView }
   | { type: 'query'; query: string }
   | { type: 'sort'; sort: BrowseSort }
   | { type: 'dismiss-notice' };
@@ -120,7 +140,13 @@ function resetEpoch(collection: Collection, epoch: string): Collection {
   return { ...collection, engineEpoch: epoch, items: [], cursor: null, inventoryComplete: false, retrieved: false, foundCount: 0, foundBytes: 0, listedBytes: 0 };
 }
 
-const clear = (state: BrowseState, patch: Partial<BrowseState> = {}): BrowseState => ({ ...state, selectedId: null, ...patch });
+/** A new or refreshed collection starts in the gallery with nothing selected. */
+const clear = (state: BrowseState, patch: Partial<BrowseState> = {}): BrowseState => ({ ...state, ...noSelection, mode: 'gallery', galleryPosition: null, ...patch });
+const selecting = (state: BrowseState, selection: Selection, reveal = false): BrowseState => ({
+  ...state, ...selection, notice: null, inspector: reveal && state.inspector === 'closed' ? 'details' : state.inspector,
+  // Picture and strip shows one active item; with none left it returns to the gallery.
+  mode: selection.activeId ? state.mode : 'gallery',
+});
 
 export function browseReducer(state: BrowseState, action: BrowseAction): BrowseState {
   switch (action.type) {
@@ -128,8 +154,8 @@ export function browseReducer(state: BrowseState, action: BrowseAction): BrowseS
       const key = action.location.locationId;
       const existing = state.collections[key];
       const collection = existing ? withState(existing, action.location) : folderCollection(action.location);
-      return { ...state, collections: { ...state.collections, [key]: collection }, order: state.order.includes(key) ? state.order : [...state.order, key],
-        activeKey: key, selectedId: null, query: '', notice: null };
+      return clear({ ...state, collections: { ...state.collections, [key]: collection }, order: state.order.includes(key) ? state.order : [...state.order, key],
+        activeKey: key, query: '', notice: null });
     }
     case 'location': {
       const current = state.collections[action.location.locationId];
@@ -143,7 +169,8 @@ export function browseReducer(state: BrowseState, action: BrowseAction): BrowseS
       let next = state;
       if (current.engineEpoch && current.engineEpoch !== action.page.engineEpoch) {
         base = resetEpoch(current, action.page.engineEpoch);
-        next = state.activeKey === current.key && state.selectedId ? clear(state, { notice: 'The folder was refreshed, so the selection was cleared. Select an item again.' }) : state;
+        next = state.activeKey !== current.key ? state : state.selectedIds.length
+          ? clear(state, { notice: 'The folder was refreshed, so the selection was cleared. Select an item again.' }) : clear(state);
       }
       // Stable identities: a row already held keeps its place; only unseen ids append.
       const known = new Set(base.items.map(item => item.id));
@@ -164,18 +191,21 @@ export function browseReducer(state: BrowseState, action: BrowseAction): BrowseS
         discovery: 'complete', inventoryComplete: true, retrieved: true, foundCount: action.items.length, foundBytes: action.items.reduce((sum, item) => sum + (item.sizeBytes ?? 0), 0),
         listedBytes: 0, skipped: 0, limitReached: false, disconnected: false, root: 'available', failure: null,
       };
-      const selected = state.selectedId && state.activeKey === CATALOGUE_KEY && !action.items.some(item => item.id === state.selectedId);
-      return { ...state, collections: { ...state.collections, [CATALOGUE_KEY]: previous ? { ...previous, ...collection } : collection },
-        order: state.order.includes(CATALOGUE_KEY) ? state.order : [CATALOGUE_KEY, ...state.order],
-        activeKey: state.activeKey ?? CATALOGUE_KEY, selectedId: selected ? null : state.selectedId };
+      const next = { ...state, collections: { ...state.collections, [CATALOGUE_KEY]: previous ? { ...previous, ...collection } : collection },
+        order: state.order.includes(CATALOGUE_KEY) ? state.order : [CATALOGUE_KEY, ...state.order], activeKey: state.activeKey ?? CATALOGUE_KEY };
+      if (state.activeKey !== CATALOGUE_KEY) return next;
+      // A removed library source leaves the selection; nothing else takes its place.
+      const ids = new Set(action.items.map(item => item.id));
+      const kept = retain(state, id => ids.has(id));
+      return kept === state ? next : selecting(next, kept);
     }
     case 'activate':
-      return state.collections[action.key] ? { ...state, activeKey: action.key, selectedId: null, query: '', notice: null } : state;
+      return state.collections[action.key] ? clear(state, { activeKey: action.key, query: '', notice: null }) : state;
     case 'close': {
       const { [action.key]: _gone, ...rest } = state.collections;
       const order = state.order.filter(key => key !== action.key);
-      return { ...state, collections: rest, order, activeKey: state.activeKey === action.key ? order[0] ?? null : state.activeKey,
-        selectedId: state.activeKey === action.key ? null : state.selectedId };
+      const next = { ...state, collections: rest, order, activeKey: state.activeKey === action.key ? order[0] ?? null : state.activeKey };
+      return state.activeKey === action.key ? clear(next) : next;
     }
     case 'root': {
       const current = state.collections[action.key];
@@ -189,7 +219,16 @@ export function browseReducer(state: BrowseState, action: BrowseAction): BrowseS
       const current = state.collections[action.key];
       return current ? { ...state, collections: { ...state.collections, [action.key]: { ...current, failure: action.message, disconnected: false } } } : state;
     }
-    case 'select': return { ...state, selectedId: action.id, notice: null };
+    case 'select': return action.id === null ? clear(state, { mode: state.mode === 'picture-strip' ? 'gallery' : state.mode, galleryPosition: state.galleryPosition, notice: null })
+      : selecting(state, selectOne(action.id), action.reveal);
+    case 'toggle': return selecting(state, toggle(state, action.id), true);
+    case 'extend': return selecting(state, extend(state, action.id, action.order), true);
+    case 'step': { const next = step(state, action.order, action.delta); return next ? selecting(state, next) : state; }
+    case 'mode':
+      if (action.mode === state.mode || (action.mode === 'picture-strip' && !state.activeId)) return state;
+      return { ...state, mode: action.mode, galleryPosition: action.mode === 'picture-strip' ? action.position ?? state.galleryPosition : state.galleryPosition };
+    case 'open': return { ...selecting(state, selectOne(action.id), true), mode: 'picture-strip', galleryPosition: state.mode === 'gallery' ? action.position ?? state.galleryPosition : state.galleryPosition };
+    case 'inspector': return { ...state, inspector: action.inspector };
     case 'query': return { ...state, query: action.query.slice(0, 200) };
     case 'sort': return { ...state, sort: action.sort };
     case 'dismiss-notice': return { ...state, notice: null };
@@ -252,5 +291,22 @@ export const bytesLabel = (collection: Collection): string => {
 export const selectedItem = (collection: Collection | null, id: string | null): CollectionItem | null =>
   (id && collection?.items.find(item => item.id === id)) || null;
 
+/** Every selected item the collection holds, in selection order; the aggregate inspector's scope. */
+export function selectedItems(collection: Collection | null, ids: readonly string[]): CollectionItem[] {
+  if (!collection || !ids.length) return [];
+  const byId = new Map(collection.items.map(item => [item.id, item]));
+  return ids.map(id => byId.get(id)).filter((item): item is CollectionItem => !!item);
+}
+
 /** A selection that a filter hides stays selected and is named, never swapped for another item. */
 export const selectionOutsideFilter = (visible: CollectionItem[], id: string | null): boolean => !!id && !visible.some(item => item.id === id);
+
+/** How many selected ids the current filter hides. */
+export const hiddenSelected = (visible: CollectionItem[], ids: readonly string[]): number => {
+  if (!ids.length) return 0;
+  const shown = new Set(visible.map(item => item.id));
+  return ids.filter(id => !shown.has(id)).length;
+};
+
+/** Identifies the filter and sort a gallery position was taken under. */
+export const queryRevision = (state: Pick<BrowseState, 'activeKey' | 'query' | 'sort'>): string => `${state.activeKey ?? ''}\u0000${state.query.trim().toLowerCase()}\u0000${state.sort}`;

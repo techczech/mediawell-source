@@ -15,6 +15,17 @@ const definitions = [
   ['browse-open', 'Open folder', 'Sources', ''],
   ['browse-stop', 'Stop looking for files', 'Sources', ''],
   ['browse-resume', 'Resume looking for files', 'Sources', ''],
+  // Gallery, Picture and strip and the inspector: unassigned by default so no reserved or text
+  // chord is taken; each can be given a shortcut by rebinding.
+  ['browse-gallery', 'Show gallery', 'View', ''],
+  ['browse-picture', 'Show picture and strip', 'View', ''],
+  ['browse-previous', 'Show previous source', 'View', ''],
+  ['browse-next', 'Show next source', 'View', ''],
+  ['browse-details', 'Show source details', 'View', ''],
+  ['browse-text', 'Show source text', 'View', ''],
+  ['browse-clear-selection', 'Clear selection', 'Sources', ''],
+  ['browse-link-text', 'Link accompanying text…', 'Sources', ''],
+  ['browse-unlink-text', 'Remove linked text', 'Sources', ''],
   ['run', 'Find matching passages', 'Search', ''],
   ['ask', 'Answer from sources', 'Search', ''],
   ['summarise-source', 'Summarise whole source', 'Search', ''],
@@ -146,7 +157,7 @@ export function legacyChord(text) {
 }
 // Content operations keep the imported engine's typed API. Later builders extend
 // this inventory alongside the registry, never by inventing a second key table.
-export const contentVerbs = { run: 'research/search', ask: 'research/operations', 'summarise-source':'research/operations', 'summarise-selected':'research/operations', 'research-refresh':'research/results/{id}', 'research-export':'research/results/{id}/markdown', 'research-cancel':'research/results/{id}/control', 'research-resume':'research/results/{id}/control', inspect: 'recordings/{id}/source', 'desktop-import-review': 'desktop/import/preview', 'desktop-import-files': 'desktop/import/analyse', 'desktop-import-folder': 'desktop/import/analyse', 'desktop-import-zip': 'desktop/import/analyse', 'desktop-import-confirm': 'desktop/import', 'desktop-import-cancel': 'desktop/import/cancel', 'desktop-reindex': 'desktop/process', 'desktop-process-start': 'desktop/process', 'desktop-process-pause': 'desktop/process', 'desktop-process-resume': 'desktop/process', 'desktop-process-retry': 'desktop/process', 'desktop-export': 'desktop/export' };
+export const contentVerbs = { run: 'research/search', ask: 'research/operations', 'summarise-source':'research/operations', 'summarise-selected':'research/operations', 'research-refresh':'research/results/{id}', 'research-export':'research/results/{id}/markdown', 'research-cancel':'research/results/{id}/control', 'research-resume':'research/results/{id}/control', inspect: 'recordings/{id}/source', 'desktop-import-review': 'desktop/import/preview', 'desktop-import-files': 'desktop/import/analyse', 'desktop-import-folder': 'desktop/import/analyse', 'desktop-import-zip': 'desktop/import/analyse', 'desktop-import-confirm': 'desktop/import', 'desktop-import-cancel': 'desktop/import/cancel', 'desktop-reindex': 'desktop/process', 'desktop-process-start': 'desktop/process', 'desktop-process-pause': 'desktop/process', 'desktop-process-resume': 'desktop/process', 'desktop-process-retry': 'desktop/process', 'desktop-export': 'desktop/export', 'browse-link-text': 'browse/associations', 'browse-unlink-text': 'browse/associations/remove' };
 export const commandKinds = Object.fromEntries(registry.defs.map(d => [d.id, contentVerbs[d.id] ? { kind: 'content', verb: contentVerbs[d.id] } : { kind: d.group === 'App' ? 'settings' : 'view', reason: 'ui-navigation' }]));
 
 export function makeCommandContext({ available, selected, query, busy, desktop, extraDisabled }) {

@@ -1,10 +1,12 @@
 import { useEffect, useMemo } from 'react';
-import { Folder, FolderOpen, Library, ListChecks, LoaderCircle, PanelRight, Search, Unplug, X } from 'lucide-react';
+import { Folder, FolderOpen, Grid2x2, Library, ListChecks, LoaderCircle, PanelBottom, PanelRight, Search, Square, Unplug, X } from 'lucide-react';
 import type { BrowseController } from './mediawell-browse-controller';
 import { CATALOGUE_KEY, bytesLabel, countLabel, type BrowseSort, type Collection } from './mediawell-browse-state';
 import { PreviewQueue } from './mediawell-browse-previews';
-import { SourceGrid } from './mediawell-source-grid';
+import { SourceGrid, type CardClick } from './mediawell-source-grid';
 import { SourceInspector } from './mediawell-source-inspector';
+import { PictureStrip } from './mediawell-picture-strip';
+import { LinkTextDialog } from './mediawell-link-text';
 import './mediawell-browser.css';
 
 const COPY = {
@@ -56,11 +58,14 @@ export function MediaBrowser({ browse, onOpenSource, onManageLibrary }: { browse
   useEffect(() => () => queue.dispose(), [queue]);
   // A refused preview (source moved, changed or replaced) asks for a fresh checked answer about the folder.
   useEffect(() => { queue.onRefused = browse.recheck; return () => { queue.onRefused = null; }; }, [queue, browse.recheck]);
-  const { state, active, visible, selected } = browse;
+  const { state, active, visible, selected, selection } = browse;
   const items = active?.items.length ? visible : [];
   const showGrid = !!active && active.items.length > 0 && visible.length > 0;
+  const picture = browse.mode === 'picture-strip' && !!selected;
   const rootUnavailable = active?.source === 'folder' && active.root === 'unavailable';
-  const showInspector = !!selected && browse.inspector;
+  // One click vocabulary for the gallery and the strip: Command toggles, Shift extends, a plain click selects and shows the inspector.
+  const click = ({ id, toggle, extend }: CardClick) => toggle ? browse.toggle(id) : extend ? browse.extend(id) : browse.select(id, true);
+  const hiddenLabel = browse.hidden ? ` · ${selection.length === 1 ? 'outside filter' : `${browse.hidden.toLocaleString('en-GB')} outside filter`}` : '';
   return <div className="mw-browser">
     <aside className="mw-locations" aria-label="Locations">
       <button type="button" className="mw-open-folder" onClick={() => void browse.openFolder()} disabled={!browse.canOpen || browse.opening} title={browse.canOpen ? undefined : 'Opening a folder needs the MediaWell desktop app.'}>
@@ -83,6 +88,10 @@ export function MediaBrowser({ browse, onOpenSource, onManageLibrary }: { browse
     <main className="mw-collection">
       <div className="mw-collection-header">
         <div><p className="mw-breadcrumb">Locations{active ? ` / ${active.title}` : ''}</p><h1>{active?.title ?? 'MediaWell'}</h1></div>
+        {active && active.items.length > 0 && <div className="mw-view-switch" role="group" aria-label="Collection view">
+          <button type="button" aria-pressed={!picture} onClick={() => browse.setMode('gallery')}><Grid2x2 size={15} />Gallery</button>
+          <button type="button" aria-pressed={picture} disabled={!selected} title={selected ? undefined : 'Select a source to see it as a picture.'} onClick={() => browse.setMode('picture-strip')}><PanelBottom size={15} />Picture and strip</button>
+        </div>}
       </div>
       {active && active.items.length > 0 && <div className="mw-collection-tools">
         <label className="mw-search"><Search size={15} aria-hidden="true" />
@@ -92,23 +101,35 @@ export function MediaBrowser({ browse, onOpenSource, onManageLibrary }: { browse
         <select aria-label="Sort items" value={state.sort} onChange={event => browse.setSort(event.target.value as BrowseSort)}>
           <option value="folder">Folder order</option><option value="name">Name</option><option value="kind">Kind</option>
         </select>
-        <button type="button" aria-pressed={showInspector} disabled={!selected} title={selected ? undefined : 'Select an item to see its details.'} onClick={() => browse.setInspector(!browse.inspector)}><PanelRight size={15} />Inspector</button>
+        <button type="button" className="mw-clear-selection" aria-label="Clear selection" title="Clear selection" disabled={!selection.length} onClick={browse.clearSelection}><Square size={15} /></button>
+        <button type="button" aria-pressed={browse.inspectorShown} disabled={!selection.length} title={selection.length ? undefined : 'Select an item to see its details.'} onClick={browse.toggleInspector}><PanelRight size={15} />Inspector</button>
       </div>}
       {active && <Banner collection={active} browse={browse} />}
       {browse.openError && <div className="mw-banner warning" role="alert"><Unplug size={15} /><span>{browse.openError}</span><button type="button" onClick={browse.dismissOpenError}>Dismiss</button></div>}
+      {browse.linkError && <div className="mw-banner warning" role="alert"><span>{browse.linkError}</span></div>}
       {state.notice && <div className="mw-banner" role="status"><span>{state.notice}</span><button type="button" onClick={() => browse.dispatch({ type: 'dismiss-notice' })}>Dismiss</button></div>}
       <div className="mw-collection-stage">
         <div className="mw-collection-main">
-          {showGrid ? <SourceGrid items={items} selectedId={state.selectedId} queue={queue} onSelect={browse.select} onClear={() => browse.select(null)} label={`${active!.title} items`} rootUnavailable={rootUnavailable} /> : <Empty browse={browse} />}
+          {picture ? <PictureStrip items={items} active={selected!} selectedIds={state.selectedIds} queue={queue} outside={browse.outside} rootUnavailable={rootUnavailable}
+              onClick={click} onStep={browse.move} onGallery={() => browse.setMode('gallery')} onReopen={active?.source === 'folder' && browse.canOpen ? () => void browse.openFolder() : undefined} />
+            : showGrid ? <SourceGrid items={items} selectedIds={state.selectedIds} activeId={state.activeId} queue={queue} onClick={click}
+              onMove={(id, extend) => extend ? browse.extend(id) : browse.select(id)} onOpen={browse.openPicture} onClear={browse.clearSelection}
+              label={`${active!.title} items`} rootUnavailable={rootUnavailable}
+              position={{ restore: browse.galleryPosition, queryRevision: browse.queryRevision, report: (anchorId, offset) => { browse.galleryAt.current = { anchorId, offset }; } }} />
+            : <Empty browse={browse} />}
         </div>
-        {active && selected && browse.inspector && <SourceInspector item={selected} queue={queue} outside={browse.outside} rootUnavailable={rootUnavailable} onClose={() => browse.setInspector(false)} onOpenSource={onOpenSource} />}
+        {active && browse.inspectorShown && <SourceInspector items={selection} active={selected} view={state.inspector === 'text' ? 'text' : 'details'} queue={queue}
+          outside={browse.outside} hidden={browse.hidden} rootUnavailable={rootUnavailable} picture={picture} text={browse.text}
+          actions={{ onView: view => browse.setInspector(view), onClose: () => browse.setInspector('closed'), onOpenSource, onOpenPicture: browse.openPicture,
+            onLinkText: browse.openLink, onUnlinkText: () => void browse.unlinkText(), onClearSelection: browse.clearSelection }} />}
       </div>
       <footer className="mw-collection-footer">
         <span>{active ? countLabel(active, visible.length, state.query) : 'No folder open'}</span>
-        <span>{selected ? '1 selected' : 'Nothing selected'}{browse.outside ? ' · outside filter' : ''}</span>
+        <span>{selection.length ? `${selection.length.toLocaleString('en-GB')} selected` : 'Nothing selected'}{hiddenLabel}</span>
         {active?.source === 'folder' && <span>{bytesLabel(active)}</span>}
         <span className="mw-footer-right">Browsing originals · No copy</span>
       </footer>
     </main>
+    {browse.linking && selected && <LinkTextDialog target={selected} collections={state.order.map(key => state.collections[key])} onClose={browse.closeLink} onLinked={browse.text.refresh} />}
   </div>;
 }

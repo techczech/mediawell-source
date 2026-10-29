@@ -2,7 +2,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { File, FileText, Film, Image as ImageIcon, Music } from 'lucide-react';
 import type { CollectionItem } from './mediawell-browse-state';
 import { PreviewQueue } from './mediawell-browse-previews';
-import { columnsFor, scrollToIndex, windowRange, type Geometry } from './mediawell-browse-window';
+import { anchorAt, columnsFor, scrollToIndex, topFor, windowRange, type Geometry } from './mediawell-browse-window';
+import type { GalleryPosition } from './mediawell-browse-state';
 
 export const CARD = { image: 150, caption: 58, gap: 12, minWidth: 190 } as const;
 const ROW = CARD.image + CARD.caption;
@@ -11,9 +12,18 @@ const MAX_COLUMNS = 6;
 export const kindLabel: Record<CollectionItem['kind'], string> = { image: 'Image', audio: 'Audio', video: 'Video', document: 'Document', text: 'Text file', unsupported: 'Unsupported file' };
 const AVAILABILITY: Record<CollectionItem['availability'], string> = { available: '', changed: 'Changed since listed', missing: 'Missing', unreadable: 'Cannot be read safely' };
 
+/** Length of timed media in words a person reads ("18 minutes 32 seconds"). */
+export function durationText(seconds: number): string {
+  const total = Math.round(seconds), hours = Math.floor(total / 3600), minutes = Math.floor(total / 60) % 60, rest = total % 60;
+  const part = (value: number, unit: string) => value ? `${value} ${unit}${value === 1 ? '' : 's'}` : '';
+  return [part(hours, 'hour'), part(minutes, 'minute'), part(rest, 'second')].filter(Boolean).join(' ') || '0 seconds';
+}
+
+/** One line under a card: images say their pixel size, timed media their length, nothing else invents one. */
 export const itemMeta = (item: CollectionItem): string => {
   const dims = item.kind === 'image' && item.width && item.height ? ` · ${item.width.toLocaleString('en-GB')} × ${item.height.toLocaleString('en-GB')}` : '';
-  return `${kindLabel[item.kind]}${dims}`;
+  const length = (item.kind === 'audio' || item.kind === 'video') && item.duration !== null ? ` · ${durationText(item.duration)}` : '';
+  return `${kindLabel[item.kind]}${dims}${length}`;
 };
 
 /** Why there is no picture, in plain words; null when a picture is expected. */
@@ -46,12 +56,20 @@ export function usePreview(queue: PreviewQueue, id: string, url: string | null) 
   return result;
 }
 
-function Card({ item, queue, selected, tab, rootUnavailable, onSelect }: { item: CollectionItem; queue: PreviewQueue; selected: boolean; tab: boolean; rootUnavailable: boolean; onSelect: () => void }) {
+/** What a click on a card asks for: Command toggles, Shift extends a range, a plain click selects. */
+export type CardClick = { id: string; toggle: boolean; extend: boolean };
+
+function Card({ item, queue, selected, active, tab, rootUnavailable, onClick, onOpen }: {
+  item: CollectionItem; queue: PreviewQueue; selected: boolean; active: boolean; tab: boolean; rootUnavailable: boolean;
+  onClick: (click: CardClick) => void; onOpen: (id: string) => void;
+}) {
   const preview = usePreview(queue, item.id, item.previewUrl);
   const note = preview?.state === 'ready' ? null : previewNote(item, preview?.state === 'failed', rootUnavailable, preview?.state === 'failed' ? preview.refusal : undefined);
   return <button
-    type="button" className={`mw-tile${selected ? ' selected' : ''}`} data-id={item.id} aria-pressed={selected} tabIndex={tab ? 0 : -1}
-    style={{ height: ROW }} onClick={onSelect} title={item.name}>
+    type="button" className={`mw-tile${selected ? ' selected' : ''}${active ? ' active' : ''}`} data-id={item.id} aria-pressed={selected} tabIndex={tab ? 0 : -1}
+    style={{ height: ROW }} title={item.name}
+    onClick={event => onClick({ id: item.id, toggle: event.metaKey, extend: event.shiftKey && !event.metaKey })}
+    onDoubleClick={event => { if (!event.metaKey && !event.shiftKey) onOpen(item.id); }}>
     <span className="mw-tile-art" style={{ height: CARD.image }}>
       {preview?.state === 'ready' ? <img src={preview.url} alt="" draggable={false} /> : <span className="mw-tile-placeholder">
         <Glyph kind={item.kind} />
@@ -64,16 +82,27 @@ function Card({ item, queue, selected, tab, rootUnavailable, onSelect }: { item:
   </button>;
 }
 
-export function SourceGrid({ items, selectedId, queue, onSelect, onClear, label, rootUnavailable = false }: {
-  items: CollectionItem[]; selectedId: string | null; queue: PreviewQueue; onSelect: (id: string) => void; onClear: () => void; label: string; rootUnavailable?: boolean;
+export type GridPosition = {
+  /** Where to return to when the gallery mounts (after Picture and strip), or null. */
+  restore: GalleryPosition | null;
+  queryRevision: string;
+  /** Receives the first item in view as the person scrolls; kept outside rendering. */
+  report: (anchorId: string | null, offset: number) => void;
+};
+
+export function SourceGrid({ items, selectedIds, activeId, queue, onClick, onMove, onOpen, onClear, label, rootUnavailable = false, position }: {
+  items: CollectionItem[]; selectedIds: readonly string[]; activeId: string | null; queue: PreviewQueue;
+  onClick: (click: CardClick) => void; onMove: (id: string, extend: boolean) => void; onOpen: (id: string) => void; onClear: () => void;
+  label: string; rootUnavailable?: boolean; position?: GridPosition;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
-  const [box, setBox] = useState({ width: 900, height: 600 });
+  const [box, setBox] = useState({ width: 900, height: 600, measured: false });
   const [top, setTop] = useState(0);
+  const restored = useRef(false);
   useLayoutEffect(() => {
     const element = scroller.current;
     if (!element) return;
-    const measure = () => setBox({ width: Math.max(200, element.clientWidth - 32), height: element.clientHeight || 600 });
+    const measure = () => setBox({ width: Math.max(200, element.clientWidth - 32), height: element.clientHeight || 600, measured: true });
     measure();
     if (typeof ResizeObserver === 'undefined') return;
     const observer = new ResizeObserver(measure);
@@ -84,35 +113,60 @@ export function SourceGrid({ items, selectedId, queue, onSelect, onClear, label,
   const geometry: Geometry = { columns, rowHeight: ROW, gap: CARD.gap };
   const range = windowRange(items.length, geometry, top, box.height);
   const mounted = items.slice(range.start, range.end);
-  const selectedIndex = selectedId ? items.findIndex(item => item.id === selectedId) : -1;
+  const selected = new Set(selectedIds);
+  const activeIndex = activeId ? items.findIndex(item => item.id === activeId) : -1;
 
-  // Keep a keyboard-moved selection on screen, then give it focus.
+  // Returning from Picture and strip: the remembered first item and offset under the same filter
+  // and sort, found by id; then the active item is brought into view if it moved off screen.
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (!element || restored.current || !box.measured) return;
+    restored.current = true;
+    const restore = position?.restore;
+    const at = restore?.anchorId ? items.findIndex(item => item.id === restore.anchorId) : -1;
+    let next = at >= 0 ? topFor(at, restore!.queryRevision === position!.queryRevision ? restore!.offset : 0, geometry) : element.scrollTop;
+    if (activeIndex >= 0) next = scrollToIndex(activeIndex, geometry, next, element.clientHeight || box.height);
+    element.scrollTop = next;
+    setTop(element.scrollTop);
+  }, [box.measured, columns]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Keep a keyboard-moved active item on screen.
   useEffect(() => {
     const element = scroller.current;
-    if (!element || selectedIndex < 0) return;
-    const next = scrollToIndex(selectedIndex, geometry, element.scrollTop, element.clientHeight || box.height);
+    if (!element || activeIndex < 0 || !restored.current) return;
+    const next = scrollToIndex(activeIndex, geometry, element.scrollTop, element.clientHeight || box.height);
     if (next !== element.scrollTop) element.scrollTop = next;
-  }, [selectedIndex, columns]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [activeIndex, columns]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  function scrolled(event: React.UIEvent<HTMLDivElement>) {
+    const scrollTop = event.currentTarget.scrollTop;
+    setTop(scrollTop);
+    const at = anchorAt(scrollTop, geometry);
+    position?.report(items[Math.min(at.index, items.length - 1)]?.id ?? null, at.offset);
+  }
 
   function key(event: React.KeyboardEvent) {
+    if ((event.target as HTMLElement).closest('input,textarea,select')) return;
     const step = { ArrowLeft: -1, ArrowRight: 1, ArrowUp: -columns, ArrowDown: columns }[event.key];
     if (event.key === 'Escape') { event.preventDefault(); onClear(); return; }
     if (!items.length || event.metaKey || event.ctrlKey || event.altKey) return;
+    if (event.key === 'Enter' && activeIndex >= 0) { event.preventDefault(); onOpen(items[activeIndex].id); return; }
     let next: number | null = null;
-    if (step !== undefined) next = selectedIndex < 0 ? 0 : Math.min(items.length - 1, Math.max(0, selectedIndex + step));
+    if (step !== undefined) next = activeIndex < 0 ? 0 : Math.min(items.length - 1, Math.max(0, activeIndex + step));
     else if (event.key === 'Home') next = 0;
     else if (event.key === 'End') next = items.length - 1;
     if (next === null) return;
     event.preventDefault();
-    onSelect(items[next].id);
+    onMove(items[next].id, event.shiftKey);
     requestAnimationFrame(() => scroller.current?.querySelector<HTMLElement>(`[data-id="${items[next!].id}"]`)?.focus());
   }
 
-  const tabId = selectedIndex >= 0 ? selectedId : items[range.start]?.id;
-  return <div ref={scroller} className="mw-gallery-scroll" onScroll={event => setTop(event.currentTarget.scrollTop)} onKeyDown={key} role="group" aria-label={label}>
+  const tabId = activeIndex >= 0 ? activeId : items[range.start]?.id;
+  return <div ref={scroller} className="mw-gallery-scroll" onScroll={scrolled} onKeyDown={key} role="group" aria-label={label}>
     <div className="mw-gallery-spacer" style={{ height: range.totalHeight, paddingTop: range.padTop }}>
       <div className="mw-gallery-grid" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, gap: CARD.gap }} data-mounted={mounted.length}>
-        {mounted.map(item => <Card key={item.id} item={item} queue={queue} selected={item.id === selectedId} tab={item.id === tabId} rootUnavailable={rootUnavailable} onSelect={() => onSelect(item.id)} />)}
+        {mounted.map(item => <Card key={item.id} item={item} queue={queue} selected={selected.has(item.id)} active={item.id === activeId} tab={item.id === tabId}
+          rootUnavailable={rootUnavailable} onClick={onClick} onOpen={onOpen} />)}
       </div>
     </div>
   </div>;

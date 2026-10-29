@@ -76,13 +76,19 @@ function parseRuntimeSetup(rest) {
 }
 // mediawell content browse open --path DIR | state|stop|resume|close LOCATION |
 // list LOCATION [--cursor C] [--limit N] | inspect|preview|text LOCATION ITEM --revision R |
-// read LOCATION ITEM --revision R --offset N --length N
+// read LOCATION ITEM --revision R --offset N --length N |
+// associate-text LOCATION ITEM --revision R --text-location L --text-item I --text-revision R --confirm yes |
+// association|associated-text|unlink-text LOCATION ITEM --revision R
+const LINK = ['--revision', '--text-location', '--text-item', '--text-revision', '--confirm'];
 const BROWSE = {
   open: { flags: ['--path'], positional: 0 }, state: { flags: [], positional: 1 }, list: { flags: ['--cursor', '--limit'], positional: 1 },
   inspect: { flags: ['--revision'], positional: 2 }, preview: { flags: ['--revision'], positional: 2 }, text: { flags: ['--revision'], positional: 2 },
   read: { flags: ['--revision', '--offset', '--length'], positional: 2 }, stop: { flags: [], positional: 1 }, resume: { flags: [], positional: 1 }, close: { flags: [], positional: 1 },
+  'associate-text': { flags: LINK, positional: 2 }, association: { flags: ['--revision'], positional: 2 },
+  'associated-text': { flags: ['--revision'], positional: 2 }, 'unlink-text': { flags: ['--revision'], positional: 2 },
 };
-const REQUIRED = { open: ['--path'], inspect: ['--revision'], preview: ['--revision'], text: ['--revision'], read: ['--revision', '--offset', '--length'] };
+const REQUIRED = { open: ['--path'], inspect: ['--revision'], preview: ['--revision'], text: ['--revision'], read: ['--revision', '--offset', '--length'],
+  'associate-text': LINK, association: ['--revision'], 'associated-text': ['--revision'], 'unlink-text': ['--revision'] };
 function parseBrowse(rest) {
   const [verb, ...more] = rest, spec = Object.hasOwn(BROWSE, verb) ? BROWSE[verb] : null, values = {}, positional = [];
   if (!spec) throw new Error('Unknown browse operation.');
@@ -107,6 +113,11 @@ function parseBrowse(rest) {
   if (values['--limit'] !== undefined) input.limit = integer(values['--limit']);
   if (values['--offset'] !== undefined) input.offset = integer(values['--offset']);
   if (values['--length'] !== undefined) input.length = integer(values['--length']);
+  if (verb === 'associate-text') {
+    // The person's explicit confirmation of this pair; no other spelling creates a link.
+    if (values['--confirm'] !== 'yes') throw new Error('Confirm the link with --confirm yes.');
+    Object.assign(input, { textLocation: values['--text-location'], textItem: values['--text-item'], textRevision: values['--text-revision'], confirm: true });
+  }
   return { action: `browse-${verb}`, agent: agent ?? 'cli', input };
 }
 export function parseContentArgs(args) {

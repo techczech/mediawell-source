@@ -184,14 +184,34 @@ export function useMediaWell() {
   const gallery=view==='browse'? browse.selected:null;
   const commandSelected=view==='browse'? !!gallery:!!selected;
   const folderItem=gallery?.source==='folder';
+  const several=view==='browse'&&browse.selection.length>1;
   const commandDisabled: Record<string,string>=folderItem? {
     copy: 'Folder items have no library reference yet. Register the source first.',
     'summary-select': 'Folder items cannot be summarised until they are in the library.'
+  }:several? {
+    copy: 'Several sources are selected. Select one source to copy its reference.',
+    'summary-select': 'Several sources are selected. Select one source to add it to a summary.'
   }:{};
+  // Gallery, Picture and strip and inspector actions act on the one shared browse selection and ordering.
+  const browseCommands: Command[]=view==='browse'&&browse.active? [
+    ...(browse.mode==='picture-strip'? [{ id: 'browse-gallery',label: 'Show gallery',shortcut: '',run: () => browse.setMode('gallery') }]:[]),
+    ...(browse.mode==='gallery'&&browse.selected? [{ id: 'browse-picture',label: 'Show picture and strip',shortcut: '',run: () => browse.setMode('picture-strip') }]:[]),
+    ...(browse.order.length? [
+      { id: 'browse-previous',label: 'Show previous source',shortcut: '',run: () => browse.move(-1) },
+      { id: 'browse-next',label: 'Show next source',shortcut: '',run: () => browse.move(1) },
+    ]:[]),
+    ...(browse.selection.length? [
+      { id: 'browse-details',label: 'Show source details',shortcut: '',run: () => browse.setInspector('details') },
+      { id: 'browse-text',label: 'Show source text',shortcut: '',run: () => browse.setInspector('text') },
+      { id: 'browse-clear-selection',label: 'Clear selection',shortcut: '',context: true,run: browse.clearSelection },
+    ]:[]),
+    ...(browse.linkable&&!browse.text.link? [{ id: 'browse-link-text',label: 'Link accompanying text…',shortcut: '',context: true,run: browse.openLink }]:[]),
+    ...(browse.linkable&&browse.text.link? [{ id: 'browse-unlink-text',label: 'Remove linked text',shortcut: '',context: true,run: () => void browse.unlinkText() }]:[]),
+  ]:[];
   const galleryCommands: Command[]=gallery? [
     { id: 'inspect',label: 'Inspect selected source',shortcut: '',context: true,run: () => {
       if(gallery.source==='folder')
-        browse.setInspector(true);
+        browse.setInspector('details');
       else {
         void selectSource(gallery.catalogueId??gallery.id);
         switchView('media');
@@ -215,10 +235,11 @@ export function useMediaWell() {
     { id: 'ask',label: 'Answer from sources',shortcut: '',run: () => void startResearch('ask') },
     { id: 'clear',label: 'Clear recording filter',shortcut: '',run: () => setScope('') },
     { id: 'refresh',label: 'Refresh archive coverage',shortcut: '',run: () => void refresh() },
-    { id: 'inspector',label: 'Show or hide source player',shortcut: '',run: () => view==='browse'? browse.setInspector(!browse.inspector):setInspector(v => !v) },
+    { id: 'inspector',label: 'Show or hide source player',shortcut: '',run: () => view==='browse'? browse.toggleInspector():setInspector(v => !v) },
     ...(browse.canOpen? [{ id: 'browse-open',label: 'Open folder',shortcut: '',run: () => { switchView('browse'); void browse.openFolder(); } }]:[]),
     ...(browse.active?.source==='folder'&&browse.active.discovery==='running'? [{ id: 'browse-stop',label: 'Stop looking for files',shortcut: '',run: () => void browse.stop() }]:[]),
     ...(browse.active?.source==='folder'&&browse.active.discovery==='stopped'&&!browse.active.inventoryComplete&&!browse.active.disconnected? [{ id: 'browse-resume',label: 'Resume looking for files',shortcut: '',run: () => void browse.resume() }]:[]),
+    ...browseCommands,
     ...(view==='browse'? galleryCommands:selected? [
       { id: 'inspect',label: 'Inspect selected source',shortcut: '',run: () => { setInspector(true); switchView('media'); },context: true },
       { id: 'copy',label: 'Copy source reference',shortcut: '',run: () => { void navigator.clipboard.writeText(`${selected.title} · ${selected.media_kind==='image'? `${selected.width} × ${selected.height}`:`${selected.start}–${selected.end} seconds`}`).catch(() => setError('The source reference could not be copied.')); },context: true },

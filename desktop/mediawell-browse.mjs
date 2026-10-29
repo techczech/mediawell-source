@@ -6,10 +6,13 @@
 // browseControl() request, which carries the per-engine control capability. Every other
 // operation takes issued opaque references, calls one fixed engine route and returns an
 // explicit field projection within fixed size ceilings. There is no path-based reader.
+// Accompanying-text links join two issued references on an explicit confirmation; the
+// window and the CLI reach the same engine routes (rag_worker/browse_associations.py).
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-export const BROWSE_ACTIONS = ['browse-open', 'browse-state', 'browse-list', 'browse-inspect', 'browse-preview', 'browse-read', 'browse-text', 'browse-stop', 'browse-resume', 'browse-close'];
+export const BROWSE_ACTIONS = ['browse-open', 'browse-state', 'browse-list', 'browse-inspect', 'browse-preview', 'browse-read', 'browse-text', 'browse-stop', 'browse-resume', 'browse-close',
+  'browse-associate-text', 'browse-association', 'browse-associated-text', 'browse-unlink-text'];
 export const BROWSE_LIMITS = Object.freeze({ page: 250, read: 1024 * 1024, preview: 512 * 1024, request: 128 * 1024, response: 4 * 1024 * 1024, pathBytes: 1023 });
 const ID = /^[0-9a-f]{32}$/, REVISION = /^[0-9a-f]{64}$/, CURSOR = /^[0-9a-f]{40}$/;
 const LOCATION_FIELDS = ['locationId', 'engineEpoch', 'name', 'displayPath', 'discovery', 'inventoryComplete', 'foundCount', 'foundBytes', 'skipped', 'limitReached'];
@@ -17,12 +20,18 @@ const ITEM_FIELDS = ['locationId', 'itemId', 'revision', 'name', 'folder', 'kind
 const PAGE_FIELDS = ['locationId', 'engineEpoch', 'cursor', 'foundCount', 'discovery', 'inventoryComplete'];
 const READ_FIELDS = ['locationId', 'itemId', 'revision', 'mime', 'offset', 'length', 'sizeBytes', 'eof', 'data'];
 const TEXT_FIELDS = ['locationId', 'itemId', 'revision', 'mime', 'text'];
+const REF_FIELDS = ['locationId', 'itemId', 'revision'];
+const LINK_FIELDS = ['origin', 'confirmedBy', 'remembered', 'linkedAt', 'availability'];
+const LINKED_TEXT_FIELDS = [...REF_FIELDS, 'name', 'folder', 'locationName'];
 // Inputs each operation accepts; anything else is refused before the engine is asked.
 const INPUTS = {
   'browse-open': [['path'], []], 'browse-state': [['location'], []], 'browse-list': [['location'], ['cursor', 'limit']],
   'browse-inspect': [['location', 'item', 'revision'], []], 'browse-preview': [['location', 'item', 'revision'], []],
   'browse-text': [['location', 'item', 'revision'], []], 'browse-read': [['location', 'item', 'revision', 'offset', 'length'], []],
   'browse-stop': [['location'], []], 'browse-resume': [['location'], []], 'browse-close': [['location'], []],
+  'browse-associate-text': [['location', 'item', 'revision', 'textLocation', 'textItem', 'textRevision', 'confirm'], []],
+  'browse-association': [['location', 'item', 'revision'], []], 'browse-associated-text': [['location', 'item', 'revision'], []],
+  'browse-unlink-text': [['location', 'item', 'revision'], []],
 };
 const ROOT_REFUSED = 'Choose an existing folder without links in its path.';
 
@@ -92,15 +101,23 @@ function checkedInput(action, input) {
   const [required, optional] = spec;
   if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !required.includes(key) && !optional.includes(key)) ||
       required.some(key => input[key] === undefined)) throw new BrowseRefused('Invalid browse request.');
-  const { location, item, revision, cursor, limit, offset, length } = input;
-  if (location !== undefined && (typeof location !== 'string' || !ID.test(location))) throw new BrowseRefused('Use a folder identifier issued by MediaWell.');
-  if (item !== undefined && (typeof item !== 'string' || !ID.test(item))) throw new BrowseRefused('Use an item identifier issued by MediaWell.');
-  if (revision !== undefined && (typeof revision !== 'string' || !REVISION.test(revision))) throw new BrowseRefused('Use the item revision issued by MediaWell.');
+  const { location, item, revision, cursor, limit, offset, length, textLocation, textItem, textRevision, confirm } = input;
+  for (const value of [location, textLocation]) if (value !== undefined && (typeof value !== 'string' || !ID.test(value))) throw new BrowseRefused('Use a folder identifier issued by MediaWell.');
+  for (const value of [item, textItem]) if (value !== undefined && (typeof value !== 'string' || !ID.test(value))) throw new BrowseRefused('Use an item identifier issued by MediaWell.');
+  for (const value of [revision, textRevision]) if (value !== undefined && (typeof value !== 'string' || !REVISION.test(value))) throw new BrowseRefused('Use the item revision issued by MediaWell.');
+  if (confirm !== undefined && confirm !== true) throw new BrowseRefused('Confirm the link between these two files first.');
   if (cursor !== undefined && (typeof cursor !== 'string' || !CURSOR.test(cursor))) throw new BrowseRefused('Use a list position issued by MediaWell.');
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > BROWSE_LIMITS.page)) throw new BrowseRefused('Ask for between 1 and 250 items.');
   if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) throw new BrowseRefused('Ask for a byte range within the file.');
   if (length !== undefined && (!Number.isInteger(length) || length < 1 || length > BROWSE_LIMITS.read)) throw new BrowseRefused('Ask for at most 1 MiB at a time.');
   return input;
+}
+
+// A link as the engine reports it, field by field; nothing else from the engine passes.
+function linkProjection(value) {
+  const link = pick(value, LINK_FIELDS);
+  if (link.remembered !== false) throw new BrowseRefused('MediaWell returned an unexpected browse response.');
+  return { target: pick(value.target, REF_FIELDS), text: pick(value.text, LINKED_TEXT_FIELDS), ...link };
 }
 
 export function createBrowseAuthority({ runtime, dialog = null, window = null, leased = work => work() }) {
@@ -145,6 +162,26 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
         return chunk;
       }
       case 'browse-text': return pick(await engineJson(await runtime.request(`${item}/text?${query({ revision: input.revision })}`)), TEXT_FIELDS);
+      case 'browse-associate-text': {
+        const body = { target: { locationId: input.location, itemId: input.item, revision: input.revision },
+          text: { locationId: input.textLocation, itemId: input.textItem, revision: input.textRevision }, confirmed: true };
+        return linkProjection(await engineJson(await runtime.request('/api/browse/associations', { method: 'POST', body })));
+      }
+      case 'browse-association': {
+        const value = await engineJson(await runtime.request(`${item}/association?${query({ revision: input.revision })}`));
+        return { target: pick(value?.target, REF_FIELDS), association: value?.association === null ? null : linkProjection(value?.association) };
+      }
+      case 'browse-associated-text': {
+        const value = await engineJson(await runtime.request(`${item}/associated-text?${query({ revision: input.revision })}`));
+        if (typeof value?.text !== 'string' || value.mime !== 'text/plain') throw new BrowseRefused('MediaWell returned an unexpected browse response.');
+        return { association: linkProjection(value.association), mime: 'text/plain', text: value.text };
+      }
+      case 'browse-unlink-text': {
+        const body = { target: { locationId: input.location, itemId: input.item, revision: input.revision } };
+        const value = await engineJson(await runtime.request('/api/browse/associations/remove', { method: 'POST', body }));
+        if (typeof value?.removed !== 'boolean') throw new BrowseRefused('MediaWell returned an unexpected browse response.');
+        return { target: pick(value.target, REF_FIELDS), removed: value.removed };
+      }
       case 'browse-stop': case 'browse-resume':
         return pick(await engineJson(await runtime.request(`/api/browse/locations/${input.location}/${action.slice(7)}`, { method: 'POST', body: {} })), LOCATION_FIELDS);
     }

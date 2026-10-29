@@ -7,9 +7,11 @@
 // order the replies arrive in, and aborts the older requests. Grants opened by this window are
 // owned by it: they are closed when the window's page goes away.
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
-import { browseReducer, initialBrowseState, selectedItem, selectionOutsideFilter, viewState, visibleItems, CATALOGUE_KEY, type BrowseAction, type BrowseSort } from './mediawell-browse-state';
+import { browseReducer, hiddenSelected, initialBrowseState, queryRevision, selectedItem, selectedItems, selectionOutsideFilter, viewState, visibleItems, CATALOGUE_KEY,
+  type BrowseAction, type BrowseMode, type BrowseSort, type GalleryPosition, type InspectorView } from './mediawell-browse-state';
 import { browseApi, catalogueItems, isCancelled, isDisconnected, BrowseRequestError } from './mediawell-browse-api';
 import type { BrowsePage } from './mediawell-browse-types';
+import { refOf, useSourceText } from './mediawell-browse-text';
 import type { Recording } from './session-types';
 
 const PAGE = 100;
@@ -33,7 +35,8 @@ export function useBrowse(recordings: Recording[]) {
   const [state, dispatch] = useReducer(browseReducer, initialBrowseState);
   const [openError, setOpenError] = useState('');
   const [opening, setOpening] = useState(false);
-  const [inspector, setInspector] = useState(true);
+  /** The gallery's current scroll anchor, written by the grid as it scrolls; read when Picture and strip opens. */
+  const galleryAt = useRef<Omit<GalleryPosition, 'queryRevision'>>({ anchorId: null, offset: 0 });
   const stateRef = useRef(state);
   stateRef.current = state;
   const runs = useRef(new Map<string, number>());
@@ -252,21 +255,49 @@ export function useBrowse(recordings: Recording[]) {
 
   const active = state.activeKey ? state.collections[state.activeKey] ?? null : null;
   const visible = useMemo(() => visibleItems(active, state.query, state.sort), [active, state.query, state.sort]);
-  const selected = selectedItem(active, state.selectedId);
+  /** The one visible ordering, as ids: the gallery, the strip, ranges and Previous/Next all use it. */
+  const order = useMemo(() => visible.map(item => item.id), [visible]);
+  const selected = selectedItem(active, state.activeId);
+  const selection = useMemo(() => selectedItems(active, state.selectedIds), [active, state.selectedIds]);
+  const position = (): GalleryPosition => ({ ...galleryAt.current, queryRevision: queryRevision(state) });
 
-  const move = useCallback((delta: number) => {
-    if (!visible.length) return;
-    const at = visible.findIndex(item => item.id === state.selectedId);
-    const next = at < 0 ? (delta > 0 ? 0 : visible.length - 1) : Math.min(visible.length - 1, Math.max(0, at + delta));
-    dispatch({ type: 'select', id: visible[next].id });
-  }, [visible, state.selectedId]);
+  const move = useCallback((delta: number) => dispatch({ type: 'step', delta, order }), [order]);
+  // Text and its link belong to one source: with several selected, the aggregate names the group instead.
+  const single = selection.length === 1 ? selected : null;
+  const text = useSourceText(single, state.inspector === 'text' && !!single);
+  const [linking, setLinking] = useState(false);
+  const [linkError, setLinkError] = useState('');
+  const linkable = !!single && single.source === 'folder' && single.kind !== 'text' && single.kind !== 'unsupported';
+  const unlinkText = async () => {
+    const ref = single && refOf(single);
+    if (!ref) return;
+    setLinkError('');
+    try { await browseApi.unlink(ref); } catch (error) { setLinkError(error instanceof Error ? error.message : 'The link could not be removed.'); }
+    text.refresh();
+  };
+  const setMode = (mode: BrowseMode) => dispatch({ type: 'mode', mode, ...(mode === 'picture-strip' && state.mode === 'gallery' ? { position: position() } : {}) });
 
   return {
-    state, dispatch, active, visible, selected, view: viewState(active, visible.length), canOpen: !!bridge, opening, openError,
+    state, dispatch, active, visible, order, selected, selection, view: viewState(active, visible.length), canOpen: !!bridge, opening, openError,
     dismissOpenError: () => setOpenError(''),
-    outside: selectionOutsideFilter(visible, state.selectedId) && !!selected,
-    inspector, setInspector, openFolder, closeFolder, stop: () => control('stop'), resume: () => control('resume'), retry, recheck, move,
-    select: (id: string | null) => dispatch({ type: 'select', id }), setQuery: (query: string) => dispatch({ type: 'query', query }),
+    outside: selectionOutsideFilter(visible, state.activeId) && !!selected,
+    hidden: hiddenSelected(visible, state.selectedIds),
+    /** The inspector column shows only while something is selected and the person has not hidden it. */
+    inspectorShown: selection.length > 0 && state.inspector !== 'closed',
+    inspector: state.inspector,
+    setInspector: (inspector: InspectorView) => dispatch({ type: 'inspector', inspector }),
+    toggleInspector: () => dispatch({ type: 'inspector', inspector: state.inspector === 'closed' || !selection.length ? 'details' : 'closed' }),
+    openFolder, closeFolder, stop: () => control('stop'), resume: () => control('resume'), retry, recheck, move,
+    select: (id: string | null, reveal = false) => dispatch({ type: 'select', id, reveal }),
+    toggle: (id: string) => dispatch({ type: 'toggle', id }),
+    extend: (id: string) => dispatch({ type: 'extend', id, order }),
+    clearSelection: () => dispatch({ type: 'select', id: null }),
+    /** Double-click, Enter or View picture: this item, in Picture and strip. */
+    openPicture: (id: string) => dispatch({ type: 'open', id, position: state.mode === 'gallery' ? position() : undefined }),
+    mode: state.mode, setMode,
+    text, linkable, linking, linkError, openLink: () => { if (linkable) { setLinkError(''); setLinking(true); } }, closeLink: () => setLinking(false), unlinkText,
+    galleryAt, galleryPosition: state.galleryPosition, queryRevision: queryRevision(state),
+    setQuery: (query: string) => dispatch({ type: 'query', query }),
     setSort: (sort: BrowseSort) => dispatch({ type: 'sort', sort }), activate: (key: string) => dispatch({ type: 'activate', key }),
   };
 }

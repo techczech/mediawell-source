@@ -53,7 +53,8 @@ test('new pages append unseen ids only and keep the selection on the same item',
   state = s.browseReducer(state, { type: 'page', page: page([row(2), row(3)], { cursor: 'd'.repeat(40) }) });
   const c = state.collections[state.activeKey];
   assert.deepEqual(c.items.map(i => i.id), [HEX(1), HEX(2), HEX(3)]);
-  assert.equal(state.selectedId, HEX(2));
+  // Ticket 03: one shared selection (selectedIds/activeId) replaced selectedId. Was: `assert.equal(state.selectedId, HEX(2));`
+  assert.deepEqual([state.selectedIds, state.activeId], [[HEX(2)], HEX(2)]);
   assert.equal(c.cursor, 'd'.repeat(40));
   assert.equal(c.items[0].previewUrl, `/api/browse/items/${'a'.repeat(32)}/${HEX(1)}/preview?revision=${'b'.repeat(64)}`);
 });
@@ -66,8 +67,9 @@ test('an engine epoch change drops rows, cursor and selection instead of matchin
   state = s.browseReducer(state, { type: 'page', page: page([row(9)], { engineEpoch: 'e2' }) });
   const c = state.collections[state.activeKey];
   assert.deepEqual(c.items.map(i => i.id), [HEX(9)]);
-  assert.equal(state.selectedId, null);
-  assert.equal(s.selectedItem(c, state.selectedId), null);
+  // Ticket 03: selectedId became the shared selection. Was: `assert.equal(state.selectedId, null); assert.equal(s.selectedItem(c, state.selectedId), null);`
+  assert.deepEqual([state.selectedIds, state.anchorId, state.activeId], [[], null, null]);
+  assert.equal(s.selectedItem(c, state.activeId), null);
   assert.match(state.notice, /refreshed/);
   assert.equal(c.engineEpoch, 'e2');
 });

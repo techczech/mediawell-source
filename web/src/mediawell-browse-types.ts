@@ -53,6 +53,21 @@ export type BrowseAvailability = { locationId: string; engineEpoch: string; root
 
 export type BrowseOpenResult = { opened: false } | { opened: true; location: BrowseLocationState };
 
+/** A person-confirmed link from a source to an accompanying plain-text file (browse_associations.py).
+ *  It lives only as long as this engine and both folders' grants: `remembered` is always false. */
+export type TextLink = {
+  target: BrowseItemRef;
+  text: BrowseItemRef & { name: string | null; folder: string | null; locationName: string | null };
+  origin: 'associated-source-text';
+  confirmedBy: 'person';
+  remembered: false;
+  linkedAt: string;
+  availability: 'available' | 'changed' | 'missing' | 'unreadable';
+};
+export type TextLinkState = { target: BrowseItemRef; association: TextLink | null };
+export type LinkedText = { association: TextLink; mime: 'text/plain'; text: string };
+export type BrowseText = BrowseItemRef & { mime: 'text/plain'; text: string };
+
 /** Size ceilings shared with the engine and the content socket. */
 export const BROWSE_LIMITS = { page: 250, read: 1024 * 1024, preview: 512 * 1024, text: 512 * 1024, response: 4 * 1024 * 1024 } as const;
 

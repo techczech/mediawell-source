@@ -33,3 +33,16 @@ export function scrollToIndex(index: number, geometry: Geometry, scrollTop: numb
   if (top + geometry.rowHeight > scrollTop + viewport) return top + geometry.rowHeight - viewport;
   return scrollTop;
 }
+
+/** The first item in view and how far its row is scrolled past: a position kept by identity. */
+export function anchorAt(scrollTop: number, geometry: Geometry): { index: number; offset: number } {
+  const pitch = geometry.rowHeight + geometry.gap;
+  const row = Math.max(0, Math.floor(scrollTop / pitch));
+  return { index: row * geometry.columns, offset: Math.max(0, scrollTop - row * pitch) };
+}
+
+/** Scroll offset that puts the item's row at the top, plus a remembered offset into it. */
+export function topFor(index: number, offset: number, geometry: Geometry): number {
+  const pitch = geometry.rowHeight + geometry.gap;
+  return Math.floor(index / geometry.columns) * pitch + Math.min(Math.max(0, offset), pitch);
+}
