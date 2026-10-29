@@ -221,7 +221,7 @@ export function useBrowse(recordings: Recording[]) {
       if (applyState(key, stateOp.seq, { type: 'location', location }) && recovering && !held?.retrieved) void pump(key);
     }).catch(error => {
       if (!alive.current || isCancelled(error)) return;
-      if (failure(key, stateOp.seq, error, 'MediaWell could not reach this folder.')) {
+      if (failure(key, stateOp.seq, error, 'MediaWell could not reach this folder.') && isDisconnected(error)) {
         stateRefused = true;
         rootOp.abort();
       }

@@ -79,6 +79,9 @@ app.whenReady().then(async () => {
   await check('R2 root revocation is applied while state remains pending', 'rootFailure(true, true)', v => {
     assert.equal(v.during.disconnected, true); assert.equal(v.after.disconnected, true);
   });
+  await check('SPEC-A general status failure preserves the fresh checked root answer', 'statusFailureKeepsRootAnswer()', v => {
+    assert.equal(v.root, 'unavailable'); assert.ok(v.failure);
+  });
   const failed = results.filter(r => !r.ok);
   console.log(`MEDIAWELL_CONTROLLER ${results.length - failed.length}/${results.length} passed`);
   win.destroy();

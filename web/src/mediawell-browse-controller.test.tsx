@@ -240,3 +240,17 @@ w.scenarios.stateFailureHeldRoot = async () => {
   await wait(80);
   return { during, after: snapshot() };
 };
+
+w.scenarios.statusFailureKeepsRootAnswer = async () => {
+  await fresh();
+  w.loc = loc({ discovery: 'complete', inventoryComplete: true, foundCount: 1 });
+  w.respond.page = () => ok(page([item(1)], { cursor: null, discovery: 'complete', inventoryComplete: true, foundCount: 1 }));
+  await w.b.openFolder();
+  await until(() => w.b.active?.root === 'available', 'initial checked root');
+  await wait(60);
+  w.respond.state = () => new Response(JSON.stringify({ detail: 'Status temporarily unavailable.' }), { status: 500 });
+  w.respond.availability = () => ok({ locationId: ID, engineEpoch: 'e1', root: 'unavailable' });
+  w.b.recheck();
+  await wait(150);
+  return snapshot();
+};
