@@ -5,12 +5,15 @@ requested picture (orientation and transparency handled as for imported images),
 most 1,024 pixels on its longest edge and 512 KiB, and may be kept in an app-owned cache
 keyed by the item's observed revision. Reads return at most 1 MiB of supported media;
 text returns at most 512 KiB of strict UTF-8 as plain text. Nothing here accepts a path.
-Before every read, the opened source's own header must be supported media of its listed
-kind (browse_content); the returned MIME type is the detected one. The preview cache
-(browse_cache) is bound to a verified private folder and removes only receipted entries.
+Before every read, the opened source's content must be supported media of its listed
+kind (browse_content): its own header, and for containers that can hold sound or video the
+bounded descriptor probe's streams; the returned MIME type is the detected one. Previews are
+cached only in this engine's memory (browse_cache); nothing here writes, reads or removes
+cache files on disk.
 """
 import base64
 import io
+import os
 import threading
 import warnings
 
@@ -18,7 +21,7 @@ from .browse_cache import CACHE_BUDGET_BYTES, PreviewCache
 from .browse_content import media_type
 from .browse_locations import BrowseError, refusal
 from .media_sources import IMAGE_FORMATS, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS
-from .source_handles import SourceRefused
+from .source_handles import SourceRefused, probe_media
 
 PREVIEW_EDGE = 1024
 PREVIEW_MAX_BYTES = 512 * 1024
@@ -26,6 +29,7 @@ PREVIEW_QUALITIES = (85, 75, 60, 45)
 READ_MAX_BYTES = 1024 * 1024
 TEXT_MAX_BYTES = 512 * 1024
 DECODE_SLOTS = 4
+PROBE_SLOTS = 4
 READABLE = {'image', 'audio', 'video'}
 UNSUPPORTED_KIND = (415, 'This file kind is not supported for this view.')
 
@@ -53,10 +57,30 @@ def _render(content):
 
 
 class BrowseSources:
-    def __init__(self, registry, cache_directory, budget=CACHE_BUDGET_BYTES):
+    def __init__(self, registry, *, budget=CACHE_BUDGET_BYTES, ffprobe=None):
         self.registry = registry
-        self.cache = PreviewCache(cache_directory, budget, PREVIEW_MAX_BYTES)
+        self.cache = PreviewCache(budget, PREVIEW_MAX_BYTES)
         self._decodes = threading.BoundedSemaphore(DECODE_SLOTS)
+        # The bundled ffprobe (absolute, executable, named ffprobe), or None: then sound/video
+        # containers whose streams decide their kind are refused as unconfirmed.
+        usable = (isinstance(ffprobe, str) and os.path.isabs(ffprobe) and os.path.basename(ffprobe) == 'ffprobe'
+                  and os.path.isfile(ffprobe) and os.access(ffprobe, os.X_OK))
+        self.ffprobe = ffprobe if usable else None
+        self._probes = threading.BoundedSemaphore(PROBE_SLOTS)
+
+    def _probe(self, location):
+        """Bounded stream probe of an already checked descriptor; cancelled when the grant ends."""
+        if self.ffprobe is None:
+            return None
+
+        def probe(handle):
+            if not self._probes.acquire(timeout=10):
+                raise BrowseError(429, 'MediaWell is checking other media. Try again shortly.')
+            try:
+                return probe_media(handle, self.ffprobe, cancelled=lambda: location.revoked)
+            finally:
+                self._probes.release()
+        return probe
 
     def inspect(self, location_id, item_id, revision):
         """Known metadata and live availability; reads no content."""
@@ -108,7 +132,7 @@ class BrowseSources:
         with self.registry.open_source(location_id, item_id, revision) as handle:
             try:
                 # Every admitted range, at any offset: this descriptor's content must be supported media.
-                mime = media_type(handle, item.kind)
+                mime = media_type(handle, item.kind, self._probe(location))
                 data = handle.read(offset, length)
                 handle.ensure_unchanged()
             except SourceRefused as error:
@@ -132,9 +156,6 @@ class BrowseSources:
         except UnicodeDecodeError:
             raise BrowseError(422, 'This text is not valid UTF-8. MediaWell shows text only in UTF-8.') from None
         return {'locationId': location.id, 'itemId': item.id, 'revision': item.revision, 'mime': 'text/plain', 'text': text}
-
-    def purge(self):
-        self.cache.purge()
 
     def close(self):
         self.cache.close()

@@ -6,6 +6,7 @@ process generated for this engine (SESSION_SEARCH_BROWSE_CONTROL). The capabilit
 removed from this process's environment at import, so no worker or tool inherits it.
 Without a well-formed capability every grant is refused; all other routes keep working.
 `/api/browse/*` accepts only issued opaque references, never a path.
+Previews are cached in this engine's memory only; engine start touches no cache files.
 """
 import hmac
 import os
@@ -17,7 +18,6 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 
 from .browse_locations import BrowseError, LocationRegistry, PAGE_DEFAULT, PAGE_MAX
 from .browse_sources import BrowseSources, READ_MAX_BYTES
-from .storage import DATA
 
 CONTROL_HEADER = 'x-mediawell-browse-control'
 _capability = os.environ.pop('SESSION_SEARCH_BROWSE_CONTROL', '')
@@ -29,14 +29,9 @@ REVISION = r'^[0-9a-f]{64}$'
 CURSOR = r'^[0-9a-f]{40}$'
 
 registry = LocationRegistry(import_root=os.environ.get('SESSION_SEARCH_IMPORT_ROOT') or None)
-sources = BrowseSources(registry, DATA / 'browse-cache')
+sources = BrowseSources(registry, ffprobe=os.environ.get('SESSION_SEARCH_FFPROBE') or None)
 control = APIRouter(prefix='/api/browse-control')
 router = APIRouter(prefix='/api/browse')
-
-
-def start():
-    """Engine start: previews from an earlier engine are disposable and removed."""
-    sources.purge()
 
 
 def close():

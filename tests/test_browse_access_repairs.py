@@ -1,9 +1,8 @@
 """Regressions for the independent access review of trusted browsing (2026-10-29).
 
-1. Preview-cache cleanup, eviction and reads act only on receipted, unchanged entries; unknown
-   or substituted entries survive, including substitution at the deletion and publication
-   windows, and publication never replaces an existing name.
-2. A substituted cache ancestor never redirects a cache write, read or cleanup.
+1-2. (Superseded) The disk preview cache these findings concerned was replaced by an in-memory
+   cache after the re-review; its contract and preservation regressions are in
+   test_browse_memory_admission.py.
 3. The original-byte reader serves only supported media content (checked on the descriptor
    before every range) with its detected MIME type.
 4. Discovery continues past its default batch boundary to every file, without duplicates.
@@ -30,296 +29,11 @@ from tests.test_browse_access import SENTINEL, BrowseFixture, identity, png
 
 ROOT = Path(__file__).resolve().parents[1]
 TEACHING = ROOT / 'desktop' / 'teaching-example'
-KEY = ['%064x' % index for index in range(1, 9)]
 CLIP = (b'\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp42').ljust(8192, b'\x00')
 
 
 def scratch():
     return access.scratch()
-
-
-def entry(directory, key):
-    return Path(directory) / f'p-{key}.jpg'
-
-
-def replace_with(path, content):
-    """Put a new, foreign inode at `path` (written elsewhere, renamed into place)."""
-    staging = path.with_name('staging-' + path.name)
-    staging.write_bytes(content)
-    os.replace(staging, path)
-    return identity(path)
-
-
-def cache_files(directory):
-    return sorted(name for name in os.listdir(directory) if not name.startswith('receipts-'))
-
-
-class CacheCase(unittest.TestCase):
-    def setUp(self):
-        self.base = scratch()
-        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
-        (self.base / 'data').mkdir(mode=0o700)
-        self.directory = self.base / 'data' / 'browse-cache'
-
-    def cache(self, directory=None, budget=1024 * 1024):
-        from rag_worker.browse_sources import PreviewCache
-        cache = PreviewCache(directory or self.directory, budget)
-        self.addCleanup(getattr(cache, 'close', lambda: None))
-        return cache
-
-    def closed(self, cache):
-        getattr(cache, 'close', lambda: None)()
-
-
-class CacheOwnershipTests(CacheCase):
-    def test_purge_keeps_unknown_files_that_match_cache_names(self):
-        self.directory.mkdir(mode=0o700)
-        unknown = {entry(self.directory, 'a' * 64): b'FOREIGN-ENTRY', self.directory / ('.p-' + 'b' * 32 + '.tmp'): b'FOREIGN-TEMP',
-                   self.directory / ('.q-' + 'c' * 32): b'FOREIGN-QUARANTINE'}
-        for path, content in unknown.items():
-            path.write_bytes(content)
-        self.cache().purge()
-        for path, content in unknown.items():
-            self.assertTrue(path.exists(), f'{path.name} was deleted although the cache never wrote it')
-            self.assertEqual(path.read_bytes(), content)
-
-    def test_purge_removes_previews_published_by_an_earlier_engine(self):
-        earlier = self.cache()
-        self.assertTrue(earlier.put(KEY[0], b'one'))
-        self.assertTrue(earlier.put(KEY[1], b'two'))
-        self.closed(earlier)
-        self.cache().purge()
-        self.assertEqual(cache_files(self.directory), [])
-
-    def test_replaced_entry_is_neither_served_nor_removed(self):
-        cache = self.cache()
-        self.assertTrue(cache.put(KEY[0], b'owned-preview'))
-        self.assertEqual(cache.get(KEY[0]), b'owned-preview')
-        foreign = replace_with(entry(self.directory, KEY[0]), b'FOREIGN-REPLACEMENT')
-        self.assertIsNone(cache.get(KEY[0]), 'served bytes of an entry replaced since publication')
-        cache.purge()
-        self.closed(cache)
-        self.cache().purge()
-        self.assertEqual(identity(entry(self.directory, KEY[0])), foreign)
-        self.assertEqual(entry(self.directory, KEY[0]).read_bytes(), b'FOREIGN-REPLACEMENT')
-
-    def test_eviction_keeps_an_entry_replaced_after_publication(self):
-        cache = self.cache(budget=8)
-        self.assertTrue(cache.put(KEY[0], b'old-old'))
-        replace_with(entry(self.directory, KEY[0]), b'FOREIGN')
-        self.assertTrue(cache.put(KEY[1], b'new-new'))
-        self.assertTrue(entry(self.directory, KEY[0]).exists(), 'eviction deleted an entry replaced after publication')
-        self.assertEqual(entry(self.directory, KEY[0]).read_bytes(), b'FOREIGN')
-        self.assertEqual(cache.get(KEY[1]), b'new-new')
-
-    def _substitute_on_removal(self, target, content):
-        """Before the first syscall that removes or moves `target`, put a foreign inode there."""
-        real_unlink, real_rename, state = os.unlink, os.rename, {}
-
-        def arrive(name):
-            if os.path.basename(os.fspath(name)) == target.name and 'inode' not in state:
-                state['inode'] = replace_with(target, content)
-
-        def unlink(name, *args, **kwargs):
-            arrive(name)
-            return real_unlink(name, *args, **kwargs)
-
-        def rename(source, destination, *args, **kwargs):
-            arrive(source)
-            return real_rename(source, destination, *args, **kwargs)
-
-        return state, patch.object(os, 'unlink', unlink), patch.object(os, 'rename', rename)
-
-    def test_substitution_at_the_eviction_deletion_window_is_preserved(self):
-        cache = self.cache(budget=8)
-        self.assertTrue(cache.put(KEY[0], b'old-old'))
-        target = entry(self.directory, KEY[0])
-        state, unlink, rename = self._substitute_on_removal(target, b'FOREIGN-AT-DELETION')
-        with unlink, rename:
-            cache.put(KEY[1], b'new-new')
-        self.assertIn('inode', state, 'the cache never tried to remove the evicted entry')
-        self.assertTrue(target.exists(), 'eviction deleted an entry substituted after its checks')
-        self.assertEqual(identity(target), state['inode'])
-        self.assertEqual(target.read_bytes(), b'FOREIGN-AT-DELETION')
-        self.assertFalse([name for name in os.listdir(self.directory) if name.startswith('.q-')])
-
-    def test_substitution_at_the_purge_deletion_window_is_preserved(self):
-        earlier = self.cache()
-        self.assertTrue(earlier.put(KEY[0], b'earlier-preview'))
-        self.closed(earlier)
-        target = entry(self.directory, KEY[0])
-        state, unlink, rename = self._substitute_on_removal(target, b'FOREIGN-AT-PURGE')
-        later = self.cache()
-        with unlink, rename:
-            later.purge()
-        self.assertIn('inode', state)
-        self.assertTrue(target.exists(), 'purge deleted an entry substituted after its checks')
-        self.assertEqual(target.read_bytes(), b'FOREIGN-AT-PURGE')
-
-    def test_publication_never_replaces_an_existing_name(self):
-        cache = self.cache()
-        target = entry(self.directory, KEY[2])
-        real_rename, real_link, state = os.rename, os.link, {}
-
-        def arrive(destination):
-            if os.path.basename(os.fspath(destination)) == target.name and 'inode' not in state:
-                state['inode'] = replace_with(target, b'FOREIGN-AT-PUBLICATION')
-
-        def rename(source, destination, *args, **kwargs):
-            arrive(destination)
-            return real_rename(source, destination, *args, **kwargs)
-
-        def link(source, destination, *args, **kwargs):
-            arrive(destination)
-            return real_link(source, destination, *args, **kwargs)
-
-        with patch.object(os, 'rename', rename), patch.object(os, 'link', link):
-            cache.put(KEY[2], b'our-preview')
-        self.assertIn('inode', state, 'publication did not reach its final name')
-        self.assertEqual(identity(target), state['inode'], 'publication replaced an existing file')
-        self.assertEqual(target.read_bytes(), b'FOREIGN-AT-PUBLICATION')
-        self.assertIsNone(cache.get(KEY[2]))
-        self.assertEqual(cache_files(self.directory), [target.name])
-
-    def test_cache_stays_within_its_byte_budget(self):
-        cache = self.cache(budget=10_000)
-        for index in range(200):
-            cache.put('%064x' % (index + 100), bytes([index % 256]) * 1000)
-        sizes = [os.path.getsize(self.directory / name) for name in cache_files(self.directory)]
-        self.assertLessEqual(sum(sizes), 10_000)
-        self.assertGreater(len(sizes), 0)
-        self.assertLessEqual(sum(os.path.getsize(self.directory / name) for name in os.listdir(self.directory)
-                                 if name.startswith('receipts-')), 4 * 1024 * 1024)
-
-    def _crash(self, body):
-        """Run `body` in a child engine process that dies abruptly at the injected point."""
-        program = textwrap.dedent('''
-            import os, sys
-            from unittest.mock import patch
-            sys.path.insert(0, sys.argv[1])
-            from rag_worker.browse_sources import PreviewCache
-            cache = PreviewCache(sys.argv[2], 1024 * 1024)
-        ''') + textwrap.dedent(body)
-        result = subprocess.run([sys.executable, '-B', '-c', program, str(ROOT), str(self.directory)], capture_output=True, text=True,
-                                timeout=60, env=dict(os.environ, PYTHONDONTWRITEBYTECODE='1'))
-        self.assertEqual(result.returncode, 9, result.stdout + result.stderr)
-
-    def test_interrupted_publication_and_removal_are_cleaned_by_the_next_engine(self):
-        # Dies after writing a temporary file, before it is published.
-        self._crash('''
-            def die(*args, **kwargs):
-                os._exit(9)
-            with patch.object(os, 'link', die), patch.object(os, 'rename', die):
-                cache.put('%064x' % 1, b'interrupted-preview')
-        ''')
-        self.assertTrue([name for name in os.listdir(self.directory) if name.startswith('.p-')])
-        self.cache().purge()
-        self.assertEqual(cache_files(self.directory), [])
-
-    def test_interrupted_removal_leaves_nothing_after_the_next_purge(self):
-        self._crash('''
-            assert cache.put('%064x' % 1, b'first')
-            real = os.unlink
-            def die(name, *args, **kwargs):
-                if os.path.basename(name).startswith('.q-') or os.path.basename(name).startswith('p-'):
-                    os._exit(9)
-                return real(name, *args, **kwargs)
-            cache.budget = 6
-            with patch.object(os, 'unlink', die):
-                cache.put('%064x' % 2, b'second')
-        ''')
-        self.cache().purge()
-        self.assertEqual(cache_files(self.directory), [])
-
-    def test_unknown_receipt_journal_disables_caching_and_is_left_alone(self):
-        self.directory.mkdir(mode=0o700)
-        journal = self.directory / 'receipts-a.log'
-        journal.write_bytes(b'not a journal this cache wrote\n')
-        cache = self.cache()
-        self.assertFalse(cache.put(KEY[0], b'preview'))
-        cache.purge()
-        self.assertEqual(journal.read_bytes(), b'not a journal this cache wrote\n')
-        self.assertEqual(cache_files(self.directory), [])
-
-
-class CacheFolderChainTests(CacheCase):
-    def test_linked_cache_parent_is_never_written(self):
-        outside = self.base / 'outside'
-        outside.mkdir(mode=0o700)
-        (self.base / 'parent').symlink_to(outside, target_is_directory=True)
-        cache = self.cache(self.base / 'parent' / 'browse-cache')
-        self.assertFalse(cache.put(KEY[0], b'cache-payload'))
-        cache.purge()
-        self.assertEqual(list(outside.iterdir()), [], 'a cache write followed a linked ancestor')
-
-    def test_substituted_ancestor_refuses_writes_reads_and_cleanup(self):
-        # The project folder or the data folder is replaced by a real, private outside tree of the
-        # same shape that holds an unknown preview-named file.
-        for level, inside in (('project', ('data', 'browse-cache')), ('data', ('browse-cache',))):
-            with self.subTest(level=level):
-                case = self.base / 'case'
-                self.addCleanup(shutil.rmtree, case, ignore_errors=True)
-                shutil.rmtree(case, ignore_errors=True)
-                project = case / 'project'
-                (project / 'data').mkdir(parents=True, mode=0o700)
-                cache = self.cache(project / 'data' / 'browse-cache')
-                self.assertTrue(cache.put(KEY[0], b'bound-preview'))
-                self.assertTrue(cache.put(KEY[1], b'bound-other'))
-                swapped = project if level == 'project' else project / 'data'
-                outside = case / 'outside-tree'
-                outside.joinpath(*inside).mkdir(parents=True, mode=0o700)
-                for folder in (outside, *outside.joinpath(*inside).parents):
-                    if case in folder.parents and folder != case:
-                        folder.chmod(0o700)
-                entry(outside.joinpath(*inside), KEY[1]).write_bytes(b'OUTSIDE-UNKNOWN')
-                snapshot = lambda top: sorted((str(path.relative_to(top)), path.read_bytes() if path.is_file() else None)
-                                              for path in top.rglob('*'))
-                before = snapshot(outside)
-                swapped.rename(swapped.with_name(swapped.name + '-moved'))
-                outside.rename(swapped)
-                self.assertFalse(cache.put(KEY[2], b'redirected?'))
-                self.assertIsNone(cache.get(KEY[1]), 'read a preview through a substituted ancestor')
-                cache.purge()
-                self.assertEqual(snapshot(swapped), before, 'the substituted outside tree changed')
-                self.closed(cache)
-
-    def test_ancestor_swap_inside_the_descriptor_window_writes_only_the_bound_folder(self):
-        project = self.base / 'project'
-        (project / 'data').mkdir(parents=True, mode=0o700)
-        cache = self.cache(project / 'data' / 'browse-cache')
-        self.assertTrue(cache.put(KEY[0], b'first'))
-        bound = identity(project / 'data' / 'browse-cache')
-        outside = self.base / 'outside-tree'
-        (outside / 'data' / 'browse-cache').mkdir(parents=True, mode=0o700)
-        outside_cache = identity(outside / 'data' / 'browse-cache')
-        real_open, created = os.open, []
-
-        def watched(name, flags, *args, dir_fd=None, **kwargs):
-            if isinstance(name, str) and name.startswith('.p-') and flags & os.O_CREAT and not created:
-                project.rename(self.base / 'project-moved')
-                outside.rename(project)
-            if flags & os.O_CREAT and dir_fd is not None:
-                created.append(identity_of(dir_fd))
-            return real_open(name, flags, *args, dir_fd=dir_fd, **kwargs)
-
-        def identity_of(fd):
-            st = os.fstat(fd)
-            return (st.st_dev, st.st_ino)
-
-        with patch.object(os, 'open', watched):
-            cache.put(KEY[1], b'second')
-        self.assertTrue(created)
-        self.assertNotIn(outside_cache, created, 'a cache file was created in the substituted folder')
-        self.assertTrue(all(ident == bound for ident in created), created)
-        self.assertEqual(sorted(path.name for path in (project / 'data' / 'browse-cache').iterdir()), [])
-        moved = self.base / 'project-moved' / 'data' / 'browse-cache'
-        self.assertIn(entry(moved, KEY[1]).name, os.listdir(moved))
-
-    def test_data_folder_writable_by_others_is_not_used(self):
-        (self.base / 'data').chmod(0o777)
-        self.addCleanup((self.base / 'data').chmod, 0o700)
-        self.assertFalse(self.cache().put(KEY[0], b'preview'))
-        self.assertFalse(self.directory.exists())
 
 
 def wav():
@@ -351,16 +65,21 @@ VALID = {
     'picture.bmp': (lambda: picture('BMP'), 'image/bmp'),
     'picture.tif': (lambda: picture('TIFF'), 'image/tiff'),
     'picture.webp': (lambda: picture('WEBP'), 'image/webp'),
-    'clip.mp4': (lambda: CLIP, 'video/mp4'),
-    'clip.mov': (lambda: b'\x00\x00\x00\x14ftypqt  \x00\x00\x02\x00qt  '.ljust(6000, b'\x00'), 'video/quicktime'),
-    'clip.webm': (lambda: b'\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\x82\x84webm'.ljust(6000, b'\x00'), 'video/webm'),
-    'clip.avi': (lambda: (b'RIFF' + struct.pack('<I', 5992) + b'AVI LIST').ljust(6000, b'\x00'), 'video/x-msvideo'),
     'tone.wav': (wav, 'audio/wav'),
     'tone.mp3': (lambda: MP3_FRAME * 12, 'audio/mpeg'),
     'tagged.mp3': (lambda: b'ID3\x03\x00\x00\x00\x00\x00\x10' + b'\x00' * 16 + MP3_FRAME * 12, 'audio/mpeg'),
     'tone.flac': (lambda: b'fLaC\x80\x00\x00\x22'.ljust(5000, b'\x00'), 'audio/flac'),
-    'tone.ogg': (lambda: b'OggS\x00\x02'.ljust(5000, b'\x00'), 'audio/ogg'),
-    'voice.m4a': (lambda: b'\x00\x00\x00\x18ftypM4A \x00\x00\x02\x00isommp42'.ljust(5000, b'\x00'), 'audio/mp4'),
+}
+# Containers that can carry sound or video: recognised by header, admitted only by their
+# probed streams. Header-and-padding samples cannot be confirmed (and without a probe nothing
+# can), so they are refused; real files are covered in test_browse_memory_admission.py.
+UNCONFIRMED = {
+    'clip.mp4': lambda: CLIP,
+    'clip.mov': lambda: b'\x00\x00\x00\x14ftypqt  \x00\x00\x02\x00qt  '.ljust(6000, b'\x00'),
+    'clip.webm': lambda: b'\x1a\x45\xdf\xa3\x9f\x42\x86\x81\x01\x42\x82\x84webm'.ljust(6000, b'\x00'),
+    'clip.avi': lambda: (b'RIFF' + struct.pack('<I', 5992) + b'AVI LIST').ljust(6000, b'\x00'),
+    'tone.ogg': lambda: b'OggS\x00\x02'.ljust(5000, b'\x00'),
+    'voice.m4a': lambda: b'\x00\x00\x00\x18ftypM4A \x00\x00\x02\x00isommp42'.ljust(5000, b'\x00'),
 }
 REFUSED = {
     'html.png': b'<!doctype html><script>alert(1)</script>',
@@ -382,6 +101,9 @@ class ContentValidationTests(BrowseFixture):
         for name, (make, _) in VALID.items():
             (self.root / 'media' / name).parent.mkdir(exist_ok=True)
             (self.root / 'media' / name).write_bytes(make())
+        for name, make in UNCONFIRMED.items():
+            (self.root / 'mixed' / name).parent.mkdir(exist_ok=True)
+            (self.root / 'mixed' / name).write_bytes(make())
         for name, content in REFUSED.items():
             if content is None:
                 content = picture('PNG') if name.startswith('picture') else wav()
@@ -406,6 +128,21 @@ class ContentValidationTests(BrowseFixture):
                         self.sources.read(*self.ref('bad', name), offset, 1024)
                     self.assertEqual(caught.exception.status, 415)
 
+    def test_unconfirmed_sound_or_video_containers_are_refused(self):
+        from rag_worker.browse_locations import BrowseError
+        from rag_worker.browse_sources import BrowseSources
+        for sources, phrase in ((self.sources, 'could not confirm'),
+                                (BrowseSources(self.registry, ffprobe=str(access.BUNDLED_FFPROBE)), 'not a supported')):
+            if phrase == 'not a supported' and not access.BUNDLED_FFPROBE.is_file():
+                continue
+            for name in UNCONFIRMED:
+                for offset in (0, 4096):
+                    with self.subTest(name=name, offset=offset, probe=phrase):
+                        with self.assertRaises(BrowseError) as caught:
+                            sources.read(*self.ref('mixed', name), offset, 512)
+                        self.assertEqual(caught.exception.status, 415)
+                        self.assertIn(phrase, caught.exception.detail)
+
     def test_supported_media_is_served_with_its_detected_type(self):
         for name, (make, mime) in VALID.items():
             content = make()
@@ -415,8 +152,11 @@ class ContentValidationTests(BrowseFixture):
                     self.assertEqual(chunk['mime'], mime)
                     self.assertEqual(base64.b64decode(chunk['data']), content[offset:offset + 512])
 
-    @unittest.skipUnless((TEACHING / 'synthetic-lighthouse-walkthrough.mp4').is_file(), 'teaching media not present')
+    @unittest.skipUnless((TEACHING / 'synthetic-lighthouse-walkthrough.mp4').is_file() and access.BUNDLED_FFPROBE.is_file(),
+                         'teaching media or bundled ffprobe not present')
     def test_real_synthetic_teaching_media_is_recognised(self):
+        from rag_worker.browse_sources import BrowseSources
+        self.sources = BrowseSources(self.registry, ffprobe=str(access.BUNDLED_FFPROBE))
         shutil.copyfile(TEACHING / 'synthetic-lighthouse-walkthrough.mp4', self.root / 'walk.mp4')
         shutil.copyfile(TEACHING / 'synthetic-harbour-briefing.m4a', self.root / 'brief.m4a')
         location = self.grant()['locationId']
@@ -436,22 +176,22 @@ class ContentValidationTests(BrowseFixture):
             return real(fd, size, offset)
 
         with patch.object(source_handles, '_pread', recording):
-            self.sources.read(*self.ref('media', 'clip.mp4'), 4096, 256)
-        clip = identity(self.root / 'media' / 'clip.mp4')
+            self.sources.read(*self.ref('media', 'tone.wav'), 4096, 256)
+        clip = identity(self.root / 'media' / 'tone.wav')
         self.assertEqual({ident for ident, _ in reads}, {clip})
         self.assertIn((clip, 0), reads, 'the header was not checked before an offset range')
         self.assertIn((clip, 4096), reads)
 
     def test_content_rewritten_under_an_unchanged_revision_is_refused(self):
         from rag_worker.browse_locations import BrowseError
-        path = self.root / 'media' / 'clip.mp4'
-        self.assertEqual(self.sources.read(*self.ref('media', 'clip.mp4'), 4096, 16)['mime'], 'video/mp4')
+        path = self.root / 'media' / 'tone.wav'
+        self.assertEqual(self.sources.read(*self.ref('media', 'tone.wav'), 4096, 16)['mime'], 'audio/wav')
         st = path.stat()
         with open(path, 'r+b') as stream:
             stream.write(b'<!doctype html><script>alert(1)</script>'.ljust(64, b' '))
         os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
         with self.assertRaises(BrowseError) as caught:
-            self.sources.read(*self.ref('media', 'clip.mp4'), 4096, 16)
+            self.sources.read(*self.ref('media', 'tone.wav'), 4096, 16)
         self.assertEqual(caught.exception.status, 415)
 
 
@@ -584,7 +324,7 @@ class ContinuationTests(unittest.TestCase):
         self.assertEqual([row['itemId'] for row in rows[:250]], [row['itemId'] for row in early])
         # Items discovered after the boundary are ordinary readable references.
         from rag_worker.browse_sources import BrowseSources
-        sources = BrowseSources(registry, self.base / 'no-cache')
+        sources = BrowseSources(registry)
         for row in rows[100_000:]:
             self.assertEqual(sources.inspect(row['locationId'], row['itemId'], row['revision'])['availability'], 'available')
 
@@ -665,10 +405,7 @@ class RouteRepairTests(unittest.TestCase):
         self.run_engine(f'''
             import base64
             base = Path(os.environ['TEST_BASE'])
-            from rag_worker import browse_api
-            browse_api.start()  # what the engine lifespan runs at start (TestClient here runs no lifespan)
             cache = Path(os.environ['SESSION_SEARCH_DATA']) / 'browse-cache'
-            assert (cache / {unknown!r}).read_bytes() == b'FOREIGN', 'engine start removed an unknown cache file'
             folder = base / 'granted'
             (folder / 'html.png').write_bytes(b'<!doctype html><script>alert(1)</script>')
             program = folder / 'program.mp4'
@@ -685,6 +422,9 @@ class RouteRepairTests(unittest.TestCase):
             assert good.status_code == 200 and good.json()['mime'] == 'image/png', good.text
             preview = get(f"/api/browse/items/{{location}}/{{rows['a.png']['itemId']}}/preview", revision=rows['a.png']['revision'])
             assert preview.status_code == 200
+            assert preview.content != b'FOREIGN'
+            assert sorted(entry.name for entry in cache.iterdir()) == [{unknown!r}], 'the engine wrote to the disk cache folder'
+            assert (cache / {unknown!r}).read_bytes() == b'FOREIGN', 'the engine changed an unknown cache file'
             print('ok')
         ''', data=self._data_with_unknown(unknown))
 

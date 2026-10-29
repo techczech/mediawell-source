@@ -40,7 +40,6 @@ async def lifespan(app):
         from .research_api import manager as research_manager
         research_manager.recover()
         from . import browse_api
-        browse_api.start()
     try:
         yield
     finally:

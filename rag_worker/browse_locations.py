@@ -12,7 +12,10 @@ items, then pauses (`limitReached`) with its frontier and the names already reco
 partly listed folder retained. Asking for the page that reaches the end of the found items,
 or resume, continues the next batch from exactly there: earlier items keep their identities
 and append order, and nothing is recorded twice or skipped. A person's stop is not
-continued by paging; only resume continues it.
+continued by paging; only resume continues it. A page's demand continues only the very
+batch pause it observed: the check and the start of the next run happen under the same
+locks, and every stop or run start advances the location's generation, so a demand
+computed before a stop (or before another run) starts nothing.
 """
 from collections import deque
 import json
@@ -71,6 +74,8 @@ REFUSALS = {
     'too-large': (413, 'The source exceeds the size MediaWell reads for this view.'),
     'unsupported': (415, 'This file kind is not supported for this view.'),
     'not-media': (415, 'This file is not a supported picture, sound or video, so MediaWell does not read it.'),
+    'wrong-kind': (415, 'This file holds a different kind of media than its name says, so MediaWell does not read it.'),
+    'unconfirmed': (415, 'MediaWell could not confirm whether this file holds sound or video, so it does not read it.'),
     'cancelled': (409, 'The operation was cancelled.'),
 }
 
@@ -110,6 +115,8 @@ class _Location:
         # 'batch' while paused after a full discovery batch; continued on demand or by resume.
         self.discovery, self.paused, self.revoked = 'running', None, False
         self.found_bytes = self.skipped = self.batch = 0
+        # Advanced by every stop and every run start: a demand continues only the pause it saw.
+        self.generation = 0
         self.cancel = threading.Event()
         self.worker = None
 
@@ -161,7 +168,9 @@ class LocationRegistry:
                 root.close()
                 raise BrowseError(503 if self._closed else 409, 'MediaWell is closing.' if self._closed else 'Close a browsed folder before opening another.')
             self._locations[location.id] = location
-            self._start(location)
+            with location.lock:
+                cancel = self._running(location)
+            self._launch(location, cancel)
         return self.state(location.id)
 
     def revoke(self, location_id):
@@ -258,9 +267,11 @@ class LocationRegistry:
                 used += size
             end, total, finished = start + len(items), len(location.order), location.discovery == 'complete'
             demand = end >= total and location.discovery == 'stopped' and location.paused == 'batch'
+            generation = location.generation
         if demand:
-            # The consumer reached the end of a paused batch: discover the next one.
-            self._continue(location)
+            # The consumer reached the end of a paused batch: discover the next one, unless a
+            # stop or another run has happened since (rechecked where the run is admitted).
+            self._continue(location, demand=generation)
         with location.lock:
             state, finished = location.discovery, location.discovery == 'complete'
             total = len(location.order)
@@ -285,8 +296,10 @@ class LocationRegistry:
     def stop(self, location_id):
         location = self._location(location_id)
         with location.lock:
-            # A person's stop: paging to the end no longer continues it; resume does.
+            # A person's stop: paging to the end no longer continues it; resume does. Any
+            # demand computed before this stop is void.
             location.paused = None
+            location.generation += 1
             if location.discovery == 'running':
                 location.discovery = 'stopping'
                 location.cancel.set()
@@ -300,22 +313,32 @@ class LocationRegistry:
         self._continue(location)
         return self.state(location_id)
 
-    def _continue(self, location):
+    def _continue(self, location, demand=None):
+        """Starts the next run: explicitly (resume) or for a page's `demand`, the generation of
+        the batch pause it observed. Admission is checked and the run committed under the
+        registry and location locks together, so a concurrent stop or close cannot interleave."""
         with self._lock:
             if self._closed:
                 return
             with location.lock:
-                ready = location.discovery in ('stopped', 'failed') and not location.revoked and bool(location.frontier)
-            if ready:
-                self._start(location)
+                if location.discovery not in ('stopped', 'failed') or location.revoked or not location.frontier:
+                    return
+                if demand is not None and (location.discovery != 'stopped' or location.paused != 'batch'
+                                           or location.generation != demand):
+                    return
+                cancel = self._running(location)
+            self._launch(location, cancel)
 
     # Discovery worker --------------------------------------------------------------------
-    def _start(self, location):
+    def _running(self, location):
+        """Marks a new run; called with the location lock held. Returns its cancel event."""
+        location.cancel = threading.Event()
+        location.discovery, location.paused, location.batch = 'running', None, 0
+        location.generation += 1
+        return location.cancel
+
+    def _launch(self, location, cancel):
         """Called with the registry lock held, so no worker starts after close()."""
-        with location.lock:
-            location.cancel = threading.Event()
-            location.discovery, location.paused, location.batch = 'running', None, 0
-            cancel = location.cancel
         worker = threading.Thread(target=self._discover, args=(location, cancel), name='mediawell-browse-discovery', daemon=True)
         location.worker = worker
         worker.start()

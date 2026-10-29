@@ -291,6 +291,7 @@ def probe_media(handle, ffprobe, *, timeout=PROBE_SECONDS, cancelled=None):
 
     The tool receives only a duplicated descriptor (`-fd N -i fd:`), the fd protocol and a
     container whitelist: no path, no nested input. Unsupported or unavailable: refused.
+    `format` is ffprobe's demuxer name; an attached picture (cover art) is not video.
     """
     if (not isinstance(ffprobe, str) or not os.path.isabs(ffprobe) or os.path.basename(ffprobe) != 'ffprobe'
             or not os.path.isfile(ffprobe) or not os.access(ffprobe, os.X_OK)):
@@ -301,7 +302,7 @@ def probe_media(handle, ffprobe, *, timeout=PROBE_SECONDS, cancelled=None):
         os.lseek(fd, 0, os.SEEK_SET)
         process = subprocess.Popen(
             [ffprobe, '-v', 'error', '-protocol_whitelist', 'fd', '-format_whitelist', PROBE_FORMATS,
-             '-show_entries', 'format=duration,format_name:stream=codec_type', '-of', 'json', '-fd', str(fd), '-i', 'fd:'],
+             '-show_entries', 'format=duration,format_name:stream=codec_type:stream_disposition=attached_pic','-of', 'json', '-fd', str(fd), '-i', 'fd:'],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, pass_fds=(fd,),
             close_fds=True, start_new_session=True, env={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
     finally:
@@ -345,10 +346,18 @@ def probe_media(handle, ffprobe, *, timeout=PROBE_SECONDS, cancelled=None):
         streams = value.get('streams', [])
         duration = value.get('format', {}).get('duration')
         duration = float(duration) if duration is not None else None
+        container = value.get('format', {}).get('format_name')
+        streams = [stream for stream in streams if isinstance(stream, dict)]
     except (ValueError, TypeError, AttributeError):
         raise SourceRefused('unsupported') from None
     if duration is not None and (not math.isfinite(duration) or duration < 0):
         duration = None
     handle.ensure_unchanged()
-    kinds = {stream.get('codec_type') for stream in streams if isinstance(stream, dict)}
-    return {'duration': duration, 'has_video': 'video' in kinds, 'has_audio': 'audio' in kinds}
+
+    def picture(stream):
+        disposition = stream.get('disposition')
+        return isinstance(disposition, dict) and disposition.get('attached_pic') == 1
+
+    kinds = {stream.get('codec_type') for stream in streams if not picture(stream)}
+    return {'duration': duration, 'format': container if isinstance(container, str) else None,
+            'has_video': 'video' in kinds, 'has_audio': 'audio' in kinds}

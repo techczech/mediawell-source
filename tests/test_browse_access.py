@@ -26,9 +26,20 @@ BUNDLED_FFPROBE = ROOT / 'desktop' / 'resources' / 'runtime' / 'bin' / 'ffprobe'
 HEX32 = re.compile(r'^[0-9a-f]{32}$')
 HEX64 = re.compile(r'^[0-9a-f]{64}$')
 SENTINEL = b'OUTSIDE-SENTINEL-' + b'x' * 64
-# A minimal ISO media header (ftyp box) followed by padding: content the original-byte
-# reader recognises as video. Zero bytes named .mp4 are not media and are refused.
+# A minimal ISO media header (ftyp box) followed by padding. Its streams cannot be confirmed,
+# so the original-byte reader refuses it; the read bounds are exercised with a real WAV.
 CLIP = (b'\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp42').ljust(2048, b'\x00')
+
+
+def wav_bytes(frames=1012):
+    import wave
+    out = io.BytesIO()
+    with wave.open(out, 'wb') as writer:
+        writer.setnchannels(1)
+        writer.setsampwidth(2)
+        writer.setframerate(8000)
+        writer.writeframes(b'\x00\x01' * frames)
+    return out.getvalue()  # 44-byte header + 2,024 bytes = 2,068 bytes
 
 
 def scratch():
@@ -102,7 +113,7 @@ class BrowseFixture(unittest.TestCase):
         from rag_worker.browse_sources import BrowseSources
         self.registry = LocationRegistry()
         self.addCleanup(self.registry.close)
-        self.sources = BrowseSources(self.registry, self.cache)
+        self.sources = BrowseSources(self.registry)
 
     def grant(self, root=None):
         root = root or self.root
@@ -431,14 +442,19 @@ class ReaderTests(BrowseFixture):
 
     def test_read_and_text_are_bounded_and_kind_checked(self):
         from rag_worker import browse_sources
-        location, item, revision = self.ref('clip.mp4')
+        tone = wav_bytes()
+        (self.root / 'tone.wav').write_bytes(tone)
+        listed = self.grant()['locationId']
+        self.complete(listed)
+        self.found = self.by_name(listed)
+        location, item, revision = self.ref('tone.wav')
         chunk = self.sources.read(location, item, revision, 0, 1000)
         self.assertEqual(chunk['length'], 1000)
         self.assertFalse(chunk['eof'])
-        self.assertEqual(chunk['mime'], 'video/mp4')
+        self.assertEqual(chunk['mime'], 'audio/wav')
         import base64
-        self.assertEqual(base64.b64decode(chunk['data']), CLIP[:1000])
-        tail = self.sources.read(location, item, revision, 2000, 1000)
+        self.assertEqual(base64.b64decode(chunk['data']), tone[:1000])
+        tail = self.sources.read(location, item, revision, 2020, 1000)
         self.assertEqual(tail['length'], 48)
         self.assertTrue(tail['eof'])
         self.assertEqual(self.refused(self.sources.read, location, item, revision, 0, browse_sources.READ_MAX_BYTES + 1).status, 413)
@@ -448,7 +464,7 @@ class ReaderTests(BrowseFixture):
         self.assertEqual(text['mime'], 'text/plain')
         for name in ('page.html', 'clip.mp4'):
             self.assertEqual(self.refused(self.sources.text, *self.ref(name)).status, 415)
-        for name in ('page.html', 'notes.txt'):
+        for name in ('page.html', 'notes.txt', 'clip.mp4'):
             self.assertEqual(self.refused(self.sources.read, *self.ref(name), 0, 10).status, 415)
         self.assertEqual(self.refused(self.sources.preview, *self.ref('clip.mp4')).status, 415)
 
@@ -509,7 +525,7 @@ class PreviewTests(BrowseFixture):
                 self.sources.preview(item['locationId'], item['itemId'], item['revision'])
             self.assertEqual(self.sources.inspect(item['locationId'], item['itemId'], item['revision'])['previewState'], 'failed')
 
-    def test_cache_is_owned_bounded_and_evicts_only_its_own_entries(self):
+    def test_cache_is_in_memory_bounded_and_leaves_disk_cache_folders_alone(self):
         from rag_worker.browse_sources import BrowseSources
         for index in range(4):
             png(self.root / f'c{index}.png', (300, 300), (index * 40, 0, 0))
@@ -517,27 +533,24 @@ class PreviewTests(BrowseFixture):
         self.complete(location)
         items = [item for name, item in self.by_name(location).items() if re.fullmatch(r'c\d\.png', name)]
         self.cache.mkdir(parents=True, mode=0o700)
-        foreign = self.cache / 'keep-me.jpg'
+        foreign = self.cache / ('p-' + 'f' * 64 + '.jpg')
         foreign.write_bytes(b'not owned by the preview cache')
-        sources = BrowseSources(self.registry, self.cache, budget=3000)
+        sources = BrowseSources(self.registry, budget=3000)
         for item in items:
-            sources.preview(item['locationId'], item['itemId'], item['revision'])
-        journals = {'receipts-a.log', 'receipts-b.log'}
-        entries = [entry for entry in self.cache.iterdir() if entry != foreign and entry.name not in journals]
-        self.assertTrue(entries)
-        self.assertTrue(all(re.fullmatch(r'p-[0-9a-f]{64}\.jpg', entry.name) for entry in entries), entries)
-        self.assertTrue(all(stat.S_IMODE(entry.stat().st_mode) == 0o600 for entry in entries))
-        self.assertLessEqual(sum(entry.stat().st_size for entry in entries), 3000)
+            data, _ = sources.preview(item['locationId'], item['itemId'], item['revision'])
+            self.assertNotEqual(data, foreign.read_bytes())
+            self.assertLessEqual(sources.cache.stats()['bytes'], 3000)
+        self.assertGreater(sources.cache.stats()['entries'], 0)
+        self.assertEqual(sorted(entry.name for entry in self.cache.iterdir()), [foreign.name])
         self.assertEqual(foreign.read_bytes(), b'not owned by the preview cache')
-        self.assertEqual(stat.S_IMODE(self.cache.stat().st_mode), 0o700)
-        sources.purge()
-        self.assertEqual(sorted(entry.name for entry in self.cache.iterdir()), sorted(journals | {foreign.name}))
+        sources.close()
+        self.assertEqual(sorted(entry.name for entry in self.cache.iterdir()), [foreign.name])
 
     def test_symlinked_cache_folder_is_never_written(self):
         from rag_worker.browse_sources import BrowseSources
         self.cache.parent.mkdir(parents=True)
         self.cache.symlink_to(self.outside)
-        sources = BrowseSources(self.registry, self.cache)
+        sources = BrowseSources(self.registry)
         location = self.grant()['locationId']
         self.complete(location)
         item = self.by_name(location)['top.png']
@@ -593,6 +606,7 @@ class SourceHandleTests(BrowseFixture):
                 (self.root / 'walk.mp4').symlink_to(self.outside / 'audio.m4a')
                 result = probe_media(handle, str(BUNDLED_FFPROBE))
             self.assertTrue(result['has_video'])
+            self.assertEqual(result['format'], 'mov,mp4,m4a,3gp,3g2,mj2')
             self.assertGreater(result['duration'], 0)
             with self.handle_for('list.mp4') as handle:
                 with self.assertRaises(SourceRefused):

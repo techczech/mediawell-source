@@ -1,17 +1,27 @@
 """What an opened browse source actually contains, before any of its bytes are returned.
 
 The original-byte reader calls `media_type` on the checked descriptor before every range it
-admits, whatever the requested offset. The file's leading structure must be one of the
-supported picture, sound or video containers, consistent with the kind its name lists it
-as; the MIME type returned is the detected container's, not the name's. HTML, scripts,
-executables and every other content are refused because they are not on this list.
+admits, whatever the requested offset. Two separate questions are answered:
 
-Limits, stated plainly: this is a structural check of the container header (signature and
-the first box, chunk, frame or element), not a demux or decode of the whole file. A file
-that starts with a valid container header and carries other bytes later (a polyglot) is
-served as that media type; the response is never labelled or delivered as HTML or as an
-executable. Nothing here runs a decoder, a demuxer or an external tool, and nothing opens
-another file.
+1. Which container is this? Recognised from the file's own leading bytes alone, never from
+   its name: a picture format, a sound-only format (MP3, AAC, FLAC, WAV), or a container
+   that can carry sound, video or both (ISO base media: MP4/M4A/MOV; Matroska/WebM; AVI;
+   Ogg).
+2. Does that content match the kind the name lists it as? A picture or sound-only format
+   must match directly. For a mixed container the header cannot tell, so the bounded
+   descriptor probe (bundled ffprobe through the same descriptor, `probe_media`) reports
+   its streams: sound requires a sound stream and no video stream (cover art is not
+   video); video requires a video stream. If no probe is available, such a file is refused
+   with that reason rather than guessed from its name.
+
+The MIME type returned is the detected one. HTML, scripts, executables and every other
+content are refused because they are not on this list.
+
+Limits, stated plainly: this is a check of the container header plus, for mixed containers,
+the probe's stream list; it is not a decode of the whole file. A file that starts with a
+valid container header and carries other bytes later (a polyglot) is served as that media
+type; the response is never labelled or delivered as HTML or as an executable. Nothing here
+opens another file or takes a path.
 """
 import struct
 
@@ -19,10 +29,12 @@ from .source_handles import SourceRefused
 
 HEADER_BYTES = 4096
 ID3_FOLLOW_BYTES = 16
-AUDIO_BRANDS = {b'M4A ', b'M4B ', b'M4P ', b'F4A ', b'F4B '}
 IMAGE_BRANDS = {b'heic', b'heix', b'hevc', b'hevx', b'heim', b'heis', b'mif1', b'msf1', b'avif', b'avis', b'jpgs'}
 QUICKTIME_ATOMS = {b'moov', b'mdat', b'wide', b'free', b'skip', b'pnot'}
 BMP_HEADERS = {12, 16, 40, 52, 56, 64, 108, 124}
+# Mixed containers: the kinds a name may list them as, and the probe's format name for each.
+MIXED_KINDS = {'iso': {'audio', 'video'}, 'ebml': {'video'}, 'avi': {'video'}, 'ogg': {'audio'}}
+PROBE_FORMATS = {'iso': 'mov,mp4,m4a,3gp,3g2,mj2', 'ebml': 'matroska,webm', 'avi': 'avi', 'ogg': 'ogg'}
 
 
 def _image(head, size):
@@ -72,7 +84,7 @@ def _id3_end(head):
 
 
 def _audio(head, follow):
-    """`follow` is the content just after a leading ID3 tag (or None when there is none)."""
+    """Sound-only formats. `follow` is the content just after a leading ID3 tag (or None)."""
     if follow is not None:
         if _mpeg_frame(follow):
             return 'audio/mpeg'
@@ -85,8 +97,6 @@ def _audio(head, follow):
         return 'audio/flac'
     if head[:4] == b'RIFF' and head[8:12] == b'WAVE' and head[12:16] in (b'fmt ', b'JUNK', b'bext', b'LIST', b'fact', b'PAD '):
         return 'audio/wav'
-    if head[:4] == b'OggS' and len(head) >= 6 and head[4] == 0 and head[5] & 0x02:
-        return 'audio/ogg'
     if head[:4] == b'ADIF' or _adts(head):
         return 'audio/aac'
     if _mpeg_frame(head):
@@ -94,8 +104,9 @@ def _audio(head, follow):
     return None
 
 
-def _iso(head, size, kind):
-    """ISO base media (MP4/M4A/MOV) files, from their leading box."""
+def _iso(head, size):
+    """ISO base media (MP4/M4A/MOV) from its leading box: the major brand, b'' for a legacy
+    QuickTime atom without `ftyp`, else None. A brand names the container, not its streams."""
     if len(head) < 8:
         return None
     length, box = struct.unpack('>I', head[:4])[0], head[4:8]
@@ -105,18 +116,9 @@ def _iso(head, size, kind):
         brands = {head[8:12]} | {head[index:index + 4] for index in range(16, length, 4)}
         if any(not all(32 <= value < 127 for value in brand) for brand in brands):
             return None
-        major = head[8:12]
-        if major in IMAGE_BRANDS:  # HEIF/AVIF still images are not sound or video
-            return None
-        if kind == 'audio':
-            return 'audio/mp4'
-        if major == b'qt  ':
-            return 'video/quicktime'
-        if major in (b'M4V ', b'M4VH', b'M4VP'):
-            return 'video/x-m4v'
-        return 'video/mp4' if major not in AUDIO_BRANDS else 'audio/mp4'
-    if kind == 'video' and box in QUICKTIME_ATOMS and (length in (0, 1) or 8 <= length <= size):
-        return 'video/quicktime'
+        return head[8:12]
+    if box in QUICKTIME_ATOMS and (length in (0, 1) or 8 <= length <= size):
+        return b''
     return None
 
 
@@ -134,34 +136,78 @@ def _ebml(head):
     return {b'webm': 'video/webm', b'matroska': 'video/x-matroska'}.get(doctype)
 
 
-def _video(head, size, kind):
+def _container(head, size, follow):
+    """(family, detail) recognised from the leading bytes alone, whatever the file's name says.
+
+    'image' and 'audio' are single-kind families (detail: MIME type). 'iso', 'ebml', 'avi'
+    and 'ogg' can carry sound, video or both (detail: MIME type, or the ISO major brand).
+    """
+    if follow is not None:
+        mime = _audio(head, follow)
+        return ('audio', mime) if mime else None
+    mime = _image(head, size)
+    if mime:
+        return 'image', mime
+    if head[:4] == b'OggS' and len(head) >= 6 and head[4] == 0 and head[5] & 0x02:
+        return 'ogg', 'audio/ogg'
     if head[:4] == b'RIFF' and head[8:12] == b'AVI ' and head[12:16] == b'LIST':
-        return 'video/x-msvideo'
-    return _ebml(head) or _iso(head, size, kind)
+        return 'avi', 'video/x-msvideo'
+    mime = _ebml(head)
+    if mime:
+        return 'ebml', mime
+    brand = _iso(head, size)
+    if brand is not None:
+        return 'iso', brand
+    mime = _audio(head, None)
+    return ('audio', mime) if mime else None
 
 
-def media_type(handle, kind):
+def _iso_mime(brand, kind):
+    if kind == 'audio':
+        return 'audio/mp4'
+    if brand in (b'qt  ', b''):
+        return 'video/quicktime'
+    if brand in (b'M4V ', b'M4VH', b'M4VP'):
+        return 'video/x-m4v'
+    return 'video/mp4'
+
+
+def media_type(handle, kind, probe=None):
     """The detected MIME type of the open source if it is supported media of `kind`; else refused.
 
-    Reads only the source's own leading bytes through its checked descriptor (and the bytes
-    just after a leading ID3 tag), never a path.
+    Reads the source's own leading bytes through its checked descriptor (and the bytes just
+    after a leading ID3 tag), never a path. `probe(handle)` reports the streams of a mixed
+    container (`probe_media` result); without it such a file is refused as unconfirmed.
     """
     size = handle.size
     head = handle.read(0, HEADER_BYTES)
-    if kind == 'image':
-        mime = _image(head, size)
-    elif kind == 'audio':
-        follow = None
-        end = _id3_end(head)
-        if end is not None:
-            if end + 4 > size:
-                raise SourceRefused('not-media')
-            follow = handle.read(end, ID3_FOLLOW_BYTES)
-        mime = _audio(head, follow) or (_iso(head, size, kind) if follow is None else None)
-    elif kind == 'video':
-        mime = _video(head, size, kind)
-    else:
-        mime = None
-    if mime is None:
+    follow = None
+    end = _id3_end(head)
+    if end is not None:
+        if end + 4 > size:
+            raise SourceRefused('not-media')
+        follow = handle.read(end, ID3_FOLLOW_BYTES)
+    recognised = _container(head, size, follow)
+    if recognised is None:
         raise SourceRefused('not-media')
-    return mime
+    family, detail = recognised
+    if family in ('image', 'audio'):
+        if family != kind:
+            raise SourceRefused('not-media')
+        return detail
+    if kind not in MIXED_KINDS[family] or (family == 'iso' and detail in IMAGE_BRANDS):
+        raise SourceRefused('not-media')  # e.g. Matroska named as sound, HEIF/AVIF stills
+    if probe is None:
+        raise SourceRefused('unconfirmed')
+    try:
+        streams = probe(handle)
+    except SourceRefused as error:
+        if error.reason == 'unsupported':
+            raise SourceRefused('not-media') from None
+        raise
+    if streams.get('format') != PROBE_FORMATS[family]:
+        raise SourceRefused('not-media')
+    matches = streams['has_audio'] and not streams['has_video'] if kind == 'audio' else streams['has_video']
+    if not matches:
+        raise SourceRefused('wrong-kind')
+    return _iso_mime(detail, kind) if family == 'iso' else detail
