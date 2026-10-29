@@ -133,50 +133,81 @@ def extract_frame(recording, sample_time, frame, *, cancelled=None):
 
 
 def _extract_frame(recording, sample_time, frame, *, cancelled=None):
-    """Publish one exclusive JPEG only in DATA/frames/<canonical id>; no overwrite."""
+    """Publish exclusively under DATA; return immutable JPEG bytes, including reuse."""
+    with open_canonical(recording['id']) as original:
+        content = frame_jpeg(recording['id'], sample_time, cancelled=cancelled)
+        return _publish_jpeg(recording, frame, content, original, cancelled=cancelled)
+
+
+def publish_image_jpeg(recording, frame, content):
+    """Publish a bounded immutable image derivative under canonical authority."""
+    with _FRAME_LOCK:
+        return _publish_jpeg(recording, frame, content, None)
+
+
+def _publish_jpeg(recording, frame, content, original, *, cancelled=None):
     from .storage import DATA
     frame = Path(frame)
     ident = recording['id']
     if not isinstance(ident, str) or '/' in ident or ident in ('', '.', '..') or frame.parent != DATA / 'frames' / ident or frame.suffix != '.jpg':
         raise SourceRefused('unavailable')
-    # Walk every output ancestor no-follow; no original path is ever an output.
-    with open_canonical(ident) as original:
-        content = frame_jpeg(ident, sample_time, cancelled=cancelled)
-        top = os.open('/', DIR_FLAGS)
-        parent = None
-        try:
-            parent = _walk(top, frame.parent.absolute().parts[1:])
-            if cancelled and cancelled():
-                raise SourceRefused('cancelled')
-            original.ensure_unchanged()
-            if original.sha256() != binding_for(ident)[0]:
-                raise SourceRefused('changed')
-            entries = os.listdir(parent)
-            if len(entries) >= 4096 or sum(os.stat(n, dir_fd=parent, follow_symlinks=False).st_size for n in entries) + len(content) > 256 * 1024 * 1024:
-                raise SourceRefused('too-large')
-            if frame.name in entries:
-                existing = os.open(frame.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-                try:
-                    import stat
-                    if not stat.S_ISREG(os.fstat(existing).st_mode) or os.read(existing, MAX_JPEG + 1) != content:
-                        raise SourceRefused('changed')
-                    return True
-                finally:
-                    os.close(existing)
-            fd = os.open(frame.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+    if not isinstance(content, bytes) or len(content) > MAX_JPEG:
+        raise SourceRefused('too-large')
+    if not content.startswith(b'\xff\xd8') or not content.endswith(b'\xff\xd9'):
+        raise SourceRefused('unsupported')
+    top = os.open('/', DIR_FLAGS)
+    parent = None
+    try:
+        parent = _walk(top, DATA.absolute().parts[1:])
+        for name in ('frames', ident):
             try:
-                with os.fdopen(fd, 'wb') as stream:
-                    stream.write(content)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-            except BaseException:
-                # Do not unlink by a name another process may have replaced.
-                raise
-            original.ensure_unchanged()
-            if cancelled and cancelled():
-                raise SourceRefused('cancelled')
-            return True
-        finally:
-            if parent is not None:
-                os.close(parent)
-            os.close(top)
+                os.mkdir(name, mode=0o700, dir_fd=parent)
+            except FileExistsError:
+                pass
+            child = _walk(parent, [name])
+            os.close(parent)
+            parent = child
+        if cancelled and cancelled():
+            raise SourceRefused('cancelled')
+        _verify_derivative_source(recording, original)
+        entries = os.listdir(parent)
+        if len(entries) >= 4096 or sum(os.stat(n, dir_fd=parent, follow_symlinks=False).st_size for n in entries) + len(content) > 256 * 1024 * 1024:
+            raise SourceRefused('too-large')
+        if frame.name in entries:
+            existing = os.open(frame.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            try:
+                import stat
+                if not stat.S_ISREG(os.fstat(existing).st_mode) or os.read(existing, MAX_JPEG + 1) != content:
+                    raise SourceRefused('changed')
+                return content
+            finally:
+                os.close(existing)
+        fd = os.open(frame.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(content)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except BaseException:
+            # Do not unlink by a name another process may have replaced.
+            raise
+        _verify_derivative_source(recording, original)
+        if cancelled and cancelled():
+            raise SourceRefused('cancelled')
+        return content
+    finally:
+        if parent is not None:
+            os.close(parent)
+        os.close(top)
+
+
+def _verify_derivative_source(recording, original):
+    if original is not None:
+        original.ensure_unchanged()
+        if original.sha256() != binding_for(recording['id'])[0]:
+            raise SourceRefused('changed')
+    else:
+        # Still-image imports include legacy rows without a canonical binding.
+        # Preserve read_image's exact-ID lookup and expected-hash authority.
+        from .media_sources import read_image
+        read_image(recording['path'], recording['sha256'], recording_id=recording['id'])

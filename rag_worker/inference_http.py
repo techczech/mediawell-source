@@ -30,8 +30,11 @@ def request_json(client, method, path, payload=None, limit=1024 * 1024):
 
 def packed_image(filename):
     # Only bounded, prepared derivatives enter the wire contract.
-    with Path(filename).open('rb') as stream:
-        raw = stream.read(3 * 1024 * 1024 + 1)
+    if isinstance(filename, bytes):
+        raw = filename
+    else:
+        with Path(filename).open('rb') as stream:
+            raw = stream.read(3 * 1024 * 1024 + 1)
     if len(raw) > 3 * 1024 * 1024:
         raise DesktopError('A selected image exceeds the transfer limit. Reprocess this source before retrying.')
     from PIL import Image

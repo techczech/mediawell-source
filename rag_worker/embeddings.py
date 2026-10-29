@@ -29,12 +29,33 @@ def model():
         return _model
 
 
+def prepared_inputs(inputs):
+    """Decode immutable derived bytes for the local model without reopening a path."""
+    import io
+    from PIL import Image
+    result = []
+    for item in inputs:
+        if isinstance(item, dict) and isinstance(item.get('image'), bytes):
+            raw = item['image']
+            from .checked_media import MAX_JPEG
+            if len(raw) > MAX_JPEG:
+                raise ValueError('Derived image exceeds limit')
+            with Image.open(io.BytesIO(raw)) as image:
+                if image.format not in {'JPEG', 'PNG'} or image.width * image.height > 4096 * 4096:
+                    raise ValueError('Invalid derived image')
+                image.load()
+                result.append(dict(item, image=image.convert('RGB')))
+        else:
+            result.append(item)
+    return result
+
+
 def encode(inputs, query=False, batch_size=8):
     if DESKTOP:
         from .desktop_inference import encode as desktop_encode
         return desktop_encode(inputs, query, batch_size)
     with _lock:
-        values = model().encode(inputs, batch_size=batch_size, convert_to_numpy=True,
+        values = model().encode(prepared_inputs(inputs), batch_size=batch_size, convert_to_numpy=True,
                                 show_progress_bar=False, **({"prompt_name": "SearchQuery"} if query else {}))
         return normalise(values)
 

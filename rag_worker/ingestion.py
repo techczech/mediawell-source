@@ -212,7 +212,11 @@ def _index_recording(recording, transcript, visual, cancelled):
     if visual and recording["has_video"]:
         chunks = visual_coverage(chunks, recording["duration"])
     frames_dir = DATA / "frames" / recording["id"]
-    frames_dir.mkdir(parents=True, exist_ok=True)
+    from .checked_transcription import recording_binding
+    checked_frames = recording_binding(recording) is not None
+    frame_content = {}
+    if not checked_frames:
+        frames_dir.mkdir(parents=True, exist_ok=True)
     for i, chunk in enumerate(chunks):
         evidence_key = hashlib.sha256(json.dumps([recording["sha256"], chunk["start"], chunk["end"], chunk["text"]], ensure_ascii=False).encode()).hexdigest()[:24]
         chunk["id"] = f"{recording['id']}-{evidence_key}"
@@ -226,6 +230,10 @@ def _index_recording(recording, transcript, visual, cancelled):
                          if binding_for(recording['id']) is not None else extract_frame(recording, sample_time, frame))
             if extracted:
                 chunk["frame"] = str(frame)
+                if checked_frames:
+                    if not isinstance(extracted, bytes):
+                        raise ValueError("Checked frame did not return immutable bytes")
+                    frame_content[i] = extracted
     texts = [f"title: {recording['title']} | text: {c['text']}" for c in chunks]
     text_vectors = encode(texts) if any(c["text"] for c in chunks) else None
     visual_indices = [i for i, chunk in enumerate(chunks) if chunk["frame"]]
@@ -234,9 +242,10 @@ def _index_recording(recording, transcript, visual, cancelled):
         by_hash = {}
         hashes = {}
         for i in visual_indices:
-            digest = hashlib.sha256(Path(chunks[i]["frame"]).read_bytes()).hexdigest()
+            content = frame_content[i] if checked_frames else Path(chunks[i]["frame"]).read_bytes()
+            digest = hashlib.sha256(content).hexdigest()
             hashes[i] = digest
-            by_hash.setdefault(digest, chunks[i]["frame"])
+            by_hash.setdefault(digest, content if checked_frames else chunks[i]["frame"])
         vectors = encode([{"image": path} for path in by_hash.values()], batch_size=8)
         unique_vectors = dict(zip(by_hash, vectors))
         frame_vectors = {i: unique_vectors[hashes[i]] for i in visual_indices}
@@ -269,16 +278,10 @@ def index_image(recording):
     from .embeddings import encode
     from .media_sources import read_image, image_jpeg
     content = read_image(recording['path'], recording['sha256'], recording_id=recording['id'])
-    directory = DATA / 'frames' / recording['id']
-    directory.mkdir(parents=True, exist_ok=True)
-    frame = directory / 'image-v1.jpg'
-    partial = directory / 'image-v1.partial.jpg'
-    try:
-        partial.write_bytes(image_jpeg(content, max_edge=1536))
-        partial.replace(frame)
-    finally:
-        partial.unlink(missing_ok=True)
-    vector = encode([{'image': str(frame)}])[0]
+    from .checked_media import publish_image_jpeg
+    frame = DATA / 'frames' / recording['id'] / 'image-v1.jpg'
+    derived = publish_image_jpeg(recording, frame, image_jpeg(content, max_edge=1536))
+    vector = encode([{'image': derived}])[0]
     from .embedding_space import require_compatible
     with database() as db:
         if DESKTOP:

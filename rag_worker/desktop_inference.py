@@ -107,7 +107,7 @@ def _post(client, operation, expected=None, **payload):
 
 def local_encode(inputs, query=False, batch_size=8):
     require_packages("embedding")
-    from .embeddings import normalise
+    from .embeddings import normalise, prepared_inputs
     with _lock:
         if "embedding" not in _loaded:
             import torch
@@ -117,7 +117,7 @@ def local_encode(inputs, query=False, batch_size=8):
             _loaded["embedding"] = SentenceTransformer(
                 model_path("embedding"), device="mps" if torch.backends.mps.is_available() else "cpu",
                 model_kwargs={"dtype": torch.float32}, local_files_only=True, trust_remote_code=False)
-        values = _loaded["embedding"].encode(inputs, batch_size=batch_size, convert_to_numpy=True,
+        values = _loaded["embedding"].encode(prepared_inputs(inputs), batch_size=batch_size, convert_to_numpy=True,
                                              show_progress_bar=False, **({"prompt_name": "SearchQuery"} if query else {}))
         return normalise(values)
 
