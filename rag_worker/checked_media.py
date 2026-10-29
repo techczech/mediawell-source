@@ -1,0 +1,182 @@
+"""Bounded original-media adapters. Callers supply canonical identity, never a path."""
+from contextlib import contextmanager
+import math
+import os
+from pathlib import Path
+import selectors
+import signal
+import subprocess
+import time
+import threading
+
+from .source_bindings import binding_for, open_bound
+from .source_handles import SourceRefused, PROBE_FORMATS, DIR_FLAGS, _walk
+
+CHUNK = 64 * 1024
+MAX_SECONDS = 120
+MAX_RATE = 48000
+MAX_JPEG = 4 * 1024 * 1024
+_FRAME_LOCK = threading.Lock()
+
+
+@contextmanager
+def open_canonical(recording_id, *, database=None):
+    binding = binding_for(recording_id, database=database)
+    if binding is None:
+        raise SourceRefused('unavailable')
+    with open_bound(binding) as handle:
+        yield handle
+        if handle.sha256() != binding[0]:
+            raise SourceRefused('changed')
+
+
+def bundled_ffmpeg():
+    # The launcher supplies the absolute bundled tool; never search PATH.
+    candidate = Path(os.environ.get('SESSION_SEARCH_FFMPEG') or Path(__file__).resolve().parents[1] / 'desktop/resources/runtime/bin/ffmpeg')
+    if candidate.name != 'ffmpeg' or not candidate.is_absolute() or not candidate.is_file() or not os.access(candidate, os.X_OK):
+        raise SourceRefused('unsupported')
+    return str(candidate)
+
+
+def _decode(handle, args, limit, *, cancelled=None, timeout=40, ffmpeg=None):
+    """Drain at most limit bytes; every exit kills/reaps the entire owned group."""
+    if cancelled and cancelled():
+        raise SourceRefused('cancelled')
+    fd = os.dup(handle.fileno())
+    process = None
+    try:
+        os.lseek(fd, 0, os.SEEK_SET)
+        process = subprocess.Popen([ffmpeg or bundled_ffmpeg(), '-nostdin', '-v', 'error',
+            '-threads', '1', '-protocol_whitelist', 'fd', '-format_whitelist', PROBE_FORMATS,
+            '-fd', str(fd), '-i', 'fd:', *args], pass_fds=(fd,), close_fds=True,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            start_new_session=True, env={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
+    finally:
+        os.close(fd)
+    output = bytearray()
+    try:
+        deadline = time.monotonic() + timeout
+        with selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ)
+            while True:
+                if cancelled and cancelled():
+                    raise SourceRefused('cancelled')
+                if time.monotonic() >= deadline:
+                    raise SourceRefused('timeout')
+                if not selector.select(.05):
+                    continue
+                block = os.read(process.stdout.fileno(), min(CHUNK, limit + 1 - len(output)))
+                if not block:
+                    break
+                output.extend(block)
+                if len(output) > limit:
+                    raise SourceRefused('too-large')
+        while process.poll() is None:
+            if cancelled and cancelled():
+                raise SourceRefused('cancelled')
+            if time.monotonic() >= deadline:
+                raise SourceRefused('timeout')
+            try:
+                process.wait(timeout=.05)
+            except subprocess.TimeoutExpired:
+                pass
+        if process.returncode or not output:
+            raise SourceRefused('unsupported')
+        if cancelled and cancelled():
+            raise SourceRefused('cancelled')
+        handle.ensure_unchanged()
+        return bytes(output)
+    finally:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        process.stdout.close()
+
+
+def _interval(start, duration):
+    if not all(isinstance(x, (int, float)) and math.isfinite(x) for x in (start, duration)) or start < 0 or not 0 < duration <= MAX_SECONDS:
+        raise SourceRefused('unsupported')
+
+
+def waveform(recording_id, *, start=0, duration=120, rate=16000, cancelled=None, database=None, ffmpeg=None):
+    """Return mono little-endian float32 PCM bytes at rate (8–48 kHz), <=120 s.
+
+    Provider integration may convert these bytes to an array; no filename API.
+    """
+    _interval(start, duration)
+    if not isinstance(rate, int) or not 8000 <= rate <= MAX_RATE:
+        raise SourceRefused('unsupported')
+    with open_canonical(recording_id, database=database) as handle:
+        return _decode(handle, ['-ss', str(start), '-t', str(duration), '-map', '0:a:0',
+            '-vn', '-ac', '1', '-ar', str(rate), '-f', 'f32le', '-c:a', 'pcm_f32le', 'pipe:1'],
+            math.ceil(duration * rate) * 4, cancelled=cancelled, ffmpeg=ffmpeg)
+
+
+def frame_jpeg(recording_id, sample_time, *, cancelled=None, database=None, ffmpeg=None):
+    """One bounded derived JPEG, with checked seekable fd input (including MP4)."""
+    _interval(sample_time, 1)
+    with open_canonical(recording_id, database=database) as handle:
+        result = _decode(handle, ['-ss', str(sample_time), '-map', '0:v:0', '-an',
+            '-frames:v', '1', '-vf', 'scale=768:432:force_original_aspect_ratio=decrease',
+            '-threads', '1', '-c:v', 'mjpeg', '-q:v', '4', '-f', 'image2pipe', 'pipe:1'],
+            MAX_JPEG, cancelled=cancelled, ffmpeg=ffmpeg)
+        if not result.startswith(b'\xff\xd8') or not result.endswith(b'\xff\xd9'):
+            raise SourceRefused('unsupported')
+        return result
+
+
+def extract_frame(recording, sample_time, frame, *, cancelled=None):
+    with _FRAME_LOCK:
+        return _extract_frame(recording, sample_time, frame, cancelled=cancelled)
+
+
+def _extract_frame(recording, sample_time, frame, *, cancelled=None):
+    """Publish one exclusive JPEG only in DATA/frames/<canonical id>; no overwrite."""
+    from .storage import DATA
+    frame = Path(frame)
+    ident = recording['id']
+    if not isinstance(ident, str) or '/' in ident or ident in ('', '.', '..') or frame.parent != DATA / 'frames' / ident or frame.suffix != '.jpg':
+        raise SourceRefused('unavailable')
+    # Walk every output ancestor no-follow; no original path is ever an output.
+    with open_canonical(ident) as original:
+        content = frame_jpeg(ident, sample_time, cancelled=cancelled)
+        top = os.open('/', DIR_FLAGS)
+        parent = None
+        try:
+            parent = _walk(top, frame.parent.absolute().parts[1:])
+            if cancelled and cancelled():
+                raise SourceRefused('cancelled')
+            original.ensure_unchanged()
+            if original.sha256() != binding_for(ident)[0]:
+                raise SourceRefused('changed')
+            entries = os.listdir(parent)
+            if len(entries) >= 4096 or sum(os.stat(n, dir_fd=parent, follow_symlinks=False).st_size for n in entries) + len(content) > 256 * 1024 * 1024:
+                raise SourceRefused('too-large')
+            if frame.name in entries:
+                existing = os.open(frame.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+                try:
+                    import stat
+                    if not stat.S_ISREG(os.fstat(existing).st_mode) or os.read(existing, MAX_JPEG + 1) != content:
+                        raise SourceRefused('changed')
+                    return True
+                finally:
+                    os.close(existing)
+            fd = os.open(frame.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=parent)
+            try:
+                with os.fdopen(fd, 'wb') as stream:
+                    stream.write(content)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            except BaseException:
+                # Do not unlink by a name another process may have replaced.
+                raise
+            original.ensure_unchanged()
+            if cancelled and cancelled():
+                raise SourceRefused('cancelled')
+            return True
+        finally:
+            if parent is not None:
+                os.close(parent)
+            os.close(top)

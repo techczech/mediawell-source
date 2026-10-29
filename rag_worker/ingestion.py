@@ -103,9 +103,14 @@ def visual_coverage(chunks, duration):
     return sorted(result, key=lambda c: (c["start"], c["end"]))
 
 
-def transcribe(recording, asr):
-    from .source_bindings import refuse_path_processing
-    refuse_path_processing(recording)
+def transcribe(recording, asr, cancelled=None):
+    from .checked_transcription import source_check
+    with source_check(recording, cancelled) as bound:
+        result = _transcribe(recording, asr, bound, cancelled)
+    return result
+
+
+def _transcribe(recording, asr, bound, cancelled):
     path = DATA / "transcripts" / f"{recording['id']}.json"
     if path.exists():
         cached = json.loads(path.read_text())
@@ -116,8 +121,17 @@ def transcribe(recording, asr):
         engine = "No audio track — visual index only"
     elif DESKTOP:
         from .desktop_inference import transcribe as desktop_transcribe
-        cues = desktop_transcribe(recording)
+        cues = desktop_transcribe(recording, cancelled=cancelled) if bound else desktop_transcribe(recording)
         engine = "Parakeet automatic transcript"
+    elif bound:
+        from .checked_transcription import transcribe as checked, pcm_tokens
+        if not asr:
+            from parakeet_mlx import from_pretrained
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            asr.append(from_pretrained(ASR_MODEL))
+        cues = checked(recording, lambda pcm: [dict(start=float(t.start), end=float(t.end), text=t.text)
+                       for t in pcm_tokens(asr[0], pcm)], cancelled=cancelled)
+        engine = "Parakeet local automatic transcript"
     elif recording["id"] == "example-recording":
         import webvtt
         source = ROOT.parent / "example-recording/transcripts/transcript-native-example-recording.vtt"
@@ -135,13 +149,19 @@ def transcribe(recording, asr):
         cues = [{"start": t.start, "end": t.end, "text": t.text} for t in result.tokens]
         engine = "Parakeet local automatic transcript"
     transcript = {"source_sha256": recording["sha256"], "engine": engine, "cues": cues}
+    from .checked_transcription import source_check
+    with source_check(recording, cancelled):
+        pass
     write_json(path, transcript)
     return transcript
 
 
-def extract_frame(recording, sample_time, frame):
-    from .source_bindings import refuse_path_processing
-    refuse_path_processing(recording)
+def extract_frame(recording, sample_time, frame, cancelled=None):
+    from .source_bindings import binding_for
+    from .checked_transcription import recording_binding
+    if recording_binding(recording) is not None:
+        from .checked_media import extract_frame as checked_frame
+        return checked_frame(recording, sample_time, frame, cancelled=cancelled)
     def valid(path):
         if not path.is_file() or not path.stat().st_size:
             return False
@@ -172,7 +192,13 @@ def extract_frame(recording, sample_time, frame):
         partial.unlink(missing_ok=True)
 
 
-def index_recording(recording, transcript, visual=True):
+def index_recording(recording, transcript, visual=True, cancelled=None):
+    from .checked_transcription import source_check
+    with source_check(recording, cancelled):
+        return _index_recording(recording, transcript, visual, cancelled)
+
+
+def _index_recording(recording, transcript, visual, cancelled):
     from .embedding_space import require_compatible
     if DESKTOP:
         with database() as db:
@@ -195,7 +221,10 @@ def index_recording(recording, transcript, visual=True):
         frame = frames_dir / f"{frame_key}.jpg"
         chunk["frame"] = None
         if visual and recording["has_video"]:
-            if extract_frame(recording, sample_time, frame):
+            from .source_bindings import binding_for
+            extracted = (extract_frame(recording, sample_time, frame, cancelled=cancelled)
+                         if binding_for(recording['id']) is not None else extract_frame(recording, sample_time, frame))
+            if extracted:
                 chunk["frame"] = str(frame)
     texts = [f"title: {recording['title']} | text: {c['text']}" for c in chunks]
     text_vectors = encode(texts) if any(c["text"] for c in chunks) else None
@@ -212,6 +241,9 @@ def index_recording(recording, transcript, visual=True):
         unique_vectors = dict(zip(by_hash, vectors))
         frame_vectors = {i: unique_vectors[hashes[i]] for i in visual_indices}
     from .embedding_space import require_compatible
+    from .checked_transcription import source_check
+    with source_check(recording, cancelled):
+        pass
     # Readers see either the previous complete recording or this complete recording.
     with database() as db:
         if DESKTOP:
@@ -236,7 +268,7 @@ def index_image(recording):
     snapshot = write_snapshot() if DESKTOP else None
     from .embeddings import encode
     from .media_sources import read_image, image_jpeg
-    content = read_image(recording['path'], recording['sha256'])
+    content = read_image(recording['path'], recording['sha256'], recording_id=recording['id'])
     directory = DATA / 'frames' / recording['id']
     directory.mkdir(parents=True, exist_ok=True)
     frame = directory / 'image-v1.jpg'

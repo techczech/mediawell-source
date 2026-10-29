@@ -218,23 +218,26 @@ def ask(request: AnswerRequest):
 
 
 @app.get("/api/media/{recording_id}")
-def media(recording_id: str):
+def media(recording_id: str, request: Request):
     with database() as db:
         row = db.execute("SELECT path,sha256,media_kind,mime_type FROM recordings WHERE id=?", (recording_id,)).fetchone()
-    if not row or not source_available(row["path"]):
+    if not row:
+        raise HTTPException(404, "Source is unavailable.")
+    from .source_bindings import binding_for
+    if row['media_kind'] != 'image' and binding_for(recording_id) is not None:
+        from .checked_playback import CheckedPlayback
+        return CheckedPlayback(recording_id, row['mime_type'] or 'application/octet-stream', request.headers.get('range'))
+    if not source_available(row['path']):
         raise HTTPException(404, "Source is unavailable.")
     if row['media_kind'] == 'image':
         try:
-            content = read_image(row['path'], row['sha256'])
+            content = read_image(row['path'], row['sha256'], recording_id=recording_id)
         except OSError:
             raise HTTPException(404, "Source is unavailable.") from None
         except ValueError:
             raise HTTPException(409, "Image changed or exceeds inspection limits. Add the source again.") from None
         return Response(content, media_type=row['mime_type'])
     if DESKTOP:
-        from .source_bindings import binding_for
-        if binding_for(recording_id) is not None:
-            raise HTTPException(409, "Checked sound/video streaming is not available yet.")
         import mimetypes
         return FileResponse(row["path"], media_type=mimetypes.guess_type(row["path"])[0] or "application/octet-stream")
     return FileResponse(row["path"], media_type="video/mp4")
@@ -247,7 +250,7 @@ def image_inspection(recording_id: str):
     if not row or not source_available(row['path']):
         raise HTTPException(404, "Image is unavailable.")
     try:
-        return Response(image_jpeg(read_image(row['path'], row['sha256'])), media_type='image/jpeg')
+        return Response(image_jpeg(read_image(row['path'], row['sha256'], recording_id=recording_id)), media_type='image/jpeg')
     except OSError:
         raise HTTPException(404, "Image is unavailable.") from None
     except ValueError:

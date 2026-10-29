@@ -368,3 +368,54 @@ class RegistrationTests(unittest.TestCase):
             self.assertEqual(confirm.result(5)['state'],'cancelled')
             self.assertEqual(cancel.result(5)['state'],'cancelled')
         self.assertEqual(self.count('recordings'),0)
+
+    def test_reused_path_resolves_exact_canonical_and_legacy_digest(self):
+        import hashlib
+        from rag_worker import storage
+        from rag_worker.media_sources import read_image, source_matches
+        from rag_worker.research_evidence import file_hash, file_identity
+        from rag_worker.source_bindings import binding_for
+        from rag_worker.source_handles import SourceRefused
+        review = self.review()
+        first = self.ops.confirm(review['operationId'], review['confirmation'])['mapping'][0]['catalogueId']
+        image = self.root / 'one.png'
+        image.unlink()
+        png(image, colour='blue')
+        st = self.root.stat()
+        lid = self.registry.grant(str(self.root), str(st.st_dev), str(st.st_ino))['locationId']
+        deadline = time.monotonic() + 5
+        while self.registry.state(lid)['discovery'] != 'complete':
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        item = self.registry.page(lid)['items'][0]
+        review = self.ops.review([{k:item[k] for k in ('locationId','itemId','revision')}])
+        second = self.ops.confirm(review['operationId'], review['confirmation'])['mapping'][0]['catalogueId']
+        self.assertNotEqual(first, second)
+        expected = hashlib.sha256(image.read_bytes()).hexdigest()
+        with patch.object(storage, 'database', self.database), patch.object(storage, 'DATA', self.base), patch.object(storage, 'DESKTOP', True):
+            self.assertEqual(hashlib.sha256(read_image(image, expected, recording_id=second)).hexdigest(), expected)
+            self.assertEqual(hashlib.sha256(read_image(image, expected)).hexdigest(), expected)
+            self.assertEqual(file_hash(image, recording_id=second), expected)
+            self.assertEqual(file_identity(image, recording_id=second)[1], image.stat().st_ino)
+            self.assertTrue(source_matches(image, expected, recording_id=second))
+            with self.assertRaises(ValueError): read_image(image, recording_id=first)
+            with self.assertRaises(OSError): file_hash(image, recording_id=first)
+            with self.assertRaises(ValueError): read_image(image)
+            with self.assertRaises(OSError): file_hash(image)
+            with self.assertRaises(SourceRefused): binding_for(path=image)
+            self.assertIsNone(binding_for('unbound-canonical', path=image))
+
+            from fastapi import FastAPI
+            from fastapi.testclient import TestClient
+            with patch.object(storage, "DESKTOP", False):
+                from rag_worker import api
+            app = FastAPI()
+            app.get('/api/media/{recording_id}')(api.media)
+            app.get('/api/images/{recording_id}')(api.image_inspection)
+            with patch.object(api, 'database', self.database), TestClient(app) as client:
+                fresh = client.get('/api/media/' + second)
+                self.assertEqual(fresh.status_code, 200)
+                self.assertEqual(hashlib.sha256(fresh.content).hexdigest(), expected)
+                self.assertEqual(client.get('/api/media/' + first).status_code, 409)
+                self.assertEqual(client.get('/api/images/' + second).status_code, 200)
+                self.assertEqual(client.get('/api/images/' + first).status_code, 409)

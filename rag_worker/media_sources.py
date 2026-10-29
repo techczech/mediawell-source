@@ -20,9 +20,13 @@ def source_available(path):
     return not source.is_symlink() and source.is_file()
 
 
-def read_image(path, expected_sha=None):
+def read_image(path, expected_sha=None, *, recording_id=None):
     from .source_bindings import binding_for, open_bound
-    binding = binding_for(path=path)
+    from .source_handles import SourceRefused
+    try:
+        binding = binding_for(recording_id, path=path, expected_sha=expected_sha)
+    except SourceRefused:
+        raise ValueError("Source identity is required or ambiguous") from None
     if binding is not None:
         from .source_handles import SourceRefused
         try:
@@ -86,10 +90,13 @@ def image_jpeg(content, max_edge=2048):
         return result.getvalue()
 
 
-def source_matches(path, sha256):
+def source_matches(path, sha256, *, recording_id=None):
     from .source_bindings import binding_for, open_bound
     from .source_handles import SourceRefused
-    binding = binding_for(path=path)
+    try:
+        binding = binding_for(recording_id, path=path, expected_sha=sha256)
+    except SourceRefused:
+        return False
     if binding is not None:
         try:
             with open_bound(binding) as handle:

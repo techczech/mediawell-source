@@ -200,7 +200,7 @@ def _import_sources(paths, update, cancelled, preview, expected):
                 exists = db.execute("SELECT id,path FROM recordings WHERE sha256=?", (sha,)).fetchone()
             duplicate = bool(exists) or sha in seen
             repair = (bool(exists) and sha not in seen and exists["path"] != str(path.resolve())
-                      and not source_matches(exists["path"], sha))
+                      and not source_matches(exists["path"], sha, recording_id=exists["id"]))
             item = dict(id=exists["id"] if exists else sha[:32], sha256=sha, name=path.name,
                         action="repair" if repair else "duplicate" if duplicate else "import", **info)
             report["items"].append(item)

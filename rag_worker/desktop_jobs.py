@@ -180,9 +180,6 @@ def _run_processing(cancelled, update):
             if binding is not None:
                 with open_bound(binding):
                     pass
-                if recording['media_kind'] != 'image':
-                    from .source_bindings import refuse_path_processing
-                    refuse_path_processing(recording)
             source = Path(recording["path"])
             if not source.is_file():
                 raise DesktopError("Source is missing. Select the recording again in Add recordings.")
@@ -194,14 +191,19 @@ def _run_processing(cancelled, update):
                     current_sha = hashlib.file_digest(stream, "sha256").hexdigest()
             if current_sha != recording["sha256"]:
                 raise DesktopError("Source changed since import. Add the changed recording again before processing.")
-            transcript = None if recording["media_kind"] == "image" else transcribe(recording, [])
+            transcript = None if recording["media_kind"] == "image" else transcribe(recording, [], cancelled=cancelled)
             update(state="processing", phase="embeddings", completed=done, queued=len(rows))
-            index_recording(recording, transcript)
+            if binding is not None:
+                index_recording(recording, transcript, cancelled=cancelled)
+            else:
+                index_recording(recording, transcript)
             with database() as db:
                 incomplete = db.execute(f"SELECT 1 FROM recordings WHERE id=? AND ({PENDING_PREDICATE})", (recording["id"],)).fetchone()
             if incomplete:
                 raise DesktopError("Recording could not be fully indexed. Check the source and retry processing.")
         except Exception as exc:
+            if cancelled():
+                break
             failures += 1
             message = str(exc) if isinstance(exc, DesktopError) else "Processing failed. Check models, inference settings and source availability, then retry."
             with database() as db:

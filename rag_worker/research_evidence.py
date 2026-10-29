@@ -18,10 +18,13 @@ class ScopeLimit(DesktopError):
     pass
 
 
-def file_identity(filename):
+def file_identity(filename, *, recording_id=None, expected_sha=None):
     from .source_bindings import binding_for, open_bound
     from .source_handles import SourceRefused
-    binding = binding_for(path=filename)
+    try:
+        binding = binding_for(recording_id, path=filename, expected_sha=expected_sha)
+    except SourceRefused:
+        raise OSError("Source identity is required or ambiguous") from None
     if binding is not None:
         try:
             with open_bound(binding) as handle:
@@ -33,10 +36,13 @@ def file_identity(filename):
     return [value.st_dev, value.st_ino, value.st_size, value.st_mtime_ns, value.st_ctime_ns]
 
 
-def file_hash(filename):
+def file_hash(filename, *, recording_id=None, expected_sha=None):
     from .source_bindings import binding_for, open_bound
     from .source_handles import SourceRefused
-    binding = binding_for(path=filename)
+    try:
+        binding = binding_for(recording_id, path=filename, expected_sha=expected_sha)
+    except SourceRefused:
+        raise OSError("Source identity is required or ambiguous") from None
     if binding is not None:
         try:
             with open_bound(binding) as handle:
@@ -139,8 +145,8 @@ def snapshot_scope(request, retrieved=None):
                 reason = 'incompatible-index'
             if not reason:
                 try:
-                    source_stat = file_identity(row['path'])
-                    if file_hash(row['path']) != row['sha256'] or file_identity(row['path']) != source_stat:
+                    source_stat = file_identity(row['path'], recording_id=sid)
+                    if file_hash(row['path'], recording_id=sid) != row['sha256'] or file_identity(row['path'], recording_id=sid) != source_stat:
                         reason = 'source-changed'
                         coverage['missing'] += 1
                 except OSError:
@@ -213,7 +219,7 @@ def snapshot_scope(request, retrieved=None):
 def _files_current(snapshot):
     try:
         for source in snapshot['sources']:
-            if (file_identity(source['path']) != source['stat'] if source.get('stat') else file_hash(source['path']) != source['sha256']):
+            if (file_identity(source['path'], recording_id=source['id']) != source['stat'] if source.get('stat') else file_hash(source['path'], recording_id=source['id']) != source['sha256']):
                 return False
         for chunk in snapshot['chunks']:
             if chunk['frame'] and (file_identity(chunk['frame']) != chunk['frame_stat'] if chunk.get('frame_stat') else file_hash(chunk['frame']) != chunk['public']['frame_hash']):

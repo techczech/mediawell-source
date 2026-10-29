@@ -8,7 +8,6 @@ import tempfile
 import threading
 
 import httpx
-import numpy as np
 
 from .desktop_config import DesktopError, config, remote_url
 from .desktop_models import identity, model_path, require_packages
@@ -124,6 +123,7 @@ def local_encode(inputs, query=False, batch_size=8):
 
 
 def encode(inputs, query=False, batch_size=8):
+    import numpy as np
     value = destination("embedding")
     if value["provider"] == "local":
         vectors = np.asarray(local_encode(inputs, query, batch_size), dtype=np.float32)
@@ -160,17 +160,41 @@ def local_transcribe(path):
         return [{"start": float(t.start), "end": float(t.end), "text": t.text} for t in result.tokens]
 
 
-def transcribe(recording):
-    from .source_bindings import refuse_path_processing
-    refuse_path_processing(recording)
+def local_checked_transcribe(recording, cancelled=None):
+    from .checked_transcription import transcribe as checked, pcm_tokens
+    require_packages("transcription")
+    with _lock:
+        if "transcription" not in _loaded:
+            from parakeet_mlx import from_pretrained
+            os.environ["HF_HUB_OFFLINE"] = "1"
+            _loaded["transcription"] = from_pretrained(model_path("transcription"))
+        model = _loaded["transcription"]
+        return checked(recording, lambda pcm: [dict(start=float(t.start), end=float(t.end), text=t.text)
+                       for t in pcm_tokens(model, pcm)], cancelled=cancelled)
+
+
+def transcribe(recording, cancelled=None):
+    from .source_bindings import binding_for
+    from .checked_transcription import transcribe as checked, wav_bytes, recording_binding
+    bound = recording_binding(recording) is not None
     value = destination("transcription")
     if value["provider"] == "local":
+        if bound:
+            return local_checked_transcribe(recording, cancelled)
         return local_transcribe(recording["path"])
+    if bound:
+        with remote_client(value) as client:
+            expected = compatible(client, ["transcription"])
+            def decode(pcm):
+                body = _post(client, "transcribe", expected=expected,
+                             audio=base64.b64encode(wav_bytes(pcm)).decode())
+                return body['cues']
+            return checked(recording, decode, overlap=0, cancelled=cancelled)
+    # Legacy unbound input retains its existing argument contract.
     cues = []
     DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
     with tempfile.TemporaryDirectory(prefix=".audio-", dir=DATA) as directory, remote_client(value) as client:
         expected = compatible(client, ["transcription"])
-        # Only normalised audio segments leave the client, never original recording containers.
         for start in range(0, int(recording["duration"]) + 1, 120):
             if start >= recording["duration"]:
                 break
@@ -181,7 +205,7 @@ def transcribe(recording):
             body = _post(client, "transcribe", expected=expected, audio=base64.b64encode(path.read_bytes()).decode())
             for cue in body["cues"]:
                 a, b = float(cue["start"]), float(cue["end"])
-                if not (0 <= a <= b <= 121) or not isinstance(cue["text"], str):
+                if not (0 <= a <= b <= min(120, recording["duration"]-start)) or not isinstance(cue["text"], str):
                     raise DesktopError("Worker returned invalid timestamps. Test its connection and retry.")
                 cues.append({"start": start + a, "end": min(recording["duration"], start + b), "text": cue["text"]})
     return cues

@@ -14,8 +14,8 @@ class GroundedResearchRepairTests(unittest.TestCase):
 source('hit',2); source('other',3); gone=source('gone'); gone.unlink()
 import rag_worker.research_evidence as ev
 hashed=[]; real=ev.file_hash
-def spy(filename):
-    hashed.append(Path(filename).name); return real(filename)
+def spy(filename, **identity):
+    hashed.append(Path(filename).name); return real(filename, **identity)
 with patch('rag_worker.embeddings.search_result',return_value=ranked('hit1')), patch.object(ev,'file_hash',spy):
     r=service.run(ResearchInput(operation='ask',question='Was the grant refused?'))
 assert r['state']=='complete',r
@@ -78,12 +78,12 @@ from fastapi.testclient import TestClient
 from rag_worker.api import app
 import rag_worker.research_evidence as ev
 real=ev.file_identity; mutated=[]
-def racing(filename):
+def racing(filename, **identity):
     # A reprocess commits while the snapshot's file identities are being checked.
     if not mutated:
         mutated.append(True)
         with database() as db: db.execute("UPDATE passages SET text='Reprocessed later.' WHERE id=?",(item['passage_id'],))
-    return real(filename)
+    return real(filename, **identity)
 with TestClient(app,base_url='http://127.0.0.1:19876',headers={'Authorization':'Bearer synthetic-launch-token'}) as client:
     url='/api/research/results/'+r['id']+'/evidence/'+item['id']
     with patch.object(ev,'file_identity',racing):

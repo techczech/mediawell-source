@@ -5,7 +5,7 @@ import json
 from .source_handles import RootBinding, SourceRefused
 
 
-def binding_for(recording_id=None, *, path=None, database=None):
+def binding_for(recording_id=None, *, path=None, expected_sha=None, database=None):
     if database is None:
         from .storage import database, DESKTOP, DATA
         if not DESKTOP or not (DATA / 'session-search.sqlite3').is_file():
@@ -16,8 +16,16 @@ def binding_for(recording_id=None, *, path=None, database=None):
         if recording_id is not None:
             row = db.execute('SELECT sha256,binding FROM canonical_source_bindings WHERE recording_id=?', (recording_id,)).fetchone()
         else:
-            row = db.execute('''SELECT b.sha256,b.binding FROM canonical_source_bindings b
-                JOIN recordings r ON r.id=b.recording_id WHERE r.path=?''', (str(path),)).fetchone()
+            rows = db.execute('''SELECT b.sha256,b.binding FROM canonical_source_bindings b
+                JOIN recordings r ON r.id=b.recording_id WHERE r.path=?''', (str(path),)).fetchall()
+            if not rows:
+                return None
+            # A display path has no canonical authority. Legacy callers must supply
+            # the full expected content identity; never choose an arbitrary row.
+            rows = [row for row in rows if expected_sha and row['sha256'] == expected_sha]
+            if len(rows) != 1:
+                raise SourceRefused('ambiguous')
+            row = rows[0]
         return (row['sha256'], json.loads(row['binding'])) if row else None
 
 
