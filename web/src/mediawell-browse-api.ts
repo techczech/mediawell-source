@@ -1,3 +1,4 @@
+import { registrationReview, registrationOutcome } from '../../shared/mediawell-registration.mjs';
 // Typed client for the engine's fixed /api/browse routes and the imported-library adapter.
 // Folder grants come only from the native dialog (window.archiveDesktop.browse); these calls
 // take issued references, never a path. The window's session supplies engine authentication.
@@ -75,3 +76,11 @@ export function catalogueItems(rows: Recording[]): CollectionItem[] {
 }
 
 export { CATALOGUE_KEY };
+
+/** Same fixed registration routes used by the native content broker. */
+export const registrationApi: import('./mediawell-browse-types').RegistrationOperations = {
+  review: async selection => registrationReview(await call('registration/review', { selection: selection.map(refOf) })),
+  confirm: async authority => registrationOutcome(await call('registration/confirm', authority)),
+  cancel: async authority => registrationOutcome(await call('registration/cancel', authority)),
+  outcome: async operationId => registrationOutcome(await call(`registration/${encodeURIComponent(operationId)}`)),
+};

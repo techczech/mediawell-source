@@ -1,3 +1,4 @@
+import { useRegistration } from './mediawell-registration';
 import { useWorkspaces } from './mediawell-workspaces';
 // One controller for the folder gallery and the imported-library adapter. Folder discovery
 // is pulled page by page (bounded, in append order) while the engine keeps walking; stop and
@@ -38,6 +39,7 @@ export function useBrowse(recordings: Recording[]) {
   const [opening, setOpening] = useState(false);
   /** The gallery's current scroll anchor, written by the grid as it scrolls; read when Picture and strip opens. */
   const galleryAt = useRef<Omit<GalleryPosition, 'queryRevision'>>({ anchorId: null, offset: 0 });
+  const registration = useRegistration();
   const workspaces = useWorkspaces(state, dispatch, galleryAt);
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -285,7 +287,7 @@ export function useBrowse(recordings: Recording[]) {
   const setMode = (mode: BrowseMode) => dispatch({ type: 'mode', mode, ...(mode === 'picture-strip' && state.mode === 'gallery' ? { position: position() } : {}) });
 
   return {
-    workspaces, state, dispatch, active, visible, order, selected, selection, view: viewState(active, visible.length), canOpen: !!bridge, opening, openError,
+    registration, workspaces, state, dispatch, active, visible, order, selected, selection, view: viewState(active, visible.length), canOpen: !!bridge, opening, openError,
     dismissOpenError: () => setOpenError(''),
     outside: selectionOutsideFilter(visible, state.activeId) && !!selected,
     hidden: hiddenSelected(visible, state.selectedIds),

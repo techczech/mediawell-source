@@ -84,8 +84,11 @@ class RegistrationOperations:
                         mime = IMAGE_FORMATS[image.format]
                         with ImageOps.exif_transpose(image) as oriented:
                             width, height = oriented.size
-                    with Image.open(io.BytesIO(content)) as image:
-                        image.verify()
+                    try:
+                        with Image.open(io.BytesIO(content)) as image:
+                            image.verify()
+                    except SyntaxError as error:
+                        raise SourceRefused('unsupported') from error
                 info = dict(duration=None, has_video=0, has_audio=0, media_kind='image',
                             width=width, height=height, mime_type=mime, size_bytes=handle.size)
             else:

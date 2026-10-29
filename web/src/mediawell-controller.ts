@@ -206,6 +206,7 @@ export function useMediaWell() {
     ...(browse.selection.length? [
       { id: 'browse-details',label: 'Show source details',shortcut: '',run: () => browse.setInspector('details') },
       { id: 'browse-text',label: 'Show source text',shortcut: '',run: () => browse.setInspector('text') },
+      { id: 'browse-register', label: 'Add selected to library…', shortcut: '', context: true, run: () => void browse.registration.start(browse.selection) },
       { id: 'browse-clear-selection',label: 'Clear selection',shortcut: '',context: true,run: browse.clearSelection },
     ]:[]),
     ...(browse.linkable&&!browse.text.link? [{ id: 'browse-link-text',label: 'Link accompanying text…',shortcut: '',context: true,run: browse.openLink }]:[]),

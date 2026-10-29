@@ -78,6 +78,7 @@ export function useTeaching(app: MediaWellController) {
         setState(s => ({ ...s,tried: [...new Set([...s.tried,request.chapter])] }));
       return;
     }
+    if (request.action === 'open' || request.action === 'remove') app.browse.registration.invalidate();
     setPending(true);
     try {
       const next=await adapter!.change(request);

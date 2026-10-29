@@ -68,6 +68,27 @@ class RegistrationTests(unittest.TestCase):
             self.ops.confirm(r['operationId'],r['confirmation'])
         self.assertEqual(self.count('recordings'),0)
 
+    def test_bad_png_checksum_is_an_item_refusal(self):
+        source = self.root / 'one.png'
+        content = bytearray(source.read_bytes())
+        index = content.index(b'IDAT')
+        length = int.from_bytes(content[index - 4:index], 'big')
+        content[index + 4 + length] ^= 1
+        source.write_bytes(content)
+        st = self.root.stat()
+        location = self.registry.grant(str(self.root), str(st.st_dev), str(st.st_ino))['locationId']
+        deadline = time.monotonic() + 5
+        while self.registry.state(location)['discovery'] != 'complete':
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        item = self.registry.page(location)['items'][0]
+        ref = {key: item[key] for key in ('locationId', 'itemId', 'revision')}
+        review = self.ops.review([ref])
+        self.assertEqual(review['ready'], 0)
+        self.assertEqual([failure['source'] for failure in review['failures']], [ref])
+        self.assertEqual(self.ops.outcome(review['operationId'])['state'], 'reviewed')
+        self.assertEqual(self.count('recordings'), 0)
+
     def test_confirm_replay_restart_and_duplicate_identity(self):
         r=self.review()
         result=self.ops.confirm(r['operationId'],r['confirmation'])

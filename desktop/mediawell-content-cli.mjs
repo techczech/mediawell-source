@@ -81,6 +81,10 @@ function parseRuntimeSetup(rest) {
 // association|associated-text|unlink-text LOCATION ITEM --revision R
 const LINK = ['--revision', '--text-location', '--text-item', '--text-revision', '--confirm'];
 const BROWSE = {
+  'registration-review': { flags: ['--selection'], positional: 0 },
+  'registration-confirm': { flags: ['--confirmation'], positional: 1 },
+  'registration-cancel': { flags: ['--confirmation'], positional: 1 },
+  'registration-outcome': { flags: [], positional: 1 },
   'workspace-preview': { flags: ['--location'], positional: 2 },
   'save-view': { flags: ['--view'], positional: 1 }, recover: { flags: ['--location','--offset','--limit'], positional: 1 },
   workspaces: { flags: ['--offset','--limit'], positional: 0 }, workspace: { flags: ['--offset','--limit','--generation'], positional: 1 },
@@ -91,7 +95,7 @@ const BROWSE = {
   'associate-text': { flags: LINK, positional: 2 }, association: { flags: ['--revision'], positional: 2 },
   'associated-text': { flags: ['--revision'], positional: 2 }, 'unlink-text': { flags: ['--revision'], positional: 2 },
 };
-const REQUIRED = { open: ['--path'], inspect: ['--revision'], preview: ['--revision'], text: ['--revision'], read: ['--revision', '--offset', '--length'],
+const REQUIRED = { 'registration-review': ['--selection'], 'registration-confirm': ['--confirmation'], 'registration-cancel': ['--confirmation'], open: ['--path'], inspect: ['--revision'], preview: ['--revision'], text: ['--revision'], read: ['--revision', '--offset', '--length'],
   'associate-text': LINK, association: ['--revision'], 'associated-text': ['--revision'], 'unlink-text': ['--revision'] };
 function parseBrowse(rest) {
   const [verb, ...more] = rest, spec = Object.hasOwn(BROWSE, verb) ? BROWSE[verb] : null, values = {}, positional = [];
@@ -128,6 +132,12 @@ function parseBrowse(rest) {
     // The person's explicit confirmation of this pair; no other spelling creates a link.
     if (values['--confirm'] !== 'yes') throw new Error('Confirm the link with --confirm yes.');
     Object.assign(input, { textLocation: values['--text-location'], textItem: values['--text-item'], textRevision: values['--text-revision'], confirm: true });
+  }
+  if (verb.startsWith('registration-')) {
+    delete input.location;
+    if (verb === 'registration-review') input.selection = JSON.parse(values['--selection']);
+    else input.operationId = positional[0];
+    if (values['--confirmation'] !== undefined) input.confirmation = values['--confirmation'];
   }
   return { action: `browse-${verb}`, agent: agent ?? 'cli', input };
 }

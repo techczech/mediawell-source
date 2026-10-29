@@ -1,3 +1,4 @@
+import { RegistrationPanel } from './mediawell-registration';
 import { useEffect, useMemo } from 'react';
 import { Folder, FolderOpen, Grid2x2, Library, ListChecks, LoaderCircle, PanelBottom, PanelRight, Search, Square, Unplug, X } from 'lucide-react';
 import type { BrowseController } from './mediawell-browse-controller';
@@ -96,6 +97,8 @@ export function MediaBrowser({ browse, onOpenSource, onManageLibrary }: { browse
       {active && active.source === 'folder' && <p className="mw-rail-status">{active.key.startsWith('saved:') ? `${active.items.filter(item => item.availability === 'available').length} originals verified · remaining offline` : active.disconnected ? 'Folder disconnected' : active.root === 'unavailable' ? 'Folder unavailable' : active.root === 'available' ? 'Folder connected' : 'Checking folder…'}</p>}
     </aside>
     <main className="mw-collection">
+      <button type="button" disabled={browse.registration.busy || !selection.length} onClick={() => void browse.registration.start(selection)}>Add selected to library…</button>
+      {browse.registration.review && !browse.registration.shown && <button onClick={browse.registration.reopen}>Show registration outcome</button>}
       <div className="mw-collection-header">
         <div><p className="mw-breadcrumb">Locations{active ? ` / ${active.title}` : ''}</p><h1>{active?.title ?? 'MediaWell'}</h1></div>
         {active && active.items.length > 0 && <div className="mw-view-switch" role="group" aria-label="Collection view">
@@ -130,7 +133,8 @@ export function MediaBrowser({ browse, onOpenSource, onManageLibrary }: { browse
               position={{ restore: browse.galleryPosition, queryRevision: browse.queryRevision, report: (anchorId, offset) => { browse.galleryAt.current = { anchorId, offset }; } }} />
             : <Empty browse={browse} />}
         </div>
-        {active && browse.inspectorShown && <SourceInspector items={selection} active={selected} view={state.inspector === 'text' ? 'text' : 'details'} queue={queue}
+        <RegistrationPanel registration={browse.registration} />
+        {active && !browse.registration.shown && browse.inspectorShown && <SourceInspector items={selection} active={selected} view={state.inspector === 'text' ? 'text' : 'details'} queue={queue}
           outside={browse.outside} hidden={browse.hidden} rootUnavailable={rootUnavailable} picture={picture} text={browse.text}
           actions={{ onView: view => browse.setInspector(view), onClose: () => browse.setInspector('closed'), onOpenSource, onOpenPicture: browse.openPicture,
             onLinkText: browse.openLink, onUnlinkText: () => void browse.unlinkText(), onClearSelection: browse.clearSelection }} />}

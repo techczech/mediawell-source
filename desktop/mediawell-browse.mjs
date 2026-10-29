@@ -1,3 +1,4 @@
+import { registrationReview, registrationOutcome } from '../shared/mediawell-registration.mjs';
 import { WORKSPACE_ACTIONS, workspaceInput, workspaceRead } from './mediawell-workspaces.mjs';
 // Native folder-browsing authority (main process only).
 //
@@ -12,7 +13,7 @@ import { WORKSPACE_ACTIONS, workspaceInput, workspaceRead } from './mediawell-wo
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-export const BROWSE_ACTIONS = [...WORKSPACE_ACTIONS, 'browse-open', 'browse-state', 'browse-list', 'browse-inspect', 'browse-preview', 'browse-read', 'browse-text', 'browse-stop', 'browse-resume', 'browse-close',
+export const BROWSE_ACTIONS = [...WORKSPACE_ACTIONS, 'browse-registration-review', 'browse-registration-confirm', 'browse-registration-cancel', 'browse-registration-outcome', 'browse-open', 'browse-state', 'browse-list', 'browse-inspect', 'browse-preview', 'browse-read', 'browse-text', 'browse-stop', 'browse-resume', 'browse-close',
   'browse-associate-text', 'browse-association', 'browse-associated-text', 'browse-unlink-text'];
 export const BROWSE_LIMITS = Object.freeze({ page: 250, read: 1024 * 1024, preview: 512 * 1024, request: 128 * 1024, response: 4 * 1024 * 1024, pathBytes: 1023 });
 const ID = /^[0-9a-f]{32}$/, REVISION = /^[0-9a-f]{64}$/, CURSOR = /^[0-9a-f]{40}$/;
@@ -26,6 +27,10 @@ const LINK_FIELDS = ['origin', 'confirmedBy', 'remembered', 'linkedAt', 'availab
 const LINKED_TEXT_FIELDS = [...REF_FIELDS, 'name', 'folder', 'locationName'];
 // Inputs each operation accepts; anything else is refused before the engine is asked.
 const INPUTS = {
+  'browse-registration-review': [['selection'], []],
+  'browse-registration-confirm': [['operationId', 'confirmation'], []],
+  'browse-registration-cancel': [['operationId', 'confirmation'], []],
+  'browse-registration-outcome': [['operationId'], []],
   'browse-open': [['path'], []], 'browse-state': [['location'], []], 'browse-list': [['location'], ['cursor', 'limit']],
   'browse-inspect': [['location', 'item', 'revision'], []], 'browse-preview': [['location', 'item', 'revision'], []],
   'browse-text': [['location', 'item', 'revision'], []], 'browse-read': [['location', 'item', 'revision', 'offset', 'length'], []],
@@ -102,6 +107,15 @@ function checkedInput(action, input) {
   const [required, optional] = spec;
   if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !required.includes(key) && !optional.includes(key)) ||
       required.some(key => input[key] === undefined)) throw new BrowseRefused('Invalid browse request.');
+  if (Buffer.byteLength(JSON.stringify(input)) > BROWSE_LIMITS.request) throw new BrowseRefused('The browse request exceeds its size limit.');
+  if (action.startsWith('browse-registration-')) {
+    if (action === 'browse-registration-review') {
+      if (!Array.isArray(input.selection) || input.selection.length < 1 || input.selection.length > 512) throw new BrowseRefused('Select between 1 and 512 sources.');
+      for (const ref of input.selection) {
+        if (!ref || typeof ref !== 'object' || Array.isArray(ref) || Object.keys(ref).length !== 3 || !ID.test(ref.locationId) || !ID.test(ref.itemId) || !REVISION.test(ref.revision) || Object.values(ref).some(v => typeof v !== 'string')) throw new BrowseRefused('Use exact issued source references.');
+      }
+    } else if (typeof input.operationId !== 'string' || !ID.test(input.operationId) || (action !== 'browse-registration-outcome' && (typeof input.confirmation !== 'string' || !REVISION.test(input.confirmation)))) throw new BrowseRefused('Use the issued registration authority.');
+  }
   const { location, item, revision, cursor, limit, offset, length, textLocation, textItem, textRevision, confirm } = input;
   for (const value of [location, textLocation]) if (value !== undefined && (typeof value !== 'string' || !ID.test(value))) throw new BrowseRefused('Use a folder identifier issued by MediaWell.');
   for (const value of [item, textItem]) if (value !== undefined && (typeof value !== 'string' || !ID.test(value))) throw new BrowseRefused('Use an item identifier issued by MediaWell.');
@@ -141,6 +155,16 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
     const item = input.item && `/api/browse/items/${input.location}/${input.item}`;
     const query = values => new URLSearchParams(values).toString();
     switch (action) {
+      case 'browse-registration-review':
+      case 'browse-registration-confirm':
+      case 'browse-registration-cancel':
+      case 'browse-registration-outcome': {
+        const verb = action.slice('browse-registration-'.length);
+        const result = await engineJson(await runtime.request(`/api/browse/registration/${verb === 'outcome' ? input.operationId : verb}`, verb === 'outcome' ? undefined : { method: 'POST', body: input }));
+        const dto = verb === 'review' ? registrationReview(result) : registrationOutcome(result);
+        if (verb === 'review' ? JSON.stringify(dto.selection) !== JSON.stringify(input.selection) : dto.operationId !== input.operationId) throw new BrowseRefused('MediaWell returned mismatched registration authority.');
+        return dto;
+      }
       case 'browse-state': return pick(await engineJson(await runtime.request(`/api/browse/locations/${input.location}`)), LOCATION_FIELDS);
       case 'browse-list': {
         const params = { ...(input.cursor ? { cursor: input.cursor } : {}), limit: String(input.limit ?? 100) };
