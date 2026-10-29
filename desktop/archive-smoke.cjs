@@ -14,8 +14,10 @@ async function waitFor(check, timeout = 30_000) {
 
 const MODES = ['bootstrap', 'engine', 'recovery', 'journeys', 'restart', 'migration', 'migrated-engine', 'models', 'runtime-setup', 'runtime-setup-restart'];
 // The exact bridge the renderer may hold (archive-preload.cjs); any other name is a failure.
-const BRIDGE = ['chooseSources', 'commandContext', 'frameCommand', 'onCommand', 'onShellChanged', 'openSettings', 'prepareRuntime', 'rebindCommand', 'retryRuntime', 'runtimeSetup', 'runtimeStatus', 'saveExport', 'saveResearch', 'shellState', 'teaching', 'version'];
+const BRIDGE = ['browse', 'chooseSources', 'commandContext', 'frameCommand', 'onCommand', 'onShellChanged', 'openSettings', 'prepareRuntime', 'rebindCommand', 'retryRuntime', 'runtimeSetup', 'runtimeStatus', 'saveExport', 'saveResearch', 'shellState', 'teaching', 'version'];
 const SETUP_BRIDGE = ['activate', 'begin', 'cancel', 'discard', 'inspect', 'onChanged', 'pause', 'recheck', 'resume', 'state'];
+// Folder browsing: a native dialog and closing a grant; no path or read crosses the bridge.
+const BROWSE_BRIDGE = ['close', 'openFolder'];
 
 // Loopback and local sockets only; mDNSResponder (DNS) is denied too.
 const NETWORK_PROFILE = '(version 1)(allow default)(deny network*)(allow network-bind (local ip "localhost:*"))(allow network-inbound (local ip "localhost:*"))(allow network-outbound (remote ip "localhost:*"))' +
@@ -149,6 +151,7 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
     bridge: Object.keys(window.archiveDesktop).sort(),
     version: window.archiveDesktop.version,
     setupBridge: Object.keys(window.archiveDesktop.runtimeSetup || {}).sort(),
+    browseBridge: Object.keys(window.archiveDesktop.browse || {}).sort(),
     setupButton: !!document.getElementById('prepare-runtime'),
   }))()`);
   // The bootstrap page is the transient first screen (archive-main.cjs loads it, then starts
@@ -160,6 +163,7 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
   assert.equal(result.version, runtime.version);
   assert.deepEqual(result.bridge, BRIDGE);
   assert.deepEqual(result.setupBridge, SETUP_BRIDGE, 'The processing setup bridge is exactly the typed operations.');
+  assert.deepEqual(result.browseBridge, BROWSE_BRIDGE, 'The folder browsing bridge is exactly Open folder and close.');
   assert.equal(result.setupButton, true);
   if (mode === 'migration') {
     stage('migration');
@@ -284,4 +288,4 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
   return { mode, packaged, hidden: true, sandbox: true, bridge: true, runtime: runtime.state.status, base, network, authenticatedAPI: true, rejectsUnauthenticated: true, rejectsExternalOrigin: true, ...(mode === 'recovery' ? { rendererRecovery: true, durablePreferences: true, authenticatedMediaOpening: true } : {}), ...(journey ? { journey } : {}), migration: migration?.outcome, childPids };
 }
 
-module.exports = { smokeArchiveWindow, MODES, BRIDGE, SETUP_BRIDGE, NETWORK_PROFILE };
+module.exports = { smokeArchiveWindow, MODES, BRIDGE, SETUP_BRIDGE, BROWSE_BRIDGE, NETWORK_PROFILE };

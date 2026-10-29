@@ -9,6 +9,7 @@ import { startContentBroker, ContentAccessUnavailable } from './mediawell-conten
 import { saveResearch } from './mediawell-research.cjs';
 import { startSettingsBroker } from './mediawell-settings-broker.mjs';
 import { openTeaching } from './mediawell-teaching.mjs';
+import { createBrowseAuthority, installBrowseIpc } from './mediawell-browse.mjs';
 
 export async function installMediaWellShell({ electron, mainWindow, runtime, support, hidden, validateMain, teachingAssets = null, beforeProjectSwitch = () => {} }) {
   const { app, BrowserWindow, ipcMain, session, safeStorage } = electron;
@@ -49,9 +50,12 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   // Dialogs, saves and content commands hold the active-project lease; with runtime setup
   // available that lease also excludes a runtime activation.
   const leased = work => runtimeSetup ? runtimeSetup.lease.guard(work) : teaching ? teaching.guard(work) : work();
+  // Folder browsing: native grants from the window's dialog or the CLI's explicit folder,
+  // under the same active-project lease; reads take issued references only.
+  const browse = createBrowseAuthority({ runtime, dialog: electron.dialog, window: mainWindow, leased });
   let contentBroker = null;
   try {
-    contentBroker = await startContentBroker({ support, runtime, teaching, setup: runtimeSetup });
+    contentBroker = await startContentBroker({ support, runtime, teaching, setup: runtimeSetup, browse });
     contentAccess = { available: true };
   } catch (error) {
     // Settings, credential and data guards above remain fatal. Only the optional
@@ -112,6 +116,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     ipcMain.handle(channel, (event, ...args) => { validate(event); return fn(...args); }); handles.push(channel);
   }
   const noArgs = args => { if (args.length) throw new TypeError('This action takes no arguments.'); };
+  handles.push(...installBrowseIpc({ ipcMain, validateMain, authority: browse }));
   handle('mediawell:save-research', validateMain, (id, ...args) => {
     noArgs(args); return leased(() => saveResearch({ runtime, dialog: electron.dialog, window: mainWindow, resultId: id }));
   });

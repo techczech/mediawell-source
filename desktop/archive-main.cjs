@@ -8,7 +8,7 @@ const path = require('node:path');
 const { ArchiveRuntime, runtimeActions } = require('./archive-runtime.cjs');
 const { restoreArchiveRenderer } = require('./archive-renderer.cjs');
 const { mediaTarget, ArchiveMediaWindows } = require('./archive-media.cjs');
-const { bootstrapURL, exactOrigin, validateSender, chooseKind, allowNavigation, requestHeaders, modelLicenceURL } = require('./archive-security.cjs');
+const { bootstrapURL, exactOrigin, validateSender, chooseKind, allowNavigation, requestHeaders, modelLicenceURL, browseControlRoute } = require('./archive-security.cjs');
 const { prepareSupport, SUPPORT_REFUSED } = require('./mediawell-support.cjs');
 
 const smoke = process.argv.includes('--smoke-test');
@@ -183,7 +183,12 @@ async function launch() {
     const shellFiles = ['archive-bootstrap.html', 'archive-bootstrap.js', 'archive-bootstrap.css', 'mediawell-mark.png'].map(file => bootstrapURL(path.join(__dirname, file)));
     // Engine requests pass the runtime's gate: held during a project switch check,
     // counted while running, refused when they belong to an earlier project.
-    if (exactOrigin(details.url, runtime.origin)) { runtime.gate.admit(details, callback); return; }
+    if (exactOrigin(details.url, runtime.origin)) {
+      // Folder grants come only from main (mediawell-browse.mjs), never from a page.
+      if (browseControlRoute(details.url)) { callback({ cancel: true }); return; }
+      runtime.gate.admit(details, callback);
+      return;
+    }
     callback({ cancel: !shellFiles.includes(details.url) && !details.url.startsWith('devtools://') });
   });
   browserSession.webRequest.onCompleted({ urls: ['<all_urls>'] }, details => runtime.gate.finished(details));

@@ -5,6 +5,7 @@ import path from 'node:path';
 import http from 'node:http';
 import { identifier, boundedJson, writeResearchExport, researchMarkdown, checkedDirectory, MAX_BYTES } from './mediawell-research.cjs';
 import { TeachingRefused, TEACHING_CHANGE_MS } from './mediawell-teaching.mjs';
+import { BROWSE_ACTIONS, BROWSE_LIMITS } from './mediawell-browse.mjs';
 
 // Refusals that leave the app usable without headless content access. Fixed text:
 // no paths or system detail reach the shell state, logs or CLI.
@@ -26,7 +27,9 @@ const RESEARCH=['search','ask','summarise-source','summarise-selected','results'
 const DESKTOP=['library','coverage','source','passages','import-analyse','import-preview','import-confirm','import-cancel','process','processing-state','model-download','model-cancel','teaching-state','teaching'];
 // Processing setup: the same typed operations as the window (mediawell-runtime-setup.mjs).
 const SETUP=['runtime-setup'];
-export const CONTENT_ACTIONS=[...RESEARCH,...DESKTOP,...SETUP];
+// Folder browsing (mediawell-browse.mjs): `browse-open` is the CLI's one explicit folder
+// grant; every other browse operation takes issued references only.
+export const CONTENT_ACTIONS=[...RESEARCH,...DESKTOP,...SETUP,...BROWSE_ACTIONS];
 const MEDIA_KINDS=['audio','video','image'], MODES=['text','frame','combined'], PROCESS=['start','pause','resume','reindex'], MODELS=['embedding','transcription','generation'];
 export const IMPORT_EXTENSIONS=['mp4','mov','mkv','webm','m4v','avi','mp3','wav','m4a','flac','ogg','aac','jpg','jpeg','png','webp','gif','bmp','tif','tiff','zip'];
 const CONFIRMATION=/^[a-f0-9]{48}$/;
@@ -65,7 +68,7 @@ async function ownerOnlyFolder(folder) {
   if(stat.uid!==process.getuid()||(stat.mode&0o777)!==0o700)refuse('MediaWell content access folder is not owner-only. Remove it to let MediaWell recreate it.');
   return stat;
 }
-export async function contentDispatch(runtime,support,input,teaching=null,setup=null) {
+export async function contentDispatch(runtime,support,input,teaching=null,setup=null,browse=null) {
   if(!input || typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(k=>!['action','input','id','evidence_id','agent'].includes(k)))throw new Error('Invalid content request.');
   const {action,id,evidence_id}=input;
   if(typeof action!=='string'||!CONTENT_ACTIONS.includes(action))throw new Error('Unknown content operation.');
@@ -76,6 +79,14 @@ export async function contentDispatch(runtime,support,input,teaching=null,setup=
     return setup.respond(input.input);
   }
   if(DESKTOP.includes(action))return desktopDispatch(runtime,input,teaching,setup);
+  if(BROWSE_ACTIONS.includes(action)) {
+    if(id!==undefined||evidence_id!==undefined||!agentName(input.agent))throw new Error('Invalid content request.');
+    const refused=message=>{const error=new Error(message);error.name='BrowseRefused';return error;};
+    // Browse envelopes are smaller than the socket's research/import maximum.
+    if(Buffer.byteLength(JSON.stringify(input))>BROWSE_LIMITS.request)throw refused('The browse request exceeds its size limit.');
+    if(!browse)throw refused('Folder browsing is unavailable.');
+    return leased(setup?.lease??teaching,()=>browse.dispatch({action,input:input.input}));
+  }
   if(!['search','ask','summarise-source','summarise-selected','results'].includes(action)&&!identifier(id))throw new Error('Choose a saved research identifier.');
   if(action==='evidence'&&!identifier(evidence_id))throw new Error('Choose a saved evidence identifier.');
   if(runtime.state.status!=='ready')throw new Error('Start MediaWell and prepare its engine before using content commands.');
@@ -151,7 +162,7 @@ async function desktopDispatch(runtime,request,teaching,setup=null) {
     throw new Error('Unknown content operation.');
   });
 }
-export async function startContentBroker({support,runtime,teaching=null,setup=null}) {
+export async function startContentBroker({support,runtime,teaching=null,setup=null,browse=null}) {
   try { await privateSupport(support); } catch { refuse('MediaWell application support is not a private real folder.'); }
   const folder=contentFolder(support), socketPath=path.join(folder,SOCKET);
   if(Buffer.byteLength(socketPath)>103)refuse('The application support path is too long for private content access.');
@@ -171,12 +182,12 @@ export async function startContentBroker({support,runtime,teaching=null,setup=nu
     let bytes=0,parts=[];
     try {
       for await(const part of req){bytes+=part.length;if(bytes>MAX_REQUEST_BYTES)throw new Error();parts.push(part);}
-      const result=await contentDispatch(runtime,support,JSON.parse(Buffer.concat(parts).toString('utf8')),teaching,setup);
+      const result=await contentDispatch(runtime,support,JSON.parse(Buffer.concat(parts).toString('utf8')),teaching,setup,browse);
       const body=JSON.stringify(result);if(Buffer.byteLength(body)>MAX_BYTES)throw new Error();
       res.end(body);
     } catch(error) {
       // Get started refusals are fixed, path-free text; everything else stays generic.
-      res.writeHead(409);res.end(JSON.stringify({error:error?.name==='TeachingRefused'||error?.name==='RuntimeSetupRefused'||error instanceof TeachingRefused?error.message:'MediaWell could not complete the content command. Check its arguments, saved result, engine and destination; exports require a new filename.'}));
+      res.writeHead(409);res.end(JSON.stringify({error:error?.name==='TeachingRefused'||error?.name==='RuntimeSetupRefused'||error?.name==='BrowseRefused'||error instanceof TeachingRefused?error.message:'MediaWell could not complete the content command. Check its arguments, saved result, engine and destination; exports require a new filename.'}));
     }
   });
   server.requestTimeout=5000;server.headersTimeout=5000;

@@ -39,10 +39,13 @@ async def lifespan(app):
         manager.claim()
         from .research_api import manager as research_manager
         research_manager.recover()
+        from . import browse_api
+        browse_api.start()
     try:
         yield
     finally:
         if DESKTOP:
+            browse_api.close()
             research_manager.close()
             manager.close()
 
@@ -263,6 +266,10 @@ if DESKTOP:
     app.include_router(router)
     from .research_api import router as research_router
     app.include_router(research_router)
+    # Folder browsing: grants need the main-only control capability; reads take references.
+    from .browse_api import control as browse_control, router as browse_router
+    app.include_router(browse_control)
+    app.include_router(browse_router)
 
 web = ROOT / "web/dist"
 if web.exists():

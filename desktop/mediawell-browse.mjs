@@ -1,0 +1,187 @@
+// Native folder-browsing authority (main process only).
+//
+// A folder grant comes from exactly two places: the native folder dialog the window asks
+// for (no path crosses the bridge) and the CLI's explicit `content browse open --path`.
+// Both run the same checks here and reach the engine only through the runtime's enumerated
+// browseControl() request, which carries the per-engine control capability. Every other
+// operation takes issued opaque references, calls one fixed engine route and returns an
+// explicit field projection within fixed size ceilings. There is no path-based reader.
+import fs from 'node:fs/promises';
+import path from 'node:path';
+
+export const BROWSE_ACTIONS = ['browse-open', 'browse-state', 'browse-list', 'browse-inspect', 'browse-preview', 'browse-read', 'browse-text', 'browse-stop', 'browse-resume', 'browse-close'];
+export const BROWSE_LIMITS = Object.freeze({ page: 250, read: 1024 * 1024, preview: 512 * 1024, request: 128 * 1024, response: 4 * 1024 * 1024, pathBytes: 1023 });
+const ID = /^[0-9a-f]{32}$/, REVISION = /^[0-9a-f]{64}$/, CURSOR = /^[0-9a-f]{40}$/;
+const LOCATION_FIELDS = ['locationId', 'engineEpoch', 'name', 'displayPath', 'discovery', 'inventoryComplete', 'foundCount', 'foundBytes', 'skipped', 'limitReached'];
+const ITEM_FIELDS = ['locationId', 'itemId', 'revision', 'name', 'folder', 'kind', 'availability', 'sizeBytes', 'width', 'height', 'duration', 'catalogueId', 'previewState'];
+const PAGE_FIELDS = ['locationId', 'engineEpoch', 'cursor', 'foundCount', 'discovery', 'inventoryComplete'];
+const READ_FIELDS = ['locationId', 'itemId', 'revision', 'mime', 'offset', 'length', 'sizeBytes', 'eof', 'data'];
+const TEXT_FIELDS = ['locationId', 'itemId', 'revision', 'mime', 'text'];
+// Inputs each operation accepts; anything else is refused before the engine is asked.
+const INPUTS = {
+  'browse-open': [['path'], []], 'browse-state': [['location'], []], 'browse-list': [['location'], ['cursor', 'limit']],
+  'browse-inspect': [['location', 'item', 'revision'], []], 'browse-preview': [['location', 'item', 'revision'], []],
+  'browse-text': [['location', 'item', 'revision'], []], 'browse-read': [['location', 'item', 'revision', 'offset', 'length'], []],
+  'browse-stop': [['location'], []], 'browse-resume': [['location'], []], 'browse-close': [['location'], []],
+};
+const ROOT_REFUSED = 'Choose an existing folder without links in its path.';
+
+// A refusal whose fixed text may be shown to the person or CLI (no paths, no detail).
+export class BrowseRefused extends Error {
+  constructor(message) { super(message); this.name = 'BrowseRefused'; }
+}
+
+const pick = (value, fields) => {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new BrowseRefused('MediaWell returned an unexpected browse response.');
+  return Object.fromEntries(fields.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
+};
+
+// The folder named by the CLI or the native dialog: absolute, normalised, at most 1,023
+// bytes, an existing directory that is its own real path with no link anywhere in it.
+export async function checkedBrowseRoot(value) {
+  if (typeof value !== 'string' || !path.isAbsolute(value) || value.includes('\0') || value === '/' || value.endsWith('/') ||
+      Buffer.byteLength(value) > BROWSE_LIMITS.pathBytes || path.normalize(value) !== value) throw new BrowseRefused(ROOT_REFUSED);
+  try {
+    let current = '/';
+    for (const part of value.split('/').slice(1)) {
+      current = path.join(current, part);
+      if ((await fs.lstat(current)).isSymbolicLink()) throw new BrowseRefused(ROOT_REFUSED);
+    }
+    const stat = await fs.stat(value, { bigint: true });
+    if (!stat.isDirectory() || await fs.realpath(value) !== value) throw new BrowseRefused(ROOT_REFUSED);
+    return { path: value, device: String(stat.dev), inode: String(stat.ino) };
+  } catch (error) {
+    throw error instanceof BrowseRefused ? error : new BrowseRefused(ROOT_REFUSED);
+  }
+}
+
+// Reads at most `limit` bytes of a response body; a larger body is refused, not truncated.
+async function bounded(response, limit) {
+  const reader = response.body?.getReader();
+  const chunks = [];
+  let size = 0;
+  if (reader) {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > limit) throw new BrowseRefused('The browse response exceeds its size limit.');
+        chunks.push(value);
+      }
+    } finally { await reader.cancel().catch(() => {}); }
+  }
+  return Buffer.concat(chunks);
+}
+
+async function engineJson(response) {
+  const body = await bounded(response, BROWSE_LIMITS.response);
+  let value;
+  try { value = JSON.parse(body.toString('utf8')); } catch { throw new BrowseRefused('MediaWell returned an unexpected browse response.'); }
+  if (!response.ok) {
+    // Engine browse refusals are fixed, path-free text; anything else stays generic.
+    const detail = typeof value?.detail === 'string' && value.detail.length <= 300 ? value.detail : 'MediaWell could not complete the browse operation.';
+    throw new BrowseRefused(detail);
+  }
+  return value;
+}
+
+function checkedInput(action, input) {
+  const spec = INPUTS[action];
+  if (!spec) throw new BrowseRefused('Unknown browse operation.');
+  const [required, optional] = spec;
+  if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !required.includes(key) && !optional.includes(key)) ||
+      required.some(key => input[key] === undefined)) throw new BrowseRefused('Invalid browse request.');
+  const { location, item, revision, cursor, limit, offset, length } = input;
+  if (location !== undefined && (typeof location !== 'string' || !ID.test(location))) throw new BrowseRefused('Use a folder identifier issued by MediaWell.');
+  if (item !== undefined && (typeof item !== 'string' || !ID.test(item))) throw new BrowseRefused('Use an item identifier issued by MediaWell.');
+  if (revision !== undefined && (typeof revision !== 'string' || !REVISION.test(revision))) throw new BrowseRefused('Use the item revision issued by MediaWell.');
+  if (cursor !== undefined && (typeof cursor !== 'string' || !CURSOR.test(cursor))) throw new BrowseRefused('Use a list position issued by MediaWell.');
+  if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > BROWSE_LIMITS.page)) throw new BrowseRefused('Ask for between 1 and 250 items.');
+  if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) throw new BrowseRefused('Ask for a byte range within the file.');
+  if (length !== undefined && (!Number.isInteger(length) || length < 1 || length > BROWSE_LIMITS.read)) throw new BrowseRefused('Ask for at most 1 MiB at a time.');
+  return input;
+}
+
+export function createBrowseAuthority({ runtime, dialog = null, window = null, leased = work => work() }) {
+  const ready = () => { if (runtime.state?.status !== 'ready') throw new BrowseRefused('Start MediaWell and prepare its engine before browsing a folder.'); };
+
+  async function grant(value) {
+    const root = await checkedBrowseRoot(value);
+    ready();
+    return pick(await engineJson(await runtime.browseControl('grant', root)), LOCATION_FIELDS);
+  }
+
+  async function read(action, input) {
+    const item = input.item && `/api/browse/items/${input.location}/${input.item}`;
+    const query = values => new URLSearchParams(values).toString();
+    switch (action) {
+      case 'browse-state': return pick(await engineJson(await runtime.request(`/api/browse/locations/${input.location}`)), LOCATION_FIELDS);
+      case 'browse-list': {
+        const params = { ...(input.cursor ? { cursor: input.cursor } : {}), limit: String(input.limit ?? 100) };
+        const page = await engineJson(await runtime.request(`/api/browse/locations/${input.location}/items?${query(params)}`));
+        if (!Array.isArray(page?.items) || page.items.length > BROWSE_LIMITS.page) throw new BrowseRefused('MediaWell returned an unexpected browse response.');
+        return { ...pick(page, PAGE_FIELDS), items: page.items.map(row => pick(row, ITEM_FIELDS)) };
+      }
+      case 'browse-inspect': return pick(await engineJson(await runtime.request(`${item}?${query({ revision: input.revision })}`)), ITEM_FIELDS);
+      case 'browse-preview': {
+        const response = await runtime.request(`${item}/preview?${query({ revision: input.revision })}`);
+        if (!response.ok) await engineJson(response);
+        const type = response.headers.get('content-type');
+        const data = await bounded(response, BROWSE_LIMITS.preview);
+        if (type !== 'image/jpeg' || data.length < 2 || data[0] !== 0xff || data[1] !== 0xd8) throw new BrowseRefused('MediaWell returned an unexpected preview.');
+        return { locationId: input.location, itemId: input.item, revision: input.revision, mime: 'image/jpeg', bytes: data.length, data: data.toString('base64') };
+      }
+      case 'browse-read': {
+        const chunk = pick(await engineJson(await runtime.request(`${item}/read?${query({ revision: input.revision, offset: String(input.offset), length: String(input.length) })}`)), READ_FIELDS);
+        if (typeof chunk.data !== 'string' || Buffer.from(chunk.data, 'base64').length > BROWSE_LIMITS.read) throw new BrowseRefused('MediaWell returned an unexpected browse response.');
+        return chunk;
+      }
+      case 'browse-text': return pick(await engineJson(await runtime.request(`${item}/text?${query({ revision: input.revision })}`)), TEXT_FIELDS);
+      case 'browse-stop': case 'browse-resume':
+        return pick(await engineJson(await runtime.request(`/api/browse/locations/${input.location}/${action.slice(7)}`, { method: 'POST', body: {} })), LOCATION_FIELDS);
+    }
+    throw new BrowseRefused('Unknown browse operation.');
+  }
+
+  return {
+    // The window's Open folder: a native dialog under the active-project lease.
+    openFolder: () => leased(async () => {
+      ready();
+      if (!dialog) throw new BrowseRefused('Folder browsing is unavailable.');
+      const choice = await dialog.showOpenDialog(window, { title: 'Open folder', buttonLabel: 'Open', properties: ['openDirectory', 'dontAddToRecent'] });
+      if (choice.canceled || !choice.filePaths?.length) return { opened: false };
+      if (choice.filePaths.length !== 1) throw new BrowseRefused(ROOT_REFUSED);
+      return { opened: true, location: await grant(choice.filePaths[0]) };
+    }),
+    close: locationId => leased(async () => {
+      if (typeof locationId !== 'string' || !ID.test(locationId)) throw new BrowseRefused('Use a folder identifier issued by MediaWell.');
+      ready();
+      return pick(await engineJson(await runtime.browseControl('revoke', { locationId })), ['locationId', 'revoked']);
+    }),
+    // Headless operations; the content broker already holds the active-project lease.
+    async dispatch({ action, input }) {
+      const value = checkedInput(action, input);
+      if (action === 'browse-open') return grant(value.path);
+      ready();
+      if (action === 'browse-close') return pick(await engineJson(await runtime.browseControl('revoke', { locationId: value.location })), ['locationId', 'revoked']);
+      return read(action, value);
+    },
+  };
+}
+
+// The window's two browse channels. Each call is validated as coming from the trusted
+// main frame before anything else happens; Open folder takes no argument at all.
+export function installBrowseIpc({ ipcMain, validateMain, authority }) {
+  ipcMain.handle('mediawell:browse-open', (event, ...args) => {
+    validateMain(event);
+    if (args.length) throw new TypeError('This action takes no arguments.');
+    return authority.openFolder();
+  });
+  ipcMain.handle('mediawell:browse-close', (event, ...args) => {
+    validateMain(event);
+    if (args.length !== 1) throw new TypeError('Close one browsed folder.');
+    return authority.close(args[0]);
+  });
+  return ['mediawell:browse-open', 'mediawell:browse-close'];
+}

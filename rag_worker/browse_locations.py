@@ -1,0 +1,391 @@
+"""Engine-lifetime folder grants, opaque item references and incremental discovery.
+
+A grant binds one real folder (no link anywhere in its path) to this engine instance. It
+lives in memory only: an engine restart, project switch or runtime switch revokes it.
+Discovery is metadata only: it opens directories and reads their entries' no-follow stat.
+It never opens, hashes, decodes or probes a file, writes nothing and touches no catalogue.
+Item identities are random, issued once per discovered file, and never derived from a
+name, index or path; a cursor is bound to its location and this engine.
+"""
+from collections import deque
+import json
+import hmac
+import os
+import re
+import secrets
+import stat
+import threading
+import time
+
+from .source_handles import RootBinding, SourceRefused, absolute_parts, valid_name
+
+ID = re.compile(r'^[0-9a-f]{32}$')
+REVISION = re.compile(r'^[0-9a-f]{64}$')
+CURSOR = re.compile(r'^[0-9a-f]{40}$')
+PAGE_DEFAULT, PAGE_MAX = 100, 250
+# Serialised page budget, below the 4 MiB browse response ceiling.
+PAGE_BYTES = 3 * 1024 * 1024
+MAX_LOCATIONS = 8
+MAX_ITEMS = 100_000
+MAX_DEPTH = 64
+DISCOVERY_WORKERS = 2
+
+IMAGE = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff'}
+AUDIO = {'.mp3', '.wav', '.m4a', '.flac', '.ogg', '.aac'}
+VIDEO = {'.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi'}
+TEXT = {'.txt', '.md', '.vtt', '.srt'}
+# Listed so a person can see them; no document reader exists yet.
+DOCUMENT = {'.pdf', '.doc', '.docx', '.ppt', '.pptx', '.key', '.pages', '.odt', '.odp', '.rtf', '.epub'}
+
+
+def kind_of(name):
+    suffix = os.path.splitext(name)[1].lower()
+    for kind, suffixes in (('image', IMAGE), ('audio', AUDIO), ('video', VIDEO), ('text', TEXT), ('document', DOCUMENT)):
+        if suffix in suffixes:
+            return kind
+    return 'unsupported'
+
+
+class BrowseError(Exception):
+    """A fixed, path-free refusal with its HTTP status."""
+
+    def __init__(self, status, detail):
+        super().__init__(detail)
+        self.status, self.detail = status, detail
+
+
+UNKNOWN = (404, 'This folder or item is not open in MediaWell. Open the folder again.')
+REFUSALS = {
+    'missing': (404, 'The source is no longer available. Check the folder, then open it again.'),
+    'changed': (409, 'The source changed since it was listed. Open the folder again to refresh it.'),
+    'unreadable': (409, 'The source cannot be read safely. Links and special files are not opened.'),
+    'unavailable': (409, 'The folder is unavailable or was replaced. Open it again.'),
+    'too-large': (413, 'The source exceeds the size MediaWell reads for this view.'),
+    'unsupported': (415, 'This file kind is not supported for this view.'),
+    'cancelled': (409, 'The operation was cancelled.'),
+}
+
+
+def refusal(reason):
+    return BrowseError(*REFUSALS.get(reason, REFUSALS['unreadable']))
+
+
+class _Item:
+    __slots__ = ('id', 'names', 'ancestors', 'name', 'folder', 'kind', 'size', 'revision', 'width', 'height', 'preview')
+
+    def __init__(self, names, ancestors, size, revision):
+        self.id = secrets.token_hex(16)
+        self.names, self.ancestors = names, ancestors
+        self.name, self.folder = names[-1], '/'.join(names[:-1])
+        self.kind, self.size, self.revision = kind_of(names[-1]), size, revision
+        self.width = self.height = None
+        self.preview = 'not-prepared' if self.kind == 'image' else 'unsupported'
+
+
+class _Location:
+    def __init__(self, registry, root):
+        self.id = secrets.token_hex(16)
+        self.registry, self.root = registry, root
+        self.lock = threading.Lock()
+        self.items, self.order, self.known = {}, [], set()
+        # Directories still to list: names below the root, their recorded identities, depth.
+        self.frontier = deque([((), (), 0)])
+        self.discovery, self.limited, self.revoked = 'running', False, False
+        self.found_bytes = self.skipped = 0
+        self.cancel = threading.Event()
+        self.worker = None
+
+
+def _display(parts):
+    path = '/' + '/'.join(parts)
+    home = os.environ.get('HOME', '')
+    if home and absolute_parts(home) and (path == home or path.startswith(home + '/')):
+        return '~' + path[len(home):]
+    return path
+
+
+class LocationRegistry:
+    def __init__(self, *, import_root=None, max_locations=MAX_LOCATIONS, max_items=MAX_ITEMS, max_depth=MAX_DEPTH):
+        self.epoch = secrets.token_hex(16)
+        self._key = secrets.token_bytes(32)
+        self._import_root = import_root
+        self._max_locations, self._max_items, self._max_depth = max_locations, max_items, max_depth
+        self._locations = {}
+        self._lock = threading.Lock()
+        self._closed = False
+        self._slots = threading.BoundedSemaphore(DISCOVERY_WORKERS)
+
+    # Grants (main-process control group only) ------------------------------------------
+    def grant(self, path, device, inode):
+        parts = absolute_parts(path)
+        try:
+            device, inode = int(device), int(inode)
+        except (TypeError, ValueError):
+            parts = None
+        if parts is None:
+            raise BrowseError(409, 'Choose an existing folder without links in its path.')
+        if self._import_root is not None:
+            owned = absolute_parts(self._import_root)
+            if owned is None or tuple(parts[:len(owned)]) != tuple(owned):
+                raise BrowseError(409, 'The teaching example opens only its own example folder. Remove the example to browse your media.')
+        with self._lock:
+            if self._closed:
+                raise BrowseError(503, 'MediaWell is closing.')
+            if len(self._locations) >= self._max_locations:
+                raise BrowseError(409, 'Close a browsed folder before opening another.')
+        try:
+            root = RootBinding(path, self._key, device, inode)
+        except SourceRefused:
+            raise BrowseError(409, 'Choose an existing folder without links in its path.') from None
+        location = _Location(self, root)
+        with self._lock:
+            if self._closed or len(self._locations) >= self._max_locations:
+                root.close()
+                raise BrowseError(503 if self._closed else 409, 'MediaWell is closing.' if self._closed else 'Close a browsed folder before opening another.')
+            self._locations[location.id] = location
+            self._start(location)
+        return self.state(location.id)
+
+    def revoke(self, location_id):
+        with self._lock:
+            location = self._locations.pop(location_id, None) if isinstance(location_id, str) else None
+        if location is None:
+            raise BrowseError(*UNKNOWN)
+        self._retire(location)
+        return {'locationId': location.id, 'revoked': True}
+
+    def _retire(self, location):
+        with location.lock:
+            location.revoked = True
+            location.cancel.set()
+        location.root.close()
+
+    def close(self, timeout=1.0):
+        """Revokes every grant. Never waits beyond `timeout` for a blocked filesystem call."""
+        with self._lock:
+            self._closed = True
+            locations = list(self._locations.values())
+            self._locations.clear()
+        for location in locations:
+            self._retire(location)
+        deadline = time.monotonic() + timeout
+        for location in locations:
+            worker = location.worker
+            if worker is not None:
+                worker.join(max(0.0, deadline - time.monotonic()))
+
+    # Lookup ------------------------------------------------------------------------------
+    def _location(self, location_id):
+        if not isinstance(location_id, str) or not ID.match(location_id):
+            raise BrowseError(*UNKNOWN)
+        with self._lock:
+            location = self._locations.get(location_id)
+        if location is None:
+            raise BrowseError(*UNKNOWN)
+        return location
+
+    def resolve(self, location_id, item_id, revision):
+        location = self._location(location_id)
+        if not isinstance(item_id, str) or not ID.match(item_id):
+            raise BrowseError(*UNKNOWN)
+        with location.lock:
+            item = location.items.get(item_id)
+        if item is None:
+            raise BrowseError(*UNKNOWN)
+        if not isinstance(revision, str) or not REVISION.match(revision) or not hmac.compare_digest(revision, item.revision):
+            raise refusal('changed')
+        return location, item
+
+    def open_source(self, location_id, item_id, revision):
+        """The checked source handle for an issued reference; the shared adapter for consumers."""
+        location, item = self.resolve(location_id, item_id, revision)
+        try:
+            return location.root.open_item(item.names, item.revision, item.ancestors)
+        except SourceRefused as error:
+            raise refusal(error.reason) from None
+
+    # Discovery state ---------------------------------------------------------------------
+    def state(self, location_id):
+        location = self._location(location_id)
+        with location.lock:
+            return {'locationId': location.id, 'engineEpoch': self.epoch, 'name': location.root.name,
+                    'displayPath': _display(location.root.parts), 'discovery': location.discovery,
+                    'inventoryComplete': location.discovery == 'complete', 'foundCount': len(location.order),
+                    'foundBytes': location.found_bytes, 'skipped': location.skipped, 'limitReached': location.limited}
+
+    def page(self, location_id, cursor=None, limit=PAGE_DEFAULT):
+        location = self._location(location_id)
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= PAGE_MAX:
+            raise BrowseError(422, 'Ask for between 1 and 250 items.')
+        start = 0
+        if cursor is not None:
+            if not isinstance(cursor, str) or not CURSOR.match(cursor):
+                raise BrowseError(422, 'This list position is not valid for this folder. Start again.')
+            start = int(cursor[:8], 16)
+            if not hmac.compare_digest(cursor, self._cursor(location, start)):
+                raise BrowseError(422, 'This list position is not valid for this folder. Start again.')
+        with location.lock:
+            if start > len(location.order):
+                raise BrowseError(422, 'This list position is not valid for this folder. Start again.')
+            # Fewer items than asked when their serialised size reaches the page budget
+            # (deep, long or heavily escaped names); the cursor continues after the last one.
+            items, used = [], 0
+            for item_id in location.order[start:start + limit]:
+                row = self.public(location, location.items[item_id])
+                size = len(json.dumps(row, ensure_ascii=False, separators=(',', ':')).encode())
+                if items and used + size > PAGE_BYTES:
+                    break
+                items.append(row)
+                used += size
+            end, total, finished = start + len(items), len(location.order), location.discovery == 'complete'
+            state = location.discovery
+        return {'locationId': location.id, 'engineEpoch': self.epoch, 'items': items,
+                'cursor': None if finished and end >= total else self._cursor(location, end),
+                'foundCount': total, 'discovery': state, 'inventoryComplete': finished}
+
+    def cache_key(self, item, representation):
+        """Derived-file key: the item's observed revision plus representation parameters."""
+        return hmac.new(self._key, f'representation:{item.revision}:{representation}'.encode(), 'sha256').hexdigest()
+
+    def _cursor(self, location, sequence):
+        mac = hmac.new(self._key, f'cursor:{location.id}:{sequence}'.encode(), 'sha256').hexdigest()[:32]
+        return f'{sequence:08x}{mac}'
+
+    def public(self, location, item, availability='available'):
+        return {'locationId': location.id, 'itemId': item.id, 'revision': item.revision, 'name': item.name,
+                'folder': item.folder, 'kind': item.kind, 'availability': availability, 'sizeBytes': item.size,
+                'width': item.width, 'height': item.height, 'duration': None, 'catalogueId': None,
+                'previewState': item.preview}
+
+    def stop(self, location_id):
+        location = self._location(location_id)
+        with location.lock:
+            if location.discovery == 'running':
+                location.discovery = 'stopping'
+                location.cancel.set()
+        return self.state(location_id)
+
+    def resume(self, location_id):
+        location = self._location(location_id)
+        with self._lock:
+            if self._closed:
+                raise BrowseError(503, 'MediaWell is closing.')
+            with location.lock:
+                ready = location.discovery in ('stopped', 'failed') and not location.limited and not location.revoked
+            if ready:
+                self._start(location)
+        return self.state(location_id)
+
+    # Discovery worker --------------------------------------------------------------------
+    def _start(self, location):
+        """Called with the registry lock held, so no worker starts after close()."""
+        with location.lock:
+            location.cancel = threading.Event()
+            location.discovery = 'running'
+            cancel = location.cancel
+        worker = threading.Thread(target=self._discover, args=(location, cancel), name='mediawell-browse-discovery', daemon=True)
+        location.worker = worker
+        worker.start()
+
+    def _discover(self, location, cancel):
+        outcome = 'failed'
+        acquired = False
+        try:
+            while not cancel.is_set():
+                if self._slots.acquire(timeout=0.1):
+                    acquired = True
+                    break
+            if acquired:
+                outcome = self._walk(location, cancel)
+            else:
+                outcome = 'stopped'
+        except Exception:
+            outcome = 'failed'
+        finally:
+            if acquired:
+                self._slots.release()
+            with location.lock:
+                if not location.revoked:
+                    location.discovery = outcome
+
+    def _walk(self, location, cancel):
+        while True:
+            if cancel.is_set():
+                return 'stopped'
+            with location.lock:
+                if not location.frontier:
+                    return 'complete'
+                names, identities, depth = location.frontier.popleft()
+            try:
+                directory = location.root.open_directory(names, identities)
+            except SourceRefused as error:
+                if not names or error.reason == 'unavailable':
+                    with location.lock:
+                        location.frontier.appendleft((names, identities, depth))
+                    return 'failed'
+                with location.lock:
+                    location.skipped += 1
+                continue
+            finished = False
+            try:
+                with os.scandir(directory) as entries:
+                    for entry in entries:
+                        if cancel.is_set():
+                            break
+                        if not self._entry(location, entry, names, identities, depth):
+                            break
+                    else:
+                        finished = True
+            except OSError:
+                finished = True
+                with location.lock:
+                    location.skipped += 1
+            finally:
+                os.close(directory)
+            if not finished:
+                # Listed again on resume; already discovered children are skipped by name.
+                with location.lock:
+                    location.frontier.appendleft((names, identities, depth))
+                    if location.limited:
+                        return 'stopped'
+                return 'stopped'
+
+    def _entry(self, location, entry, names, identities, depth):
+        """Records one directory entry; False once the item limit is reached."""
+        name = entry.name
+        if name.startswith('.'):
+            return True
+        child = names + (name,)
+        with location.lock:
+            if child in location.known:
+                return True
+        if not valid_name(name):
+            with location.lock:
+                location.skipped += 1
+            return True
+        try:
+            info = entry.stat(follow_symlinks=False)
+        except OSError:
+            with location.lock:
+                location.skipped += 1
+            return True
+        with location.lock:
+            if stat.S_ISDIR(info.st_mode):
+                location.known.add(child)
+                if depth + 1 > self._max_depth:
+                    location.skipped += 1
+                else:
+                    location.frontier.append((child, identities + ((info.st_dev, info.st_ino),), depth + 1))
+                return True
+            if not stat.S_ISREG(info.st_mode):
+                location.skipped += 1
+                return True
+            if len(location.order) >= self._max_items:
+                location.limited = True
+                return False
+            item = _Item(child, identities, info.st_size, location.root.revision(info))
+            location.known.add(child)
+            location.items[item.id] = item
+            location.order.append(item.id)
+            location.found_bytes += info.st_size
+        return True

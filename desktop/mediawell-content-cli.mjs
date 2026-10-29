@@ -74,9 +74,45 @@ function parseRuntimeSetup(rest) {
   if (['pause', 'resume', 'cancel', 'discard', 'activate'].includes(operation)) { only(1, []); return { ...request, input: { operation, job: positional[0] } }; }
   throw new Error('Unknown runtime setup operation.');
 }
+// mediawell content browse open --path DIR | state|stop|resume|close LOCATION |
+// list LOCATION [--cursor C] [--limit N] | inspect|preview|text LOCATION ITEM --revision R |
+// read LOCATION ITEM --revision R --offset N --length N
+const BROWSE = {
+  open: { flags: ['--path'], positional: 0 }, state: { flags: [], positional: 1 }, list: { flags: ['--cursor', '--limit'], positional: 1 },
+  inspect: { flags: ['--revision'], positional: 2 }, preview: { flags: ['--revision'], positional: 2 }, text: { flags: ['--revision'], positional: 2 },
+  read: { flags: ['--revision', '--offset', '--length'], positional: 2 }, stop: { flags: [], positional: 1 }, resume: { flags: [], positional: 1 }, close: { flags: [], positional: 1 },
+};
+const REQUIRED = { open: ['--path'], inspect: ['--revision'], preview: ['--revision'], text: ['--revision'], read: ['--revision', '--offset', '--length'] };
+function parseBrowse(rest) {
+  const [verb, ...more] = rest, spec = Object.hasOwn(BROWSE, verb) ? BROWSE[verb] : null, values = {}, positional = [];
+  if (!spec) throw new Error('Unknown browse operation.');
+  let agent;
+  for (let i = 0; i < more.length; i++) {
+    const arg = more[i];
+    if (arg === '--json') continue;
+    if (!arg.startsWith('--')) { positional.push(arg); continue; }
+    if ((arg !== '--agent' && !spec.flags.includes(arg)) || i + 1 === more.length || more[i + 1].startsWith('--')) throw new Error('Invalid browse option.');
+    const value = more[++i];
+    if (arg === '--agent') { if (agent !== undefined) throw new Error('Invalid browse option.'); agent = value; }
+    else { if (Object.hasOwn(values, arg)) throw new Error('Invalid browse option.'); values[arg] = value; }
+  }
+  if (positional.length !== spec.positional || (REQUIRED[verb] || []).some(flag => values[flag] === undefined)) throw new Error('Unexpected browse argument.');
+  const integer = value => { if (!/^(0|[1-9][0-9]{0,15})$/.test(value)) throw new Error('Use a whole number.'); return Number(value); };
+  const input = {};
+  if (verb === 'open') input.path = values['--path'];
+  else input.location = positional[0];
+  if (positional.length === 2) input.item = positional[1];
+  if (values['--revision'] !== undefined) input.revision = values['--revision'];
+  if (values['--cursor'] !== undefined) input.cursor = values['--cursor'];
+  if (values['--limit'] !== undefined) input.limit = integer(values['--limit']);
+  if (values['--offset'] !== undefined) input.offset = integer(values['--offset']);
+  if (values['--length'] !== undefined) input.length = integer(values['--length']);
+  return { action: `browse-${verb}`, agent: agent ?? 'cli', input };
+}
 export function parseContentArgs(args) {
   const [action,...rest]=args, input={agent:'cli',source_ids:[]}, positional=[];
   if(action==='runtime-setup')return parseRuntimeSetup(rest);
+  if(action==='browse')return parseBrowse(rest);
   if(Object.hasOwn(DESKTOP,action))return parseDesktop(action,rest);
   const options={'--query':'question','--instructions':'instructions','--source':'source_ids','--agent':'agent','--mode':'mode','--media-kind':'media_kind','--limit':'limit','--dimensions':'dimensions'};
   const seen=new Set();

@@ -30,6 +30,7 @@ test('the smoke bridge expectations are exactly what the preload exposes', () =>
   const api = exposed();
   assert.deepEqual(Object.keys(api).sort(), smoke.BRIDGE, 'a bridge name was added or removed without the hidden check');
   assert.deepEqual(Object.keys(api.runtimeSetup).sort(), smoke.SETUP_BRIDGE);
+  assert.deepEqual(Object.keys(api.browse).sort(), smoke.BROWSE_BRIDGE);
   assert.ok(smoke.BRIDGE.includes('runtimeSetup'), 'the earlier exact list omitted the processing setup bridge');
 });
 

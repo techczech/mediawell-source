@@ -31,6 +31,12 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
     activate: job => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'activate', job }),
     onChanged: listener => { const receive = (_event, state) => listener(state); ipcRenderer.on('mediawell:runtime-setup-changed', receive); return () => ipcRenderer.removeListener('mediawell:runtime-setup-changed', receive); },
   }),
+  // Folder browsing. Open folder shows the native dialog in the main process: no path,
+  // root or engine credential crosses this bridge, in either direction.
+  browse: Object.freeze({
+    openFolder: () => ipcRenderer.invoke('mediawell:browse-open'),
+    close: locationId => ipcRenderer.invoke('mediawell:browse-close', locationId),
+  }),
   // Get started lifecycle. Requests carry only an action and chapter; results are the
   // committed state. No paths, URLs or media cross this bridge.
   teaching: Object.freeze({

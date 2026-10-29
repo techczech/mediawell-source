@@ -1,0 +1,774 @@
+"""Trusted browse access: root grants, opaque references and the checked source reader.
+
+Synthetic folders only, created under the repository's owned .build/bt folder. Every
+reader test instruments the descriptor seam (opens and reads) against an outside
+sentinel's inode: unchanged sentinel bytes prove no write, not that nothing read it.
+"""
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRATCH = ROOT / '.build' / 'bt'
+BUNDLED_FFPROBE = ROOT / 'desktop' / 'resources' / 'runtime' / 'bin' / 'ffprobe'
+HEX32 = re.compile(r'^[0-9a-f]{32}$')
+HEX64 = re.compile(r'^[0-9a-f]{64}$')
+SENTINEL = b'OUTSIDE-SENTINEL-' + b'x' * 64
+
+
+def scratch():
+    SCRATCH.mkdir(parents=True, exist_ok=True, mode=0o700)
+    return Path(tempfile.mkdtemp(prefix='b', dir=SCRATCH)).resolve()
+
+
+def png(path, size=(8, 6), colour='red', mode='RGB'):
+    from PIL import Image
+    Image.new(mode, size, colour).save(path)
+
+
+def identity(path):
+    st = os.stat(path, follow_symlinks=False)
+    return (st.st_dev, st.st_ino)
+
+
+class Spy:
+    """Records the inode of every descriptor the checked reader opens or reads."""
+
+    def __init__(self):
+        from rag_worker import source_handles
+        self.module = source_handles
+        self.opened, self.read = [], []
+        self.real_open, self.real_pread = source_handles._openat, source_handles._pread
+
+    def _open(self, name, flags, dir_fd):
+        fd = self.real_open(name, flags, dir_fd)
+        st = os.fstat(fd)
+        self.opened.append((st.st_dev, st.st_ino))
+        return fd
+
+    def _pread(self, fd, size, offset):
+        st = os.fstat(fd)
+        self.read.append((st.st_dev, st.st_ino))
+        return self.real_pread(fd, size, offset)
+
+    def __enter__(self):
+        self.patches = [patch.object(self.module, '_openat', self._open), patch.object(self.module, '_pread', self._pread)]
+        for item in self.patches:
+            item.start()
+        return self
+
+    def __exit__(self, *exc):
+        for item in self.patches:
+            item.stop()
+
+    def touched(self, ident):
+        return ident in self.opened or ident in self.read
+
+
+class BrowseFixture(unittest.TestCase):
+    def setUp(self):
+        self.base = scratch()
+        self.addCleanup(shutil.rmtree, self.base, ignore_errors=True)
+        self.outside = self.base / 'outside'
+        self.outside.mkdir()
+        self.sentinel = self.outside / 'photo.png'
+        self.sentinel.write_bytes(SENTINEL)
+        self.sentinel_id = identity(self.sentinel)
+        self.outside_id = identity(self.outside)
+        self.root = self.base / 'granted'
+        (self.root / 'album').mkdir(parents=True)
+        png(self.root / 'top.png')
+        png(self.root / 'album' / 'photo.png', colour='blue')
+        (self.root / 'notes.txt').write_text('Plain notes about the album.\n', encoding='utf-8')
+        (self.root / 'clip.mp4').write_bytes(b'\x00' * 2048)
+        (self.root / 'page.html').write_text('<script>alert(1)</script>')
+        self.cache = self.base / 'data' / 'browse-cache'
+        from rag_worker.browse_locations import LocationRegistry
+        from rag_worker.browse_sources import BrowseSources
+        self.registry = LocationRegistry()
+        self.addCleanup(self.registry.close)
+        self.sources = BrowseSources(self.registry, self.cache)
+
+    def grant(self, root=None):
+        root = root or self.root
+        st = os.stat(root)
+        return self.registry.grant(str(root), str(st.st_dev), str(st.st_ino))
+
+    def complete(self, location_id, timeout=10):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            state = self.registry.state(location_id)
+            if state['discovery'] in ('complete', 'failed', 'stopped'):
+                return state
+            time.sleep(0.01)
+        self.fail('Discovery did not settle')
+
+    def items(self, location_id):
+        found, cursor = [], None
+        while True:
+            page = self.registry.page(location_id, cursor, 250)
+            found += page['items']
+            cursor = page['cursor']
+            if cursor is None or not page['items']:
+                return found
+
+    def by_name(self, location_id):
+        return {item['name']: item for item in self.items(location_id)}
+
+    def assert_sentinel_safe(self, spy):
+        self.assertFalse(spy.touched(self.sentinel_id), 'checked reader opened or read the outside sentinel')
+        self.assertNotIn(self.outside_id, spy.opened, 'checked reader opened the outside folder')
+        self.assertEqual(self.sentinel.read_bytes(), SENTINEL)
+
+
+class GrantTests(BrowseFixture):
+    def test_grant_binds_real_root_identity_and_refuses_links(self):
+        from rag_worker.browse_locations import BrowseError
+        state = self.grant()
+        self.assertRegex(state['locationId'], HEX32)
+        self.assertRegex(state['engineEpoch'], HEX32)
+        self.assertEqual(state['name'], 'granted')
+        self.assertNotIn(str(self.base), json.dumps(state).replace(state.get('displayPath', ''), ''))
+        link = self.base / 'link-root'
+        link.symlink_to(self.root)
+        st = os.stat(self.root)
+        for value in (str(link), str(self.root) + '/', str(self.root) + '/../granted', 'relative/path', str(self.root / 'top.png'), '/'):
+            with self.assertRaises(BrowseError, msg=value):
+                self.registry.grant(value, str(st.st_dev), str(st.st_ino))
+        # A symbolic link anywhere in the chain is refused, not only at the leaf.
+        linked_parent = self.base / 'parent-link'
+        linked_parent.symlink_to(self.base)
+        with self.assertRaises(BrowseError):
+            self.registry.grant(str(linked_parent / 'granted'), str(st.st_dev), str(st.st_ino))
+        # Identity observed by main must match the folder the engine opens.
+        with self.assertRaises(BrowseError):
+            self.registry.grant(str(self.root), str(st.st_dev), str(st.st_ino + 1))
+
+    def test_teaching_registry_confines_grants_to_seed_root(self):
+        from rag_worker.browse_locations import BrowseError, LocationRegistry
+        registry = LocationRegistry(import_root=str(self.root / 'album'))
+        self.addCleanup(registry.close)
+        album = os.stat(self.root / 'album')
+        self.assertRegex(registry.grant(str(self.root / 'album'), str(album.st_dev), str(album.st_ino))['locationId'], HEX32)
+        for other in (self.root, self.outside):
+            st = os.stat(other)
+            with self.assertRaises(BrowseError):
+                registry.grant(str(other), str(st.st_dev), str(st.st_ino))
+
+
+class DiscoveryTests(BrowseFixture):
+    def test_discovery_is_metadata_only_and_skips_links_and_special_files(self):
+        (self.root / 'leaf-link.png').symlink_to(self.sentinel)
+        (self.root / 'dir-link').symlink_to(self.outside)
+        os.mkfifo(self.root / 'pipe.png')
+        (self.root / '.DS_Store').write_bytes(b'hidden')
+        blocked = AssertionError('discovery must not hash, decode, probe or write the catalogue')
+        with Spy() as spy, patch('hashlib.sha256', side_effect=blocked), patch('hashlib.file_digest', side_effect=blocked), \
+                patch('PIL.Image.open', side_effect=blocked), patch('subprocess.Popen', side_effect=blocked), \
+                patch('sqlite3.connect', side_effect=blocked):
+            state = self.grant()
+            final = self.complete(state['locationId'])
+        self.assertEqual(final['discovery'], 'complete')
+        self.assertTrue(final['inventoryComplete'])
+        items = self.by_name(state['locationId'])
+        self.assertEqual(set(items), {'top.png', 'photo.png', 'notes.txt', 'clip.mp4', 'page.html'})
+        self.assertEqual(final['foundCount'], 5)
+        self.assertGreaterEqual(final['skipped'], 3)
+        kinds = {name: item['kind'] for name, item in items.items()}
+        self.assertEqual(kinds, {'top.png': 'image', 'photo.png': 'image', 'notes.txt': 'text', 'clip.mp4': 'video', 'page.html': 'unsupported'})
+        self.assertEqual(items['photo.png']['folder'], 'album')
+        for item in items.values():
+            self.assertRegex(item['itemId'], HEX32)
+            self.assertRegex(item['revision'], HEX64)
+            self.assertIsNone(item['width'])
+            self.assertIsNone(item['duration'])
+            self.assertIsNone(item['catalogueId'])
+            self.assertEqual(item['availability'], 'available')
+            self.assertNotIn(str(self.base), json.dumps(item))
+        self.assertEqual(len({item['itemId'] for item in items.values()}), 5)
+        # Discovery opens directories only: no regular file was opened or read.
+        self.assertFalse(spy.read)
+        self.assert_sentinel_safe(spy)
+        self.assertFalse(self.cache.exists())
+
+    def test_pages_are_bounded_and_cursors_belong_to_their_location(self):
+        from rag_worker.browse_locations import BrowseError
+        for index in range(30):
+            (self.root / f'n{index:02}.png').write_bytes(b'x')
+        first = self.grant()
+        self.complete(first['locationId'])
+        page = self.registry.page(first['locationId'], None, 7)
+        self.assertEqual(len(page['items']), 7)
+        self.assertRegex(page['cursor'], r'^[0-9a-f]{40}$')
+        rest = self.items(first['locationId'])
+        self.assertEqual(len(rest), 35)
+        second = self.grant(self.root / 'album')
+        self.complete(second['locationId'])
+        for bad in (page['cursor'][:-1] + ('0' if page['cursor'][-1] != '0' else '1'), 'zz', 'f' * 40):
+            with self.assertRaises(BrowseError):
+                self.registry.page(first['locationId'], bad, 10)
+        with self.assertRaises(BrowseError):
+            self.registry.page(second['locationId'], page['cursor'], 10)
+        for limit in (0, 251, -1):
+            with self.assertRaises(BrowseError):
+                self.registry.page(first['locationId'], None, limit)
+
+    def test_pages_stay_within_the_response_budget_for_deep_long_names(self):
+        from rag_worker.browse_locations import PAGE_BYTES
+        # 24 nested folders of 200 control characters (six JSON bytes each): every item's
+        # folder alone is about 29 KB of JSON, so 250 items would be about 7 MB unbounded.
+        # The tree is deeper than PATH_MAX, so it is built with directory descriptors.
+        fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            for level in range(24):
+                name = '\u0001' * 200 + f'{level:02}'
+                os.mkdir(name, dir_fd=fd)
+                child = os.open(name, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            for index in range(250):
+                os.close(os.open(f'{index:03}.png', os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fd))
+        finally:
+            os.close(fd)
+        location = self.grant()['locationId']
+        self.complete(location)
+        pages, seen, cursor = 0, [], None
+        while True:
+            page = self.registry.page(location, cursor, 250)
+            encoded = json.dumps(page, ensure_ascii=False, separators=(',', ':')).encode()
+            self.assertLessEqual(len(encoded), PAGE_BYTES + 64 * 1024)
+            self.assertLess(len(encoded), 4 * 1024 * 1024)
+            seen += page['items']
+            pages += 1
+            cursor = page['cursor']
+            if cursor is None:
+                break
+        self.assertGreater(pages, 1)
+        self.assertEqual(len({item['itemId'] for item in seen}), 255)
+
+    def test_stop_retains_partial_inventory_and_resume_continues(self):
+        for folder in range(12):
+            directory = self.root / f'f{folder:02}'
+            directory.mkdir()
+            for index in range(5):
+                (directory / f'{index}.jpg').write_bytes(b'j')
+        from rag_worker import browse_locations
+        real_scandir = browse_locations.os.scandir
+        gate, entered, calls = threading.Event(), threading.Event(), []
+
+        def slow_scandir(fd):
+            calls.append(fd)
+            if len(calls) == 4:
+                entered.set()
+                gate.wait(10)
+            return real_scandir(fd)
+
+        with patch.object(browse_locations.os, 'scandir', slow_scandir):
+            state = self.grant()
+            self.assertTrue(entered.wait(5))
+            stopping = self.registry.stop(state['locationId'])
+            self.assertEqual(stopping['discovery'], 'stopping')
+            self.assertFalse(stopping['inventoryComplete'])
+            gate.set()
+            stopped = self.complete(state['locationId'])
+        self.assertEqual(stopped['discovery'], 'stopped')
+        self.assertFalse(stopped['inventoryComplete'])
+        partial = self.items(state['locationId'])
+        self.assertLess(len(partial), 65)
+        self.registry.resume(state['locationId'])
+        done = self.complete(state['locationId'])
+        self.assertEqual(done['discovery'], 'complete')
+        everything = self.items(state['locationId'])
+        self.assertEqual(len(everything), 65)
+        self.assertEqual(len({item['itemId'] for item in everything}), 65)
+        # Previously issued rows keep their identities and order.
+        self.assertEqual([item['itemId'] for item in everything[:len(partial)]], [item['itemId'] for item in partial])
+
+    def test_close_does_not_wait_for_a_blocked_filesystem_call(self):
+        from rag_worker import browse_locations
+        from rag_worker.browse_locations import BrowseError
+        release = threading.Event()
+        self.addCleanup(release.set)
+        real_scandir = browse_locations.os.scandir
+
+        def stuck(fd):
+            release.wait(30)
+            return real_scandir(fd)
+
+        with patch.object(browse_locations.os, 'scandir', stuck):
+            state = self.grant()
+            time.sleep(0.05)
+            started = time.monotonic()
+            self.registry.close(timeout=0.3)
+            self.assertLess(time.monotonic() - started, 2)
+        with self.assertRaises(BrowseError):
+            self.registry.state(state['locationId'])
+        with self.assertRaises(BrowseError):
+            self.grant()
+
+
+class ReaderTests(BrowseFixture):
+    def setUp(self):
+        super().setUp()
+        self.location = self.grant()['locationId']
+        self.complete(self.location)
+        self.found = self.by_name(self.location)
+
+    def ref(self, name):
+        item = self.found[name]
+        return item['locationId'], item['itemId'], item['revision']
+
+    def refused(self, call, *args):
+        from rag_worker.browse_locations import BrowseError
+        with self.assertRaises(BrowseError) as caught:
+            call(*args)
+        return caught.exception
+
+    def test_forged_expired_and_cross_location_references_refuse(self):
+        location, item, revision = self.ref('top.png')
+        self.assertEqual(self.sources.inspect(location, item, revision)['availability'], 'available')
+        other = self.grant(self.root / 'album')['locationId']
+        self.complete(other)
+        for args in ((location, '0' * 32, revision), (location, item, '0' * 64), (other, item, revision),
+                     ('f' * 32, item, revision), (location, item.upper(), revision), (location, '../top.png', revision)):
+            self.refused(self.sources.preview, *args)
+            self.refused(self.sources.read, *args, 0, 16)
+        self.registry.revoke(location)
+        self.refused(self.sources.inspect, location, item, revision)
+
+    def test_leaf_and_ancestor_swaps_refuse_without_touching_the_sentinel(self):
+        location, item, revision = self.ref('photo.png')
+        album = self.root / 'album'
+        with Spy() as spy:
+            # Leaf replaced by a symbolic link to the outside sentinel.
+            (album / 'photo.png').unlink()
+            (album / 'photo.png').symlink_to(self.sentinel)
+            self.refused(self.sources.preview, location, item, revision)
+            self.refused(self.sources.read, location, item, revision, 0, 64)
+            self.assertEqual(self.sources.inspect(location, item, revision)['availability'], 'unreadable')
+            # Leaf replaced by an outside regular file renamed into its place.
+            (album / 'photo.png').unlink()
+            self.sentinel.rename(album / 'photo.png')
+            self.refused(self.sources.preview, location, item, revision)
+            self.refused(self.sources.read, location, item, revision, 0, 64)
+            self.assertEqual(self.sources.inspect(location, item, revision)['availability'], 'changed')
+            (album / 'photo.png').rename(self.sentinel)
+            # Ancestor replaced by a link to an outside folder holding the same name.
+            shutil.rmtree(album)
+            album.symlink_to(self.outside)
+            self.refused(self.sources.preview, location, item, revision)
+            # Ancestor replaced by a real outside folder moved into place.
+            album.unlink()
+            self.outside.rename(album)
+            self.refused(self.sources.preview, location, item, revision)
+            self.refused(self.sources.read, location, item, revision, 0, 64)
+            self.assertEqual(self.sources.inspect(location, item, revision)['availability'], 'changed')
+            album.rename(self.outside)
+        self.assert_sentinel_safe(spy)
+
+    def test_fifo_substitution_refuses_without_blocking(self):
+        location, item, revision = self.ref('top.png')
+        (self.root / 'top.png').unlink()
+        os.mkfifo(self.root / 'top.png')
+        outcome = {}
+
+        def attempt():
+            from rag_worker.browse_locations import BrowseError
+            try:
+                self.sources.read(location, item, revision, 0, 16)
+            except BrowseError as error:
+                outcome['refused'] = error.status
+
+        worker = threading.Thread(target=attempt, daemon=True)
+        worker.start()
+        worker.join(5)
+        self.assertFalse(worker.is_alive(), 'reader blocked on a FIFO')
+        self.assertIn('refused', outcome)
+
+    def test_replaced_or_linked_root_refuses(self):
+        location, item, revision = self.ref('top.png')
+        with Spy() as spy:
+            moved = self.base / 'moved-away'
+            self.root.rename(moved)
+            self.root.mkdir()
+            png(self.root / 'top.png')
+            self.refused(self.sources.preview, location, item, revision)
+            shutil.rmtree(self.root)
+            self.root.symlink_to(self.outside)
+            self.refused(self.sources.preview, location, item, revision)
+            self.root.unlink()
+            moved.rename(self.root)
+            # The original folder back in place is readable again.
+            self.assertEqual(self.sources.preview(location, item, revision)[1], 'image/jpeg')
+        self.assert_sentinel_safe(spy)
+
+    def test_changed_file_refuses_and_never_serves_a_stale_preview(self):
+        location, item, revision = self.ref('top.png')
+        first, mime = self.sources.preview(location, item, revision)
+        self.assertEqual(mime, 'image/jpeg')
+        time.sleep(0.01)
+        png(self.root / 'top.png', size=(9, 9), colour='green')
+        error = self.refused(self.sources.preview, location, item, revision)
+        self.assertEqual(error.status, 409)
+        self.assertEqual(self.sources.inspect(location, item, revision)['availability'], 'changed')
+        (self.root / 'top.png').unlink()
+        self.assertEqual(self.sources.inspect(location, item, revision)['availability'], 'missing')
+
+    def test_read_and_text_are_bounded_and_kind_checked(self):
+        from rag_worker import browse_sources
+        location, item, revision = self.ref('clip.mp4')
+        chunk = self.sources.read(location, item, revision, 0, 1000)
+        self.assertEqual(chunk['length'], 1000)
+        self.assertFalse(chunk['eof'])
+        self.assertEqual(chunk['mime'], 'video/mp4')
+        import base64
+        self.assertEqual(base64.b64decode(chunk['data']), b'\x00' * 1000)
+        tail = self.sources.read(location, item, revision, 2000, 1000)
+        self.assertEqual(tail['length'], 48)
+        self.assertTrue(tail['eof'])
+        self.assertEqual(self.refused(self.sources.read, location, item, revision, 0, browse_sources.READ_MAX_BYTES + 1).status, 413)
+        self.refused(self.sources.read, location, item, revision, -1, 10)
+        text = self.sources.text(*self.ref('notes.txt'))
+        self.assertEqual(text['text'], 'Plain notes about the album.\n')
+        self.assertEqual(text['mime'], 'text/plain')
+        for name in ('page.html', 'clip.mp4'):
+            self.assertEqual(self.refused(self.sources.text, *self.ref(name)).status, 415)
+        for name in ('page.html', 'notes.txt'):
+            self.assertEqual(self.refused(self.sources.read, *self.ref(name), 0, 10).status, 415)
+        self.assertEqual(self.refused(self.sources.preview, *self.ref('clip.mp4')).status, 415)
+
+    def test_text_refuses_invalid_encoding_and_oversize(self):
+        from rag_worker import browse_sources
+        (self.root / 'bad.srt').write_bytes(b'1\n00:00:01,000 --> 00:00:02,000\n\xff\xfe\n')
+        (self.root / 'big.md').write_text('a' * (browse_sources.TEXT_MAX_BYTES + 1))
+        location = self.grant()['locationId']
+        self.complete(location)
+        found = self.by_name(location)
+        for name in ('bad.srt', 'big.md'):
+            item = found[name]
+            self.refused(self.sources.text, item['locationId'], item['itemId'], item['revision'])
+
+
+class PreviewTests(BrowseFixture):
+    def preview_of(self, name, maker):
+        maker(self.root / name)
+        location = self.grant()['locationId']
+        self.complete(location)
+        item = self.by_name(location)[name]
+        return item, self.sources.preview(item['locationId'], item['itemId'], item['revision'])
+
+    def test_orientation_transparency_and_bounds(self):
+        from PIL import Image
+
+        def rotated(path):
+            image = Image.new('RGB', (40, 20), 'red')
+            exif = Image.Exif()
+            exif[0x0112] = 6
+            image.save(path, exif=exif)
+
+        _, (data, mime) = self.preview_of('rotated.jpg', rotated)
+        with Image.open(io.BytesIO(data)) as result:
+            self.assertEqual((result.format, result.size), ('JPEG', (20, 40)))
+        _, (data, _) = self.preview_of('clear.png', lambda path: png(path, (10, 10), (0, 0, 0, 0), 'RGBA'))
+        with Image.open(io.BytesIO(data)) as result:
+            self.assertGreater(min(result.convert('RGB').getpixel((5, 5))), 245)
+        item, (data, _) = self.preview_of('wide.png', lambda path: png(path, (3000, 1000), 'navy'))
+        with Image.open(io.BytesIO(data)) as result:
+            self.assertEqual(max(result.size), 1024)
+        from rag_worker import browse_sources
+        self.assertLessEqual(len(data), browse_sources.PREVIEW_MAX_BYTES)
+        inspected = self.sources.inspect(item['locationId'], item['itemId'], item['revision'])
+        self.assertEqual((inspected['width'], inspected['height'], inspected['previewState']), (3000, 1000, 'available'))
+
+    def test_decompression_bomb_and_unsupported_raster_refuse(self):
+        from rag_worker.browse_locations import BrowseError
+        from PIL import Image
+        Image.new('1', (8000, 6000)).save(self.root / 'bomb.png')
+        (self.root / 'fake.png').write_bytes(b'not an image at all')
+        location = self.grant()['locationId']
+        self.complete(location)
+        found = self.by_name(location)
+        for name in ('bomb.png', 'fake.png'):
+            item = found[name]
+            with self.assertRaises(BrowseError):
+                self.sources.preview(item['locationId'], item['itemId'], item['revision'])
+            self.assertEqual(self.sources.inspect(item['locationId'], item['itemId'], item['revision'])['previewState'], 'failed')
+
+    def test_cache_is_owned_bounded_and_evicts_only_its_own_entries(self):
+        from rag_worker.browse_sources import BrowseSources
+        for index in range(4):
+            png(self.root / f'c{index}.png', (300, 300), (index * 40, 0, 0))
+        location = self.grant()['locationId']
+        self.complete(location)
+        items = [item for name, item in self.by_name(location).items() if re.fullmatch(r'c\d\.png', name)]
+        self.cache.mkdir(parents=True, mode=0o700)
+        foreign = self.cache / 'keep-me.jpg'
+        foreign.write_bytes(b'not owned by the preview cache')
+        sources = BrowseSources(self.registry, self.cache, budget=3000)
+        for item in items:
+            sources.preview(item['locationId'], item['itemId'], item['revision'])
+        entries = [entry for entry in self.cache.iterdir() if entry != foreign]
+        self.assertTrue(all(re.fullmatch(r'p-[0-9a-f]{64}\.jpg', entry.name) for entry in entries), entries)
+        self.assertTrue(all(stat.S_IMODE(entry.stat().st_mode) == 0o600 for entry in entries))
+        self.assertLessEqual(sum(entry.stat().st_size for entry in entries), 3000)
+        self.assertEqual(foreign.read_bytes(), b'not owned by the preview cache')
+        self.assertEqual(stat.S_IMODE(self.cache.stat().st_mode), 0o700)
+        sources.purge()
+        self.assertEqual(list(self.cache.iterdir()), [foreign])
+
+    def test_symlinked_cache_folder_is_never_written(self):
+        from rag_worker.browse_sources import BrowseSources
+        self.cache.parent.mkdir(parents=True)
+        self.cache.symlink_to(self.outside)
+        sources = BrowseSources(self.registry, self.cache)
+        location = self.grant()['locationId']
+        self.complete(location)
+        item = self.by_name(location)['top.png']
+        data, mime = sources.preview(item['locationId'], item['itemId'], item['revision'])
+        self.assertEqual(mime, 'image/jpeg')
+        self.assertEqual(sorted(entry.name for entry in self.outside.iterdir()), ['photo.png'])
+
+
+class SourceHandleTests(BrowseFixture):
+    def handle_for(self, name):
+        location = self.grant()['locationId']
+        self.complete(location)
+        item = self.by_name(location)[name]
+        return self.registry.open_source(item['locationId'], item['itemId'], item['revision'])
+
+    def test_hashing_and_image_decoding_consume_the_bound_descriptor(self):
+        import hashlib
+        expected = hashlib.sha256((self.root / 'top.png').read_bytes()).hexdigest()
+        with Spy() as spy:
+            with self.handle_for('top.png') as handle:
+                (self.root / 'top.png').unlink()
+                (self.root / 'top.png').symlink_to(self.sentinel)
+                self.assertEqual(handle.sha256(), expected)
+                from PIL import Image
+                with Image.open(io.BytesIO(handle.read_all(1024 * 1024))) as image:
+                    self.assertEqual(image.size, (8, 6))
+        self.assert_sentinel_safe(spy)
+
+    def test_cancelled_hash_stops(self):
+        from rag_worker.source_handles import SourceRefused
+        with self.handle_for('clip.mp4') as handle:
+            with self.assertRaises(SourceRefused):
+                handle.sha256(cancelled=lambda: True)
+
+    @unittest.skipUnless(BUNDLED_FFPROBE.is_file(), 'Bundled ffprobe is not staged in desktop/resources/runtime/bin')
+    def test_bundled_ffprobe_reads_only_the_bound_descriptor(self):
+        from rag_worker import source_handles
+        from rag_worker.source_handles import SourceRefused, probe_media
+        fixture = Path(__file__).resolve().parents[1] / 'desktop' / 'teaching-example' / 'synthetic-lighthouse-walkthrough.mp4'
+        shutil.copyfile(fixture, self.root / 'walk.mp4')
+        shutil.copyfile(Path(__file__).resolve().parents[1] / 'desktop' / 'teaching-example' / 'synthetic-harbour-briefing.m4a', self.outside / 'audio.m4a')
+        (self.root / 'list.mp4').write_text(f"ffconcat version 1.0\nfile {self.outside / 'audio.m4a'}\n")
+        launched = []
+        real_popen = source_handles.subprocess.Popen
+
+        def recording(args, **kwargs):
+            launched.append((list(args), kwargs.get('pass_fds')))
+            return real_popen(args, **kwargs)
+
+        with patch.object(source_handles.subprocess, 'Popen', recording):
+            with self.handle_for('walk.mp4') as handle:
+                (self.root / 'walk.mp4').unlink()
+                (self.root / 'walk.mp4').symlink_to(self.outside / 'audio.m4a')
+                result = probe_media(handle, str(BUNDLED_FFPROBE))
+            self.assertTrue(result['has_video'])
+            self.assertGreater(result['duration'], 0)
+            with self.handle_for('list.mp4') as handle:
+                with self.assertRaises(SourceRefused):
+                    probe_media(handle, str(BUNDLED_FFPROBE))
+        for args, fds in launched:
+            self.assertEqual(args[0], str(BUNDLED_FFPROBE))
+            self.assertIn('fd:', args)
+            self.assertEqual(args[args.index('-protocol_whitelist') + 1], 'fd')
+            self.assertIn('-format_whitelist', args)
+            self.assertFalse([value for value in args[1:] if '/' in value], 'a filesystem path reached ffprobe')
+            self.assertEqual(len(fds), 1)
+
+    def test_probe_refuses_without_a_bundled_tool(self):
+        from rag_worker.source_handles import SourceRefused, probe_media
+        with self.handle_for('clip.mp4') as handle:
+            for tool in ('', 'ffprobe', str(self.root / 'missing-ffprobe')):
+                with self.assertRaises(SourceRefused):
+                    probe_media(handle, tool)
+
+
+ENGINE_PREAMBLE = '''
+import json, os, sys
+from pathlib import Path
+from fastapi.testclient import TestClient
+from rag_worker.storage import initialise
+initialise()
+from rag_worker.api import app
+client = TestClient(app, base_url='http://127.0.0.1:19876')
+AUTH = {'Authorization': 'Bearer synthetic-launch-token', 'Origin': 'http://127.0.0.1:19876', 'Host': '127.0.0.1:19876'}
+CONTROL = os.environ.get('TEST_CONTROL', '')
+seen = []
+def record(response):
+    seen.append(response.text + json.dumps(dict(response.headers)))
+    return response
+def grant(path, capability=CONTROL, headers=None):
+    st = os.stat(path)
+    extra = dict(AUTH, **({'X-MediaWell-Browse-Control': capability} if capability is not None else {}), **(headers or {}))
+    return record(client.post('/api/browse-control/grant', json={'path': str(path), 'device': str(st.st_dev), 'inode': str(st.st_ino)}, headers=extra))
+def get(route, **params):
+    return record(client.get(route, params=params, headers=AUTH))
+def settle(location):
+    import time
+    for _ in range(500):
+        state = get(f'/api/browse/locations/{location}').json()
+        if state['discovery'] in ('complete', 'failed', 'stopped'):
+            return state
+        time.sleep(0.01)
+    raise AssertionError('discovery did not settle')
+'''
+
+
+class EngineRouteTests(unittest.TestCase):
+    CONTROL = 'c' * 16 + '0123456789abcdef' * 3
+
+    def run_engine(self, body, *, control=CONTROL, extra=None, data=None):
+        base = scratch()
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        (base / 'data').mkdir(mode=0o700, exist_ok=True)
+        (base / 'granted' / 'inner').mkdir(parents=True)
+        png(base / 'granted' / 'a.png')
+        png(base / 'granted' / 'inner' / 'b.png')
+        (base / 'outside').mkdir()
+        (base / 'outside' / 'secret.png').write_bytes(SENTINEL)
+        env = {key: value for key, value in os.environ.items() if not key.startswith('SESSION_SEARCH_')}
+        env.update(SESSION_SEARCH_DESKTOP='1', SESSION_SEARCH_DATA=str(data or base / 'data'), SESSION_SEARCH_PORT='19876',
+                   SESSION_SEARCH_TOKEN='synthetic-launch-token', SESSION_SEARCH_VERSION='test-version',
+                   HF_HOME=str(base / 'models'), PYTHONPATH=os.pathsep.join(filter(None, [str(ROOT), os.environ.get('PYTHONPATH', '')])), PYTHONDONTWRITEBYTECODE='1',
+                   TEST_BASE=str(base), TEST_CONTROL=control if control is not None else '')
+        if control is not None:
+            env['SESSION_SEARCH_BROWSE_CONTROL'] = control
+        env.update(extra or {})
+        result = subprocess.run([sys.executable, '-B', '-c', ENGINE_PREAMBLE + textwrap.dedent(body)], cwd=ROOT, env=env,
+                                text=True, capture_output=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return base, result.stdout
+
+    def test_grant_requires_the_main_only_control_capability(self):
+        self.run_engine('''
+            base = Path(os.environ['TEST_BASE'])
+            assert 'SESSION_SEARCH_BROWSE_CONTROL' not in os.environ, 'capability left in the engine environment'
+            import subprocess
+            child = subprocess.run([sys.executable, '-c', 'import os;print(os.environ.get("SESSION_SEARCH_BROWSE_CONTROL",""))'], capture_output=True, text=True)
+            assert child.stdout.strip() == '', 'capability inherited by an engine child process'
+            # Ordinary engine authentication alone, a wrong capability, or no authentication: refused.
+            assert grant(base / 'granted', capability=None).status_code == 403
+            assert grant(base / 'granted', capability='0' * 64).status_code == 403
+            assert record(client.post('/api/browse-control/grant', json={'path': str(base / 'granted'), 'device': '1', 'inode': '1'},
+                                      headers={'X-MediaWell-Browse-Control': CONTROL, 'Host': '127.0.0.1:19876'})).status_code == 401
+            # A renderer-style path or extra field on any browse route is refused.
+            assert grant(base / 'granted', headers={}).status_code == 200
+            for route in ('/api/browse/locations', '/api/browse/open', '/api/browse/grant'):
+                assert record(client.post(route, json={'path': str(base / 'outside')}, headers=AUTH)).status_code in (404, 405)
+            bad = record(client.post('/api/browse-control/grant', json={'path': str(base / 'granted'), 'device': '1', 'inode': '1', 'root': '/'},
+                                     headers=dict(AUTH, **{'X-MediaWell-Browse-Control': CONTROL})))
+            assert bad.status_code == 422, bad.status_code
+            response = grant(base / 'granted')
+            assert response.status_code == 200, response.text
+            location = response.json()['locationId']
+            state = settle(location)
+            assert state['foundCount'] == 2 and state['inventoryComplete'], state
+            page = get(f'/api/browse/locations/{location}/items', limit=250).json()
+            names = sorted(item['name'] for item in page['items'])
+            assert names == ['a.png', 'b.png'], names
+            item = next(item for item in page['items'] if item['name'] == 'a.png')
+            preview = get(f"/api/browse/items/{location}/{item['itemId']}/preview", revision=item['revision'])
+            assert preview.status_code == 200 and preview.headers['content-type'] == 'image/jpeg' and len(preview.content) <= 512 * 1024
+            read = get(f"/api/browse/items/{location}/{item['itemId']}/read", revision=item['revision'], offset=0, length=1048576)
+            assert read.status_code == 200 and read.json()['eof'] is True, read.text
+            assert get(f"/api/browse/items/{location}/{item['itemId']}/read", revision=item['revision'], offset=0, length=1048577).status_code == 422
+            assert get(f"/api/browse/locations/{location}/items", limit=251).status_code == 422
+            for forged in ('0' * 32, 'A' * 32, '..%2F..%2Foutside'):
+                assert get(f"/api/browse/items/{location}/{forged}", revision=item['revision']).status_code in (404, 422)
+            assert get(f"/api/browse/items/{location}/{item['itemId']}", revision='0' * 64).status_code == 409
+            # Revocation through the control group only.
+            assert record(client.post('/api/browse-control/revoke', json={'locationId': location}, headers=AUTH)).status_code == 403
+            assert record(client.post('/api/browse-control/revoke', json={'locationId': location}, headers=dict(AUTH, **{'X-MediaWell-Browse-Control': CONTROL}))).status_code == 200
+            assert get(f'/api/browse/locations/{location}').status_code == 404
+            # Engine origin, launch token and control capability never appear in any response.
+            text = '\\n'.join(seen)
+            for secret in ('synthetic-launch-token', CONTROL, 'http://127.0.0.1:19876', str(base / 'outside')):
+                assert secret not in text, secret
+            print('ok')
+        ''')
+
+    def test_engine_without_capability_refuses_grants_but_keeps_its_routes(self):
+        self.run_engine('''
+            base = Path(os.environ['TEST_BASE'])
+            for capability in (None, '', 'c' * 64):
+                assert grant(base / 'granted', capability=capability).status_code == 403
+            assert get('/api/recordings').status_code == 200
+            assert get('/api/desktop/state').status_code == 200
+        ''', control=None)
+        self.run_engine('''
+            base = Path(os.environ['TEST_BASE'])
+            assert grant(base / 'granted', capability='not-hex').status_code == 403
+            assert 'SESSION_SEARCH_BROWSE_CONTROL' not in os.environ
+        ''', control='not-hex')
+
+    def test_teaching_engine_confines_grants_to_its_seed_folder(self):
+        base = scratch()
+        self.addCleanup(shutil.rmtree, base, ignore_errors=True)
+        seed = base / 'seed'
+        seed.mkdir()
+        png(seed / 'example.png')
+        self.run_engine(f'''
+            base = Path(os.environ['TEST_BASE'])
+            assert grant(base / 'granted').status_code == 409
+            assert grant(base / 'outside').status_code == 409
+            response = grant(Path({str(seed)!r}))
+            assert response.status_code == 200, response.text
+            assert settle(response.json()['locationId'])['foundCount'] == 1
+        ''', extra={'SESSION_SEARCH_IMPORT_ROOT': str(seed)})
+
+    def test_engine_restart_revokes_every_grant(self):
+        shared = scratch()
+        self.addCleanup(shutil.rmtree, shared, ignore_errors=True)
+        (shared / 'data').mkdir(mode=0o700)
+        _, first = self.run_engine('''
+            base = Path(os.environ['TEST_BASE'])
+            location = grant(base / 'granted').json()['locationId']
+            settle(location)
+            item = get(f'/api/browse/locations/{location}/items').json()['items'][0]
+            print(json.dumps(dict(location=location, item=item['itemId'], revision=item['revision'])))
+        ''', data=shared / 'data')
+        issued = json.loads(first.strip().splitlines()[-1])
+        self.run_engine(f'''
+            issued = {issued!r}
+            assert get(f"/api/browse/locations/{{issued['location']}}").status_code == 404
+            assert get(f"/api/browse/items/{{issued['location']}}/{{issued['item']}}/preview", revision=issued['revision']).status_code == 404
+        ''', data=shared / 'data')
+
+    def test_existing_catalogue_media_routes_still_resolve_only_catalogue_ids(self):
+        self.run_engine('''
+            base = Path(os.environ['TEST_BASE'])
+            location = grant(base / 'granted').json()['locationId']
+            settle(location)
+            item = get(f'/api/browse/locations/{location}/items').json()['items'][0]
+            for route in (f"/api/media/{item['itemId']}", f"/api/images/{item['itemId']}", f"/api/recordings/{item['itemId']}/source"):
+                assert get(route).status_code == 404, route
+        ''')
+
+
+if __name__ == '__main__':
+    unittest.main()

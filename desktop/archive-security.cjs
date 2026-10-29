@@ -45,10 +45,17 @@ function allowNavigation(url, bootstrap, origin) {
   return exactOrigin(url, origin) && /^\/api\/media\/[A-Za-z0-9_-]+$/.test(new URL(url).pathname);
 }
 
+// The engine's folder-grant routes and their main-only capability header. A renderer
+// request to them is cancelled, and the header is never forwarded from a renderer.
+const BROWSE_CONTROL_HEADER = 'x-mediawell-browse-control';
+function browseControlRoute(url) {
+  try { return /\/api\/+browse-control(?:\/|$)/.test(decodeURIComponent(new URL(url).pathname).toLowerCase()); } catch { return true; }
+}
+
 function requestHeaders(details, origin, token, contentsId) {
   const headers = { ...details.requestHeaders };
   for (const key of Object.keys(headers)) {
-    if (key.toLowerCase() === 'authorization') delete headers[key];
+    if (['authorization', BROWSE_CONTROL_HEADER].includes(key.toLowerCase())) delete headers[key];
   }
   const owned = contentsId instanceof Set ? contentsId.has(details.webContentsId) : details.webContentsId === contentsId;
   if (exactOrigin(details.url, origin) && owned) {
@@ -58,4 +65,4 @@ function requestHeaders(details, origin, token, contentsId) {
   return headers;
 }
 
-module.exports = { exactOrigin, bootstrapURL, trustedDocument, validateSender, chooseKind, allowNavigation, requestHeaders, modelLicenceURL };
+module.exports = { exactOrigin, bootstrapURL, trustedDocument, validateSender, chooseKind, allowNavigation, requestHeaders, modelLicenceURL, browseControlRoute };

@@ -131,7 +131,16 @@ async function exists(filename) {
   try { await fs.access(filename); return true; } catch { return false; }
 }
 
+// Browse grants: the only engine routes that need the per-engine control capability.
+const BROWSE_CONTROL = ['grant', 'revoke'];
+const browseControlPath = route => { try { return /\/api\/+browse-control(?:\/|$)/i.test(decodeURIComponent(route)); } catch { return true; } };
+
 class ArchiveRuntime extends EventEmitter {
+  // Per-engine browse control capability: generated with each engine start, passed only in
+  // that engine's environment and sent only by browseControl(). Never a property, state
+  // field, log line or renderer header.
+  #browseControl = null;
+
   constructor({ resources, support, version, spawnProcess = spawn, fetchURL = fetch, settingsBroker = null, processList = listProcesses, settleMs = GROUP_SETTLE_MS, leaseMs = LEASE_RELEASE_MS }) {
     super();
     this.resources = path.resolve(resources);
@@ -321,8 +330,10 @@ class ArchiveRuntime extends EventEmitter {
     const port = await freePort();
     this.origin = `http://127.0.0.1:${port}`;
     this.token = randomBytes(32).toString('hex');
+    const browseControl = randomBytes(32).toString('hex');
+    this.#browseControl = browseControl;
     const child = this.launch(spec.executable, [...spec.prefix, '-m', 'uvicorn', 'rag_worker.api:app', '--host', '127.0.0.1', '--port', String(port), '--no-access-log', '--log-level', 'error'], {
-      ...spec.env, SESSION_SEARCH_PORT: String(port), SESSION_SEARCH_TOKEN: this.token,
+      ...spec.env, SESSION_SEARCH_PORT: String(port), SESSION_SEARCH_TOKEN: this.token, SESSION_SEARCH_BROWSE_CONTROL: browseControl,
       ...(this.settingsBroker ? { SESSION_SEARCH_SETTINGS_ORIGIN: this.settingsBroker.origin, SESSION_SEARCH_SETTINGS_TOKEN: this.settingsBroker.token } : {}),
     });
     this.engine = child;
@@ -332,6 +343,7 @@ class ArchiveRuntime extends EventEmitter {
       if (this.engine !== child) return;
       this.engine = null;
       this.origin = null;
+      this.#browseControl = null;
       if (!this.closed) this.update('error', 'engine', 'The archive engine stopped.', 'Choose Retry to restart it. Your recordings and index are preserved.');
     };
     child.once('error', crash);
@@ -400,10 +412,25 @@ class ArchiveRuntime extends EventEmitter {
 
   async request(route, { timeout = 30_000, method = 'GET', body } = {}) {
     if (!this.origin || !/^\/api\//.test(route)) throw new Error('The archive engine is unavailable.');
+    // Folder grants go only through browseControl(), never through a general route.
+    if (browseControlPath(route)) throw new Error('This engine route is not available here.');
     return this.fetchURL(`${this.origin}${route}`, {
       method, ...(body === undefined ? {} : { body: JSON.stringify(body) }),
       headers: { Authorization: `Bearer ${this.token}`, Origin: this.origin, ...(body === undefined ? {} : { 'Content-Type': 'application/json' }) },
       redirect: 'error', signal: AbortSignal.timeout(timeout),
+    });
+  }
+
+  // The enumerated main-process browse control request (mediawell-browse.mjs): admit or
+  // revoke a native folder grant on the current engine. No caller-chosen route or header.
+  async browseControl(operation, body) {
+    if (!BROWSE_CONTROL.includes(operation)) throw new TypeError('Unknown folder access operation.');
+    const capability = this.#browseControl;
+    if (!this.origin || !capability) throw new Error('Folder browsing is unavailable until the archive engine is ready.');
+    return this.fetchURL(`${this.origin}/api/browse-control/${operation}`, {
+      method: 'POST', body: JSON.stringify(body),
+      headers: { Authorization: `Bearer ${this.token}`, Origin: this.origin, 'Content-Type': 'application/json', 'X-MediaWell-Browse-Control': capability },
+      redirect: 'error', signal: AbortSignal.timeout(30_000),
     });
   }
 
@@ -520,6 +547,7 @@ class ArchiveRuntime extends EventEmitter {
     const child = this.engine;
     this.engine = null;
     this.origin = null;
+    this.#browseControl = null;
     const owned = new Set(this.children);
     if (child) owned.add(child);
     const results = await Promise.allSettled([...owned].map(item => this.terminate(item, item === child ? ENGINE_STOP_MS : 2000)));
@@ -538,6 +566,7 @@ class ArchiveRuntime extends EventEmitter {
     const engine = this.engine;
     this.engine = null;
     this.origin = null;
+    this.#browseControl = null;
     const results = await Promise.allSettled([...this.children].map(child => this.terminate(child, child === engine ? ENGINE_STOP_MS : 2000)));
     if (results.some(result => result.status === 'rejected')) throw new EngineStopFailed();
     if (!await this.leasesProvenReleased()) throw new EngineStopFailed();

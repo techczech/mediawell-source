@@ -52,6 +52,8 @@ export type ArchiveDesktopBridge = {
   teaching?: import('./mediawell-onboarding').TeachingAdapter;
   /** Processing-setup backend (desktop/mediawell-runtime-setup.d.mts); absent means unavailable. */
   runtimeSetup?: import('../../desktop/mediawell-runtime-setup.mjs').RuntimeSetupBridge;
+  /** Folder browsing (desktop/mediawell-browse.mjs); absent means unavailable. */
+  browse?: import('./mediawell-browse-types').BrowseBridge;
   shellState?(): Promise<SettingsState & { version: string; contentAccess?: { available: boolean; detail?: string } }>;
   openSettings?(section?: string): Promise<boolean>;
   rebindCommand?(id: string, chord: string): Promise<{ ok: boolean; error?: string }>;
