@@ -70,6 +70,15 @@ app.whenReady().then(async () => {
     assert.equal(v.cancelled.error, '');
     assert.equal(v.cancelled.held, 2);
   });
+  await check('R1 failed availability withdraws stale connected certainty', 'rootFailure()', v => {
+    assert.equal(v.during.root, 'unknown'); assert.equal(v.after.root, 'unknown');
+  });
+  await check('R2 state revocation is applied while availability remains pending', 'stateFailureHeldRoot()', v => {
+    assert.equal(v.during.disconnected, true); assert.equal(v.after.disconnected, true);
+  });
+  await check('R2 root revocation is applied while state remains pending', 'rootFailure(true, true)', v => {
+    assert.equal(v.during.disconnected, true); assert.equal(v.after.disconnected, true);
+  });
   const failed = results.filter(r => !r.ok);
   console.log(`MEDIAWELL_CONTROLLER ${results.length - failed.length}/${results.length} passed`);
   win.destroy();

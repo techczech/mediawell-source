@@ -8,7 +8,7 @@
 // owned by it: they are closed when the window's page goes away.
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { browseReducer, initialBrowseState, selectedItem, selectionOutsideFilter, viewState, visibleItems, CATALOGUE_KEY, type BrowseAction, type BrowseSort } from './mediawell-browse-state';
-import { browseApi, catalogueItems, isCancelled, isDisconnected } from './mediawell-browse-api';
+import { browseApi, catalogueItems, isCancelled, isDisconnected, BrowseRequestError } from './mediawell-browse-api';
 import type { BrowsePage } from './mediawell-browse-types';
 import type { Recording } from './session-types';
 
@@ -53,7 +53,7 @@ export function useBrowse(recordings: Recording[]) {
     const seq = ++held.seq;
     const controller = new AbortController();
     held.ops.set(seq, controller);
-    return { seq, signal: controller.signal, finish: () => { held.ops.delete(seq); } };
+    return { seq, signal: controller.signal, abort: () => controller.abort(), finish: () => { held.ops.delete(seq); } };
   };
   const abortAll = (key: string, below = Infinity) => { for (const [seq, controller] of authority(key).ops) if (seq < below) controller.abort(); };
   /** A failure verdict applies unless a newer answer was already applied; it aborts every older request. */
@@ -204,19 +204,40 @@ export function useBrowse(recordings: Recording[]) {
   // metadata, which outlives it.
   const check = useCallback(async (key: string) => {
     const stateOp = begin(key), rootOp = begin(key);
-    const [located, rooted] = await Promise.allSettled([browseApi.state(key, stateOp.signal), browseApi.availability(key, rootOp.signal)]);
-    stateOp.finish(); rootOp.finish();
-    if (!alive.current) return;
-    const held = stateRef.current.collections[key];
-    if (located.status === 'fulfilled') {
-      const recovering = !!held && (held.disconnected || !!held.failure);
-      if (applyState(key, stateOp.seq, { type: 'location', location: located.value }) && recovering && !stateRef.current.collections[key]?.retrieved) void pump(key);
-    } else if (!isCancelled(located.reason)) failure(key, stateOp.seq, located.reason, 'MediaWell could not reach this folder.');
-    if (rooted.status === 'fulfilled') {
+    let stateRefused = false;
+    const applyRoot = (root: 'unknown' | 'available' | 'unavailable') => {
       const record = authority(key);
-      if (rootOp.seq > record.rootSeq && rootOp.seq >= record.deadSeq && stateRef.current.collections[key]) { record.rootSeq = rootOp.seq; dispatch({ type: 'root', key, root: rooted.value.root }); }
-    }
-    // A failed availability check beside a good state answer leaves the folder's status 'unknown'; it is not a verdict.
+      if (!alive.current || stateRefused || rootOp.seq <= record.rootSeq || rootOp.seq < record.deadSeq || !stateRef.current.collections[key]) return false;
+      record.rootSeq = rootOp.seq;
+      dispatch({ type: 'root', key, root });
+      return true;
+    };
+    // Apply each settlement immediately: a blocked filesystem check must not hold a known
+    // revocation hostage, nor may discovery metadata stand in for checked availability.
+    const located = browseApi.state(key, stateOp.signal).then(location => {
+      if (!alive.current) return;
+      const held = stateRef.current.collections[key];
+      const recovering = !!held && (held.disconnected || !!held.failure);
+      if (applyState(key, stateOp.seq, { type: 'location', location }) && recovering && !held?.retrieved) void pump(key);
+    }).catch(error => {
+      if (!alive.current || isCancelled(error)) return;
+      if (failure(key, stateOp.seq, error, 'MediaWell could not reach this folder.')) {
+        stateRefused = true;
+        rootOp.abort();
+      }
+    }).finally(stateOp.finish);
+    const rooted = browseApi.availability(key, rootOp.signal).then(result => {
+      applyRoot(result.root);
+    }).catch(error => {
+      if (!alive.current || isCancelled(error)) return;
+      if (!applyRoot('unknown')) return;
+      // Missing/revoked references are definitive. Transport/server failure withdraws
+      // certainty without inventing a verdict about the folder itself.
+      if (error instanceof BrowseRequestError && (error.status === 404 || error.status === 409)) {
+        failure(key, rootOp.seq, error, 'MediaWell could not reach this folder.');
+      }
+    }).finally(rootOp.finish);
+    await Promise.all([located, rooted]);
   }, [pump]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const activeFolder = state.activeKey && state.activeKey !== CATALOGUE_KEY ? state.activeKey : null;

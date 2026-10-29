@@ -205,3 +205,38 @@ w.scenarios = {
   },
 };
 w.ready = true;
+
+
+w.scenarios.rootFailure = async (definitive = false, holdState = false) => {
+  await fresh();
+  w.loc = loc({ discovery: 'complete', inventoryComplete: true, foundCount: 1 });
+  w.respond.page = () => ok(page([item(1)], { cursor: null, discovery: 'complete', inventoryComplete: true, foundCount: 1 }));
+  await w.b.openFolder();
+  await until(() => w.b.active?.root === 'available', 'initial checked availability');
+  await wait(60);
+  if (holdState) w.hold.state = 1;
+  w.respond.availability = () => definitive ? gone() : new Response('{}', { status: 503 });
+  w.b.recheck();
+  await wait(150);
+  const during = snapshot();
+  for (const entry of w.pending.filter((p: any) => p.channel === 'state')) entry.resolve(ok(w.loc));
+  await wait(80);
+  return { during, after: snapshot() };
+};
+w.scenarios.stateFailureHeldRoot = async () => {
+  await fresh();
+  w.loc = loc({ discovery: 'complete', inventoryComplete: true, foundCount: 1 });
+  w.respond.page = () => ok(page([item(1)], { cursor: null, discovery: 'complete', inventoryComplete: true, foundCount: 1 }));
+  await w.b.openFolder();
+  await until(() => w.b.active?.root === 'available', 'initial checked availability');
+  await wait(60);
+  w.hold.availability = 1;
+  w.respond.state = () => gone();
+  w.b.recheck();
+  await until(() => w.pending.some((p: any) => p.channel === 'availability'), 'held root');
+  await wait(150);
+  const during = snapshot();
+  w.pending.find((p: any) => p.channel === 'availability').resolve(ok({ locationId: ID, engineEpoch: 'e1', root: 'available' }));
+  await wait(80);
+  return { during, after: snapshot() };
+};

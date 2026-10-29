@@ -82,7 +82,7 @@ export type BrowseAction =
   | { type: 'opened'; location: BrowseLocationState }
   /** `keepFlags`: the page started before a newer state answer, so it adds rows but does not move discovery flags. */
   | { type: 'page'; page: BrowsePage; keepFlags?: boolean }
-  | { type: 'root'; key: string; root: 'available' | 'unavailable' }
+  | { type: 'root'; key: string; root: 'unknown' | 'available' | 'unavailable' }
   | { type: 'location'; location: BrowseLocationState }
   | { type: 'catalogue'; items: CollectionItem[] }
   | { type: 'activate'; key: string }
