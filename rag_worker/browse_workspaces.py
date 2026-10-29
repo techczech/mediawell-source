@@ -83,10 +83,40 @@ class WorkspaceOperations:
                     or not isinstance(record['associations'], list)
                     or len(record['associations']) > 4096):
                 raise ValueError('manifest schema')
+            root = record['root']
+            if (not isinstance(root.get('parts'), list)
+                    or any(not isinstance(part, str) or not part or part in ('.', '..') or '/' in part or '\x00' in part for part in root['parts'])
+                    or any(not isinstance(root.get(key), str) or not root[key] for key in ('device', 'inode', 'engineEpoch', 'locationId'))):
+                raise ValueError('root schema')
+            for link in record['associations']:
+                if not isinstance(link, dict):
+                    raise ValueError('association schema')
+                SavedRef.model_validate(link['target'])
+                SavedRef.model_validate(link['text'])
+            previews = record.get('previews', {})
+            if not isinstance(previews, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in previews.items()):
+                raise ValueError('preview schema')
             WorkspaceView.model_validate(record['view'])
         except (KeyError, TypeError, ValueError, ValidationError):
             raise BrowseError(409, REFUSED) from None
         return record
+
+    @staticmethod
+    def _validate_row(row):
+        try:
+            if not isinstance(row, dict):
+                raise ValueError('row schema')
+            SavedRef.model_validate({key: row[key] for key in ('locationId', 'itemId', 'revision')})
+            names = row.get('sourceNames')
+            digest = row.get('contentHash')
+            if (not isinstance(names, list) or not names
+                    or any(not isinstance(n, str) or not n or n in ('.', '..') or '/' in n or '\x00' in n for n in names)
+                    or (digest is not None and (not isinstance(digest, str) or len(digest) != 64
+                        or any(c not in '0123456789abcdef' for c in digest)))):
+                raise ValueError('source mapping schema')
+        except (KeyError, TypeError, ValueError):
+            raise BrowseError(409, REFUSED) from None
+        return row
 
     def _existing(self):
         # Opening existing metadata is allowed; listing unsaved browsing creates nothing.
@@ -99,7 +129,8 @@ class WorkspaceOperations:
     @staticmethod
     def _check_view(view, rows):
         wanted = {(r.locationId, r.itemId, r.revision) for r in view.selection + ([view.anchor] if view.anchor else [])}
-        refs = {(row['locationId'], row['itemId'], row['revision']) for row in rows if (row['locationId'], row['itemId'], row['revision']) in wanted}
+        checked = (WorkspaceOperations._validate_row(row) for row in rows)
+        refs = {(row['locationId'], row['itemId'], row['revision']) for row in checked if (row['locationId'], row['itemId'], row['revision']) in wanted}
         for ref in view.selection + ([view.anchor] if view.anchor else []):
             if (ref.locationId, ref.itemId, ref.revision) not in refs:
                 raise BrowseError(404, 'The selected item does not belong to this workspace.')
@@ -134,6 +165,7 @@ class WorkspaceOperations:
                         # Recheck prefix without materialising saved inventory or rehashing content.
                         index = 0
                         for saved in store.rows(workspace):
+                            self._validate_row(saved)
                             if index >= len(location.order):
                                 raise BrowseError(409, 'Saved inventory prefix changed.')
                             item = location.items[location.order[index]]
@@ -203,11 +235,11 @@ class WorkspaceOperations:
     def list(self, offset=0, limit=50):
         with self._lock:
             store = self._existing()
-            records = [self._validate(record) for record in store.workspaces()] if store else []
-            page = [self._public(record) for record in records[offset:offset + limit]]
+            records, next_offset = store.workspace_page(offset, limit) if store else ([], None)
+            page = [self._public(self._validate(record)) for record in records]
             if len(encoded(page)) > MAX_SNAPSHOT:
                 raise BrowseError(413, 'Workspace list is too large. Request fewer entries.')
-            return {'workspaces': page, 'nextOffset': offset + limit if offset + limit < len(records) else None}
+            return {'workspaces': page, 'nextOffset': next_offset}
 
     def load(self, workspace, offset=0, limit=250, generation=None):
         with self._lock:
@@ -218,7 +250,7 @@ class WorkspaceOperations:
             record = store.load(workspace, offset, limit, generation)
             try:
                 for row in record['items']:
-                    SavedRef.model_validate({key: row[key] for key in ('locationId', 'itemId', 'revision')})
+                    self._validate_row(row)
             except (KeyError, TypeError, ValueError):
                 raise BrowseError(409, REFUSED) from None
             items = [{**row, 'availability': 'offline', 'previewState': 'not-prepared',

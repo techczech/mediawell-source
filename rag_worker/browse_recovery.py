@@ -33,15 +33,11 @@ class WorkspaceRecovery:
         return store, record
 
     def reopen(self, workspace):
-        """Main control only. Path comes from authenticated private metadata."""
+        """Saved authentication checks integrity, never independent native approval."""
         with self.operations._lock:
-            _, record = self.record(workspace)
-            root = record['root']
-            try:
-                result = self.operations.registry.grant('/' + '/'.join(root['parts']), root['device'], root['inode'])
-            except BrowseError:
-                return {'workspaceId': workspace, 'availability': 'offline', 'locationId': None}
-            return {'workspaceId': workspace, 'availability': 'checking', 'locationId': result['locationId']}
+            self.record(workspace)
+            return {'workspaceId': workspace, 'availability': 'needs-native-choice',
+                    'locationId': None}
 
     def recover(self, workspace, location_id, offset=0, limit=250):
         """location_id must already be native-granted; this operation never grants paths."""
@@ -54,6 +50,7 @@ class WorkspaceRecovery:
             location = registry._location(location_id)
             bindings = []
             for row in page['items']:
+                self.operations._validate_row(row)
                 with location.lock:
                     item = next((i for i in location.items.values() if i.names == tuple(row.get('sourceNames', []))), None)
                 if item is None or not row.get('contentHash'):
@@ -105,7 +102,7 @@ class WorkspaceRecovery:
         """Persist only a requested representation, bound to saved bytes and JPEG bytes."""
         with self.operations._lock:
             store, record = self.record(workspace)
-            found = next(((i, r) for i, r in enumerate(store.rows(workspace)) if r['itemId'] == item_id), None)
+            found = next(((i, r) for i, r in enumerate(store.rows(workspace)) if self.operations._validate_row(r)['itemId'] == item_id), None)
             row = found[1] if found else None
             if row is None:
                 raise BrowseError(404, 'This item is not saved.')

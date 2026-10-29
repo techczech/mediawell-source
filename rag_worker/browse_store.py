@@ -194,18 +194,34 @@ class BrowseStore:
                         latest[workspace] = name
         return latest
 
-    def _record(self, workspace):
+    def _record(self, workspace, names=None):
         if not isinstance(workspace, str) or not NAME.fullmatch(workspace):
             raise ValueError('invalid workspace')
-        name = self._manifests().get(workspace)
+        name = (self._manifests() if names is None else names).get(workspace)
         if name is None:
             raise ValueError('unknown workspace')
         value = json.loads(self._read(name, 256 * 1024))
-        if len(value.get('pages', [])) > 2048:
+        if not isinstance(value, dict):
+            raise ValueError('manifest must be an object')
+        if not isinstance(value.get('pages'), list) or len(value['pages']) > 2048:
             raise ValueError('page reference budget')
         value['_generation'] = name.rsplit('-', 1)[1]
         if value.get('version') != 1 or value.get('workspaceId') != workspace or not isinstance(value.get('pages'), list):
             raise ValueError('invalid manifest')
+        if any(not isinstance(key, str) or not KEY.fullmatch(key) for key in value['pages']):
+            raise ValueError('invalid page references')
+        if type(value.get('itemCount')) is not int or not 0 <= value['itemCount'] <= 512000:
+            raise ValueError('invalid item count')
+        counts = value.get('pageCounts')
+        if counts is not None and (not isinstance(counts, list) or len(counts) != len(value['pages'])
+                or any(type(n) is not int or not 1 <= n <= PAGE_ITEMS for n in counts)
+                or sum(counts) != value['itemCount']):
+            raise ValueError('invalid page counts')
+        if (not isinstance(value.get('root'), dict) or not isinstance(value.get('view'), dict)
+                or not isinstance(value.get('associations'), list)
+                or any(not isinstance(link, dict) or not isinstance(link.get('target'), dict)
+                       or not isinstance(link.get('text'), dict) for link in value['associations'])):
+            raise ValueError('invalid nested manifest')
         generation = value.pop('_generation')
         tag = value.pop('authentication', None)
         if tag is not None:
@@ -244,8 +260,18 @@ class BrowseStore:
             except (OSError, ValueError, TypeError, KeyError, OverflowError):
                 raise BrowseError(409, REFUSED) from None
 
+    def workspace_page(self, offset=0, limit=50):
+        def operation():
+            if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 100:
+                raise ValueError('workspace page bounds')
+            names = self._manifests()
+            identities = sorted(names)
+            return ([self._record(workspace, names) for workspace in identities[offset:offset + limit]],
+                    offset + limit if offset + limit < len(identities) else None)
+        return self._guard(operation)
+
     def workspaces(self):
-        return self._guard(lambda: [self._record(workspace) for workspace in sorted(self._manifests())])
+        return self.workspace_page()[0]
 
     def _page(self, key):
         if not isinstance(key, str) or not KEY.fullmatch(key):
@@ -254,7 +280,7 @@ class BrowseStore:
         if hashlib.sha256(data).hexdigest() != key:
             raise ValueError('page changed')
         rows = json.loads(data)
-        if not isinstance(rows, list) or not 1 <= len(rows) <= PAGE_ITEMS:
+        if not isinstance(rows, list) or not 1 <= len(rows) <= PAGE_ITEMS or any(not isinstance(row, dict) for row in rows):
             raise ValueError('invalid page')
         return rows
 

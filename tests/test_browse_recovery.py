@@ -95,9 +95,12 @@ assert get(route).json()['availability']=='offline'
 response=client.post('/api/browse-control/workspaces/'+workspace+'/reopen',json={},headers={**AUTH,'x-mediawell-browse-control':CONTROL})
 assert response.status_code==200,response.text
 if os.environ.get('SOURCE_MISSING'):
-    assert response.json()['availability']=='offline',response.text
+    assert response.json()['availability']=='needs-native-choice',response.text
+    assert response.json()['locationId'] is None,response.text
 else:
-    location=response.json()['locationId']
+    assert response.json()['availability']=='needs-native-choice',response.text
+    assert response.json()['locationId'] is None,response.text
+    location=grant(Path(os.environ['TEST_BASE'])/'granted').json()['locationId']
     settle(location)
     response=client.post('/api/browse-control/workspaces/'+workspace+'/recover',json={'locationId':location},headers={**AUTH,'x-mediawell-browse-control':CONTROL})
     assert response.status_code==200,response.text
