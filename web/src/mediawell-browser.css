@@ -1,0 +1,61 @@
+/* Folder gallery and inspector. Geometry follows the approved mockup (rail, header, tools,
+   card grid, optional inspector, footer); colours come from the app's own theme variables. */
+.mw-browser{display:flex;flex:1;min-height:0;background:var(--surface);color:var(--text)}
+.mw-locations{width:200px;flex:none;background:var(--soft);border-right:1px solid var(--line);padding:14px 10px;display:flex;flex-direction:column;gap:4px;overflow:auto}
+.mw-app .mw-open-folder{justify-content:center;font-weight:650;padding:9px 10px;margin-bottom:10px}
+.mw-rail-label{font-size:10px;letter-spacing:1.4px;text-transform:uppercase;color:var(--muted);margin:10px 4px 4px}
+.mw-location{display:flex;align-items:stretch;gap:2px}
+.mw-app .mw-location>button:first-child{flex:1;min-width:0;border-color:transparent;background:transparent;text-align:left;padding:8px;align-items:flex-start}
+.mw-app .mw-location.active>button:first-child{background:var(--selected);border-color:var(--line)}
+.mw-location span{display:flex;flex-direction:column;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mw-location small{color:var(--muted);font-size:11px}
+.mw-app .mw-location-close{border-color:transparent;background:transparent;padding:4px;align-self:center}
+.mw-rail-status{margin-top:auto;font-size:11px;color:var(--muted);padding:8px 4px 0}
+.mw-collection{flex:1;min-width:0;display:flex;flex-direction:column}
+.mw-collection-header{padding:16px 20px 8px}
+.mw-breadcrumb{font-size:11px;color:var(--muted)}
+.mw-collection-header h1{font-size:22px;font-weight:650;letter-spacing:-.4px;margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mw-collection-tools{display:flex;gap:8px;padding:0 20px 12px;align-items:center}
+.mw-search{flex:1;min-width:0;display:flex;align-items:center;gap:7px;border:1px solid var(--line);border-radius:6px;padding:0 9px;background:var(--surface);color:var(--muted)}
+.mw-search input{flex:1;border:0;background:transparent;outline:0;padding:8px 0;font-size:13px}
+.mw-app .mw-search button{border:0;padding:3px;background:transparent}
+.mw-collection-tools select{border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);padding:7px 8px;font-size:12px}
+.mw-banner{display:flex;align-items:center;gap:8px;margin:0 20px 10px;border:1px solid var(--line);background:var(--selected);padding:8px 10px;border-radius:6px;font-size:12px;line-height:1.5}
+.mw-banner>span{flex:1}
+.mw-banner.warning{background:#fbefe7;border-color:#d4a889;color:#7b4023}
+:root[data-theme=dark] .mw-banner.warning{background:#3a2b22;color:#f0c9ad}
+.mw-spin{animation:mw-spin 1s linear infinite}@keyframes mw-spin{to{transform:rotate(360deg)}}
+.mw-collection-stage{flex:1;min-height:0;display:flex}
+.mw-collection-main{flex:1;min-width:0;display:flex;flex-direction:column;background:var(--surface)}
+.mw-gallery-scroll{flex:1;min-height:0;overflow:auto;padding:0 16px 16px}
+.mw-gallery-spacer{box-sizing:border-box;position:relative}
+.mw-gallery-grid{display:grid}
+.mw-app .mw-tile{display:flex;flex-direction:column;align-items:stretch;gap:0;padding:0;overflow:hidden;text-align:left;border-radius:7px;background:var(--surface);border-color:var(--line)}
+.mw-app .mw-tile.selected{border-color:var(--green);box-shadow:0 0 0 2px var(--green)}
+.mw-tile-art{display:block;background:var(--soft);overflow:hidden;flex:none}
+.mw-tile-art img{width:100%;height:100%;object-fit:cover;display:block}
+.mw-tile-placeholder{height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;color:var(--muted);text-align:center;padding:8px}
+.mw-tile strong{margin:8px 9px 0;font-size:12px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mw-tile small{margin:3px 9px 0;color:var(--muted);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mw-browse-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;gap:10px;color:var(--muted);padding:30px}
+.mw-browse-empty h2{color:var(--text);font-size:18px}
+.mw-browse-error{color:#7b4023;font-size:12px}
+.mw-browse-inspector{width:300px;flex:none;border-left:1px solid var(--line);background:var(--soft);display:flex;flex-direction:column;min-height:0}
+.mw-browse-inspector>header{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;border-bottom:1px solid var(--line)}
+.mw-browse-inspector h2{font-size:12px;text-transform:uppercase;letter-spacing:1px;color:var(--muted)}
+.mw-inspector-body{overflow:auto;padding:14px;display:flex;flex-direction:column;gap:8px}
+.mw-inspector-preview{background:var(--surface);border:1px solid var(--line);border-radius:6px;min-height:120px;display:grid;place-items:center;overflow:hidden}
+.mw-inspector-preview img{width:100%;max-height:320px;object-fit:contain;display:block}
+.mw-inspector-preview p{color:var(--muted);font-size:12px;padding:20px;text-align:center}
+.mw-browse-inspector h3{font-size:14px;overflow-wrap:anywhere}
+.mw-inspector-kind{color:var(--muted);font-size:12px}
+.mw-browse-inspector dl{display:grid;grid-template-columns:auto 1fr;gap:4px 10px;margin:4px 0;font-size:12px}
+.mw-browse-inspector dt{color:var(--muted)}.mw-browse-inspector dd{margin:0;overflow-wrap:anywhere}
+.mw-inspector-empty,.mw-inspector-outside,.mw-inspector-note{font-size:12px;color:var(--muted);line-height:1.5}
+.mw-inspector-empty{padding:30px 16px;text-align:center;display:flex;flex-direction:column;gap:8px;align-items:center}
+.mw-inspector-outside{background:var(--selected);border:1px solid var(--line);padding:6px 8px;border-radius:5px;color:var(--text)}
+.mw-collection-footer{display:flex;gap:16px;align-items:center;height:32px;border-top:1px solid var(--line);padding:0 16px;font-size:11px;color:var(--muted);background:var(--soft)}
+.mw-footer-right{margin-left:auto}
+@media (max-width:1050px){.mw-locations{width:150px}.mw-collection-header,.mw-collection-tools{padding-left:14px;padding-right:14px}.mw-browse-inspector{width:240px}}
+@media (max-width:760px){.mw-locations{width:112px}.mw-browse-inspector{width:204px}.mw-footer-right{display:none}.mw-collection-tools{flex-wrap:wrap}.mw-search{flex-basis:100%}}
+@media (max-width:540px){.mw-locations{display:none}.mw-browse-inspector{width:43%}}

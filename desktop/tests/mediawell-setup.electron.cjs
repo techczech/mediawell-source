@@ -47,7 +47,11 @@ app.whenReady().then(async () => {
   const disabled = label => js(`(() => { const b = [...document.querySelectorAll('aside.mw-setup button')].find(b => b.textContent.trim().includes(${JSON.stringify(label)})); return b ? b.disabled : null; })()`);
   const calls = async name => (await fx('fx.calls.slice()')).filter(call => call === name).length;
   const capture = async name => { await delay(200); await fs.writeFile(path.join(root, '.build/mediawell-setup-views', name + '.png'), (await window.webContents.capturePage()).toPNG()); shots.push(name); };
-  const load = async query => { await window.loadURL(base + '/' + query); await waitFor(() => js(`document.querySelectorAll('.recording-row').length === 2`), 'library rows');
+  const load = async query => { await window.loadURL(base + '/' + query);
+    // Browse is now the opening view; these retained journeys start from the Library view.
+    await waitFor(() => js(`!!document.querySelector('nav[aria-label="Workspace views"] button:nth-child(2)')`), 'workspace views');
+    await js(`document.querySelector('nav[aria-label="Workspace views"] button:nth-child(2)').click()`);
+    await waitFor(() => js(`document.querySelectorAll('.recording-row').length === 2`), 'library rows');
     await waitFor(() => fx('fx.desktopReads > 0'), 'initial model readiness');
     await delay(120);
     assert.equal(await js(`!!document.querySelector('.modal')`), false, 'missing models must not force a dialog before the Library'); };

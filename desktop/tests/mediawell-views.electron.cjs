@@ -45,9 +45,11 @@ app.whenReady().then(async () => {
   const click = async selector => { assert(await js(`!!document.querySelector(${JSON.stringify(selector)})`), selector); await js(`document.querySelector(${JSON.stringify(selector)}).click()`); await delay(90); };
   const text = selector => js(`document.querySelector(${JSON.stringify(selector)})?.textContent`);
   const input = async (selector, value) => { await js(`(()=>{const e=document.querySelector(${JSON.stringify(selector)});const proto=e.tagName==='SELECT'?HTMLSelectElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(proto,'value').set.call(e,${JSON.stringify(value)});e.dispatchEvent(new Event(e.tagName==='SELECT'?'change':'input',{bubbles:true}));})()`); await delay(90); };
-  const view = async label => { await click(`nav[aria-label="Workspace views"] button:nth-child(${label === 'Library' ? 1 : label === 'Research Desk' ? 2 : 3})`); await waitFor(() => js(`document.activeElement?.textContent===${JSON.stringify(label)}`), label + ' focus'); };
+  const view = async label => { await click(`nav[aria-label="Workspace views"] button:nth-child(${label === 'Library' ? 2 : label === 'Research Desk' ? 3 : 4})`); await waitFor(() => js(`document.activeElement?.textContent===${JSON.stringify(label)}`), label + ' focus'); };
   const key = async (keyCode, modifiers = []) => { window.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers }); window.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers }); await delay(120); };
   const capture = async name => { await delay(150); await fs.writeFile(path.join(root, '.build/mediawell-locked-views', name + '.png'), (await window.webContents.capturePage()).toPNG()); };
+  // Browse is now the opening view (first in the rail); the retained journeys start from Library.
+  await click('nav[aria-label="Workspace views"] button:nth-child(2)');
   await waitFor(() => js(`document.querySelectorAll('.recording-row').length===6`), 'mixed library');
   assert.equal(window.isVisible(), false);
   assert.equal(window.webContents.getBackgroundThrottling(), false);

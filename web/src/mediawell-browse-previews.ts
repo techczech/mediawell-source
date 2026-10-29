@@ -1,0 +1,123 @@
+// Viewport-demand preview loading: at most four requests at once, each cancellable, with
+// retained results bounded in both count and bytes. Object URLs are revoked on eviction and
+// on dispose, and a response that arrives after its request was cancelled is dropped.
+export const PREVIEW_CONCURRENCY = 4;
+export const PREVIEW_RETAINED = { entries: 300, bytes: 64 * 1024 * 1024 } as const;
+
+export type PreviewResult = { state: 'ready'; url: string } | { state: 'failed' };
+type Waiter = (result: PreviewResult) => void;
+type Job = { key: string; url: string; waiters: Set<Waiter>; controller: AbortController | null; running: boolean };
+
+export type PreviewDeps = {
+  fetchImage: (url: string, signal: AbortSignal) => Promise<Blob>;
+  createURL: (blob: Blob) => string;
+  revokeURL: (url: string) => void;
+};
+
+export const browserPreviewDeps: PreviewDeps = {
+  fetchImage: async (url, signal) => {
+    const response = await fetch(url, { signal });
+    if (!response.ok) throw new Error('preview refused');
+    return response.blob();
+  },
+  createURL: blob => URL.createObjectURL(blob),
+  revokeURL: url => URL.revokeObjectURL(url),
+};
+
+export class PreviewQueue {
+  private jobs = new Map<string, Job>();
+  private pending: Job[] = [];
+  private kept = new Map<string, { url: string; bytes: number }>();
+  private keptBytes = 0;
+  private active = 0;
+  private disposed = false;
+  /** Highest number of simultaneous requests seen; for the bounded-concurrency check. */
+  peak = 0;
+  constructor(private deps: PreviewDeps = browserPreviewDeps, private concurrency = PREVIEW_CONCURRENCY) {}
+
+  get retained() { return { entries: this.kept.size, bytes: this.keptBytes }; }
+  get inFlight() { return this.active; }
+  get queued() { return this.pending.length; }
+
+  peek(key: string): PreviewResult | null {
+    const hit = this.kept.get(key);
+    if (!hit) return null;
+    this.kept.delete(key); this.kept.set(key, hit); // most recently used last
+    return { state: 'ready', url: hit.url };
+  }
+
+  /** Ask for a preview; returns a cancel function. Repeated requests for one key share one job. */
+  request(key: string, url: string, onResult: Waiter): () => void {
+    if (this.disposed) return () => {};
+    const hit = this.peek(key);
+    if (hit) { onResult(hit); return () => {}; }
+    let job = this.jobs.get(key);
+    if (!job) {
+      job = { key, url, waiters: new Set(), controller: null, running: false };
+      this.jobs.set(key, job);
+      this.pending.push(job);
+    }
+    job.waiters.add(onResult);
+    this.pump();
+    return () => this.cancel(key, onResult);
+  }
+
+  private cancel(key: string, waiter: Waiter) {
+    const job = this.jobs.get(key);
+    if (!job) return;
+    job.waiters.delete(waiter);
+    if (job.waiters.size) return;
+    // Nobody wants it any more: abandon it, aborting the request if it already started.
+    this.jobs.delete(key);
+    this.pending = this.pending.filter(other => other !== job);
+    job.controller?.abort();
+  }
+
+  private pump() {
+    while (!this.disposed && this.active < this.concurrency && this.pending.length) {
+      const job = this.pending.shift()!;
+      job.running = true;
+      job.controller = new AbortController();
+      this.active++;
+      this.peak = Math.max(this.peak, this.active);
+      void this.run(job);
+    }
+  }
+
+  private async run(job: Job) {
+    let result: PreviewResult;
+    try {
+      const blob = await this.deps.fetchImage(job.url, job.controller!.signal);
+      if (this.jobs.get(job.key) !== job || job.controller!.signal.aborted || this.disposed) result = { state: 'failed' }; // stale: dropped
+      else { result = { state: 'ready', url: this.keep(job.key, blob) }; }
+    } catch { result = { state: 'failed' }; }
+    finally { this.active--; }
+    if (this.jobs.get(job.key) === job) {
+      this.jobs.delete(job.key);
+      for (const waiter of job.waiters) waiter(result);
+    }
+    this.pump();
+  }
+
+  private keep(key: string, blob: Blob): string {
+    const url = this.deps.createURL(blob);
+    const old = this.kept.get(key);
+    if (old) { this.deps.revokeURL(old.url); this.keptBytes -= old.bytes; this.kept.delete(key); }
+    this.kept.set(key, { url, bytes: blob.size });
+    this.keptBytes += blob.size;
+    while (this.kept.size > 1 && (this.kept.size > PREVIEW_RETAINED.entries || this.keptBytes > PREVIEW_RETAINED.bytes)) {
+      const [oldest, value] = this.kept.entries().next().value!;
+      this.kept.delete(oldest); this.keptBytes -= value.bytes; this.deps.revokeURL(value.url);
+    }
+    return url;
+  }
+
+  /** Cancels all work and revokes every retained URL. */
+  dispose() {
+    this.disposed = true;
+    for (const job of this.jobs.values()) job.controller?.abort();
+    this.jobs.clear(); this.pending = [];
+    for (const value of this.kept.values()) this.deps.revokeURL(value.url);
+    this.kept.clear(); this.keptBytes = 0;
+  }
+}

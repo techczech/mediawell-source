@@ -4,10 +4,11 @@ import { useArchiveDesktop } from './archive-desktop';
 import { usePreferences } from './session-commands';
 import { useResearch,type ResearchOperation } from './mediawell-research';
 import { useRuntimeSetup } from './mediawell-setup';
-export type LibraryView='library'|'research'|'media';
+import { useBrowse } from './mediawell-browse-controller';
+export type LibraryView='browse'|'library'|'research'|'media';
 export function useMediaWell() {
   const preferences=usePreferences();
-  const [view,setView]=useState<LibraryView>('library');
+  const [view,setView]=useState<LibraryView>('browse');
   const [panel,setPanel]=useState<string|null>(null);
   const [status,setStatus]=useState<Status|null>(null);
   const [recordings,setRecordings]=useState<Recording[]>([]);
@@ -33,6 +34,7 @@ export function useMediaWell() {
   const [instructions,setInstructions]=useState('');
   const [inspector,setInspector]=useState(true);
   const research=useResearch(true);
+  const browse=useBrowse(recordings);
   const busy=searchPending||research.busy;
   const queryInput=useRef<HTMLInputElement>(null);
   const libraryInput=useRef<HTMLInputElement>(null);
@@ -184,12 +186,15 @@ export function useMediaWell() {
     { id: 'desktop-processing-setup',label: 'Processing setup',shortcut: '',run: () => { setPanel(current => current==='get-started'? null:current); setup.openPanel(); } },
     { id: 'search',label: 'Search all recordings',shortcut: '',run: () => { setPanel(null); requestAnimationFrame(() => queryInput.current?.focus()); } },
     { id: 'library',label: 'Find a recording',shortcut: '',run: () => { setPanel(null); setView('library'); requestAnimationFrame(() => libraryInput.current?.focus()); } },
-    ...(['library','research','media'] as const).map(value => ({ id: `view-${value}`,label: `Show ${value} view`,shortcut: '',run: () => switchView(value) })),
+    ...(['browse','library','research','media'] as const).map(value => ({ id: `view-${value}`,label: `Show ${value} view`,shortcut: '',run: () => switchView(value) })),
     { id: 'run',label: 'Find matching passages',shortcut: '',run: () => void search() },
     { id: 'ask',label: 'Answer from sources',shortcut: '',run: () => void startResearch('ask') },
     { id: 'clear',label: 'Clear recording filter',shortcut: '',run: () => setScope('') },
     { id: 'refresh',label: 'Refresh archive coverage',shortcut: '',run: () => void refresh() },
-    { id: 'inspector',label: 'Show or hide source player',shortcut: '',run: () => setInspector(v => !v) },
+    { id: 'inspector',label: 'Show or hide source player',shortcut: '',run: () => view==='browse'? browse.setInspector(!browse.inspector):setInspector(v => !v) },
+    ...(browse.canOpen? [{ id: 'browse-open',label: 'Open folder',shortcut: '',run: () => { switchView('browse'); void browse.openFolder(); } }]:[]),
+    ...(browse.active?.source==='folder'&&browse.active.discovery==='running'? [{ id: 'browse-stop',label: 'Stop looking for files',shortcut: '',run: () => void browse.stop() }]:[]),
+    ...(browse.active?.source==='folder'&&browse.active.discovery==='stopped'&&!browse.active.inventoryComplete&&!browse.active.disconnected? [{ id: 'browse-resume',label: 'Resume looking for files',shortcut: '',run: () => void browse.resume() }]:[]),
     ...(selected? [
       { id: 'inspect',label: 'Inspect selected source',shortcut: '',run: () => { setInspector(true); switchView('media'); },context: true },
       { id: 'copy',label: 'Copy source reference',shortcut: '',run: () => { void navigator.clipboard.writeText(`${selected.title} · ${selected.media_kind==='image'? `${selected.width} × ${selected.height}`:`${selected.start}–${selected.end} seconds`}`).catch(() => setError('The source reference could not be copied.')); },context: true },
@@ -216,7 +221,7 @@ export function useMediaWell() {
     preferences,view,switchView,panel,setPanel,heading,status,recordings,visible,loading,error,setError,
     query,setQuery,queryInput,filter,setFilter,libraryInput,mediaKind,setMediaKind,mode,setMode,scope,setScope,sort,setSort,
     results,passages,selected,source,sourceId,playbackTime,setPlaybackTime,sourceLoading,selectSource,choose,coverage,searchLabel,searchSnapshot,search,busy,
-    summarySelection,toggleSummary,instructions,setInstructions,startResearch,inspector,player,desktop,research,setup,commands,refresh
+    summarySelection,toggleSummary,instructions,setInstructions,startResearch,inspector,player,desktop,research,setup,commands,refresh,browse
   };
 }
 export type MediaWellController=ReturnType<typeof useMediaWell>;

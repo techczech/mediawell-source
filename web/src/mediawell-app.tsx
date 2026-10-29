@@ -1,4 +1,4 @@
-import { Film,HelpCircle,Images,LayoutList,Library,ListChecks,MessageSquare,Plus,Radio,Search,Settings2,Wrench,X } from 'lucide-react';
+import { Film,FolderOpen,HelpCircle,Images,LayoutList,Library,ListChecks,MessageSquare,Plus,Radio,Search,Settings2,Wrench,X } from 'lucide-react';
 import { registry } from '../../shared/mediawell-shell.mjs';
 import { DesktopPanel } from './archive-desktop';
 import { CommandPanel } from './session-commands';
@@ -8,6 +8,7 @@ import { useMediaWell,type MediaWellController } from './mediawell-controller';
 import { EvidenceList,MediaIcon,SourceInspection } from './mediawell-evidence';
 import { TeachingPage,useTeaching } from './mediawell-onboarding';
 import { SetupPanel } from './mediawell-setup-panel';
+import { MediaBrowser } from './mediawell-browser';
 import './mediawell-views.css';
 import logo from './assets/mediawell-logo';
 function LibraryTable({ app }: {
@@ -228,7 +229,7 @@ export default function MediaWellApp() {
   const app=useMediaWell();
   const teaching=useTeaching(app);
   const bindings=registry.bindingsOf(app.preferences.prefs.bindings);
-  const name=app.view==='library'? 'Library':app.view==='research'? 'Research Desk':'Media';
+  const name=app.view==='browse'? 'Browse':app.view==='library'? 'Library':app.view==='research'? 'Research Desk':'Media';
   const commands=[...app.commands,...teaching.commands];
   const page=app.panel==='get-started';
   return <div className={`mw-app mw-view-${app.view}`}>
@@ -269,7 +270,7 @@ export default function MediaWellApp() {
         <aside className="mw-rail">
           <h2>Workspace</h2>
           <nav aria-label="Workspace views">
-            {([{ id: 'library',label: 'Library',Icon: LayoutList },{ id: 'research',label: 'Research Desk',Icon: MessageSquare },{ id: 'media',label: 'Media',Icon: Film }] as const).map(({ id,label,Icon }) => <button
+            {([{ id: 'browse',label: 'Browse',Icon: FolderOpen },{ id: 'library',label: 'Library',Icon: LayoutList },{ id: 'research',label: 'Research Desk',Icon: MessageSquare },{ id: 'media',label: 'Media',Icon: Film }] as const).map(({ id,label,Icon }) => <button
               key={id}
               aria-current={app.view===id? 'page':undefined}
               onClick={() => app.switchView(id)}>
@@ -277,6 +278,7 @@ export default function MediaWellApp() {
               {label}
             </button>)}
           </nav>
+          {app.view!=='browse'&&<>
           <h3>Library</h3>
           <label className="mw-filter">
             <Search size={14} />
@@ -310,15 +312,16 @@ export default function MediaWellApp() {
               {r.title}
             </button>)}
           </div>}
+          </>}
           <OperationalState app={app} />
           <button className="mw-add" onClick={() => app.desktop.execute('desktop-archive')}>
             <Plus size={16} />Add media</button>
         </aside>
         <main className="mw-primary">
-          <h1 ref={app.heading} tabIndex={-1} className="mw-view-heading">
+          <h1 ref={app.heading} tabIndex={-1} className={app.view==='browse'? 'mw-sr-only':'mw-view-heading'}>
             {name}
           </h1>
-          <QueryTools app={app} />
+          {app.view!=='browse'&&<QueryTools app={app} />}
           {app.error&&<div className="error-message" role="alert">
             {app.error}
             <button onClick={() => void app.refresh()}>Refresh library</button>
@@ -333,7 +336,8 @@ export default function MediaWellApp() {
           {app.busy&&<p className="mw-working" role="status">
             {app.research.busy? 'Research is reading and reconciling the declared evidence scope…':'Finding ranked evidence…'}
           </p>}
-          <div className="mw-primary-scroll">
+          {app.view==='browse'&&<MediaBrowser browse={app.browse} onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }} />}
+          {app.view!=='browse'&&<div className="mw-primary-scroll">
 
             {app.view==='library'&&<LibraryTable app={app} />}
             {app.view==='research'&&<>
@@ -364,7 +368,7 @@ export default function MediaWellApp() {
               <h3 className="mw-jump-heading">Jump points in matching sources</h3>
               <EvidenceList app={app} />
             </>}
-          </div>
+          </div>}
         </main>
         <SetupPanel
           setup={app.setup}
@@ -372,7 +376,7 @@ export default function MediaWellApp() {
           openSettings={section => void app.desktop.bridge?.openSettings?.(section)}
           openModels={() => app.desktop.execute('desktop-models')}
           workBlock={setupWorkBlock(app)} />
-        {app.inspector&&<aside className="source-panel mw-evidence">
+        {app.inspector&&app.view!=='browse'&&<aside className="source-panel mw-evidence">
           <h2 className="mw-panel-heading">
             {app.view==='media'? app.selected?.media_kind==='image'? 'Image evidence':'Transcript and evidence':'Evidence'}
           </h2>

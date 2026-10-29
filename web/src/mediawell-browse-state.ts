@@ -1,0 +1,229 @@
+// Browse state shared by the folder gallery and the imported-library adapter.
+//
+// Pure: no fetch, no DOM. One reducer holds every opened collection; filter, sort and the
+// visible ordering are derived here once and fed to the grid. Identities are the ids the
+// engine issued (or the canonical catalogue id); a name, an index or a path is never an
+// identity. Filename filtering and sorting use the displayed name only and never inference.
+import type { BrowseDiscovery, BrowseItem, BrowseLocationState, BrowsePage } from './mediawell-browse-types';
+
+export type CollectionSource = 'folder' | 'catalogue';
+export type ItemKind = BrowseItem['kind'];
+
+/** One row in a collection. For a folder, `id` is the engine's item id; for the imported
+ *  library it is the canonical catalogue source id, unchanged. */
+export type CollectionItem = {
+  id: string;
+  source: CollectionSource;
+  /** Engine reference for folder items; null for catalogue rows. */
+  locationId: string | null;
+  revision: string | null;
+  name: string;
+  folder: string;
+  kind: ItemKind;
+  availability: BrowseItem['availability'];
+  sizeBytes: number | null;
+  width: number | null;
+  height: number | null;
+  duration: number | null;
+  catalogueId: string | null;
+  previewState: BrowseItem['previewState'];
+  /** Authenticated media URL for an image preview, or null when none can be requested. */
+  previewUrl: string | null;
+  /** Catalogue processing state, shown as-is ('pending', 'indexed', 'error', ...). */
+  status: string | null;
+};
+
+export const CATALOGUE_KEY = 'catalogue';
+
+export type Collection = {
+  key: string;
+  source: CollectionSource;
+  title: string;
+  /** Display path (folders only); never an authority. */
+  path: string;
+  locationId: string | null;
+  engineEpoch: string | null;
+  items: CollectionItem[];
+  cursor: string | null;
+  discovery: BrowseDiscovery;
+  inventoryComplete: boolean;
+  foundCount: number;
+  foundBytes: number;
+  /** Bytes of the rows held so far; the larger of this and the engine's count is shown. */
+  listedBytes: number;
+  skipped: number;
+  limitReached: boolean;
+  /** The location can no longer be reached (engine restarted, folder gone). */
+  disconnected: boolean;
+  failure: string | null;
+};
+
+export type BrowseSort = 'folder' | 'name' | 'kind';
+
+export type BrowseState = {
+  collections: Record<string, Collection>;
+  order: string[];
+  activeKey: string | null;
+  query: string;
+  sort: BrowseSort;
+  selectedId: string | null;
+  /** Set when a refresh dropped the selection; shown once, never silently re-pointed. */
+  notice: string | null;
+};
+
+export const initialBrowseState: BrowseState = { collections: {}, order: [], activeKey: null, query: '', sort: 'folder', selectedId: null, notice: null };
+
+export type BrowseAction =
+  | { type: 'opened'; location: BrowseLocationState }
+  | { type: 'page'; page: BrowsePage }
+  | { type: 'location'; location: BrowseLocationState }
+  | { type: 'catalogue'; items: CollectionItem[] }
+  | { type: 'activate'; key: string }
+  | { type: 'close'; key: string }
+  | { type: 'disconnected'; key: string }
+  | { type: 'failed'; key: string; message: string }
+  | { type: 'select'; id: string | null }
+  | { type: 'query'; query: string }
+  | { type: 'sort'; sort: BrowseSort }
+  | { type: 'dismiss-notice' };
+
+export function folderItem(row: BrowseItem, previewUrl: string | null): CollectionItem {
+  return {
+    id: row.itemId, source: 'folder', locationId: row.locationId, revision: row.revision, name: row.name, folder: row.folder,
+    kind: row.kind, availability: row.availability, sizeBytes: row.sizeBytes, width: row.width, height: row.height,
+    duration: row.duration, catalogueId: row.catalogueId, previewState: row.previewState, previewUrl, status: null,
+  };
+}
+
+const folderCollection = (location: BrowseLocationState): Collection => ({
+  key: location.locationId, source: 'folder', title: location.name, path: location.displayPath, locationId: location.locationId,
+  engineEpoch: location.engineEpoch, items: [], cursor: null, discovery: location.discovery, inventoryComplete: location.inventoryComplete,
+  foundCount: location.foundCount, foundBytes: location.foundBytes, listedBytes: 0, skipped: location.skipped, limitReached: location.limitReached,
+  disconnected: false, failure: null,
+});
+
+const withState = (collection: Collection, location: BrowseLocationState): Collection => ({
+  ...collection, discovery: location.discovery, inventoryComplete: location.inventoryComplete, foundCount: location.foundCount,
+  foundBytes: location.foundBytes, skipped: location.skipped, limitReached: location.limitReached, disconnected: false, failure: null,
+});
+
+/** Engine epoch change: the old cursor and rows belong to a previous engine. They are dropped
+ *  rather than matched by position, and a selection is kept only if its id is issued again. */
+function resetEpoch(collection: Collection, epoch: string): Collection {
+  return { ...collection, engineEpoch: epoch, items: [], cursor: null, inventoryComplete: false, foundCount: 0, foundBytes: 0, listedBytes: 0 };
+}
+
+const clear = (state: BrowseState, patch: Partial<BrowseState> = {}): BrowseState => ({ ...state, selectedId: null, ...patch });
+
+export function browseReducer(state: BrowseState, action: BrowseAction): BrowseState {
+  switch (action.type) {
+    case 'opened': {
+      const key = action.location.locationId;
+      const existing = state.collections[key];
+      const collection = existing ? withState(existing, action.location) : folderCollection(action.location);
+      return { ...state, collections: { ...state.collections, [key]: collection }, order: state.order.includes(key) ? state.order : [...state.order, key],
+        activeKey: key, selectedId: null, query: '', notice: null };
+    }
+    case 'location': {
+      const current = state.collections[action.location.locationId];
+      if (!current) return state;
+      return { ...state, collections: { ...state.collections, [current.key]: withState(current, action.location) } };
+    }
+    case 'page': {
+      const current = state.collections[action.page.locationId];
+      if (!current) return state;
+      let base = current;
+      let next = state;
+      if (current.engineEpoch && current.engineEpoch !== action.page.engineEpoch) {
+        base = resetEpoch(current, action.page.engineEpoch);
+        next = state.activeKey === current.key && state.selectedId ? clear(state, { notice: 'The folder was refreshed, so the selection was cleared. Select an item again.' }) : state;
+      }
+      // Stable identities: a row already held keeps its place; only unseen ids append.
+      const known = new Set(base.items.map(item => item.id));
+      const fresh = action.page.items.filter(row => !known.has(row.itemId)).map(row => folderItem(row, previewUrl(row)));
+      const items = fresh.length ? [...base.items, ...fresh] : base.items;
+      const collection: Collection = { ...base, engineEpoch: action.page.engineEpoch, items, cursor: action.page.cursor, discovery: action.page.discovery,
+        inventoryComplete: action.page.inventoryComplete, foundCount: Math.max(action.page.foundCount, items.length), disconnected: false, failure: null,
+        listedBytes: base.listedBytes + fresh.reduce((sum, row) => sum + (row.sizeBytes ?? 0), 0) };
+      return { ...next, collections: { ...next.collections, [current.key]: collection } };
+    }
+    case 'catalogue': {
+      const previous = state.collections[CATALOGUE_KEY];
+      const collection: Collection = {
+        key: CATALOGUE_KEY, source: 'catalogue', title: 'Imported library', path: '', locationId: null, engineEpoch: null, items: action.items, cursor: null,
+        discovery: 'complete', inventoryComplete: true, foundCount: action.items.length, foundBytes: action.items.reduce((sum, item) => sum + (item.sizeBytes ?? 0), 0),
+        listedBytes: 0, skipped: 0, limitReached: false, disconnected: false, failure: null,
+      };
+      const selected = state.selectedId && state.activeKey === CATALOGUE_KEY && !action.items.some(item => item.id === state.selectedId);
+      return { ...state, collections: { ...state.collections, [CATALOGUE_KEY]: previous ? { ...previous, ...collection } : collection },
+        order: state.order.includes(CATALOGUE_KEY) ? state.order : [CATALOGUE_KEY, ...state.order],
+        activeKey: state.activeKey ?? CATALOGUE_KEY, selectedId: selected ? null : state.selectedId };
+    }
+    case 'activate':
+      return state.collections[action.key] ? { ...state, activeKey: action.key, selectedId: null, query: '', notice: null } : state;
+    case 'close': {
+      const { [action.key]: _gone, ...rest } = state.collections;
+      const order = state.order.filter(key => key !== action.key);
+      return { ...state, collections: rest, order, activeKey: state.activeKey === action.key ? order[0] ?? null : state.activeKey,
+        selectedId: state.activeKey === action.key ? null : state.selectedId };
+    }
+    case 'disconnected': {
+      const current = state.collections[action.key];
+      return current ? { ...state, collections: { ...state.collections, [action.key]: { ...current, disconnected: true, discovery: current.inventoryComplete ? 'complete' : 'stopped' } } } : state;
+    }
+    case 'failed': {
+      const current = state.collections[action.key];
+      return current ? { ...state, collections: { ...state.collections, [action.key]: { ...current, failure: action.message, disconnected: false } } } : state;
+    }
+    case 'select': return { ...state, selectedId: action.id, notice: null };
+    case 'query': return { ...state, query: action.query.slice(0, 200) };
+    case 'sort': return { ...state, sort: action.sort };
+    case 'dismiss-notice': return { ...state, notice: null };
+  }
+}
+
+/** Authenticated engine URL for a folder image's checked preview; requested only on demand. */
+function previewUrl(row: BrowseItem): string | null {
+  return row.kind === 'image' && row.previewState !== 'unsupported' && row.availability === 'available'
+    ? `/api/browse/items/${row.locationId}/${row.itemId}/preview?revision=${row.revision}` : null;
+}
+
+const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+/** The one visible ordering. Ties keep the engine's append order, so identity never depends on sort. */
+export function visibleItems(collection: Collection | null, query: string, sort: BrowseSort): CollectionItem[] {
+  if (!collection) return [];
+  const needle = query.trim().toLowerCase();
+  const rows = collection.items.map((item, index) => ({ item, index })).filter(({ item }) => !needle || item.name.toLowerCase().includes(needle));
+  if (sort === 'name') rows.sort((a, b) => collator.compare(a.item.name, b.item.name) || a.index - b.index);
+  else if (sort === 'kind') rows.sort((a, b) => collator.compare(a.item.kind, b.item.kind) || collator.compare(a.item.name, b.item.name) || a.index - b.index);
+  return rows.map(({ item }) => item);
+}
+
+export type ViewState = 'no-folder' | 'searching' | 'empty' | 'no-matches' | 'stopped' | 'failed' | 'disconnected' | 'populated';
+
+/** The distinct states the surface distinguishes; each has its own copy and recovery. */
+export function viewState(collection: Collection | null, visibleCount: number): ViewState {
+  if (!collection) return 'no-folder';
+  if (collection.disconnected) return 'disconnected';
+  if (collection.failure || collection.discovery === 'failed') return 'failed';
+  if (collection.items.length && !visibleCount) return 'no-matches';
+  if (collection.items.length) return 'populated';
+  if (collection.discovery === 'running' || collection.discovery === 'stopping') return 'searching';
+  if (collection.discovery === 'stopped') return 'stopped';
+  return collection.inventoryComplete ? 'empty' : 'stopped';
+}
+
+export const fileSize = (bytes: number | null): string => bytes === null ? 'Size not reported'
+  : bytes >= 1e9 ? `${(bytes / 1e9).toFixed(1)} GB` : bytes >= 1e6 ? `${(bytes / 1e6).toFixed(1)} MB` : bytes >= 1e3 ? `${Math.round(bytes / 1e3)} KB` : `${bytes} bytes`;
+
+export const countLabel = (collection: Collection, visible: number, query: string): string => {
+  const total = collection.inventoryComplete ? `${collection.items.length} items` : `${collection.items.length} found so far`;
+  return query.trim() ? `${visible} of ${total}` : total;
+};
+
+export const selectedItem = (collection: Collection | null, id: string | null): CollectionItem | null =>
+  (id && collection?.items.find(item => item.id === id)) || null;
+
+/** A selection that a filter hides stays selected and is named, never swapped for another item. */
+export const selectionOutsideFilter = (visible: CollectionItem[], id: string | null): boolean => !!id && !visible.some(item => item.id === id);

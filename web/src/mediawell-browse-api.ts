@@ -1,0 +1,50 @@
+// Typed client for the engine's fixed /api/browse routes and the imported-library adapter.
+// Folder grants come only from the native dialog (window.archiveDesktop.browse); these calls
+// take issued references, never a path. The window's session supplies engine authentication.
+import type { BrowseLocationState, BrowsePage } from './mediawell-browse-types';
+import { CATALOGUE_KEY, type CollectionItem } from './mediawell-browse-state';
+import type { Recording } from './session-types';
+
+export class BrowseRequestError extends Error {
+  constructor(message: string, readonly status: number) { super(message); this.name = 'BrowseRequestError'; }
+}
+
+async function call<T>(path: string, post = false): Promise<T> {
+  let response: Response;
+  try {
+    response = await fetch(`/api/browse/${path}`, post ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' } : {});
+  } catch { throw new BrowseRequestError('MediaWell could not be reached.', 0); }
+  if (!response.ok) {
+    let message = 'MediaWell could not complete this folder request.';
+    try { const body = await response.json(); if (typeof body?.detail === 'string') message = body.detail; } catch { /* keep the fixed text */ }
+    throw new BrowseRequestError(message, response.status);
+  }
+  return response.json() as Promise<T>;
+}
+
+export const browseApi = {
+  state: (location: string) => call<BrowseLocationState>(`locations/${location}`),
+  page: (location: string, cursor: string | null, limit = 100) =>
+    call<BrowsePage>(`locations/${location}/items?limit=${limit}${cursor ? `&cursor=${cursor}` : ''}`),
+  stop: (location: string) => call<BrowseLocationState>(`locations/${location}/stop`, true),
+  resume: (location: string) => call<BrowseLocationState>(`locations/${location}/resume`, true),
+};
+
+/** An engine that restarted or revoked the grant no longer knows the location: reconnect, not empty. */
+export const isDisconnected = (error: unknown) => error instanceof BrowseRequestError && (error.status === 0 || error.status === 404 || error.status === 409 || error.status === 503);
+
+/** The imported library through the same collection interface. Canonical source ids, strict
+ *  media routes (`/api/images/<id>`), pending state and counts are carried over unchanged; no
+ *  row is added or copied and nothing is started. */
+export function catalogueItems(rows: Recording[]): CollectionItem[] {
+  return rows.map(row => ({
+    id: row.id, source: 'catalogue', locationId: null, revision: null, name: row.title, folder: '',
+    kind: row.media_kind, availability: row.source_available === false ? 'missing' : 'available',
+    sizeBytes: row.size_bytes ?? null, width: row.width, height: row.height, duration: row.duration, catalogueId: row.id,
+    previewState: row.media_kind === 'image' && row.source_available !== false ? 'available' : 'unsupported',
+    previewUrl: row.media_kind === 'image' && row.source_available !== false ? row.image_url || `/api/images/${encodeURIComponent(row.id)}` : null,
+    status: row.status,
+  }));
+}
+
+export { CATALOGUE_KEY };

@@ -106,6 +106,9 @@ app.whenReady().then(async () => {
     await js(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', ${JSON.stringify({ code, key, bubbles: true, ...modifiers })}))`);
     await delay(150);
   };
+  // Browse is now the opening view; these retained journeys start from the Library view.
+  const toLibrary = async () => { await waitFor(() => js(`!!document.querySelector('nav[aria-label="Workspace views"] button:nth-child(2)')`)); await js(`document.querySelector('nav[aria-label="Workspace views"] button:nth-child(2)').click()`); };
+  await toLibrary();
   await waitFor(() => js(`!!document.querySelector('[aria-label="Search question"]')`));
   await js(`document.querySelector('[aria-label="Search question"]').focus()`);
   await key('Slash', '/', { metaKey: true });
@@ -425,6 +428,7 @@ app.whenReady().then(async () => {
   assert.equal(imagePlayer.webContents.getBackgroundThrottling(),false);
   mixedLibrary = true;
   await js('location.reload()');
+  await toLibrary();
   await waitFor(()=>js(`!!document.querySelector('.recording-row[title="Synthetic still"]')`));
   await js(`document.querySelector('.recording-row[title="Synthetic still"]').click()`);
   await waitFor(()=>js('document.querySelector(".source-panel img")?.naturalWidth === 1'));
@@ -437,6 +441,7 @@ app.whenReady().then(async () => {
   // Restore the Settings route for a renderer crash/recovery assertion.
   await settings.loadURL(settings.webContents.getURL().split('#')[0]);
   await js('location.reload()');
+  await toLibrary();
   await waitFor(() => js(`!!document.querySelector('[aria-label="Search question"]') && document.documentElement.dataset.theme === "dark"`));
   assert.equal((await js('window.archiveDesktop.shellState()')).keys.refresh, '⌘⌥R');
   passed.push('renderer reload retains shared appearance and effective shortcuts');

@@ -1,0 +1,62 @@
+// Deterministic synthetic renderer fixture for the folder gallery. Never imported by the application entry.
+// Browse and image requests go to the harness's simulated engine; the rest of the app API is answered here.
+import { createRoot } from 'react-dom/client';
+import App from './session-app';
+import type { SettingsState } from '@app-patterns/settings';
+import type { DesktopState } from './archive-desktop-api';
+import type { Recording } from './session-types';
+import type { BrowseOpenResult } from './mediawell-browse-types';
+import './session-styles.css';
+import './archive-desktop.css';
+
+const realFetch = window.fetch.bind(window);
+const base = { has_video: false, transcript_source: null, has_audio: false, source_available: true, width: null, height: null, duration: null, mime_type: null, passages: 0 };
+let rows: Recording[] = location.hash === '#empty' ? [] : [
+  { ...base, id: 'image', title: 'Synthetic artwork photograph', media_kind: 'image', width: 480, height: 320, mime_type: 'image/svg+xml', status: 'indexed', passages: 1 },
+  { ...base, id: 'pending', title: 'Synthetic pending photograph', media_kind: 'image', width: 480, height: 320, mime_type: 'image/svg+xml', status: 'pending' },
+  { ...base, id: 'audio', title: 'Synthetic radio discussion', media_kind: 'audio', duration: 8, mime_type: 'audio/wav', status: 'indexed', passages: 2, has_audio: true },
+];
+const coverage = { total: 3, searchable: 2, omitted: 1, pending: 1, failed: 0, ineligible: 0, media_kind: null, mode: 'combined' };
+const state: DesktopState = { version: 'synthetic-engine', models: ['embedding', 'transcription', 'generation'].map(id => ({ id, name: id, purpose: id, status: 'absent', size_bytes: 100 })),
+  settings: { inference_mode: 'local', remote_url: '', remote_consent: false, remote_token_set: false }, processing_ready: false, pending_recordings: 1, job: { state: 'idle', queued: 0, completed: 0 },
+  role_destinations: { transcription: { provider: 'local', transfers: [] }, embedding: { provider: 'local', transfers: [] }, generation: { provider: 'local', transfers: [] } }, history: [] };
+const settings = { settings: {}, keys: {}, changes: [] } as unknown as SettingsState;
+const calls: string[] = [];
+const commands = new Set<(id: string) => void>();
+const respond = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
+
+window.archiveDesktop = {
+  version: 'synthetic-renderer', shellState: async () => settings as SettingsState & { version: string },
+  onShellChanged: () => () => {}, onCommand: listener => { commands.add(listener); return () => commands.delete(listener); }, commandContext: async () => {},
+  openSettings: async () => true, rebindCommand: async () => ({ ok: true }), frameCommand: async () => {}, chooseSources: async () => { calls.push('chooseSources'); return []; },
+  saveExport: async () => ({ saved: true }), saveResearch: async () => ({ saved: true }),
+  browse: {
+    openFolder: async () => { calls.push('browse.openFolder'); return (await realFetch('/__fixture/open')).json() as Promise<BrowseOpenResult>; },
+    close: async locationId => { calls.push('browse.close'); return (await realFetch('/__fixture/close?id=' + locationId)).json(); },
+  },
+};
+
+// Client-side view of preview concurrency: a request is in flight from fetch() until its promise settles (response body read or aborted).
+const previews = { inflight: 0, peak: 0, total: 0, aborted: 0 };
+window.fetch = (async (input, options) => {
+  const url = String(input);
+  if (/^\/api\/browse\/items\/.+\/preview/.test(url)) {
+    previews.inflight++; previews.total++; previews.peak = Math.max(previews.peak, previews.inflight);
+    try { const response = await realFetch(input, options); await response.clone().blob(); return response; }
+    catch (error) { previews.aborted++; throw error; }
+    finally { previews.inflight--; }
+  }
+  if (url.startsWith('/api/browse/') || url.startsWith('/api/images/') || url.startsWith('/__fixture/')) return realFetch(input, options);
+  const path = url.replace(/^\/api\//, '');
+  calls.push(options?.method === 'POST' ? `POST ${path}` : path);
+  if (path === 'recordings') return respond(rows);
+  if (path === 'status' || path.startsWith('status?')) return respond({ recordings: rows.length, indexed: 2, coverage, errors: 0, duration: 8, indexed_duration: 8, passages: 3, visual_passages: 1, silent_recordings: 0, progress: { state: 'idle' } });
+  if (path === 'desktop/state') return respond(state);
+  if (path === 'research/results') return respond([]);
+  if (/^recordings\/.+\/passages$/.test(path)) return respond([]);
+  if (/^recordings\/.+\/source$/.test(path)) return respond({ ...rows[0], recording_id: rows[0].id, start: null, end: null, text: '', has_frame: false, frame_url: null, media_url: '/api/images/image', sha256: 'a'.repeat(64) });
+  return respond({ detail: `Unimplemented synthetic fixture: ${path}` }, 404);
+}) as typeof fetch;
+
+Object.assign(window, { mediaWellBrowseFixture: { calls, previews, setLibrary: (next: Recording[]) => { rows = next; }, command: (id: string) => commands.forEach(listener => listener(id)) } });
+createRoot(document.getElementById('root')!).render(<App />);
