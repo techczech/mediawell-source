@@ -34,11 +34,12 @@ TEXT_CHANGED = (409, 'The linked text changed after it was linked, so MediaWell 
 
 
 class _Link:
-    __slots__ = ('target', 'text', 'linked_at')
+    __slots__ = ('target', 'text', 'linked_at', 'remembered')
 
-    def __init__(self, target, text):
+    def __init__(self, target, text, remembered=False, linked_at=None):
         self.target, self.text = target, text  # (location id, item id, revision)
-        self.linked_at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+        self.remembered = remembered
+        self.linked_at = linked_at or time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
 
 
 class TextAssociations:
@@ -49,7 +50,7 @@ class TextAssociations:
         self._max = max_links
 
     # Links ---------------------------------------------------------------------------------
-    def link(self, target, text, confirmed):
+    def link(self, target, text, confirmed, *, remembered=False, linked_at=None):
         """Links `text` to `target` after an explicit confirmation; replaces an earlier link."""
         if confirmed is not True:
             raise BrowseError(*UNCONFIRMED)
@@ -67,7 +68,7 @@ class TextAssociations:
             pass
         self.sources.text(*text)
         key = (target_location.id, target_item.id)
-        record = _Link((target_location.id, target_item.id, target_item.revision), (text_location.id, text_item.id, text_item.revision))
+        record = _Link((target_location.id, target_item.id, target_item.revision), (text_location.id, text_item.id, text_item.revision), remembered, linked_at)
         with self._lock:
             self._prune()
             if key not in self._links and len(self._links) >= self._max:
@@ -175,5 +176,5 @@ class TextAssociations:
                 'text': {**self._ref(*record.text), 'name': text_item.name if text_item else None,
                          'folder': text_item.folder if text_item else None,
                          'locationName': text_location.root.name if text_location else None},
-                'origin': ORIGIN, 'confirmedBy': 'person', 'remembered': False,
+                'origin': ORIGIN, 'confirmedBy': 'person', 'remembered': record.remembered,
                 'linkedAt': record.linked_at, 'availability': state}

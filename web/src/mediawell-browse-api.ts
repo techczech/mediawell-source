@@ -19,10 +19,25 @@ async function call<T>(path: string, post: boolean | object = false, signal?: Ab
     try { const body = await response.json(); if (typeof body?.detail === 'string') message = body.detail; } catch { /* keep the fixed text */ }
     throw new BrowseRequestError(message, response.status);
   }
-  return response.json() as Promise<T>;
+  const reader = response.body?.getReader();
+  if (!reader) throw new BrowseRequestError('MediaWell returned an empty response.', 503);
+  const chunks: Uint8Array[] = []; let bytes = 0;
+  try {
+    for (;;) {
+      const part = await reader.read(); if (part.done) break;
+      bytes += part.value.length;
+      if (bytes > 4 * 1024 * 1024) throw new BrowseRequestError('The response exceeds its 4 MiB page budget.', 413);
+      chunks.push(part.value);
+    }
+  } finally { await reader.cancel().catch(() => {}); }
+  return JSON.parse(await new Blob(chunks as BlobPart[]).text()) as T;
 }
 
 export const browseApi = {
+  workspaces: (offset = 0, signal?: AbortSignal) => call<{ workspaces: import('./mediawell-browse-types').SavedWorkspace[]; nextOffset: number | null }>(`workspaces?offset=${offset}&limit=10`, false, signal),
+  workspace: (id: string, offset = 0, generation?: string, signal?: AbortSignal) => call<import('./mediawell-browse-types').WorkspacePage>(`workspaces/${id}?limit=250&offset=${offset}${generation ? `&generation=${generation}` : ''}`, false, signal),
+  remember: (locationId: string, view: import('./mediawell-browse-types').WorkspaceView, workspace?: string) => call<{ workspaceId: string; inventoryNextOffset: number | null }>(workspace ? `workspaces/${workspace}/append` : 'remember', { locationId, view }),
+  saveView: (id: string, view: import('./mediawell-browse-types').WorkspaceView) => call(`workspaces/${id}/view`, { view }),
   state: (location: string, signal?: AbortSignal) => call<BrowseLocationState>(`locations/${location}`, false, signal),
   availability: (location: string, signal?: AbortSignal) => call<BrowseAvailability>(`locations/${location}/availability`, false, signal),
   page: (location: string, cursor: string | null, limit = 100, signal?: AbortSignal) =>

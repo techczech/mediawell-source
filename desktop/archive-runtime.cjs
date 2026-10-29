@@ -132,7 +132,7 @@ async function exists(filename) {
 }
 
 // Browse grants: the only engine routes that need the per-engine control capability.
-const BROWSE_CONTROL = ['grant', 'revoke'];
+const BROWSE_CONTROL = ['grant', 'revoke', 'workspace-recover'];
 const browseControlPath = route => { try { return /\/api\/+browse-control(?:\/|$)/i.test(decodeURIComponent(route)); } catch { return true; } };
 
 class ArchiveRuntime extends EventEmitter {
@@ -427,7 +427,14 @@ class ArchiveRuntime extends EventEmitter {
     if (!BROWSE_CONTROL.includes(operation)) throw new TypeError('Unknown folder access operation.');
     const capability = this.#browseControl;
     if (!this.origin || !capability) throw new Error('Folder browsing is unavailable until the archive engine is ready.');
-    return this.fetchURL(`${this.origin}/api/browse-control/${operation}`, {
+    let route = operation;
+    if (operation === 'workspace-recover') {
+      const { workspaceId, ...request } = body;
+      if (typeof workspaceId !== 'string' || !/^[0-9a-f]{32}$/.test(workspaceId)) throw new TypeError('Invalid workspace identifier.');
+      route = `workspaces/${workspaceId}/recover`;
+      body = request;
+    }
+    return this.fetchURL(`${this.origin}/api/browse-control/${route}`, {
       method: 'POST', body: JSON.stringify(body),
       headers: { Authorization: `Bearer ${this.token}`, Origin: this.origin, 'Content-Type': 'application/json', 'X-MediaWell-Browse-Control': capability },
       redirect: 'error', signal: AbortSignal.timeout(30_000),

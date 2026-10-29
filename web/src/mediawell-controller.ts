@@ -194,6 +194,9 @@ export function useMediaWell() {
   }:{};
   // Gallery, Picture and strip and inspector actions act on the one shared browse selection and ordering.
   const browseCommands: Command[]=view==='browse'&&browse.active? [
+    ...(browse.active.locationId ? [{ id: 'browse-remember', label: 'Remember workspace', shortcut: '', run: () => void browse.workspaces.remember() }] : []),
+    { id: 'browse-save-view', label: 'Save workspace view', shortcut: '', run: () => void browse.workspaces.saveView() },
+    ...(browse.active.key.startsWith('saved:') ? [{ id: 'browse-reconnect', label: 'Reconnect saved workspace', shortcut: '', run: () => void browse.workspaces.reconnect(browse.active!.key.slice(6)) }] : []),
     ...(browse.mode==='picture-strip'? [{ id: 'browse-gallery',label: 'Show gallery',shortcut: '',run: () => browse.setMode('gallery') }]:[]),
     ...(browse.mode==='gallery'&&browse.selected? [{ id: 'browse-picture',label: 'Show picture and strip',shortcut: '',run: () => browse.setMode('picture-strip') }]:[]),
     ...(browse.order.length? [

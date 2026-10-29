@@ -10,7 +10,7 @@ export type BrowseItem = BrowseItemRef & {
   /** Folder below the opened location, for display only ('' at its top level). */
   folder: string;
   kind: 'image' | 'audio' | 'video' | 'document' | 'text' | 'unsupported';
-  availability: 'available' | 'changed' | 'missing' | 'unreadable';
+  availability: 'available' | 'changed' | 'missing' | 'unreadable' | 'offline';
   sizeBytes: number | null;
   width: number | null;
   height: number | null;
@@ -60,9 +60,9 @@ export type TextLink = {
   text: BrowseItemRef & { name: string | null; folder: string | null; locationName: string | null };
   origin: 'associated-source-text';
   confirmedBy: 'person';
-  remembered: false;
+  remembered: boolean;
   linkedAt: string;
-  availability: 'available' | 'changed' | 'missing' | 'unreadable';
+  availability: 'available' | 'changed' | 'missing' | 'unreadable' | 'offline';
 };
 export type TextLinkState = { target: BrowseItemRef; association: TextLink | null };
 export type LinkedText = { association: TextLink; mime: 'text/plain'; text: string };
@@ -72,6 +72,13 @@ export type BrowseText = BrowseItemRef & { mime: 'text/plain'; text: string };
 export const BROWSE_LIMITS = { page: 250, read: 1024 * 1024, preview: 512 * 1024, text: 512 * 1024, response: 4 * 1024 * 1024 } as const;
 
 export type BrowseBridge = {
+  reconnect?(workspaceId: string): Promise<BrowseOpenResult & { recovery?: RecoveryPage }>;
+  recoverPage?(workspaceId: string, locationId: string, offset: number): Promise<RecoveryPage>;
   openFolder(): Promise<BrowseOpenResult>;
   close(locationId: string): Promise<{ locationId: string; revoked: boolean }>;
 };
+
+export type WorkspaceView = { layout: 'grid' | 'picture'; filter: string; sort: 'name-asc' | 'name-desc' | 'folder' | 'name' | 'kind'; inspector?: 'closed' | 'details' | 'text'; scrollOffset?: number; active?: BrowseItemRef | null; scrollAnchor?: BrowseItemRef | null; selection: BrowseItemRef[]; anchor: BrowseItemRef | null };
+export type SavedWorkspace = { workspaceId: string; view: WorkspaceView; root: { name: string; foundCount: number; inventoryComplete: boolean; discovery: BrowseDiscovery } };
+export type WorkspacePage = SavedWorkspace & { generation: string; nextOffset: number | null; items: BrowseItem[] };
+export type RecoveryPage = { bindings: { saved: BrowseItemRef; fresh: BrowseItemRef }[]; nextOffset: number | null };

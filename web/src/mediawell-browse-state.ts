@@ -91,6 +91,8 @@ export const initialBrowseState: BrowseState = { collections: {}, order: [], act
   mode: 'gallery', inspector: 'details', galleryPosition: null, notice: null };
 
 export type BrowseAction =
+  | { type: 'workspace-offline'; key: string; previews: Record<string, string | null> }
+  | { type: 'workspace'; collection: Collection; view: { query: string; selectedIds: string[]; activeId: string | null; anchorId: string | null; mode: BrowseMode; sort: BrowseSort; inspector: InspectorView; galleryPosition: GalleryPosition | null } }
   | { type: 'opened'; location: BrowseLocationState }
   /** `keepFlags`: the page started before a newer state answer, so it adds rows but does not move discovery flags. */
   | { type: 'page'; page: BrowsePage; keepFlags?: boolean }
@@ -150,6 +152,12 @@ const selecting = (state: BrowseState, selection: Selection, reveal = false): Br
 
 export function browseReducer(state: BrowseState, action: BrowseAction): BrowseState {
   switch (action.type) {
+    case 'workspace-offline': {
+      const collection = state.collections[action.key];
+      if (!collection) return state;
+      return { ...state, collections: { ...state.collections, [action.key]: { ...collection, root: 'unavailable', items: collection.items.map(item => ({ ...item, availability: 'offline', catalogueId: null, previewUrl: action.previews[item.id] ?? null })) } } };
+    }
+    case 'workspace': return { ...state, ...action.view, collections: { ...state.collections, [action.collection.key]: action.collection }, order: state.order.includes(action.collection.key) ? state.order : [...state.order, action.collection.key], activeKey: action.collection.key };
     case 'opened': {
       const key = action.location.locationId;
       const existing = state.collections[key];

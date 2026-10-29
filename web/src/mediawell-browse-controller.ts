@@ -1,3 +1,4 @@
+import { useWorkspaces } from './mediawell-workspaces';
 // One controller for the folder gallery and the imported-library adapter. Folder discovery
 // is pulled page by page (bounded, in append order) while the engine keeps walking; stop and
 // resume go to the engine and report its actual state. A native-dialog cancel changes nothing.
@@ -37,6 +38,7 @@ export function useBrowse(recordings: Recording[]) {
   const [opening, setOpening] = useState(false);
   /** The gallery's current scroll anchor, written by the grid as it scrolls; read when Picture and strip opens. */
   const galleryAt = useRef<Omit<GalleryPosition, 'queryRevision'>>({ anchorId: null, offset: 0 });
+  const workspaces = useWorkspaces(state, dispatch, galleryAt);
   const stateRef = useRef(state);
   stateRef.current = state;
   const runs = useRef(new Map<string, number>());
@@ -193,6 +195,11 @@ export function useBrowse(recordings: Recording[]) {
 
   const closeFolder = useCallback(async (key: string) => {
     if (key === CATALOGUE_KEY) return;
+    if (key.startsWith('saved:')) {
+      try { await workspaces.closeSaved(key); } catch { /* engine restart already invalidated the grant */ }
+      dispatch({ type: 'close', key });
+      return;
+    }
     runs.current.delete(key);
     abortAll(key);
     authorities.current.delete(key);
@@ -243,7 +250,7 @@ export function useBrowse(recordings: Recording[]) {
     await Promise.all([located, rooted]);
   }, [pump]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const activeFolder = state.activeKey && state.activeKey !== CATALOGUE_KEY ? state.activeKey : null;
+  const activeFolder = state.activeKey && state.activeKey !== CATALOGUE_KEY && !state.activeKey.startsWith('saved:') ? state.activeKey : null;
   useEffect(() => {
     if (!activeFolder) return;
     void check(activeFolder);
@@ -251,7 +258,7 @@ export function useBrowse(recordings: Recording[]) {
     return () => clearInterval(timer);
   }, [activeFolder, check]);
 
-  const recheck = useCallback(() => { const key = stateRef.current.activeKey; if (key && key !== CATALOGUE_KEY) void check(key); }, [check]);
+  const recheck = useCallback(() => { const key = stateRef.current.activeKey; if (key && key !== CATALOGUE_KEY && !key.startsWith('saved:')) void check(key); }, [check]);
 
   const active = state.activeKey ? state.collections[state.activeKey] ?? null : null;
   const visible = useMemo(() => visibleItems(active, state.query, state.sort), [active, state.query, state.sort]);
@@ -278,7 +285,7 @@ export function useBrowse(recordings: Recording[]) {
   const setMode = (mode: BrowseMode) => dispatch({ type: 'mode', mode, ...(mode === 'picture-strip' && state.mode === 'gallery' ? { position: position() } : {}) });
 
   return {
-    state, dispatch, active, visible, order, selected, selection, view: viewState(active, visible.length), canOpen: !!bridge, opening, openError,
+    workspaces, state, dispatch, active, visible, order, selected, selection, view: viewState(active, visible.length), canOpen: !!bridge, opening, openError,
     dismissOpenError: () => setOpenError(''),
     outside: selectionOutsideFilter(visible, state.activeId) && !!selected,
     hidden: hiddenSelected(visible, state.selectedIds),

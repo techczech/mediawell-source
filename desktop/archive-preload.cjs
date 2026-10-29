@@ -34,6 +34,8 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
   // Folder browsing. Open folder shows the native dialog in the main process: no path,
   // root or engine credential crosses this bridge, in either direction.
   browse: Object.freeze({
+    reconnect: workspaceId => ipcRenderer.invoke('mediawell:workspace-reconnect', workspaceId),
+    recoverPage: (workspaceId, locationId, offset) => ipcRenderer.invoke('mediawell:workspace-recover-page', workspaceId, locationId, offset),
     openFolder: () => ipcRenderer.invoke('mediawell:browse-open'),
     close: locationId => ipcRenderer.invoke('mediawell:browse-close', locationId),
   }),

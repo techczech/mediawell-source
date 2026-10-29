@@ -83,7 +83,7 @@ export function useSourceText(item: CollectionItem | null, wantText: boolean) {
       done({ state: 'none', message: link?.error ?? 'No accompanying text is linked to this source.' });
     } else if (ref) {
       browseApi.linkedText(ref, controller.signal)
-        .then(result => done({ state: 'ready', origin: 'associated', method: `${result.association.text.name ?? 'Linked text'} · Linked by you · Not remembered`, body: result.text, truncated: false }))
+        .then(result => done({ state: 'ready', origin: 'associated', method: `${result.association.text.name ?? 'Linked text'} · ${result.association.remembered ? 'Remembered association · freshly validated sources' : 'Linked by you · Not remembered'}`, body: result.text, truncated: false }))
         .catch(error => done({ state: 'refused', message: message(error) }));
     }
     return () => controller.abort();

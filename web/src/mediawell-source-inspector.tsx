@@ -6,6 +6,7 @@ import { durationText, itemMeta, kindLabel, previewNote, usePreview } from './me
 
 /** What the person can rely on about the original, from the engine's checked answers only. */
 export function availabilityText(item: CollectionItem, rootUnavailable: boolean, refusal?: string): string {
+  if (item.availability === 'offline') return 'Original offline. Any displayed image is a saved preview.';
   if (rootUnavailable) return 'Original unavailable. The folder was moved, renamed or replaced. Put it back, or open the folder again.';
   if (item.availability !== 'available') return previewNote(item, false) ?? '';
   if (refusal) return refusal;
@@ -87,7 +88,7 @@ function Single({ item, view, queue, outside, rootUnavailable, picture, text, ac
         <h4>Related material</h4>
         {link ? <>
           <button type="button" className="mw-related-link" onClick={() => actions.onView('text')}><span>{link.text.name ?? 'Linked text'}</span><small>{link.text.locationName ?? ''}{link.text.folder ? ` / ${link.text.folder}` : ''}</small></button>
-          <small>{link.availability === 'available' ? 'Linked by you · Not remembered after this folder or MediaWell closes' : link.availability === 'changed' ? 'Linked text changed after it was linked' : 'Linked text is not available'}</small>
+          <small>{link.availability === 'available' ? link.remembered ? 'Remembered association · freshly validated sources' : 'Linked by you · Not remembered after this folder or MediaWell closes' : link.availability === 'changed' ? 'Linked text changed after it was linked' : 'Linked text is not available'}</small>
         </> : <>
           <small>{text.linkError ?? 'No accompanying text is linked.'}</small>
           <button type="button" className="mw-inspector-action" onClick={actions.onLinkText}><Link2 size={14} />Link accompanying text…</button>

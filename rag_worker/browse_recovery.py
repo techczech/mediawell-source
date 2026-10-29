@@ -89,7 +89,7 @@ class WorkspaceRecovery:
                         with registry.open_source(*ref.values()):
                             pass
                     # Existing publication/read/revoke linearization remains the sole link writer.
-                    self.operations.associations.link(tuple(a.values()), tuple(b.values()), True)
+                    self.operations.associations.link(tuple(a.values()), tuple(b.values()), True, remembered=True, linked_at=link.get('linkedAt'))
                     restored += 1
                 except BrowseError:
                     continue

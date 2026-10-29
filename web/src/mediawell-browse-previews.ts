@@ -28,7 +28,24 @@ export const browserPreviewDeps: PreviewDeps = {
       try { const body = await response.json(); if (typeof body?.detail === 'string' && body.detail.length <= 300) detail = body.detail; } catch { /* keep the generic text */ }
       throw new PreviewRefused(response.status, detail);
     }
-    return response.blob();
+    const mime = response.headers.get('content-type');
+    if (url.startsWith('/api/browse/') && mime !== 'image/jpeg') throw new PreviewRefused(415, 'Preview type is unavailable.');
+    if (!url.startsWith('/api/browse/')) return response.blob();
+    const reader = response.body?.getReader();
+    if (!reader) throw new PreviewRefused(409, 'Preview is unavailable.');
+    const chunks: Uint8Array[] = []; let bytes = 0;
+    try {
+      for (;;) {
+        const part = await reader.read(); if (part.done) break;
+        bytes += part.value.length;
+        if (bytes > 512 * 1024) throw new PreviewRefused(413, 'Preview exceeds its size limit.');
+        chunks.push(part.value);
+      }
+    } finally { await reader.cancel().catch(() => {}); }
+    const blob = new Blob(chunks as BlobPart[], { type: 'image/jpeg' });
+    const signature = new Uint8Array(await blob.slice(0, 2).arrayBuffer());
+    if (signature[0] !== 255 || signature[1] !== 216) throw new PreviewRefused(409, 'Preview is unavailable.');
+    return blob;
   },
   createURL: blob => URL.createObjectURL(blob),
   revokeURL: url => URL.revokeObjectURL(url),

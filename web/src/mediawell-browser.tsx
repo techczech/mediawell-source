@@ -57,8 +57,9 @@ export function MediaBrowser({ browse, onOpenSource, onManageLibrary }: { browse
   const queue = useMemo(() => new PreviewQueue(), []);
   useEffect(() => () => queue.dispose(), [queue]);
   // A refused preview (source moved, changed or replaced) asks for a fresh checked answer about the folder.
-  useEffect(() => { queue.onRefused = browse.recheck; return () => { queue.onRefused = null; }; }, [queue, browse.recheck]);
+  useEffect(() => { queue.onRefused = () => { browse.recheck(); void browse.workspaces.recheck(); }; return () => { queue.onRefused = null; }; }, [queue, browse.recheck]);
   const { state, active, visible, selected, selection } = browse;
+  const workspaces = browse.workspaces;
   const items = active?.items.length ? visible : [];
   const showGrid = !!active && active.items.length > 0 && visible.length > 0;
   const picture = browse.mode === 'picture-strip' && !!selected;
@@ -71,19 +72,28 @@ export function MediaBrowser({ browse, onOpenSource, onManageLibrary }: { browse
       <button type="button" className="mw-open-folder" onClick={() => void browse.openFolder()} disabled={!browse.canOpen || browse.opening} title={browse.canOpen ? undefined : 'Opening a folder needs the MediaWell desktop app.'}>
         <FolderOpen size={15} />Open folder…
       </button>
+      <button type="button" disabled={workspaces.busy || !active?.locationId} onClick={() => void workspaces.remember()}>Remember workspace</button>
+      <button type="button" disabled={workspaces.busy || !active?.locationId || !selection.length} onClick={() => void workspaces.preparePreviews()}>Save selected previews</button>
+      <button type="button" disabled={workspaces.busy || !active} onClick={() => void workspaces.saveView()}>Save view</button>
+      <p className="mw-rail-label">Saved locations</p>
+      {workspaces.saved.map(saved => <div key={saved.workspaceId} className="mw-location mw-saved-location">
+        <button type="button" disabled={workspaces.busy} onClick={() => void workspaces.load(saved.workspaceId)}>{saved.root.name}<small>Saved references</small></button>
+        <button type="button" disabled={workspaces.busy} onClick={() => void workspaces.reconnect(saved.workspaceId)}>Reconnect…</button>
+      </div>)}
+      {workspaces.nextSavedOffset !== null && <button type="button" disabled={workspaces.busy} onClick={() => void workspaces.moreSaved()}>More saved locations</button>}
       <p className="mw-rail-label">Locations</p>
       {state.order.map(key => {
         const collection = state.collections[key];
         return <div key={key} className={`mw-location${key === state.activeKey ? ' active' : ''}`}>
           <button type="button" aria-pressed={key === state.activeKey} onClick={() => browse.activate(key)}>
             {key === CATALOGUE_KEY ? <Library size={15} /> : <Folder size={15} />}
-            <span>{collection.title}<small>{key === CATALOGUE_KEY ? `${collection.items.length} sources` : collection.disconnected ? 'Disconnected' : 'Originals in place'}</small></span>
+            <span>{collection.title}<small>{key === CATALOGUE_KEY ? `${collection.items.length} sources` : collection.key.startsWith('saved:') ? 'Saved references' : collection.disconnected ? 'Disconnected' : 'Originals in place'}</small></span>
           </button>
           {key !== CATALOGUE_KEY && <button type="button" className="mw-location-close" aria-label={`Close ${collection.title}`} onClick={() => void browse.closeFolder(key)}><X size={13} /></button>}
         </div>;
       })}
       <button type="button" className="mw-manage-library mw-add" onClick={onManageLibrary}><ListChecks size={15} />Add media and queue…</button>
-      {active && active.source === 'folder' && <p className="mw-rail-status">{active.disconnected ? 'Folder disconnected' : active.root === 'unavailable' ? 'Folder unavailable' : active.root === 'available' ? 'Folder connected' : 'Checking folder…'}</p>}
+      {active && active.source === 'folder' && <p className="mw-rail-status">{active.key.startsWith('saved:') ? `${active.items.filter(item => item.availability === 'available').length} originals verified · remaining offline` : active.disconnected ? 'Folder disconnected' : active.root === 'unavailable' ? 'Folder unavailable' : active.root === 'available' ? 'Folder connected' : 'Checking folder…'}</p>}
     </aside>
     <main className="mw-collection">
       <div className="mw-collection-header">
@@ -104,6 +114,8 @@ export function MediaBrowser({ browse, onOpenSource, onManageLibrary }: { browse
         <button type="button" className="mw-clear-selection" aria-label="Clear selection" title="Clear selection" disabled={!selection.length} onClick={browse.clearSelection}><Square size={15} /></button>
         <button type="button" aria-pressed={browse.inspectorShown} disabled={!selection.length} title={selection.length ? undefined : 'Select an item to see its details.'} onClick={browse.toggleInspector}><PanelRight size={15} />Inspector</button>
       </div>}
+      {workspaces.message && <div className={`mw-banner${workspaces.message.startsWith('Workspace operation failed.') ? ' warning' : ''}`} role={workspaces.message.startsWith('Workspace operation failed.') ? 'alert' : 'status'}><span>{workspaces.message}</span></div>}
+      {workspaces.busy && <div className="mw-banner"><span>Workspace operation in progress…</span><button type="button" onClick={workspaces.cancel}>Cancel</button></div>}
       {active && <Banner collection={active} browse={browse} />}
       {browse.openError && <div className="mw-banner warning" role="alert"><Unplug size={15} /><span>{browse.openError}</span><button type="button" onClick={browse.dismissOpenError}>Dismiss</button></div>}
       {browse.linkError && <div className="mw-banner warning" role="alert"><span>{browse.linkError}</span></div>}
@@ -127,7 +139,7 @@ export function MediaBrowser({ browse, onOpenSource, onManageLibrary }: { browse
         <span>{active ? countLabel(active, visible.length, state.query) : 'No folder open'}</span>
         <span>{selection.length ? `${selection.length.toLocaleString('en-GB')} selected` : 'Nothing selected'}{hiddenLabel}</span>
         {active?.source === 'folder' && <span>{bytesLabel(active)}</span>}
-        <span className="mw-footer-right">Browsing originals · No copy</span>
+        <span className="mw-footer-right">{active?.key.startsWith('saved:') ? 'Saved references · cached previews' : 'Browsing originals · No copy'}</span>
       </footer>
     </main>
     {browse.linking && selected && <LinkTextDialog target={selected} collections={state.order.map(key => state.collections[key])} onClose={browse.closeLink} onLinked={browse.text.refresh} />}

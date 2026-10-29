@@ -10,7 +10,7 @@ const ROW = CARD.image + CARD.caption;
 const MAX_COLUMNS = 6;
 
 export const kindLabel: Record<CollectionItem['kind'], string> = { image: 'Image', audio: 'Audio', video: 'Video', document: 'Document', text: 'Text file', unsupported: 'Unsupported file' };
-const AVAILABILITY: Record<CollectionItem['availability'], string> = { available: '', changed: 'Changed since listed', missing: 'Missing', unreadable: 'Cannot be read safely' };
+const AVAILABILITY: Record<CollectionItem['availability'], string> = { offline: 'Offline · saved preview only', available: '', changed: 'Changed since listed', missing: 'Missing', unreadable: 'Cannot be read safely' };
 
 /** Length of timed media in words a person reads ("18 minutes 32 seconds"). */
 export function durationText(seconds: number): string {
@@ -28,6 +28,7 @@ export const itemMeta = (item: CollectionItem): string => {
 
 /** Why there is no picture, in plain words; null when a picture is expected. */
 export function previewNote(item: CollectionItem, failed: boolean, rootUnavailable = false, refusal?: string): string | null {
+  if (item.availability === 'offline' && item.previewUrl && !failed) return null;
   if (item.availability !== 'available') return AVAILABILITY[item.availability];
   if (rootUnavailable) return 'Folder unavailable';
   if (refusal) return refusal;
@@ -125,13 +126,16 @@ export function SourceGrid({ items, selectedIds, activeId, queue, onClick, onMov
     const restore = position?.restore;
     const at = restore?.anchorId ? items.findIndex(item => item.id === restore.anchorId) : -1;
     let next = at >= 0 ? topFor(at, restore!.queryRevision === position!.queryRevision ? restore!.offset : 0, geometry) : element.scrollTop;
-    if (activeIndex >= 0) next = scrollToIndex(activeIndex, geometry, next, element.clientHeight || box.height);
+    if (at < 0 && activeIndex >= 0) next = scrollToIndex(activeIndex, geometry, next, element.clientHeight || box.height);
     element.scrollTop = next;
     setTop(element.scrollTop);
   }, [box.measured, columns]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Keep a keyboard-moved active item on screen.
+  // A restored viewport wins on mount; subsequent keyboard moves reveal the new item.
+  const previouslyActive = useRef(activeId);
   useEffect(() => {
+    if (previouslyActive.current === activeId) return;
+    previouslyActive.current = activeId;
     const element = scroller.current;
     if (!element || activeIndex < 0 || !restored.current) return;
     const next = scrollToIndex(activeIndex, geometry, element.scrollTop, element.clientHeight || box.height);

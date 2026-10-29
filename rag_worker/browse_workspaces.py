@@ -28,9 +28,13 @@ class WorkspaceView(BaseModel):
     model_config = ConfigDict(extra='forbid')
     layout: Literal['grid', 'picture'] = 'grid'
     filter: StrictStr = Field(default='', max_length=512)
-    sort: Literal['name-asc', 'name-desc'] = 'name-asc'
+    sort: Literal['name-asc', 'name-desc', 'folder', 'name', 'kind'] = 'name-asc'
     selection: list[SavedRef] = Field(default_factory=list, max_length=512)
     anchor: SavedRef | None = None
+    active: SavedRef | None = None
+    scrollAnchor: SavedRef | None = None
+    inspector: Literal['closed', 'details', 'text'] = 'details'
+    scrollOffset: int = Field(default=0, ge=0, le=100000000)
 
 
 class RememberRequest(BaseModel):
@@ -151,10 +155,10 @@ class WorkspaceOperations:
 
     @staticmethod
     def _check_view(view, rows):
-        wanted = {(r.locationId, r.itemId, r.revision) for r in view.selection + ([view.anchor] if view.anchor else [])}
+        wanted = {(r.locationId, r.itemId, r.revision) for r in view.selection + ([view.anchor] if view.anchor else []) + ([view.active] if view.active else []) + ([view.scrollAnchor] if view.scrollAnchor else [])}
         checked = (WorkspaceOperations._validate_row(row) for row in rows)
         refs = {(row['locationId'], row['itemId'], row['revision']) for row in checked if (row['locationId'], row['itemId'], row['revision']) in wanted}
-        for ref in view.selection + ([view.anchor] if view.anchor else []):
+        for ref in view.selection + ([view.anchor] if view.anchor else []) + ([view.active] if view.active else []) + ([view.scrollAnchor] if view.scrollAnchor else []):
             if (ref.locationId, ref.itemId, ref.revision) not in refs:
                 raise BrowseError(404, 'The selected item does not belong to this workspace.')
         result = view.model_dump()

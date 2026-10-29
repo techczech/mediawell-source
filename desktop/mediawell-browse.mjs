@@ -1,3 +1,4 @@
+import { WORKSPACE_ACTIONS, workspaceInput, workspaceRead } from './mediawell-workspaces.mjs';
 // Native folder-browsing authority (main process only).
 //
 // A folder grant comes from exactly two places: the native folder dialog the window asks
@@ -11,7 +12,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-export const BROWSE_ACTIONS = ['browse-open', 'browse-state', 'browse-list', 'browse-inspect', 'browse-preview', 'browse-read', 'browse-text', 'browse-stop', 'browse-resume', 'browse-close',
+export const BROWSE_ACTIONS = [...WORKSPACE_ACTIONS, 'browse-open', 'browse-state', 'browse-list', 'browse-inspect', 'browse-preview', 'browse-read', 'browse-text', 'browse-stop', 'browse-resume', 'browse-close',
   'browse-associate-text', 'browse-association', 'browse-associated-text', 'browse-unlink-text'];
 export const BROWSE_LIMITS = Object.freeze({ page: 250, read: 1024 * 1024, preview: 512 * 1024, request: 128 * 1024, response: 4 * 1024 * 1024, pathBytes: 1023 });
 const ID = /^[0-9a-f]{32}$/, REVISION = /^[0-9a-f]{64}$/, CURSOR = /^[0-9a-f]{40}$/;
@@ -116,7 +117,7 @@ function checkedInput(action, input) {
 // A link as the engine reports it, field by field; nothing else from the engine passes.
 function linkProjection(value) {
   const link = pick(value, LINK_FIELDS);
-  if (link.remembered !== false) throw new BrowseRefused('MediaWell returned an unexpected browse response.');
+  if (typeof link.remembered !== 'boolean') throw new BrowseRefused('MediaWell returned an unexpected browse response.');
   return { target: pick(value.target, REF_FIELDS), text: pick(value.text, LINKED_TEXT_FIELDS), ...link };
 }
 
@@ -188,7 +189,49 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
     throw new BrowseRefused('Unknown browse operation.');
   }
 
+  const workspaceId = value => {
+    if (typeof value !== 'string' || !ID.test(value)) throw new BrowseRefused('Use a saved workspace identifier issued by MediaWell.');
+    return value;
+  };
+  async function recoverPage(workspace, location, offset = 0) {
+    workspaceId(workspace);
+    if (!owned.has(location) || !Number.isSafeInteger(offset) || offset < 0) throw new BrowseRefused('Choose the workspace folder again.');
+    const epoch = ownerEpoch;
+    let value;
+    try {
+      value = await engineJson(await runtime.browseControl('workspace-recover', { workspaceId: workspace, locationId: location, offset, limit: 250 }));
+      if (epoch !== ownerEpoch || !owned.has(location)) throw new BrowseRefused('The workspace request ended. Choose its folder again.');
+    } catch (error) {
+      owned.delete(location);
+      await revoke(location).catch(() => {});
+      throw error;
+    }
+    if (!Array.isArray(value.bindings) || value.bindings.length > 250) throw new BrowseRefused('Unexpected recovery page.');
+    return { ...pick(value, ['workspaceId', 'locationId', 'nextOffset', 'associationsRestored', 'availability']),
+      bindings: value.bindings.map(binding => ({ saved: pick(binding.saved, REF_FIELDS), fresh: pick(binding.fresh, REF_FIELDS) })) };
+  }
+
   return {
+    recoverWorkspace: workspace => leased(async () => {
+      workspaceId(workspace); ready();
+      if (!dialog) throw new BrowseRefused('Folder browsing is unavailable.');
+      const epoch = ownerEpoch;
+      const choice = await dialog.showOpenDialog(window, { title: 'Reconnect saved workspace', buttonLabel: 'Use this folder', properties: ['openDirectory', 'dontAddToRecent'] });
+      if (choice.canceled || !choice.filePaths?.length) return { opened: false };
+      if (choice.filePaths.length !== 1) throw new BrowseRefused(ROOT_REFUSED);
+      const location = await grant(choice.filePaths[0]);
+      try {
+        if (epoch !== ownerEpoch) { await revoke(location.locationId); return { opened: false }; }
+        owned.add(location.locationId);
+        const recovery = await recoverPage(workspace, location.locationId);
+        if (epoch !== ownerEpoch) { await revoke(location.locationId); owned.delete(location.locationId); return { opened: false }; }
+        return { opened: true, location, recovery };
+      } catch (error) {
+        if (owned.delete(location.locationId)) await revoke(location.locationId).catch(() => {});
+        throw error;
+      }
+    }),
+    recoverPage: (workspace, location, offset) => leased(() => recoverPage(workspace, location, offset)),
     // The window's Open folder: a native dialog under the active-project lease.
     openFolder: () => leased(async () => {
       ready();
@@ -226,6 +269,17 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
     },
     // Headless operations; the content broker already holds the active-project lease.
     async dispatch({ action, input }) {
+      if (WORKSPACE_ACTIONS.includes(action)) {
+        ready();
+        const value = workspaceInput(action, input);
+        if (action === 'browse-recover') return pick(await engineJson(await runtime.browseControl('workspace-recover', { workspaceId: value.workspace, locationId: value.location, offset: value.offset ?? 0, limit: value.limit ?? 250 })), ['workspaceId', 'locationId', 'bindings', 'nextOffset', 'associationsRestored', 'availability']);
+        if (action !== 'browse-relink') return workspaceRead(runtime, action, value, engineJson, bounded);
+        const location = await grant(value.path);
+        try {
+          const result = await engineJson(await runtime.browseControl('workspace-recover', { workspaceId: value.workspace, locationId: location.locationId, offset: value.offset ?? 0, limit: value.limit ?? 250 }));
+          return { location, ...pick(result, ['workspaceId', 'locationId', 'bindings', 'nextOffset', 'associationsRestored', 'availability']) };
+        } catch (error) { await revoke(location.locationId).catch(() => {}); throw error; }
+      }
       const value = checkedInput(action, input);
       if (action === 'browse-open') return grant(value.path);
       ready();
@@ -248,7 +302,17 @@ export function installBrowseIpc({ ipcMain, validateMain, authority }) {
     if (args.length !== 1) throw new TypeError('Close one browsed folder.');
     return authority.close(args[0]);
   });
-  return ['mediawell:browse-open', 'mediawell:browse-close'];
+  ipcMain.handle('mediawell:workspace-reconnect', (event, ...args) => {
+    validateMain(event);
+    if (args.length !== 1) throw new TypeError('Choose one saved workspace.');
+    return authority.recoverWorkspace(args[0]);
+  });
+  ipcMain.handle('mediawell:workspace-recover-page', (event, ...args) => {
+    validateMain(event);
+    if (args.length !== 3) throw new TypeError('Recover one bounded workspace page.');
+    return authority.recoverPage(...args);
+  });
+  return ['mediawell:browse-open', 'mediawell:browse-close', 'mediawell:workspace-reconnect', 'mediawell:workspace-recover-page'];
 }
 
 // Binds the window's unsaved grants to the page that holds them: a main-frame navigation

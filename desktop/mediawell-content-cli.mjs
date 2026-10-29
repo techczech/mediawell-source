@@ -81,6 +81,10 @@ function parseRuntimeSetup(rest) {
 // association|associated-text|unlink-text LOCATION ITEM --revision R
 const LINK = ['--revision', '--text-location', '--text-item', '--text-revision', '--confirm'];
 const BROWSE = {
+  'workspace-preview': { flags: ['--location'], positional: 2 },
+  'save-view': { flags: ['--view'], positional: 1 }, recover: { flags: ['--location','--offset','--limit'], positional: 1 },
+  workspaces: { flags: ['--offset','--limit'], positional: 0 }, workspace: { flags: ['--offset','--limit','--generation'], positional: 1 },
+  remember: { flags: ['--workspace','--view'], positional: 1 }, relink: { flags: ['--path','--offset','--limit'], positional: 1 },
   open: { flags: ['--path'], positional: 0 }, state: { flags: [], positional: 1 }, list: { flags: ['--cursor', '--limit'], positional: 1 },
   inspect: { flags: ['--revision'], positional: 2 }, preview: { flags: ['--revision'], positional: 2 }, text: { flags: ['--revision'], positional: 2 },
   read: { flags: ['--revision', '--offset', '--length'], positional: 2 }, stop: { flags: [], positional: 1 }, resume: { flags: [], positional: 1 }, close: { flags: [], positional: 1 },
@@ -107,6 +111,13 @@ function parseBrowse(rest) {
   const input = {};
   if (verb === 'open') input.path = values['--path'];
   else input.location = positional[0];
+  if (['workspace','relink','save-view','recover','workspace-preview'].includes(verb)) { delete input.location; input.workspace = positional[0]; }
+  if (values['--view'] !== undefined) input.view = JSON.parse(values['--view']);
+  if (values['--location'] !== undefined) input.location = values['--location'];
+  if (verb === 'workspaces') delete input.location;
+  if (verb === 'relink') input.path = values['--path'];
+  if (values['--workspace'] !== undefined) input.workspace = values['--workspace'];
+  if (values['--generation'] !== undefined) input.generation = values['--generation'];
   if (positional.length === 2) input.item = positional[1];
   if (values['--revision'] !== undefined) input.revision = values['--revision'];
   if (values['--cursor'] !== undefined) input.cursor = values['--cursor'];
