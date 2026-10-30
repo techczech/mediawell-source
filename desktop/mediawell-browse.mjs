@@ -1,3 +1,4 @@
+import { taskOutcome } from '../shared/mediawell-tasks.mjs';
 import { registrationReview, registrationOutcome } from '../shared/mediawell-registration.mjs';
 import { WORKSPACE_ACTIONS, workspaceInput, workspaceRead } from './mediawell-workspaces.mjs';
 // Native folder-browsing authority (main process only).
@@ -13,7 +14,7 @@ import { WORKSPACE_ACTIONS, workspaceInput, workspaceRead } from './mediawell-wo
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-export const BROWSE_ACTIONS = [...WORKSPACE_ACTIONS, 'browse-registration-review', 'browse-registration-confirm', 'browse-registration-cancel', 'browse-registration-outcome', 'browse-open', 'browse-state', 'browse-list', 'browse-inspect', 'browse-preview', 'browse-read', 'browse-text', 'browse-stop', 'browse-resume', 'browse-close',
+export const BROWSE_ACTIONS = [...WORKSPACE_ACTIONS, 'browse-task-plan', 'browse-task-action', 'browse-registration-review', 'browse-registration-confirm', 'browse-registration-cancel', 'browse-registration-outcome', 'browse-open', 'browse-state', 'browse-list', 'browse-inspect', 'browse-preview', 'browse-read', 'browse-text', 'browse-stop', 'browse-resume', 'browse-close',
   'browse-associate-text', 'browse-association', 'browse-associated-text', 'browse-unlink-text'];
 export const BROWSE_LIMITS = Object.freeze({ page: 250, read: 1024 * 1024, preview: 512 * 1024, request: 128 * 1024, response: 4 * 1024 * 1024, pathBytes: 1023 });
 const ID = /^[0-9a-f]{32}$/, REVISION = /^[0-9a-f]{64}$/, CURSOR = /^[0-9a-f]{40}$/;
@@ -27,6 +28,8 @@ const LINK_FIELDS = ['origin', 'confirmedBy', 'remembered', 'linkedAt', 'availab
 const LINKED_TEXT_FIELDS = [...REF_FIELDS, 'name', 'folder', 'locationName'];
 // Inputs each operation accepts; anything else is refused before the engine is asked.
 const INPUTS = {
+  'browse-task-plan': [['catalogueIds'], []],
+  'browse-task-action': [['operationId','action'], []],
   'browse-registration-review': [['selection'], []],
   'browse-registration-confirm': [['operationId', 'confirmation'], []],
   'browse-registration-cancel': [['operationId', 'confirmation'], []],
@@ -108,6 +111,8 @@ function checkedInput(action, input) {
   if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !required.includes(key) && !optional.includes(key)) ||
       required.some(key => input[key] === undefined)) throw new BrowseRefused('Invalid browse request.');
   if (Buffer.byteLength(JSON.stringify(input)) > BROWSE_LIMITS.request) throw new BrowseRefused('The browse request exceeds its size limit.');
+  if(action==='browse-task-plan' && (!Array.isArray(input.catalogueIds)||!input.catalogueIds.length||input.catalogueIds.length>512||input.catalogueIds.some(x=>typeof x!=='string'||!/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(x))||new Set(input.catalogueIds).size!==input.catalogueIds.length)) throw new BrowseRefused('Choose distinct canonical sources.');
+  if(action==='browse-task-action' && (typeof input.operationId!=='string'||!ID.test(input.operationId)||!['start','resume','pause','cancel','status'].includes(input.action))) throw new BrowseRefused('Choose an issued task and action.');
   if (action.startsWith('browse-registration-')) {
     if (action === 'browse-registration-review') {
       if (!Array.isArray(input.selection) || input.selection.length < 1 || input.selection.length > 512) throw new BrowseRefused('Select between 1 and 512 sources.');
@@ -155,6 +160,12 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
     const item = input.item && `/api/browse/items/${input.location}/${input.item}`;
     const query = values => new URLSearchParams(values).toString();
     switch (action) {
+      case 'browse-task-plan':
+      case 'browse-task-action': {
+        const dto=taskOutcome(await engineJson(await runtime.request(`/api/desktop/tasks/${action==='browse-task-plan'?'plan':'action'}`,{method:'POST',body:input})));
+        if(action==='browse-task-action' ? dto.operationId!==input.operationId : JSON.stringify(dto.catalogueIds)!==JSON.stringify(input.catalogueIds)) throw new BrowseRefused('MediaWell returned a mismatched task scope.');
+        return dto;
+      }
       case 'browse-registration-review':
       case 'browse-registration-confirm':
       case 'browse-registration-cancel':

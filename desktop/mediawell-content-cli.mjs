@@ -81,6 +81,8 @@ function parseRuntimeSetup(rest) {
 // association|associated-text|unlink-text LOCATION ITEM --revision R
 const LINK = ['--revision', '--text-location', '--text-item', '--text-revision', '--confirm'];
 const BROWSE = {
+  'task-plan': { flags: ['--sources'], positional: 0 },
+  'task-action': { flags: ['--action'], positional: 1 },
   'registration-review': { flags: ['--selection'], positional: 0 },
   'registration-confirm': { flags: ['--confirmation'], positional: 1 },
   'registration-cancel': { flags: ['--confirmation'], positional: 1 },
@@ -95,7 +97,7 @@ const BROWSE = {
   'associate-text': { flags: LINK, positional: 2 }, association: { flags: ['--revision'], positional: 2 },
   'associated-text': { flags: ['--revision'], positional: 2 }, 'unlink-text': { flags: ['--revision'], positional: 2 },
 };
-const REQUIRED = { 'registration-review': ['--selection'], 'registration-confirm': ['--confirmation'], 'registration-cancel': ['--confirmation'], open: ['--path'], inspect: ['--revision'], preview: ['--revision'], text: ['--revision'], read: ['--revision', '--offset', '--length'],
+const REQUIRED = { 'task-plan':['--sources'], 'task-action':['--action'], 'registration-review': ['--selection'], 'registration-confirm': ['--confirmation'], 'registration-cancel': ['--confirmation'], open: ['--path'], inspect: ['--revision'], preview: ['--revision'], text: ['--revision'], read: ['--revision', '--offset', '--length'],
   'associate-text': LINK, association: ['--revision'], 'associated-text': ['--revision'], 'unlink-text': ['--revision'] };
 function parseBrowse(rest) {
   const [verb, ...more] = rest, spec = Object.hasOwn(BROWSE, verb) ? BROWSE[verb] : null, values = {}, positional = [];
@@ -132,6 +134,11 @@ function parseBrowse(rest) {
     // The person's explicit confirmation of this pair; no other spelling creates a link.
     if (values['--confirm'] !== 'yes') throw new Error('Confirm the link with --confirm yes.');
     Object.assign(input, { textLocation: values['--text-location'], textItem: values['--text-item'], textRevision: values['--text-revision'], confirm: true });
+  }
+  if(verb==='task-plan'||verb==='task-action') {
+    for(const key of Object.keys(input))delete input[key];
+    if(verb==='task-plan')input.catalogueIds=JSON.parse(values['--sources']);
+    else Object.assign(input,{operationId:positional[0],action:values['--action']});
   }
   if (verb.startsWith('registration-')) {
     delete input.location;

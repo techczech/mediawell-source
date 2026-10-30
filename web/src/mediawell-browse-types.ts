@@ -103,3 +103,7 @@ export type RegistrationOperations = {
   cancel(authority: RegistrationAuthority): Promise<RegistrationOutcome>;
   outcome(operationId: string): Promise<RegistrationOutcome>;
 };
+
+/** Fixed canonical selection; retain operationId before start. No renderer panel yet. */
+export type SelectedTask = { operationId: string; state: 'reviewed'|'running'|'paused'|'cancelled'|'failed'|'complete'; catalogueIds: string[]; attempts: number; destinations: Record<string,{provider:'local'|'worker';consent:boolean}>; requirements: Record<string,{model:{repo:string;revision:string;size_bytes:number};packages:string[];readiness:{status:string;packages_ready:boolean}}>; outcome: {completed?:number;queued?:number;failures?:number;completedIds?:string[];failedIds?:string[]}; unavailable: string[]; estimatedBytes: null };
+export type SelectedTaskOperations = { plan(catalogueIds: readonly string[]): Promise<SelectedTask>; action(operationId: string, action:'start'|'resume'|'pause'|'cancel'|'status'): Promise<SelectedTask> };

@@ -72,6 +72,8 @@ def initialise():
         migrate_research(db)
         from .storage_migrations import migrate_browse_registration
         migrate_browse_registration(db)
+        from .desktop_task_plans import migrate
+        migrate(db)
 
 
 def write_json(path: Path, value):

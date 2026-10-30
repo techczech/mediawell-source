@@ -33,20 +33,27 @@ class JobManager:
         self.operation = None
         self.model = None
         self.lock = threading.RLock()
+        self.closed = False
         DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.file_lock = None
 
+    def require_open(self):
+        if self.closed:
+            raise DesktopError("This engine controller is closed.")
+
     def claim(self):
-        if self.file_lock:
-            return
-        self.file_lock = (DATA / "desktop-controller.lock").open("a")
-        try:
-            fcntl.flock(self.file_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            self.file_lock.close()
-            self.file_lock = None
-            raise DesktopError("Another Archive Search engine owns this data folder.") from None
-        self.recover()
+        with self.lock:
+            self.require_open()
+            if self.file_lock:
+                return
+            self.file_lock = (DATA / "desktop-controller.lock").open("a")
+            try:
+                fcntl.flock(self.file_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                self.file_lock.close()
+                self.file_lock = None
+                raise DesktopError("Another Archive Search engine owns this data folder.") from None
+            self.recover()
 
     def recover(self):
         from .desktop_import import cleanup_extractions
@@ -88,6 +95,7 @@ class JobManager:
 
     def start(self, operation, payload=None):
         with self.lock:
+            self.require_open()
             if self.busy():
                 raise DesktopError("An archive job or model download is running. Pause or wait, then retry.")
             self.claim()
@@ -99,7 +107,7 @@ class JobManager:
                     with database() as db:
                         from .embedding_space import require_compatible
                         require_compatible(db)
-                        roles = required_processing_roles(db)
+                        roles = payload["roles"] if isinstance(payload, dict) and "task_operation_id" in payload else required_processing_roles(db)
                     current = config()
                     local = [role for role in roles if route_for(current, role, transfer=True)['provider'] == 'local']
                     require_models(local)
@@ -108,7 +116,17 @@ class JobManager:
                         raise DesktopError(result['detail'])
             if operation == "download" and payload not in CATALOGUE:
                 raise DesktopError("Choose a model from the catalogue.")
+            self.require_open()
+            selected = payload if operation == 'process' and isinstance(payload, dict) and 'task_operation_id' in payload else None
+            if selected:
+                from .desktop_task_plans import validate
+                # Recheck after readiness, immediately before admission publication.
+                validate(selected['task_operation_id'])
+                with database() as db:
+                    db.execute("UPDATE selected_task_operations SET state='running',attempts=attempts+1 WHERE operation_id=?", (selected['task_operation_id'],))
             args = [sys.executable, "-m", "rag_worker.desktop_jobs", operation]
+            if selected:
+                args.extend(['--task-operation', selected['task_operation_id']])
             if operation == "import":
                 private_json(DATA / "desktop-import-request.json", payload if isinstance(payload, dict) else {"paths": payload})
             if operation == "download":
@@ -118,13 +136,14 @@ class JobManager:
             else:
                 previous = self.job()
                 private_json(DATA / JOB, IDLE | {"state": "importing" if operation == "import" else "processing",
-                                               "phase": "starting", "import_id": payload.get("import_id") if operation == "import" and isinstance(payload, dict) else None,
+                                               "phase": "starting", "task_operation_id": selected["task_operation_id"] if selected else None, "import_id": payload.get("import_id") if operation == "import" and isinstance(payload, dict) else None,
                                                "import_report": {} if operation == "import" else previous.get("import_report", {})})
             (DATA / "desktop-pause-request").unlink(missing_ok=True)
             try:
                 child_env = os.environ.copy()
                 if operation == "download":
                     child_env["HF_HUB_OFFLINE"] = "0"
+                self.require_open()
                 lease_fd = self.file_lock.fileno()
                 supervisor = [sys.executable, "-m", "rag_worker.desktop_supervisor", "--lease-fd", str(lease_fd), "--", *args]
                 self.process = subprocess.Popen(supervisor, env=child_env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
@@ -152,22 +171,47 @@ class JobManager:
                 self.reap()
 
     def close(self):
-        self.stop()
-        if self.file_lock:
-            self.file_lock.close()
-            self.file_lock = None
+        # Revoke queued admissions before waiting for an in-flight start.
+        # The lock still fences shutdown completion against process publication.
+        self.closed = True
+        with self.lock:
+            self.stop()
+            if self.file_lock:
+                self.file_lock.close()
+                self.file_lock = None
 
 
-def run_processing(cancelled, update):
+def run_processing(cancelled, update, task_operation_id=None):
     from .desktop_config import inference_settings
     with inference_settings():
-        return _run_processing(cancelled, update)
+        return _run_processing(cancelled, update, task_operation_id)
 
 
-def _run_processing(cancelled, update):
+def _run_processing(cancelled, update, task_operation_id=None):
     from .ingestion import index_recording, transcribe
+    snapshot = None
+    if task_operation_id:
+        from .desktop_task_plans import validate, transition
+        snapshot = validate(task_operation_id)
     with database() as db:
-        rows = db.execute(f"SELECT * FROM recordings WHERE {PENDING_PREDICATE} ORDER BY id").fetchall()
+        if snapshot:
+            ids = [s['id'] for s in snapshot['sources']]
+            rows = db.execute(f"SELECT * FROM recordings WHERE id IN ({','.join('?' for _ in ids)}) AND ({PENDING_PREDICATE}) ORDER BY id", ids).fetchall()
+        else:
+            rows = db.execute(f"SELECT * FROM recordings WHERE {PENDING_PREDICATE} ORDER BY id").fetchall()
+    retained = {}
+    if task_operation_id:
+        from .desktop_task_plans import load
+        import json
+        receipt = load(task_operation_id)
+        retained = json.loads(receipt['outcome'])
+    completed_ids = []
+    failed_ids = retained.get('failedIds', [])
+    if task_operation_id:
+        from .desktop_task_plans import reconcile
+        proof = reconcile(task_operation_id)
+        completed_ids = proof['completedIds']
+        failed_ids = proof['failedIds']
     failures = 0
     done = 0
     for recording in rows:
@@ -181,14 +225,14 @@ def _run_processing(cancelled, update):
                 with open_bound(binding):
                     pass
             source = Path(recording["path"])
-            if not source.is_file():
+            if binding is None and not source.is_file():
                 raise DesktopError("Source is missing. Select the recording again in Add recordings.")
             if binding is not None:
                 with open_bound(binding) as handle:
                     current_sha = handle.sha256()
             else:
-                with source.open("rb") as stream:
-                    current_sha = hashlib.file_digest(stream, "sha256").hexdigest()
+                from .media_sources import source_matches
+                current_sha = recording['sha256'] if source_matches(source, recording['sha256'], recording_id=recording['id']) else None
             if current_sha != recording["sha256"]:
                 raise DesktopError("Source changed since import. Add the changed recording again before processing.")
             transcript = None if recording["media_kind"] == "image" else transcribe(recording, [], cancelled=cancelled)
@@ -205,14 +249,22 @@ def _run_processing(cancelled, update):
             if cancelled():
                 break
             failures += 1
+            if recording['id'] not in failed_ids: failed_ids.append(recording['id'])
             message = str(exc) if isinstance(exc, DesktopError) else "Processing failed. Check models, inference settings and source availability, then retry."
             with database() as db:
                 db.execute("UPDATE recordings SET status='error',error=? WHERE id=?", (message, recording["id"]))
+        else:
+            if recording['id'] not in completed_ids: completed_ids.append(recording['id'])
+            if recording['id'] in failed_ids: failed_ids.remove(recording['id'])
         done += 1
+        if task_operation_id:
+            reconcile(task_operation_id, publish_state='running', expected=receipt, failed_ids=failed_ids)
     from .embedding_space import finish_reindex
     with database() as db:
         db.execute('BEGIN IMMEDIATE')
         finish_reindex(db)
+    if task_operation_id:
+        reconcile(task_operation_id, publish_state='paused' if cancelled() else 'finished', expected=receipt, failed_ids=failed_ids)
     state = "paused" if cancelled() else "error" if failures else "idle"
     update(state=state, phase="", completed=done, queued=len(rows),
            **({"error": "Some recordings failed. Check their status and start processing to retry."} if failures else {}))
@@ -221,6 +273,7 @@ def _run_processing(cancelled, update):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=["import", "process", "download"])
+    parser.add_argument("--task-operation")
     parser.add_argument("--model", choices=list(CATALOGUE))
     args = parser.parse_args()
     if not DESKTOP:
@@ -245,7 +298,7 @@ def main():
         previous = read_json(DATA / JOB, {})
         if cancelled() and fields.get("state") in {"processing", "importing"}:
             fields["state"] = "pausing"
-        value = IDLE | {"import_id": previous.get("import_id"), "import_report": previous.get("import_report", {})} | fields
+        value = IDLE | {"task_operation_id": previous.get("task_operation_id"), "import_id": previous.get("import_id"), "import_report": previous.get("import_report", {})} | fields
         private_json(DATA / JOB, value)
         progress(**{k: v for k, v in value.items() if k != "import_report"})
 
@@ -262,7 +315,7 @@ def main():
             else:
                 from .desktop_config import inference_settings
                 with inference_settings():
-                    run_processing(cancelled, update)
+                    run_processing(cancelled, update, args.task_operation)
     except Exception:
         update(state="paused" if cancelled() else "error", phase="", error="Archive job stopped. Check sources, models and free space, then retry.")
 

@@ -1,0 +1,342 @@
+"""Selected authority seams; app imports occur only inside isolated children."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import textwrap
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+OWNED = ROOT / '.build/selected-task-foundation-repairs'
+PRELUDE = '''
+import queue, sysconfig, pathlib, hashlib, json, threading
+assert pathlib.Path(queue.__file__).resolve() == pathlib.Path(sysconfig.get_path('stdlib')) / 'queue.py'
+from unittest.mock import patch, MagicMock
+from rag_worker import storage as s, desktop_jobs as j, desktop_task_plans as t, embeddings, embedding_space as e
+from rag_worker.desktop_config import DesktopError
+from PIL import Image
+import numpy as np
+s.initialise()
+for ident in ['A','B','C']:
+    p=s.DATA/(ident+'.png'); Image.new('RGB',(8,8)).save(p)
+    with s.database() as db:
+        db.execute('INSERT INTO recordings(id,title,path,sha256,has_video,has_audio,source_name,media_kind,width,height) VALUES(?,?,?,?,0,0,?,?,8,8)',(ident,ident,str(p),hashlib.sha256(p.read_bytes()).hexdigest(),ident,'image'))
+def run(op, cancel=lambda:False):
+    with patch.object(embeddings,'encode',return_value=np.ones((1,768),dtype=np.float32)/np.sqrt(768)):
+        j.run_processing(cancel,lambda **kw:None,op)
+def ids(op): return t.status(op)['outcome']['completedIds']
+'''
+
+
+class SelectedFoundationTests(unittest.TestCase):
+    def isolated(self, body):
+        OWNED.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='case-', dir=OWNED) as directory:
+            env=os.environ.copy()
+            env.update(SESSION_SEARCH_DESKTOP='1', SESSION_SEARCH_DATA=directory,
+                       HOME=directory, TMPDIR=directory, PYTHONPYCACHEPREFIX=directory,
+                       PYTHONDONTWRITEBYTECODE='1', PYTHONPATH=str(ROOT))
+            result=subprocess.run([sys.executable,'-B','-c',PRELUDE+textwrap.dedent(body)],cwd=ROOT,env=env,text=True,capture_output=True,timeout=50)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+    def test_queued_close_is_terminal_and_stop_failure_retains_lease(self):
+        self.isolated('''
+        manager=j.JobManager(); op=t.plan(['A'])['operationId']; errors=[]; entered=threading.Event()
+        def queued():
+            entered.set()
+            try: t.action(manager,op,'start')
+            except DesktopError: errors.append('closed')
+        with patch.object(j.subprocess,'Popen') as spawn:
+            with manager.lock:
+                th=threading.Thread(target=queued); th.start(); assert entered.wait(2); manager.close()
+            th.join(3); assert not th.is_alive(); assert errors==['closed']; spawn.assert_not_called()
+            for fn in [manager.claim, lambda:manager.start('import',[]),lambda:t.action(manager,op,'resume')]:
+                try: fn(); raise AssertionError('closed admission')
+                except DesktopError: pass
+            manager.close(); assert manager.file_lock is None
+        manager=j.JobManager(); manager.claim()
+        with patch.object(manager,'stop',side_effect=DesktopError('still stopping')):
+            try: manager.close()
+            except DesktopError: pass
+        assert manager.closed and manager.file_lock is not None
+        try: manager.claim(); raise AssertionError('lease admission after failed close')
+        except DesktopError: pass
+        manager.close(); assert manager.file_lock is None
+        ''')
+
+    def test_output_publication_gap_and_already_indexed_mapping(self):
+        self.isolated('''
+        op=t.plan(['B','A'])['operationId']
+        class Death(BaseException): pass
+        original=t.reconcile
+        def publication_death(*args,**kwargs):
+            if kwargs.get('publish_state') is not None: raise Death()
+            return original(*args,**kwargs)
+        with patch.object(t,'reconcile',side_effect=publication_death):
+            try: run(op)
+            except Death: pass
+        with s.database() as db: assert db.execute("SELECT status FROM recordings WHERE id='A'").fetchone()[0]=='indexed'
+        run(op); assert ids(op)==['B','A']; assert t.status(op)['state']=='complete'
+        op2=t.plan(['A'])['operationId']; run(op2); assert ids(op2)==['A']
+        with s.database() as db:
+            assert db.execute("SELECT status FROM recordings WHERE id='C'").fetchone()[0]=='pending'
+            assert not db.execute("SELECT 1 FROM passages WHERE recording_id='C'").fetchone()
+        ''')
+
+    def test_sql_guard_negative_control(self):
+        self.isolated(r'''
+        import inspect
+        original=inspect.getsource(j._run_processing)
+        guard="id IN ({','.join('?' for _ in ids)}) AND ({PENDING_PREDICATE}) ORDER BY id\", ids"
+        assert guard in original
+        mutated=original.replace(guard,"({PENDING_PREDICATE}) ORDER BY id\", ()")
+        namespace=dict(j.__dict__); exec(mutated,namespace)
+        op=t.plan(['A','B'])['operationId']
+        with patch.object(j,'_run_processing',namespace['_run_processing']): run(op)
+        with s.database() as db:
+            # The same C sentinel used by the positive test catches guard removal.
+            assert db.execute("SELECT status FROM recordings WHERE id='C'").fetchone()[0]=='indexed'
+        assert ids(op)==['A','B'] # reconciliation itself cannot widen selection
+        ''')
+
+    def test_pause_resume_prior_failure_and_stale_receipt(self):
+        self.isolated('''
+        op=t.plan(['A','B'])['operationId']; calls=[0]
+        def cancel():
+            calls[0]+=1
+            return calls[0]>1
+        run(op,cancel); assert t.status(op)['state']=='paused'
+        t.transition(op,'failed',completedIds=['C'],failedIds=['A','C'])
+        run(op); assert ids(op)==['A','B']; assert t.status(op)['outcome']['failedIds']==[]
+        with s.database() as db: db.execute("UPDATE recordings SET index_version=0 WHERE id='A'")
+        manager=j.JobManager()
+        try:
+            status=t.action(manager,op,'status'); assert status['state']=='failed'; assert status['outcome']['completedIds']==['B']
+        finally: manager.close()
+        ''')
+
+    def test_source_model_route_readiness_and_worker_refusals(self):
+        self.isolated('''
+        from rag_worker.desktop_models import CATALOGUE
+        op=t.plan(['A'])['operationId']; manager=j.JobManager()
+        def refuses():
+            try: t.action(manager,op,'start'); raise AssertionError('accepted drift')
+            except DesktopError: pass
+        try:
+            with patch.object(j.subprocess,'Popen') as spawn:
+                with patch.dict(CATALOGUE['embedding'],revision='changed'): refuses()
+                with patch.object(t,'config',return_value={'inference':{}}), patch('rag_worker.inference_routes.route_for',return_value={'provider':'worker','consent':True,'url':'http://changed','token':'changed'}): refuses()
+                with patch.object(j,'require_models',side_effect=DesktopError('missing')): refuses()
+                assert t.status(op)['attempts']==0; spawn.assert_not_called()
+            with patch.dict(CATALOGUE['embedding'],revision='changed'):
+                try: run(op); raise AssertionError('worker drift')
+                except DesktopError: pass
+            (s.DATA/'A.png').write_bytes(b'changed')
+            refuses()
+            try: run(op); raise AssertionError('worker source drift')
+            except DesktopError: pass
+        finally: manager.close()
+        ''')
+
+    def test_concurrent_start_lost_reply_and_lost_spawn(self):
+        self.isolated('''
+        op=t.plan(['A'])['operationId']; manager=j.JobManager(); fake=MagicMock(); fake.poll.return_value=None
+        errors=[]
+        def start():
+            try: t.action(manager,op,'start')
+            except Exception as exc: errors.append(exc)
+        try:
+            with patch.object(j,'require_models'),patch('rag_worker.desktop_inference.test_connection',return_value={'ok':True}),patch.object(j.subprocess,'Popen',return_value=fake) as spawn:
+                threads=[threading.Thread(target=start) for _ in range(2)]
+                for th in threads: th.start()
+                for th in threads: th.join(5); assert not th.is_alive()
+                assert not errors; assert spawn.call_count==1; assert t.status(op)['attempts']==1
+                manager.process=None
+                assert t.action(manager,op,'start')['state']=='paused'
+                t.action(manager,op,'start'); assert spawn.call_count==1
+            with patch.object(j,'require_models'),patch('rag_worker.desktop_inference.test_connection',return_value={'ok':True}),patch.object(j.subprocess,'Popen',side_effect=OSError('lost spawn')):
+                try: t.action(manager,op,'resume')
+                except DesktopError: pass
+            assert t.status(op)['attempts']==2
+            assert t.action(manager,op,'status')['state']=='paused'
+        finally: manager.process=None; manager.close()
+        ''')
+
+    def test_real_worker_selected_pause_resume(self):
+        self.isolated('from rag_worker.storage import DATA, database\nimport os,time\nhook=DATA/\'hooks\';hook.mkdir()\n(hook/\'sitecustomize.py\').write_text(\'\'\'import os,queue,pathlib,sysconfig\nassert os.environ["SESSION_SEARCH_DESKTOP"]=="1" and pathlib.Path(os.environ["SESSION_SEARCH_DATA"]).is_absolute()\nassert pathlib.Path(queue.__file__).resolve()==pathlib.Path(sysconfig.get_path("stdlib"))/"queue.py"\nimport numpy as np,time\nfrom rag_worker import ingestion\nfrom rag_worker import desktop_inference\nfrom rag_worker.storage import DATA\n\ndef embed(*a,**kw):\n time.sleep(.4)\n return np.ones(768,dtype=np.float32)/np.sqrt(768)\nfrom rag_worker import embeddings\nembeddings.encode=lambda items: np.stack([embed() for item in items])\n\'\'\')\nos.environ[\'PYTHONPATH\']=str(hook)+os.pathsep+os.environ[\'PYTHONPATH\']\nmanager=j.JobManager()\nop=t.plan([\'A\',\'B\'])[\'operationId\']\ndef settle():\n deadline=time.monotonic()+15\n while manager.busy() and time.monotonic()<deadline:time.sleep(.03)\n assert not manager.busy(),\'worker timeout\'\ntry:\n with patch.object(j,\'require_models\'),patch(\'rag_worker.desktop_inference.test_connection\',return_value={\'ok\':True}),patch(\'rag_worker.embedding_space.require_compatible\'):\n  t.action(manager,op,\'start\');assert manager.job()[\'task_operation_id\']==op\n  t.action(manager,op,\'start\');assert t.status(op)[\'attempts\']==1\n  t.action(manager,op,\'pause\');settle()\n  assert t.status(op)[\'catalogueIds\']==[\'A\',\'B\']\n  t.action(manager,op,\'resume\');settle()\n  assert t.status(op)[\'state\']==\'complete\'\n with database() as db:\n  rows={r[\'id\']:r[\'status\'] for r in db.execute(\'SELECT id,status FROM recordings\')}\n  assert rows[\'C\']==\'pending\',rows\n  assert db.execute("SELECT count(*) FROM passages WHERE recording_id=\'C\'").fetchone()[0]==0\nfinally:manager.close()\n')
+
+    def test_superseding_epoch_and_readiness_frontier(self):
+        self.isolated('''
+        from rag_worker.desktop_models import CATALOGUE
+        op=t.plan(['A'])['operationId']; manager=j.JobManager()
+        def drift(*args,**kwargs):
+            CATALOGUE['embedding']['revision']='changed-after-readiness'
+            return {'ok':True}
+        try:
+            with patch.object(j,'require_models'),patch('rag_worker.desktop_inference.test_connection',side_effect=drift),patch.object(j.subprocess,'Popen') as spawn:
+                try: t.action(manager,op,'start'); raise AssertionError('readiness drift accepted')
+                except DesktopError: pass
+                spawn.assert_not_called(); assert t.load(op)['attempts']==0
+        finally: manager.close()
+        ''')
+        self.isolated('''
+        op=t.plan(['A'])['operationId']; run(op); assert ids(op)==['A']
+        e.request_reindex()
+        try: t.status(op); raise AssertionError('superseded index accepted')
+        except DesktopError: pass
+        ''')
+
+    def test_close_during_readiness_and_cancel_retry_bound(self):
+        self.isolated('''
+        op=t.plan(['A'])['operationId']; manager=j.JobManager()
+        def close_at_frontier(*args,**kwargs):
+            manager.close()
+            return {'ok':True}
+        with patch.object(j,'require_models'),patch('rag_worker.desktop_inference.test_connection',side_effect=close_at_frontier),patch.object(j.subprocess,'Popen') as spawn:
+            try: t.action(manager,op,'start'); raise AssertionError('admitted after close')
+            except DesktopError: pass
+            assert manager.file_lock is None; spawn.assert_not_called(); assert t.load(op)['attempts']==0
+        manager.close()
+        manager=j.JobManager()
+        try:
+            with s.database() as db: db.execute('UPDATE selected_task_operations SET attempts=3 WHERE operation_id=?',(op,))
+            try: t.action(manager,op,'resume'); raise AssertionError('fourth admission')
+            except DesktopError: pass
+            t.action(manager,op,'cancel')
+            with patch.object(j.subprocess,'Popen') as spawn:
+                assert t.action(manager,op,'resume')['state']=='cancelled'; spawn.assert_not_called()
+        finally: manager.close()
+        ''')
+
+    def test_epoch_change_after_validation_refuses_terminal_proof(self):
+        self.isolated("""
+        op=t.plan(['A'])['operationId'];run(op);old=t.validate
+        def move_epoch(ident):
+            snapshot=old(ident)
+            e.request_reindex()
+            with patch.object(t,'validate',old):
+                newer=t.plan(['A'])['operationId'];run(newer)
+            return snapshot
+        with patch.object(t,'validate',side_effect=move_epoch):
+            try: t.status(op);raise AssertionError('stale complete accepted')
+            except DesktopError: pass
+        try: t.status(op);raise AssertionError('stale terminal accepted')
+        except DesktopError: pass
+        """)
+
+    def test_reindex_cannot_enter_between_proof_and_receipt(self):
+        self.isolated("""
+        from contextlib import contextmanager
+        op=t.plan(['A'])['operationId'];run(op)
+        original=t.database;entered=threading.Event();done=threading.Event();errors=[];threads=[]
+        def writer():
+            entered.set()
+            try: e.request_reindex()
+            except Exception as exc: errors.append(exc)
+            finally: done.set()
+        class Connection:
+            def __init__(self,db): self.db=db
+            def execute(self,sql,*args):
+                if sql.startswith('UPDATE selected_task_operations') and not threads:
+                    th=threading.Thread(target=writer);threads.append(th);th.start()
+                    assert entered.wait(2)
+                    assert not done.wait(.2),'reindex committed before receipt publication'
+                return self.db.execute(sql,*args)
+        @contextmanager
+        def interleave():
+            with original() as db: yield Connection(db)
+        try:
+            with patch.object(t,'database',interleave):
+                result=t.status(op)
+            assert result['outcome']['completedIds']==['A']
+        finally:
+            for th in threads: th.join(5);assert not th.is_alive()
+        assert done.is_set() and not errors
+        try: t.status(op);raise AssertionError('post-commit epoch accepted')
+        except DesktopError: pass
+        """)
+
+    def test_terminal_publication_preserves_newer_receipt(self):
+        self.isolated("""
+        op=t.plan(['A'])['operationId'];run(op);old=t.validate
+        def admission(ident):
+            snapshot=old(ident)
+            with s.database() as db:
+                db.execute("UPDATE selected_task_operations SET state='running',attempts=attempts+1,outcome=? WHERE operation_id=?",(json.dumps({'newer':True}),ident))
+            return snapshot
+        with patch.object(t,'validate',side_effect=admission): result=t.status(op)
+        assert result['state']=='running' and result['attempts']==1
+        assert result['outcome']=={'newer':True}
+        """)
+
+    def test_worker_final_proof_refuses_epoch_change(self):
+        self.isolated("""
+        op=t.plan(['A'])['operationId'];original=t.reconcile;old=t.validate;calls=[0]
+        def move_epoch(ident):
+            snapshot=old(ident);e.request_reindex()
+            with patch.object(t,'validate',old),patch.object(t,'reconcile',original):
+                newer=t.plan(['A'])['operationId'];run(newer)
+            return snapshot
+        def interleave(*args,**kwargs):
+            calls[0]+=1
+            if calls[0]==3:
+                with patch.object(t,'validate',side_effect=move_epoch): return original(*args,**kwargs)
+            return original(*args,**kwargs)
+        with patch.object(t,'reconcile',side_effect=interleave):
+            try: run(op);raise AssertionError('worker published superseding output')
+            except DesktopError: pass
+        assert t.load(op)['state']!='complete'
+        """)
+
+    def test_worker_final_publication_preserves_cancel_and_new_attempt(self):
+        self.isolated("""
+        for newer_state,newer_attempt in [('cancelled',0),('running',1),('running',0)]:
+            op=t.plan(['A'])['operationId'];original=t.reconcile;old=t.validate
+            def admission(ident):
+                snapshot=old(ident)
+                with s.database() as db:
+                    db.execute('UPDATE selected_task_operations SET state=?,attempts=?,outcome=? WHERE operation_id=?',
+                               (newer_state,newer_attempt,json.dumps({'newer':True}),ident))
+                return snapshot
+            def interleave(*args,**kwargs):
+                if kwargs.get('publish_state')=='finished':
+                    with patch.object(t,'validate',side_effect=admission): return original(*args,**kwargs)
+                return original(*args,**kwargs)
+            with patch.object(t,'reconcile',side_effect=interleave): run(op)
+            row=t.load(op)
+            assert row['state']==newer_state and row['attempts']==newer_attempt
+            assert json.loads(row['outcome'])=={'newer':True}
+        """)
+
+    def test_worker_final_reindex_waits_for_receipt_commit(self):
+        self.isolated("""
+        from contextlib import contextmanager
+        op=t.plan(['A'])['operationId'];run(op)
+        original=t.database;entered=threading.Event();done=threading.Event();errors=[];threads=[]
+        def writer():
+            entered.set()
+            try: e.request_reindex()
+            except Exception as exc: errors.append(exc)
+            finally: done.set()
+        class Connection:
+            def __init__(self,db): self.db=db
+            def execute(self,sql,*args):
+                if sql.startswith('UPDATE selected_task_operations') and args[0][0]=='complete' and not threads:
+                    th=threading.Thread(target=writer);threads.append(th);th.start()
+                    assert entered.wait(2)
+                    assert not done.wait(.2),'reindex committed before receipt publication'
+                return self.db.execute(sql,*args)
+        @contextmanager
+        def interleave():
+            with original() as db: yield Connection(db)
+        try:
+            with patch.object(t,'database',interleave):
+                run(op);result={'outcome':json.loads(t.load(op)['outcome'])}
+            assert result['outcome']['completedIds']==['A']
+        finally:
+            for th in threads: th.join(5);assert not th.is_alive()
+        assert done.is_set() and not errors
+        try: t.status(op);raise AssertionError('post-commit epoch accepted')
+        except DesktopError: pass
+        """)

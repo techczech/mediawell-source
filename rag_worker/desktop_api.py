@@ -257,3 +257,26 @@ def export():
         if transcript:
             transcripts.append({"recording_id": row["id"], "cues": transcript["cues"], "engine": transcript["engine"]})
     return {"format": "archive-search-export/1", "recordings": recordings, "passages": passages, "transcripts": transcripts}
+
+
+class TaskPlanRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    catalogueIds: list[StrictStr] = Field(min_length=1, max_length=512)
+
+
+class TaskActionRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    operationId: StrictStr = Field(pattern=r'^[0-9a-f]{32}$')
+    action: Literal['start','resume','pause','cancel','status']
+
+
+@router.post('/tasks/plan')
+def task_plan(request: TaskPlanRequest):
+    from .desktop_task_plans import plan
+    return safe_control(lambda: plan(request.catalogueIds))
+
+
+@router.post('/tasks/action')
+def task_action(request: TaskActionRequest):
+    from .desktop_task_plans import action
+    return safe_control(lambda: action(manager, request.operationId, request.action))

@@ -11,7 +11,7 @@ module.exports = {
   directories: { output: 'desktop/release', buildResources: 'desktop/packaging' },
   artifactName: 'MediaWell-${version}-${arch}.${ext}',
   files: [
-    'package.json', 'shared/mediawell-shell.mjs', 'shared/mediawell-registration.mjs',
+    'package.json', 'shared/mediawell-shell.mjs', 'shared/mediawell-registration.mjs', 'shared/mediawell-tasks.mjs',
     'node_modules/@app-patterns/{commands,settings,settings-electron,settings-react}/**/*',
     'desktop/mediawell-cli.mjs', 'desktop/mediawell-credentials.mjs', 'desktop/mediawell-settings.mjs',
     'desktop/mediawell-settings-broker.mjs', 'desktop/mediawell-shell.mjs',
