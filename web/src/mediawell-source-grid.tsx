@@ -142,6 +142,15 @@ export function SourceGrid({ items, selectedIds, activeId, queue, onClick, onMov
     if (next !== element.scrollTop) element.scrollTop = next;
   }, [activeIndex, columns]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Opening an adjacent panel changes the column count without necessarily firing scroll.
+  // Capture the visible identity in the measured geometry, not the previous grid's columns.
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (!element || !box.measured || !restored.current) return;
+    const at = anchorAt(element.scrollTop, geometry);
+    position?.report(items[Math.min(at.index, items.length - 1)]?.id ?? null, at.offset);
+  }, [columns, box.measured, items]);
+
   function scrolled(event: React.UIEvent<HTMLDivElement>) {
     const scrollTop = event.currentTarget.scrollTop;
     setTop(scrollTop);

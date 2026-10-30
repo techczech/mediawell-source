@@ -1,3 +1,4 @@
+import { SelectedTaskPanel } from './mediawell-task-panel';
 import { RegistrationPanel } from './mediawell-registration';
 import { useEffect, useMemo } from 'react';
 import { Folder, FolderOpen, Grid2x2, Library, ListChecks, LoaderCircle, PanelBottom, PanelRight, Search, Square, Unplug, X } from 'lucide-react';
@@ -97,6 +98,9 @@ export function MediaBrowser({ browse, onOpenSource, onManageLibrary }: { browse
       {active && active.source === 'folder' && <p className="mw-rail-status">{active.key.startsWith('saved:') ? `${active.items.filter(item => item.availability === 'available').length} originals verified · remaining offline` : active.disconnected ? 'Folder disconnected' : active.root === 'unavailable' ? 'Folder unavailable' : active.root === 'available' ? 'Folder connected' : 'Checking folder…'}</p>}
     </aside>
     <main className="mw-collection">
+      <button disabled={!selection.length || browse.task.busy} onClick={() => { browse.registration.close(); void browse.task.open(selection); }}>Process selected sources…</button>
+      {!browse.task.shown && browse.task.items.length > 0 && <button onClick={browse.task.reopen}>Show captured task</button>}
+      {browse.registration.outcome?.state === 'committed' && browse.task.items.length > 0 && <button onClick={() => { browse.registration.close(); browse.task.reopen(); void browse.task.registered(browse.registration.outcome); }}>Review processing for captured sources</button>}
       <button type="button" disabled={browse.registration.busy || !selection.length} onClick={() => void browse.registration.start(selection)}>Add selected to library…</button>
       {browse.registration.review && !browse.registration.shown && <button onClick={browse.registration.reopen}>Show registration outcome</button>}
       <div className="mw-collection-header">
@@ -134,7 +138,8 @@ export function MediaBrowser({ browse, onOpenSource, onManageLibrary }: { browse
             : <Empty browse={browse} />}
         </div>
         <RegistrationPanel registration={browse.registration} />
-        {active && !browse.registration.shown && browse.inspectorShown && <SourceInspector items={selection} active={selected} view={state.inspector === 'text' ? 'text' : 'details'} queue={queue}
+        {!browse.registration.shown && <SelectedTaskPanel controller={browse.task} onRegister={items => { browse.task.close(); void browse.registration.start(items.filter(item => !item.catalogueId)); }} onResult={onOpenSource} />}
+        {active && !browse.registration.shown && !browse.task.shown && browse.inspectorShown && <SourceInspector items={selection} active={selected} view={state.inspector === 'text' ? 'text' : 'details'} queue={queue}
           outside={browse.outside} hidden={browse.hidden} rootUnavailable={rootUnavailable} picture={picture} text={browse.text}
           actions={{ onView: view => browse.setInspector(view), onClose: () => browse.setInspector('closed'), onOpenSource, onOpenPicture: browse.openPicture,
             onLinkText: browse.openLink, onUnlinkText: () => void browse.unlinkText(), onClearSelection: browse.clearSelection }} />}

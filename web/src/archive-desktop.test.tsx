@@ -119,6 +119,14 @@ async function runKeyboardTests() {
   assert(button('Download model').disabled, 'Licence was silently accepted');
   const licence = dialog()!.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
   licence.focus(); licence.click(); await settle();
+  fixture.models[0].licence='Changed exact licence';
+  await paletteCommand('Refresh model and processing status');
+  assert(button('Download model').disabled,'Wrong licence acceptance admitted a download');
+  fixture.models[0].licence=undefined;
+  await paletteCommand('Refresh model and processing status');
+  assert(button('Download model').disabled,'Missing licence admitted a download');
+  fixture.models[0].licence='Test licence';
+  await paletteCommand('Refresh model and processing status');
   failNext = 'desktop/models/download';
   button('Download model').focus(); await key('Enter'); button('Download model').click(); await settle();
   assert(dialog()?.textContent?.includes('Synthetic failure'), 'Download failure lost recovery details');

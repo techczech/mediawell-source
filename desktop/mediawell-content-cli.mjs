@@ -53,22 +53,23 @@ function parseDesktop(action, rest) {
 // begin PLAN --review REVIEW [--acknowledge CODE]... | pause|resume|cancel|discard|activate JOB
 function parseRuntimeSetup(rest) {
   const [operation, ...more] = rest, roles = [], acknowledge = [], positional = [];
-  let review, agent;
+  let review, agent, taskOperationId;
   for (let i = 0; i < more.length; i++) {
     const arg = more[i];
     if (arg === '--json') continue;
     if (!arg.startsWith('--')) { positional.push(arg); continue; }
-    if (!['--role', '--review', '--acknowledge', '--agent'].includes(arg) || i + 1 === more.length || more[i + 1].startsWith('--')) throw new Error('Invalid runtime setup option.');
+    if (!['--role', '--review', '--acknowledge', '--agent', '--task'].includes(arg) || i + 1 === more.length || more[i + 1].startsWith('--')) throw new Error('Invalid runtime setup option.');
     const value = more[++i];
-    if (arg === '--role') roles.push(value);
+    if (arg === '--task') { if(taskOperationId !== undefined) throw new Error('Choose one task.'); taskOperationId=value; }
+    else if (arg === '--role') roles.push(value);
     else if (arg === '--acknowledge') acknowledge.push(value);
     else if (arg === '--review') { if (review !== undefined) throw new Error('Invalid runtime setup option.'); review = value; }
     else { if (agent !== undefined) throw new Error('Invalid runtime setup option.'); agent = value; }
   }
   const request = { action: 'runtime-setup', agent: agent ?? 'cli' };
-  const only = (count, flags) => { if (positional.length !== count || (!flags.includes('role') && roles.length) || (!flags.includes('review') && review !== undefined) || (!flags.includes('acknowledge') && acknowledge.length)) throw new Error('Unexpected runtime setup argument.'); };
+  const only = (count, flags) => { if (taskOperationId !== undefined && operation !== 'inspect' || positional.length !== count || (!flags.includes('role') && roles.length) || (!flags.includes('review') && review !== undefined) || (!flags.includes('acknowledge') && acknowledge.length)) throw new Error('Unexpected runtime setup argument.'); };
   if (operation === 'state') { only(0, []); return { ...request, input: { operation } }; }
-  if (operation === 'inspect') { only(0, ['role']); return { ...request, input: { operation, roles } }; }
+  if (operation === 'inspect') { only(0, ['role']); return { ...request, input: { operation, roles, ...(taskOperationId ? {taskOperationId} : {}) } }; }
   if (operation === 'recheck') { only(1, []); return { ...request, input: { operation, plan: positional[0] } }; }
   if (operation === 'begin') { only(1, ['review', 'acknowledge']); return { ...request, input: { operation, plan: positional[0], review, acknowledge } }; }
   if (['pause', 'resume', 'cancel', 'discard', 'activate'].includes(operation)) { only(1, []); return { ...request, input: { operation, job: positional[0] } }; }

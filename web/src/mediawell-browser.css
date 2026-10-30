@@ -27,7 +27,8 @@
 .mw-spin{animation:mw-spin 1s linear infinite}@keyframes mw-spin{to{transform:rotate(360deg)}}
 .mw-collection-stage{flex:1;min-height:0;display:flex}
 .mw-collection-main{flex:1;min-width:0;display:flex;flex-direction:column;background:var(--surface)}
-.mw-gallery-scroll{flex:1;min-height:0;overflow:auto;padding:0 16px 16px}
+/* Virtual row padding already positions the viewport; native anchoring would apply it again. */
+.mw-gallery-scroll{overflow-anchor:none;flex:1;min-height:0;overflow:auto;padding:0 16px 16px}
 .mw-gallery-spacer{box-sizing:border-box;position:relative}
 .mw-gallery-grid{display:grid}
 .mw-app .mw-tile{display:flex;flex-direction:column;align-items:stretch;gap:0;padding:0;overflow:hidden;text-align:left;border-radius:7px;background:var(--surface);border-color:var(--line)}
@@ -138,3 +139,7 @@
 .mw-registration ul { max-height: 140px; overflow: auto; padding-left: 20px; }
 .mw-registration li, .mw-registration code { overflow-wrap: anywhere; }
 .mw-registration button { margin: 4px; }
+
+.mw-selected-task { display: flex; flex-direction: column; overflow: hidden; }
+.mw-selected-task-content { min-height: 0; overflow: auto; flex: 1; }
+.mw-selected-task > button { flex-shrink: 0; align-self: flex-start; }

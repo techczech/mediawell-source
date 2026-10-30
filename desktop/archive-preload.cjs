@@ -21,7 +21,7 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
   // identifiers the main process issued. No paths, hashes or destinations cross here.
   runtimeSetup: Object.freeze({
     state: () => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'state' }),
-    inspect: roles => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'inspect', roles }),
+    inspect: (roles, taskOperationId) => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'inspect', roles, ...(taskOperationId ? {taskOperationId} : {}) }),
     recheck: plan => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'recheck', plan }),
     begin: (plan, review, acknowledge) => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'begin', plan, review, acknowledge }),
     pause: job => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'pause', job }),
@@ -34,6 +34,8 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
   // Folder browsing. Open folder shows the native dialog in the main process: no path,
   // root or engine credential crosses this bridge, in either direction.
   browse: Object.freeze({
+    taskPlan: catalogueIds => ipcRenderer.invoke('mediawell:task', {action:'browse-task-plan',input:{catalogueIds}}),
+    taskAction: (operationId, action) => ipcRenderer.invoke('mediawell:task', {action:'browse-task-action',input:{operationId,action}}),
     reconnect: workspaceId => ipcRenderer.invoke('mediawell:workspace-reconnect', workspaceId),
     recoverPage: (workspaceId, locationId, offset) => ipcRenderer.invoke('mediawell:workspace-recover-page', workspaceId, locationId, offset),
     openFolder: () => ipcRenderer.invoke('mediawell:browse-open'),

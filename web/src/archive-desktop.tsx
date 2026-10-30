@@ -29,7 +29,7 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
   const [consent, setConsent] = useState(false);
   const [testResult, setTestResult] = useState<TestResult | null>(null);
   const [filter, setFilter] = useState('');
-  const [licences, setLicences] = useState<Record<string, boolean>>({});
+  const [licences, setLicences] = useState<Record<string, string>>({});
   const working = useRef(false);
   const polling = useRef(false);
   const alive = useRef(true);
@@ -191,11 +191,18 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
     setState(await desktopApi.process(action));
     await refreshRef.current();
   }); };
+  const downloadAuthority = useRef({state,licences});
+  downloadAuthority.current={state,licences};
   const download = (id: string) => {
     const model = state?.models.find(item => item.id === id);
     if (!model || model.status === 'ready' || model.status === 'downloading') return;
-    if (model.licence && !licences[id]) { setPanel('models'); setError(`Read and accept the licence for ${model.name} before downloading.`); return; }
-    void perform('Download model', async () => { setState(await desktopApi.download(id)); });
+    if (!model.licence || licences[id]!==model.licence) { setPanel('models'); setError(`Read and accept the licence for ${model.name} before downloading.`); return; }
+    void perform('Download model', async () => {
+      const latest=downloadAuthority.current;
+      const current=latest.state?.models.find(item=>item.id===id);
+      if(!current?.licence || latest.licences[id]!==current.licence)throw new Error('Read and accept the current exact model licence before downloading.');
+      setState(await desktopApi.download(id));
+    });
   };
   const cancel = (id: string) => void perform('Cancel model download', async () => { setState(await desktopApi.cancel(id)); });
   const exportArchive = () => void perform('Export archive', async () => {
@@ -353,8 +360,8 @@ export function DesktopPanel({ desktop, panel, setPanel, recordings, onProcessin
           <p className="small muted">{model.name} · {bytes(model.size_bytes)}</p>
           {model.status === 'downloading' && <div className="model-progress"><progress aria-label={`${model.purpose} download`} {...(model.total_files ? { value: model.completed_files || 0, max: model.total_files } : {})}/><span>{model.total_files ? `${model.completed_files || 0} of ${model.total_files} files complete` : 'Downloading model files…'}{model.downloaded_bytes ? ` · ${bytes(model.downloaded_bytes)} transferred this attempt` : ''}</span></div>}
           {model.status === 'error' && <p role="alert" className="error-message">{model.error || 'The download did not complete. Check your internet connection, then retry.'}</p>}
-          {model.licence && <div className="model-licence"><p className="small">Licence: {model.licence} <button className="licence-link" onClick={() => execute(`desktop-licence-${model.id}`)}>Review licence terms</button></p><label><input type="checkbox" checked={!!desktop.licences[model.id]} onChange={event => desktop.setLicences(previous => ({ ...previous, [model.id]: event.target.checked }))}/>I have read and accept this model licence.</label></div>}
-          <div className="desktop-actions">{model.status === 'ready' ? <span className="small model-ready"><Check size={15}/>Ready to use</span> : model.status === 'downloading' ? <button className="secondary-button" disabled={!!pending} onClick={() => execute(`desktop-cancel-${model.id}`)}>Cancel download</button> : <button className="secondary-button" disabled={locked || downloading || !!model.licence && !desktop.licences[model.id]} onClick={() => execute(`desktop-download-${model.id}`)}><Download size={15}/>{model.status === 'error' ? 'Retry download' : 'Download model'}</button>}</div>
+          {model.licence && <div className="model-licence"><p className="small">Licence: {model.licence} <button className="licence-link" onClick={() => execute(`desktop-licence-${model.id}`)}>Review licence terms</button></p><label><input type="checkbox" checked={desktop.licences[model.id]===model.licence} onChange={event => desktop.setLicences(previous => ({ ...previous, [model.id]: event.target.checked ? model.licence! : '' }))}/>I have read and accept this model licence.</label></div>}
+          <div className="desktop-actions">{model.status === 'ready' ? <span className="small model-ready"><Check size={15}/>Ready to use</span> : model.status === 'downloading' ? <button className="secondary-button" disabled={!!pending} onClick={() => execute(`desktop-cancel-${model.id}`)}>Cancel download</button> : <button className="secondary-button" disabled={locked || downloading || (!model.licence || desktop.licences[model.id]!==model.licence)} onClick={() => execute(`desktop-download-${model.id}`)}><Download size={15}/>{model.status === 'error' ? 'Retry download' : 'Download model'}</button>}</div>
         </section>)}
         {!state.models.length && <p className="error-message">The engine has not supplied its model catalogue. Refresh the connection before continuing.</p>}
         <div className="desktop-actions desktop-section-actions"><button className="primary-button" disabled={!desktop.readiness || !!pending} onClick={() => execute('desktop-archive')}>Continue to recordings</button><button className="secondary-button" onClick={() => execute('desktop-inference')}>Use another machine</button><button className="icon-button" aria-label="Refresh model status" onClick={() => execute('desktop-refresh')}><RefreshCw size={16}/></button></div>

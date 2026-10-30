@@ -294,3 +294,16 @@ test('the checked folder answer is its own state: unavailable has its own view a
   state = s.browseReducer(state, { type: 'root', key: state.activeKey, root: 'available' });
   assert.equal(state.collections[state.activeKey].root, 'available');
 });
+
+ test('checked preview reader refuses SVG and false JPEG signatures', async () => {
+  const { browserPreviewDeps } = await load('mediawell-browse-previews');
+  const saved = global.fetch;
+  try {
+    for (const [mime, body] of [['image/svg+xml','<svg/>'],['image/jpeg','invalid']]) {
+      global.fetch = async () => new Response(body, {headers:{'content-type':mime}});
+      await assert.rejects(browserPreviewDeps.fetchImage('/api/browse/items/synthetic/preview', new AbortController().signal));
+    }
+    global.fetch = async () => new Response(new Uint8Array([255,216,255,217]), {headers:{'content-type':'image/jpeg'}});
+    assert.equal((await browserPreviewDeps.fetchImage('/api/browse/items/synthetic/preview',new AbortController().signal)).size,4);
+  } finally { global.fetch = saved; }
+});

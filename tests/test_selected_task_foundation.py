@@ -36,9 +36,55 @@ class SelectedFoundationTests(unittest.TestCase):
             env=os.environ.copy()
             env.update(SESSION_SEARCH_DESKTOP='1', SESSION_SEARCH_DATA=directory,
                        HOME=directory, TMPDIR=directory, PYTHONPYCACHEPREFIX=directory,
-                       PYTHONDONTWRITEBYTECODE='1', PYTHONPATH=str(ROOT))
+                       PYTHONDONTWRITEBYTECODE='1', PYTHONPATH=str(ROOT / 'tests') + os.pathsep + str(ROOT),
+                       SESSION_SEARCH_TOKEN='synthetic-selected-foundation', SESSION_SEARCH_PORT='19876',
+                       SESSION_SEARCH_VERSION='foundation-test')
             result=subprocess.run([sys.executable,'-B','-c',PRELUDE+textwrap.dedent(body)],cwd=ROOT,env=env,text=True,capture_output=True,timeout=50)
             self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
+    def test_reviewed_status_refuses_source_drift_before_preparation(self):
+        self.isolated('''
+        import os, inspect
+        if os.environ.get('MEDIAWELL_PREP_STATUS_MUTATION') == '1':
+            code=inspect.getsource(t.status).replace("if current_runtime and row['state'] == 'reviewed':", "if False and row['state'] == 'reviewed':")
+            exec(code, t.__dict__)
+        op=t.plan(['A'])['operationId']; before=t.load(op)
+        (s.DATA/'A.png').write_bytes(b'changed synthetic source')
+        manager=j.JobManager()
+        with patch.object(manager,'start') as start:
+            try: t.action(manager,op,'status'); raise AssertionError('stale reviewed task accepted')
+            except DesktopError: pass
+            start.assert_not_called()
+        assert t.load(op)==before
+        manager.close()
+        ''')
+
+    def test_runtime_restart_revokes_authority_but_keeps_recovery_identity(self):
+        self.isolated('''
+        import os
+        op=t.plan(['B','A'])['operationId']
+        before=t.load(op)
+        with patch.dict(os.environ, SESSION_SEARCH_TOKEN='synthetic-next-runtime'):
+            manager=j.JobManager()
+            with patch.object(manager,'start') as start:
+                for action in ['start','resume']:
+                    try: t.action(manager,op,action); raise AssertionError('old runtime admitted')
+                    except DesktopError: pass
+                start.assert_not_called()
+            recovery=t.action(manager,op,'status')
+            assert recovery['operationId']==op and recovery['catalogueIds']==['B','A']
+            assert recovery['state']=='paused'
+            assert t.load(op)==before, 'recovery must not rewrite durable result identity'
+            fresh=t.plan(['B','A'])
+            assert fresh['state']=='reviewed' and fresh['operationId']!=op
+            manager.close()
+        run(op)
+        completed=t.load(op)
+        with patch.dict(os.environ, SESSION_SEARCH_TOKEN='synthetic-third-runtime'):
+            recovered=t.status(op)
+            assert recovered['state']=='complete' and recovered['outcome']['completedIds']==['B','A']
+            assert t.load(op)==completed
+        ''')
 
     def test_queued_close_is_terminal_and_stop_failure_retains_lease(self):
         self.isolated('''
@@ -340,3 +386,42 @@ class SelectedFoundationTests(unittest.TestCase):
         try: t.status(op);raise AssertionError('post-commit epoch accepted')
         except DesktopError: pass
         """)
+
+
+    def test_resource_remote_consent_and_protocol_refusals(self):
+        self.isolated('''
+        import httpx, copy
+        from rag_worker import desktop_inference as inference
+        value={'inference_mode':'remote','remote_url':'http://127.0.0.1:8876','remote_token':'synthetic-resource-token','remote_consent':True}
+        manager=j.JobManager()
+        try:
+            with patch.object(t,'config',return_value=value):
+                op=t.plan(['A'])['operationId']
+                assert t.status(op)['destinations']['embedding']['provider']=='worker'
+                before=t.load(op)
+                value['remote_consent']=False
+                with patch.object(manager,'start') as start, patch.object(inference.httpx,'Client') as network:
+                    for work in [lambda:t.plan(['A']),lambda:t.action(manager,op,'start')]:
+                        try:work();raise AssertionError('unconsented selected task admitted')
+                        except DesktopError:pass
+                    start.assert_not_called();network.assert_not_called()
+                assert t.load(op)==before and value['remote_token']=='synthetic-resource-token'
+                value['remote_consent']=True
+                requests=[];real_client=httpx.Client;incompatible=False
+                def fake(request):
+                    requests.append(request)
+                    return httpx.Response(200,json={'identity':{} if incompatible else inference.identity(),'ready':{'embedding':False}})
+                def client(**kw):
+                    assert kw['trust_env'] is False and kw['follow_redirects'] is False
+                    return real_client(**kw,transport=httpx.MockTransport(fake))
+                with patch.object(inference.httpx,'Client',side_effect=client),patch.object(inference,'local_encode') as local:
+                    result=inference.test_connection(value,roles=['embedding'])
+                    assert not result['ok'] and 'missing' in result['detail']
+                    incompatible=True
+                    result=inference.test_connection(value,roles=['embedding'])
+                    assert not result['ok'] and 'incompatible' in result['detail']
+                    local.assert_not_called()
+                assert len(requests)==2 and all(request.url.path=='/api/worker/identity' for request in requests)
+                assert t.load(op)==before
+        finally:manager.close()
+        ''')

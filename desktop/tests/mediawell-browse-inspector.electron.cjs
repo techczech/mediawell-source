@@ -1,7 +1,7 @@
 'use strict';
 // Hidden Electron check of the folder gallery against a simulated engine with a growing
 // synthetic inventory. Never shown on screen; profile and scratch live under the repo's .build.
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, nativeImage } = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const http = require('node:http');
@@ -18,6 +18,8 @@ const hex = (n, width) => n.toString(16).padStart(width, '0');
 const svg = label => `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="440"><rect width="640" height="440" fill="#cfdfdf"/><circle cx="320" cy="190" r="110" fill="#286758"/><text x="320" y="400" font-size="30" text-anchor="middle" fill="#243344">${label}</text></svg>`;
 
 // ---- Simulated engine: the same routes, cursor semantics and DTOs as rag_worker/browse_api.py ----
+// Browse previews require genuine JPEG bytes; catalogue images retain their SVG fixture.
+const jpeg = () => nativeImage.createFromBitmap(Buffer.alloc(16, 180), {width:2,height:2}).toJPEG(85);
 const sim = { locations: new Map(), next: 1, scenario: 'progressive', previewInflight: 0, previewPeak: 0, previewDone: 0, previewAborted: 0, previewRequested: new Set(), openCalls: 0, closed: [] };
 function item(location, n) {
   const kind = n % 10 === 9 ? 'document' : n % 10 === 7 ? 'text' : 'image';
@@ -86,7 +88,7 @@ function route(req, res) {
     sim.previewInflight++; sim.previewPeak = Math.max(sim.previewPeak, sim.previewInflight);
     let finished = false;
     res.on('close', () => { if (!finished) { sim.previewAborted++; sim.previewInflight--; } });
-    setTimeout(() => { if (res.destroyed) return; finished = true; sim.previewInflight--; sim.previewDone++; send(200, svg(m[2].slice(-6)), 'image/svg+xml'); }, 90);
+    setTimeout(() => { if (res.destroyed) return; finished = true; sim.previewInflight--; sim.previewDone++; send(200, jpeg(), 'image/jpeg'); }, 90);
     return;
   }
 
@@ -162,6 +164,9 @@ app.whenReady().then(async () => {
   await wait(`document.querySelectorAll('.mw-tile').length>10`,'folder rows');
   await wait(`document.querySelector('.mw-collection-footer').textContent.includes('3000 items')`,'complete synthetic folder');
   // Scroll restoration is checked with the actual browser geometry and a fractional row offset.
+  await nativeClick('[aria-label="Find filenames in this collection"]');
+  window.webContents.insertText('synthetic'); await delay(150);
+  await js(`(()=>{const s=document.querySelector('[aria-label="Sort items"]');s.value='name';s.dispatchEvent(new Event('change',{bubbles:true}))})()`); await delay(150);
   const gridSelector = '.mw-gallery';
   const scroller = await js(`(()=>{const tile=document.querySelector('.mw-tile');let e=tile.parentElement;while(e && e.scrollHeight<=e.clientHeight)e=e.parentElement; e.dataset.testScroll='yes';e.scrollTop=1250;return e.className})()`);
   await delay(150);
@@ -170,6 +175,32 @@ app.whenReady().then(async () => {
   await key('Enter'); await key('Escape');
   const afterTop=await js(`(()=>{let e=document.querySelector('.mw-tile').parentElement;while(e&&e.scrollHeight<=e.clientHeight)e=e.parentElement;return e.scrollTop})()`);
   assert(Math.abs(beforeTop-afterTop)<2,`gallery scroll restored: ${beforeTop} vs ${afterTop}`);
+  // Keep the original geometry-change sequence above free of another scroll event.
+  // A separate round trip covers nonzero offsets after the anchor has settled.
+  await js(`document.querySelector('.mw-gallery-scroll').scrollTop += 37`); await delay(150);
+  const offsetBefore = await js(`document.querySelector('.mw-gallery-scroll').scrollTop`);
+  await key('Enter'); await key('Escape');
+  const offsetAfter = await js(`document.querySelector('.mw-gallery-scroll').scrollTop`);
+  assert(Math.abs(offsetBefore-offsetAfter)<2,`gallery offset restored: ${offsetBefore} vs ${offsetAfter}`);
+  // A real 3,000-item virtual grid retains nonzero context while the adjacent task comes and goes.
+  const context = () => js(`({top:document.querySelector('.mw-gallery-scroll').scrollTop,query:document.querySelector('[aria-label="Find filenames in this collection"]').value,sort:document.querySelector('[aria-label="Sort items"]').value,selected:[...document.querySelectorAll('.mw-tile[aria-pressed="true"]')].map(e=>e.dataset.id),inspector:!!document.querySelector('.mw-browse-inspector')})`);
+  let saved = await context();
+  assert.equal(saved.query, 'synthetic'); assert.equal(saved.sort, 'name');
+  assert(saved.top % 220 > 0, 'nonzero row offset');
+  assert(saved.top > 0);
+  assert(await js(`document.querySelectorAll('.mw-tile').length <= 200`));
+  for (const [index, label] of ['Process selected sources…', 'Show captured task', 'Show captured task'].entries()) {
+    if (index === 2) {
+      await js(`[...document.querySelectorAll('button')].find(e=>e.textContent.trim()==='Inspector').click()`); await delay(150);
+      saved = await context(); assert.equal(saved.inspector, false);
+    }
+    await js(`[...document.querySelectorAll('button')].find(e=>e.textContent.trim()===${JSON.stringify(label)}).click()`); await delay(200);
+    assert(await js(`!!document.querySelector('.mw-selected-task')`));
+    await shot(label === 'Show captured task' ? 'task-reopened-nonzero' : 'task-open-nonzero');
+    await js(`[...document.querySelectorAll('button')].find(e=>e.textContent.trim()==='Close task').click()`); await delay(200);
+    assert.deepEqual(await context(), saved, 'task close restores gallery context');
+  }
+  await js(`[...document.querySelectorAll('button')].find(e=>e.textContent.trim()==='Inspector').click()`); await delay(150);
   window.setSize(1440,900); await delay(200); await shot('folder-gallery-1440');
   window.setSize(1000,900); await delay(200); await shot('folder-gallery-1000');
 

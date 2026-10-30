@@ -72,6 +72,8 @@ export type BrowseText = BrowseItemRef & { mime: 'text/plain'; text: string };
 export const BROWSE_LIMITS = { page: 250, read: 1024 * 1024, preview: 512 * 1024, text: 512 * 1024, response: 4 * 1024 * 1024 } as const;
 
 export type BrowseBridge = {
+  taskPlan?(catalogueIds: string[]): Promise<SelectedTask>;
+  taskAction?(operationId: string, action: 'start'|'resume'|'pause'|'cancel'|'status'): Promise<SelectedTask>;
   reconnect?(workspaceId: string): Promise<BrowseOpenResult & { recovery?: RecoveryPage }>;
   recoverPage?(workspaceId: string, locationId: string, offset: number): Promise<RecoveryPage>;
   openFolder(): Promise<BrowseOpenResult>;
@@ -105,5 +107,5 @@ export type RegistrationOperations = {
 };
 
 /** Fixed canonical selection; retain operationId before start. No renderer panel yet. */
-export type SelectedTask = { operationId: string; state: 'reviewed'|'running'|'paused'|'cancelled'|'failed'|'complete'; catalogueIds: string[]; attempts: number; destinations: Record<string,{provider:'local'|'worker';consent:boolean}>; requirements: Record<string,{model:{repo:string;revision:string;size_bytes:number};packages:string[];readiness:{status:string;packages_ready:boolean}}>; outcome: {completed?:number;queued?:number;failures?:number;completedIds?:string[];failedIds?:string[]}; unavailable: string[]; estimatedBytes: null };
+export type SelectedTask = { operationId: string; state: 'reviewed'|'running'|'paused'|'cancelled'|'failed'|'complete'; catalogueIds: string[]; attempts: number; destinations: Record<string,{provider:'local'|'worker';consent:boolean}>; requirements: Record<string,{model:{repo:string;revision:string;size_bytes:number};packages:string[];readiness:{status:string;packages_ready:boolean|null}}>; outcome: {completed?:number;queued?:number;failures?:number;completedIds?:string[];failedIds?:string[]}; unavailable: string[]; estimatedBytes: null };
 export type SelectedTaskOperations = { plan(catalogueIds: readonly string[]): Promise<SelectedTask>; action(operationId: string, action:'start'|'resume'|'pause'|'cancel'|'status'): Promise<SelectedTask> };

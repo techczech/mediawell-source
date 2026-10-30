@@ -1,7 +1,7 @@
 'use strict';
 // Hidden Electron check of the folder gallery against a simulated engine with a growing
 // synthetic inventory. Never shown on screen; profile and scratch live under the repo's .build.
-const { app, BrowserWindow } = require('electron');
+const { app, BrowserWindow, nativeImage } = require('electron');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const http = require('node:http');
@@ -18,6 +18,8 @@ const hex = (n, width) => n.toString(16).padStart(width, '0');
 const svg = label => `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="440"><rect width="640" height="440" fill="#cfdfdf"/><circle cx="320" cy="190" r="110" fill="#286758"/><text x="320" y="400" font-size="30" text-anchor="middle" fill="#243344">${label}</text></svg>`;
 
 // ---- Simulated engine: the same routes, cursor semantics and DTOs as rag_worker/browse_api.py ----
+// Browse previews require genuine JPEG bytes; catalogue images retain their SVG fixture.
+const jpeg = () => nativeImage.createFromBitmap(Buffer.alloc(16, 180), {width:2,height:2}).toJPEG(85);
 const sim = { locations: new Map(), next: 1, scenario: 'progressive', previewInflight: 0, previewPeak: 0, previewDone: 0, previewAborted: 0, previewRequested: new Set(), openCalls: 0, closed: [] };
 function item(location, n) {
   const kind = n % 10 === 9 ? 'document' : n % 10 === 7 ? 'text' : 'image';
@@ -86,7 +88,7 @@ function route(req, res) {
     sim.previewInflight++; sim.previewPeak = Math.max(sim.previewPeak, sim.previewInflight);
     let finished = false;
     res.on('close', () => { if (!finished) { sim.previewAborted++; sim.previewInflight--; } });
-    setTimeout(() => { if (res.destroyed) return; finished = true; sim.previewInflight--; sim.previewDone++; send(200, svg(m[2].slice(-6)), 'image/svg+xml'); }, 90);
+    setTimeout(() => { if (res.destroyed) return; finished = true; sim.previewInflight--; sim.previewDone++; send(200, jpeg(), 'image/jpeg'); }, 90);
     return;
   }
   const file = p.slice(1) || 'index.html';

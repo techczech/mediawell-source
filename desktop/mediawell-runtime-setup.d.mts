@@ -11,7 +11,7 @@ export type Review = string;
 
 export type SetupRequest =
   | { operation: 'state' }
-  | { operation: 'inspect'; roles: Role[] }
+  | { operation: 'inspect'; roles: Role[]; taskOperationId?: string }
   | { operation: 'recheck'; plan: Handle }
   | { operation: 'begin'; plan: Handle; review: Review; acknowledge: string[] }
   | { operation: 'pause' | 'resume' | 'cancel' | 'discard' | 'activate'; job: Handle };
@@ -21,6 +21,7 @@ export interface ByteTotal { exact: number | null; knownLowerBound: number }
 export interface Reason { code: string; severity: 'blocking' | 'uncertainty'; detail: string; role?: Role }
 
 export interface PlanView {
+  task?: {operationId:string;catalogueIds:string[]};
   plan: Handle;
   review: Review;
   state: 'planned' | 'unqualified' | 'blocked';
@@ -55,6 +56,7 @@ export type JobState = 'queued' | 'checking' | 'downloading' | 'measuring' | 'in
   | 'verified' | 'active' | 'paused' | 'interrupted' | 'failed' | 'cancelled' | 'retained' | 'retired';
 
 export interface JobProgress {
+  selectedTask?: {operationId:string;catalogueIds:string[]};
   job: Handle;
   state: JobState;
   phase: string;
@@ -105,7 +107,7 @@ export type Result<T> = Promise<T | Refused>;
 /** Malformed requests (wrong fields, unknown roles, bad handles) reject instead. */
 export interface RuntimeSetupBridge {
   state(): Result<SetupState>;
-  inspect(roles: Role[]): Result<PlanView>;
+  inspect(roles: Role[], taskOperationId?: string): Result<PlanView>;
   recheck(plan: Handle): Result<PlanView & { changed: boolean }>;
   begin(plan: Handle, review: Review, acknowledge: string[]): Result<JobProgress>;
   pause(job: Handle): Result<JobProgress>;

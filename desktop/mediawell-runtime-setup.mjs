@@ -32,6 +32,7 @@
 // Model files are not part of preparation: each still needs its explicit licence
 // acceptance in Models. Local inference memory stays unqualified; `ready` is never set
 // by a plan, only by the running engine's own readiness.
+import { taskOutcome } from '../shared/mediawell-tasks.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -53,6 +54,8 @@ export const ROLES = ['embedding', 'transcription', 'generation'];
 export const SETUP_OPERATIONS = ['state', 'inspect', 'recheck', 'begin', 'pause', 'resume', 'cancel', 'discard', 'activate'];
 const HANDLE = /^[a-f0-9]{32}$/, REVIEW = /^[a-f0-9]{64}$/, CODE = /^[a-z][a-z-]{0,47}$/;
 const MAX_PLANS = 8;
+// Keep revocation when a setup controller is recreated around the same engine.
+const readinessRevisions = new WeakMap();
 
 // Fixed, path-free text: it reaches the renderer, CLI and logs.
 export class RuntimeSetupRefused extends Error {
@@ -125,8 +128,9 @@ function validated(request) {
   if (!request || typeof request !== 'object' || Array.isArray(request)) throw new TypeError('Invalid runtime setup request.');
   const { operation } = request;
   if (!SETUP_OPERATIONS.includes(operation)) throw new TypeError('Unknown runtime setup operation.');
-  const keys = { state: [], inspect: ['roles'], recheck: ['plan'], begin: ['plan', 'review', 'acknowledge'], pause: ['job'], resume: ['job'], cancel: ['job'], discard: ['job'], activate: ['job'] }[operation];
-  if (Object.keys(request).some(key => key !== 'operation' && !keys.includes(key)) || keys.some(key => request[key] === undefined)) throw new TypeError('Invalid runtime setup request.');
+  const keys = { state: [], inspect: ['roles', 'taskOperationId'], recheck: ['plan'], begin: ['plan', 'review', 'acknowledge'], pause: ['job'], resume: ['job'], cancel: ['job'], discard: ['job'], activate: ['job'] }[operation];
+  if (Object.keys(request).some(key => key !== 'operation' && !keys.includes(key)) || keys.some(key => key !== 'taskOperationId' && request[key] === undefined)) throw new TypeError('Invalid runtime setup request.');
+  if (request.taskOperationId !== undefined && (typeof request.taskOperationId !== 'string' || !HANDLE.test(request.taskOperationId))) throw new TypeError('Choose an issued task.');
   if (request.roles !== undefined && (!Array.isArray(request.roles) || !request.roles.length || request.roles.length > ROLES.length || new Set(request.roles).size !== request.roles.length || request.roles.some(role => !ROLES.includes(role)))) throw new TypeError('Choose embedding, transcription or generation.');
   if (request.plan !== undefined && (typeof request.plan !== 'string' || !HANDLE.test(request.plan))) throw new TypeError('Invalid plan.');
   if (request.job !== undefined && (typeof request.job !== 'string' || !STAGE_ID.test(request.job))) throw new TypeError('Invalid preparation.');
@@ -146,12 +150,34 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
   const events = new EventEmitter();
   const lease = createRuntimeLease({ runtime, teaching, limits });
   const plans = new Map();
+  const launchedTasks = new Map();
   let lastOutcome = null, activating = false, closed = false;
   // Refuses once close() has begun: called after every await that precedes a start.
   const open = () => { if (closed) refuse('closed'); };
-  const changed = async () => { try { events.emit('changed', await state()); } catch {} };
-  preparation.on('progress', () => { void changed(); });
-  runtime.on?.('state', () => { if (!activating) void changed(); });
+  const notifications = new Set();
+  if (!readinessRevisions.has(runtime)) readinessRevisions.set(runtime, 0);
+  const changed = () => {
+    if (closed) return Promise.resolve();
+    const work = (async () => {
+      try { const snapshot = await state(); if (!closed) events.emit('changed', snapshot); } catch {}
+    })();
+    notifications.add(work);
+    void work.finally(() => notifications.delete(work));
+    return work;
+  };
+  const onProgress = () => { void changed(); };
+  const onRuntimeState = () => {
+    if (closed) return;
+    // Leaving ready revokes reviews even if this instance returns to ready without
+    // rotating its capability. A new review captures the new readiness generation.
+    if (runtime.state?.status !== 'ready') readinessRevisions.set(runtime, readinessRevisions.get(runtime) + 1);
+    for (const [id, binding] of launchedTasks) {
+      if (runtime.state?.status !== 'ready' || binding !== runtimeBinding()) preparation.pause(id);
+    }
+    if (!activating) void changed();
+  };
+  preparation.on('progress', onProgress);
+  runtime.on?.('state', onRuntimeState);
 
   const computerOf = measure.computer ?? (() => measureComputer({ python: pythonId, libraryAvailable: Boolean(runtime.selection) }));
   const destinationOf = measure.destination ?? (retained => measureDestination(environments.stages, { retainedActiveBytes: retained }));
@@ -171,7 +197,27 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     return { root, snapshot: await scanMediaWellRuntimeCandidates({ catalog, roots: [root], candidates, verifyHashes: true }) };
   }
 
-  async function compute(requested) {
+  const runtimeBinding = () => identity({ token: runtime.token, epoch: runtime.epoch, readinessRevision: readinessRevisions.get(runtime) });
+  const requireRuntime = binding => {
+    if (runtime.state?.status !== 'ready' || binding !== runtimeBinding()) throw new RuntimeSetupRefused('taskChanged', 'The engine restarted. Review the same sources and destination again.');
+  };
+
+  async function taskBinding(operationId) {
+    if (!operationId) return null;
+    const instance = runtimeBinding();
+    return lease.guard(async () => {
+      const response = await runtime.request('/api/desktop/tasks/action', {method:'POST',body:{operationId,action:'status'}});
+      if (!response.ok) throw new RuntimeSetupRefused('taskChanged', 'The captured task changed. Review the same sources and destination again before preparing.');
+      const task = taskOutcome(await response.json());
+      requireRuntime(instance);
+      if(task.operationId !== operationId || task.state !== 'reviewed') throw new RuntimeSetupRefused('taskChanged', 'Review a current task before preparing its packages.');
+      return {runtimeBinding:instance,operationId:task.operationId,catalogueIds:task.catalogueIds,destinations:task.destinations,requirements:task.requirements};
+    });
+  }
+
+  async function compute(requested, taskOperationId = null) {
+    const task = await taskBinding(taskOperationId);
+    if(task && JSON.stringify([...requested].sort()) !== JSON.stringify(Object.keys(task.requirements).sort())) throw new RuntimeSetupRefused('taskRoles', 'Preparation must use the captured task roles.');
     const values = settings();
     const local = requested.filter(role => settingsDestination(values, role) === 'local');
     const elsewhere = Object.fromEntries(requested.filter(role => !local.includes(role)).map(role => [role, settingsDestination(values, role)]));
@@ -186,8 +232,8 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     const review = identity({ contract: 'mediawell-runtime-review/1', catalog: plan.catalogId, groups: plan.groups, roles: plan.roles, inventory: snapshot.id,
       components: plan.components.map(c => ({ id: c.id, missing: c.missingNetworkBytes, reuse: c.verifiedReuse ? { relativePath: c.verifiedReuse.relativePath, bytes: c.verifiedReuse.regularBytes } : null })),
       reasons: plan.reasons.map(r => [r.code, r.severity, r.role ?? null]), computer: { os: computer.os, architecture: computer.architecture, osVersion: computer.osVersion, pythonAbi: computer.pythonAbi, backends: computer.backends, memoryBytes: computer.memoryBytes },
-      disk: { destinationRootId: disk.destinationRootId, writable: disk.writable }, requested: [...requested].sort(), elsewhere, settingsRevision, active: active.identity, python: pythonId });
-    return { plan, review, requested: [...requested].sort(), elsewhere, local, root, active, computer, disk };
+      disk: { destinationRootId: disk.destinationRootId, writable: disk.writable }, requested: [...requested].sort(), task, elsewhere, settingsRevision, active: active.identity, python: pythonId });
+    return { task, plan, review, requested: [...requested].sort(), elsewhere, local, root, active, computer, disk };
   }
 
   function store(entry) {
@@ -203,14 +249,14 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
   const current = active => active.kind === 'legacy-full' || (typeof active.identity === 'string' && active.identity === requiredIdentity(catalog, pythonId, active.groups));
   const covers = (active, groups) => groups.every(group => active.groups.includes(group)) && current(active);
   const wheels = plan => plan.components.filter(c => c.kind === 'wheel');
-  function view(handle, { plan, review, elsewhere, active }) {
+  function view(handle, { task, plan, review, elsewhere, active }) {
     const packages = wheels(plan);
     const uncertainties = [...new Set(plan.reasons.filter(r => r.severity !== 'blocking').map(r => r.code))].sort();
     const blocked = plan.reasons.filter(r => r.severity === 'blocking');
     const nothing = plan.groups.length === 1;
     const coveredNow = covers(active, plan.groups);
     return {
-      plan: handle, review, state: plan.state, ready: false,
+      ...(task ? {task:{operationId:task.operationId,catalogueIds:task.catalogueIds,destinations:task.destinations,requirements:task.requirements}} : {}), plan: handle, review, state: plan.state, ready: false,
       canBegin: !blocked.length && !nothing && !coveredNow,
       nothingToPrepare: nothing, alreadyActive: coveredNow,
       groups: plan.groups, active: { kind: active.kind, groups: active.groups },
@@ -232,12 +278,12 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     };
   }
 
-  async function inspect({ roles }) { return store(await compute(roles)); }
+  async function inspect({ roles, taskOperationId }) { return store(await compute(roles, taskOperationId)); }
 
   async function recheck({ plan }) {
     const entry = plans.get(plan);
     if (!entry) refuse('planUnknown');
-    const fresh = await compute(entry.requested);
+    const fresh = await compute(entry.requested, entry.task?.operationId);
     return { changed: fresh.review !== entry.review, ...store(fresh) };
   }
 
@@ -252,16 +298,17 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     return null;
   }
 
-  function launch(id) {
+  function launch(id, task = null) {
     open();
-    void preparation.run(id).then(() => changed(), () => changed());
+    if (task) { requireRuntime(task.runtimeBinding); launchedTasks.set(id, task.runtimeBinding); }
+    void preparation.run(id).then(() => changed(), () => changed()).finally(() => launchedTasks.delete(id));
   }
 
   async function begin({ plan, review, acknowledge }) {
     const entry = plans.get(plan);
     if (!entry) refuse('planUnknown');
     if (await runningJob()) refuse('job');
-    const fresh = await compute(entry.requested);
+    const fresh = await compute(entry.requested, entry.task?.operationId);
     if (entry.review !== review || fresh.review !== review) {
       const next = store(fresh);
       throw new RuntimeSetupRefused('planChanged', SETUP_MESSAGES.planChanged, { plan: next });
@@ -277,6 +324,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
       ...(c.verifiedReuse ? { reuse: { path: path.join(fresh.root.path, c.verifiedReuse.relativePath) } } : {}) }));
     const record = await preparation.create({ planId: fresh.plan.id, target: catalog.target, python: pythonId, groups: fresh.plan.groups, artifacts, acknowledged: given });
     record.roles = fresh.local;
+    if(fresh.task) record.selectedTask = fresh.task;
     await preparation.save(record);
     // Shutdown began while the stage was being created: kept and resumable, never started.
     if (closed) {
@@ -284,8 +332,12 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
       await preparation.save(record).catch(() => {});
       refuse('closed');
     }
+    if (fresh.task) {
+      try { requireRuntime(fresh.task.runtimeBinding); }
+      catch (error) { record.state = 'paused'; await preparation.save(record); throw error; }
+    }
     plans.delete(plan);
-    launch(record.id);
+    launch(record.id, record.selectedTask);
     return publicProgress(record);
   }
 
@@ -295,6 +347,10 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
 
   async function resume({ job: id }) {
     const record = await job(id);
+    if(record.selectedTask) {
+      const fresh = await taskBinding(record.selectedTask.operationId);
+      if(JSON.stringify(fresh) !== JSON.stringify(record.selectedTask)) throw new RuntimeSetupRefused('taskChanged', 'The captured task changed. Review the same sources again.');
+    }
     if (!['paused', 'interrupted', 'failed'].includes(record.state)) refuse('notResumable');
     const busy = await runningJob();
     if (busy && busy !== id) refuse('job');
@@ -309,8 +365,15 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
       const before = { state: record.state, reason: record.reason ?? null, code: record.code ?? null };
       record.state = 'queued'; record.reason = null; record.code = null;
       await preparation.save(record);
-      if (closed) { Object.assign(record, before); await preparation.save(record).catch(() => {}); refuse('closed'); }
-      launch(id);
+      try {
+        open();
+        if (record.selectedTask) requireRuntime(record.selectedTask.runtimeBinding);
+        launch(id, record.selectedTask);
+      } catch (error) {
+        Object.assign(record, before);
+        await preparation.save(record);
+        throw error;
+      }
     }
     return publicProgress(record);
   }
@@ -320,6 +383,14 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
   async function cancel({ job: id }) {
     const record = await job(id);
     if (['verified', 'active'].includes(record.state)) refuse('referenced');
+    if(record.selectedTask) {
+      preparation.pause(id);
+      await preparation.running.get(id)?.promise.catch(() => {});
+      const retained = await job(id);
+      retained.state = 'cancelled'; retained.reason = 'Preparation cancelled; downloaded packages retained. No sources processed.';
+      await preparation.save(retained);
+      return {removed:false,retained:['downloaded packages']};
+    }
     return preparation.cancel(id);
   }
 
@@ -350,10 +421,15 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     if (await runningJob()) refuse('job');
     const record = await job(id);
     if (record.state !== 'verified') refuse('notVerified');
+    if (record.selectedTask) {
+      const fresh = await taskBinding(record.selectedTask.operationId);
+      if (JSON.stringify(fresh) !== JSON.stringify(record.selectedTask)) refuse('planChanged');
+    }
     const target = await environments.staged(id, { full: true });
     if (target.problem || target.identity !== record.identity) refuse('changed');
     const outcome = await lease.exclusive(async () => {
       open();
+      if (record.selectedTask) requireRuntime(record.selectedTask.runtimeBinding);
       activating = true;
       try {
         const previous = runtime.selection;
@@ -362,7 +438,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
         const startedAt = new Date().toISOString();
         // Intent first: until confirmed, the recorded active environment stays the current one.
         await environments.writeRecord({ ...base, active: reference(previous), previous: base.previous ?? null, pending: { target: reference(target), at: startedAt } });
-        try { open(); await runtime.activateEnvironment(target, { beforeSwitch }); }
+        try { open(); if (record.selectedTask) requireRuntime(record.selectedTask.runtimeBinding); await runtime.activateEnvironment(target, { beforeSwitch }); }
         catch (error) {
           const reason = error?.code === 'ENGINE_STOP_FAILED' ? 'engine-stop' : error?.code === 'closed' ? 'closing' : 'busy';
           const after = await environments.readRecord().catch(() => null);
@@ -429,12 +505,16 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
   // See the header. Every call returns the same settlement.
   function close() {
     closed = true;
+    preparation.off('progress', onProgress);
+    if (runtime.off) runtime.off('state', onRuntimeState);
+    else runtime.removeListener?.('state', onRuntimeState);
     closing ??= (async () => {
       const pauseAll = () => { for (const id of preparation.running.keys()) preparation.pause(id); };
       pauseAll();
       await Promise.allSettled([...inFlight]);
       pauseAll();
       await Promise.allSettled([...preparation.running.values()].map(j => j.promise));
+      await Promise.allSettled([...notifications]);
     })();
     return closing;
   }

@@ -8,6 +8,12 @@ from .storage import database
 from .desktop_config import DesktopError, config
 
 
+def runtime_binding():
+    # Native main rotates this private capability for every actual engine start.
+    # Only its digest is persisted; neither capability nor binding reaches DTOs.
+    return hashlib.sha256(os.environ.get('SESSION_SEARCH_TOKEN', '').encode()).hexdigest()
+
+
 def migrate(db):
     db.execute("CREATE TABLE IF NOT EXISTS selected_task_operations (operation_id TEXT PRIMARY KEY, snapshot TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, outcome TEXT NOT NULL)")
     db.execute("INSERT OR IGNORE INTO metadata VALUES('selected_task_schema','1')")
@@ -53,7 +59,7 @@ def capture(ids):
     routes = {role: route_for(current, role, transfer=True) for role in roles}
     # Hash the full effective private identity, never publish credentials or bindings.
     authority = dict(routes=routes, models={role: CATALOGUE[role] for role in roles})
-    return json.loads(json.dumps(dict(sources=sources, roles=roles, index={'expected':index['expected'], 'epoch':index['epoch']}, authority=hashlib.sha256(json.dumps(authority,sort_keys=True).encode()).hexdigest(),
+    return json.loads(json.dumps(dict(runtime=runtime_binding(), models={role:{k:CATALOGUE[role][k] for k in ('repo','revision','size_bytes')} for role in roles}, sources=sources, roles=roles, index={'expected':index['expected'], 'epoch':index['epoch']}, authority=hashlib.sha256(json.dumps(authority,sort_keys=True).encode()).hexdigest(),
                 destinations={r:{k:v for k,v in route.items() if k!='token'} for r,route in routes.items()})))
 
 
@@ -119,7 +125,7 @@ def reconcile(operation_id, *, publish_state=None, expected=None, failed_ids=Non
 
 def requirements(snapshot):
     from .desktop_models import CATALOGUE, model_state, PACKAGE_GROUPS
-    return {role: dict(model={k:CATALOGUE[role][k] for k in ('repo','revision','size_bytes')},
+    return {role: dict(model=snapshot.get('models', {}).get(role, {k:CATALOGUE[role][k] for k in ('repo','revision','size_bytes')}),
                        packages=list(PACKAGE_GROUPS[role][1]),
                        readiness=model_state(role) if snapshot['destinations'][role]['provider']=='local' else {'status':'verify-connection'}) for role in snapshot['roles']}
 
@@ -127,10 +133,13 @@ def requirements(snapshot):
 def status(operation_id):
     row=load(operation_id)
     snapshot=json.loads(row['snapshot'])
-    if row['state'] in {'complete','paused','failed','cancelled'}:
+    current_runtime = snapshot.get('runtime') == runtime_binding()
+    if current_runtime and row['state'] == 'reviewed':
+        validate(operation_id)
+    if current_runtime and row['state'] in {'complete','paused','failed','cancelled'}:
         reconcile(operation_id, publish_state=row['state'], expected=row)
         row = load(operation_id)
-    return dict(operationId=operation_id,state=row['state'],catalogueIds=[s['id'] for s in snapshot['sources']],
+    return dict(operationId=operation_id,state=(row['state'] if current_runtime or row['state'] in {'complete','cancelled'} else 'paused'),catalogueIds=[s['id'] for s in snapshot['sources']],
                 attempts=row['attempts'],requirements=requirements(snapshot),destinations=snapshot['destinations'],outcome=json.loads(row['outcome']),
                 unavailable=['ocr','documents'],estimatedBytes=None)
 
@@ -142,7 +151,7 @@ def action(manager, operation_id, action):
         row=load(operation_id)
         if action=='status':
             manager.reap()
-            if row['state']=='running' and not (manager.busy() and manager.job().get('task_operation_id')==operation_id):
+            if json.loads(row['snapshot']).get('runtime') == runtime_binding() and row['state']=='running' and not (manager.busy() and manager.job().get('task_operation_id')==operation_id):
                 transition(operation_id,'paused',**json.loads(row['outcome']))
             return status(operation_id)
         active = manager.busy() and manager.job().get('task_operation_id') == operation_id
@@ -154,6 +163,8 @@ def action(manager, operation_id, action):
             return status(operation_id)
         if action not in {'start','resume'}:
             raise DesktopError('Choose a recognised task action.')
+        if json.loads(row['snapshot']).get('runtime') != runtime_binding():
+            raise DesktopError('The engine restarted. Review the same sources and destination again.')
         if row['state'] in {'complete','cancelled'} or (row['state']=='running' and active):
             return status(operation_id)
         if row['state']=='running':

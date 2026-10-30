@@ -162,7 +162,9 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
     switch (action) {
       case 'browse-task-plan':
       case 'browse-task-action': {
+        const instance = runtime.token, epoch = runtime.epoch;
         const dto=taskOutcome(await engineJson(await runtime.request(`/api/desktop/tasks/${action==='browse-task-plan'?'plan':'action'}`,{method:'POST',body:input})));
+        if (runtime.token !== instance || runtime.epoch !== epoch) throw new BrowseRefused('The engine restarted. Review the same sources and destination again.');
         if(action==='browse-task-action' ? dto.operationId!==input.operationId : JSON.stringify(dto.catalogueIds)!==JSON.stringify(input.catalogueIds)) throw new BrowseRefused('MediaWell returned a mismatched task scope.');
         return dto;
       }
@@ -303,6 +305,7 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
       return revoked;
     },
     // Headless operations; the content broker already holds the active-project lease.
+    task(request) { return leased(() => this.dispatch(request)); },
     async dispatch({ action, input }) {
       if (WORKSPACE_ACTIONS.includes(action)) {
         ready();
@@ -327,6 +330,12 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
 // The window's two browse channels. Each call is validated as coming from the trusted
 // main frame before anything else happens; Open folder takes no argument at all.
 export function installBrowseIpc({ ipcMain, validateMain, authority }) {
+  ipcMain.handle('mediawell:task', (event, ...args) => {
+    validateMain(event);
+    if (args.length !== 1 || !args[0] || Object.keys(args[0]).some(key => !['action','input'].includes(key)) || !['browse-task-plan','browse-task-action'].includes(args[0]?.action)) throw new TypeError('Choose a selected task operation.');
+    return leasedTask(args[0]);
+  });
+  const leasedTask = request => authority.task(request);
   ipcMain.handle('mediawell:browse-open', (event, ...args) => {
     validateMain(event);
     if (args.length) throw new TypeError('This action takes no arguments.');
@@ -347,7 +356,7 @@ export function installBrowseIpc({ ipcMain, validateMain, authority }) {
     if (args.length !== 3) throw new TypeError('Recover one bounded workspace page.');
     return authority.recoverPage(...args);
   });
-  return ['mediawell:browse-open', 'mediawell:browse-close', 'mediawell:workspace-reconnect', 'mediawell:workspace-recover-page'];
+  return ['mediawell:task', 'mediawell:browse-open', 'mediawell:browse-close', 'mediawell:workspace-reconnect', 'mediawell:workspace-recover-page'];
 }
 
 // Binds the window's unsaved grants to the page that holds them: a main-frame navigation

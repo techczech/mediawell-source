@@ -58,9 +58,13 @@ test('link, read, query and remove reach only the enumerated association routes'
     assert.deepEqual(removed, { target: ref(LOC, ITEM, REV), removed: true });
     const output = JSON.stringify([linked, none, text, removed]);
     for (const secret of ['/Users/x', 'displayPath', 'secret', 't'.repeat(64)]) assert.ok(!output.includes(secret), secret);
-    // An engine claiming a remembered link, or text that is not plain text, is refused.
+    // Both boolean states are accepted; malformed remembered values remain refused.
     current = link({ remembered: true });
-    await assert.rejects(h.call('browse-associate-text', { location: LOC, item: ITEM, revision: REV, textLocation: TLOC, textItem: TITEM, textRevision: TREV, confirm: true }), /unexpected/);
+    assert.equal((await h.call('browse-associate-text', { location: LOC, item: ITEM, revision: REV, textLocation: TLOC, textItem: TITEM, textRevision: TREV, confirm: true })).remembered, true);
+    for (const remembered of ['true', 1, null, undefined]) {
+      current = link({ remembered });
+      await assert.rejects(h.call('browse-associate-text', { location: LOC, item: ITEM, revision: REV, textLocation: TLOC, textItem: TITEM, textRevision: TREV, confirm: true }), /unexpected/);
+    }
   } finally { await h.done(); }
 });
 

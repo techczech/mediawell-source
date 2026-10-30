@@ -84,3 +84,16 @@ export const registrationApi: import('./mediawell-browse-types').RegistrationOpe
   cancel: async authority => registrationOutcome(await call('registration/cancel', authority)),
   outcome: async operationId => registrationOutcome(await call(`registration/${encodeURIComponent(operationId)}`)),
 };
+
+export const selectedTaskApi: import('./mediawell-browse-types').SelectedTaskOperations = {
+  plan: async catalogueIds => {
+    const bridge = window.archiveDesktop?.browse;
+    if (!bridge?.taskPlan) throw new Error('Selected processing needs the desktop app.');
+    return bridge.taskPlan([...catalogueIds]);
+  },
+  action: async (operationId, action) => {
+    const bridge = window.archiveDesktop?.browse;
+    if (!bridge?.taskAction) throw new Error('Selected processing needs the desktop app.');
+    return bridge.taskAction(operationId,action);
+  },
+};
