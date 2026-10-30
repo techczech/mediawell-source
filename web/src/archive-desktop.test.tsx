@@ -121,12 +121,18 @@ async function runKeyboardTests() {
   licence.focus(); licence.click(); await settle();
   fixture.models[0].licence='Changed exact licence';
   await paletteCommand('Refresh model and processing status');
+  assert(!dialog(), 'Palette refresh unexpectedly reopened model setup');
+  await paletteCommand('Manage models on this Mac');
   assert(button('Download model').disabled,'Wrong licence acceptance admitted a download');
   fixture.models[0].licence=undefined;
   await paletteCommand('Refresh model and processing status');
+  assert(!dialog(), 'Palette refresh unexpectedly reopened model setup');
+  await paletteCommand('Manage models on this Mac');
   assert(button('Download model').disabled,'Missing licence admitted a download');
   fixture.models[0].licence='Test licence';
   await paletteCommand('Refresh model and processing status');
+  await paletteCommand('Manage models on this Mac');
+  assert(!button('Download model').disabled, 'Restored accepted exact licence did not enable download');
   failNext = 'desktop/models/download';
   button('Download model').focus(); await key('Enter'); button('Download model').click(); await settle();
   assert(dialog()?.textContent?.includes('Synthetic failure'), 'Download failure lost recovery details');

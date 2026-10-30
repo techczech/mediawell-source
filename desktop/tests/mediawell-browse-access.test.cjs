@@ -147,7 +147,11 @@ test('opening a folder needs the native dialog, holds the project lease and take
   // IPC: only the trusted main frame, no arguments, enumerated channels.
   const handlers = new Map();
   const channels = installBrowseIpc({ ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) }, validateMain: event => { if (!event.trusted) throw new Error('This action is available only in MediaWell.'); }, authority });
-  assert.deepEqual(channels.sort(), ['mediawell:browse-close', 'mediawell:browse-open', 'mediawell:workspace-reconnect', 'mediawell:workspace-recover-page']);
+  assert.deepEqual(channels.sort(), ['mediawell:browse-close', 'mediawell:browse-open', 'mediawell:task', 'mediawell:workspace-reconnect', 'mediawell:workspace-recover-page']);
+  await assert.rejects(async () => handlers.get('mediawell:task')({ trusted: false }, { action: 'browse-task-plan', input: {} }), /only in MediaWell/);
+  for (const request of [null, {}, { action: 'delete' }, { action: 'browse-task-plan', input: {}, path: '/forged' }]) {
+    await assert.rejects(async () => handlers.get('mediawell:task')({ trusted: true }, request), /selected task operation/);
+  }
   runtime.state.status = 'ready';
   const before = dialogs.length;
   await assert.rejects(async () => handlers.get('mediawell:browse-open')({ trusted: false }), /only in MediaWell/);

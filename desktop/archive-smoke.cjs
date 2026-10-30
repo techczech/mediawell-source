@@ -16,8 +16,8 @@ const MODES = ['bootstrap', 'engine', 'recovery', 'journeys', 'restart', 'migrat
 // The exact bridge the renderer may hold (archive-preload.cjs); any other name is a failure.
 const BRIDGE = ['browse', 'chooseSources', 'commandContext', 'frameCommand', 'onCommand', 'onShellChanged', 'openSettings', 'prepareRuntime', 'rebindCommand', 'retryRuntime', 'runtimeSetup', 'runtimeStatus', 'saveExport', 'saveResearch', 'shellState', 'teaching', 'version'];
 const SETUP_BRIDGE = ['activate', 'begin', 'cancel', 'discard', 'inspect', 'onChanged', 'pause', 'recheck', 'resume', 'state'];
-// Folder browsing: a native dialog and closing a grant; no path or read crosses the bridge.
-const BROWSE_BRIDGE = ['close', 'openFolder'];
+// Approved browsing, workspace recovery and selected-task operations; no renderer path grant.
+const BROWSE_BRIDGE = ['close', 'openFolder', 'reconnect', 'recoverPage', 'taskAction', 'taskPlan'];
 
 // Loopback and local sockets only; mDNSResponder (DNS) is denied too.
 const NETWORK_PROFILE = '(version 1)(allow default)(deny network*)(allow network-bind (local ip "localhost:*"))(allow network-inbound (local ip "localhost:*"))(allow network-outbound (remote ip "localhost:*"))' +
@@ -163,7 +163,7 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
   assert.equal(result.version, runtime.version);
   assert.deepEqual(result.bridge, BRIDGE);
   assert.deepEqual(result.setupBridge, SETUP_BRIDGE, 'The processing setup bridge is exactly the typed operations.');
-  assert.deepEqual(result.browseBridge, BROWSE_BRIDGE, 'The folder browsing bridge is exactly Open folder and close.');
+  assert.deepEqual(result.browseBridge, BROWSE_BRIDGE, 'The browsing bridge is exactly the approved folder, workspace and selected-task operations.');
   assert.equal(result.setupButton, true);
   if (mode === 'migration') {
     stage('migration');
