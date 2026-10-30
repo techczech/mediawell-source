@@ -116,7 +116,9 @@ async function journeys({ window, runtime, sharedShell, support, root }) {
   // Get started: open and remove the synthetic example through the typed content seam.
   const opened = await content(support, 'teaching', 'open');
   assert.equal(opened.example ?? opened.state?.example, 'open');
-  await waitFor(() => runtime.state.status === 'ready' && js(`document.querySelectorAll('.recording-row').length === 3`), 120_000, 'example library');
+  // A project switch reloads the renderer into its Browse opening view.
+  await waitFor(() => runtime.state.status === 'ready' && js("!!document.querySelector('.mw-app')"), 120_000, 'example renderer');
+  await views(window, 3);
   const exampleRows = await content(support, 'library');
   const removed = await content(support, 'teaching', 'remove');
   assert.equal(removed.example ?? removed.state?.example, 'removed');
