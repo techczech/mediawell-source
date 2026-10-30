@@ -77,6 +77,8 @@ function mediaChecks(rows) {
 
 async function views(window, count) {
   const js = code => window.webContents.executeJavaScript(code);
+  window.webContents.send('mediawell:command', 'view-library');
+  await waitFor(() => js("!!document.querySelector('.mw-app.mw-view-library')"), 15_000, 'library view');
   await waitFor(() => js(`document.querySelectorAll('.recording-row').length === ${count}`), 60_000, 'library rows');
   const seen = {};
   for (const view of ['research', 'media', 'library']) {
