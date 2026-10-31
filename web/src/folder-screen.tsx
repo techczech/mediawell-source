@@ -33,7 +33,9 @@ const count = (value: number) => value.toLocaleString('en-GB');
 const items = (value: number) => `${count(value)} ${value === 1 ? 'item' : 'items'}`;
 
 /** The folder menu. "Keep a copy" joins it with its screen; today it holds Settings. */
-function FolderMenu({ onSettings }: { onSettings: () => void }) {
+export type EarlierLink = { id: string; label: string; run: () => void };
+
+function FolderMenu({ onSettings, earlier }: { onSettings: () => void; earlier?: EarlierLink[] }) {
   const [open, setOpen] = useState(false);
   const wrap = useRef<HTMLSpanElement>(null);
   useEffect(() => {
@@ -48,6 +50,10 @@ function FolderMenu({ onSettings }: { onSettings: () => void }) {
     <button type="button" className="fo-menubtn" aria-label="Folder menu" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}><ChevronDown size={15} aria-hidden="true" /></button>
     {open && <div className="fo-pop" role="menu">
       <button type="button" role="menuitem" onClick={() => { setOpen(false); onSettings(); }}><Settings2 size={15} aria-hidden="true" /><span>Settings</span></button>
+      {earlier && earlier.length > 0 && <div role="group" aria-label="Earlier pages (temporary)" className="fo-group">
+        <span className="fo-grouplabel">Earlier pages (temporary)</span>
+        {earlier.map(link => <button key={link.id} type="button" role="menuitem" onClick={() => { setOpen(false); link.run(); }}><span>{link.label}</span></button>)}
+      </div>}
     </div>}
   </span>;
 }
@@ -59,7 +65,7 @@ const FILTERS: { id: Exclude<KindFilter, 'every'>; label: string; Icon?: typeof 
   { id: 'document', label: 'Documents', Icon: FileText },
 ];
 
-export function FolderScreen({ browse, shell, banners, aside, status, onOpenSource, onStart }: {
+export function FolderScreen({ browse, shell, banners, aside, status, onOpenSource, onStart, earlier }: {
   browse: BrowseController;
   shell: FolderShell;
   /** Messages about the engine or library that sit above the grid. */
@@ -71,6 +77,8 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
   onOpenSource: (id: string) => void;
   /** Back on the Folder root goes to Start. */
   onStart?: () => void;
+  /** The earlier pages, reachable from the folder menu while the new screens are built. */
+  earlier?: EarlierLink[];
 }) {
   const queue = useMemo(() => new PreviewQueue(), []);
   useEffect(() => () => queue.dispose(), [queue]);
@@ -119,12 +127,14 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
   const openItem = (id: string) => hasScreen(id) ? open(id) : browse.select(id, true);
 
   const looking = folder?.discovery === 'running';
-  const tools = opened ? <>
-    <FolderMenu onSettings={shell.onSettings} />
+  const tools = <>
+    <FolderMenu onSettings={shell.onSettings} earlier={earlier} />
+    {opened && <>
     {looking && <button type="button" className="fo-btn" onClick={() => void browse.stop()}>Stop looking</button>}
     {folder?.discovery === 'stopping' && <button type="button" className="fo-btn" disabled>Stopping…</button>}
     {summary?.phase === 'done' && <span className="fo-found"><Check size={15} aria-hidden="true" /><span>Everything found.</span></span>}
-  </> : null;
+    </>}
+  </>;
 
   const notices = <>
     {workspaces.message && <div className={`mw-banner${workspaces.message.startsWith('Workspace operation failed.') ? ' warning' : ''}`} role={workspaces.message.startsWith('Workspace operation failed.') ? 'alert' : 'status'}><span>{workspaces.message}</span></div>}
@@ -141,12 +151,12 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
   // The link dialog is the Recording screen's "Add one you already have…"; it sits above the screen it was asked from.
   if (recording) return <>
     <RecordingScreen browse={browse} shell={shell} player={playback} recordings={shown.filter(item => isRecording(item.kind))} active={selected!} title={title}
-      rootUnavailable={rootUnavailable} notices={notices} />
+      rootUnavailable={rootUnavailable} notices={notices} status={status} />
     {browse.linking && selected && <LinkTextDialog target={selected} collections={state.order.map(key => state.collections[key])} onClose={browse.closeLink} onLinked={browse.text.refresh} />}
   </>;
 
   if (picture) return <PhotoScreen browse={browse} shell={shell} queue={queue} pictures={shown.filter(item => item.kind === 'image')} active={selected!} title={title} path={folder?.path ?? ''}
-    rootUnavailable={rootUnavailable} notices={notices} />;
+    rootUnavailable={rootUnavailable} notices={notices} status={status} />;
 
   return <AppWindow
     back={onStart ? { label: 'Your folders', onBack: onStart } : null}

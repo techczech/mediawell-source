@@ -63,9 +63,10 @@ export function useTeaching(app: MediaWellController) {
       });
     return () => { active=false; off?.(); };
   },[adapter]);
-  async function change(request: TeachingRequest) {
+  /** Resolves true once the change settled (or needs no native call); false when it was refused, failed or already pending. */
+  async function change(request: TeachingRequest): Promise<boolean> {
     if(pending)
-      return;
+      return false;
     setError('');
     if(session) {
       if(request.action==='hide')
@@ -76,7 +77,7 @@ export function useTeaching(app: MediaWellController) {
       }
       else if(request.action==='tried')
         setState(s => ({ ...s,tried: [...new Set([...s.tried,request.chapter])] }));
-      return;
+      return true;
     }
     if (request.action === 'open' || request.action === 'remove') app.browse.registration.invalidate();
     setPending(true);
@@ -86,9 +87,11 @@ export function useTeaching(app: MediaWellController) {
       // The committed state reports the shared setting at that moment; later
       // Settings changes replace it through the shell snapshot.
       setSettingVisible(!next.hidden);
+      return true;
     }
     catch {
       setError('The example action did not complete. Reopen Get started to check its state, then retry.');
+      return false;
     }
     finally {
       setPending(false);
@@ -203,7 +206,7 @@ export function TeachingPage({ app,teaching }: {
       <p>Search covers eligible indexed sources in the declared scope. Pending, failed, missing and unsupported sources are reported. Ranked retrieval is incomplete. Whole-source and selected-source summaries read the declared eligible evidence rather than only the highest ranked hits.</p>
       <p>Generated claims remain provisional. Each saved operation keeps its question, source snapshot, citations, model destination and omissions. Source changes can invalidate evidence or prevent resuming. Original source files remain the evidence.</p>
       <p>Transcription, embeddings and generation can use different destinations. Settings records the saved routes and explicit transfer consent. There is no automatic fallback. Models and connections must be prepared before processing.</p>
-      <p>Settings and command bindings use one shared store. The command palette, menu and keyboard sheet show the effective keys. Open Settings to show the Get started button again. The running app provides the typed content commands listed by <code>mediawell content --help</code>; agent access depends on the available local content endpoint.</p>
+      <p>Settings and command bindings use one shared store. The command palette, menu and keyboard sheet show the effective keys. Choose Get started in the folder menu to open this page again. The running app provides the typed content commands listed by <code>mediawell content --help</code>; agent access depends on the available local content endpoint.</p>
       <button onClick={() => void app.desktop.bridge?.openSettings?.('onboarding')}>
         <ExternalLink size={16} />Open onboarding Settings</button>
     </section>

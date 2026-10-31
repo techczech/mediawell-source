@@ -16,7 +16,7 @@ import './recording-screen.css';
 const count = (value: number) => value.toLocaleString('en-GB');
 const clock = (seconds: number) => stamp(seconds) || '00:00';
 
-export function RecordingScreen({ browse, shell, player, recordings, active, title, rootUnavailable, notices }: {
+export function RecordingScreen({ browse, shell, player, recordings, active, title, rootUnavailable, notices, status }: {
   browse: BrowseController;
   shell: PhotoShell;
   player: Playback;
@@ -26,6 +26,8 @@ export function RecordingScreen({ browse, shell, player, recordings, active, tit
   title: string;
   rootUnavailable: boolean;
   notices?: ReactNode;
+  /** The screen's own note at the bottom left. */
+  status?: ReactNode;
 }) {
   const stage = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -73,7 +75,7 @@ export function RecordingScreen({ browse, shell, player, recordings, active, tit
   return <AppWindow
     back={{ label: `Back to ${title}`, onBack: () => browse.setMode('gallery') }}
     location={<span className="rc-loc">{index >= 0 ? `Recording ${count(index + 1)} of ${count(recordings.length)}` : 'Recording'}</span>}
-    bindings={shell.bindings} onPalette={shell.onPalette} onCheat={shell.onCheat} onSettings={shell.onSettings}>
+    bindings={shell.bindings} onPalette={shell.onPalette} onCheat={shell.onCheat} onSettings={shell.onSettings} status={status}>
     <div className="rc" role="group" aria-label="Recording" onKeyDown={key_}>
       {notices}
       <div className="rc-body">

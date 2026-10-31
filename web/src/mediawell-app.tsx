@@ -10,7 +10,8 @@ import { EvidenceList,MediaIcon,SourceInspection } from './mediawell-evidence';
 import { TeachingPage,useTeaching } from './mediawell-onboarding';
 import { SetupPanel } from './mediawell-setup-panel';
 import { MediaBrowser } from './mediawell-browser';
-import { FolderScreen } from './folder-screen';
+import { FolderScreen,type EarlierLink } from './folder-screen';
+import { desktopApi } from './archive-desktop-api';
 import { StartScreen,useRememberOpenedFolders } from './start-screen';
 import './mediawell-views.css';
 import logo from './assets/mediawell-logo';
@@ -252,11 +253,53 @@ function Overlays({ app,commands }: {
       recordings={app.recordings} />
   </>;
 }
+/** Waits until the engine answers again after the example was removed (removal restarts it); gives up quietly after about 20 seconds. */
+async function engineAnswers() {
+  for(let attempt=0;attempt<40;attempt++) {
+    try {
+      await desktopApi.state();
+      return;
+    }
+    catch { await new Promise(resolve => setTimeout(resolve,500)); }
+  }
+}
+/** The earlier pages, one click from the new window until ticket 16 removes them. Same routes as their commands. */
+function earlierLinks(app: MediaWellController,from: 'start'|'folder'): EarlierLink[] {
+  return [
+    { id: 'research',label: 'Search and ask',run: () => app.switchView('research') },
+    { id: 'library',label: 'Library',run: () => app.switchView('library') },
+    { id: 'media',label: 'Media',run: () => app.switchView('media') },
+    { id: 'processing',label: 'Processing',run: () => { if(from==='start')
+          app.setAtStart(false);
+        app.setup.openPanel(); } },
+    { id: 'browse',label: 'Browse',run: () => app.switchView('browse') },
+    { id: 'get-started',label: 'Get started',run: () => app.setPanel('get-started') },
+  ];
+}
 export default function MediaWellApp() {
   const app=useMediaWell();
   const teaching=useTeaching(app);
   const bindings=registry.bindingsOf(app.preferences.prefs.bindings);
-  const commands=[...app.commands,...teaching.commands];
+  const exampleOpen=teaching.state.example==='open';
+  /** Choosing a real folder leaves the example first: remove it, wait for the engine, then carry on. False when removal failed. */
+  function leaveExample(): Promise<boolean>|true {
+    if(!exampleOpen)
+      return true;
+    return (async () => {
+      if(!(await teaching.change({ action: 'remove' })))
+        return false;
+      await engineAnswers();
+      return true;
+    })();
+  }
+  const removeExample=() => { void teaching.change({ action: 'remove' }).then(done => { if(done)
+      app.setAtStart(true); }); };
+  const commands=[...app.commands.map(command => command.id==='browse-open'&&exampleOpen? { ...command,run: () => { const gate=leaveExample();
+        if(gate===true)
+          command.run();
+        else
+          void gate.then(done => { if(done)
+            command.run(); }); } }:command),...teaching.commands];
   const overlays=<Overlays app={app} commands={commands} />;
   useRememberOpenedFolders(app.browse);
   // The example opens through the teaching verbs; Start is left once the example reports itself open.
@@ -278,6 +321,9 @@ export default function MediaWellApp() {
     {app.preferences.storageError&&<p role="alert">
       {app.preferences.storageError}
     </p>}
+    {teaching.error&&<p className="error-message" role="alert">
+      {teaching.error}
+    </p>}
   </>;
   if(app.view==='folder'&&app.atStart&&app.panel!=='get-started')
     return <div className="mw-app mw-view-folder">
@@ -285,8 +331,10 @@ export default function MediaWellApp() {
         browse={app.browse}
         shell={shell}
         banners={banners}
-        example={{ disabled: !teaching.available||teaching.pending,onOpen: () => {
-          if(teaching.state.example==='open')
+        beforeOpen={leaveExample}
+        earlier={earlierLinks(app,'start')}
+        example={{ disabled: !teaching.available||teaching.pending,isOpen: exampleOpen,onRemove: removeExample,onOpen: () => {
+          if(exampleOpen)
             return app.setAtStart(false);
           exampleAsked.current=true;
           void teaching.change({ action: 'open' });
@@ -299,6 +347,7 @@ export default function MediaWellApp() {
         browse={app.browse}
         shell={{ ...shell,findInput: app.queryInput }}
         onStart={() => app.setAtStart(true)}
+        earlier={earlierLinks(app,'folder')}
         onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }}
         banners={banners}
         aside={<SetupPanel
@@ -307,7 +356,7 @@ export default function MediaWellApp() {
           openSettings={section => void app.desktop.bridge?.openSettings?.(section)}
           openModels={() => app.desktop.execute('desktop-models')}
           workBlock={setupWorkBlock(app)} />}
-        status={teaching.state.project==='example'? <span className="mw-example-label">Synthetic teaching example</span>:null} />
+        status={teaching.state.project==='example'? <><span className="mw-example-label">Synthetic teaching example</span><button type="button" className="fo-textbtn" disabled={teaching.pending} onClick={removeExample}>Remove example</button></>:null} />
       {overlays}
     </div>;
   return <EarlierPages app={app} teaching={teaching} bindings={bindings} overlays={overlays} />;
@@ -341,6 +390,9 @@ function EarlierPages({ app,teaching,bindings,overlays }: {
         {viewButtons}
       </nav>}
       <div className="mw-title-actions">
+        <button onClick={() => { app.switchView('folder'); app.setAtStart(!(app.browse.active?.source==='folder')); }}>
+          <FolderOpen size={14} />New window
+        </button>
         {teaching.visible&&<button
           onClick={() => teaching.state.example==='open'? void teaching.change({ action: 'remove' }):app.setPanel('get-started')}
           disabled={teaching.pending}>

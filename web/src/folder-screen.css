@@ -32,3 +32,6 @@
 .mw-app .fo-primary{height:36px;padding:0 18px;font-size:14px;font-weight:600;border-radius:7px;background:var(--green);border-color:var(--green);color:var(--surface);margin-top:10px}
 .mw-app .fo-primary:hover{filter:brightness(.92);background:var(--green)}
 .fo-loading{position:absolute;top:12px;right:16px;color:var(--muted)}
+.fo-group{border-top:1px solid var(--line);margin-top:4px;padding-top:4px}
+.fo-grouplabel{display:block;padding:4px 10px;font-size:11.5px;font-weight:650;color:var(--muted)}
+.mw-app .fo-textbtn{margin-left:10px;color:var(--green);text-decoration:underline;text-underline-offset:2px;font-size:12.5px;background:transparent;border:0}

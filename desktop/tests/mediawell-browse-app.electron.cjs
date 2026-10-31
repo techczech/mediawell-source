@@ -390,7 +390,8 @@ app.whenReady().then(async () => {
       const total = (title.match(/, ([\\d,]+) items?/) || [])[1];
       return { title, filters, total: total === undefined ? null : num(total), looking: /still looking/.test(title), found: !!document.querySelector('.fo-found'), stop: [...document.querySelectorAll('.aw-bar button')].some(b => b.textContent === 'Stop looking'), tiles: document.querySelectorAll('.mw-tile').length }; })()`);
     const sum = r => r.filters.filter(f => f.count !== null).reduce((n, f) => n + f.count, 0);
-    const visibleText = () => js(`document.querySelector('.mw-app').innerText`);
+    // The open folder menu and the Start screen's "Earlier pages (temporary)" line are outside this rule for the preview: they name the old pages on purpose.
+    const visibleText = () => js(`(() => { const root = document.querySelector('.mw-app'); const hidden = [...root.querySelectorAll('.fo-pop, .st-earlier')]; const before = hidden.map(e => e.style.display); hidden.forEach(e => { e.style.display = 'none'; }); const text = root.innerText; hidden.forEach((e, i) => { e.style.display = before[i]; }); return text; })()`);
     // Nothing opened yet: the media already added show as one collection, and no old page is named.
     await folderWindow('mixed-slow');
     await waitFor(() => read().then(r => r.total === 3), 'kept media');
@@ -431,7 +432,7 @@ app.whenReady().then(async () => {
     assert.equal(await js(`[...document.querySelectorAll('.mw-tile-length')].some(e => e.textContent === '18:32')`), true, 'a recording shows its length');
     // The folder menu holds Settings today; Keep a copy arrives with its own screen.
     await click('[aria-label="Folder menu"]');
-    assert.deepEqual(await js(`[...document.querySelectorAll('.fo-pop [role=menuitem]')].map(e => e.textContent)`), ['Settings']);
+    assert.deepEqual(await js(`[...document.querySelectorAll('.fo-pop [role=menuitem]')].map(e => e.textContent)`), ['Settings', 'Search and ask', 'Library', 'Media', 'Processing', 'Browse', 'Get started']);
     await click('[aria-label="Folder menu"]');
     // Filters: each shows exactly the items its count promises, and text files stay out of All.
     for (const [label, kinds] of [['Pictures', ['Image']], ['Recordings', ['Audio', 'Video']], ['Documents', ['Document']]]) {
@@ -489,6 +490,7 @@ app.whenReady().then(async () => {
     assert.equal(await q('.st-open'), 'Open a folder…');
     assert.equal(await q('.st-line'), 'Your files stay where they are. Nothing is copied, changed or uploaded.');
     assert.equal(await q('.st-ex'), 'Try it with an example folder');
+    assert.deepEqual(await js(`[...document.querySelectorAll('.st-earlier button')].map(e => e.textContent)`), ['Search and ask', 'Library', 'Media', 'Processing', 'Browse', 'Get started'], 'the temporary line of earlier pages');
     assert.equal(await js(`document.querySelector(".st-recent")`), null, 'no Your folders list');
     assert.equal(await js(`document.querySelector(".aw-back")`), null, 'nothing to go back to');
     assert.equal(await js(`document.querySelector(".aw-find")`), null);

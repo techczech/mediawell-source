@@ -29,7 +29,7 @@ export const factsLine = (item: CollectionItem) => [item.name, item.width && ite
 
 type Panel = 'closed' | 'details' | 'text';
 
-export function PhotoScreen({ browse, shell, queue, pictures, active, title, path, rootUnavailable, notices }: {
+export function PhotoScreen({ browse, shell, queue, pictures, active, title, path, rootUnavailable, notices, status }: {
   browse: BrowseController;
   shell: PhotoShell;
   queue: PreviewQueue;
@@ -42,6 +42,8 @@ export function PhotoScreen({ browse, shell, queue, pictures, active, title, pat
   rootUnavailable: boolean;
   /** Messages about the folder that sit above the picture. */
   notices?: ReactNode;
+  /** The screen's own note at the bottom left. */
+  status?: ReactNode;
 }) {
   const view: RefObject<HTMLDivElement | null> = useRef(null);
   const [panel, setPanel] = useState<Panel>('closed');
@@ -68,7 +70,7 @@ export function PhotoScreen({ browse, shell, queue, pictures, active, title, pat
   return <AppWindow
     back={{ label: `Back to ${title}`, onBack: () => browse.setMode('gallery') }}
     location={<span className="ph-loc">{index >= 0 ? `Picture ${count(index + 1)} of ${count(pictures.length)}` : 'Picture'}</span>}
-    bindings={shell.bindings} onPalette={shell.onPalette} onCheat={shell.onCheat} onSettings={shell.onSettings}>
+    bindings={shell.bindings} onPalette={shell.onPalette} onCheat={shell.onCheat} onSettings={shell.onSettings} status={status}>
     <div ref={view} className="ph" tabIndex={-1} onKeyDown={key} role="group" aria-label="Photo">
       {notices}
       <div className="ph-stage" data-part="picture">
