@@ -61,23 +61,23 @@ export const provider = (id: string | undefined) => (id && PROVIDER_TEXT[id]) ||
 type Copy = { title: string; body: string };
 /** Uncertainties the person must acknowledge before preparation starts. */
 const ACK_TEXT: Record<string, Copy> = {
-  'memory-unqualified': { title: 'Memory fit is not confirmed', body: 'MediaWell has not measured how much memory these local tasks need. Your Mac’s total memory is shown for information; it does not show that these tasks will run well. They may be slow or stop on a Mac with less memory.' },
+  'memory-unqualified': { title: 'Memory fit is not confirmed', body: 'MultiWell has not measured how much memory these local tasks need. Your Mac’s total memory is shown for information; it does not show that these tasks will run well. They may be slow or stop on a Mac with less memory.' },
   'model-manifest-unknown': { title: 'Model file sizes are estimates', body: 'The pinned model files are not all recorded with an exact size and checksum, so model sizes are catalogue estimates. This step does not download model files.' },
-  'installed-size-unknown': { title: 'Installed size is not measured', body: 'The space these packages take once unpacked has not been measured, so it shows as Unknown. MediaWell measures it during preparation and stops if there is not enough room.' },
-  'peak-size-unknown': { title: 'Peak disk use is not fully known', body: 'The most space needed at one moment (downloads, unpacking and temporary files) is not fully known. MediaWell checks free space again before it installs.' },
-  'disk-free-unknown': { title: 'Free space has not been measured', body: 'MediaWell could not read how much free space the destination has. It checks again before downloading and before installing.' },
-  'bundled-manifest-unknown': { title: 'Included engine files are not individually listed', body: 'The files bundled inside the app are not recorded one by one in this release, so MediaWell cannot compare them against a list before preparing.' },
+  'installed-size-unknown': { title: 'Installed size is not measured', body: 'The space these packages take once unpacked has not been measured, so it shows as Unknown. MultiWell measures it during preparation and stops if there is not enough room.' },
+  'peak-size-unknown': { title: 'Peak disk use is not fully known', body: 'The most space needed at one moment (downloads, unpacking and temporary files) is not fully known. MultiWell checks free space again before it installs.' },
+  'disk-free-unknown': { title: 'Free space has not been measured', body: 'MultiWell could not read how much free space the destination has. It checks again before downloading and before installing.' },
+  'bundled-manifest-unknown': { title: 'Included engine files are not individually listed', body: 'The files bundled inside the app are not recorded one by one in this release, so MultiWell cannot compare them against a list before preparing.' },
 };
 /** Hard blockers: what they mean and what the person can do. No automatic fallback. */
 const BLOCK_TEXT: Record<string, Copy & { server?: boolean }> = {
   'unsupported-client': { title: 'This Mac cannot prepare these packages', body: 'Local processing packages need an Apple silicon Mac on a recent macOS. Your library, saved research and original files are unaffected.', server: true },
-  'destination-not-writable': { title: 'MediaWell cannot write to its preparation folder', body: 'MediaWell checks a private folder for this work and could not write to it. Check again; if it persists, restart MediaWell.' },
+  'destination-not-writable': { title: 'MultiWell cannot write to its preparation folder', body: 'MultiWell checks a private folder for this work and could not write to it. Check again; if it persists, restart MultiWell.' },
   'inventory-stale': { title: 'The file check is out of date', body: 'The check of existing files belongs to a different package list. Check again.' },
-  'role-contract-missing': { title: 'This task’s packages are not pinned in this release', body: 'This version of MediaWell has no pinned package list for this task, so it cannot prepare it.', server: true },
+  'role-contract-missing': { title: 'This task’s packages are not pinned in this release', body: 'This version of MultiWell has no pinned package list for this task, so it cannot prepare it.', server: true },
   'backend-unavailable': { title: 'This Mac lacks a capability the task needs', body: 'The processing backend this task relies on was not found on this Mac.', server: true },
-  'bundled-artifact-unavailable': { title: 'Included engine files could not be verified', body: 'The files bundled in the app could not be matched exactly, so MediaWell will not prepare packages on top of them. Reinstalling MediaWell may be needed.' },
-  'disk-insufficient': { title: 'Not enough free space', body: 'Free space is below even the smallest amount this plan is known to need. Free some space on the disk that holds MediaWell’s data, then check again.', server: true },
-  'remote-unverified': { title: 'The chosen server is not verified', body: 'Settings sends this task to a server MediaWell has not verified. Open Settings to review it.', server: true },
+  'bundled-artifact-unavailable': { title: 'Included engine files could not be verified', body: 'The files bundled in the app could not be matched exactly, so MultiWell will not prepare packages on top of them. Reinstalling MultiWell may be needed.' },
+  'disk-insufficient': { title: 'Not enough free space', body: 'Free space is below even the smallest amount this plan is known to need. Free some space on the disk that holds MultiWell’s data, then check again.', server: true },
+  'remote-unverified': { title: 'The chosen server is not verified', body: 'Settings sends this task to a server MultiWell has not verified. Open Settings to review it.', server: true },
 };
 export const ackCopy = (code: string, detail: string): Copy => ACK_TEXT[code] ?? { title: 'Something is not established', body: detail };
 export const blockCopy = (code: string, detail: string): Copy & { server?: boolean } => BLOCK_TEXT[code] ?? { title: 'This plan cannot start', body: detail };
@@ -109,8 +109,8 @@ export function canBegin(plan: PlanView | null, acknowledged: string[], hasRunni
 export function activationText(outcome: ActivationOutcome): { title: string; body: string; ok: boolean } {
   switch (outcome.outcome) {
     case 'activated': return { ok: true, title: 'The prepared packages are now running', body: 'The library engine restarted with the new packages. Your library, originals and saved research were not changed. Models are still separate: prepare them next.' };
-    case 'activated-unrecorded': return { ok: true, title: 'The prepared packages are running, but not recorded', body: 'The packages are running now. MediaWell could not save the record of the switch, so the previous runtime starts next time you open MediaWell. Prepare again then.' };
-    case 'recovered': return { ok: false, title: 'The new packages did not start; your previous runtime is running', body: 'MediaWell restored the runtime that worked before. The prepared packages were kept. Your library was not changed.' };
+    case 'activated-unrecorded': return { ok: true, title: 'The prepared packages are running, but not recorded', body: 'The packages are running now. MultiWell could not save the record of the switch, so the previous runtime starts next time you open MultiWell. Prepare again then.' };
+    case 'recovered': return { ok: false, title: 'The new packages did not start; your previous runtime is running', body: 'MultiWell restored the runtime that worked before. The prepared packages were kept. Your library was not changed.' };
     default: return { ok: false, title: 'Neither runtime started', body: 'Your library and original files were not changed. The preparation is kept for you to check again.' };
   }
 }

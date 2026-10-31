@@ -1,11 +1,11 @@
 'use strict';
-// Inspects a real packaged MediaWell.app and its ZIP/DMG: bundle identity, version and
+// Inspects a real packaged MultiWell.app and its ZIP/DMG: bundle identity, version and
 // icon, the ASAR file list against the builder allowlist, staged engine/runtime files
 // (package-integrity.cjs),
 // notices, the synthetic seed, forbidden content and the ad-hoc code signature. Writes a
 // JSON report (no private data exists in the package to report). The packaged bundled
 // base is also verified in full by the app's own RuntimeEnvironments.bundledBase.
-//   node desktop/tools/inspect-mediawell-package.cjs /absolute/path/MediaWell.app [--out .build/…/report.json]
+//   node desktop/tools/inspect-mediawell-package.cjs /absolute/path/MultiWell.app [--out .build/…/report.json]
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
@@ -38,7 +38,7 @@ async function inspect(bundle) {
   const pkg = require(path.join(ROOT, 'package.json'));
   const plist = JSON.parse(execFileSync('/usr/bin/plutil', ['-convert', 'json', '-o', '-', path.join(bundle, 'Contents/Info.plist')], { encoding: 'utf8' }));
   report.info = Object.fromEntries(['CFBundleIdentifier', 'CFBundleName', 'CFBundleDisplayName', 'CFBundleExecutable', 'CFBundleShortVersionString', 'CFBundleVersion', 'CFBundleIconFile', 'LSMinimumSystemVersion', 'NSHumanReadableCopyright'].map(k => [k, plist[k]]));
-  check('identity', plist.CFBundleIdentifier === 'uk.org.mediawell.desktop' && plist.CFBundleName === 'MediaWell' && plist.CFBundleDisplayName === 'MediaWell' && plist.CFBundleExecutable === 'MediaWell');
+  check('identity', plist.CFBundleIdentifier === 'uk.org.mediawell.desktop' && plist.CFBundleName === 'MultiWell' && plist.CFBundleDisplayName === 'MultiWell' && plist.CFBundleExecutable === 'MultiWell');
   check('version', plist.CFBundleShortVersionString === pkg.version && plist.CFBundleVersion === pkg.version, pkg.version);
   const resources = path.join(bundle, 'Contents/Resources');
   const icon = await fileSha(path.join(resources, plist.CFBundleIconFile));
@@ -60,7 +60,7 @@ async function inspect(bundle) {
     if (f !== 'package.json' && sha(await fs.readFile(path.join(ROOT, f))) !== asarDigests[f]) check(`asar-source:${f}`, false);
   }
   const packaged = JSON.parse(asar.extractFile(archive, 'package.json'));
-  check('asar-package-version', packaged.version === pkg.version && packaged.productName === 'MediaWell');
+  check('asar-package-version', packaged.version === pkg.version && packaged.productName === 'MultiWell');
   // Framework files equal the verified installed release contents.
   const framework = files.filter(f => f.startsWith('node_modules/@app-patterns/'));
   // electron-builder rewrites dependency package.json files; their identity must still match.
@@ -97,7 +97,7 @@ async function inspect(bundle) {
   const base = await new RuntimeEnvironments({ resources, support: path.join(ROOT, '.build/inspect-no-support') }).bundledBase({ full: true });
   check('bundled-base', base && base.problem === null, { problem: base ? base.problem : 'missing', nativeRecords: Object.values(baseManifest.files).filter(f => f.native).length });
   const release = JSON.parse(await fs.readFile(path.join(resources, 'engine/release-mediawell.json'), 'utf8'));
-  check('engine-release', release.product === 'MediaWell' && release.version === pkg.version && release.contains_private_data === false, release);
+  check('engine-release', release.product === 'MultiWell' && release.version === pkg.version && release.contains_private_data === false, release);
   const packagedManifest = JSON.parse(await fs.readFile(path.join(resources, 'runtime/manifest-runtime.json'), 'utf8'));
   check('runtime-manifest', JSON.stringify(packagedManifest) === JSON.stringify(manifest));
   report.runtime = { python: manifest.python_version, build: manifest.python_build, python_archive_sha256: manifest.python_archive_sha256, uv: manifest.uv_version, ffmpeg: manifest.ffmpeg_version, ffmpeg_source_sha256: manifest.ffmpeg_source_sha256, files: Object.keys(manifest.files).length };
@@ -129,8 +129,8 @@ async function inspect(bundle) {
 
 (async () => {
   const [bundle, flag, target] = process.argv.slice(2);
-  if (!bundle || !path.isAbsolute(bundle) || !bundle.endsWith('.app')) throw new Error('Give the absolute path of MediaWell.app.');
-  if (flag !== undefined && (flag !== '--out' || !target)) throw new Error('Usage: inspect-mediawell-package.cjs <MediaWell.app> [--out <report.json under .build>]');
+  if (!bundle || !path.isAbsolute(bundle) || !bundle.endsWith('.app')) throw new Error('Give the absolute path of MultiWell.app.');
+  if (flag !== undefined && (flag !== '--out' || !target)) throw new Error('Usage: inspect-mediawell-package.cjs <MultiWell.app> [--out <report.json under .build>]');
   const out = target ? path.resolve(target) : path.join(ROOT, '.build/preview-delivery/logs', 'inspect-package.json');
   if (!out.startsWith(path.join(ROOT, '.build') + path.sep)) throw new Error('Reports are written under the repository .build folder.');
   const report = await inspect(bundle);

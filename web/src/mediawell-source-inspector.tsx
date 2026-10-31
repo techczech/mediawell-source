@@ -20,7 +20,7 @@ const unknown = (value: string | number | null | undefined, text?: string) => va
 function Measurement({ item }: { item: CollectionItem }) {
   if (item.kind === 'image') return <><dt>Dimensions</dt><dd>{item.width && item.height ? `${item.width.toLocaleString('en-GB')} × ${item.height.toLocaleString('en-GB')} pixels` : 'Not reported'}</dd></>;
   if (item.kind === 'audio' || item.kind === 'video') return <><dt>Duration</dt><dd>{unknown(item.duration, item.duration === null ? undefined : durationText(item.duration))}</dd></>;
-  if (item.kind === 'document') return <><dt>Pages</dt><dd>Not known: MediaWell has no document reader yet</dd></>;
+  if (item.kind === 'document') return <><dt>Pages</dt><dd>Not known: MultiWell has no document reader yet</dd></>;
   return null;
 }
 
@@ -88,7 +88,7 @@ function Single({ item, view, queue, outside, rootUnavailable, picture, text, ac
         <h4>Related material</h4>
         {link ? <>
           <button type="button" className="mw-related-link" onClick={() => actions.onView('text')}><span>{link.text.name ?? 'Linked text'}</span><small>{link.text.locationName ?? ''}{link.text.folder ? ` / ${link.text.folder}` : ''}</small></button>
-          <small>{link.availability === 'available' ? link.remembered ? 'Remembered association · freshly validated sources' : 'Linked by you · Not remembered after this folder or MediaWell closes' : link.availability === 'changed' ? 'Linked text changed after it was linked' : 'Linked text is not available'}</small>
+          <small>{link.availability === 'available' ? link.remembered ? 'Remembered association · freshly validated sources' : 'Linked by you · Not remembered after this folder or MultiWell closes' : link.availability === 'changed' ? 'Linked text changed after it was linked' : 'Linked text is not available'}</small>
         </> : <>
           <small>{text.linkError ?? 'No accompanying text is linked.'}</small>
           <button type="button" className="mw-inspector-action" onClick={actions.onLinkText}><Link2 size={14} />Link accompanying text…</button>

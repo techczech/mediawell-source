@@ -1,14 +1,16 @@
+import type { ReactNode } from 'react';
 import { Film,FolderOpen,HelpCircle,Images,LayoutList,Library,ListChecks,MessageSquare,Plus,Radio,Search,Settings2,Wrench,X } from 'lucide-react';
 import { registry } from '../../shared/mediawell-shell.mjs';
 import { DesktopPanel } from './archive-desktop';
 import { CommandPanel } from './session-commands';
 import { ResearchPanel } from './mediawell-research';
-import { stamp,type MediaKind } from './session-types';
+import { stamp,type Command,type MediaKind } from './session-types';
 import { useMediaWell,type MediaWellController } from './mediawell-controller';
 import { EvidenceList,MediaIcon,SourceInspection } from './mediawell-evidence';
 import { TeachingPage,useTeaching } from './mediawell-onboarding';
 import { SetupPanel } from './mediawell-setup-panel';
 import { MediaBrowser } from './mediawell-browser';
+import { FolderScreen } from './folder-screen';
 import './mediawell-views.css';
 import logo from './assets/mediawell-logo';
 function LibraryTable({ app }: {
@@ -225,12 +227,74 @@ function QueryTools({ app }: {
     </details>
   </div>;
 }
+/** Everything the window shows above its screens: the palette, the cheat sheet and the desktop panels. */
+function Overlays({ app,commands }: {
+  app: MediaWellController;
+  commands: Command[];
+}) {
+  return <>
+    <CommandPanel
+      panel={app.panel}
+      setPanel={app.setPanel}
+      commands={commands}
+      preferences={app.preferences}
+      selected={app.commandSelected}
+      disabled={app.commandDisabled}
+      query={app.query}
+      busy={app.busy}
+      desktopState={app.desktop} />
+    <DesktopPanel
+      desktop={app.desktop}
+      onProcessingSetup={() => app.commands.find(command => command.id === 'desktop-processing-setup')?.run()}
+      panel={app.panel}
+      setPanel={app.setPanel}
+      recordings={app.recordings} />
+  </>;
+}
 export default function MediaWellApp() {
   const app=useMediaWell();
   const teaching=useTeaching(app);
   const bindings=registry.bindingsOf(app.preferences.prefs.bindings);
-  const name=app.view==='browse'? 'Browse':app.view==='library'? 'Library':app.view==='research'? 'Research Desk':'Media';
   const commands=[...app.commands,...teaching.commands];
+  const overlays=<Overlays app={app} commands={commands} />;
+  if(app.view==='folder'&&app.panel!=='get-started')
+    return <div className="mw-app mw-view-folder">
+      <FolderScreen
+        browse={app.browse}
+        shell={{ bindings,onPalette: () => app.setPanel('commands'),onCheat: () => app.setPanel('help'),onSettings: () => void app.desktop.bridge?.openSettings?.(),heading: app.heading,findInput: app.queryInput }}
+        onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }}
+        banners={<>
+          {app.error&&<div className="error-message" role="alert">
+            {app.error}
+            <button onClick={() => void app.refresh()}>Refresh library</button>
+          </div>}
+          {app.desktop.error&&<div className="error-message" role="alert">
+            {app.desktop.error}
+            <button onClick={() => app.desktop.execute('desktop-refresh')}>Retry connection</button>
+          </div>}
+          {app.preferences.storageError&&<p role="alert">
+            {app.preferences.storageError}
+          </p>}
+        </>}
+        aside={<SetupPanel
+          setup={app.setup}
+          desktopState={app.desktop.state}
+          openSettings={section => void app.desktop.bridge?.openSettings?.(section)}
+          openModels={() => app.desktop.execute('desktop-models')}
+          workBlock={setupWorkBlock(app)} />}
+        status={teaching.state.project==='example'? <span className="mw-example-label">Synthetic teaching example</span>:null} />
+      {overlays}
+    </div>;
+  return <EarlierPages app={app} teaching={teaching} bindings={bindings} overlays={overlays} />;
+}
+/** The four earlier pages (Browse, Library, Research Desk, Media) and Get started, reached by command until they are removed. */
+function EarlierPages({ app,teaching,bindings,overlays }: {
+  app: MediaWellController;
+  teaching: ReturnType<typeof useTeaching>;
+  bindings: ReturnType<typeof registry.bindingsOf>;
+  overlays: ReactNode;
+}) {
+  const name=app.view==='browse'? 'Browse':app.view==='library'? 'Library':app.view==='research'? 'Research Desk':app.view==='media'? 'Media':'Folder';
   const page=app.panel==='get-started';
   const views=[{ id: 'browse',label: 'Browse',Icon: FolderOpen },{ id: 'library',label: 'Library',Icon: LayoutList },{ id: 'research',label: 'Research Desk',Icon: MessageSquare },{ id: 'media',label: 'Media',Icon: Film }] as const;
   const viewButtons=views.map(({ id,label,Icon }) => <button
@@ -243,8 +307,8 @@ export default function MediaWellApp() {
   return <div className={`mw-app mw-view-${app.view}`}>
 
     <header className="mw-titlebar">
-      <img src={logo} alt="MediaWell" />
-      <strong>MediaWell <span>— {page? 'Get started':name}
+      <img src={logo} alt="MultiWell" />
+      <strong>MultiWell <span>— {page? 'Get started':name}
       </span>
       </strong>
       {teaching.state.project==='example'&&<span className="mw-example-label">Synthetic teaching example</span>}
@@ -415,21 +479,6 @@ export default function MediaWellApp() {
         </button>
       </footer>
     </>}
-    <CommandPanel
-      panel={app.panel}
-      setPanel={app.setPanel}
-      commands={commands}
-      preferences={app.preferences}
-      selected={app.commandSelected}
-      disabled={app.commandDisabled}
-      query={app.query}
-      busy={app.busy}
-      desktopState={app.desktop} />
-    <DesktopPanel
-      desktop={app.desktop}
-      onProcessingSetup={() => app.commands.find(command => command.id === 'desktop-processing-setup')?.run()}
-      panel={app.panel}
-      setPanel={app.setPanel}
-      recordings={app.recordings} />
+    {overlays}
   </div>;
 }

@@ -11,11 +11,11 @@ const manifest = require('../../package.json');
 
 test('desktop identity, Apple Silicon target and packaging inputs are explicit', () => {
   assert.equal(manifest.version, '0.3.0-alpha.3');
-  assert.equal(manifest.productName, 'MediaWell');
+  assert.equal(manifest.productName, 'MultiWell');
   const lock = require('../../package-lock.json');
   assert.deepEqual([lock.name, lock.version, lock.packages[''].name, lock.packages[''].version], [manifest.name, manifest.version, manifest.name, manifest.version]);
   assert.equal(config.appId, 'uk.org.mediawell.desktop');
-  assert.equal(config.productName, 'MediaWell');
+  assert.equal(config.productName, 'MultiWell');
   assert.equal(config.artifactName, 'MediaWell-${version}-${arch}.${ext}');
   assert.equal(config.mac.icon, 'desktop/packaging/icon.icns');
   assert.ok(config.extraResources.find(r => r.to === 'engine').filter.includes('release-mediawell.json'));

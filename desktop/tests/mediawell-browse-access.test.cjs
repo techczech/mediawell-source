@@ -143,7 +143,7 @@ test('opening a folder needs the native dialog, holds the project lease and take
   assert.equal(grants.length, 1);
   runtime.state.status = 'installed';
   answer = { canceled: false, filePaths: [real] };
-  await assert.rejects(authority.openFolder(), /Start MediaWell/);
+  await assert.rejects(authority.openFolder(), /Start MultiWell/);
   // IPC: only the trusted main frame, no arguments, enumerated channels.
   const handlers = new Map();
   const channels = installBrowseIpc({ ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) }, validateMain: event => { if (!event.trusted) throw new Error('This action is available only in MediaWell.'); }, authority });

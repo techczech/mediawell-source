@@ -5,10 +5,11 @@ import { usePreferences } from './session-commands';
 import { useResearch,type ResearchOperation } from './mediawell-research';
 import { useRuntimeSetup } from './mediawell-setup';
 import { useBrowse } from './mediawell-browse-controller';
-export type LibraryView='browse'|'library'|'research'|'media';
+// 'folder' is the window people see. The other four are the earlier pages, kept reachable by command until they are removed.
+export type LibraryView='folder'|'browse'|'library'|'research'|'media';
 export function useMediaWell() {
   const preferences=usePreferences();
-  const [view,setView]=useState<LibraryView>('browse');
+  const [view,setView]=useState<LibraryView>('folder');
   const [panel,setPanel]=useState<string|null>(null);
   const [status,setStatus]=useState<Status|null>(null);
   const [recordings,setRecordings]=useState<Recording[]>([]);
@@ -73,7 +74,7 @@ export function useMediaWell() {
     const timer=setInterval(() => void refresh(),10000);
     return () => { alive.current=false; clearInterval(timer); selectionEpoch.current++; };
   },[]);
-  useEffect(() => { document.title='MediaWell'; },[desktop.state]);
+  useEffect(() => { document.title='MultiWell'; },[desktop.state]);
   const coverageScope=useRef('');
   useEffect(() => {
     let current=true;
@@ -181,10 +182,12 @@ export function useMediaWell() {
   // The selection that source commands act on belongs to the active view. In Browse it is the
   // gallery's selection, never the Library's: a source chosen earlier in another view cannot be
   // inspected, copied or put into a summary from here.
-  const gallery=view==='browse'? browse.selected:null;
-  const commandSelected=view==='browse'? !!gallery:!!selected;
+  // The Folder screen and the earlier Browse page share one browse controller, so both act on its selection.
+  const browsing=view==='folder'||view==='browse';
+  const gallery=browsing? browse.selected:null;
+  const commandSelected=browsing? !!gallery:!!selected;
   const folderItem=gallery?.source==='folder';
-  const several=view==='browse'&&browse.selection.length>1;
+  const several=browsing&&browse.selection.length>1;
   const commandDisabled: Record<string,string>=folderItem? {
     copy: 'Folder items have no library reference yet. Register the source first.',
     'summary-select': 'Folder items cannot be summarised until they are in the library.'
@@ -193,7 +196,7 @@ export function useMediaWell() {
     'summary-select': 'Several sources are selected. Select one source to add it to a summary.'
   }:{};
   // Gallery, Picture and strip and inspector actions act on the one shared browse selection and ordering.
-  const browseCommands: Command[]=view==='browse'&&browse.active? [
+  const browseCommands: Command[]=browsing&&browse.active? [
     ...(browse.active.locationId ? [{ id: 'browse-remember', label: 'Remember workspace', shortcut: '', run: () => void browse.workspaces.remember() }] : []),
     { id: 'browse-save-view', label: 'Save workspace view', shortcut: '', run: () => void browse.workspaces.saveView() },
     ...(browse.active.key.startsWith('saved:') ? [{ id: 'browse-reconnect', label: 'Reconnect saved workspace', shortcut: '', run: () => void browse.workspaces.reconnect(browse.active!.key.slice(6)) }] : []),
@@ -235,17 +238,18 @@ export function useMediaWell() {
     { id: 'desktop-processing-setup',label: 'Processing setup',shortcut: '',run: () => { setPanel(current => current==='get-started'? null:current); setup.openPanel(); } },
     { id: 'search',label: 'Search all recordings',shortcut: '',run: () => { setPanel(null); requestAnimationFrame(() => queryInput.current?.focus()); } },
     { id: 'library',label: 'Find a recording',shortcut: '',run: () => { setPanel(null); setView('library'); requestAnimationFrame(() => libraryInput.current?.focus()); } },
+    { id: 'view-folder',label: 'Show folder',shortcut: '',run: () => switchView('folder') },
     ...(['browse','library','research','media'] as const).map(value => ({ id: `view-${value}`,label: `Show ${value} view`,shortcut: '',run: () => switchView(value) })),
     { id: 'run',label: 'Find matching passages',shortcut: '',run: () => void search() },
     { id: 'ask',label: 'Answer from sources',shortcut: '',run: () => void startResearch('ask') },
     { id: 'clear',label: 'Clear recording filter',shortcut: '',run: () => setScope('') },
     { id: 'refresh',label: 'Refresh archive coverage',shortcut: '',run: () => void refresh() },
-    { id: 'inspector',label: 'Show or hide source player',shortcut: '',run: () => view==='browse'? browse.toggleInspector():setInspector(v => !v) },
-    ...(browse.canOpen? [{ id: 'browse-open',label: 'Open folder',shortcut: '',run: () => { switchView('browse'); void browse.openFolder(); } }]:[]),
+    { id: 'inspector',label: 'Show or hide source player',shortcut: '',run: () => browsing? browse.toggleInspector():setInspector(v => !v) },
+    ...(browse.canOpen? [{ id: 'browse-open',label: 'Open folder',shortcut: '',run: () => { switchView(view==='browse'? 'browse':'folder'); void browse.openFolder(); } }]:[]),
     ...(browse.active?.source==='folder'&&browse.active.discovery==='running'? [{ id: 'browse-stop',label: 'Stop looking for files',shortcut: '',run: () => void browse.stop() }]:[]),
     ...(browse.active?.source==='folder'&&browse.active.discovery==='stopped'&&!browse.active.inventoryComplete&&!browse.active.disconnected? [{ id: 'browse-resume',label: 'Resume looking for files',shortcut: '',run: () => void browse.resume() }]:[]),
     ...browseCommands,
-    ...(view==='browse'? galleryCommands:selected? [
+    ...(browsing? galleryCommands:selected? [
       { id: 'inspect',label: 'Inspect selected source',shortcut: '',run: () => { setInspector(true); switchView('media'); },context: true },
       { id: 'copy',label: 'Copy source reference',shortcut: '',run: () => { void navigator.clipboard.writeText(`${selected.title} · ${selected.media_kind==='image'? `${selected.width} × ${selected.height}`:`${selected.start}–${selected.end} seconds`}`).catch(() => setError('The source reference could not be copied.')); },context: true },
       ...(selected.media_kind!=='image'? [{
@@ -259,7 +263,7 @@ export function useMediaWell() {
     ]:[]),
     ...(scope? [{ id: 'summarise-source',label: 'Summarise whole source',shortcut: '',run: () => void startResearch('summarise-source') }]:[]),
     ...(summarySelection.length? [{ id: 'summarise-selected',label: 'Summarise selected sources',shortcut: '',run: () => void startResearch('summarise-selected') }]:[]),
-    ...(view!=='browse'&&sourceId? [{ id: 'summary-select',label: 'Select current source for summary',shortcut: '',run: () => toggleSummary(sourceId),context: true }]:[]),
+    ...(!browsing&&sourceId? [{ id: 'summary-select',label: 'Select current source for summary',shortcut: '',run: () => toggleSummary(sourceId),context: true }]:[]),
     ...(research.result? [
       { id: 'research-refresh',label: 'Refresh research',shortcut: '',run: () => void research.inspect(research.result!.id) },
       ...(!research.busy? [{ id: 'research-export',label: 'Save research as Markdown',shortcut: '',run: () => void research.save() }]:[]),

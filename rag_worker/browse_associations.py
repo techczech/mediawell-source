@@ -29,8 +29,8 @@ SAME = (422, 'Choose a different file as the accompanying text.')
 UNCONFIRMED = (422, 'Confirm the link between these two files first.')
 FULL = (409, 'Too many linked texts are open. Close a folder before linking more.')
 NO_LINK = (404, 'No accompanying text is linked to this source.')
-TEXT_GONE = (404, 'The linked text is no longer open in MediaWell. Open its folder again and link it again.')
-TEXT_CHANGED = (409, 'The linked text changed after it was linked, so MediaWell does not show it. Link it again to use the new version.')
+TEXT_GONE = (404, 'The linked text is no longer open in MultiWell. Open its folder again and link it again.')
+TEXT_CHANGED = (409, 'The linked text changed after it was linked, so MultiWell does not show it. Link it again to use the new version.')
 
 
 class _Link:

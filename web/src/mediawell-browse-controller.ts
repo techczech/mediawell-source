@@ -11,7 +11,7 @@ import { useWorkspaces } from './mediawell-workspaces';
 // owned by it: they are closed when the window's page goes away.
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { browseReducer, hiddenSelected, initialBrowseState, queryRevision, selectedItem, selectedItems, selectionOutsideFilter, viewState, visibleItems, CATALOGUE_KEY,
-  type BrowseAction, type BrowseMode, type BrowseSort, type GalleryPosition, type InspectorView } from './mediawell-browse-state';
+  type BrowseAction, type BrowseMode, type BrowseSort, type GalleryPosition, type InspectorView, type KindFilter } from './mediawell-browse-state';
 import { browseApi, catalogueItems, isCancelled, isDisconnected, BrowseRequestError } from './mediawell-browse-api';
 import type { BrowsePage } from './mediawell-browse-types';
 import { refOf, useSourceText } from './mediawell-browse-text';
@@ -124,7 +124,7 @@ export function useBrowse(recordings: Recording[]) {
       if (alive.current) applyState(key, op.seq, { type: 'location', location });
     } catch (error) {
       op.finish();
-      if (alive.current && !isCancelled(error)) failure(key, op.seq, error, 'MediaWell could not reach this folder.');
+      if (alive.current && !isCancelled(error)) failure(key, op.seq, error, 'MultiWell could not reach this folder.');
     }
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -142,7 +142,7 @@ export function useBrowse(recordings: Recording[]) {
       } catch (error) {
         op.finish();
         if (!current() || isCancelled(error)) return;
-        failure(key, op.seq, error, 'MediaWell could not list this folder.');
+        failure(key, op.seq, error, 'MultiWell could not list this folder.');
         return;
       }
       if (!current() || !applyPage(key, op.seq, page)) return;
@@ -188,7 +188,7 @@ export function useBrowse(recordings: Recording[]) {
     } catch (error) {
       op.finish();
       if (!alive.current || isCancelled(error)) return;
-      failure(collection.key, op.seq, error, 'MediaWell could not change discovery.');
+      failure(collection.key, op.seq, error, 'MultiWell could not change discovery.');
     }
   }, [pump]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -235,7 +235,7 @@ export function useBrowse(recordings: Recording[]) {
       if (applyState(key, stateOp.seq, { type: 'location', location }) && recovering && !held?.retrieved) void pump(key);
     }).catch(error => {
       if (!alive.current || isCancelled(error)) return;
-      if (failure(key, stateOp.seq, error, 'MediaWell could not reach this folder.') && isDisconnected(error)) {
+      if (failure(key, stateOp.seq, error, 'MultiWell could not reach this folder.') && isDisconnected(error)) {
         stateRefused = true;
         rootOp.abort();
       }
@@ -248,7 +248,7 @@ export function useBrowse(recordings: Recording[]) {
       // Missing/revoked references are definitive. Transport/server failure withdraws
       // certainty without inventing a verdict about the folder itself.
       if (error instanceof BrowseRequestError && (error.status === 404 || error.status === 409)) {
-        failure(key, rootOp.seq, error, 'MediaWell could not reach this folder.');
+        failure(key, rootOp.seq, error, 'MultiWell could not reach this folder.');
       }
     }).finally(rootOp.finish);
     await Promise.all([located, rooted]);
@@ -265,7 +265,7 @@ export function useBrowse(recordings: Recording[]) {
   const recheck = useCallback(() => { const key = stateRef.current.activeKey; if (key && key !== CATALOGUE_KEY && !key.startsWith('saved:')) void check(key); }, [check]);
 
   const active = state.activeKey ? state.collections[state.activeKey] ?? null : null;
-  const visible = useMemo(() => visibleItems(active, state.query, state.sort), [active, state.query, state.sort]);
+  const visible = useMemo(() => visibleItems(active, state.query, state.sort, state.kind), [active, state.query, state.sort, state.kind]);
   /** The one visible ordering, as ids: the gallery, the strip, ranges and Previous/Next all use it. */
   const order = useMemo(() => visible.map(item => item.id), [visible]);
   const selected = selectedItem(active, state.activeId);
@@ -309,6 +309,7 @@ export function useBrowse(recordings: Recording[]) {
     text, linkable, linking, linkError, openLink: () => { if (linkable) { setLinkError(''); setLinking(true); } }, closeLink: () => setLinking(false), unlinkText,
     galleryAt, galleryPosition: state.galleryPosition, queryRevision: queryRevision(state),
     setQuery: (query: string) => dispatch({ type: 'query', query }),
+    kind: state.kind, setKind: (kind: KindFilter) => dispatch({ type: 'kind', kind }),
     setSort: (sort: BrowseSort) => dispatch({ type: 'sort', sort }), activate: (key: string) => dispatch({ type: 'activate', key }),
   };
 }

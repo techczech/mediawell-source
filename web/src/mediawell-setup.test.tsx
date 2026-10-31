@@ -57,7 +57,7 @@ function plan(): PlanView {
       components: local ? [component('synthetic-search-lib', '1.2.0', 'Runs the search model on this Mac', 86_123_456, true), component('synthetic-speech-lib', '4.5.1', 'Transcribes speech on this Mac', 412_345_678)] : [] },
     models: local ? { embedding: { repo: 'synthetic/embedding', revision: 'r1', format: 'safetensors', licence: 'Synthetic licence', catalogueEstimateBytes: 1_530_000_000, requiredFiles: ['a'], state: 'compatible', preparation: 'p' }, transcription: { repo: 'synthetic/speech', revision: 'r2', format: 'mlx', licence: null, catalogueEstimateBytes: 2_510_000_000, requiredFiles: ['b'], state: 'absent', preparation: 'p' } } : {},
     totals: { networkBytes: { exact: null, knownLowerBound: 412_345_678 }, additionalInstalledBytes: { exact: null, knownLowerBound: 700_000_000 }, peakAdditionalBytes: { exact: null, knownLowerBound: 1_100_000_000 } },
-    destination: { label: 'MediaWell application support', writable: true }, memory: { physicalBytes: 17_179_869_184, pressure: null, qualification: local ? 'unknown' : 'no-local-inference-selected' }, reasons,
+    destination: { label: 'MultiWell application support', writable: true }, memory: { physicalBytes: 17_179_869_184, pressure: null, qualification: local ? 'unknown' : 'no-local-inference-selected' }, reasons,
     acknowledge: [...new Set(reasons.filter(r => r.severity !== 'blocking').map(r => r.code))].sort() };
 }
 const refused = (code: string, message: string, extra: object = {}) => ({ refused: { code, message, ...extra } });
@@ -82,7 +82,7 @@ const bridge: RuntimeSetupBridge = {
   discard: async () => { fx.calls.push('discard'); const keep = fx.state.jobs[0]?.retained ?? []; if (!keep.length) setJob(null); return { removed: !keep.length, retained: keep }; },
   activate: async () => {
     fx.calls.push('activate');
-    if (fx.activation.startsWith('refuse:')) { const code = fx.activation.slice(7); return refused(code, code === 'busy' ? 'MediaWell is switching its library or runtime. Try again when it finishes.' : 'MediaWell could not confirm that its archive engine stopped, so nothing was switched or removed. Quit MediaWell; if this happens again, restart this Mac.'); }
+    if (fx.activation.startsWith('refuse:')) { const code = fx.activation.slice(7); return refused(code, code === 'busy' ? 'MultiWell is switching its library or runtime. Try again when it finishes.' : 'MultiWell could not confirm that its archive engine stopped, so nothing was switched or removed. Quit MultiWell; if this happens again, restart this Mac.'); }
     fx.activatedAt = Date.now();
     const outcome = fx.activation as 'activated' | 'activated-unrecorded' | 'recovered' | 'failed', ok = outcome === 'activated' || outcome === 'activated-unrecorded';
     const result = { outcome, running: ok ? { kind: 'staged' as const, id: JOB } : { kind: 'bundled-base' as const, id: 'base' }, detail: 'x', at: '2026-10-28T10:05:00Z', job: JOB };
@@ -112,4 +112,11 @@ window.fetch = (async (input: RequestInfo | URL) => {
 }) as typeof fetch;
 const root = createRoot(document.getElementById('root')!);
 root.render(<App />);
+// The Folder screen is the opening window. These checks cover the earlier pages, so they open Browse by its command
+// as soon as the app has registered its command listener.
+const earlierBrowse = (listeners: Set<(id: string) => void>) => {
+  const open = () => { if (listeners.size) listeners.forEach(listener => listener('view-browse')); else requestAnimationFrame(open); };
+  open();
+};
+earlierBrowse(commandListeners);
 Object.assign(window, { setupFixture: { fx, setJob, emit, desktop, command: (id: string) => commandListeners.forEach(listener => listener(id)), unmount: () => root.unmount(), release: () => fx.holdState?.() } });

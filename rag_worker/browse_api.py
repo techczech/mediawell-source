@@ -70,7 +70,7 @@ async def _body(request, model):
 def _authorised(request):
     supplied = request.headers.get(CONTROL_HEADER, '')
     if CONTROL is None or not supplied or not hmac.compare_digest(supplied.encode(), CONTROL.encode()):
-        raise HTTPException(403, 'Folder access is available only from the MediaWell app.')
+        raise HTTPException(403, 'Folder access is available only from the MultiWell app.')
 
 
 class GrantRequest(BaseModel):

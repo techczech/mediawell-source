@@ -46,7 +46,7 @@ test('missing-runtime download and error retry remain explicit actions', async (
 });
 test('the first rendered page describes opening the included engine', () => {
   const html = fs.readFileSync(path.join(__dirname, '../archive-bootstrap.html'), 'utf8');
-  assert.match(html, /<title>MediaWell \| Opening library<\/title>/);
+  assert.match(html, /<title>MultiWell \| Opening library<\/title>/);
   assert.match(html, /id="prepare-runtime"[^>]*hidden[^>]*disabled/);
   assert.match(html, /included basic engine/);
 });

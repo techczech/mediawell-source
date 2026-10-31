@@ -90,7 +90,7 @@ def managed_settings():
         value["remote_url"] = normalise_worker_address(value["remote_url"])
         return validate_role_settings(value)
     except Exception:
-        raise DesktopError("Shared Settings are unavailable. Reopen MediaWell before using inference.") from None
+        raise DesktopError("Shared Settings are unavailable. Reopen MultiWell before using inference.") from None
 
 
 _inference_snapshot = ContextVar("mediawell_inference_settings", default=None)
@@ -225,7 +225,7 @@ def candidate_settings(payload, probe=False):
 
 def save_settings(value):
     if os.environ.get("SESSION_SEARCH_SETTINGS_ORIGIN"):
-        raise DesktopError("Change inference in MediaWell Settings. Credentials are kept in secure storage.")
+        raise DesktopError("Change inference in MultiWell Settings. Credentials are kept in secure storage.")
     value = value | {"remote_url": normalise_worker_address(value["remote_url"])}
     private_json(DATA / "private-desktop-config.json", validate_role_settings(value))
     history = read_json(DATA / "desktop-settings-history.json", [])

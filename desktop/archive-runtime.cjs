@@ -16,8 +16,8 @@ const ENGINE_START_MS = 90_000, ENGINE_STOP_MS = 10_000;
 // After SIGKILL, how long an owned process group may take to be proven gone.
 const GROUP_SETTLE_MS = 3000;
 const MAX_HELD = 64;
-const STOP_FAILED = ['MediaWell could not confirm that its archive engine stopped.',
-  'Nothing was switched or removed. Quit MediaWell; if it reports this again, restart this Mac before opening MediaWell.'];
+const STOP_FAILED = ['MultiWell could not confirm that its archive engine stopped.',
+  'Nothing was switched or removed. Quit MultiWell; if it reports this again, restart this Mac before opening MultiWell.'];
 
 // A stop that could not prove the owned process group gone. Tracking is kept.
 class EngineStopFailed extends Error {
@@ -191,7 +191,7 @@ class ArchiveRuntime extends EventEmitter {
   async initialise() {
     // MLX publishes macOS 14/15/26 alternatives; uv chooses the host-compatible wheel.
     if (process.platform !== 'darwin' || process.arch !== 'arm64' || Number(os.release().split('.')[0]) < 23) {
-      this.update('error', 'unsupported', 'This runtime requires Apple Silicon and macOS 14 or later.', 'Update macOS before preparing MediaWell. No packages were downloaded.');
+      this.update('error', 'unsupported', 'This runtime requires Apple Silicon and macOS 14 or later.', 'Update macOS before preparing MultiWell. No packages were downloaded.');
       return this.status();
     }
     try {
@@ -232,7 +232,7 @@ class ArchiveRuntime extends EventEmitter {
         this.update('needs-install', 'setup', 'Download the verified runtime packages to prepare this Mac.');
       }
     } catch {
-      this.update('error', 'resources', 'The bundled runtime is incomplete.', 'Re-download MediaWell and try again.');
+      this.update('error', 'resources', 'The bundled runtime is incomplete.', 'Re-download MultiWell and try again.');
     }
     return this.status();
   }
@@ -257,7 +257,7 @@ class ArchiveRuntime extends EventEmitter {
   }
 
   launch(executable, args, extraEnv = {}) {
-    if (this.closed) throw new Error('MediaWell is closing.');
+    if (this.closed) throw new Error('MultiWell is closing.');
     const child = this.spawnProcess(executable, args, {
       cwd: this.engineRoot, env: { ...this.environmentVariables(), ...extraEnv },
       shell: false, detached: true, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
@@ -403,7 +403,7 @@ class ArchiveRuntime extends EventEmitter {
       this.gate.cancelHeld();
       this.selection = target;
       this.spec = null;
-      this.update('installed', 'installed', 'Switching MediaWell to the prepared runtime.');
+      this.update('installed', 'installed', 'Switching MultiWell to the prepared runtime.');
       await this.start();
       return { running: reference(this.selection), ready: this.state.status === 'ready' };
     })().finally(() => { this.operation = null; });
@@ -460,7 +460,7 @@ class ArchiveRuntime extends EventEmitter {
       this.epoch++;
       this.gate.cancelHeld();
       this.project = next;
-      this.update('installed', 'installed', 'Switching MediaWell data.');
+      this.update('installed', 'installed', 'Switching MultiWell data.');
       await this.start();
     })().finally(() => { this.operation = null; });
     return this.operation;

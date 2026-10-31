@@ -54,7 +54,7 @@ export async function previewPaths(paths) {
 }
 async function privateSupport(support) {
   const stat=await checkedDirectory(support);
-  if(stat.uid!==process.getuid() || stat.mode&0o022)throw new Error('MediaWell application support must be owned by this user and protected from other writers.');
+  if(stat.uid!==process.getuid() || stat.mode&0o022)throw new Error('MultiWell application support must be owned by this user and protected from other writers.');
 }
 // The socket lives in an owner-only folder. Connecting needs search permission on
 // it, so no other local user can reach the socket at any point, including the
@@ -64,8 +64,8 @@ export const contentFolder=support=>path.join(support,'cli');
 const SOCKET='socket'; // short: macOS limits socket paths to 103 bytes
 async function ownerOnlyFolder(folder) {
   let stat;
-  try { stat=await checkedDirectory(folder); } catch { refuse('MediaWell content access folder is not a private real folder. Remove it to let MediaWell recreate it.'); }
-  if(stat.uid!==process.getuid()||(stat.mode&0o777)!==0o700)refuse('MediaWell content access folder is not owner-only. Remove it to let MediaWell recreate it.');
+  try { stat=await checkedDirectory(folder); } catch { refuse('MultiWell content access folder is not a private real folder. Remove it to let MultiWell recreate it.'); }
+  if(stat.uid!==process.getuid()||(stat.mode&0o777)!==0o700)refuse('MultiWell content access folder is not owner-only. Remove it to let MultiWell recreate it.');
   return stat;
 }
 export async function contentDispatch(runtime,support,input,teaching=null,setup=null,browse=null) {
@@ -89,7 +89,7 @@ export async function contentDispatch(runtime,support,input,teaching=null,setup=
   }
   if(!['search','ask','summarise-source','summarise-selected','results'].includes(action)&&!identifier(id))throw new Error('Choose a saved research identifier.');
   if(action==='evidence'&&!identifier(evidence_id))throw new Error('Choose a saved evidence identifier.');
-  if(runtime.state.status!=='ready')throw new Error('Start MediaWell and prepare its engine before using content commands.');
+  if(runtime.state.status!=='ready')throw new Error('Start MultiWell and prepare its engine before using content commands.');
   return leased(setup?.lease??teaching,async()=>{
     if(action==='export') {
       await privateSupport(support);
@@ -134,7 +134,7 @@ async function desktopDispatch(runtime,request,teaching,setup=null) {
     return teaching.change(value,{agent:agent??null});
   }
   if(['import-analyse','import-preview'].includes(action))await previewPaths(value.paths);
-  if(runtime.state.status!=='ready')throw new Error('Start MediaWell and prepare its engine before using content commands.');
+  if(runtime.state.status!=='ready')throw new Error('Start MultiWell and prepare its engine before using content commands.');
   const query=Object.entries({mode:value.mode,media_kind:value.media_kind,recording_id:value.source}).filter(([,v])=>v!==undefined);
   const get=route=>runtime.request(route);
   const post=(route,body)=>runtime.request(route,{method:'POST',body});
@@ -163,17 +163,17 @@ async function desktopDispatch(runtime,request,teaching,setup=null) {
   });
 }
 export async function startContentBroker({support,runtime,teaching=null,setup=null,browse=null}) {
-  try { await privateSupport(support); } catch { refuse('MediaWell application support is not a private real folder.'); }
+  try { await privateSupport(support); } catch { refuse('MultiWell application support is not a private real folder.'); }
   const folder=contentFolder(support), socketPath=path.join(folder,SOCKET);
   if(Buffer.byteLength(socketPath)>103)refuse('The application support path is too long for private content access.');
-  await fs.mkdir(folder,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')refuse('MediaWell could not create its private content access folder.');});
+  await fs.mkdir(folder,{mode:0o700}).catch(e=>{if(e.code!=='EEXIST')refuse('MultiWell could not create its private content access folder.');});
   const container=await ownerOnlyFolder(folder);
   try {
     const stat=await fs.lstat(socketPath);
     if(!stat.isSocket()||stat.uid!==process.getuid()||stat.mode&0o077)refuse('An unsafe content endpoint is in the way.');
     // Never unlink another live app's endpoint. A stale socket is safe to remove
     // only after a connection has explicitly failed with ECONNREFUSED.
-    await new Promise((resolve,reject)=>{const probe=http.get({socketPath,path:'/health',timeout:1500},r=>{r.resume();reject(new ContentAccessUnavailable('Another MediaWell is already providing content access.'));});probe.on('error',e=>e.code==='ECONNREFUSED'?resolve():reject(e instanceof ContentAccessUnavailable?e:new ContentAccessUnavailable('The existing content endpoint did not respond.')));probe.on('timeout',()=>probe.destroy(new ContentAccessUnavailable('The existing content endpoint did not respond.')));});
+    await new Promise((resolve,reject)=>{const probe=http.get({socketPath,path:'/health',timeout:1500},r=>{r.resume();reject(new ContentAccessUnavailable('Another MultiWell is already providing content access.'));});probe.on('error',e=>e.code==='ECONNREFUSED'?resolve():reject(e instanceof ContentAccessUnavailable?e:new ContentAccessUnavailable('The existing content endpoint did not respond.')));probe.on('timeout',()=>probe.destroy(new ContentAccessUnavailable('The existing content endpoint did not respond.')));});
     await fs.unlink(socketPath);
   } catch(e) {if(e.code!=='ENOENT')throw e instanceof ContentAccessUnavailable?e:new ContentAccessUnavailable('The existing content endpoint could not be checked.');}
   const server=http.createServer(async(req,res)=>{
@@ -187,13 +187,13 @@ export async function startContentBroker({support,runtime,teaching=null,setup=nu
       res.end(body);
     } catch(error) {
       // Get started refusals are fixed, path-free text; everything else stays generic.
-      res.writeHead(409);res.end(JSON.stringify({error:error?.name==='TeachingRefused'||error?.name==='RuntimeSetupRefused'||error?.name==='BrowseRefused'||error instanceof TeachingRefused?error.message:'MediaWell could not complete the content command. Check its arguments, saved result, engine and destination; exports require a new filename.'}));
+      res.writeHead(409);res.end(JSON.stringify({error:error?.name==='TeachingRefused'||error?.name==='RuntimeSetupRefused'||error?.name==='BrowseRefused'||error instanceof TeachingRefused?error.message:'MultiWell could not complete the content command. Check its arguments, saved result, engine and destination; exports require a new filename.'}));
     }
   });
   server.requestTimeout=5000;server.headersTimeout=5000;
   const same=(a,b)=>a.ino===b.ino&&a.dev===b.dev;
-  if(!same(container,await ownerOnlyFolder(folder)))refuse('MediaWell content access folder changed while starting.');
-  await new Promise((resolve,reject)=>{server.once('error',()=>reject(new ContentAccessUnavailable('MediaWell could not open its content endpoint.')));server.listen(socketPath,resolve);});
+  if(!same(container,await ownerOnlyFolder(folder)))refuse('MultiWell content access folder changed while starting.');
+  await new Promise((resolve,reject)=>{server.once('error',()=>reject(new ContentAccessUnavailable('MultiWell could not open its content endpoint.')));server.listen(socketPath,resolve);});
   let owned;
   const close=async()=>{
     server.closeAllConnections();await new Promise(resolve=>server.close(resolve));
@@ -201,9 +201,9 @@ export async function startContentBroker({support,runtime,teaching=null,setup=nu
   };
   try {
     owned=await fs.lstat(socketPath);
-    if(!owned.isSocket()||owned.uid!==process.getuid()||!same(container,await ownerOnlyFolder(folder)))refuse('MediaWell content endpoint could not be verified.');
+    if(!owned.isSocket()||owned.uid!==process.getuid()||!same(container,await ownerOnlyFolder(folder)))refuse('MultiWell content endpoint could not be verified.');
     await fs.chmod(socketPath,0o600);
-  } catch(error) { await close(); throw error instanceof ContentAccessUnavailable?error:new ContentAccessUnavailable('MediaWell content endpoint could not be verified.'); }
+  } catch(error) { await close(); throw error instanceof ContentAccessUnavailable?error:new ContentAccessUnavailable('MultiWell content endpoint could not be verified.'); }
   return {socketPath,close};
 }
 // Get started changes can legitimately run as long as their own bounded switch,
@@ -216,7 +216,7 @@ export async function requestContent(support,input) {
   const folder=contentFolder(support),socketPath=path.join(folder,SOCKET);
   let stat;
   try { await ownerOnlyFolder(folder); stat=await fs.lstat(socketPath); }
-  catch(e) { const error=new Error('MediaWell content access is unavailable.');error.code='MEDIAWELL_CONTENT_UNAVAILABLE';throw error; }
+  catch(e) { const error=new Error('MultiWell content access is unavailable.');error.code='MEDIAWELL_CONTENT_UNAVAILABLE';throw error; }
   if(!stat.isSocket()||stat.uid!==process.getuid()||stat.mode&0o077||stat.nlink!==1)throw new Error('Unsafe content endpoint.');
   return new Promise((resolve,reject)=>{
     const body=JSON.stringify(input);

@@ -2,7 +2,7 @@
 
 module.exports = {
   appId: 'uk.org.mediawell.desktop',
-  productName: 'MediaWell',
+  productName: 'MultiWell',
   electronVersion: '44.9.1',
   electronDist: 'node_modules/electron/dist',
   asar: true,
@@ -46,9 +46,9 @@ module.exports = {
     icon: 'desktop/packaging/icon.icns',
     target: [{ target: 'zip', arch: ['arm64'] }, { target: 'dmg', arch: ['arm64'] }],
     extendInfo: {
-      NSHumanReadableCopyright: 'MediaWell private preview. Ad-hoc signed; not notarised.',
+      NSHumanReadableCopyright: 'MultiWell private preview. Ad-hoc signed; not notarised.',
       NSHighResolutionCapable: true,
     },
   },
-  dmg: { title: 'MediaWell ${version} Preview', sign: false },
+  dmg: { title: 'MultiWell ${version} Preview', sign: false },
 };

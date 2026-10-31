@@ -37,7 +37,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   let teaching = null;
   if (teachingAssets) {
     try { teaching = await openTeaching({ support, assets: teachingAssets, runtime, visibility, beforeSwitch: () => beforeProjectSwitch() }); }
-    catch { process.stderr.write('MediaWell: Get started records are unavailable.\n'); }
+    catch { process.stderr.write('MultiWell: Get started records are unavailable.\n'); }
   }
   // Processing setup backend (mediawell-runtime-setup.mjs). Optional like content access:
   // without it the library still opens on its current runtime.
@@ -46,7 +46,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     const { createRuntimeSetup } = await import('./mediawell-runtime-setup.mjs');
     runtimeSetup = await createRuntimeSetup({ runtime, support, settings: () => values(store.view()), teaching, beforeSwitch: () => beforeProjectSwitch() });
     runtimeSetup.on('changed', state => { if (!mainWindow.isDestroyed()) mainWindow.webContents.send('mediawell:runtime-setup-changed', state); });
-  } catch { process.stderr.write('MediaWell: runtime preparation is unavailable.\n'); }
+  } catch { process.stderr.write('MultiWell: runtime preparation is unavailable.\n'); }
   // Dialogs, saves and content commands hold the active-project lease; with runtime setup
   // available that lease also excludes a runtime activation.
   const leased = work => runtimeSetup ? runtimeSetup.lease.guard(work) : teaching ? teaching.guard(work) : work();
@@ -62,7 +62,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     // Settings, credential and data guards above remain fatal. Only the optional
     // CLI endpoint is withdrawn; its reason is fixed text without paths.
     contentAccess = { available: false, detail: 'Headless content access is unavailable: ' + (error instanceof ContentAccessUnavailable ? error.message : 'it could not start safely.') };
-    process.stderr.write('MediaWell: ' + contentAccess.detail + '\n');
+    process.stderr.write('MultiWell: ' + contentAccess.detail + '\n');
   }
   const settingsPage = path.join(path.dirname(fileURLToPath(import.meta.url)), 'dist/settings.html');
   const settingsURL = pathToFileURL(settingsPage).href;
@@ -93,11 +93,11 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     }
   }
   host = installSettingsWith({ ...electron, BrowserWindow: SettingsWindow }, {
-    app, appName: 'MediaWell', store, schema: (await import('../shared/mediawell-shell.mjs')).schema,
+    app, appName: 'MultiWell', store, schema: (await import('../shared/mediawell-shell.mjs')).schema,
     registry, menus, slots: privateSlots(slots, () => host?.slotsChanged(), id => { const current = values(store.view()); return id === 'ollama_token' ? { url: current.ollama_url, model: current.ollama_model, digest: current.ollama_digest } : current.remote_url; }, () => inferenceChangeProblem(support)),
     openMain: () => { if (!hidden) { mainWindow.show(); mainWindow.focus(); } }, sendCommand,
     menuContext: () => context, appInfo: { cli: 'mediawell', icon: 'layers' }, extraSections: ['connection'],
-    window: { url: settingsURL, preload: path.join(path.dirname(settingsPage), 'mediawell-settings-preload.cjs'), showOnReady: !hidden, title: 'MediaWell Settings' },
+    window: { url: settingsURL, preload: path.join(path.dirname(settingsPage), 'mediawell-settings-preload.cjs'), showOnReady: !hidden, title: 'MultiWell Settings' },
   });
   mainWindow.webContents.on('did-start-loading', () => { context = { selected: false, available: [] }; host.rebuildMenu(); });
   // The preload forwards only keys that survived the shared recorder's DOM handler.
@@ -152,7 +152,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     if (!next || typeof next.selected !== 'boolean' || !Array.isArray(next.available) || next.available.length > registry.defs.length || next.available.some(id => !registry.isCommandId(id)) || Object.keys(next).some(key => !['selected', 'available', 'disabled'].includes(key)) || (next.disabled !== undefined && (!next.disabled || typeof next.disabled !== 'object' || Array.isArray(next.disabled) || Object.keys(next.disabled).length > registry.defs.length || Object.entries(next.disabled).some(([id, reason]) => !registry.isCommandId(id) || typeof reason !== 'string' || reason.length > 200)))) throw new TypeError('Invalid command context.');
     context = next; host.rebuildMenu();
   });
-  handle('mediawell:test-inference', event => { if (!host.isSettingsWindowSender(event)) throw new Error('Open MediaWell Settings to test the worker.'); }, async (...args) => {
+  handle('mediawell:test-inference', event => { if (!host.isSettingsWindowSender(event)) throw new Error('Open MultiWell Settings to test the worker.'); }, async (...args) => {
     noArgs(args);
     if (runtime.state.status !== 'ready') return { ok: false, detail: 'Prepare the runtime before testing inference.' };
     try {

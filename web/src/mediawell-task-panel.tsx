@@ -179,7 +179,7 @@ export function SelectedTaskPanel({controller:c,onRegister,onResult}:{controller
       </div>)}
       <p>Linked accompanying text is not automatically embedded. OCR, document extraction and extracted-text search are unavailable here.</p>
       <button onClick={()=>void window.archiveDesktop?.openSettings?.('inference')}>Open inference settings</button>
-      <p>Results remain in the current MediaWell library under these canonical source identities. Model downloads require a separate explicit licence action in Models → Manage models on this Mac in the menu bar. No local hardware suitability test is claimed.</p>
+      <p>Results remain in the current MultiWell library under these canonical source identities. Model downloads require a separate explicit licence action in Models → Manage models on this Mac in the menu bar. No local hardware suitability test is claimed.</p>
       <button disabled={c.busy} onClick={()=>void c.action('status')}>Check captured task</button>
       {task.state==='reviewed'&&<button disabled={c.busy||c.uncertain||c.preparationUncertain||c.needsReview||!taskResourcesReady(task)||!!c.job&&!['active','cancelled','failed'].includes(c.job.state)} onClick={()=>void c.action('start')}>Start reviewed processing</button>}
       {task.state==='running'&&<button disabled={c.busy||c.uncertain||c.preparationUncertain||c.needsReview} onClick={()=>void c.action('pause')}>Pause processing</button>}

@@ -23,14 +23,17 @@ const svg = label => `<svg xmlns="http://www.w3.org/2000/svg" width="640" height
 
 // ---- Simulated engine ----
 const sim = { locations: new Map(), next: 1, scenario: 'small', listLog: [], closed: [], revoked: [], ignoreRendererClose: false, availCalls: 0 };
+// A `mix` folder (the Folder screen's checks) also holds recordings and text files; the others keep pictures and documents only.
+const MIX = { 9: ['document', 'pdf'], 5: ['video', 'mp4'], 7: ['audio', 'm4a'], 3: ['text', 'txt'] };
 const item = (location, n) => {
-  const kind = n % 10 === 9 ? 'document' : 'image';
-  return { locationId: location.id, itemId: hex(location.serial * 1e6 + n, 32), revision: hex(n + 1, 64), name: `synthetic-${String(n).padStart(5, '0')}.${kind === 'document' ? 'pdf' : 'png'}`, folder: '', kind,
-    availability: 'available', sizeBytes: 2000 + n, width: kind === 'image' ? 640 : null, height: kind === 'image' ? 440 : null, duration: null, catalogueId: null, previewState: kind === 'image' ? 'not-prepared' : 'unsupported' };
+  const [kind, extension] = (location.mix && MIX[n % 10]) || (n % 10 === 9 ? ['document', 'pdf'] : ['image', 'png']);
+  const duration = kind === 'video' ? 1112 : kind === 'audio' ? 729 : null;
+  return { locationId: location.id, itemId: hex(location.serial * 1e6 + n, 32), revision: hex(n + 1, 64), name: `synthetic-${String(n).padStart(5, '0')}.${extension}`, folder: '', kind,
+    availability: 'available', sizeBytes: 2000 + n, width: kind === 'image' ? 640 : null, height: kind === 'image' ? 440 : null, duration, catalogueId: null, previewState: kind === 'image' ? 'not-prepared' : 'unsupported' };
 };
-function make({ target = 12, interval = 20, name = 'Synthetic folder', previewRefuse = null } = {}) {
+function make({ target = 12, interval = 20, name = 'Synthetic folder', previewRefuse = null, mix = false, skipped = 0 } = {}) {
   const serial = sim.next++;
-  const location = { id: hex(serial, 32), serial, epoch: 'epoch-1', name, items: [], discovery: 'running', down: false, rootGone: false, previewRefuse, timer: null };
+  const location = { id: hex(serial, 32), serial, epoch: 'epoch-1', name, items: [], discovery: 'running', down: false, rootGone: false, previewRefuse, mix, skipped, timer: null };
   location.timer = setInterval(() => {
     for (let i = 0; i < 25 && location.items.length < target; i++) location.items.push(item(location, location.items.length));
     if (location.items.length >= target) { clearInterval(location.timer); location.discovery = 'complete'; }
@@ -39,7 +42,7 @@ function make({ target = 12, interval = 20, name = 'Synthetic folder', previewRe
   return location;
 }
 const stateOf = location => ({ locationId: location.id, engineEpoch: location.epoch, name: location.name, displayPath: '/synthetic/' + location.name, discovery: location.discovery,
-  inventoryComplete: location.discovery === 'complete', foundCount: location.items.length, foundBytes: location.items.reduce((sum, row) => sum + row.sizeBytes, 0), skipped: 0, limitReached: false });
+  inventoryComplete: location.discovery === 'complete', foundCount: location.items.length, foundBytes: location.items.reduce((sum, row) => sum + row.sizeBytes, 0), skipped: location.skipped || 0, limitReached: false });
 const cursorFor = (start, location) => hex(start, 8) + hex(location.serial, 32);
 let authority = null; // the real main-process authority, for the owner-binding section
 
@@ -53,6 +56,8 @@ async function route(req, res) {
     if (sim.scenario === 'native') {
       try { return send(200, await authority.openFolder()); } catch (error) { return send(409, { detail: error.message }); }
     }
+    const mixed = { 'mixed-slow': { target: 30, interval: 700, mix: true, name: 'Exhibition research' }, 'mixed-big': { target: 600, interval: 10, mix: true, name: 'Exhibition research' }, 'empty-skipped': { target: 0, interval: 20, mix: true, skipped: 14, name: 'Nothing usable' } }[sim.scenario];
+    if (mixed) return send(200, { opened: true, location: stateOf(make(mixed)) });
     const options = sim.scenario === 'refused-previews' ? { target: 12, previewRefuse: 'The source changed since it was listed. Open the folder again to refresh it.', name: 'Changed sources' } : { target: 12, name: 'Synthetic small' };
     return send(200, { opened: true, location: stateOf(make(options)) });
   }
@@ -111,7 +116,9 @@ app.whenReady().then(async () => {
   const shot = async name => { await delay(250); await fs.writeFile(path.join(shots, name + '.png'), (await window.webContents.capturePage()).toPNG()); };
   const text = () => js(`document.querySelector('.mw-browser')?.innerText ?? ''`);
   const tiles = () => js(`document.querySelectorAll('.mw-tile').length`);
-  const fresh = async (size = [1440, 900]) => { window.setContentSize(...size); sim.scenario = 'small'; sim.ignoreRendererClose = false; await window.loadURL(base); await waitFor(() => js(`document.querySelectorAll('.mw-tile').length===3`), 'imported library tiles'); };
+  const fresh = async (size = [1440, 900]) => { window.setContentSize(...size); sim.scenario = 'small'; sim.ignoreRendererClose = false; await window.loadURL(base); await waitFor(() => js(`document.querySelectorAll('.mw-tile').length===3 && !!document.querySelector('.mw-browser')`), 'imported library tiles on the earlier Browse page'); };
+  // #folder asks the fixture to stay on the opening window; the reload makes a same-address load a fresh page.
+  const folderWindow = async scenario => { window.setContentSize(1440, 900); sim.scenario = scenario; await window.loadURL(base + '#folder'); await js('location.reload()'); await waitFor(() => js(`!!document.querySelector('.fo')`), 'Folder screen'); };
   const openSmall = async scenario => { sim.scenario = scenario || 'small'; await click('.mw-open-folder'); await waitFor(() => js(`document.querySelectorAll('.mw-location').length===2`), 'folder location'); await waitFor(() => text().then(t => /\b12 items\b/.test(t)), '12 items'); };
   const contextKey = () => js(`(()=>{const t=document.querySelector('.mw-tile[aria-pressed="true"]')||document.querySelector('.mw-tile');t.focus();t.dispatchEvent(new KeyboardEvent('keydown',{code:'KeyK',key:'k',metaKey:true,bubbles:true,cancelable:true}));})()`);
   const dialogTitle = () => q('.modal .modal-heading', 'textContent');
@@ -340,6 +347,106 @@ app.whenReady().then(async () => {
       assert.deepEqual(late, { opened: false });
       assert.ok(sim.revoked.length >= 2, 'the late grant was revoked');
     } finally { authority = null; await fs.rm(folder, { recursive: true, force: true }); }
+  });
+
+  // ---- The Folder screen: the opening window, driven by the same browse controller ----
+  await section('FOLDER looking and done states, filter counts that match the found items, a picture opening while looking, and no old page names', async () => {
+    const command = id => js(`window.mediaWellRepairFixture.command(${JSON.stringify(id)})`);
+    // One read of everything the screen says about counts, so the checks cannot straddle an update.
+    const read = () => js(`(() => { const num = t => Number(String(t).replace(/,/g, '')); const title = document.querySelector('.aw-loc')?.textContent ?? '';
+      const filters = [...document.querySelectorAll('.fo-seg button')].map(b => ({ label: b.querySelector('span')?.textContent, count: b.querySelector('small') ? num(b.querySelector('small').textContent) : null, pressed: b.getAttribute('aria-pressed') }));
+      const total = (title.match(/, ([\\d,]+) items?/) || [])[1];
+      return { title, filters, total: total === undefined ? null : num(total), looking: /still looking/.test(title), found: !!document.querySelector('.fo-found'), stop: [...document.querySelectorAll('.aw-bar button')].some(b => b.textContent === 'Stop looking'), tiles: document.querySelectorAll('.mw-tile').length }; })()`);
+    const sum = r => r.filters.filter(f => f.count !== null).reduce((n, f) => n + f.count, 0);
+    const visibleText = () => js(`document.querySelector('.mw-app').innerText`);
+    // Nothing opened yet: the media already added show as one collection, and no old page is named.
+    await folderWindow('mixed-slow');
+    await waitFor(() => read().then(r => r.total === 3), 'kept media');
+    const opening = await visibleText();
+    assert.doesNotMatch(opening, /\b(Browse|Library|Research Desk|Media)\b/, 'no old page name on the opening window: ' + opening.slice(0, 300));
+    assert.equal(await js(`document.querySelector('.aw-back')`), null, 'the opening window has nowhere to go back to');
+    assert.equal(await js(`!!document.querySelector('.aw-find input[aria-label="Find in this folder"]') && !!document.querySelector('[aria-label="Command palette"]') && !!document.querySelector('[aria-label="Settings"]') && !!document.querySelector('.aw-cheat')`), true, 'Find, palette hint, Settings gear and shortcuts hint');
+    assert.equal(await js(`document.querySelector('.aw-cheat').textContent.includes('Keyboard shortcuts')`), true);
+    // Still looking: counts so far agree with each other at every poll, recordings show their length, only file names can be searched.
+    await command('browse-open');
+    await waitFor(() => read().then(r => r.looking && r.total > 0), 'looking state');
+    // A picture opens while the folder is still being read, and Back returns to the folder.
+    assert.equal((await read()).looking, true);
+    await waitFor(() => js(`[...document.querySelectorAll('.mw-tile')].some(e => e.querySelector(':scope > small').textContent.startsWith('Image'))`), 'a picture tile');
+    await js(`[...document.querySelectorAll('.mw-tile')].find(e => e.querySelector(':scope > small').textContent.startsWith('Image')).click()`);
+    await waitFor(() => js(`!!document.querySelector('.aw-back')`), 'picture opened while looking');
+    assert.equal(await js(`document.querySelector('.aw-back').textContent`), 'Back to Exhibition research');
+    await click('.aw-back');
+    await waitFor(() => js(`!!document.querySelector('.fo-seg')`), 'folder again');
+    let polls = 0, sawLooking = 0;
+    for (;;) {
+      const r = await read();
+      assert.equal(sum(r), r.total, `filter counts add up to the title count while looking: ${JSON.stringify(r)}`);
+      polls++;
+      if (r.looking) { sawLooking++; assert.equal(r.stop, true, 'Stop looking is offered while looking'); assert.equal(r.found, false); }
+      else break;
+      await delay(60);
+    }
+    assert.ok(sawLooking >= 1 && polls >= 2, 'the folder was seen while still being read');
+    assert.equal(await js(`document.querySelector('.fo-name').textContent`), 'Exhibition research');
+    const done = await read();
+    assert.equal(done.found, true, 'Everything found. appears when done');
+    assert.equal(done.stop, false);
+    assert.match(done.title, /Exhibition research, 27 items$/, 'the 3 text files of the 30 found are not counted as items: ' + done.title);
+    assert.deepEqual(done.filters.map(f => f.label), ['All', 'Pictures', 'Recordings', 'Documents']);
+    assert.equal(done.filters[0].count, null, 'All carries no count');
+    assert.match(await js(`document.querySelector('.aw-status-l').textContent`), /Only file names can be searched so far\./);
+    assert.equal(await js(`[...document.querySelectorAll('.mw-tile-length')].some(e => e.textContent === '18:32')`), true, 'a recording shows its length');
+    // The folder menu holds Settings today; Keep a copy arrives with its own screen.
+    await click('[aria-label="Folder menu"]');
+    assert.deepEqual(await js(`[...document.querySelectorAll('.fo-pop [role=menuitem]')].map(e => e.textContent)`), ['Settings']);
+    await click('[aria-label="Folder menu"]');
+    // Filters: each shows exactly the items its count promises, and text files stay out of All.
+    for (const [label, kinds] of [['Pictures', ['Image']], ['Recordings', ['Audio', 'Video']], ['Documents', ['Document']]]) {
+      await clickText('.fo-seg button', label);
+      const r = await read();
+      const expected = r.filters.find(f => f.label === label).count;
+      assert.equal(r.tiles, expected, `${label} shows ${expected} tiles`);
+      assert.equal(await js(`[...document.querySelectorAll('.mw-tile > small')].every(s => ${JSON.stringify(kinds)}.some(k => s.textContent.startsWith(k)))`), true, `${label} shows only its kinds`);
+    }
+    await clickText('.fo-seg button', 'All');
+    const all = await read();
+    assert.equal(all.tiles, all.total);
+    assert.equal(await js(`[...document.querySelectorAll('.mw-tile > small')].some(s => s.textContent.startsWith('Text file'))`), false, 'text files are not shown');
+    await shot('folder-done');
+    assert.doesNotMatch(await visibleText(), /\b(Browse|Library|Research Desk|Media)\b/, 'no old page name once a folder is open');
+  });
+
+  await section('FOLDER nothing usable: the empty state names the skipped files and offers another folder', async () => {
+    await folderWindow('empty-skipped');
+    await js(`window.mediaWellRepairFixture.command('browse-open')`);
+    await waitFor(() => js(`!!document.querySelector('.fo-empty')`), 'empty state');
+    const empty = await js(`document.querySelector('.fo-empty').innerText`);
+    assert.match(empty, /No pictures, recordings or documents here\./);
+    assert.match(empty, /14 other files were skipped\./);
+    assert.equal(await js(`document.querySelector('.fo-empty button')?.textContent`), 'Choose another folder');
+    assert.match(await js(`document.querySelector('.aw-loc').textContent`), /Nothing usable, 0 items/);
+    assert.equal(await js(`document.querySelector('.aw-find input').disabled`), true);
+    await shot('folder-empty');
+  });
+
+  await section('FOLDER Back returns to the same scroll position', async () => {
+    await folderWindow('mixed-big');
+    await js(`window.mediaWellRepairFixture.command('browse-open')`);
+    await waitFor(() => js(`document.querySelector('.fo-found') !== null`), 'everything found', 15000);
+    await js(`document.querySelector('.mw-gallery-scroll').scrollTop = 1800`);
+    await delay(300);
+    const before = await js(`document.querySelector('.mw-gallery-scroll').scrollTop`);
+    assert.ok(before > 1000, 'the grid scrolled: ' + before);
+    const first = await js(`(() => { const t = [...document.querySelectorAll('.mw-tile')].find(e => e.querySelector(':scope > small').textContent.startsWith('Image') && e.getBoundingClientRect().top > 200); t.click(); return t.title; })()`);
+    await waitFor(() => js(`!!document.querySelector('.aw-back')`), 'picture view');
+    assert.match(await js(`document.querySelector('.aw-back').textContent`), /^Back to Exhibition research$/);
+    assert.equal(await js(`document.querySelector('.mw-gallery-scroll')`), null, 'the grid is replaced by the picture');
+    await click('.aw-back');
+    await waitFor(() => js(`!!document.querySelector('.mw-gallery-scroll')`), 'grid again');
+    await delay(300);
+    const after = await js(`document.querySelector('.mw-gallery-scroll').scrollTop`);
+    assert.ok(Math.abs(after - before) <= 2, `Back restores the scroll position: ${before} -> ${after} (opened ${first})`);
   });
 
   const failed = results.filter(r => !r.ok);

@@ -65,17 +65,17 @@ class BrowseError(Exception):
         self.status, self.detail = status, detail
 
 
-UNKNOWN = (404, 'This folder or item is not open in MediaWell. Open the folder again.')
+UNKNOWN = (404, 'This folder or item is not open in MultiWell. Open the folder again.')
 REFUSALS = {
     'missing': (404, 'The source is no longer available. Check the folder, then open it again.'),
     'changed': (409, 'The source changed since it was listed. Open the folder again to refresh it.'),
     'unreadable': (409, 'The source cannot be read safely. Links and special files are not opened.'),
     'unavailable': (409, 'The folder is unavailable or was replaced. Open it again.'),
-    'too-large': (413, 'The source exceeds the size MediaWell reads for this view.'),
+    'too-large': (413, 'The source exceeds the size MultiWell reads for this view.'),
     'unsupported': (415, 'This file kind is not supported for this view.'),
-    'not-media': (415, 'This file is not a supported picture, sound or video, so MediaWell does not read it.'),
-    'wrong-kind': (415, 'This file holds a different kind of media than its name says, so MediaWell does not read it.'),
-    'unconfirmed': (415, 'MediaWell could not confirm whether this file holds sound or video, so it does not read it.'),
+    'not-media': (415, 'This file is not a supported picture, sound or video, so MultiWell does not read it.'),
+    'wrong-kind': (415, 'This file holds a different kind of media than its name says, so MultiWell does not read it.'),
+    'unconfirmed': (415, 'MultiWell could not confirm whether this file holds sound or video, so it does not read it.'),
     'cancelled': (409, 'The operation was cancelled.'),
 }
 
@@ -155,7 +155,7 @@ class LocationRegistry:
                 raise BrowseError(409, 'The teaching example opens only its own example folder. Remove the example to browse your media.')
         with self._lock:
             if self._closed:
-                raise BrowseError(503, 'MediaWell is closing.')
+                raise BrowseError(503, 'MultiWell is closing.')
             if len(self._locations) >= self._max_locations:
                 raise BrowseError(409, 'Close a browsed folder before opening another.')
         try:
@@ -166,7 +166,7 @@ class LocationRegistry:
         with self._lock:
             if self._closed or len(self._locations) >= self._max_locations:
                 root.close()
-                raise BrowseError(503 if self._closed else 409, 'MediaWell is closing.' if self._closed else 'Close a browsed folder before opening another.')
+                raise BrowseError(503 if self._closed else 409, 'MultiWell is closing.' if self._closed else 'Close a browsed folder before opening another.')
             self._locations[location.id] = location
             with location.lock:
                 cancel = self._running(location)
@@ -321,7 +321,7 @@ class LocationRegistry:
         location = self._location(location_id)
         with self._lock:
             if self._closed:
-                raise BrowseError(503, 'MediaWell is closing.')
+                raise BrowseError(503, 'MultiWell is closing.')
         self._continue(location)
         return self.state(location_id)
 

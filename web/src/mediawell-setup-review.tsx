@@ -31,7 +31,7 @@ function Figures({ plan }: { plan: PlanView }) {
       <div><dt>Most extra space needed at one time</dt><dd>{peak.text}</dd></div>
       <div><dt>Where it goes</dt><dd>{plan.destination.label} <small>{plan.destination.writable ? 'writable' : 'not writable'}</small></dd></div>
       <div><dt>This Mac’s memory</dt><dd>{memory.physicalBytes === null ? 'Not reported' : `${formatBytes(memory.physicalBytes)} in total`}{memory.pressure && <small> · memory pressure {memory.pressure}</small>}
-        <small className="mw-setup-block">{memory.qualification === 'no-local-inference-selected' ? 'No local task is selected, so this plan does not depend on memory.' : 'Total memory is not a test. MediaWell has not qualified how much memory these tasks need.'}</small></dd></div>
+        <small className="mw-setup-block">{memory.qualification === 'no-local-inference-selected' ? 'No local task is selected, so this plan does not depend on memory.' : 'Total memory is not a test. MultiWell has not qualified how much memory these tasks need.'}</small></dd></div>
     </dl>
     <details className="mw-setup-details">
       <summary>How these figures are counted</summary>
@@ -81,10 +81,10 @@ export function SetupReview({ setup, openSettings }: { setup: RuntimeSetup; open
   const allElsewhere = ROLES.filter(role => plan.roles[role]).every(role => plan.roles[role].provider !== 'local');
   return <section className="mw-setup-review" aria-labelledby="mw-setup-review-title">
     <h3 id="mw-setup-review-title">Review before preparing</h3>
-    <p className="muted small">Nothing has been downloaded. This is what MediaWell found on this Mac just now.</p>
+    <p className="muted small">Nothing has been downloaded. This is what MultiWell found on this Mac just now.</p>
     <RoleRows plan={plan} />
     {kind === 'covered' && <p className="mw-setup-result" role="status"><Check size={15} />The running engine already includes these packages. There is nothing to prepare.</p>}
-    {kind === 'nothing' && <p className="mw-setup-result" role="status"><Check size={15} />{allElsewhere ? 'These tasks run on the destinations you chose in Settings, so no local packages are added. ' : ''}They need nothing beyond the basic engine included with MediaWell. There is nothing to prepare.</p>}
+    {kind === 'nothing' && <p className="mw-setup-result" role="status"><Check size={15} />{allElsewhere ? 'These tasks run on the destinations you chose in Settings, so no local packages are added. ' : ''}They need nothing beyond the basic engine included with MultiWell. There is nothing to prepare.</p>}
     {kind !== 'covered' && kind !== 'nothing' && <Figures plan={plan} />}
     <Models plan={plan} />
     {blockers.length > 0 && <section className="mw-setup-blocked" role="alert" aria-label="Why this cannot start">
@@ -92,7 +92,7 @@ export function SetupReview({ setup, openSettings }: { setup: RuntimeSetup; open
       {blockers.map(item => { const copy = blockCopy(item.code, item.detail); return <div key={item.code}>
         <strong>{copy.title}</strong>{item.roles.length > 0 && <small> · {roleList(item.roles)}</small>}
         <p>{copy.body}</p>
-        {copy.server && <p className="small">MediaWell never sends your media anywhere by itself. If you want a task handled elsewhere, choose a server for it in Settings and give consent there.</p>}
+        {copy.server && <p className="small">MultiWell never sends your media anywhere by itself. If you want a task handled elsewhere, choose a server for it in Settings and give consent there.</p>}
       </div>; })}
       <div className="mw-setup-actions"><button onClick={() => openSettings('inference')}><Server size={14} />Open inference Settings</button></div>
     </section>}

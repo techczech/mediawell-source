@@ -133,7 +133,7 @@ function planMediaWellRuntime(input) {
     if (!supported)
         reason('unsupported-client', 'Requires darwin arm64, the pinned Python ABI and target macOS floor. A remote destination does not add client support.', 'blocking');
     if (disk.writable !== true || typeof disk.destinationRootId !== 'string' || !disk.destinationRootId)
-        reason('destination-not-writable', 'An explicit writable MediaWell destination must be checked.', 'blocking');
+        reason('destination-not-writable', 'An explicit writable MultiWell destination must be checked.', 'blocking');
     if (inventory.catalogId !== catalog.id)
         reason('inventory-stale', 'Inventory belongs to a different artifact catalogue. Rescan before preparation.', 'blocking');
     for (const role of roles) {

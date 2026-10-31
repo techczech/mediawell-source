@@ -1,0 +1,34 @@
+/* The Folder screen. Geometry follows the locked mockup; colours come from the theme variables. */
+.fo{flex:1;min-height:0;display:flex;flex-direction:column}
+.fo-name{font-size:15px;font-weight:650;letter-spacing:0;overflow:hidden;text-overflow:ellipsis;color:var(--text)}
+.fo-count{color:var(--muted);font-weight:400;margin-right:4px}
+.fo-menuwrap{position:relative;display:inline-flex}
+.mw-app .fo-menubtn{width:24px;height:24px;padding:0;justify-content:center;border:0;border-radius:6px;background:transparent}
+.mw-app .fo-menubtn:hover,.mw-app .fo-menubtn[aria-expanded=true]{background:var(--selected)}
+.fo-pop{position:absolute;top:30px;left:0;z-index:9;min-width:220px;background:var(--surface);border:1px solid var(--line);border-radius:8px;box-shadow:var(--shadow);padding:5px}
+.mw-app .fo-pop button{display:flex;width:100%;height:30px;padding:0 10px;gap:9px;border:0;border-radius:5px;font-size:13px;background:transparent}
+.mw-app .fo-pop button:hover{background:var(--green);color:var(--surface)}
+.mw-app .fo-btn{height:24px;padding:0 9px;font-size:12.5px;border-radius:6px}
+.fo-found{display:inline-flex;align-items:center;gap:6px;color:var(--green);font-weight:600;font-size:13px;white-space:nowrap}
+.fo-bar{display:flex;align-items:center;gap:10px;height:46px;padding:0 14px;background:var(--soft);border-bottom:1px solid var(--line);flex:none}
+.fo-dim{opacity:.5;pointer-events:none}
+.fo-seg{display:inline-flex;border:1px solid var(--line);border-radius:7px;background:var(--surface);overflow:hidden}
+.mw-app .fo-seg button{display:inline-flex;align-items:center;gap:6px;height:28px;padding:0 14px;font-size:13px;font-weight:500;border:0;border-right:1px solid var(--line);border-radius:0;background:transparent}
+.mw-app .fo-seg button:last-child{border-right:0}
+.mw-app .fo-seg button[aria-pressed=true]{background:var(--green);color:var(--surface);font-weight:600}
+.mw-app .fo-seg button:hover:not([aria-pressed=true]):not(:disabled){background:var(--selected)}
+.fo-seg small{font-size:12px;opacity:.78;font-variant-numeric:tabular-nums}
+.fo-stat{display:inline-flex;align-items:center;gap:8px}
+.fo-note{white-space:nowrap}
+.fo .mw-banner{margin:8px 14px 0}
+.fo .mw-collection-stage{position:relative}
+.fo .mw-gallery-scroll{padding:14px}
+.fo .mw-tile-art{position:relative}
+.fo .mw-tile-length{position:absolute;right:5px;bottom:5px;background:#0f1418cc;color:#fff;font-size:11px;font-weight:500;padding:1px 6px;border-radius:4px;font-variant-numeric:tabular-nums}
+.fo-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;background:var(--stage)}
+.fo-empty b{font-size:18px;font-weight:650;margin-top:6px}
+.fo-mut{color:var(--muted)}
+.fo-big{width:72px;height:72px;border-radius:50%;background:var(--surface);border:1px solid var(--line);display:grid;place-items:center;color:var(--muted)}
+.mw-app .fo-primary{height:36px;padding:0 18px;font-size:14px;font-weight:600;border-radius:7px;background:var(--green);border-color:var(--green);color:var(--surface);margin-top:10px}
+.mw-app .fo-primary:hover{filter:brightness(.92);background:var(--green)}
+.fo-loading{position:absolute;top:12px;right:16px;color:var(--muted)}

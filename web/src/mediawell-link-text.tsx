@@ -56,8 +56,8 @@ export function LinkTextDialog({ target, collections, onClose, onLinked }: {
         <p>Link <strong>{chosen.item.name}</strong> <small>({chosen.collection.title}{chosen.item.folder ? ` / ${chosen.item.folder}` : ''})</small> to <strong>{target.name}</strong>?</p>
         <ul className="mw-link-terms">
           <li>The text is shown beside this source as associated source text, as plain text.</li>
-          <li>The link lasts until you close either folder or quit MediaWell. It is not remembered.</li>
-          <li>No file is changed, copied or processed. If the text file changes, MediaWell stops showing it.</li>
+          <li>The link lasts until you close either folder or quit MultiWell. It is not remembered.</li>
+          <li>No file is changed, copied or processed. If the text file changes, MultiWell stops showing it.</li>
         </ul>
         {error && <p className="mw-inspector-refusal" role="alert">{error}</p>}
         <div className="mw-link-actions">

@@ -60,7 +60,7 @@ async function writeResearchExport(filename, resultId, data) {
 }
 async function researchMarkdown(runtime,resultId) {
   if(!identifier(resultId))throw new Error('Choose a saved research result.');
-  if(runtime.state.status!=='ready')throw new Error('Start MediaWell before saving research.');
+  if(runtime.state.status!=='ready')throw new Error('Start MultiWell before saving research.');
   return boundedJson(await runtime.request('/api/research/results/'+resultId+'/markdown'));
 }
 async function saveResearch({runtime,dialog,window,resultId}) {

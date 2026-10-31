@@ -62,7 +62,7 @@ export class RuntimeSetupRefused extends Error {
   constructor(code, message, detail = {}) { super(message); this.name = 'RuntimeSetupRefused'; this.code = code; this.detail = detail; }
 }
 export const SETUP_MESSAGES = {
-  busy: 'MediaWell is switching its library or runtime. Try again when it finishes.',
+  busy: 'MultiWell is switching its library or runtime. Try again when it finishes.',
   job: 'A runtime preparation is already running. Pause or cancel it first.',
   planUnknown: 'This plan is no longer available. Check again to review a current plan.',
   planChanged: 'Something changed since this plan was reviewed. Review the new plan before continuing.',
@@ -70,16 +70,16 @@ export const SETUP_MESSAGES = {
   nothing: 'The selected roles need nothing beyond the basic engine that is already included.',
   covered: 'The running engine already includes these packages.',
   lifecycle: 'Another runtime setup step is still finishing. Try again when it finishes.',
-  closed: 'MediaWell is closing, so this runtime setup step was not started. Open MediaWell again to continue.',
+  closed: 'MultiWell is closing, so this runtime setup step was not started. Open MultiWell again to continue.',
   acknowledge: 'Confirm each listed uncertainty before preparation starts.',
   jobUnknown: 'There is no such runtime preparation.',
   notResumable: 'This preparation cannot be resumed. Cancel it and check again.',
   requirementsChanged: 'The pinned requirements changed since this preparation started. Cancel it and check again.',
   notVerified: 'Only a fully prepared and verified runtime can be activated.',
   changed: 'The prepared runtime changed or could not be verified, so it was not used. It was kept.',
-  engineStop: 'MediaWell could not confirm that its archive engine stopped, so nothing was switched or removed. Quit MediaWell; if this happens again, restart this Mac.',
+  engineStop: 'MultiWell could not confirm that its archive engine stopped, so nothing was switched or removed. Quit MultiWell; if this happens again, restart this Mac.',
   referenced: 'This runtime is the active or previous one and is kept.',
-  unavailable: 'Runtime preparation is unavailable in this copy of MediaWell.',
+  unavailable: 'Runtime preparation is unavailable in this copy of MultiWell.',
 };
 const refuse = (code, detail) => { throw new RuntimeSetupRefused(code, SETUP_MESSAGES[code] || code, detail); };
 const fromTeaching = message => message === TEACHING.busy ? SETUP_MESSAGES.busy : message;
@@ -271,7 +271,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
       },
       models: Object.fromEntries(Object.entries(plan.modelInventory).map(([role, inventory]) => [role, { ...catalog.models[role], state: inventory.state, preparation: 'Downloaded separately after accepting its licence in Models.' }])),
       totals: { networkBytes: plan.networkBytes, additionalInstalledBytes: plan.additionalInstalledBytes, peakAdditionalBytes: plan.peakAdditionalBytes },
-      destination: { label: 'MediaWell application support', writable: plan.reasons.every(r => r.code !== 'destination-not-writable') },
+      destination: { label: 'MultiWell application support', writable: plan.reasons.every(r => r.code !== 'destination-not-writable') },
       memory: plan.memory,
       reasons: plan.reasons.map(r => ({ code: r.code, severity: r.severity, detail: r.detail, ...(r.role ? { role: r.role } : {}) })),
       acknowledge: uncertainties,
@@ -328,7 +328,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     await preparation.save(record);
     // Shutdown began while the stage was being created: kept and resumable, never started.
     if (closed) {
-      record.state = 'paused'; record.reason = 'MediaWell closed before this preparation started.';
+      record.state = 'paused'; record.reason = 'MultiWell closed before this preparation started.';
       await preparation.save(record).catch(() => {});
       refuse('closed');
     }
@@ -407,7 +407,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     if (['verified', 'active'].includes(record.state)) {
       const receipt = JSON.parse(await readBounded(path.join(preparation.folder(id), 'environment.json'), 64 * 1024 * 1024).catch(() => 'null'));
       if (!validReceipt(receipt, id) || await verifyTree(path.join(preparation.folder(id), 'environment'), receipt.files)) {
-        record.state = 'retained'; record.reason = 'MediaWell kept a prepared runtime that changed.';
+        record.state = 'retained'; record.reason = 'MultiWell kept a prepared runtime that changed.';
         await preparation.save(record);
         return { removed: false, retained: ['environment'] };
       }

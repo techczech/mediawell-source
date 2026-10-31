@@ -31,7 +31,7 @@ function validateSender(event, contents, bootstrap, origin) {
   if (!contents || event.sender !== contents || !event.senderFrame ||
       event.senderFrame !== contents.mainFrame ||
       !trustedDocument(event.senderFrame.url, bootstrap, origin)) {
-    throw new Error('This action is available only in MediaWell.');
+    throw new Error('This action is available only in MultiWell.');
   }
 }
 

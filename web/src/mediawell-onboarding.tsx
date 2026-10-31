@@ -148,7 +148,7 @@ export function TeachingPage({ app,teaching }: {
       <button onClick={() => void teaching.change({ action: 'hide' })}>Hide title-bar button</button>
     </div>
     <h1>
-      <BookOpen size={25} />Get started with MediaWell</h1>
+      <BookOpen size={25} />Get started with MultiWell</h1>
     <p>Work through these six tasks with your own media or explicitly open the synthetic teaching example.</p>
     <section className="mw-example">
       <h2>Synthetic teaching example</h2>
@@ -159,8 +159,8 @@ export function TeachingPage({ app,teaching }: {
         {teaching.state.example==='open'? 'Remove example':'Open example'}
       </button>
       {!teaching.available&&!teaching.nativeFailed&&<p>The example is unavailable in this preview. Button visibility and task progress are kept for this session.</p>}
-      {teaching.nativeFailed&&<p role="status">The example is unavailable because MediaWell could not open its Get started records. Hiding the button here lasts for this session; turn it off in Settings to keep it hidden. Restart MediaWell to try the records again.</p>}
-      {teaching.available&&<p>Opening it switches MediaWell to the example's own catalogue; your library is untouched. Remove example deletes only the example's files and returns to your library.</p>}
+      {teaching.nativeFailed&&<p role="status">The example is unavailable because MultiWell could not open its Get started records. Hiding the button here lasts for this session; turn it off in Settings to keep it hidden. Restart MultiWell to try the records again.</p>}
+      {teaching.available&&<p>Opening it switches MultiWell to the example's own catalogue; your library is untouched. Remove example deletes only the example's files and returns to your library.</p>}
       {teaching.state.notice&&<p role="status">
         {teaching.state.notice}
       </p>}
@@ -199,7 +199,7 @@ export function TeachingPage({ app,teaching }: {
     </div>
     <section id="mw-how">
       <h2>How this app works</h2>
-      <p>MediaWell keeps originals separate from transcripts, sampled frames, the search index and generated research. An image has dimensions and no playback time. Video search uses speech and sampled frames; it does not analyse every moment of motion.</p>
+      <p>MultiWell keeps originals separate from transcripts, sampled frames, the search index and generated research. An image has dimensions and no playback time. Video search uses speech and sampled frames; it does not analyse every moment of motion.</p>
       <p>Search covers eligible indexed sources in the declared scope. Pending, failed, missing and unsupported sources are reported. Ranked retrieval is incomplete. Whole-source and selected-source summaries read the declared eligible evidence rather than only the highest ranked hits.</p>
       <p>Generated claims remain provisional. Each saved operation keeps its question, source snapshot, citations, model destination and omissions. Source changes can invalidate evidence or prevent resuming. Original source files remain the evidence.</p>
       <p>Transcription, embeddings and generation can use different destinations. Settings records the saved routes and explicit transfer consent. There is no automatic fallback. Models and connections must be prepared before processing.</p>

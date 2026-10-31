@@ -1,6 +1,6 @@
 {
   "name": "mediawell-desktop",
-  "productName": "MediaWell",
+  "productName": "MultiWell",
   "version": "0.3.0-alpha.3",
   "private": true,
   "description": "Local research across audio, video and images with a managed local runtime",

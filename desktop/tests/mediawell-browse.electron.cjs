@@ -280,6 +280,7 @@ app.whenReady().then(async () => {
   // 11. First-run surface (empty library, no folder) and a narrower laptop window.
   await window.loadURL(`http://127.0.0.1:${server.address().port}/#empty`);
   await js('location.reload()');
+  await waitFor(() => js(`!!document.querySelector('.mw-browser')`), 'earlier Browse page'); // the Folder screen shares this empty state; wait for the page under test
   await waitFor(() => js(`document.querySelector('.mw-browse-empty h2')?.textContent==='Open a folder to begin'`), 'no-folder state');
   assert.equal(await js(`document.querySelector('.mw-collection-tools')`), null);
   assert.equal(await js(`!!document.querySelector('.mw-open-folder') && !document.querySelector('.mw-open-folder').disabled`), true);

@@ -3,7 +3,7 @@ import { RegistrationPanel } from './mediawell-registration';
 import { useEffect, useMemo } from 'react';
 import { Folder, FolderOpen, Grid2x2, Library, ListChecks, LoaderCircle, PanelBottom, PanelRight, Search, Square, Unplug, X } from 'lucide-react';
 import type { BrowseController } from './mediawell-browse-controller';
-import { CATALOGUE_KEY, bytesLabel, countLabel, type BrowseSort, type Collection } from './mediawell-browse-state';
+import { CATALOGUE_KEY, bytesLabel, countLabel, type BrowseSort, type Collection, type ViewState } from './mediawell-browse-state';
 import { PreviewQueue } from './mediawell-browse-previews';
 import { SourceGrid, type CardClick } from './mediawell-source-grid';
 import { SourceInspector } from './mediawell-source-inspector';
@@ -17,17 +17,19 @@ const COPY = {
   empty: ['This folder is empty', 'Open another location to browse media.'],
   'no-matches': ['No matching filenames', 'Try a shorter filename or clear the filter.'],
   stopped: ['Discovery stopped', 'Nothing was found before it stopped. Resume looking, or open another folder.'],
-  failed: ['This folder could not be listed', 'MediaWell could not finish reading it. Try again, or open it again.'],
-  disconnected: ['This folder is disconnected', 'MediaWell no longer has access to it. Open the folder again to reconnect.'],
-  unavailable: ['This folder is unavailable', 'MediaWell cannot find the folder it was given. It may have been moved, renamed or replaced, or its drive may not be connected. Put it back, or open the folder again.'],
+  failed: ['This folder could not be listed', 'MultiWell could not finish reading it. Try again, or open it again.'],
+  disconnected: ['This folder is disconnected', 'MultiWell no longer has access to it. Open the folder again to reconnect.'],
+  unavailable: ['This folder is unavailable', 'MultiWell cannot find the folder it was given. It may have been moved, renamed or replaced, or its drive may not be connected. Put it back, or open the folder again.'],
 } as const;
 
-function Banner({ collection, browse }: { collection: Collection; browse: BrowseController }) {
+/** `compact` leaves out the running and stopping lines: the Folder screen says those in its header. */
+export function Banner({ collection, browse, compact = false }: { collection: Collection; browse: BrowseController; compact?: boolean }) {
   if (collection.source !== 'folder') return null;
   const found = `${collection.items.length.toLocaleString('en-GB')} items found`;
   if (collection.disconnected) return <div className="mw-banner warning" role="status"><Unplug size={15} /><span>Folder disconnected. {found} so far stay listed; previews not already loaded are unavailable.</span><button type="button" onClick={() => void browse.openFolder()}>Open folder again…</button></div>;
   if (collection.root === 'unavailable') return <div className="mw-banner warning" role="status"><Unplug size={15} /><span>Folder unavailable. It was moved, renamed or replaced, or its drive is not connected. {found} stay listed; originals cannot be previewed until it is back. Put it back, or open the folder again.</span><button type="button" onClick={() => void browse.openFolder()}>Open folder again…</button></div>;
   if (collection.failure || collection.discovery === 'failed') return <div className="mw-banner warning" role="alert"><Unplug size={15} /><span>{collection.failure ?? 'Discovery failed.'} {found} before this stopped. The list is incomplete.</span><button type="button" onClick={browse.retry}>Try again</button></div>;
+  if (compact && (collection.discovery === 'running' || collection.discovery === 'stopping')) return null;
   if (collection.discovery === 'running') return <div className="mw-banner" role="status"><LoaderCircle size={15} className="mw-spin" /><span>{found} so far. More previews are appearing.</span><button type="button" onClick={() => void browse.stop()}>Stop looking</button></div>;
   if (collection.discovery === 'stopping') return <div className="mw-banner" role="status"><LoaderCircle size={15} className="mw-spin" /><span>Stopping. {found} so far; waiting for the folder to answer.</span><button type="button" disabled>Stopping…</button></div>;
   if (collection.discovery === 'stopped' && !collection.inventoryComplete)
@@ -36,8 +38,8 @@ function Banner({ collection, browse }: { collection: Collection; browse: Browse
   return null;
 }
 
-function Empty({ browse }: { browse: BrowseController }) {
-  const view = browse.view;
+/** `view` lets a screen name the state it is in when it filters rows itself. */
+export function Empty({ browse, view = browse.view }: { browse: BrowseController; view?: ViewState }) {
   const [title, copy] = browse.active?.source === 'catalogue' && view === 'empty'
     ? COPY['no-folder']
     : COPY[view === 'populated' ? 'no-folder' : view];
@@ -51,7 +53,7 @@ function Empty({ browse }: { browse: BrowseController }) {
       : view === 'unavailable' || view === 'disconnected' ? <button type="button" onClick={() => void browse.openFolder()} disabled={browse.opening}>Open folder again…</button>
       : view === 'searching' ? <button type="button" onClick={() => void browse.stop()}>Stop looking</button>
       : browse.canOpen ? <button type="button" onClick={() => void browse.openFolder()} disabled={browse.opening}>Open folder…</button>
-      : <p>Opening a folder needs the MediaWell desktop app.</p>}
+      : <p>Opening a folder needs the MultiWell desktop app.</p>}
   </div>;
 }
 
@@ -71,7 +73,7 @@ export function MediaBrowser({ browse, onOpenSource, onManageLibrary }: { browse
   const hiddenLabel = browse.hidden ? ` · ${selection.length === 1 ? 'outside filter' : `${browse.hidden.toLocaleString('en-GB')} outside filter`}` : '';
   return <div className="mw-browser">
     <aside className="mw-locations" aria-label="Locations">
-      <button type="button" className="mw-open-folder" onClick={() => void browse.openFolder()} disabled={!browse.canOpen || browse.opening} title={browse.canOpen ? undefined : 'Opening a folder needs the MediaWell desktop app.'}>
+      <button type="button" className="mw-open-folder" onClick={() => void browse.openFolder()} disabled={!browse.canOpen || browse.opening} title={browse.canOpen ? undefined : 'Opening a folder needs the MultiWell desktop app.'}>
         <FolderOpen size={15} />Open folder…
       </button>
       <button type="button" disabled={workspaces.busy || !active?.locationId} onClick={() => void workspaces.remember()}>Remember workspace</button>
@@ -104,7 +106,7 @@ export function MediaBrowser({ browse, onOpenSource, onManageLibrary }: { browse
       <button type="button" disabled={browse.registration.busy || !selection.length} onClick={() => void browse.registration.start(selection)}>Add selected to library…</button>
       {browse.registration.review && !browse.registration.shown && <button onClick={browse.registration.reopen}>Show registration outcome</button>}
       <div className="mw-collection-header">
-        <div><p className="mw-breadcrumb">Locations{active ? ` / ${active.title}` : ''}</p><h1>{active?.title ?? 'MediaWell'}</h1></div>
+        <div><p className="mw-breadcrumb">Locations{active ? ` / ${active.title}` : ''}</p><h1>{active?.title ?? 'MultiWell'}</h1></div>
         {active && active.items.length > 0 && <div className="mw-view-switch" role="group" aria-label="Collection view">
           <button type="button" aria-pressed={!picture} onClick={() => browse.setMode('gallery')}><Grid2x2 size={15} />Gallery</button>
           <button type="button" aria-pressed={picture} disabled={!selected} title={selected ? undefined : 'Select a source to see it as a picture.'} onClick={() => browse.setMode('picture-strip')}><PanelBottom size={15} />Picture and strip</button>

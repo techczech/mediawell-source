@@ -9,8 +9,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const SUPPORT_REFUSED = {
-  message: 'MediaWell cannot use its application support folder.',
-  detail: 'The MediaWell item in your Library’s Application Support folder, or the browser folder inside it, is not a private folder owned by you. MediaWell has not changed it or your Archive Search files. Move it aside, or make it a folder only you can change, then open MediaWell again.',
+  message: 'MultiWell cannot use its application support folder.',
+  detail: 'The MediaWell folder in your Library’s Application Support folder, or the browser folder inside it, is not a private folder owned by you. MultiWell has not changed it or your Archive Search files. Move it aside, or make it a folder only you can change, then open MultiWell again.',
 };
 
 function privateDirectory(stat, uid) {

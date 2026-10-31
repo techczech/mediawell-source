@@ -223,12 +223,12 @@ class RuntimePreparation extends EventEmitter {
       names.add(normalise(a.name));
     }
     await fs.mkdir(this.environments.stages, { recursive: true, mode: 0o700 });
-    if (!await ownedChain(this.support, ['runtime', 'environments'], this.uid)) throw new PreparationFailed('destination-not-private', 'The MediaWell runtime folder is not a private folder.');
+    if (!await ownedChain(this.support, ['runtime', 'environments'], this.uid)) throw new PreparationFailed('destination-not-private', 'The MultiWell runtime folder is not a private folder.');
     // The helper creates the stage, its owner record and wheels folder through the checked
     // environments folder and reports their identities; from now on they bind every write.
     const id = randomBytes(16).toString('hex');
     const made = await this.ownedTool({ id, layout: { stage: null } }, { op: 'create-stage', owned: JSON.stringify({ format: OWNED_FORMAT, id, createdAt: new Date().toISOString() }) + '\n' });
-    if (!made.ok || !isIdent(made.stage) || !isIdent(made.wheels)) throw new PreparationFailed('destination-not-private', 'The MediaWell runtime folder is not a private folder.');
+    if (!made.ok || !isIdent(made.stage) || !isIdent(made.wheels)) throw new PreparationFailed('destination-not-private', 'The MultiWell runtime folder is not a private folder.');
     const layout = { stage: made.stage, wheels: made.wheels };
     const identity = environmentIdentity({ target, python, artifacts });
     const record = { format: STAGE_FORMAT, id, planId, identity, target, python, engineContract: ENGINE_CONTRACT, groups: [...new Set(groups)].sort(), acknowledged: [...acknowledged].sort(),
@@ -239,10 +239,10 @@ class RuntimePreparation extends EventEmitter {
   }
 
   async load(id) {
-    if (!STAGE_ID.test(id) || !await ownedChain(this.support, ['runtime', 'environments', id], this.uid)) throw new PreparationFailed('not-owned', 'This preparation is not a private MediaWell folder.');
+    if (!STAGE_ID.test(id) || !await ownedChain(this.support, ['runtime', 'environments', id], this.uid)) throw new PreparationFailed('not-owned', 'This preparation is not a private MultiWell folder.');
     const owned = JSON.parse(await readBounded(path.join(this.folder(id), 'owned.json'), 4096));
     const record = JSON.parse(await readBounded(path.join(this.folder(id), 'progress.json'), 4 * 1024 * 1024));
-    if (owned?.format !== OWNED_FORMAT || owned.id !== id || record?.format !== STAGE_FORMAT || record.id !== id) throw new PreparationFailed('not-owned', 'This preparation record is not one MediaWell created.');
+    if (owned?.format !== OWNED_FORMAT || owned.id !== id || record?.format !== STAGE_FORMAT || record.id !== id) throw new PreparationFailed('not-owned', 'This preparation record is not one MultiWell created.');
     if (!validStage(record, id)) throw new PreparationFailed('damaged', 'This preparation record is damaged. It was kept and not used.');
     return record;
   }
@@ -282,7 +282,7 @@ class RuntimePreparation extends EventEmitter {
     for (const record of await this.list()) {
       if (record.format !== STAGE_FORMAT || this.running.has(record.id)) continue;
       if (ACTIVE.includes(record.state) || record.state === 'queued' && record.phase !== 'queued') {
-        record.state = 'interrupted'; record.reason = 'MediaWell stopped while this preparation was running.';
+        record.state = 'interrupted'; record.reason = 'MultiWell stopped while this preparation was running.';
         await this.save(record).catch(() => {});
       }
     }
@@ -373,7 +373,7 @@ class RuntimePreparation extends EventEmitter {
       // A partial download is never installed (not a .whl name); recorded ones are removed below.
       if (TEMPORARY.test(name)) continue;
       const artifact = record.artifacts.find(a => a.filename === name);
-      if (!artifact) throw new PreparationFailed('unexpected-file', 'The preparation folder contains a file MediaWell did not download. It was kept.');
+      if (!artifact) throw new PreparationFailed('unexpected-file', 'The preparation folder contains a file MultiWell did not download. It was kept.');
       const actual = await hashFile(path.join(wheels, name)).catch(() => null);
       if (!actual || actual.nlink !== 1 || actual.bytes !== artifact.downloadBytes || actual.sha256 !== artifact.sha256) {
         delete record.verified[artifact.sha256];
@@ -690,7 +690,7 @@ class RuntimePreparation extends EventEmitter {
       return { removed: true, retained: [] };
     }
     const kept = outcome.remaining.filter(name => !['progress.json', 'owned.json'].includes(name));
-    record.state = 'retained'; record.reason = 'MediaWell kept files it did not create or that changed.'; record.retained = (kept.length ? kept : ['.']).slice(0, 50);
+    record.state = 'retained'; record.reason = 'MultiWell kept files it did not create or that changed.'; record.retained = (kept.length ? kept : ['.']).slice(0, 50);
     record.partials = (record.partials || []).filter(name => outcome.retained.includes('wheels/' + name));
     await this.save(record);
     return { removed: false, retained: record.retained };

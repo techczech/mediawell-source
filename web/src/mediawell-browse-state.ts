@@ -69,6 +69,21 @@ export type Collection = {
 export type BrowseSort = 'folder' | 'name' | 'kind';
 export type BrowseMode = 'gallery' | 'picture-strip';
 export type InspectorView = 'closed' | 'details' | 'text';
+/** What the Folder screen's filters pick: 'every' shows every row (the older pages); 'media' is the Folder screen's All, the three
+ *  groups a person can open (pictures, recordings, documents), leaving text files and unsupported files out. */
+export type KindFilter = 'every' | 'media' | 'picture' | 'recording' | 'document';
+/** The Folder screen group an item belongs to, or null for text and unsupported files. */
+export const groupOf = (kind: ItemKind): Exclude<KindFilter, 'every' | 'media'> | null =>
+  kind === 'image' ? 'picture' : kind === 'audio' || kind === 'video' ? 'recording' : kind === 'document' ? 'document' : null;
+/** Counts of what is held, per group; `media` is their sum and `other` is every row outside the groups. */
+export function kindCounts(collection: Collection | null) {
+  const counts = { media: 0, picture: 0, recording: 0, document: 0, other: 0 };
+  for (const item of collection?.items ?? []) {
+    const group = groupOf(item.kind);
+    if (group) { counts[group]++; counts.media++; } else counts.other++;
+  }
+  return counts;
+}
 /** Where the gallery was when Picture and strip opened: the first item in view, how far its row
  *  was scrolled past, and which filter/sort that described. Restored by id, never by index. */
 export type GalleryPosition = { anchorId: string | null; offset: number; queryRevision: string };
@@ -80,6 +95,7 @@ export type BrowseState = Selection & {
   contextRevision: number;
   query: string;
   sort: BrowseSort;
+  kind: KindFilter;
   mode: BrowseMode;
   /** The person's choice; the inspector shows only while something is selected. */
   inspector: InspectorView;
@@ -88,7 +104,7 @@ export type BrowseState = Selection & {
   notice: string | null;
 };
 
-export const initialBrowseState: BrowseState = { collections: {}, order: [], activeKey: null, contextRevision: 0, query: '', sort: 'folder', ...noSelection,
+export const initialBrowseState: BrowseState = { collections: {}, order: [], activeKey: null, contextRevision: 0, query: '', sort: 'folder', kind: 'every', ...noSelection,
   mode: 'gallery', inspector: 'details', galleryPosition: null, notice: null };
 
 export type BrowseAction =
@@ -115,6 +131,7 @@ export type BrowseAction =
   | { type: 'inspector'; inspector: InspectorView }
   | { type: 'query'; query: string }
   | { type: 'sort'; sort: BrowseSort }
+  | { type: 'kind'; kind: KindFilter }
   | { type: 'dismiss-notice' };
 
 export function folderItem(row: BrowseItem, previewUrl: string | null): CollectionItem {
@@ -156,7 +173,7 @@ export function browseReducer(state: BrowseState, action: BrowseAction): BrowseS
   const next = reduceBrowse(state, action);
   // Intent and authority changes count even when React batches A -> B -> A.
   // Appending discovery pages and rendering the same view do not change intent.
-  const changesContext = ['opened', 'activate', 'close', 'failed', 'disconnected', 'select', 'toggle', 'extend', 'step', 'mode', 'open', 'inspector', 'query', 'sort'].includes(action.type)
+  const changesContext = ['opened', 'activate', 'close', 'failed', 'disconnected', 'select', 'toggle', 'extend', 'step', 'mode', 'open', 'inspector', 'query', 'sort', 'kind'].includes(action.type)
     || (action.type === 'workspace' && action.contextRevision === undefined);
   return next !== state && changesContext ? { ...next, contextRevision: state.contextRevision + 1 } : next;
 }
@@ -250,6 +267,7 @@ function reduceBrowse(state: BrowseState, action: BrowseAction): BrowseState {
     case 'inspector': return { ...state, inspector: action.inspector };
     case 'query': return { ...state, query: action.query.slice(0, 200) };
     case 'sort': return { ...state, sort: action.sort };
+    case 'kind': return state.kind === action.kind ? state : { ...state, kind: action.kind };
     case 'dismiss-notice': return { ...state, notice: null };
   }
 }
@@ -263,10 +281,11 @@ function previewUrl(row: BrowseItem): string | null {
 const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
 
 /** The one visible ordering. Ties keep the engine's append order, so identity never depends on sort. */
-export function visibleItems(collection: Collection | null, query: string, sort: BrowseSort): CollectionItem[] {
+export function visibleItems(collection: Collection | null, query: string, sort: BrowseSort, kind: KindFilter = 'every'): CollectionItem[] {
   if (!collection) return [];
   const needle = query.trim().toLowerCase();
-  const rows = collection.items.map((item, index) => ({ item, index })).filter(({ item }) => !needle || item.name.toLowerCase().includes(needle));
+  const inKind = (item: CollectionItem) => kind === 'every' || (kind === 'media' ? groupOf(item.kind) !== null : groupOf(item.kind) === kind);
+  const rows = collection.items.map((item, index) => ({ item, index })).filter(({ item }) => inKind(item) && (!needle || item.name.toLowerCase().includes(needle)));
   if (sort === 'name') rows.sort((a, b) => collator.compare(a.item.name, b.item.name) || a.index - b.index);
   else if (sort === 'kind') rows.sort((a, b) => collator.compare(a.item.kind, b.item.kind) || collator.compare(a.item.name, b.item.name) || a.index - b.index);
   return rows.map(({ item }) => item);
@@ -328,4 +347,17 @@ export const hiddenSelected = (visible: CollectionItem[], ids: readonly string[]
 };
 
 /** Identifies the filter and sort a gallery position was taken under. */
-export const queryRevision = (state: Pick<BrowseState, 'activeKey' | 'query' | 'sort'>): string => `${state.activeKey ?? ''}\u0000${state.query.trim().toLowerCase()}\u0000${state.sort}`;
+export const queryRevision = (state: Pick<BrowseState, 'activeKey' | 'query' | 'sort'> & { kind?: KindFilter }): string => `${state.activeKey ?? ''}\u0000${state.query.trim().toLowerCase()}\u0000${state.sort}${state.kind && state.kind !== 'every' ? `\u0000${state.kind}` : ''}`;
+
+export type FolderPhase = 'looking' | 'stopped' | 'done' | 'empty';
+/** What the Folder screen says about the folder: the number of openable items held (pictures, recordings and documents),
+ *  and whether the folder is still being read, was stopped or left incomplete, is fully read, or holds nothing openable.
+ *  The filter counts and the title count come from the same rows, so they cannot disagree. */
+export function folderSummary(collection: Collection) {
+  const counts = kindCounts(collection);
+  const reading = collection.discovery === 'running' || collection.discovery === 'stopping' || (collection.inventoryComplete && !collection.retrieved);
+  const phase: FolderPhase = reading ? 'looking' : collection.retrieved ? (counts.media ? 'done' : 'empty') : 'stopped';
+  /** Files that are not pictures, recordings or documents: those held as rows, and those the engine passed over. */
+  const skipped = counts.other + collection.skipped;
+  return { counts, phase, skipped };
+}

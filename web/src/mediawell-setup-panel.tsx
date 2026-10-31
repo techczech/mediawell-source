@@ -39,7 +39,7 @@ export function SetupPanel({ setup, desktopState, openSettings, openModels, work
       <p className="small">Your library is open and usable. Preparing local processing is optional and starts only when you choose it. Closing this panel does not stop a preparation.</p>
       {unavailable && <section role="status" className="mw-setup-blocked"><p>{setup.unavailableText}</p>
         <div className="mw-setup-actions"><button onClick={() => openSettings('inference')}><Server size={14} />Open inference Settings</button></div></section>}
-      {setup.available === 'checking' && <p role="status" className="small muted">Checking what this copy of MediaWell can prepare…</p>}
+      {setup.available === 'checking' && <p role="status" className="small muted">Checking what this copy of MultiWell can prepare…</p>}
       {setup.notice && <p className={`mw-setup-notice mw-setup-notice-${setup.notice.kind}`} role={setup.notice.kind === 'error' ? 'alert' : 'status'}>{setup.notice.text}</p>}
       {setup.busy && <p className="small muted" role="status">{{ inspect: 'Checking this Mac…', recheck: 'Checking this Mac again…', begin: 'Starting preparation…', activate: 'Switching packages…', resume: 'Resuming…', cancel: 'Removing…', discard: 'Removing…' }[setup.busy]}</p>}
       {!unavailable && <>

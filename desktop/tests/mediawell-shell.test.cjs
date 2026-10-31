@@ -26,7 +26,7 @@ test('one registry resolves effective dispatch, menu and sheet, preserving text 
   const rows = registry.cheatSheet(bindings).flatMap(g => g.entries);
   assert.equal(rows.find(r => r.id === 'refresh').chord, '⌘⌥R');
   const invoked = [];
-  const items = buildMenuTemplate({ appName: 'MediaWell', registry, menus, bindings, run: id => invoked.push(id), ctx: { ready: true, selected: true, available: registry.defs.map(d => d.id) } }).flatMap(m => m.submenu || []);
+  const items = buildMenuTemplate({ appName: 'MultiWell', registry, menus, bindings, run: id => invoked.push(id), ctx: { ready: true, selected: true, available: registry.defs.map(d => d.id) } }).flatMap(m => m.submenu || []);
   const item = items.find(m => m.label === registry.byId('refresh').label);
   assert.equal(item.accelerator, 'Cmd+Alt+R'); item.click(); assert.deepEqual(invoked, ['refresh']);
   assert.equal(new Set(Object.values(bindings).filter(Boolean)).size, Object.values(bindings).filter(Boolean).length);
@@ -55,8 +55,8 @@ test('estate holders move or unbind while defaults remain reserved and prohibite
   const legacy = registry.resolveBindings({ settings: '⌘⌥9', refresh: '⌘⌥R' });
   assert.deepEqual(legacy.rejected, []);
   assert.equal(legacy.bindings.settings, '⌘⌥9');
-  const template = buildMenuTemplate({ appName:'MediaWell', registry, menus, bindings:legacy.bindings, run() {}, ctx:{available:registry.defs.map(d=>d.id)} });
-  assert.deepEqual(template.map(m=>m.label || m.role), ['MediaWell','Edit','View','Search','Sources','Models','Window','Help']);
+  const template = buildMenuTemplate({ appName:'MultiWell', registry, menus, bindings:legacy.bindings, run() {}, ctx:{available:registry.defs.map(d=>d.id)} });
+  assert.deepEqual(template.map(m=>m.label || m.role), ['MultiWell','Edit','View','Search','Sources','Models','Window','Help']);
   const fixed = defineRegistry([{id:'locked',label:'Locked custom action',key:'⌘⌥L',fixed:true}], { rebindableEstateDefaults:true });
   assert.equal(fixed.checkRebind(fixed.bindingsOf({}), 'locked', '⌘⌥9').kind, 'fixed');
 });

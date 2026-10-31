@@ -97,7 +97,7 @@ app.whenReady().then(async () => {
   const cipher = { isEncryptionAvailable: () => true, encryptString: text => Buffer.from(text).map(b => b ^ 91), decryptString: bytes => Buffer.from(bytes).map(b => b ^ 91).toString() };
   shared = await installMediaWellShell({ electron: { ...electron, safeStorage: cipher, dialog: { showSaveDialog: async (...args) => { if(args.at(-1).filters?.[0]?.extensions.includes('md'))return {canceled:cancelResearchSave,filePath:path.join(state,'research-capture.md')}; saveDialogs++; return { canceled: false, filePath: path.join(state, 'settings-export.json') }; }, showOpenDialog: async () => { openDialogs++; return { canceled: false, filePaths: [path.join(state, 'settings-import.json')] }; } } }, mainWindow: window, runtime, support: path.join(state, 's'), hidden: true, validateMain: event => validateSender(event, window.webContents, bootstrapURL(path.join(root, 'desktop/archive-bootstrap.html')), origin) });
   assert.equal(shared.contentAccess().available, false);
-  assert.match(shared.snapshot().contentAccess.detail, /^Headless content access is unavailable: MediaWell content access folder is not owner-only/);
+  assert.match(shared.snapshot().contentAccess.detail, /^Headless content access is unavailable: MultiWell content access folder is not owner-only/);
   assert.deepEqual(await fs.readdir(path.join(state, 's', 'cli')), []);
   passed.push('unsafe optional content endpoint is refused without aborting the shell; shell state reports it unavailable');
   await window.loadURL(origin);
@@ -107,7 +107,8 @@ app.whenReady().then(async () => {
     await delay(150);
   };
   // Browse is now the opening view; these retained journeys start from the Library view.
-  const toLibrary = async () => { await waitFor(() => js(`!!document.querySelector('nav[aria-label="Workspace views"] button:nth-child(2)')`)); await js(`document.querySelector('nav[aria-label="Workspace views"] button:nth-child(2)').click()`); };
+  // The Folder screen opens first; the earlier Browse page is reached by its command, then Library from its rail.
+  const toLibrary = async () => { await waitFor(() => { window.webContents.send('mediawell:command', 'view-browse'); return js(`!!document.querySelector('nav[aria-label="Workspace views"] button:nth-child(2)')`); }); await js(`document.querySelector('nav[aria-label="Workspace views"] button:nth-child(2)').click()`); };
   await toLibrary();
   await waitFor(() => js(`!!document.querySelector('[aria-label="Search question"]')`));
   await js(`document.querySelector('[aria-label="Search question"]').focus()`);
@@ -206,7 +207,7 @@ app.whenReady().then(async () => {
 
   const sj = source => settings.webContents.executeJavaScript(source).catch(error => { throw new Error(error.message + ' Source: ' + source); });
   const cliSettings = (...args) => spawnSync(process.execPath, [path.join(root, 'desktop/mediawell-cli.mjs'), 'settings', ...args, '--json', '--agent', 'hidden-test'], { env: { ...process.env, ELECTRON_RUN_AS_NODE:'1', MEDIAWELL_SUPPORT:path.join(state,'s') }, encoding:'utf8' });
-  assert.deepEqual(Menu.getApplicationMenu().items.map(item=>item.label), ['MediaWell','Edit','View','Search','Sources','Models','Window','Help']);
+  assert.deepEqual(Menu.getApplicationMenu().items.map(item=>item.label), ['MultiWell','Edit','View','Search','Sources','Models','Window','Help']);
   // The optional shared update entry point is not connected in a developer preview.
   shared.host.openSettingsWindow('about');
   await waitFor(()=>sj('document.querySelector(".bsw-pane")?.textContent.includes("Copy version")'));
@@ -422,7 +423,7 @@ app.whenReady().then(async () => {
   const imagePlayer = await media.open('synthetic-still');
   await waitFor(()=>imagePlayer.webContents.executeJavaScript('!document.querySelector("img").hidden && document.querySelector("img").naturalWidth === 1'));
   assert.equal(await imagePlayer.webContents.executeJavaScript('document.querySelector("video").hidden'),true);
-  assert.equal(await imagePlayer.webContents.executeJavaScript('document.title'),'MediaWell — Original image');
+  assert.equal(await imagePlayer.webContents.executeJavaScript('document.title'),'MultiWell — Original image');
   assert.equal(await imagePlayer.webContents.executeJavaScript('typeof window.bridleSettings+":"+typeof window.archiveDesktop'),'undefined:undefined');
   assert.equal(imagePlayer.isVisible(),false);
   assert.equal(imagePlayer.webContents.getBackgroundThrottling(),false);

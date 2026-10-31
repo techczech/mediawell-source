@@ -7,7 +7,7 @@ import { DEFAULT_ROLES, activationText, canBegin, isRefused, isRunning, visibleJ
 
 export type Notice = { kind: 'info' | 'error'; text: string } | null;
 export type Availability = 'checking' | 'available' | 'unavailable';
-const UNAVAILABLE = 'Processing setup is not available in this copy of MediaWell. The library and your saved work are unaffected.';
+const UNAVAILABLE = 'Processing setup is not available in this copy of MultiWell. The library and your saved work are unaffected.';
 
 export function useRuntimeSetup(afterSwitch: () => void) {
   const bridge = window.archiveDesktop?.runtimeSetup;
@@ -84,7 +84,7 @@ export function useRuntimeSetup(afterSwitch: () => void) {
     try { await work(); }
     catch {
       await refreshState();
-      if (alive.current) setNotice({ kind: 'error', text: 'MediaWell could not confirm whether that step completed. Check the preparation status before trying again.' });
+      if (alive.current) setNotice({ kind: 'error', text: 'MultiWell could not confirm whether that step completed. Check the preparation status before trying again.' });
     }
     finally { lock.current = false; if (alive.current) setBusy(''); }
   }
@@ -138,7 +138,7 @@ export function useRuntimeSetup(afterSwitch: () => void) {
       await refreshState();
     } catch {
       await refreshState();
-      if (alive.current) setNotice({ kind: 'error', text: 'MediaWell could not confirm whether that preparation paused. Check its status before trying again.' });
+      if (alive.current) setNotice({ kind: 'error', text: 'MultiWell could not confirm whether that preparation paused. Check its status before trying again.' });
     }
     finally { pausing.current = false; }
   }
@@ -153,7 +153,7 @@ export function useRuntimeSetup(afterSwitch: () => void) {
   const remove = (job: JobProgress, how: 'cancel' | 'discard') => run(how, async () => {
     const result = await bridge![how](job.job);
     if (isRefused(result)) setNotice({ kind: 'error', text: result.refused.message });
-    else setRemoval({ job: job.job, text: result.removed && !result.retained.length ? 'Removed. Nothing was kept.' : result.removed ? `Removed, except ${result.retained.length} item${result.retained.length === 1 ? '' : 's'} MediaWell kept.` : `Nothing was removed. MediaWell kept ${result.retained.length} item${result.retained.length === 1 ? '' : 's'} it did not create or that changed.` });
+    else setRemoval({ job: job.job, text: result.removed && !result.retained.length ? 'Removed. Nothing was kept.' : result.removed ? `Removed, except ${result.retained.length} item${result.retained.length === 1 ? '' : 's'} MultiWell kept.` : `Nothing was removed. MultiWell kept ${result.retained.length} item${result.retained.length === 1 ? '' : 's'} it did not create or that changed.` });
     await refreshState();
   });
 

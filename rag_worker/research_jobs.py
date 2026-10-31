@@ -57,7 +57,7 @@ class ResearchJobs:
         # A read/write failure outside the operation's own handling (for example a
         # locked or full database) must not leave a silently "running" result.
         # Recording it is best effort: storage may be the thing that failed.
-        message = ('Research stopped because MediaWell could not read or save its research records. '
+        message = ('Research stopped because MultiWell could not read or save its research records. '
                    'Completed readings are kept; resume when storage is available.')
         with self.lock:
             self.failure = dict(id=result_id, state='interrupted', message=message)

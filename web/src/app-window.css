@@ -1,0 +1,22 @@
+/* The shared window (contracts: shell). Geometry follows the locked mockup: a 46px bar, a 28px bottom line.
+   Colours come from the app's theme variables. Selectors start with .mw-app to outrank its generic button rules. */
+.aw{flex:1;min-height:0;display:flex;flex-direction:column;background:var(--surface);color:var(--text)}
+.aw-bar{position:relative;z-index:4;height:46px;flex:none;display:flex;align-items:center;gap:10px;padding:0 12px;background:var(--mw-bar,var(--soft));border-bottom:1px solid var(--line)}
+.aw-loc{display:flex;align-items:baseline;min-width:0;font-size:14px;overflow:hidden;white-space:nowrap}
+.aw-sp{flex:1}
+.mw-app .aw-back{display:inline-flex;align-items:center;gap:3px;height:28px;padding:0 11px 0 6px;border-radius:6px;background:var(--surface);border:1px solid var(--line);font-size:13px;font-weight:500;white-space:nowrap}
+.mw-app .aw-back:hover{background:var(--selected)}
+.aw-find{display:flex;align-items:center;gap:8px;width:280px;height:28px;padding:0 9px;background:var(--surface);border:1px solid var(--line);border-radius:7px;color:var(--muted);cursor:text}
+.aw-find:focus-within{border-color:var(--green);box-shadow:0 0 0 3px color-mix(in srgb,var(--green) 18%,transparent)}
+.aw-find.disabled{opacity:.5}
+.mw-app .aw-find input{flex:1;min-width:0;border:0;outline:0;background:none;padding:0;height:100%;font-size:13px;border-radius:0}
+.mw-app .aw-clear{display:grid;place-items:center;width:17px;height:17px;padding:0;border:0;border-radius:50%;background:var(--muted);color:var(--surface)}
+.mw-app .aw-pal,.mw-app .aw-gear{height:28px;border:0;border-radius:6px;background:transparent;color:var(--muted)}
+.mw-app .aw-pal{padding:0 6px 0 8px;gap:6px}
+.mw-app .aw-gear{width:28px;padding:0;justify-content:center}
+.mw-app .aw-pal:hover,.mw-app .aw-gear:hover{background:var(--selected)}
+.aw-main{flex:1;min-height:0;display:flex;flex-direction:column;position:relative}
+.aw-status{height:28px;flex:none;display:flex;align-items:center;padding:0 12px;background:var(--mw-bar,var(--soft));border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+.aw-status-l{flex:1;display:flex;align-items:center;gap:14px;min-width:0;overflow:hidden;white-space:nowrap}
+.mw-app .aw-cheat{height:22px;border:0;background:transparent;color:var(--muted);padding:0 4px;gap:6px;font-size:12px;white-space:nowrap}
+.mw-app .aw-cheat:hover{background:var(--selected)}

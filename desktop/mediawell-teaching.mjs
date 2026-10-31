@@ -27,34 +27,34 @@ export const TEACHING_CHANGE_MS = LIMITS.drain + 2 * LIMITS.check + 2 * (ENGINE_
 export class TeachingRefused extends Error {}
 const refuse = message => { throw new TeachingRefused(message); };
 export const MESSAGES = {
-  busy: 'MediaWell is switching between your library and the teaching example. Try again when it finishes.',
-  engineStop: 'MediaWell could not confirm that its archive engine stopped, so the teaching example was kept. Quit MediaWell; if this happens again, restart this Mac.',
-  engine: 'Prepare and start the MediaWell engine before opening the teaching example.',
-  starting: 'MediaWell is still starting its engine. Try again when it is ready.',
+  busy: 'MultiWell is switching between your library and the teaching example. Try again when it finishes.',
+  engineStop: 'MultiWell could not confirm that its archive engine stopped, so the teaching example was kept. Quit MultiWell; if this happens again, restart this Mac.',
+  engine: 'Prepare and start the MultiWell engine before opening the teaching example.',
+  starting: 'MultiWell is still starting its engine. Try again when it is ready.',
   nativeWork: 'Finish the open file dialog, save or content command first, then try again.',
-  requests: 'MediaWell is still finishing a request. Wait a moment, then try again.',
-  unchecked: 'MediaWell could not check its current work. Wait a moment, then try again.',
+  requests: 'MultiWell is still finishing a request. Wait a moment, then try again.',
+  unchecked: 'MultiWell could not check its current work. Wait a moment, then try again.',
   job: 'Pause or finish the current import or processing job first. Your work is kept for when you return.',
   download: 'Wait for the model download to finish, or cancel it, before switching.',
   research: 'Cancel or wait for the running research operation before switching.',
   search: 'Wait for the current search or answer to finish before switching.',
   absent: 'There is no teaching example to remove.',
-  seed: 'The bundled teaching example is incomplete. Reinstall MediaWell to restore it.',
+  seed: 'The bundled teaching example is incomplete. Reinstall MultiWell to restore it.',
   start: 'The teaching example could not start. Your library is open again.',
   seedImport: 'The teaching example media could not be added to its catalogue. Your library is open again; choose Open example to retry.',
-  unsafeRemove: 'MediaWell kept the teaching example folder because it contains files MediaWell did not create or that were changed. Your library is open; nothing was deleted.',
-  partialRemove: 'MediaWell could not finish removing the teaching example. Your library is open; choose Remove example to retry.',
+  unsafeRemove: 'MultiWell kept the teaching example folder because it contains files MultiWell did not create or that were changed. Your library is open; nothing was deleted.',
+  partialRemove: 'MultiWell could not finish removing the teaching example. Your library is open; choose Remove example to retry.',
   reopen: 'Remove the teaching example and open it again.',
-  folder: 'The Get started records folder is not a private real folder. Remove it to let MediaWell recreate it.',
+  folder: 'The Get started records folder is not a private real folder. Remove it to let MultiWell recreate it.',
   settings: 'The Get started button setting could not be saved. Check Settings, then try again.',
 };
 export const NOTICES = {
-  openInterrupted: 'Opening the teaching example was interrupted, so MediaWell opened your library.',
-  reopenFailed: 'The teaching example could not be reopened safely, so MediaWell opened your library. Remove the example to clear it.',
+  openInterrupted: 'Opening the teaching example was interrupted, so MultiWell opened your library.',
+  reopenFailed: 'The teaching example could not be reopened safely, so MultiWell opened your library. Remove the example to clear it.',
   removeRetained: 'The teaching example could not be removed safely. Your library is open; the example folder was kept.',
   damaged: 'The Get started record was damaged and was set aside. Your library is open.',
-  found: 'MediaWell kept a teaching example folder from an interrupted change. Your library is open; choose Remove example to delete it.',
-  visibility: 'The Get started button setting could not be saved yet. MediaWell will retry; you can also change it in Settings.',
+  found: 'MultiWell kept a teaching example folder from an interrupted change. Your library is open; choose Remove example to delete it.',
+  visibility: 'The Get started button setting could not be saved yet. MultiWell will retry; you can also change it in Settings.',
 };
 
 // Work in the running engine that a switch would interrupt, as fixed text; null when the

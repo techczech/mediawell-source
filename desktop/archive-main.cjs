@@ -32,7 +32,7 @@ const smokeRoot = smoke ? isolatedRoot(process.env.ARCHIVE_SEARCH_SMOKE_ROOT) : 
 const locations = !smoke ? productLocations(app.getPath('appData'))
   : smokeRoot && { support: path.join(smokeRoot, 'support'), browser: path.join(smokeRoot, 'support/browser'), legacy: path.join(smokeRoot, 'legacy-support') };
 
-app.setName('MediaWell');
+app.setName('MultiWell');
 app.enableSandbox();
 if (smoke && !smokeRoot) {
   process.stderr.write('ARCHIVE_SMOKE_RESULT {"ok":false,"error":"An absolute isolated smoke root is required."}\n');
@@ -62,7 +62,7 @@ function refuseSupport() {
       process.stdout.write(`ARCHIVE_SMOKE_RESULT ${JSON.stringify({ ok: smokeMode === 'support-refusal', mode: smokeMode, packaged: app.isPackaged, refused: 'support' })}\n`);
       process.exitCode = smokeMode === 'support-refusal' ? 0 : 1;
     } else {
-      await dialog.showMessageBox({ type: 'error', title: 'MediaWell', message: SUPPORT_REFUSED.message, detail: SUPPORT_REFUSED.detail }).catch(() => {});
+      await dialog.showMessageBox({ type: 'error', title: 'MultiWell', message: SUPPORT_REFUSED.message, detail: SUPPORT_REFUSED.detail }).catch(() => {});
     }
     app.quit();
   });
@@ -104,8 +104,8 @@ else {
       await sharedShell?.close(step).catch(() => step('shell-error'));
       step('shell-closed');
       if (!stopped && !smoke) {
-        await dialog.showMessageBox({ type: 'warning', title: 'MediaWell', message: 'MediaWell could not confirm that its archive engine stopped.',
-          detail: 'If MediaWell reports that another engine owns its data when you open it again, restart this Mac first. Your library was not changed.' }).catch(() => {});
+        await dialog.showMessageBox({ type: 'warning', title: 'MultiWell', message: 'MultiWell could not confirm that its archive engine stopped.',
+          detail: 'If MultiWell reports that another engine owns its data when you open it again, restart this Mac first. Your library was not changed.' }).catch(() => {});
       }
       canQuit = true;
       // A hidden run fails visibly (exit 4) rather than reporting a clean stop.
@@ -117,9 +117,9 @@ else {
   process.once('SIGTERM', () => app.quit());
   process.once('SIGINT', () => app.quit());
   app.whenReady().then(launch).catch(async () => {
-    if (smoke) finishSmoke({ ok: false, error: 'MediaWell could not start.' });
+    if (smoke) finishSmoke({ ok: false, error: 'MultiWell could not start.' });
     else {
-      await dialog.showMessageBox({ type: 'error', title: 'MediaWell', message: 'MediaWell could not start.', detail: 'Re-download the application and try again.' });
+      await dialog.showMessageBox({ type: 'error', title: 'MultiWell', message: 'MultiWell could not start.', detail: 'Re-download the application and try again.' });
       app.quit();
     }
   });
@@ -146,8 +146,8 @@ async function supportReady(resources) {
     } catch (error) {
       const reason = error instanceof MigrationDeferred ? error.reason : 'unexpected';
       if (smoke) return { outcome: 'deferred', reason };
-      const choice = await dialog.showMessageBox({ type: 'warning', title: 'MediaWell', buttons: ['Try Again', 'Quit'], defaultId: 0, cancelId: 1,
-        message: 'MediaWell has not copied your Archive Search library yet.', detail: `${REASONS[reason]} Your Archive Search files have not been changed.` });
+      const choice = await dialog.showMessageBox({ type: 'warning', title: 'MultiWell', buttons: ['Try Again', 'Quit'], defaultId: 0, cancelId: 1,
+        message: 'MultiWell has not copied your Archive Search library yet.', detail: `${REASONS[reason]} Your Archive Search files have not been changed.` });
       if (choice.response !== 0) return { outcome: 'deferred', reason };
     }
   }
@@ -166,8 +166,8 @@ async function launch() {
   }
   if (smoke && smokeMode === 'migration-refusal') { finishSmoke({ ok: false, error: 'The migration was expected to be deferred.', migration: { outcome: migration.outcome } }); return; }
   if (!smoke && migration.outcome === 'migrated') {
-    await dialog.showMessageBox({ type: 'info', title: 'MediaWell', message: 'Your Archive Search library is now in MediaWell.',
-      detail: 'MediaWell copied your library, settings, research and Get started progress as they were when the copy finished. MediaWell did not change the Archive Search folder; it stays as a backup, and anything you do in Archive Search from now on is not copied. Prepare the runtime and download models again when MediaWell asks.' +
+    await dialog.showMessageBox({ type: 'info', title: 'MultiWell', message: 'Your Archive Search library is now in MultiWell.',
+      detail: 'MultiWell copied your library, settings, research and Get started progress as they were when the copy finished. MultiWell did not change the Archive Search folder; it stays as a backup, and anything you do in Archive Search from now on is not copied. Prepare the runtime and download models again when MultiWell asks.' +
         (migration.receipt?.credentialEnvelopes ? ' If Settings asks for a saved worker credential, enter it again.' : '') });
   }
   runtime = new ArchiveRuntime({ resources, support, version: app.getVersion() });
@@ -206,7 +206,7 @@ async function launch() {
     callback({ responseHeaders: headers });
   });
   window = new BrowserWindow({
-    title: 'MediaWell', width: 1440, height: 960, minWidth: 900, minHeight: 620,
+    title: 'MultiWell', width: 1440, height: 960, minWidth: 900, minHeight: 620,
     show: false, backgroundColor: '#f7f7f5',
     webPreferences: {
       preload: path.join(__dirname, 'archive-preload.cjs'), session: browserSession,

@@ -14,14 +14,14 @@ async function call<T>(path: string, post: boolean | object = false, signal?: Ab
   let response: Response;
   try {
     response = await fetch(`/api/browse/${path}`, post ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: post === true ? '{}' : JSON.stringify(post), signal } : { signal });
-  } catch { throw new BrowseRequestError(signal?.aborted ? 'The request was cancelled.' : 'MediaWell could not be reached.', signal?.aborted ? -1 : 0); }
+  } catch { throw new BrowseRequestError(signal?.aborted ? 'The request was cancelled.' : 'MultiWell could not be reached.', signal?.aborted ? -1 : 0); }
   if (!response.ok) {
-    let message = 'MediaWell could not complete this folder request.';
+    let message = 'MultiWell could not complete this folder request.';
     try { const body = await response.json(); if (typeof body?.detail === 'string') message = body.detail; } catch { /* keep the fixed text */ }
     throw new BrowseRequestError(message, response.status);
   }
   const reader = response.body?.getReader();
-  if (!reader) throw new BrowseRequestError('MediaWell returned an empty response.', 503);
+  if (!reader) throw new BrowseRequestError('MultiWell returned an empty response.', 503);
   const chunks: Uint8Array[] = []; let bytes = 0;
   try {
     for (;;) {

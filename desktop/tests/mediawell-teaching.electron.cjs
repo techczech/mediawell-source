@@ -92,7 +92,7 @@ async function launchApp() {
   await runtime.start();
   step('engine ' + runtime.state.status);
   assert.equal(runtime.state.status, 'ready');
-  await waitFor(async () => window.webContents.getURL().startsWith(runtime.origin) && (await text()).includes('MediaWell'), 'managed document');
+  await waitFor(async () => window.webContents.getURL().startsWith(runtime.origin) && (await text()).includes('MultiWell'), 'managed document');
 }
 async function closeApp() {
   const pid = runtime.engine?.pid;
@@ -102,8 +102,10 @@ async function closeApp() {
   await assert.rejects(fs.lstat(path.join(support, 'cli/socket')), { code: 'ENOENT' });
   await window.loadFile(bootstrapFile);
 }
-const titleButton = () => js(`[...document.querySelectorAll('.mw-title-actions button')].map(b => b.textContent.trim())[0]`);
-const clickTitle = () => js(`document.querySelector('.mw-title-actions button').click()`);
+// The title bar with the Get started button belongs to the earlier pages; the Folder screen opens first, so reach them by command.
+const earlierPages = async () => { if (!await js(`!!document.querySelector('.mw-title-actions')`)) { window.webContents.send('mediawell:command', 'view-browse'); await waitFor(() => js(`!!document.querySelector('.mw-title-actions')`), 'earlier pages title bar'); } };
+const titleButton = async () => { await earlierPages(); return js(`[...document.querySelectorAll('.mw-title-actions button')].map(b => b.textContent.trim())[0]`); };
+const clickTitle = async () => { await earlierPages(); return js(`document.querySelector('.mw-title-actions button').click()`); };
 const clickButton = label => js(`(() => { const b=[...document.querySelectorAll('button')].find(b => b.textContent.trim().startsWith(${JSON.stringify(label)})); if(!b||b.disabled) throw new Error('missing ' + ${JSON.stringify(label)}); b.click(); return true; })()`);
 
 app.whenReady().then(async () => {
@@ -165,7 +167,7 @@ app.whenReady().then(async () => {
   await other.loadURL(runtime.origin);
   for (const call of ['state()', `change({action:'open'})`]) {
     const refused = await other.webContents.executeJavaScript(`window.archiveDesktop.teaching.${call}.then(() => 'accepted', e => e.message)`);
-    assert.match(refused, /available only in MediaWell/);
+    assert.match(refused, /available only in MultiWell/);
   }
   other.destroy();
   const malformed = await js(`window.archiveDesktop.teaching.change({action:'open',path:'/tmp'}).then(() => 'accepted', e => e.message)`);
@@ -357,7 +359,7 @@ app.whenReady().then(async () => {
     await clickTitle();
     await waitFor(async () => (await text()).includes('could not open its Get started records'), 'native unavailable copy');
     assert.equal(await js(`[...document.querySelectorAll('.mw-example button')].find(b => b.textContent.trim() === 'Open example').disabled`), true);
-    assert.ok(!(await text()).includes('switches MediaWell to the example'));
+    assert.ok(!(await text()).includes('switches MultiWell to the example'));
     await screenshot('get-started-native-unavailable.png');
     await clickButton('Hide title-bar button');
     await waitFor(async () => (await titleButton()) !== 'Get started', 'session Hide');

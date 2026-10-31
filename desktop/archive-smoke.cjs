@@ -118,7 +118,7 @@ async function startLikeTheApp({ window, runtime, support, expect }) {
   await waitFor(async () => window.webContents.getURL() === `${runtime.origin}/` && !window.webContents.isLoading());
   // Library first: no setup page, no setup button, and no package installed or fetched.
   const page = await window.webContents.executeJavaScript(`({ title: document.title, setupButton: !!document.getElementById('prepare-runtime'), rows: document.querySelectorAll('.recording-row').length })`);
-  assert.notEqual(page.title, 'MediaWell | Opening library');
+  assert.notEqual(page.title, 'MultiWell | Opening library');
   assert.equal(page.setupButton, false);
   const entries = async folder => (await fs.readdir(path.join(support, folder)).catch(() => [])).filter(name => !name.startsWith('.'));
   const environments = (await entries('runtime')).filter(name => /^\d+\.\d+\.\d+.*-[0-9a-f]{16}$/.test(name));
@@ -156,8 +156,8 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
   }))()`);
   // The bootstrap page is the transient first screen (archive-main.cjs loads it, then starts
   // the engine); its static title and mark are checked before the engine starts.
-  assert.equal(result.title, 'MediaWell | Opening library');
-  assert.equal(result.mark, 64, 'The MediaWell mark renders on the bootstrap page.');
+  assert.equal(result.title, 'MultiWell | Opening library');
+  assert.equal(result.mark, 64, 'The MultiWell mark renders on the bootstrap page.');
   assert.equal(result.node, 'undefined');
   assert.equal(result.process, 'undefined');
   assert.equal(result.version, runtime.version);

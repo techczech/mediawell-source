@@ -42,7 +42,7 @@ export function inferenceChangeProblem(support) {
         catch (error) { if (error.code !== 'ESRCH') throw error; }
       }
     }
-  } catch { return 'The current engine operation could not be checked. Reopen MediaWell.'; }
+  } catch { return 'The current engine operation could not be checked. Reopen MultiWell.'; }
   return null;
 }
 const probeWrites = new AsyncLocalStorage();

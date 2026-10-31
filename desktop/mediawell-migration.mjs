@@ -54,8 +54,8 @@ export const REASONS = {
   'stale-singleton': 'Archive Search may not have closed cleanly, or another program now uses its old process number. Open Archive Search and quit it normally, then try again; if Archive Search is no longer installed, restart this Mac and try again.',
   'interrupted-work': 'Archive Search has an unfinished import, processing job or model download. Open Archive Search once so that it can recover them, quit it, then try again.',
   teaching: 'Archive Search was part-way through opening or removing its teaching example. Open Archive Search once to let it finish, then try again.',
-  'teaching-unknown': 'The Archive Search teaching example contains files MediaWell does not recognise, so nothing was copied. Remove the teaching example in Archive Search, then try again.',
-  unknown: 'The Archive Search folder contains items MediaWell does not recognise, so nothing was copied.',
+  'teaching-unknown': 'The Archive Search teaching example contains files MultiWell does not recognise, so nothing was copied. Remove the teaching example in Archive Search, then try again.',
+  unknown: 'The Archive Search folder contains items MultiWell does not recognise, so nothing was copied.',
   link: 'The Archive Search folder contains links, so nothing was copied.',
   hardlink: 'The Archive Search folder contains files with more than one name, so nothing was copied.',
   special: 'The Archive Search folder contains items that are not ordinary files or folders, so nothing was copied.',
@@ -69,10 +69,10 @@ export const REASONS = {
   settings: 'Archive Search settings could not be read safely, so nothing was copied.',
   catalogue: 'The Archive Search catalogue could not be checked, so nothing was copied.',
   slow: 'Checking the Archive Search catalogue did not finish in time, so nothing was copied. Try again.',
-  runtime: 'MediaWell is missing the tools it needs to check the Archive Search catalogue. Reinstall MediaWell.',
-  collision: 'MediaWell data appeared while the Archive Search library was being copied. Nothing was overwritten.',
+  runtime: 'MultiWell is missing the tools it needs to check the Archive Search catalogue. Reinstall MultiWell.',
+  collision: 'MultiWell data appeared while the Archive Search library was being copied. Nothing was overwritten.',
   'commit-damaged': 'An interrupted copy of the Archive Search library could not be completed safely. Nothing was overwritten.',
-  support: 'The MediaWell support folder is not a private folder owned by you.',
+  support: 'The MultiWell support folder is not a private folder owned by you.',
   unexpected: 'The Archive Search library could not be copied.',
 };
 
@@ -128,10 +128,10 @@ export async function cliSupport(env, home) {
     const locations = supportLocations(path.join(home, 'Library/Application Support'));
     support = locations.support;
     if (!await fs.lstat(path.join(support, STAGING)).catch(() => null) && !await hasAppData(support) && (await legacyPlan(locations.legacy))?.copy.length)
-      throw pending('Open MediaWell once so that it can bring over your Archive Search library, then run this command again.');
+      throw pending('Open MultiWell once so that it can bring over your Archive Search library, then run this command again.');
   }
   if (await fs.lstat(path.join(support, STAGING)).catch(() => null))
-    throw pending('MediaWell has not finished bringing over your Archive Search library. Open MediaWell once so that it can finish, then run this command again.');
+    throw pending('MultiWell has not finished bringing over your Archive Search library. Open MultiWell once so that it can finish, then run this command again.');
   return support;
 }
 

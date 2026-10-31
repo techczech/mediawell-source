@@ -168,8 +168,8 @@ app.whenReady().then(async () => {
   assert.equal(await calls('activate'), 0, 'nothing switches automatically');
   await capture('05-verified-models-next');
   await fx(`fx.activation = 'refuse:busy'`); await press('Switch to these packages'); await waitText('Your current Library is unchanged');
-  assert((await panel()).includes('MediaWell is switching its library or runtime'));
-  await fx(`fx.activation = 'refuse:engineStop'`); await press('Switch to these packages'); await waitText('Quit MediaWell');
+  assert((await panel()).includes('MultiWell is switching its library or runtime'));
+  await fx(`fx.activation = 'refuse:engineStop'`); await press('Switch to these packages'); await waitText('Quit MultiWell');
   assert.equal(await js(`document.querySelectorAll('.recording-row').length`), 2, 'Library intact after refusals');
   assert((await panel()).includes('Prepared and verified'), 'job remains verified after refusals');
   await fx(`fx.activation = 'activated'`);
@@ -191,7 +191,7 @@ app.whenReady().then(async () => {
   assert(review.includes('1 item kept') && review.includes('wheels/unknown.bin') && review.includes('MediaWell kept files it did not create'));
   assert.deepEqual((await buttons()).filter(b => !/^(Later|Open |Check|Change|Remove this preparation)/.test(b)), [], 'only the typed removal is offered');
   await press('Remove this preparation'); await press('Remove');
-  await waitText('Nothing was removed. MediaWell kept 1 item');
+  await waitText('Nothing was removed. MultiWell kept 1 item');
   assert.equal(await calls('discard'), 1);
   await fx(`setJob('interrupted', { reason: 'A package download was interrupted. Resume to continue.' })`);
   await waitText('Interrupted'); await press('Resume'); await waitText('Downloading packages');
@@ -253,7 +253,7 @@ app.whenReady().then(async () => {
   // ---- 10. unavailable and stale-state scenarios ------------------------------------------
   for (const flag of ['nobridge', 'rejects']) {
     await load('?s=' + flag); await openByCommand();
-    await waitText('not available in this copy of MediaWell');
+    await waitText('not available in this copy of MultiWell');
     review = await panel();
     assert(!review.includes('Check what is needed') && !review.includes('Prepare packages') && !(await js(`!!document.querySelector('.mw-setup-review')`)), 'no fake plan');
     assert.equal(await js(`document.querySelectorAll('.recording-row').length`), 2);

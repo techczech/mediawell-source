@@ -50,7 +50,7 @@ export class BrowseRefused extends Error {
 }
 
 const pick = (value, fields) => {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new BrowseRefused('MediaWell returned an unexpected browse response.');
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new BrowseRefused('MultiWell returned an unexpected browse response.');
   return Object.fromEntries(fields.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 };
 
@@ -95,10 +95,10 @@ async function bounded(response, limit) {
 async function engineJson(response) {
   const body = await bounded(response, BROWSE_LIMITS.response);
   let value;
-  try { value = JSON.parse(body.toString('utf8')); } catch { throw new BrowseRefused('MediaWell returned an unexpected browse response.'); }
+  try { value = JSON.parse(body.toString('utf8')); } catch { throw new BrowseRefused('MultiWell returned an unexpected browse response.'); }
   if (!response.ok) {
     // Engine browse refusals are fixed, path-free text; anything else stays generic.
-    const detail = typeof value?.detail === 'string' && value.detail.length <= 300 ? value.detail : 'MediaWell could not complete the browse operation.';
+    const detail = typeof value?.detail === 'string' && value.detail.length <= 300 ? value.detail : 'MultiWell could not complete the browse operation.';
     throw new BrowseRefused(detail);
   }
   return value;
@@ -122,11 +122,11 @@ function checkedInput(action, input) {
     } else if (typeof input.operationId !== 'string' || !ID.test(input.operationId) || (action !== 'browse-registration-outcome' && (typeof input.confirmation !== 'string' || !REVISION.test(input.confirmation)))) throw new BrowseRefused('Use the issued registration authority.');
   }
   const { location, item, revision, cursor, limit, offset, length, textLocation, textItem, textRevision, confirm } = input;
-  for (const value of [location, textLocation]) if (value !== undefined && (typeof value !== 'string' || !ID.test(value))) throw new BrowseRefused('Use a folder identifier issued by MediaWell.');
-  for (const value of [item, textItem]) if (value !== undefined && (typeof value !== 'string' || !ID.test(value))) throw new BrowseRefused('Use an item identifier issued by MediaWell.');
-  for (const value of [revision, textRevision]) if (value !== undefined && (typeof value !== 'string' || !REVISION.test(value))) throw new BrowseRefused('Use the item revision issued by MediaWell.');
+  for (const value of [location, textLocation]) if (value !== undefined && (typeof value !== 'string' || !ID.test(value))) throw new BrowseRefused('Use a folder identifier issued by MultiWell.');
+  for (const value of [item, textItem]) if (value !== undefined && (typeof value !== 'string' || !ID.test(value))) throw new BrowseRefused('Use an item identifier issued by MultiWell.');
+  for (const value of [revision, textRevision]) if (value !== undefined && (typeof value !== 'string' || !REVISION.test(value))) throw new BrowseRefused('Use the item revision issued by MultiWell.');
   if (confirm !== undefined && confirm !== true) throw new BrowseRefused('Confirm the link between these two files first.');
-  if (cursor !== undefined && (typeof cursor !== 'string' || !CURSOR.test(cursor))) throw new BrowseRefused('Use a list position issued by MediaWell.');
+  if (cursor !== undefined && (typeof cursor !== 'string' || !CURSOR.test(cursor))) throw new BrowseRefused('Use a list position issued by MultiWell.');
   if (limit !== undefined && (!Number.isInteger(limit) || limit < 1 || limit > BROWSE_LIMITS.page)) throw new BrowseRefused('Ask for between 1 and 250 items.');
   if (offset !== undefined && (!Number.isSafeInteger(offset) || offset < 0)) throw new BrowseRefused('Ask for a byte range within the file.');
   if (length !== undefined && (!Number.isInteger(length) || length < 1 || length > BROWSE_LIMITS.read)) throw new BrowseRefused('Ask for at most 1 MiB at a time.');
@@ -136,12 +136,12 @@ function checkedInput(action, input) {
 // A link as the engine reports it, field by field; nothing else from the engine passes.
 function linkProjection(value) {
   const link = pick(value, LINK_FIELDS);
-  if (typeof link.remembered !== 'boolean') throw new BrowseRefused('MediaWell returned an unexpected browse response.');
+  if (typeof link.remembered !== 'boolean') throw new BrowseRefused('MultiWell returned an unexpected browse response.');
   return { target: pick(value.target, REF_FIELDS), text: pick(value.text, LINKED_TEXT_FIELDS), ...link };
 }
 
 export function createBrowseAuthority({ runtime, dialog = null, window = null, leased = work => work() }) {
-  const ready = () => { if (runtime.state?.status !== 'ready') throw new BrowseRefused('Start MediaWell and prepare its engine before browsing a folder.'); };
+  const ready = () => { if (runtime.state?.status !== 'ready') throw new BrowseRefused('Start MultiWell and prepare its engine before browsing a folder.'); };
   // Owner binding for the window's unsaved grants. A grant opened by the window's dialog lives
   // only as long as the renderer page that holds its list: when that page goes away (reload,
   // crash, close) nothing is left to close it, and the engine caps grants at eight. Grants made
@@ -165,7 +165,7 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
         const instance = runtime.token, epoch = runtime.epoch;
         const dto=taskOutcome(await engineJson(await runtime.request(`/api/desktop/tasks/${action==='browse-task-plan'?'plan':'action'}`,{method:'POST',body:input})));
         if (runtime.token !== instance || runtime.epoch !== epoch) throw new BrowseRefused('The engine restarted. Review the same sources and destination again.');
-        if(action==='browse-task-action' ? dto.operationId!==input.operationId : JSON.stringify(dto.catalogueIds)!==JSON.stringify(input.catalogueIds)) throw new BrowseRefused('MediaWell returned a mismatched task scope.');
+        if(action==='browse-task-action' ? dto.operationId!==input.operationId : JSON.stringify(dto.catalogueIds)!==JSON.stringify(input.catalogueIds)) throw new BrowseRefused('MultiWell returned a mismatched task scope.');
         return dto;
       }
       case 'browse-registration-review':
@@ -175,14 +175,14 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
         const verb = action.slice('browse-registration-'.length);
         const result = await engineJson(await runtime.request(`/api/browse/registration/${verb === 'outcome' ? input.operationId : verb}`, verb === 'outcome' ? undefined : { method: 'POST', body: input }));
         const dto = verb === 'review' ? registrationReview(result) : registrationOutcome(result);
-        if (verb === 'review' ? JSON.stringify(dto.selection) !== JSON.stringify(input.selection) : dto.operationId !== input.operationId) throw new BrowseRefused('MediaWell returned mismatched registration authority.');
+        if (verb === 'review' ? JSON.stringify(dto.selection) !== JSON.stringify(input.selection) : dto.operationId !== input.operationId) throw new BrowseRefused('MultiWell returned mismatched registration authority.');
         return dto;
       }
       case 'browse-state': return pick(await engineJson(await runtime.request(`/api/browse/locations/${input.location}`)), LOCATION_FIELDS);
       case 'browse-list': {
         const params = { ...(input.cursor ? { cursor: input.cursor } : {}), limit: String(input.limit ?? 100) };
         const page = await engineJson(await runtime.request(`/api/browse/locations/${input.location}/items?${query(params)}`));
-        if (!Array.isArray(page?.items) || page.items.length > BROWSE_LIMITS.page) throw new BrowseRefused('MediaWell returned an unexpected browse response.');
+        if (!Array.isArray(page?.items) || page.items.length > BROWSE_LIMITS.page) throw new BrowseRefused('MultiWell returned an unexpected browse response.');
         return { ...pick(page, PAGE_FIELDS), items: page.items.map(row => pick(row, ITEM_FIELDS)) };
       }
       case 'browse-inspect': return pick(await engineJson(await runtime.request(`${item}?${query({ revision: input.revision })}`)), ITEM_FIELDS);
@@ -191,12 +191,12 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
         if (!response.ok) await engineJson(response);
         const type = response.headers.get('content-type');
         const data = await bounded(response, BROWSE_LIMITS.preview);
-        if (type !== 'image/jpeg' || data.length < 2 || data[0] !== 0xff || data[1] !== 0xd8) throw new BrowseRefused('MediaWell returned an unexpected preview.');
+        if (type !== 'image/jpeg' || data.length < 2 || data[0] !== 0xff || data[1] !== 0xd8) throw new BrowseRefused('MultiWell returned an unexpected preview.');
         return { locationId: input.location, itemId: input.item, revision: input.revision, mime: 'image/jpeg', bytes: data.length, data: data.toString('base64') };
       }
       case 'browse-read': {
         const chunk = pick(await engineJson(await runtime.request(`${item}/read?${query({ revision: input.revision, offset: String(input.offset), length: String(input.length) })}`)), READ_FIELDS);
-        if (typeof chunk.data !== 'string' || Buffer.from(chunk.data, 'base64').length > BROWSE_LIMITS.read) throw new BrowseRefused('MediaWell returned an unexpected browse response.');
+        if (typeof chunk.data !== 'string' || Buffer.from(chunk.data, 'base64').length > BROWSE_LIMITS.read) throw new BrowseRefused('MultiWell returned an unexpected browse response.');
         return chunk;
       }
       case 'browse-text': return pick(await engineJson(await runtime.request(`${item}/text?${query({ revision: input.revision })}`)), TEXT_FIELDS);
@@ -211,13 +211,13 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
       }
       case 'browse-associated-text': {
         const value = await engineJson(await runtime.request(`${item}/associated-text?${query({ revision: input.revision })}`));
-        if (typeof value?.text !== 'string' || value.mime !== 'text/plain') throw new BrowseRefused('MediaWell returned an unexpected browse response.');
+        if (typeof value?.text !== 'string' || value.mime !== 'text/plain') throw new BrowseRefused('MultiWell returned an unexpected browse response.');
         return { association: linkProjection(value.association), mime: 'text/plain', text: value.text };
       }
       case 'browse-unlink-text': {
         const body = { target: { locationId: input.location, itemId: input.item, revision: input.revision } };
         const value = await engineJson(await runtime.request('/api/browse/associations/remove', { method: 'POST', body }));
-        if (typeof value?.removed !== 'boolean') throw new BrowseRefused('MediaWell returned an unexpected browse response.');
+        if (typeof value?.removed !== 'boolean') throw new BrowseRefused('MultiWell returned an unexpected browse response.');
         return { target: pick(value.target, REF_FIELDS), removed: value.removed };
       }
       case 'browse-stop': case 'browse-resume':
@@ -227,7 +227,7 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
   }
 
   const workspaceId = value => {
-    if (typeof value !== 'string' || !ID.test(value)) throw new BrowseRefused('Use a saved workspace identifier issued by MediaWell.');
+    if (typeof value !== 'string' || !ID.test(value)) throw new BrowseRefused('Use a saved workspace identifier issued by MultiWell.');
     return value;
   };
   async function recoverPage(workspace, location, offset = 0) {
@@ -287,7 +287,7 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
       return { opened: true, location };
     }),
     close: locationId => leased(async () => {
-      if (typeof locationId !== 'string' || !ID.test(locationId)) throw new BrowseRefused('Use a folder identifier issued by MediaWell.');
+      if (typeof locationId !== 'string' || !ID.test(locationId)) throw new BrowseRefused('Use a folder identifier issued by MultiWell.');
       ready();
       const result = pick(await engineJson(await revoke(locationId)), ['locationId', 'revoked']);
       owned.delete(locationId);

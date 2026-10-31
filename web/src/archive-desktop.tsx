@@ -61,7 +61,7 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
     } catch {
       if (alive.current && request === revision.current) {
         connectionFailed.current = true;
-        setError('Cannot reach the archive engine. Retry the connection. If it remains unavailable, reopen MediaWell.');
+        setError('Cannot reach the archive engine. Retry the connection. If it remains unavailable, reopen MultiWell.');
         retry.current = () => { setError(''); void refresh(); };
       }
     } finally { polling.current = false; }
@@ -69,7 +69,7 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
   useEffect(() => {
     alive.current = true;
     if (!bridge) return;
-    document.title = 'MediaWell';
+    document.title = 'MultiWell';
     void refresh();
     const timer = setInterval(() => void refresh(), 2000);
     return () => { alive.current = false; clearInterval(timer); };
@@ -290,7 +290,7 @@ export function DesktopSettings({ desktop, filter }: { desktop: DesktopControlle
   if (!desktop.bridge) return null;
   const matches = (text: string) => text.toLowerCase().includes(filter.toLowerCase());
   return <section className="desktop-settings">
-    {matches('running version mediawell archive search desktop engine') && <p className="small muted">MediaWell {desktop.bridge.version}{desktop.state && ` · Engine ${desktop.state.version}`}</p>}
+    {matches('running version mediawell archive search desktop engine') && <p className="small muted">MultiWell {desktop.bridge.version}{desktop.state && ` · Engine ${desktop.state.version}`}</p>}
     {matches('models download local transcription speech visual embeddings answers generation') && <div><h3>Models on this Mac</h3><p className="small muted">{desktop.state ? `${desktop.state.models.filter(model => model.status === 'ready').length} of ${desktop.state.models.length} ready` : 'Checking model state…'}</p><button className="secondary-button" onClick={() => desktop.execute('desktop-models')}>Manage model downloads</button></div>}
     {matches('inference remote local connection url credential consent privacy') && <div><h3>Inference destination</h3><p className="small muted">{!desktop.state ? 'Checking inference settings…' : 'Each role uses its saved destination. Open Inference to review transfers.'}</p><button className="secondary-button" onClick={() => desktop.execute('desktop-inference')}>Configure inference</button></div>}
     {matches('archive import processing queue export recordings') && <button className="secondary-button" onClick={() => desktop.execute('desktop-archive')}>Manage recordings and processing</button>}
@@ -338,7 +338,7 @@ export function DesktopPanel({ desktop, panel, setPanel, recordings, onProcessin
   const packagesMissing = !!state?.models.some(model => neededModels.includes(model.id) && model.packages_ready === false);
   const remoteCredentialMissing = desktop.mode === 'remote' && (desktop.clearToken || !desktop.token && !state?.settings.remote_token_set);
   const visible = recordings.filter(recording => `${recording.title} ${recording.status}`.toLowerCase().includes(desktop.filter.toLowerCase()));
-  return <Modal open={open} onClose={() => setPanel(null)} title={open ? panelNames[panel as DesktopPanel] : 'MediaWell'}>
+  return <Modal open={open} onClose={() => setPanel(null)} title={open ? panelNames[panel as DesktopPanel] : 'MultiWell'}>
     <div ref={body} tabIndex={-1} className={`modal-body desktop-body ${panel === 'archive' ? 'desktop-archive-body' : ''}`}>
       {error && <div className="error-message" role="alert">{error}<button disabled={!!pending} onClick={() => execute(desktop.hasRetry ? 'desktop-retry' : 'desktop-refresh')}>{desktop.hasRetry ? 'Retry action' : 'Refresh status'}</button></div>}
       {pending && <p className="desktop-notice" role="status"><LoaderCircle className="spin" size={16}/>{pending}…</p>}
@@ -350,7 +350,7 @@ export function DesktopPanel({ desktop, panel, setPanel, recordings, onProcessin
           {onProcessingSetup && <button className="secondary-button" onClick={() => { setPanel(null); onProcessingSetup(); }}>Open Processing setup</button>}
         </>}
       </section>}
-      {!state && <div className="empty-state"><h3>Connecting to the archive engine</h3><p>The runtime is managed by MediaWell. Retry if the engine is unavailable.</p><button onClick={() => execute('desktop-refresh')}>Retry connection</button></div>}
+      {!state && <div className="empty-state"><h3>Connecting to the archive engine</h3><p>The runtime is managed by MultiWell. Retry if the engine is unavailable.</p><button onClick={() => execute('desktop-refresh')}>Retry connection</button></div>}
       {state && panel === 'models' && <>
         <RoleDestinations state={state}/>
         <div className="setup-intro"><span className="section-eyebrow">PREPARE THIS MAC</span><h3>Choose the models you need</h3><p>Downloads use your internet connection. Once ready, these models run on this Mac. Recording files remain untouched.</p></div>
@@ -409,11 +409,11 @@ export function DesktopPanel({ desktop, panel, setPanel, recordings, onProcessin
         <div className="desktop-actions desktop-section-actions"><button className="secondary-button" onClick={() => execute('desktop-refresh')}>Refresh library</button><button className="secondary-button" disabled={locked || !!desktop.importPreview} onClick={() => execute('desktop-reindex')}>Review reindex</button><button className="secondary-button" disabled={!!pending} onClick={() => execute('desktop-export')}>Export catalogue and transcripts</button></div>
       </>}
       {state && panel === 'inference' && <form autoComplete="off" onSubmit={event => { event.preventDefault(); execute('desktop-save-inference'); }}>
-        <p className="small muted desktop-intro">Recordings and the search index stay on this Mac. Choose where transcription, embeddings and answers run. MediaWell never switches destinations automatically.</p>
+        <p className="small muted desktop-intro">Recordings and the search index stay on this Mac. Choose where transcription, embeddings and answers run. MultiWell never switches destinations automatically.</p>
         <label className="desktop-field">Inference destination<select value={desktop.mode} onChange={event => desktop.editDraft(() => desktop.setMode(event.target.value as 'local' | 'remote'))}><option value="local">This Mac · local inference</option><option value="remote">Another machine · remote inference</option></select></label>
         {desktop.mode === 'local' ? <p className="inference-disclosure">Audio, sampled images and passages stay on this Mac during local inference. Models must be downloaded first. Saving local inference clears the worker address, so an unavailable worker cannot block recovery. A saved credential is kept unless you explicitly clear it.</p> : <>
           <label className="desktop-field">Worker URL<input type="url" placeholder="https://your-worker.example" autoComplete="off" spellCheck={false} value={desktop.url} onChange={event => desktop.editDraft(() => { desktop.setUrl(event.target.value); desktop.setConsent(false); })}/></label>
-          <p className="small muted">Use a worker you control running the compatible MediaWell worker protocol. Public endpoints require HTTPS. HTTP is allowed only for trusted loopback, LAN or Tailscale addresses.</p>
+          <p className="small muted">Use a worker you control running the compatible MultiWell worker protocol. Public endpoints require HTTPS. HTTP is allowed only for trusted loopback, LAN or Tailscale addresses.</p>
           <label className="desktop-field">Worker credential<input type="password" autoComplete="new-password" spellCheck={false} value={desktop.token} placeholder={state.settings.remote_token_set ? 'Saved credential · leave blank to keep it' : 'Enter worker credential'} onChange={event => desktop.editDraft(() => { desktop.setToken(event.target.value); desktop.setClearToken(false); })}/></label>
           <p className="small muted">A blank field preserves the stored credential. Credentials are excluded from preferences, history and logs. Remote inference requires a worker credential.</p>
           <div className="inference-disclosure"><h3>What leaves this Mac</h3><p>Your worker may receive audio for transcription, sampled images for visual analysis, and queries and retrieved passages for embeddings and answers. Original files and the index remain here. Your worker handles transferred data under its own storage and privacy rules.</p><label><input type="checkbox" checked={desktop.consent} onChange={event => desktop.editDraft(() => desktop.setConsent(event.target.checked))}/>I consent to sending this data to the worker URL above.</label></div>
@@ -422,7 +422,7 @@ export function DesktopPanel({ desktop, panel, setPanel, recordings, onProcessin
         {desktop.testResult && <div role={desktop.testResult.ok ? 'status' : 'alert'} className={desktop.testResult.ok ? 'desktop-notice' : 'error-message'}>{desktop.testResult.ok ? 'Connection verified. ' : 'Connection failed. '}{desktop.testResult.detail}{!desktop.testResult.ok && <p>Check the worker URL, credential and model compatibility, then test again, or switch to this Mac.</p>}</div>}
         {desktop.inferenceBusy && <p className="small muted">The current search or answer must finish before changing its inference destination.</p>}
         <div className="desktop-actions desktop-section-actions"><button className="secondary-button" type="button" disabled={!!pending || remoteCredentialMissing || desktop.mode === 'remote' && !desktop.consent} onClick={() => execute('desktop-test')}>Test connection</button><button type="submit" className="primary-button" disabled={locked || desktop.inferenceBusy || downloading || remoteCredentialMissing || desktop.mode === 'remote' && !desktop.consent}>Save inference settings</button>{desktop.mode === 'remote' && <button className="secondary-button" type="button" onClick={() => execute('desktop-local')}>Switch to this Mac</button>}</div>
-        <p className="small muted">Running MediaWell {desktop.bridge.version} · Engine {state.version}. The saved destination is {state.settings.inference_mode === 'remote' ? 'your remote worker' : 'this Mac'}.</p>
+        <p className="small muted">Running MultiWell {desktop.bridge.version} · Engine {state.version}. The saved destination is {state.settings.inference_mode === 'remote' ? 'your remote worker' : 'this Mac'}.</p>
       </form>}
     </div>
   </Modal>;

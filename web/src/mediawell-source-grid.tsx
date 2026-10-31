@@ -4,6 +4,7 @@ import type { CollectionItem } from './mediawell-browse-state';
 import { PreviewQueue } from './mediawell-browse-previews';
 import { anchorAt, columnsFor, scrollToIndex, topFor, windowRange, type Geometry } from './mediawell-browse-window';
 import type { GalleryPosition } from './mediawell-browse-state';
+import { stamp } from './session-types';
 
 export const CARD = { image: 150, caption: 58, gap: 12, minWidth: 190 } as const;
 const ROW = CARD.image + CARD.caption;
@@ -60,8 +61,8 @@ export function usePreview(queue: PreviewQueue, id: string, url: string | null) 
 /** What a click on a card asks for: Command toggles, Shift extends a range, a plain click selects. */
 export type CardClick = { id: string; toggle: boolean; extend: boolean };
 
-function Card({ item, queue, selected, active, tab, rootUnavailable, onClick, onOpen }: {
-  item: CollectionItem; queue: PreviewQueue; selected: boolean; active: boolean; tab: boolean; rootUnavailable: boolean;
+function Card({ item, queue, selected, active, tab, rootUnavailable, length, onClick, onOpen }: {
+  item: CollectionItem; queue: PreviewQueue; selected: boolean; active: boolean; tab: boolean; rootUnavailable: boolean; length: boolean;
   onClick: (click: CardClick) => void; onOpen: (id: string) => void;
 }) {
   const preview = usePreview(queue, item.id, item.previewUrl);
@@ -77,6 +78,7 @@ function Card({ item, queue, selected, active, tab, rootUnavailable, onClick, on
         {note && <small>{note}</small>}
         {!note && item.previewUrl && <small>Preparing preview…</small>}
       </span>}
+      {length && (item.kind === 'audio' || item.kind === 'video') && item.duration !== null && <span className="mw-tile-length">{stamp(item.duration)}</span>}
     </span>
     <strong>{item.name}</strong>
     <small>{itemMeta(item)}{item.status && item.status !== 'indexed' ? ` · ${item.status}` : ''}</small>
@@ -91,10 +93,10 @@ export type GridPosition = {
   report: (anchorId: string | null, offset: number) => void;
 };
 
-export function SourceGrid({ items, selectedIds, activeId, queue, onClick, onMove, onOpen, onClear, label, rootUnavailable = false, position }: {
+export function SourceGrid({ items, selectedIds, activeId, queue, onClick, onMove, onOpen, onClear, label, rootUnavailable = false, position, lengthBadge = false }: {
   items: CollectionItem[]; selectedIds: readonly string[]; activeId: string | null; queue: PreviewQueue;
   onClick: (click: CardClick) => void; onMove: (id: string, extend: boolean) => void; onOpen: (id: string) => void; onClear: () => void;
-  label: string; rootUnavailable?: boolean; position?: GridPosition;
+  label: string; rootUnavailable?: boolean; position?: GridPosition; lengthBadge?: boolean;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const [box, setBox] = useState({ width: 900, height: 600, measured: false });
@@ -179,7 +181,7 @@ export function SourceGrid({ items, selectedIds, activeId, queue, onClick, onMov
     <div className="mw-gallery-spacer" style={{ height: range.totalHeight, paddingTop: range.padTop }}>
       <div className="mw-gallery-grid" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, gap: CARD.gap }} data-mounted={mounted.length}>
         {mounted.map(item => <Card key={item.id} item={item} queue={queue} selected={selected.has(item.id)} active={item.id === activeId} tab={item.id === tabId}
-          rootUnavailable={rootUnavailable} onClick={onClick} onOpen={onOpen} />)}
+          rootUnavailable={rootUnavailable} length={lengthBadge} onClick={onClick} onOpen={onOpen} />)}
       </div>
     </div>
   </div>;

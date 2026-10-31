@@ -27,7 +27,7 @@ class ArchiveMediaWindows {
     const url = `${origin}/archive-player.html?recording=${encodeURIComponent(id)}&start=${start}`;
     if (this.windows.size >= 4) throw new Error('Close another original-recording window first.');
     const media = new this.BrowserWindow({
-      parent: this.parent, title: 'MediaWell | Original media', width: 1000, height: 700,
+      parent: this.parent, title: 'MultiWell | Original media', width: 1000, height: 700,
       show: false,
       webPreferences: { session: this.session, contextIsolation: true, sandbox: true, nodeIntegration: false, nodeIntegrationInSubFrames: false, nodeIntegrationInWorker: false, webSecurity: true, webviewTag: false, backgroundThrottling: false, devTools: false },
     });

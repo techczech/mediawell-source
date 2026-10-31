@@ -46,7 +46,7 @@ const NO_BYTECODE = Object.freeze({ PYTHONDONTWRITEBYTECODE: '1', PYTHONPYCACHEP
 class PreparationStopped extends Error { constructor(kind) { super(kind); this.kind = kind; } }
 class PreparationFailed extends Error { constructor(code, detail) { super(detail); this.code = code; } }
 const changedStage = () => new PreparationFailed('stage-changed', 'The preparation folder was changed or replaced. It was kept and nothing was installed.');
-const foreignFiles = () => new PreparationFailed('unexpected-file', 'The preparation folder contains files MediaWell did not create. They were kept and nothing was installed.');
+const foreignFiles = () => new PreparationFailed('unexpected-file', 'The preparation folder contains files MultiWell did not create. They were kept and nothing was installed.');
 // Helper exit codes for `exec`, distinct from the install tool's own (0-2).
 const REFUSED = 86, NO_TOOL = 87;
 const OUTPUT_TAIL = 8192;
@@ -328,7 +328,7 @@ class OwnedStageFiles {
       cwd: '/', env: { PATH: '/usr/bin:/bin', LANG: 'en_GB.UTF-8', ...NO_BYTECODE }, timeout: this.timeout, capture: this.capture, input: this.input(id, stage, request) });
     let answer = null;
     try { answer = JSON.parse(result.output.trim().split('\n').at(-1)); } catch {}
-    if (result.code !== 0 || result.overflow || !answer || typeof answer !== 'object' || Array.isArray(answer)) throw new PreparationFailed('cleanup-failed', 'MediaWell could not check the preparation folder. Everything in it was kept.');
+    if (result.code !== 0 || result.overflow || !answer || typeof answer !== 'object' || Array.isArray(answer)) throw new PreparationFailed('cleanup-failed', 'MultiWell could not check the preparation folder. Everything in it was kept.');
     return answer;
   }
 

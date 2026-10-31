@@ -1,5 +1,5 @@
 'use strict';
-// Hidden checks of the real app (dev Electron, or a packaged MediaWell.app with --app).
+// Hidden checks of the real app (dev Electron, or a packaged MultiWell.app with --app).
 // Every launch gets an isolated private root in this project's .build folder; the app may
 // use nothing else for profile, support or a synthetic Archive Search folder. The root's
 // name is short, so its content socket (support/cli/socket) fits the 103-byte limit for
@@ -55,8 +55,8 @@ function target(args) {
   const index = args.indexOf('--app');
   if (index === -1) return { executable: require(path.join(ROOT, 'node_modules/electron')), prefix: [ROOT], packaged: false, resources: process.env.ARCHIVE_SEARCH_RESOURCES || path.join(ROOT, 'desktop/resources') };
   const bundle = args[index + 1];
-  if (!bundle || !path.isAbsolute(bundle) || !bundle.endsWith('.app')) throw new Error('--app requires the absolute path to the real packaged MediaWell.app.');
-  return { executable: path.join(bundle, 'Contents/MacOS/MediaWell'), prefix: [], packaged: true, resources: path.join(bundle, 'Contents/Resources') };
+  if (!bundle || !path.isAbsolute(bundle) || !bundle.endsWith('.app')) throw new Error('--app requires the absolute path to the real packaged MultiWell.app.');
+  return { executable: path.join(bundle, 'Contents/MacOS/MultiWell'), prefix: [], packaged: true, resources: path.join(bundle, 'Contents/Resources') };
 }
 
 // Bounded: a hang or output flood ends in the owned engines' and then the app's kill.

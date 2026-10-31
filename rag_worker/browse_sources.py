@@ -75,7 +75,7 @@ class BrowseSources:
 
         def probe(handle):
             if not self._probes.acquire(timeout=10):
-                raise BrowseError(429, 'MediaWell is checking other media. Try again shortly.')
+                raise BrowseError(429, 'MultiWell is checking other media. Try again shortly.')
             try:
                 return probe_media(handle, self.ffprobe, cancelled=lambda: location.revoked)
             finally:
@@ -102,7 +102,7 @@ class BrowseSources:
             if cached is not None:
                 return cached, 'image/jpeg'
             if not self._decodes.acquire(timeout=10):
-                raise BrowseError(429, 'MediaWell is preparing other previews. Try again shortly.')
+                raise BrowseError(429, 'MultiWell is preparing other previews. Try again shortly.')
             try:
                 try:
                     content = handle.read_all(MAX_IMAGE_BYTES)
@@ -154,7 +154,7 @@ class BrowseSources:
         try:
             text = content.decode('utf-8', 'strict')
         except UnicodeDecodeError:
-            raise BrowseError(422, 'This text is not valid UTF-8. MediaWell shows text only in UTF-8.') from None
+            raise BrowseError(422, 'This text is not valid UTF-8. MultiWell shows text only in UTF-8.') from None
         return {'locationId': location.id, 'itemId': item.id, 'revision': item.revision, 'mime': 'text/plain', 'text': text}
 
     def close(self):

@@ -227,7 +227,7 @@ app.whenReady().then(async () => {
   await js(`window.mediaWellFixture.installTeaching('failing-state')`);
   await waitFor(() => js(`document.querySelector('.mw-example')?.textContent.includes('could not open its Get started records')`), 'native unavailable copy');
   assert.equal(await js(`document.querySelector('.mw-example button').disabled`), true);
-  assert.equal(await js(`document.querySelector('.mw-example')?.textContent.includes('switches MediaWell to the example')`), false);
+  assert.equal(await js(`document.querySelector('.mw-example')?.textContent.includes('switches MultiWell to the example')`), false);
   await js(`Array.from(document.querySelectorAll('.mw-teaching-top button')).find(b=>b.textContent==='Hide title-bar button').click()`);
   await waitFor(async () => !await getStarted(), 'session Hide while native records are unavailable');
   passed.push('a failed native Get started load is reported unavailable with the example disabled; Hide still works for the session');

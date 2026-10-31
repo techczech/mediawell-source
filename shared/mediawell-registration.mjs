@@ -1,5 +1,5 @@
 // Runtime registration DTO boundary shared by native and renderer clients.
-const refuse = () => { throw new Error('MediaWell returned an invalid registration response.'); };
+const refuse = () => { throw new Error('MultiWell returned an invalid registration response.'); };
 const object = v => v && typeof v === 'object' && !Array.isArray(v) ? v : refuse();
 const text = (v, pattern) => typeof v === 'string' && pattern.test(v) ? v : refuse();
 const id = v => text(v, /^[0-9a-f]{32}$/);

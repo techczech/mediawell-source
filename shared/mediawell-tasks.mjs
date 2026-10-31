@@ -1,6 +1,6 @@
 // Strict public selected-task DTO; private source bindings never cross this boundary.
 export function taskOutcome(v) {
- const fail=()=>{throw new Error('MediaWell returned an invalid task response.');};
+ const fail=()=>{throw new Error('MultiWell returned an invalid task response.');};
  if(!v || typeof v!=='object' || !/^[a-f0-9]{32}$/.test(v.operationId) || !['reviewed','running','paused','cancelled','failed','complete'].includes(v.state)) fail();
  if(!Array.isArray(v.catalogueIds)||!v.catalogueIds.length||v.catalogueIds.length>512||v.catalogueIds.some(x=>typeof x!=='string'||!/^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(x))||new Set(v.catalogueIds).size!==v.catalogueIds.length) fail();
  if(!Number.isInteger(v.attempts)||v.attempts<0||v.attempts>3) fail();

@@ -24,7 +24,7 @@ const NO_PICTURE: Partial<Record<CollectionItem['kind'], string>> = {
   audio: 'Playback is not part of this view yet. The original stays where it is.',
   video: 'Playback is not part of this view yet. The original stays where it is.',
   text: 'This is a text file. Read it in the inspector’s Text tab.',
-  unsupported: 'MediaWell has no view for this kind of file.',
+  unsupported: 'MultiWell has no view for this kind of file.',
 };
 
 function Picture({ item, queue, rootUnavailable, onReopen }: { item: CollectionItem; queue: PreviewQueue; rootUnavailable: boolean; onReopen?: () => void }) {

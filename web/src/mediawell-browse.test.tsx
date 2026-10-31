@@ -60,3 +60,11 @@ window.fetch = (async (input, options) => {
 
 Object.assign(window, { mediaWellBrowseFixture: { calls, previews, setLibrary: (next: Recording[]) => { rows = next; }, command: (id: string) => commands.forEach(listener => listener(id)) } });
 createRoot(document.getElementById('root')!).render(<App />);
+// The Folder screen is the opening window. These checks cover the earlier Browse page, so they open it by its command
+// as soon as the app has registered its command listener, unless the address asks for the Folder screen with #folder.
+const earlierBrowse = (listeners: Set<(id: string) => void>) => {
+  if (location.hash.includes('folder')) return;
+  const open = () => { if (listeners.size) listeners.forEach(listener => listener('view-browse')); else requestAnimationFrame(open); };
+  open();
+};
+earlierBrowse(commands);

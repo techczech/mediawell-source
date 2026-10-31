@@ -38,7 +38,7 @@ function catalogueText(item: CollectionItem, transcriptSource: string | null, pa
     method: native ? `Transcript supplied with the recording${transcriptSource ? ` · ${transcriptSource}` : ''}` : `Automatic transcript${transcriptSource ? ` · ${transcriptSource}` : ''} · may mishear names` };
 }
 
-const message = (error: unknown) => error instanceof BrowseRequestError ? error.message : 'MediaWell could not read this text.';
+const message = (error: unknown) => error instanceof BrowseRequestError ? error.message : 'MultiWell could not read this text.';
 
 /** The active single source's link and text. `wantText` loads the text itself (Text tab or the
  *  text beside the picture); the link alone is cheap and shown in Details. */

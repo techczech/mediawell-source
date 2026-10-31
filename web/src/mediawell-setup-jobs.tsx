@@ -35,7 +35,7 @@ function JobCard({ job, setup, blocked }: { job: JobProgress; setup: RuntimeSetu
     {job.reason && ['failed', 'interrupted', 'retained', 'paused'].includes(job.state) && <p role="alert" className="mw-setup-reason"><AlertTriangle size={14} />{job.reason}</p>}
     {job.state === 'verified' && <p className="small">These packages are installed, tested and verified, but not running yet. Switching restarts the library engine at a quiet moment; your library and originals are not changed. Packages are not models: processing is not ready yet.</p>}
     {job.state === 'retained' && job.retained.length > 0 && <details className="mw-setup-details" open><summary>{job.retained.length} item{job.retained.length === 1 ? '' : 's'} kept</summary>
-      <p className="small">MediaWell did not create these or they changed, so it left them alone. Removing the preparation deletes only what MediaWell made.</p>
+      <p className="small">MultiWell did not create these or they changed, so it left them alone. Removing the preparation deletes only what MultiWell made.</p>
       <ul>{job.retained.map(name => <li key={name}><code>{name}</code></li>)}</ul></details>}
     <Detail job={job} />
     <div className="mw-setup-actions">
@@ -47,7 +47,7 @@ function JobCard({ job, setup, blocked }: { job: JobProgress; setup: RuntimeSetu
     </div>
     {job.state === 'verified' && blocked && <p className="small muted" role="status">{blocked}</p>}
     {confirm && <div className="mw-setup-confirm" role="group" aria-label="Confirm removal">
-      <p className="small">{confirm === 'cancel' ? 'Cancel and delete the packages downloaded so far? Your library and the running engine are not touched.' : 'Remove this preparation? Only files MediaWell made for it are deleted; anything else is kept.'}</p>
+      <p className="small">{confirm === 'cancel' ? 'Cancel and delete the packages downloaded so far? Your library and the running engine are not touched.' : 'Remove this preparation? Only files MultiWell made for it are deleted; anything else is kept.'}</p>
       <button disabled={still} onClick={() => done(confirm)}>{confirm === 'cancel' ? 'Cancel and delete' : 'Remove'}</button>
       <button onClick={() => setConfirm(null)}>Keep it</button>
     </div>}

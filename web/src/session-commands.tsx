@@ -27,7 +27,7 @@ export function usePreferences(){
       let active=true;
       const adopt=(state:SettingsState)=>{if(!active)return;const value=values(state);setSnapshot({prefs:{dark:value.dark,dimensions:value.dimensions,includeFrames:value.includeFrames,bindings:state.keys},history:[]});setHydrated(true);loaded.current=true;};
       const off=bridge!.onShellChanged!(adopt);
-      void bridge!.shellState!().then(adopt).catch(()=>setStorageError('Shared Settings could not be loaded. Reopen MediaWell.'));
+      void bridge!.shellState!().then(adopt).catch(()=>setStorageError('Shared Settings could not be loaded. Reopen MultiWell.'));
       return()=>{active=false;off();};
     }
     if(!desktopStore)return;

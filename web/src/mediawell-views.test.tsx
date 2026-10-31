@@ -23,6 +23,7 @@ const passage=(id: string,n=0): Passage => {
 };
 const coverage={ total: 6,searchable: 3,omitted: 3,pending: 1,failed: 1,ineligible: 1,media_kind: null,mode: 'combined' };
 const state: DesktopState={ version: 'synthetic-engine',models: ['embedding','transcription','generation'].map(id => ({ id,name: id,purpose: id,status: 'ready',size_bytes: 100 })),settings: { inference_mode: 'local',remote_url: '',remote_consent: false,remote_token_set: false },processing_ready: true,pending_recordings: 1,job: { state: 'paused',queued: 3,completed: 1 },role_destinations: { transcription: { provider: 'local',transfers: [] },embedding: { provider: 'local',transfers: [] },generation: { provider: 'ollama',model: 'synthetic:fixture',url: 'http://127.0.0.1:11434',consent: true,transfers: ['text'] } },history: [] };
+const commandListeners=new Set<(id: string) => void>();
 const calls: {
   path: string;
   body?: Record<string,unknown>;
@@ -40,7 +41,7 @@ window.archiveDesktop={
     version: string;
   },
   onShellChanged: listener => { listeners.add(listener); return () => { listeners.delete(listener); }; },
-  onCommand: () => () => { },commandContext: async () => { },
+  onCommand: listener => { commandListeners.add(listener); return () => { commandListeners.delete(listener); }; },commandContext: async () => { },
   openSettings: async (section) => { native.push(`settings:${section||''}`); return true; },
   rebindCommand: async (id,chord) => { settings.keys[id]=chord; listeners.forEach(listener => listener({ ...settings })); return { ok: true }; },
   frameCommand: async (id) => { native.push(id); },chooseSources: async (kind) => { native.push(kind); return ['/synthetic/selected-source']; },
@@ -104,6 +105,13 @@ window.fetch=(async (input,options) => {
   return respond({ detail: `Unimplemented synthetic fixture: ${path}` },404);
 }) as typeof fetch;
 createRoot(document.getElementById('root')!).render(<App />);
+// The Folder screen is the opening window. These checks cover the earlier pages, so they open Browse by its command
+// as soon as the app has registered its command listener.
+const earlierBrowse = (listeners: Set<(id: string) => void>) => {
+  const open = () => { if (listeners.size) listeners.forEach(listener => listener('view-browse')); else requestAnimationFrame(open); };
+  open();
+};
+earlierBrowse(commandListeners);
 Object.assign(window,{
   mediaWellFixture: {
     calls,native,settings,rows,
