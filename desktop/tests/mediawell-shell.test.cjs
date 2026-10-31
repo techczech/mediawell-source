@@ -377,3 +377,17 @@ test('role changes cannot reuse inherited transfer consent and unrelated servers
     assert.equal((await store.set('embedding_route','worker')).ok,false);
   } finally { await store.close(); }
 }));
+
+test('the Settings window shows the redesigned sections and keeps every stored key', async () => {
+  const { schema, windowSchema, inferenceKeys } = await shell();
+  // Nothing a person has set loses its key; only the Get started button value is left out of the window.
+  assert.deepEqual(schema.settings.map(d => d.key).filter(k => !windowSchema.def(k)), ['getStartedVisible']);
+  assert.equal(schema.def('getStartedVisible').default, true);
+  assert.deepEqual(windowSchema.sections.filter(s => !s.shared).map(s => s.label), ['Models', 'Another computer']);
+  assert.equal(windowSchema.def('dark').section, 'general');
+  // Remote use stays off until set up and agreed.
+  assert.equal(schema.def('inference_mode').default, 'local');
+  assert.equal(schema.def('remote_consent').default, false);
+  // "Choose inference on this Mac" resets one section: every inference key must be in it.
+  assert.deepEqual(inferenceKeys.filter(k => schema.def(k).section !== 'inference'), []);
+});

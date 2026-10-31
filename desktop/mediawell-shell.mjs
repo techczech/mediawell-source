@@ -136,7 +136,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   });
   handle('mediawell:open-settings', validateMain, (section, ...args) => {
     noArgs(args);
-    if (section !== undefined && !['general', 'onboarding', 'appearance', 'search', 'inference', 'shortcuts', 'accounts', 'changes', 'about', 'connection'].includes(section)) throw new TypeError('Unknown Settings section.');
+    if (section !== undefined && !['general', 'onboarding', 'appearance', 'search', 'models', 'inference', 'shortcuts', 'accounts', 'changes', 'about', 'connection'].includes(section)) throw new TypeError('Unknown Settings section.');
     host.openSettingsWindow(section); return true;
   });
   handle('mediawell:rebind', validateMain, async (id, chord, ...args) => {

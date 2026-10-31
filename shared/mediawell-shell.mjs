@@ -86,32 +86,41 @@ export const menus = [
 ];
 export const commandAdapter = commandsAdapter(registry);
 export const schema = defineSchema({ app: 'mediawell', sections: [
+  // 'onboarding' keeps the stored Get started button value; the Settings window leaves it out (windowSchema).
   { id: 'onboarding', label: 'Get started', icon: 'help' },
-  { id: 'search', label: 'Search and answers', icon: 'search' },
-  { id: 'inference', label: 'Inference', icon: 'server' },
+  { id: 'models', label: 'Models', icon: 'cpu' },
+  // Every setting that decides where a task runs stays in this one section, so "Choose
+  // inference on this Mac" can still reset them together in one write.
+  { id: 'inference', label: 'Another computer', icon: 'monitor' },
 ], settings: [
   { key: 'getStartedVisible', label: 'Show Get started button again', section: 'onboarding', type: 'toggle', default: true, help: 'Help and the command palette always reopen Get started. Removing the teaching example hides this button until you turn it back on here.' },
-  { key: 'dark', label: 'Dark appearance', section: 'appearance', type: 'toggle', default: false },
-  { key: 'dimensions', label: 'Search dimensions', section: 'search', type: 'choice', default: 768, options: [768, 512, 256, 128].map(value => ({ value, label: String(value) })) },
-  { key: 'includeFrames', label: 'Include source frames in answers', section: 'search', type: 'toggle', default: true },
-  { key: 'inference_mode', label: 'Shared destination for inherited roles', section: 'inference', type: 'choice', default: 'local', importable: false, options: [{ value: 'local', label: 'This Mac' }, { value: 'remote', label: 'Another machine' }], help: 'No automatic fallback. Prepare the worker address, credential and transfer consent before choosing another machine.' },
-  { key: 'remote_url', label: 'Worker address', section: 'inference', type: 'text', default: '', importable: false, validate: workerAddress, help: 'Your compatible MultiWell worker. Public addresses require HTTPS. Credentials go in Accounts and keys. Changing the address requires fresh transfer consent.' },
-  { key: 'remote_consent', label: 'Allow transfers to this worker', section: 'inference', type: 'toggle', default: false, importable: false, help: 'Roles inheriting the worker destination send normalised mono 16 kHz PCM audio segments (up to 120 seconds), transcript text and titles, search queries, sampled frames, normalised still images, and generation prompts with selected evidence. Original recording containers and the index stay on this Mac. The worker has its own storage and privacy rules.' },
+  { key: 'dark', label: 'Dark appearance', section: 'general', type: 'toggle', default: false, help: 'Light is the default.' },
+  { key: 'dimensions', label: 'Search dimensions', section: 'models', group: 'Search and answers', type: 'choice', default: 768, options: [768, 512, 256, 128].map(value => ({ value, label: String(value) })) },
+  { key: 'includeFrames', label: 'Include source frames in answers', section: 'models', group: 'Search and answers', type: 'toggle', default: true },
+  { key: 'inference_mode', label: 'Where tasks run', section: 'inference', group: 'Another computer', type: 'choice', default: 'local', importable: false, options: [{ value: 'local', label: 'This Mac' }, { value: 'remote', label: 'Another computer' }], help: 'No automatic fallback. Prepare the worker address, credential and transfer consent before choosing another machine.' },
+  { key: 'remote_url', label: 'Worker address', section: 'inference', group: 'Another computer', type: 'text', default: '', importable: false, validate: workerAddress, help: 'Your compatible MultiWell worker. Public addresses require HTTPS. Credentials go in Accounts and keys. Changing the address requires fresh transfer consent.' },
+  { key: 'remote_consent', label: 'Allow transfers to this worker', section: 'inference', group: 'Another computer', type: 'toggle', default: false, importable: false, help: 'Roles inheriting the worker destination send normalised mono 16 kHz PCM audio segments (up to 120 seconds), transcript text and titles, search queries, sampled frames, normalised still images, and generation prompts with selected evidence. Original recording containers and the index stay on this Mac. The worker has its own storage and privacy rules.' },
   ...['transcription', 'embedding', 'generation'].flatMap(role => [
-    { key: role + '_route', label: ({transcription:'Speech transcription',embedding:'Search embeddings',generation:'Answers and generation'})[role] + ' destination', section: 'inference', type: 'choice', default: 'inherit', importable: false,
+    { key: role + '_route', label: ({transcription:'Speech transcription',embedding:'Search embeddings',generation:'Answers and generation'})[role] + ' destination', section: 'inference', group: 'Each task', type: 'choice', default: 'inherit', importable: false,
       options: [{value:'inherit',label:'Use shared inference destination'}, {value:'local',label:'Managed models on this Mac'}, {value:'worker',label:'Matching archive worker'}, {value:'ollama',label:role === 'generation' ? 'Ollama server' : 'Ollama (unsupported in this preview)'}],
       help: 'Each role is independent. Ollama supports generation only in this preview. No automatic fallback.' },
-    { key: role + '_consent', label: 'Allow ' + role + ' transfers to the selected server', section: 'inference', type: 'toggle', default: false, importable: false,
+    { key: role + '_consent', label: 'Allow ' + role + ' transfers to the selected server', section: 'inference', group: 'Each task', type: 'toggle', default: false, importable: false,
       help: ({transcription:'Sends normalised mono 16 kHz PCM audio segments, at most 120 seconds each. No original recording container is uploaded.',
         embedding:'Sends transcript text and source titles, search query text, sampled video frames and normalised still images. No audio or original media container is uploaded.',
         generation:'Sends the generation prompt, search query, selected transcript evidence and titles, plus selected sampled frames and normalised still images when included. No original recording container is uploaded.'})[role] + ' Applies to the explicit role destination. Inherited routes use the shared worker consent. This Mac sends no content to a server.' },
   ]),
-  { key: 'ollama_url', label: 'Ollama server address', section: 'inference', type: 'text', default: '', importable: false, validate: workerAddress, help: 'Explicitly chosen user-controlled Ollama server. Public addresses require HTTPS. Probes send model metadata and optional authentication, never library content.' },
-  { key: 'ollama_model', label: 'Installed Ollama generation model', section: 'inference', type: 'text', default: '', importable: false, validate: value => value.length <= 256 && !/\s/.test(value) ? null : 'Use an installed model name without whitespace.', help: 'Use the exact installed model name and tag. Test the connection to discover generation, vision and context support. Cloud and delegated models are refused.' },
-  { key: 'ollama_digest', label: 'Tested Ollama model identity', section: 'inference', type: 'text', default: '', importable: false, validate: value => !value || /^[a-f0-9]{64}$/.test(value) ? null : 'Test the connection to pin the SHA-256 model identity.', help: 'Connection testing pins the installed model manifest. Turn off generation consent before testing a replacement. Changing the generation model does not invalidate search embeddings.' },
+  { key: 'ollama_url', label: 'Ollama server address', section: 'inference', group: 'Ollama server', type: 'text', default: '', importable: false, validate: workerAddress, help: 'Explicitly chosen user-controlled Ollama server. Public addresses require HTTPS. Probes send model metadata and optional authentication, never library content.' },
+  { key: 'ollama_model', label: 'Installed Ollama generation model', section: 'inference', group: 'Ollama server', type: 'text', default: '', importable: false, validate: value => value.length <= 256 && !/\s/.test(value) ? null : 'Use an installed model name without whitespace.', help: 'Use the exact installed model name and tag. Test the connection to discover generation, vision and context support. Cloud and delegated models are refused.' },
+  { key: 'ollama_digest', label: 'Tested Ollama model identity', section: 'inference', group: 'Ollama server', type: 'text', default: '', importable: false, validate: value => !value || /^[a-f0-9]{64}$/.test(value) ? null : 'Test the connection to pin the SHA-256 model identity.', help: 'Connection testing pins the installed model manifest. Turn off generation consent before testing a replacement. Changing the generation model does not invalidate search embeddings.' },
   { key: 'ollama_token', label: 'Ollama server credential (optional)', section: 'accounts', type: 'secret', default: null, help: 'For authentication on your server. Encrypted by macOS and bound to this server and selected model identity. Never shown, exported or included in history.' },
   { key: 'remote_token', label: 'Worker credential', section: 'accounts', type: 'secret', default: null, help: 'Encrypted by macOS. The credential is sent only to the configured worker and never returned to a window or exported.' },
 ] });
+// What the Settings window shows: the full schema without the Get started button value.
+// The stored value, its history and the CLI are unchanged; only the window leaves it out.
+const hiddenFromWindow = new Set(['getStartedVisible']);
+export const windowSchema = defineSchema({ app: schema.app,
+  sections: schema.sections.filter(s => !s.shared && s.id !== 'onboarding').map(({ id, label, icon }) => ({ id, label, icon })),
+  settings: schema.settings.filter(d => !hiddenFromWindow.has(d.key)) });
 export function workerAddress(value) {
   if (value === '') return null;
   try {
