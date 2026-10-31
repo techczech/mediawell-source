@@ -494,6 +494,49 @@ app.whenReady().then(async () => {
     await waitFor(() => js(`!!document.querySelector(".st-open") && !document.querySelector(".fo")`), 'Start again');
   });
 
+  await section('PHOTO a picture opens large with a strip, facts, Details and a disabled Add to a selection; arrows step; Back keeps the place; opening a folder shows no workspace message', async () => {
+    sim.remembered = 0;
+    await folderWindow('mixed-big');
+    await js(`window.mediaWellRepairFixture.command('browse-open')`);
+    await waitFor(() => js(`document.querySelector('.fo-found') !== null`), 'everything found', 15000);
+    await waitFor(() => sim.remembered === 1, 'the folder was remembered', 5000);
+    await delay(400);
+    assert.equal(await js(`/Workspace (operation|remembered)/.test(document.querySelector('.mw-app').innerText)`), false, 'no workspace message over the folder after opening it');
+    await js(`document.querySelector('.mw-gallery-scroll').scrollTop = 1800`);
+    await delay(300);
+    const before = await js(`document.querySelector('.mw-gallery-scroll').scrollTop`);
+    await js(`(() => { const t = [...document.querySelectorAll('.mw-tile')].find(e => e.querySelector(':scope > small').textContent.startsWith('Image') && e.getBoundingClientRect().top > 200); t.click(); })()`);
+    await waitFor(() => js(`!!document.querySelector('.ph')`), 'Photo screen');
+    const read = () => js(`(() => ({ loc: document.querySelector('.aw-loc').textContent, facts: document.querySelector('[data-part=facts]').textContent, back: document.querySelector('.aw-back').textContent,
+      add: (() => { const b = [...document.querySelectorAll('[data-part=actions] button')].find(e => e.textContent === 'Add to a selection'); return !!b && b.disabled; })(),
+      thumbs: document.querySelectorAll('.ph-strip .mw-strip-thumb').length, active: document.querySelector('.ph-strip .mw-strip-thumb.active')?.title ?? '',
+      stage: document.querySelector('.ph-stage').getBoundingClientRect().height, win: document.querySelector('.aw-main').getBoundingClientRect().height }))()`);
+    const one = await read();
+    assert.match(one.loc, /^Picture [\d,]+ of [\d,]+$/);
+    assert.equal(one.back, 'Back to Exhibition research');
+    assert.equal(one.add, true, 'Add to a selection is drawn disabled');
+    assert.ok(one.thumbs > 1, 'a strip of neighbours');
+    assert.ok(one.facts.startsWith(one.active.split(' · ')[0]), `facts line names the file: ${one.facts} / ${one.active}`);
+    assert.ok(one.stage > one.win * 0.5, `the picture takes most of the window: ${one.stage} of ${one.win}`);
+    assert.equal(await js(`document.querySelector('.ph-read')`), null, 'no text line for a picture the app has not read');
+    await click('.ph-acts button:not(.pri)');
+    assert.match(await js(`document.querySelector('.ph-det').innerText`), /Location[\s\S]*Original/);
+    await click('.ph-acts button:not(.pri)');
+    assert.equal(await js(`document.querySelector('.ph-det')`), null, 'Details closes again');
+    const n = Number(one.loc.match(/Picture ([\d,]+)/)[1].replace(/,/g, ''));
+    await js(`document.querySelector('.ph').focus()`);
+    await js(`document.querySelector('.ph').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }))`);
+    await waitFor(() => read().then(r => Number(r.loc.match(/Picture ([\d,]+)/)[1].replace(/,/g, '')) === n + 1), 'the next picture one key press away');
+    await js(`document.querySelector('.ph').dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true }))`);
+    await waitFor(() => read().then(r => r.loc === one.loc && r.facts === one.facts), 'back to the first picture');
+    await shot('photo');
+    await click('.aw-back');
+    await waitFor(() => js(`!!document.querySelector('.mw-gallery-scroll')`), 'grid again');
+    await delay(300);
+    const after = await js(`document.querySelector('.mw-gallery-scroll').scrollTop`);
+    assert.ok(Math.abs(after - before) <= 2, `Back restores the place in the folder: ${before} -> ${after}`);
+  });
+
   const failed = results.filter(r => !r.ok);
   console.log(`MEDIAWELL_REPAIRS ${results.length - failed.length}/${results.length} passed`);
   server.close(); window.destroy();

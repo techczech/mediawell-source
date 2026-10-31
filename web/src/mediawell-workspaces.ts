@@ -67,16 +67,18 @@ export function useWorkspaces(state: BrowseState, dispatch: (action: BrowseActio
     return { layout: s.mode === 'gallery' ? 'grid' : 'picture', filter: s.query, sort: s.sort, inspector: s.inspector, scrollOffset: Math.round(s.galleryPosition?.offset ?? 0), active: c?.items.find(row => row.id === s.activeId) ? ref(c.items.find(row => row.id === s.activeId)!) : null, selection: selected.map(ref), anchor: c?.items.find(row => row.id === s.anchorId) ? ref(c.items.find(row => row.id === s.anchorId)!) : null };
   };
   type Operation = { current: () => boolean; say: (text: string) => void; revision: number };
-  const run = async (work: (op: Operation) => Promise<void>) => {
-    const token = ++generation.current, revision = latest.current.contextRevision;
+  /** A silent run is the app's own bookkeeping: it shows no progress and no success message (a failure still speaks),
+   *  and it never cancels, releases or clears what an explicit operation is doing. */
+  const run = async (work: (op: Operation) => Promise<void>, silent = false) => {
+    const token = silent ? generation.current : ++generation.current, revision = latest.current.contextRevision;
     const current = () => mounted.current && generation.current === token && latest.current.contextRevision === revision;
-    const say = (text: string) => { if (current()) setMessage(text); };
-    releasePending(); setBusy(true); setMessage('');
-    try { await work({ current, say, revision }); }
-    catch (error) { say('Workspace operation failed. Completed saved pages and previews are retained; retry explicitly. ' + (error instanceof Error ? error.message : '')); }
-    finally { if (current()) setBusy(false); }
+    const say = (text: string, failure = false) => { if (current() && (!silent || failure)) setMessage(text); };
+    if (!silent) { releasePending(); setBusy(true); setMessage(''); }
+    try { await work({ current, say: text => say(text), revision }); }
+    catch (error) { say('Workspace operation failed. Completed saved pages and previews are retained; retry explicitly. ' + (error instanceof Error ? error.message : ''), true); }
+    finally { if (!silent && current()) setBusy(false); }
   };
-  const remember = () => run(async (op) => {
+  const remember = (options?: { silent?: boolean }) => run(async (op) => {
     const s = latest.current, c = s.activeKey ? s.collections[s.activeKey] : null;
     if (!c?.locationId || c.disconnected) throw Error('Reconnect the folder before remembering it.');
     const wanted = view(s);
@@ -94,7 +96,7 @@ export function useWorkspaces(state: BrowseState, dispatch: (action: BrowseActio
     await browseApi.saveView(id, wanted);
     op.say(c.inventoryComplete ? 'Workspace remembered. Originals remain in place.' : 'Known rows remembered. Discovery is incomplete.');
     await refresh();
-  });
+  }, options?.silent);
   const read = async (id: string, op: Operation) => {
     let offset: number | null = 0, first: WorkspacePage | null = null;
     const items: BrowseItem[] = [];

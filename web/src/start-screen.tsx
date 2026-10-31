@@ -25,7 +25,8 @@ export const folderLine = (root: SavedWorkspace['root']) =>
   `${count(root.foundCount)} ${root.foundCount === 1 ? 'item' : 'items'}${root.inventoryComplete ? '' : ' so far'}`;
 
 /** Remembers each folder the person opens, once its listing has settled, by the existing "remember" verb.
- *  A folder already remembered under the same name and size is not remembered again. */
+ *  A folder already remembered under the same name and size is not remembered again. It is silent on success: no
+ *  progress or "remembered" message appears over the folder; a failure still shows its message. */
 export function useRememberOpenedFolders(browse: BrowseController) {
   const done = useRef(new Set<string>());
   const { active, workspaces } = browse;
@@ -36,7 +37,7 @@ export function useRememberOpenedFolders(browse: BrowseController) {
     if (done.current.has(key!) || workspaces.busy) return;
     done.current.add(key!);
     const same = workspaces.saved.some(row => row.root.name === active.title && row.root.inventoryComplete === active.inventoryComplete && row.root.foundCount === active.foundCount);
-    if (!same) void workspaces.remember();
+    if (!same) void workspaces.remember({ silent: true });
   }, [key, discovery, workspaces.busy, workspaces.saved.length]); // eslint-disable-line react-hooks/exhaustive-deps
 }
 

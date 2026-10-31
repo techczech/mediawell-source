@@ -1,7 +1,7 @@
 // The Folder screen (contracts: folder): what is in the folder, as a large grid of real thumbnails, with
 // pictures, recordings and documents as filters and one line on what can be searched so far. The folder
-// browsing controller (mediawell-browse-controller) drives it unchanged; this file is its view. The
-// single-picture view is the controller's Picture and strip, shown here until Photo has its own screen.
+// browsing controller (mediawell-browse-controller) drives it unchanged; this file is its view. Opening a
+// picture hands the window to the Photo screen; the controller keeps the gallery position for the way back.
 import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { ChevronDown, FileText, Film, Image as ImageIcon, Info, LoaderCircle, Settings2, Check, FolderOpen } from 'lucide-react';
 import type { BrowseController } from './mediawell-browse-controller';
@@ -9,7 +9,7 @@ import { folderSummary, type KindFilter, type ViewState } from './mediawell-brow
 import { PreviewQueue } from './mediawell-browse-previews';
 import { SourceGrid, type CardClick } from './mediawell-source-grid';
 import { SourceInspector } from './mediawell-source-inspector';
-import { PictureStrip } from './mediawell-picture-strip';
+import { PhotoScreen } from './photo-screen';
 import { LinkTextDialog } from './mediawell-link-text';
 import { RegistrationPanel } from './mediawell-registration';
 import { SelectedTaskPanel } from './mediawell-task-panel';
@@ -105,20 +105,34 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
     browse.select(id, true);
   };
   const open = (id: string) => { browse.openPicture(id); browse.setInspector('closed'); };
-  const stripClick = ({ id, toggle, extend }: CardClick) => toggle ? browse.toggle(id) : extend ? browse.extend(id) : browse.select(id, false);
+  // Enter and double-click do what a plain click does: pictures have the Photo screen, the other kinds only select until theirs exist.
+  const openItem = (id: string) => shown.find(item => item.id === id)?.kind === 'image' ? open(id) : browse.select(id, true);
 
   const looking = folder?.discovery === 'running';
-  const tools = opened && !picture ? <>
+  const tools = opened ? <>
     <FolderMenu onSettings={shell.onSettings} />
     {looking && <button type="button" className="fo-btn" onClick={() => void browse.stop()}>Stop looking</button>}
     {folder?.discovery === 'stopping' && <button type="button" className="fo-btn" disabled>Stopping…</button>}
     {summary?.phase === 'done' && <span className="fo-found"><Check size={15} aria-hidden="true" /><span>Everything found.</span></span>}
   </> : null;
 
+  const notices = <>
+    {workspaces.message && <div className={`mw-banner${workspaces.message.startsWith('Workspace operation failed.') ? ' warning' : ''}`} role={workspaces.message.startsWith('Workspace operation failed.') ? 'alert' : 'status'}><span>{workspaces.message}</span></div>}
+      {workspaces.busy && <div className="mw-banner"><span>Workspace operation in progress…</span><button type="button" onClick={workspaces.cancel}>Cancel</button></div>}
+      {banners}
+      {folder && <Banner collection={folder} browse={browse} compact />}
+      {browse.openError && <div className="mw-banner warning" role="alert"><span>{browse.openError}</span><button type="button" onClick={browse.dismissOpenError}>Dismiss</button></div>}
+      {browse.linkError && <div className="mw-banner warning" role="alert"><span>{browse.linkError}</span></div>}
+      {state.notice && <div className="mw-banner" role="status"><span>{state.notice}</span><button type="button" onClick={() => browse.dispatch({ type: 'dismiss-notice' })}>Dismiss</button></div>}
+  </>;
+
   const hiddenLabel = browse.hidden ? ` · ${selection.length === 1 ? 'outside filter' : `${count(browse.hidden)} outside filter`}` : '';
 
+  if (picture) return <PhotoScreen browse={browse} shell={shell} queue={queue} pictures={shown.filter(item => item.kind === 'image')} active={selected!} title={title} path={folder?.path ?? ''}
+    rootUnavailable={rootUnavailable} notices={notices} />;
+
   return <AppWindow
-    back={picture ? { label: `Back to ${title}`, onBack: () => browse.setMode('gallery') } : onStart ? { label: 'Your folders', onBack: onStart } : null}
+    back={onStart ? { label: 'Your folders', onBack: onStart } : null}
     location={<><h1 ref={shell.heading} tabIndex={-1} className="fo-name">{title}</h1>{folder && summary && (opened || summary.counts.media > 0) && <span className="fo-count">, {phrase}</span>}</>}
     tools={tools}
     find={{ value: state.query, onChange: browse.setQuery, label: 'Find in this folder', placeholder: 'Find in this folder', inputRef: shell.findInput, disabled: !folder || !folder.items.length }}
@@ -132,8 +146,8 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
       {selection.length > 1 && <span className="fo-note">{count(selection.length)} selected{hiddenLabel}</span>}
       {status}
     </>}>
-    <div className={`fo${picture ? ' fo-picture' : ''}`}>
-      {folder && summary && !picture && (opened || summary.counts.media > 0) && <div className={`fo-bar${summary.phase === 'empty' ? ' fo-dim' : ''}`} role="group" aria-label="Show" data-part="filters">
+    <div className="fo">
+      {folder && summary && (opened || summary.counts.media > 0) && <div className={`fo-bar${summary.phase === 'empty' ? ' fo-dim' : ''}`} role="group" aria-label="Show" data-part="filters">
         <div className="fo-seg">
           {FILTERS.map(({ id, label, Icon }) => {
             const group = id === 'media' ? null : summary.counts[id];
@@ -143,19 +157,11 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
           })}
         </div>
       </div>}
-      {workspaces.message && <div className={`mw-banner${workspaces.message.startsWith('Workspace operation failed.') ? ' warning' : ''}`} role={workspaces.message.startsWith('Workspace operation failed.') ? 'alert' : 'status'}><span>{workspaces.message}</span></div>}
-      {workspaces.busy && <div className="mw-banner"><span>Workspace operation in progress…</span><button type="button" onClick={workspaces.cancel}>Cancel</button></div>}
-      {banners}
-      {folder && <Banner collection={folder} browse={browse} compact />}
-      {browse.openError && <div className="mw-banner warning" role="alert"><span>{browse.openError}</span><button type="button" onClick={browse.dismissOpenError}>Dismiss</button></div>}
-      {browse.linkError && <div className="mw-banner warning" role="alert"><span>{browse.linkError}</span></div>}
-      {state.notice && <div className="mw-banner" role="status"><span>{state.notice}</span><button type="button" onClick={() => browse.dispatch({ type: 'dismiss-notice' })}>Dismiss</button></div>}
+      {notices}
       <div className="mw-collection-stage">
         <div className="mw-collection-main">
-          {picture ? <PictureStrip items={shown} active={selected!} selectedIds={state.selectedIds} queue={queue} outside={browse.outside} rootUnavailable={rootUnavailable}
-              onClick={stripClick} onStep={browse.move} onGallery={() => browse.setMode('gallery')} onReopen={browse.canOpen ? () => void browse.openFolder() : undefined} />
-            : shown.length ? <SourceGrid items={shown} selectedIds={state.selectedIds} activeId={state.activeId} queue={queue} onClick={click}
-              onMove={(id, extend) => extend ? browse.extend(id) : browse.select(id)} onOpen={open} onClear={browse.clearSelection} lengthBadge
+          {shown.length ? <SourceGrid items={shown} selectedIds={state.selectedIds} activeId={state.activeId} queue={queue} onClick={click}
+              onMove={(id, extend) => extend ? browse.extend(id) : browse.select(id)} onOpen={openItem} onClear={browse.clearSelection} lengthBadge
               label={`${title} items`} rootUnavailable={rootUnavailable}
               position={{ restore: browse.galleryPosition, queryRevision: browse.queryRevision, report: (anchorId, offset) => { browse.galleryAt.current = { anchorId, offset }; } }} />
             : nothingHere === 'empty' ? <div className="fo-empty" role="status">

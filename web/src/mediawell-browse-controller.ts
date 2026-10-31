@@ -275,7 +275,8 @@ export function useBrowse(recordings: Recording[]) {
   const move = useCallback((delta: number) => dispatch({ type: 'step', delta, order }), [order]);
   // Text and its link belong to one source: with several selected, the aggregate names the group instead.
   const single = selection.length === 1 ? selected : null;
-  const text = useSourceText(single, state.inspector === 'text' && !!single);
+  // The Photo screen (picture-strip mode) reads the text too, to say whether the app has read any.
+  const text = useSourceText(single, (state.inspector === 'text' || state.mode === 'picture-strip') && !!single);
   const [linking, setLinking] = useState(false);
   const [linkError, setLinkError] = useState('');
   const linkable = !!single && single.source === 'folder' && single.kind !== 'text' && single.kind !== 'unsupported';

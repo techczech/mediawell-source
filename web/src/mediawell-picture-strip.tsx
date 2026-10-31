@@ -27,7 +27,7 @@ const NO_PICTURE: Partial<Record<CollectionItem['kind'], string>> = {
   unsupported: 'MultiWell has no view for this kind of file.',
 };
 
-function Picture({ item, queue, rootUnavailable, onReopen }: { item: CollectionItem; queue: PreviewQueue; rootUnavailable: boolean; onReopen?: () => void }) {
+export function Picture({ item, queue, rootUnavailable, onReopen }: { item: CollectionItem; queue: PreviewQueue; rootUnavailable: boolean; onReopen?: () => void }) {
   const [attempt, setAttempt] = useState(0);
   return <PictureAttempt key={`${item.id}:${attempt}`} item={item} queue={queue} rootUnavailable={rootUnavailable} onRetry={() => setAttempt(value => value + 1)} onReopen={onReopen} />;
 }
@@ -65,11 +65,11 @@ function Thumb({ item, queue, selected, active, rootUnavailable, onClick }: { it
   </button>;
 }
 
-export function PictureStrip({ items, active, selectedIds, queue, outside, rootUnavailable, onClick, onStep, onGallery, onReopen }: {
-  items: CollectionItem[]; active: CollectionItem; selectedIds: readonly string[]; queue: PreviewQueue; outside: boolean; rootUnavailable: boolean;
-  onClick: (click: CardClick) => void; onStep: (delta: number) => void; onGallery: () => void; onReopen?: () => void;
+/** The strip of neighbours: only the thumbnails near the scroll position are mounted, and the active one stays in view. */
+export function Strip({ items, active, selectedIds, queue, rootUnavailable, onClick, className, empty }: {
+  items: CollectionItem[]; active: CollectionItem; selectedIds: readonly string[]; queue: PreviewQueue; rootUnavailable: boolean;
+  onClick: (click: CardClick) => void; className?: string; empty?: string;
 }) {
-  const view = useRef<HTMLDivElement>(null);
   const strip = useRef<HTMLDivElement>(null);
   const [scroll, setScroll] = useState({ left: 0, width: 900 });
   const index = items.findIndex(item => item.id === active.id);
@@ -86,8 +86,6 @@ export function PictureStrip({ items, active, selectedIds, queue, outside, rootU
     observer.observe(element);
     return () => observer.disconnect();
   }, []);
-  // Focus lands in the picture view so arrow keys and Escape act on it at once.
-  useEffect(() => { if (!view.current?.contains(document.activeElement)) view.current?.focus({ preventScroll: true }); }, []);
   // The active source stays in view in the strip.
   useEffect(() => {
     const element = strip.current;
@@ -97,6 +95,21 @@ export function PictureStrip({ items, active, selectedIds, queue, outside, rootU
     else if (right > element.scrollLeft + element.clientWidth) element.scrollLeft = right - element.clientWidth;
     setScroll({ left: element.scrollLeft, width: element.clientWidth || 900 });
   }, [index]);
+  return <div ref={strip} className={className ?? 'mw-strip'} aria-label="Source strip" onScroll={event => setScroll({ left: event.currentTarget.scrollLeft, width: event.currentTarget.clientWidth || 900 })}>
+    {items.length ? <div className="mw-strip-track" style={{ width: range.total, paddingLeft: range.padLeft }} data-mounted={range.end - range.start}>
+      {items.slice(range.start, range.end).map(item => <Thumb key={item.id} item={item} queue={queue} selected={selected.has(item.id)} active={item.id === active.id} rootUnavailable={rootUnavailable} onClick={onClick} />)}
+    </div> : <p className="mw-strip-empty">{empty ?? 'No matching filenames. The selected source stays selected.'}</p>}
+  </div>;
+}
+
+export function PictureStrip({ items, active, selectedIds, queue, outside, rootUnavailable, onClick, onStep, onGallery, onReopen }: {
+  items: CollectionItem[]; active: CollectionItem; selectedIds: readonly string[]; queue: PreviewQueue; outside: boolean; rootUnavailable: boolean;
+  onClick: (click: CardClick) => void; onStep: (delta: number) => void; onGallery: () => void; onReopen?: () => void;
+}) {
+  const view = useRef<HTMLDivElement>(null);
+  const index = items.findIndex(item => item.id === active.id);
+  // Focus lands in the picture view so arrow keys and Escape act on it at once.
+  useEffect(() => { if (!view.current?.contains(document.activeElement)) view.current?.focus({ preventScroll: true }); }, []);
 
   function key(event: React.KeyboardEvent) {
     if ((event.target as HTMLElement).closest('input,textarea,select,[role=dialog]') || event.metaKey || event.ctrlKey || event.altKey) return;
@@ -115,10 +128,6 @@ export function PictureStrip({ items, active, selectedIds, queue, outside, rootU
       <span className="mw-picture-meta">{itemMeta(active)}</span>
     </div>
     <div className="mw-picture-canvas"><Picture item={active} queue={queue} rootUnavailable={rootUnavailable} onReopen={onReopen} /></div>
-    <div ref={strip} className="mw-strip" aria-label="Source strip" onScroll={event => setScroll({ left: event.currentTarget.scrollLeft, width: event.currentTarget.clientWidth || 900 })}>
-      {items.length ? <div className="mw-strip-track" style={{ width: range.total, paddingLeft: range.padLeft }} data-mounted={range.end - range.start}>
-        {items.slice(range.start, range.end).map(item => <Thumb key={item.id} item={item} queue={queue} selected={selected.has(item.id)} active={item.id === active.id} rootUnavailable={rootUnavailable} onClick={onClick} />)}
-      </div> : <p className="mw-strip-empty">No matching filenames. The selected source stays selected.</p>}
-    </div>
+    <Strip items={items} active={active} selectedIds={selectedIds} queue={queue} rootUnavailable={rootUnavailable} onClick={onClick} />
   </div>;
 }
