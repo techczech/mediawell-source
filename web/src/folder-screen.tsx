@@ -56,7 +56,7 @@ const FILTERS: { id: Exclude<KindFilter, 'every'>; label: string; Icon?: typeof 
   { id: 'document', label: 'Documents', Icon: FileText },
 ];
 
-export function FolderScreen({ browse, shell, banners, aside, status, onOpenSource }: {
+export function FolderScreen({ browse, shell, banners, aside, status, onOpenSource, onStart }: {
   browse: BrowseController;
   shell: FolderShell;
   /** Messages about the engine or library that sit above the grid. */
@@ -66,6 +66,8 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
   /** An extra note at the left of the bottom line. */
   status?: ReactNode;
   onOpenSource: (id: string) => void;
+  /** Back on the Folder root goes to Start. */
+  onStart?: () => void;
 }) {
   const queue = useMemo(() => new PreviewQueue(), []);
   useEffect(() => () => queue.dispose(), [queue]);
@@ -116,7 +118,7 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
   const hiddenLabel = browse.hidden ? ` · ${selection.length === 1 ? 'outside filter' : `${count(browse.hidden)} outside filter`}` : '';
 
   return <AppWindow
-    back={picture ? { label: `Back to ${title}`, onBack: () => browse.setMode('gallery') } : null}
+    back={picture ? { label: `Back to ${title}`, onBack: () => browse.setMode('gallery') } : onStart ? { label: 'Your folders', onBack: onStart } : null}
     location={<><h1 ref={shell.heading} tabIndex={-1} className="fo-name">{title}</h1>{folder && summary && (opened || summary.counts.media > 0) && <span className="fo-count">, {phrase}</span>}</>}
     tools={tools}
     find={{ value: state.query, onChange: browse.setQuery, label: 'Find in this folder', placeholder: 'Find in this folder', inputRef: shell.findInput, disabled: !folder || !folder.items.length }}

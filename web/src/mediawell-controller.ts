@@ -10,6 +10,8 @@ export type LibraryView='folder'|'browse'|'library'|'research'|'media';
 export function useMediaWell() {
   const preferences=usePreferences();
   const [view,setView]=useState<LibraryView>('folder');
+  // Start is the opening view until a folder (or the example) is open; Back from the Folder root returns to it.
+  const [atStart,setAtStart]=useState(true);
   const [panel,setPanel]=useState<string|null>(null);
   const [status,setStatus]=useState<Status|null>(null);
   const [recordings,setRecordings]=useState<Recording[]>([]);
@@ -36,6 +38,9 @@ export function useMediaWell() {
   const [inspector,setInspector]=useState(true);
   const research=useResearch(true);
   const browse=useBrowse(recordings);
+  const openKey=browse.active?.source==='folder'? browse.active.key:null;
+  useEffect(() => { if(openKey)
+    setAtStart(false); },[openKey]);
   const busy=searchPending||research.busy;
   const queryInput=useRef<HTMLInputElement>(null);
   const libraryInput=useRef<HTMLInputElement>(null);
@@ -94,6 +99,8 @@ export function useMediaWell() {
   },[mode,mediaKind,scope,status]);
   function switchView(next: LibraryView) {
     setView(next);
+    if(next==='folder')
+      setAtStart(false);
     setPanel(null);
     requestAnimationFrame(() => heading.current?.focus());
   }
@@ -245,7 +252,9 @@ export function useMediaWell() {
     { id: 'clear',label: 'Clear recording filter',shortcut: '',run: () => setScope('') },
     { id: 'refresh',label: 'Refresh archive coverage',shortcut: '',run: () => void refresh() },
     { id: 'inspector',label: 'Show or hide source player',shortcut: '',run: () => browsing? browse.toggleInspector():setInspector(v => !v) },
-    ...(browse.canOpen? [{ id: 'browse-open',label: 'Open folder',shortcut: '',run: () => { switchView(view==='browse'? 'browse':'folder'); void browse.openFolder(); } }]:[]),
+    ...(browse.canOpen? [{ id: 'browse-open',label: 'Open folder',shortcut: '',run: () => { if(!(view==='folder'&&atStart))
+          switchView(view==='browse'? 'browse':'folder');
+        void browse.openFolder(); } }]:[]),
     ...(browse.active?.source==='folder'&&browse.active.discovery==='running'? [{ id: 'browse-stop',label: 'Stop looking for files',shortcut: '',run: () => void browse.stop() }]:[]),
     ...(browse.active?.source==='folder'&&browse.active.discovery==='stopped'&&!browse.active.inventoryComplete&&!browse.active.disconnected? [{ id: 'browse-resume',label: 'Resume looking for files',shortcut: '',run: () => void browse.resume() }]:[]),
     ...browseCommands,
@@ -272,7 +281,7 @@ export function useMediaWell() {
     ]:[]),...desktop.commands,
   ];
   return {
-    preferences,view,switchView,panel,setPanel,heading,status,recordings,visible,loading,error,setError,
+    preferences,view,switchView,atStart,setAtStart,panel,setPanel,heading,status,recordings,visible,loading,error,setError,
     query,setQuery,queryInput,filter,setFilter,libraryInput,mediaKind,setMediaKind,mode,setMode,scope,setScope,sort,setSort,
     results,passages,selected,source,sourceId,playbackTime,setPlaybackTime,sourceLoading,selectSource,choose,coverage,searchLabel,searchSnapshot,search,busy,
     summarySelection,toggleSummary,instructions,setInstructions,startResearch,inspector,player,desktop,research,setup,commands,refresh,browse,commandSelected,commandDisabled

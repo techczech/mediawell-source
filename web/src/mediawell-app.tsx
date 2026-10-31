@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useEffect,useRef,type ReactNode } from 'react';
 import { Film,FolderOpen,HelpCircle,Images,LayoutList,Library,ListChecks,MessageSquare,Plus,Radio,Search,Settings2,Wrench,X } from 'lucide-react';
 import { registry } from '../../shared/mediawell-shell.mjs';
 import { DesktopPanel } from './archive-desktop';
@@ -11,6 +11,7 @@ import { TeachingPage,useTeaching } from './mediawell-onboarding';
 import { SetupPanel } from './mediawell-setup-panel';
 import { MediaBrowser } from './mediawell-browser';
 import { FolderScreen } from './folder-screen';
+import { StartScreen,useRememberOpenedFolders } from './start-screen';
 import './mediawell-views.css';
 import logo from './assets/mediawell-logo';
 function LibraryTable({ app }: {
@@ -257,25 +258,49 @@ export default function MediaWellApp() {
   const bindings=registry.bindingsOf(app.preferences.prefs.bindings);
   const commands=[...app.commands,...teaching.commands];
   const overlays=<Overlays app={app} commands={commands} />;
+  useRememberOpenedFolders(app.browse);
+  // The example opens through the teaching verbs; Start is left once the example reports itself open.
+  const exampleAsked=useRef(false);
+  useEffect(() => { if(exampleAsked.current&&teaching.state.example==='open') {
+    exampleAsked.current=false;
+    app.setAtStart(false);
+  } },[teaching.state.example]);
+  const shell={ bindings,onPalette: () => app.setPanel('commands'),onCheat: () => app.setPanel('help'),onSettings: () => void app.desktop.bridge?.openSettings?.(),heading: app.heading };
+  const banners=<>
+    {app.error&&<div className="error-message" role="alert">
+      {app.error}
+      <button onClick={() => void app.refresh()}>Refresh library</button>
+    </div>}
+    {app.desktop.error&&<div className="error-message" role="alert">
+      {app.desktop.error}
+      <button onClick={() => app.desktop.execute('desktop-refresh')}>Retry connection</button>
+    </div>}
+    {app.preferences.storageError&&<p role="alert">
+      {app.preferences.storageError}
+    </p>}
+  </>;
+  if(app.view==='folder'&&app.atStart&&app.panel!=='get-started')
+    return <div className="mw-app mw-view-folder">
+      <StartScreen
+        browse={app.browse}
+        shell={shell}
+        banners={banners}
+        example={{ disabled: !teaching.available||teaching.pending,onOpen: () => {
+          if(teaching.state.example==='open')
+            return app.setAtStart(false);
+          exampleAsked.current=true;
+          void teaching.change({ action: 'open' });
+        } }} />
+      {overlays}
+    </div>;
   if(app.view==='folder'&&app.panel!=='get-started')
     return <div className="mw-app mw-view-folder">
       <FolderScreen
         browse={app.browse}
-        shell={{ bindings,onPalette: () => app.setPanel('commands'),onCheat: () => app.setPanel('help'),onSettings: () => void app.desktop.bridge?.openSettings?.(),heading: app.heading,findInput: app.queryInput }}
+        shell={{ ...shell,findInput: app.queryInput }}
+        onStart={() => app.setAtStart(true)}
         onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }}
-        banners={<>
-          {app.error&&<div className="error-message" role="alert">
-            {app.error}
-            <button onClick={() => void app.refresh()}>Refresh library</button>
-          </div>}
-          {app.desktop.error&&<div className="error-message" role="alert">
-            {app.desktop.error}
-            <button onClick={() => app.desktop.execute('desktop-refresh')}>Retry connection</button>
-          </div>}
-          {app.preferences.storageError&&<p role="alert">
-            {app.preferences.storageError}
-          </p>}
-        </>}
+        banners={banners}
         aside={<SetupPanel
           setup={app.setup}
           desktopState={app.desktop.state}

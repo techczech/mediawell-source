@@ -22,7 +22,7 @@ const hex = (n, width) => n.toString(16).padStart(width, '0');
 const svg = label => `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="440"><rect width="640" height="440" fill="#cfdfdf"/><circle cx="320" cy="190" r="110" fill="#286758"/><text x="320" y="400" font-size="30" text-anchor="middle" fill="#2c3d3a">${label}</text></svg>`;
 
 // ---- Simulated engine ----
-const sim = { locations: new Map(), next: 1, scenario: 'small', listLog: [], closed: [], revoked: [], ignoreRendererClose: false, availCalls: 0 };
+const sim = { locations: new Map(), next: 1, scenario: 'small', listLog: [], closed: [], revoked: [], ignoreRendererClose: false, availCalls: 0, saved: [], remembered: 0 };
 // A `mix` folder (the Folder screen's checks) also holds recordings and text files; the others keep pictures and documents only.
 const MIX = { 9: ['document', 'pdf'], 5: ['video', 'mp4'], 7: ['audio', 'm4a'], 3: ['text', 'txt'] };
 const item = (location, n) => {
@@ -69,6 +69,9 @@ async function route(req, res) {
     sim.locations.delete(id);
     return send(200, { locationId: id, revoked: true });
   }
+  if (p === '/api/browse/workspaces') return send(200, { workspaces: sim.saved, nextOffset: null });
+  if (p === '/api/browse/remember') { sim.remembered++; return send(200, { workspaceId: hex(900 + sim.remembered, 32), inventoryNextOffset: null }); }
+  if (/^\/api\/browse\/workspaces\/[0-9a-f]{32}\/view$/.test(p)) return send(200, {});
   let m;
   if (p.startsWith('/api/images/')) return send(200, svg(p.split('/').pop()), 'image/svg+xml');
   if ((m = p.match(/^\/api\/browse\/locations\/([0-9a-f]{32})(?:\/(items|stop|resume|availability))?$/))) {
@@ -364,7 +367,7 @@ app.whenReady().then(async () => {
     await waitFor(() => read().then(r => r.total === 3), 'kept media');
     const opening = await visibleText();
     assert.doesNotMatch(opening, /\b(Browse|Library|Research Desk|Media)\b/, 'no old page name on the opening window: ' + opening.slice(0, 300));
-    assert.equal(await js(`document.querySelector('.aw-back')`), null, 'the opening window has nowhere to go back to');
+    assert.equal(await q('.aw-back'), 'Your folders', 'Back on the Folder root leads to Start');
     assert.equal(await js(`!!document.querySelector('.aw-find input[aria-label="Find in this folder"]') && !!document.querySelector('[aria-label="Command palette"]') && !!document.querySelector('[aria-label="Settings"]') && !!document.querySelector('.aw-cheat')`), true, 'Find, palette hint, Settings gear and shortcuts hint');
     assert.equal(await js(`document.querySelector('.aw-cheat').textContent.includes('Keyboard shortcuts')`), true);
     // Still looking: counts so far agree with each other at every poll, recordings show their length, only file names can be searched.
@@ -447,6 +450,48 @@ app.whenReady().then(async () => {
     await delay(300);
     const after = await js(`document.querySelector('.mw-gallery-scroll').scrollTop`);
     assert.ok(Math.abs(after - before) <= 2, `Back restores the scroll position: ${before} -> ${after} (opened ${first})`);
+  });
+
+  const startWindow = async saved => { window.setContentSize(1440, 900); sim.scenario = 'small'; sim.saved = saved; sim.remembered = 0; await window.loadURL(base + '#start'); await js('location.reload()'); await waitFor(() => js(`!!document.querySelector(".st-open")`), 'Start screen'); };
+  const row = (id, name, foundCount, inventoryComplete) => ({ workspaceId: hex(id, 32), view: { layout: 'grid', filter: '', sort: 'name' }, root: { name, foundCount, inventoryComplete, discovery: inventoryComplete ? 'complete' : 'running' } });
+
+  await section('START first launch shows only the button, the line and the example link', async () => {
+    await startWindow([]);
+    assert.equal(await q('.st-open'), 'Open a folder…');
+    assert.equal(await q('.st-line'), 'Your files stay where they are. Nothing is copied, changed or uploaded.');
+    assert.equal(await q('.st-ex'), 'Try it with an example folder');
+    assert.equal(await js(`document.querySelector(".st-recent")`), null, 'no Your folders list');
+    assert.equal(await js(`document.querySelector(".aw-back")`), null, 'nothing to go back to');
+    assert.equal(await js(`document.querySelector(".aw-find")`), null);
+    await shot('start-first');
+  });
+
+  await section('START a remembered folder shows its item count and no invented share; a failed reconnect marks it unavailable', async () => {
+    await startWindow([row(1, 'Exhibition research', 1240, true), row(2, 'Radio archive', 8312, false)]);
+    await waitFor(() => js(`document.querySelectorAll(".st-row").length===2`), 'remembered folders');
+    const rows = await js(`[...document.querySelectorAll(".st-row")].map(e => e.innerText.replace(/\\s+/g, " ").trim())`);
+    assert.deepEqual(rows, ['Exhibition research 1,240 items', 'Radio archive 8,312 items so far']);
+    assert.doesNotMatch(rows.join(), /%|searchable/);
+    await shot('start-remembered');
+    await click('.st-row');
+    await waitFor(() => js(`!!document.querySelector(".st-ico.warn")`), 'unavailable state');
+    assert.match(await q('.st-row', 'innerText'), /Exhibition research\s+Disk not connected\. Connect it or choose where it moved\./);
+    assert.doesNotMatch(await q('.st-col', 'innerText'), /copy was kept/i);
+    assert.equal(await js(`document.querySelectorAll(".st-ico.warn").length`), 1, 'only the folder that failed');
+    assert.equal(await js(`document.querySelector(".st-row").disabled`), false, 'it can be tried again');
+    await shot('start-unavailable');
+  });
+
+  await section('START opening a folder shows it, remembers it once, and Back on the Folder root returns to Start', async () => {
+    await startWindow([]);
+    await click('.st-open');
+    await waitFor(() => js(`!!document.querySelector(".fo") && !document.querySelector(".st-open")`), 'Folder screen');
+    await waitFor(() => sim.remembered === 1, 'folder remembered by the existing verb', 5000);
+    assert.equal(await q('.aw-back'), 'Your folders');
+    await delay(500);
+    assert.equal(sim.remembered, 1, 'remembered once');
+    await click('.aw-back');
+    await waitFor(() => js(`!!document.querySelector(".st-open") && !document.querySelector(".fo")`), 'Start again');
   });
 
   const failed = results.filter(r => !r.ok);

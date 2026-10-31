@@ -40,6 +40,9 @@ window.archiveDesktop = {
       if (!response.ok) throw new Error(`Error invoking remote method 'mediawell:browse-open': BrowseRefused: ${body.detail}`);
       return body as BrowseOpenResult;
     },
+    // Reconnecting a remembered folder fails the way a missing disk does.
+    reconnect: async () => { calls.push('browse.reconnect'); throw new Error("Error invoking remote method 'mediawell:workspace-reconnect': BrowseRefused: The folder could not be opened."); },
+    recoverPage: async () => ({ bindings: [], nextOffset: null }),
     close: async locationId => { calls.push('browse.close'); return (await realFetch('/__fixture/close?id=' + locationId)).json(); },
   },
 };
@@ -68,11 +71,12 @@ window.fetch = (async (input, options) => {
 
 Object.assign(window, { mediaWellRepairFixture: { calls, previews, setLibrary: (next: Recording[]) => { rows = next; }, command: (id: string) => commands.forEach(listener => listener(id)) } });
 createRoot(document.getElementById('root')!).render(<App />);
-// The Folder screen is the opening window. These checks cover the earlier Browse page, so they open it by its command
-// as soon as the app has registered its command listener, unless the address asks for the Folder screen with #folder.
+// Start is the opening window. These checks cover the earlier Browse page, so they open it by its command as soon as the
+// app has registered its command listener, unless the address asks for Start (#start) or the Folder screen (#folder, by Show folder).
 const earlierBrowse = (listeners: Set<(id: string) => void>) => {
-  if (location.hash.includes('folder')) return;
-  const open = () => { if (listeners.size) listeners.forEach(listener => listener('view-browse')); else requestAnimationFrame(open); };
+  if (location.hash.includes('start')) return;
+  const command = location.hash.includes('folder') ? 'view-folder' : 'view-browse';
+  const open = () => { if (listeners.size) listeners.forEach(listener => listener(command)); else requestAnimationFrame(open); };
   open();
 };
 earlierBrowse(commands);
