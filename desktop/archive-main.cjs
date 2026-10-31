@@ -8,7 +8,7 @@ const path = require('node:path');
 const { ArchiveRuntime, runtimeActions } = require('./archive-runtime.cjs');
 const { restoreArchiveRenderer } = require('./archive-renderer.cjs');
 const { mediaTarget, ArchiveMediaWindows } = require('./archive-media.cjs');
-const { bootstrapURL, exactOrigin, validateSender, chooseKind, allowNavigation, requestHeaders, modelLicenceURL, browseControlRoute } = require('./archive-security.cjs');
+const { ENGINE_CSP, bootstrapURL, exactOrigin, validateSender, chooseKind, allowNavigation, requestHeaders, modelLicenceURL, browseControlRoute } = require('./archive-security.cjs');
 const { prepareSupport, SUPPORT_REFUSED } = require('./mediawell-support.cjs');
 
 const smoke = process.argv.includes('--smoke-test');
@@ -201,7 +201,7 @@ async function launch() {
     const headers = { ...details.responseHeaders };
     if (exactOrigin(details.url, runtime.origin)) {
       for (const key of Object.keys(headers)) if (key.toLowerCase() === 'content-security-policy') delete headers[key];
-      headers['Content-Security-Policy'] = ["default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; media-src 'self' blob:; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"];
+      headers['Content-Security-Policy'] = [ENGINE_CSP];
     }
     callback({ responseHeaders: headers });
   });

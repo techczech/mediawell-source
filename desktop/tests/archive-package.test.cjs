@@ -10,7 +10,7 @@ const config = require('../archive-builder.cjs');
 const manifest = require('../../package.json');
 
 test('desktop identity, Apple Silicon target and packaging inputs are explicit', () => {
-  assert.equal(manifest.version, '0.4.0-alpha.2');
+  assert.equal(manifest.version, '0.4.0-alpha.3');
   assert.equal(manifest.productName, 'MultiWell');
   const lock = require('../../package-lock.json');
   assert.deepEqual([lock.name, lock.version, lock.packages[''].name, lock.packages[''].version], [manifest.name, manifest.version, manifest.name, manifest.version]);

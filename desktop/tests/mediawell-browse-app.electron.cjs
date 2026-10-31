@@ -11,6 +11,7 @@ const http = require('node:http');
 const { pathToFileURL } = require('node:url');
 const assert = require('node:assert/strict');
 const root = path.resolve(__dirname, '../..');
+const { ENGINE_CSP } = require('../archive-security.cjs');
 const scratch = process.env.MEDIAWELL_BROWSE_TEST_ROOT;
 const shots = process.env.MEDIAWELL_BROWSE_SCREENS;
 if (!scratch || !scratch.startsWith(path.join(root, '.build/repairs/')) || !shots) throw new Error('Isolated project scratch required.');
@@ -52,7 +53,7 @@ sim.linked = new Set(); sim.contentRanges = []; sim.contentMoved = false;
 
 async function route(req, res) {
   const url = new URL(req.url, 'http://x');
-  const send = (status, value, type = 'application/json') => { res.writeHead(status, { 'Content-Type': type }); res.end(type === 'application/json' ? JSON.stringify(value) : value); };
+  const send = (status, value, type = 'application/json') => { res.writeHead(status, { 'Content-Type': type, 'Content-Security-Policy': ENGINE_CSP }); res.end(type === 'application/json' ? JSON.stringify(value) : value); };
   const p = url.pathname;
   if (p === '/__fixture/open') {
     if (sim.scenario === 'cancel') return send(200, { opened: false });
@@ -82,6 +83,7 @@ async function route(req, res) {
   if (p === '/api/browse/remember') { sim.remembered++; return send(200, { workspaceId: hex(900 + sim.remembered, 32), inventoryNextOffset: null }); }
   if (/^\/api\/browse\/workspaces\/[0-9a-f]{32}\/view$/.test(p)) return send(200, {});
   let m;
+  if (p === '/api/images/broken') return send(200, 'this is not a picture', 'image/png');
   if (p.startsWith('/api/images/')) return send(200, svg(p.split('/').pop()), 'image/svg+xml');
   if ((m = p.match(/^\/api\/browse\/locations\/([0-9a-f]{32})(?:\/(items|stop|resume|availability))?$/))) {
     const location = sim.locations.get(m[1]);
@@ -127,7 +129,7 @@ async function route(req, res) {
   }
   const file = p.slice(1) || 'index.html';
   if (!['index.html', 'fixture.js', 'fixture.css'].includes(file)) return send(404, { detail: 'not found' });
-  fs.readFile(path.join(scratch, file)).then(data => { res.writeHead(200, { 'Content-Type': file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html' }); res.end(data); });
+  fs.readFile(path.join(scratch, file)).then(data => { res.writeHead(200, { 'Content-Type': file.endsWith('.js') ? 'text/javascript' : file.endsWith('.css') ? 'text/css' : 'text/html', 'Content-Security-Policy': ENGINE_CSP }); res.end(data); });
 }
 
 const results = [];
@@ -461,6 +463,46 @@ app.whenReady().then(async () => {
     assert.match(await js(`document.querySelector('.aw-loc').textContent`), /Nothing usable, 0 items/);
     assert.equal(await js(`document.querySelector('.aw-find input').disabled`), true);
     await shot('folder-empty');
+  });
+
+  // The page policy is the one the main process sets (ENGINE_CSP), so a picture the browser may not show fails here as it does in the app.
+  const pictures = () => js(`[...document.querySelectorAll('.mw-tile-art')].map(a => { const i = a.querySelector('img'); return { img: !!i, loaded: !!i && i.complete && i.naturalWidth > 0, note: a.querySelector('.mw-tile-placeholder small')?.textContent ?? null }; })`);
+  await section('FOLDER pictures of kept media show as real pictures on a clean launch', async () => {
+    await folderWindow('small');
+    await waitFor(() => js(`document.querySelectorAll('.mw-tile-art img').length >= 2`), 'picture tiles', 6000);
+    await delay(300);
+    const art = await pictures();
+    assert.ok(art.filter(a => a.img).length >= 2 && art.filter(a => a.img).every(a => a.loaded), 'every picture tile decodes: ' + JSON.stringify(art));
+  });
+  await section('FOLDER a picture that cannot be shown falls back to its placeholder, not a broken-image icon', async () => {
+    window.setContentSize(1440, 900); sim.scenario = 'small';
+    await window.loadURL(base + '#folder-broken'); await js('location.reload()');
+    await waitFor(() => js(`!!document.querySelector('.fo') && document.querySelectorAll('.mw-tile').length >= 3`), 'kept media with a broken picture', 6000);
+    await waitFor(() => js(`[...document.querySelectorAll('.mw-tile')].every(t => !t.textContent.includes('Preparing'))`), 'previews settled', 6000);
+    await delay(300);
+    const art = await pictures();
+    assert.ok(art.every(a => !a.img || a.loaded), 'no tile keeps an image that failed: ' + JSON.stringify(art));
+    assert.ok(art.some(a => a.note === 'Preview could not be made'), 'the undecodable picture shows its placeholder text: ' + JSON.stringify(art));
+  });
+  await section('GET STARTED a removal that committed but lost its answer shows no error; a real failure still does', async () => {
+    window.setContentSize(1440, 900); sim.scenario = 'small';
+    const remove = async mode => {
+      await window.loadURL(base + '#folder-teaching'); await js('location.reload()');
+      await waitFor(() => js(`!!document.querySelector('.fo')`), 'Folder screen');
+      await js(`window.mediaWellRepairFixture.teachingMode.mode = ${JSON.stringify(mode)}`);
+      await click('[aria-label="Folder menu"]');
+      await clickText('.fo-pop [role=menuitem]', 'Get started');
+      await waitFor(() => js(`!!document.querySelector('.mw-example')`), 'Get started page');
+      await waitFor(() => js(`[...document.querySelectorAll('.mw-example button')].some(b => b.textContent === 'Remove example' && !b.disabled)`), 'Remove example offered');
+      await clickText('.mw-example button', 'Remove example');
+      await waitFor(() => js(`window.mediaWellRepairFixture.calls.includes('teaching.remove')`), 'removal asked');
+      await delay(1500); // the settled-state check reads again before it decides
+    };
+    await remove('lose');
+    assert.equal(await js(`document.querySelector('[role=alert]')?.textContent ?? null`), null, 'a committed removal shows no error');
+    assert.equal(await js(`document.querySelector('.mw-example button').textContent`), 'Open example', 'the page shows the removed state');
+    await remove('fail');
+    assert.match(await js(`document.querySelector('[role=alert]')?.textContent ?? ''`), /The example action did not complete/, 'a real failure still shows the error');
   });
 
   await section('FOLDER Back returns to the same scroll position', async () => {

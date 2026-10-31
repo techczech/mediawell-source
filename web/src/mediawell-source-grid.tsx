@@ -66,14 +66,18 @@ function Card({ item, queue, selected, active, tab, rootUnavailable, length, onC
   onClick: (click: CardClick) => void; onOpen: (id: string) => void;
 }) {
   const preview = usePreview(queue, item.id, item.previewUrl);
-  const note = preview?.state === 'ready' ? null : previewNote(item, preview?.state === 'failed', rootUnavailable, preview?.state === 'failed' ? preview.refusal : undefined);
+  // A picture the browser cannot decode or is not allowed to show falls back to the placeholder, never the broken-image glyph.
+  const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
+  const shown = preview?.state === 'ready' && preview.url !== brokenUrl ? preview : null;
+  const failed = preview?.state === 'failed' || (preview?.state === 'ready' && !shown);
+  const note = shown ? null : previewNote(item, failed, rootUnavailable, preview?.state === 'failed' ? preview.refusal : undefined);
   return <button
     type="button" className={`mw-tile${selected ? ' selected' : ''}${active ? ' active' : ''}`} data-id={item.id} aria-pressed={selected} tabIndex={tab ? 0 : -1}
     style={{ height: ROW }} title={item.name}
     onClick={event => onClick({ id: item.id, toggle: event.metaKey, extend: event.shiftKey && !event.metaKey })}
     onDoubleClick={event => { if (!event.metaKey && !event.shiftKey) onOpen(item.id); }}>
     <span className="mw-tile-art" style={{ height: CARD.image }}>
-      {preview?.state === 'ready' ? <img src={preview.url} alt="" draggable={false} /> : <span className="mw-tile-placeholder">
+      {shown ? <img src={shown.url} alt="" draggable={false} onError={() => setBrokenUrl(shown.url)} /> : <span className="mw-tile-placeholder">
         <Glyph kind={item.kind} />
         {note && <small>{note}</small>}
         {!note && item.previewUrl && <small>Preparing preview…</small>}

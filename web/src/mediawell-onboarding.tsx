@@ -26,6 +26,27 @@ export type TeachingAdapter={
   state(): Promise<TeachingState>;
   change(request: TeachingRequest): Promise<TeachingState>;
 };
+/** Whether the committed teaching state is the one this request asks for. */
+const asked=(request: TeachingRequest,s: TeachingState) => {
+  if(request.action==='tried')
+    return s.tried.includes(request.chapter);
+  if(request.action==='remove')
+    return s.example!=='open';
+  if(request.action==='open')
+    return s.example==='open'&&s.project==='example';
+  return request.action==='hide'? s.hidden:!s.hidden;
+};
+/** After a rejected change: the native state when it already shows the requested outcome, otherwise null. The engine may still be restarting, so a few reads. */
+export async function settledState(adapter: TeachingAdapter,request: TeachingRequest,attempts=3,wait=400): Promise<TeachingState|null> {
+  for(let attempt=0;attempt<attempts;attempt++) {
+    try {
+      const s=await adapter.state();
+      return asked(request,s)? s:null;
+    }
+    catch { await new Promise(resolve => setTimeout(resolve,wait)); }
+  }
+  return null;
+}
 const initial: TeachingState={ revision: 0,example: 'absent',project: 'library',hidden: false,tried: [] };
 export function useTeaching(app: MediaWellController) {
   const adapter=app.desktop.bridge?.teaching;
@@ -90,6 +111,14 @@ export function useTeaching(app: MediaWellController) {
       return true;
     }
     catch {
+      // Removing or opening the example restarts the engine, and the answer to this request can be lost or
+      // refused as a repeat while the change itself committed. The native record decides, not the rejection.
+      const now=await settledState(adapter!,request);
+      if(now) {
+        setState(now);
+        setSettingVisible(!now.hidden);
+        return true;
+      }
       setError('The example action did not complete. Reopen Get started to check its state, then retry.');
       return false;
     }

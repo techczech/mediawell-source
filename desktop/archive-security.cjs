@@ -65,4 +65,8 @@ function requestHeaders(details, origin, token, contentsId) {
   return headers;
 }
 
-module.exports = { exactOrigin, bootstrapURL, trustedDocument, validateSender, chooseKind, allowNavigation, requestHeaders, modelLicenceURL, browseControlRoute };
+// The page policy the main process puts on every engine response. Pictures reach the page as
+// blob: URLs (the preview queue fetches, checks and then hands the bytes to <img>), so img-src needs blob:.
+const ENGINE_CSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+module.exports = { ENGINE_CSP, exactOrigin, bootstrapURL, trustedDocument, validateSender, chooseKind, allowNavigation, requestHeaders, modelLicenceURL, browseControlRoute };
