@@ -223,6 +223,22 @@ class LocationRegistry:
             raise refusal('changed')
         return location, item
 
+    def ensure_granted(self, location_id):
+        """Raises unless the grant is live, judged under the locks revocation takes.
+
+        `revoke` and `close` unregister the location under `self._lock` and then set
+        `location.revoked` under `location.lock` before they return. This check takes the same
+        locks, so it is ordered against them: a check that starts after revocation has returned
+        always refuses; one that passed was ordered before the revocation.
+        """
+        with self._lock:
+            location = self._locations.get(location_id) if isinstance(location_id, str) else None
+        if location is None:
+            raise BrowseError(*UNKNOWN)
+        with location.lock:
+            if location.revoked:
+                raise BrowseError(*UNKNOWN)
+
     def open_source(self, location_id, item_id, revision):
         """The checked source handle for an issued reference; the shared adapter for consumers."""
         location, item = self.resolve(location_id, item_id, revision)

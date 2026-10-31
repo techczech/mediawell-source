@@ -114,7 +114,8 @@ async function route(req, res) {
     if (m[3] === 'associated-text') return sim.linked.has(m[2]) ? send(200, { association: link, mime: 'text/plain', text: TRANSCRIPT }) : send(404, { detail: 'No accompanying text is linked.' });
     // content: single byte ranges of at most 1 MiB, like the engine's checked route.
     if (location.rootGone || sim.contentMoved) return send(409, { detail: 'The folder is unavailable or was replaced. Open it again.' });
-    const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || 'bytes=0-');
+    if (!req.headers.range) return send(400, { detail: 'Ask for a byte range.' }); // like the engine: a media element always sends Range
+    const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range);
     if (!range) return send(416, { detail: 'Ask for one byte range.' });
     sim.contentRanges.push(req.headers.range || '');
     const start = range[1] === '' ? Math.max(WAV.length - Number(range[2]), 0) : Number(range[1]);

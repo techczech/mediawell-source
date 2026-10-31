@@ -451,7 +451,8 @@ class RouteRepairTests(unittest.TestCase):
             assert tail.status_code == 206 and tail.content == audio[-8:], tail.status_code
             whole = content('talk.wav', 'bytes=0-')
             assert whole.status_code == 206 and whole.content == audio, whole.status_code
-            assert content('talk.wav').status_code == 206
+            bare = content('talk.wav')
+            assert bare.status_code == 400 and bare.content.count(b'RIFF') == 0 and 'content-range' not in bare.headers, bare.status_code
             assert content('talk.wav', f'bytes={{size}}-').status_code == 416
             for bad in ('bytes=0-1,4-5', 'items=0-1', 'bytes=-', 'bytes=9-2'):
                 assert content('talk.wav', bad).status_code in (416, 422), bad
@@ -459,6 +460,99 @@ class RouteRepairTests(unittest.TestCase):
             refused = content('fake.wav', 'bytes=0-9')
             assert refused.status_code == 415 and b'alert' not in refused.content, refused.status_code
             assert content('a.png', 'bytes=0-9').status_code == 415
+            print('ok')
+        ''')
+
+    def test_engine_content_route_revocation_admission_and_response_budget(self):
+        self.run_engine(f'''
+            import asyncio
+            from tests.test_browse_access_repairs import wav
+            from rag_worker import browse_api, browse_sources, source_handles
+            base = Path(os.environ['TEST_BASE'])
+            folder = base / 'granted'
+            audio = wav()
+            (folder / 'talk.wav').write_bytes(audio)
+            location = grant(folder).json()['locationId']
+            settle(location)
+            row = {{r['name']: r for r in get(f'/api/browse/locations/{{location}}/items').json()['items']}}['talk.wav']
+            def content():
+                return record(client.get(f"/api/browse/items/{{location}}/{{row['itemId']}}/content", params={{'revision': row['revision']}}, headers=dict(AUTH, Range='bytes=0-')))
+            slots = browse_api._content_slots
+            def free():
+                held = [s for s in iter(lambda: slots.acquire(blocking=False), False)]
+                for _ in held:
+                    slots.release()
+                return len(held)
+            assert free() == browse_api.CONTENT_SLOTS == 8
+            assert content().status_code == 206 and free() == 8, 'a finished response must give its slot back'
+            # 1. Revocation during the read: the admitted request must not carry bytes.
+            real_check = source_handles.SourceHandle.ensure_unchanged
+            def revoking_check(self):
+                real_check(self)  # the metadata check passes; revocation lands right after it
+                browse_api.registry.revoke(location)
+            source_handles.SourceHandle.ensure_unchanged = revoking_check
+            during = content()
+            source_handles.SourceHandle.ensure_unchanged = real_check
+            assert during.status_code in (404, 409) and audio[:16] not in during.content, ('read admitted after revocation', during.status_code)
+            assert free() == 8
+            location = grant(folder).json()['locationId']
+            settle(location)
+            row = {{r['name']: r for r in get(f'/api/browse/locations/{{location}}/items').json()['items']}}['talk.wav']
+            source_handles.SourceHandle.ensure_unchanged = revoking_check
+            try:
+                browse_api.sources.content(location, row['itemId'], row['revision'], 0, None)
+                raise AssertionError('the service released bytes after revocation')
+            except browse_api.BrowseError:
+                pass
+            finally:
+                source_handles.SourceHandle.ensure_unchanged = real_check
+            # 1b. Revocation after the service has the bytes but before they are sent.
+            location = grant(folder).json()['locationId']
+            settle(location)
+            row = {{r['name']: r for r in get(f'/api/browse/locations/{{location}}/items').json()['items']}}['talk.wav']
+            real_content = browse_sources.BrowseSources.content
+            def late(self, *args):
+                result = real_content(self, *args)
+                browse_api.registry.revoke(location)
+                return result
+            browse_sources.BrowseSources.content = late
+            after = content()
+            browse_sources.BrowseSources.content = real_content
+            assert after.status_code == 404 and audio[:16] not in after.content, ('bytes sent after revocation', after.status_code)
+            assert content().status_code == 404 and free() == 8
+            # 3. Budget: with every slot taken the route answers 503 with Retry-After and no bytes.
+            location = grant(folder).json()['locationId']
+            settle(location)
+            row = {{r['name']: r for r in get(f'/api/browse/locations/{{location}}/items').json()['items']}}['talk.wav']
+            taken = [slots.acquire(blocking=False) for _ in range(8)]
+            busy = content()
+            for _ in taken:
+                slots.release()
+            assert busy.status_code == 503 and busy.headers.get('retry-after') and audio[:16] not in busy.content, busy.status_code
+            assert free() == 8
+            # Release on each way a response can end: sent, send failure, cancellation, never sent.
+            def run(send_behaviour):
+                assert slots.acquire(blocking=False)
+                response = browse_api._SlotResponse(b'x', status_code=206)
+                async def send(message):
+                    if message['type'] == 'http.response.body':
+                        send_behaviour()
+                async def go():
+                    await response({{'type': 'http', 'method': 'GET', 'headers': []}}, None, send)
+                try:
+                    asyncio.run(go())
+                except BaseException as error:
+                    return type(error).__name__
+            def fail():
+                raise OSError('client went away')
+            def cancel():
+                raise asyncio.CancelledError()
+            assert run(lambda: None) is None and free() == 8
+            assert run(fail) == 'OSError' and free() == 8, 'slot leaked on a failed send'
+            assert run(cancel) == 'CancelledError' and free() == 8, 'slot leaked on cancellation'
+            assert slots.acquire(blocking=False)
+            browse_api._SlotResponse(b'x'); import gc; gc.collect()
+            assert free() == 8, 'slot leaked when a response was dropped unsent'
             print('ok')
         ''')
 

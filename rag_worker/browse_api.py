@@ -13,6 +13,7 @@ Previews are cached in this engine's memory only; engine start touches no cache 
 import hmac
 import os
 import re
+import threading
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import Response
@@ -171,22 +172,72 @@ def item_read(location_id: str = LocationId, item_id: str = ItemId, revision: st
 
 
 _RANGE = re.compile(r'bytes=(\d{0,16})-(\d{0,16})')
+# At most this many content responses (each up to READ_MAX_BYTES) exist at once, counted from
+# before the file is read until the response has finished sending or has failed.
+CONTENT_SLOTS = 8
+_content_slots = threading.BoundedSemaphore(CONTENT_SLOTS)
+
+
+class _SlotResponse(Response):
+    """Holds a content slot for its lifetime and releases it exactly once.
+
+    Release runs on normal completion, a failed send, cancellation (client gone) and, as a last
+    resort, when the object is discarded unsent. Immediately before the bytes are sent it checks
+    the grant again, so a revoked folder's bytes are replaced by a refusal.
+    """
+
+    def __init__(self, *args, still_granted=None, **kwargs):
+        self._slot_held = False  # taken over from the caller only once construction succeeded
+        self._still_granted = still_granted
+        super().__init__(*args, **kwargs)
+        self._slot_held = True
+
+    def _release(self):
+        if self._slot_held:
+            self._slot_held = False
+            _content_slots.release()
+
+    async def __call__(self, scope, receive, send):
+        try:
+            if self._still_granted is not None:
+                try:
+                    self._still_granted()
+                except BrowseError as error:
+                    refused = Response(error.detail, status_code=error.status, media_type='text/plain')
+                    return await refused(scope, receive, send)
+            await super().__call__(scope, receive, send)
+        finally:
+            self._release()
+
+    def __del__(self):
+        self._release()
 
 
 @router.get('/items/{location_id}/{item_id}/content')
 def item_content(request: Request, location_id: str = LocationId, item_id: str = ItemId, revision: str = Revision):
     """A sound or video source for a player: single-range `Range` requests, at most 1 MiB per answer.
-    It reads through the same checked source handle as `/read`; no range, no path, no extra grant."""
+    It reads through the same checked source handle as `/read`; no range, no path, no extra grant.
+    A request without `Range` is refused: the media element always sends one, and answering
+    a bare GET would hand out a partial body that looks like the whole."""
     header = request.headers.get('range')
-    found = _RANGE.fullmatch(header.strip()) if header else None
-    if header and (not found or (not found[1] and not found[2])):
+    if not header:
+        raise HTTPException(400, 'Ask for a byte range.', headers={'Accept-Ranges': 'bytes'})
+    found = _RANGE.fullmatch(header.strip())
+    if not found or (not found[1] and not found[2]):
         raise HTTPException(416, 'Ask for one byte range.')
-    first = (int(found[1]) if found[1] else None) if found else 0
-    last = (int(found[2]) if found[2] else None) if found else None
-    data, mime, start, size = _call(sources.content, location_id, item_id, revision, first, last)
-    return Response(data, status_code=206, media_type=mime, headers={
-        'Content-Range': f'bytes {start}-{start + len(data) - 1}/{size}', 'Accept-Ranges': 'bytes',
-        'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-MediaWell-Revision': revision})
+    first = int(found[1]) if found[1] else None
+    last = int(found[2]) if found[2] else None
+    if not _content_slots.acquire(blocking=False):
+        raise HTTPException(503, 'MultiWell is busy streaming. Try again in a moment.', headers={'Retry-After': '1'})
+    try:
+        data, mime, start, size = _call(sources.content, location_id, item_id, revision, first, last)
+        return _SlotResponse(data, status_code=206, media_type=mime, headers={
+            'Content-Range': f'bytes {start}-{start + len(data) - 1}/{size}', 'Accept-Ranges': 'bytes',
+            'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-MediaWell-Revision': revision},
+            still_granted=lambda: registry.ensure_granted(location_id))
+    except BaseException:
+        _content_slots.release()
+        raise
 
 
 @router.get('/items/{location_id}/{item_id}/text')
