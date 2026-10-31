@@ -169,10 +169,10 @@ class BrowseSources:
                 raise refusal(error.reason) from None
         # Revocation and release: admission to this route is the grant check below, under the
         # registry's locks. The caller repeats `ensure_granted` immediately before the response
-        # bytes go out. Revocation that has returned therefore stops every later check, and no
-        # response is released after it; a response whose last check passed before revocation
-        # took the lock is ordered before it. The bytes are never held back by a lock while
-        # sending, so a slow client cannot stall revocation.
+        # bytes go out. Revocation that has returned therefore stops every later check. A response
+        # whose last check passed may finish sending after revocation returns: at most one
+        # chunk, read under a valid grant (see the browse authority decision). Revocation does not
+        # wait for sends, so a slow client cannot stall it.
         self.registry.ensure_granted(location_id)
         return data, mime, start, size
 
