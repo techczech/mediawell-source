@@ -67,7 +67,7 @@ export type Collection = {
 };
 
 export type BrowseSort = 'folder' | 'name' | 'kind';
-export type BrowseMode = 'gallery' | 'picture-strip';
+export type BrowseMode = 'gallery' | 'picture-strip' | 'recording';
 export type InspectorView = 'closed' | 'details' | 'text';
 /** What the Folder screen's filters pick: 'every' shows every row (the older pages); 'media' is the Folder screen's All, the three
  *  groups a person can open (pictures, recordings, documents), leaving text files and unsupported files out. */
@@ -127,7 +127,7 @@ export type BrowseAction =
   | { type: 'step'; delta: number; order: readonly string[] }
   /** Picture and strip needs an active item; `position` records the gallery being left. */
   | { type: 'mode'; mode: BrowseMode; position?: GalleryPosition }
-  | { type: 'open'; id: string; position?: GalleryPosition }
+  | { type: 'open'; id: string; position?: GalleryPosition; mode?: Exclude<BrowseMode, 'gallery'> }
   | { type: 'inspector'; inspector: InspectorView }
   | { type: 'query'; query: string }
   | { type: 'sort'; sort: BrowseSort }
@@ -255,15 +255,15 @@ function reduceBrowse(state: BrowseState, action: BrowseAction): BrowseState {
       const current = state.collections[action.key];
       return current ? { ...state, collections: { ...state.collections, [action.key]: { ...current, failure: action.message, disconnected: false } } } : state;
     }
-    case 'select': return action.id === null ? clear(state, { mode: state.mode === 'picture-strip' ? 'gallery' : state.mode, galleryPosition: state.galleryPosition, notice: null })
+    case 'select': return action.id === null ? clear(state, { mode: 'gallery', galleryPosition: state.galleryPosition, notice: null })
       : selecting(state, selectOne(action.id), action.reveal);
     case 'toggle': return selecting(state, toggle(state, action.id), true);
     case 'extend': return selecting(state, extend(state, action.id, action.order), true);
     case 'step': { const next = step(state, action.order, action.delta); return next ? selecting(state, next) : state; }
     case 'mode':
-      if (action.mode === state.mode || (action.mode === 'picture-strip' && !state.activeId)) return state;
-      return { ...state, mode: action.mode, galleryPosition: action.mode === 'picture-strip' ? action.position ?? state.galleryPosition : state.galleryPosition };
-    case 'open': return { ...selecting(state, selectOne(action.id), true), mode: 'picture-strip', galleryPosition: state.mode === 'gallery' ? action.position ?? state.galleryPosition : state.galleryPosition };
+      if (action.mode === state.mode || (action.mode !== 'gallery' && !state.activeId)) return state;
+      return { ...state, mode: action.mode, galleryPosition: action.mode !== 'gallery' ? action.position ?? state.galleryPosition : state.galleryPosition };
+    case 'open': return { ...selecting(state, selectOne(action.id), true), mode: action.mode ?? 'picture-strip', galleryPosition: state.mode === 'gallery' ? action.position ?? state.galleryPosition : state.galleryPosition };
     case 'inspector': return { ...state, inspector: action.inspector };
     case 'query': return { ...state, query: action.query.slice(0, 200) };
     case 'sort': return { ...state, sort: action.sort };

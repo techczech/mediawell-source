@@ -10,6 +10,8 @@ import { PreviewQueue } from './mediawell-browse-previews';
 import { SourceGrid, type CardClick } from './mediawell-source-grid';
 import { SourceInspector } from './mediawell-source-inspector';
 import { PhotoScreen } from './photo-screen';
+import { RecordingScreen } from './recording-screen';
+import { playback } from './recording-player';
 import { LinkTextDialog } from './mediawell-link-text';
 import { RegistrationPanel } from './mediawell-registration';
 import { SelectedTaskPanel } from './mediawell-task-panel';
@@ -26,6 +28,7 @@ export type FolderShell = {
   findInput: RefObject<HTMLInputElement | null>;
 };
 
+const isRecording = (kind?: string) => kind === 'audio' || kind === 'video';
 const count = (value: number) => value.toLocaleString('en-GB');
 const items = (value: number) => `${count(value)} ${value === 1 ? 'item' : 'items'}`;
 
@@ -71,6 +74,8 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
 }) {
   const queue = useMemo(() => new PreviewQueue(), []);
   useEffect(() => () => queue.dispose(), [queue]);
+  // The player outlives the Recording screen (playback goes on behind the folder) but not the Folder screen.
+  useEffect(() => () => playback.stop(), []);
   // A refused preview (source moved, changed or replaced) asks for a fresh checked answer about the folder.
   useEffect(() => { queue.onRefused = () => { browse.recheck(); void browse.workspaces.recheck(); }; return () => { queue.onRefused = null; }; }, [queue, browse.recheck]);
   // This screen opens with every filter on All and the details panel closed, and hands the controller back as it found it.
@@ -87,6 +92,7 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
   const summary = folder ? folderSummary(folder) : null;
   const shown = folder ? visible : [];
   const picture = !!folder && browse.mode === 'picture-strip' && !!selected;
+  const recording = !!folder && browse.mode === 'recording' && !!selected && isRecording(selected.kind);
   const rootUnavailable = folder?.root === 'unavailable';
   const title = !folder ? 'MultiWell' : opened ? folder.title : 'Kept in MultiWell';
   const filtered = state.kind !== 'media' || !!state.query.trim();
@@ -97,16 +103,20 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
   const emptyView: ViewState = !opened ? 'no-folder' : browse.view === 'failed' || browse.view === 'disconnected' || browse.view === 'unavailable' ? browse.view : summary?.phase === 'looking' ? 'searching' : 'stopped';
   const nothingHere = folder && summary && !shown.length ? (summary.counts.media > 0 ? 'filtered' : summary.phase === 'empty' && opened ? 'empty' : 'other') : null;
 
-  // A plain click opens what has a screen (pictures) and otherwise selects with its details; Command and Shift select.
+  // A plain click opens what has a screen (pictures, recordings) and otherwise selects with its details; Command and Shift select.
   const click = ({ id, toggle, extend }: CardClick) => {
     if (toggle) return browse.toggle(id);
     if (extend) return browse.extend(id);
-    if (shown.find(item => item.id === id)?.kind === 'image') return open(id);
+    if (hasScreen(id)) return open(id);
     browse.select(id, true);
   };
-  const open = (id: string) => { browse.openPicture(id); browse.setInspector('closed'); };
-  // Enter and double-click do what a plain click does: pictures have the Photo screen, the other kinds only select until theirs exist.
-  const openItem = (id: string) => shown.find(item => item.id === id)?.kind === 'image' ? open(id) : browse.select(id, true);
+  const hasScreen = (id: string) => { const kind = shown.find(item => item.id === id)?.kind; return kind === 'image' || isRecording(kind); };
+  const open = (id: string) => {
+    if (isRecording(shown.find(item => item.id === id)?.kind)) browse.openRecording(id); else browse.openPicture(id);
+    browse.setInspector('closed');
+  };
+  // Enter and double-click do what a plain click does: pictures and recordings have their screens, the other kinds only select until theirs exist.
+  const openItem = (id: string) => hasScreen(id) ? open(id) : browse.select(id, true);
 
   const looking = folder?.discovery === 'running';
   const tools = opened ? <>
@@ -127,6 +137,13 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
   </>;
 
   const hiddenLabel = browse.hidden ? ` · ${selection.length === 1 ? 'outside filter' : `${count(browse.hidden)} outside filter`}` : '';
+
+  // The link dialog is the Recording screen's "Add one you already have…"; it sits above the screen it was asked from.
+  if (recording) return <>
+    <RecordingScreen browse={browse} shell={shell} player={playback} recordings={shown.filter(item => isRecording(item.kind))} active={selected!} title={title}
+      rootUnavailable={rootUnavailable} notices={notices} />
+    {browse.linking && selected && <LinkTextDialog target={selected} collections={state.order.map(key => state.collections[key])} onClose={browse.closeLink} onLinked={browse.text.refresh} />}
+  </>;
 
   if (picture) return <PhotoScreen browse={browse} shell={shell} queue={queue} pictures={shown.filter(item => item.kind === 'image')} active={selected!} title={title} path={folder?.path ?? ''}
     rootUnavailable={rootUnavailable} notices={notices} />;

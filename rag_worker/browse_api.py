@@ -170,6 +170,25 @@ def item_read(location_id: str = LocationId, item_id: str = ItemId, revision: st
     return _call(sources.read, location_id, item_id, revision, offset, length)
 
 
+_RANGE = re.compile(r'bytes=(\d{0,16})-(\d{0,16})')
+
+
+@router.get('/items/{location_id}/{item_id}/content')
+def item_content(request: Request, location_id: str = LocationId, item_id: str = ItemId, revision: str = Revision):
+    """A sound or video source for a player: single-range `Range` requests, at most 1 MiB per answer.
+    It reads through the same checked source handle as `/read`; no range, no path, no extra grant."""
+    header = request.headers.get('range')
+    found = _RANGE.fullmatch(header.strip()) if header else None
+    if header and (not found or (not found[1] and not found[2])):
+        raise HTTPException(416, 'Ask for one byte range.')
+    first = (int(found[1]) if found[1] else None) if found else 0
+    last = (int(found[2]) if found[2] else None) if found else None
+    data, mime, start, size = _call(sources.content, location_id, item_id, revision, first, last)
+    return Response(data, status_code=206, media_type=mime, headers={
+        'Content-Range': f'bytes {start}-{start + len(data) - 1}/{size}', 'Accept-Ranges': 'bytes',
+        'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'X-MediaWell-Revision': revision})
+
+
 @router.get('/items/{location_id}/{item_id}/text')
 def item_text(location_id: str = LocationId, item_id: str = ItemId, revision: str = Revision):
     return _call(sources.text, location_id, item_id, revision)

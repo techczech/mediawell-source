@@ -142,6 +142,33 @@ class BrowseSources:
                 'offset': offset, 'length': len(data), 'sizeBytes': size, 'eof': offset + len(data) >= size,
                 'data': base64.b64encode(data).decode('ascii')}
 
+    def content(self, location_id, item_id, revision, first, last):
+        """One byte range of a sound or video source for a player's range request.
+
+        `first`/`last` follow an HTTP `bytes=` range: `first` None means the final `last` bytes.
+        The range is clipped to READ_MAX_BYTES; the caller learns the real span from the result.
+        Same checks as `read`: the issued reference, the opened descriptor's detected media type
+        at every range, and an unchanged file after the read. Returns (data, mime, start, size).
+        """
+        location, item = self.registry.resolve(location_id, item_id, revision)
+        if item.kind not in ('audio', 'video'):
+            raise BrowseError(*UNSUPPORTED_KIND)
+        with self.registry.open_source(location_id, item_id, revision) as handle:
+            try:
+                mime = media_type(handle, item.kind, self._probe(location))
+                size = handle.size
+                start = max(size - last, 0) if first is None else first
+                if start >= size:
+                    raise BrowseError(416, 'That part of the recording does not exist.')
+                end = size - 1 if first is None or last is None else min(last, size - 1)
+                if end < start:
+                    raise BrowseError(416, 'That part of the recording does not exist.')
+                data = handle.read(start, min(end - start + 1, READ_MAX_BYTES))
+                handle.ensure_unchanged()
+            except SourceRefused as error:
+                raise refusal(error.reason) from None
+        return data, mime, start, size
+
     def text(self, location_id, item_id, revision):
         location, item = self.registry.resolve(location_id, item_id, revision)
         if item.kind != 'text':

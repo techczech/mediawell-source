@@ -276,7 +276,7 @@ export function useBrowse(recordings: Recording[]) {
   // Text and its link belong to one source: with several selected, the aggregate names the group instead.
   const single = selection.length === 1 ? selected : null;
   // The Photo screen (picture-strip mode) reads the text too, to say whether the app has read any.
-  const text = useSourceText(single, (state.inspector === 'text' || state.mode === 'picture-strip') && !!single);
+  const text = useSourceText(single, (state.inspector === 'text' || state.mode !== 'gallery') && !!single);
   const [linking, setLinking] = useState(false);
   const [linkError, setLinkError] = useState('');
   const linkable = !!single && single.source === 'folder' && single.kind !== 'text' && single.kind !== 'unsupported';
@@ -287,7 +287,9 @@ export function useBrowse(recordings: Recording[]) {
     try { await browseApi.unlink(ref); } catch (error) { setLinkError(error instanceof Error ? error.message : 'The link could not be removed.'); }
     text.refresh();
   };
-  const setMode = (mode: BrowseMode) => dispatch({ type: 'mode', mode, ...(mode === 'picture-strip' && state.mode === 'gallery' ? { position: position() } : {}) });
+  const setMode = (mode: BrowseMode) => dispatch({ type: 'mode', mode, ...(mode !== 'gallery' && state.mode === 'gallery' ? { position: position() } : {}) });
+  /** Where a search result or a transcript line asked the Recording screen to start: seconds, and a counter so asking again re-seeks. */
+  const [moment, setMoment] = useState<{ id: string; at: number; token: number } | null>(null);
 
   return {
     task, registration, workspaces, state, dispatch, active, visible, order, selected, selection, view: viewState(active, visible.length), canOpen: !!bridge, opening, openError,
@@ -306,6 +308,12 @@ export function useBrowse(recordings: Recording[]) {
     clearSelection: () => dispatch({ type: 'select', id: null }),
     /** Double-click, Enter or View picture: this item, in Picture and strip. */
     openPicture: (id: string) => dispatch({ type: 'open', id, position: state.mode === 'gallery' ? position() : undefined }),
+    /** A recording, optionally at a moment (seconds): the Recording screen, plays through the checked read-only path. */
+    openRecording: (id: string, at?: number) => {
+      setMoment(at === undefined ? null : current => ({ id, at, token: (current?.token ?? 0) + 1 }));
+      dispatch({ type: 'open', id, mode: 'recording', position: state.mode === 'gallery' ? position() : undefined });
+    },
+    moment,
     mode: state.mode, setMode,
     text, linkable, linking, linkError, openLink: () => { if (linkable) { setLinkError(''); setLinking(true); } }, closeLink: () => setLinking(false), unlinkText,
     galleryAt, galleryPosition: state.galleryPosition, queryRevision: queryRevision(state),

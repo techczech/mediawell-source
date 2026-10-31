@@ -3,6 +3,7 @@
 // Browse and image requests go to the harness's simulated engine; the rest of the app API is answered here.
 import { createRoot } from 'react-dom/client';
 import App from './session-app';
+import { playback } from './recording-player';
 import type { SettingsState } from '@app-patterns/settings';
 import type { DesktopState } from './archive-desktop-api';
 import type { Recording } from './session-types';
@@ -69,7 +70,7 @@ window.fetch = (async (input, options) => {
   return respond({ detail: `Unimplemented synthetic fixture: ${path}` }, 404);
 }) as typeof fetch;
 
-Object.assign(window, { mediaWellRepairFixture: { calls, previews, setLibrary: (next: Recording[]) => { rows = next; }, command: (id: string) => commands.forEach(listener => listener(id)) } });
+Object.assign(window, { mediaWellRepairFixture: { calls, previews, playback, setLibrary: (next: Recording[]) => { rows = next; }, command: (id: string) => commands.forEach(listener => listener(id)) } });
 createRoot(document.getElementById('root')!).render(<App />);
 // Start is the opening window. These checks cover the earlier Browse page, so they open it by its command as soon as the
 // app has registered its command listener, unless the address asks for Start (#start) or the Folder screen (#folder, by Show folder).

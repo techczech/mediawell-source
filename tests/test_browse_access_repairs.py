@@ -428,6 +428,40 @@ class RouteRepairTests(unittest.TestCase):
             print('ok')
         ''', data=self._data_with_unknown(unknown))
 
+    def test_engine_content_route_serves_single_ranges_of_checked_media_only(self):
+        self.run_engine(f'''
+            from tests.test_browse_access_repairs import wav
+            base = Path(os.environ['TEST_BASE'])
+            folder = base / 'granted'
+            audio = wav()
+            (folder / 'talk.wav').write_bytes(audio)
+            (folder / 'fake.wav').write_bytes(b'<!doctype html><script>alert(1)</script>')
+            location = grant(folder).json()['locationId']
+            settle(location)
+            rows = {{row['name']: row for row in get(f'/api/browse/locations/{{location}}/items').json()['items']}}
+            def content(name, range_header=None, revision=None):
+                row = rows[name]
+                headers = dict(AUTH, **({{'Range': range_header}} if range_header else {{}}))
+                return record(client.get(f"/api/browse/items/{{location}}/{{row['itemId']}}/content", params={{'revision': revision or row['revision']}}, headers=headers))
+            size = len(wav())
+            first = content('talk.wav', 'bytes=4-11')
+            assert first.status_code == 206 and first.content == audio[4:12], first.status_code
+            assert first.headers['content-range'] == f'bytes 4-11/{{size}}' and first.headers['content-type'] == 'audio/wav'
+            tail = content('talk.wav', 'bytes=-8')
+            assert tail.status_code == 206 and tail.content == audio[-8:], tail.status_code
+            whole = content('talk.wav', 'bytes=0-')
+            assert whole.status_code == 206 and whole.content == audio, whole.status_code
+            assert content('talk.wav').status_code == 206
+            assert content('talk.wav', f'bytes={{size}}-').status_code == 416
+            for bad in ('bytes=0-1,4-5', 'items=0-1', 'bytes=-', 'bytes=9-2'):
+                assert content('talk.wav', bad).status_code in (416, 422), bad
+            assert content('talk.wav', 'bytes=0-9', revision='0' * 64).status_code == 409
+            refused = content('fake.wav', 'bytes=0-9')
+            assert refused.status_code == 415 and b'alert' not in refused.content, refused.status_code
+            assert content('a.png', 'bytes=0-9').status_code == 415
+            print('ok')
+        ''')
+
     def _data_with_unknown(self, unknown):
         base = scratch()
         self.addCleanup(shutil.rmtree, base, ignore_errors=True)

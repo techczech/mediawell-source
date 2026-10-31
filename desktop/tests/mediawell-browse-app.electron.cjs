@@ -45,6 +45,10 @@ const stateOf = location => ({ locationId: location.id, engineEpoch: location.ep
   inventoryComplete: location.discovery === 'complete', foundCount: location.items.length, foundBytes: location.items.reduce((sum, row) => sum + row.sizeBytes, 0), skipped: location.skipped || 0, limitReached: false });
 const cursorFor = (start, location) => hex(start, 8) + hex(location.serial, 32);
 let authority = null; // the real main-process authority, for the owner-binding section
+// A synthetic 200-second 8-bit mono WAV, and the transcript a person links to a recording.
+const WAV = (() => { const rate = 4000, bytes = rate * 200, head = Buffer.alloc(44); head.write('RIFF', 0); head.writeUInt32LE(36 + bytes, 4); head.write('WAVEfmt ', 8); head.writeUInt32LE(16, 16); head.writeUInt16LE(1, 20); head.writeUInt16LE(1, 22); head.writeUInt32LE(rate, 24); head.writeUInt32LE(rate, 28); head.writeUInt16LE(1, 32); head.writeUInt16LE(8, 34); head.write('data', 36); head.writeUInt32LE(bytes, 40); return Buffer.concat([head, Buffer.alloc(bytes, 128)]); })();
+const TRANSCRIPT = ['WEBVTT', '', '00:00:05.000 --> 00:00:09.000', 'Interviewer: Let us start with the room itself.', '', '00:01:38.000 --> 00:01:45.000', 'Curator: The three canvases on the north wall.', '', '00:02:14.000 --> 00:02:30.000', 'Curator: The circles of colour slow people down.', ''].join('\n');
+sim.linked = new Set(); sim.contentRanges = []; sim.contentMoved = false;
 
 async function route(req, res) {
   const url = new URL(req.url, 'http://x');
@@ -68,6 +72,11 @@ async function route(req, res) {
     if (authority) { try { return send(200, await authority.close(id)); } catch (error) { return send(409, { detail: error.message }); } }
     sim.locations.delete(id);
     return send(200, { locationId: id, revoked: true });
+  }
+  if (p === '/api/browse/associations' && req.method === 'POST') {
+    let body = ''; for await (const chunk of req) body += chunk;
+    const target = JSON.parse(body).target; sim.linked.add(target.itemId);
+    return send(200, { target, text: { locationId: target.locationId, itemId: target.itemId, revision: target.revision, name: 'interview.vtt', folder: '', locationName: 'Exhibition research' }, origin: 'associated-source-text', confirmedBy: 'person', remembered: false, linkedAt: 'now', availability: 'available' });
   }
   if (p === '/api/browse/workspaces') return send(200, { workspaces: sim.saved, nextOffset: null });
   if (p === '/api/browse/remember') { sim.remembered++; return send(200, { workspaceId: hex(900 + sim.remembered, 32), inventoryNextOffset: null }); }
@@ -95,6 +104,25 @@ async function route(req, res) {
     if (location.rootGone) return send(409, { detail: 'The folder is unavailable or was replaced. Open it again.' });
     if (location.previewRefuse) return send(409, { detail: location.previewRefuse });
     return send(200, svg(m[2].slice(-6)), 'image/svg+xml');
+  }
+  if ((m = p.match(/^\/api\/browse\/items\/([0-9a-f]{32})\/([0-9a-f]{32})\/(content|association|associated-text)$/))) {
+    const location = sim.locations.get(m[1]);
+    if (!location || location.down) return send(404, { detail: 'This folder or item is not open in MediaWell. Open the folder again.' });
+    const target = { locationId: m[1], itemId: m[2], revision: url.searchParams.get('revision') };
+    const link = { target, text: { ...target, name: 'interview.vtt', folder: '', locationName: location.name }, origin: 'associated-source-text', confirmedBy: 'person', remembered: false, linkedAt: 'now', availability: 'available' };
+    if (m[3] === 'association') return send(200, { target, association: sim.linked.has(m[2]) ? link : null });
+    if (m[3] === 'associated-text') return sim.linked.has(m[2]) ? send(200, { association: link, mime: 'text/plain', text: TRANSCRIPT }) : send(404, { detail: 'No accompanying text is linked.' });
+    // content: single byte ranges of at most 1 MiB, like the engine's checked route.
+    if (location.rootGone || sim.contentMoved) return send(409, { detail: 'The folder is unavailable or was replaced. Open it again.' });
+    const range = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range || 'bytes=0-');
+    if (!range) return send(416, { detail: 'Ask for one byte range.' });
+    sim.contentRanges.push(req.headers.range || '');
+    const start = range[1] === '' ? Math.max(WAV.length - Number(range[2]), 0) : Number(range[1]);
+    const end = range[1] === '' || range[2] === '' ? WAV.length - 1 : Math.min(Number(range[2]), WAV.length - 1);
+    if (start >= WAV.length || end < start) return send(416, { detail: 'That part of the recording does not exist.' });
+    const last = Math.min(end, start + 1048575), chunk = WAV.subarray(start, last + 1);
+    res.writeHead(206, { 'Content-Type': 'audio/wav', 'Content-Range': `bytes ${start}-${last}/${WAV.length}`, 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store', 'Content-Length': chunk.length });
+    return res.end(chunk);
   }
   const file = p.slice(1) || 'index.html';
   if (!['index.html', 'fixture.js', 'fixture.css'].includes(file)) return send(404, { detail: 'not found' });
@@ -535,6 +563,79 @@ app.whenReady().then(async () => {
     await delay(300);
     const after = await js(`document.querySelector('.mw-gallery-scroll').scrollTop`);
     assert.ok(Math.abs(after - before) <= 2, `Back restores the place in the folder: ${before} -> ${after}`);
+  });
+
+  await section('RECORDING a recording opens from the folder and plays at one click through ranges, follows its transcript, seeks from a line, keeps playing behind the folder, and shows each state', async () => {
+    sim.linked.clear(); sim.contentRanges.length = 0; sim.contentMoved = false;
+    await folderWindow('mixed-slow');
+    await js(`window.mediaWellRepairFixture.command('browse-open')`);
+    await waitFor(() => js(`document.querySelector('.fo-found') !== null`), 'everything found', 40000);
+    const tileFor = word => `[...document.querySelectorAll('.mw-tile')].find(e => e.querySelector(':scope > small').textContent.startsWith(${JSON.stringify(word)}))`;
+    // Audio, never registered: opens on the Recording screen with no transcript, no set-up, and the contract's state.
+    await js(`${tileFor('Audio')}.click()`);
+    await waitFor(() => js(`!!document.querySelector('.rc')`), 'Recording screen');
+    const screen = () => js(`(() => ({ back: document.querySelector('.aw-back').textContent, loc: document.querySelector('.aw-loc').textContent, title: document.querySelector('.rc-title').textContent,
+      time: document.querySelector('[data-part=time]').textContent, playing: !!document.querySelector('[aria-label="Pause"].rc-pp'), moved: !!document.querySelector('.rc-moved'),
+      acts: [...document.querySelectorAll('[data-part=actions] button')].map(b => [b.textContent, b.disabled]),
+      lines: [...document.querySelectorAll('.rc-ln')].map(b => b.textContent), now: document.querySelector('.rc-ln.now')?.textContent ?? null,
+      notr: document.querySelector('.rc-notr')?.innerText ?? null, note: document.querySelector('.rc-note')?.textContent ?? null,
+      el: (v => v && { paused: v.paused, t: v.currentTime, d: v.duration, attached: document.contains(v) })(window.mediaWellRepairFixture.playback.element) }))()`);
+    await waitFor(() => js(`!!document.querySelector('.rc-notr[data-state=without]')`), 'the no-transcript state');
+    const first = await screen();
+    assert.equal(first.back, 'Back to Exhibition research');
+    assert.match(first.loc, /^Recording [\d,]+ of [\d,]+$/);
+    assert.deepEqual(first.acts, [['Add this moment to a selection', true], ['Summarise this recording', true]], 'both actions are drawn; neither has a screen yet');
+    assert.match(first.notr, /No transcript yet\.[\s\S]*Add one you already have, or let MultiWell make one\.[\s\S]*Add one you already have…[\s\S]*Make this folder searchable…/);
+    assert.equal(first.note, null, 'the model-made note belongs to a transcript');
+    await waitFor(() => js(`window.mediaWellRepairFixture.playback.element.readyState >= 1`), 'recording metadata through the range route');
+    assert.ok(sim.contentRanges.length >= 1 && sim.contentRanges.every(h => /^bytes=\d*-\d*$/.test(h)), 'bytes come only from range requests: ' + sim.contentRanges);
+    await click('.rc-bigplay');
+    await waitFor(() => screen().then(s => s.playing && s.el.t > 0.3), 'playback running after one click');
+    assert.equal(await js(`window.mediaWellRepairFixture.calls.some(c => /^POST /.test(c))`), false, 'nothing was registered or processed to play');
+    // Attach a transcript you already have: the line list appears and follows the sound.
+    await click('.rc-notr button:not(.pri)');
+    await waitFor(() => js(`!!document.querySelector('.mw-link-list button')`), 'text files to choose from');
+    await click('.mw-link-list button');
+    await clickText('.mw-link-actions button', 'Link text');
+    await waitFor(() => js(`document.querySelectorAll('.rc-ln').length === 3`), 'transcript lines');
+    const lined = await screen();
+    assert.match(lined.lines[2], /^02:14Curator\s*The circles of colour slow people down\.$/);
+    assert.match(lined.note, /Transcripts are made by a model and can contain mistakes\./);
+    // Clicking a line seeks there and the line becomes the current one.
+    await click('.rc-ln:nth-child(2)');
+    await waitFor(() => screen().then(s => s.el.t >= 98 && s.el.t < 104 && /^01:38/.test(s.now ?? '')), 'seek to 01:38 from the transcript');
+    await shot('recording');
+    // Opening at a moment (the seam search results use): a fresh load starts at 02:14, paused until Play.
+    const held = await js(`({ key: window.mediaWellRepairFixture.playback.getState().key, src: window.mediaWellRepairFixture.playback.element.src })`);
+    await js(`(p => { p.stop(); p.load(${JSON.stringify(held.key)}, ${JSON.stringify(held.src)}, 134); })(window.mediaWellRepairFixture.playback)`);
+    await waitFor(() => screen().then(s => Math.abs(s.el.t - 134) < 1 && s.el.d > 190 && s.el.paused), 'start at 02:14');
+    assert.match((await screen()).time, /^02:14 \/ 03:20$/);
+    // Playback survives going back to the folder: the same element keeps playing with the screen gone.
+    await js(`window.mediaWellRepairFixture.playback.toggle()`);
+    await waitFor(() => js(`!window.mediaWellRepairFixture.playback.element.paused`), 'playing again');
+    const before = await js(`window.mediaWellRepairFixture.playback.element.currentTime`);
+    await click('.aw-back');
+    await waitFor(() => js(`!!document.querySelector('.mw-gallery-scroll') && !document.querySelector('.rc')`), 'folder again');
+    await delay(1200);
+    const behind = await js(`(v => ({ paused: v.paused, t: v.currentTime }))(window.mediaWellRepairFixture.playback.element)`);
+    assert.equal(behind.paused, false, 'still playing behind the folder');
+    assert.ok(behind.t > before + 0.8, `time moved on while the folder showed: ${before} -> ${behind.t}`);
+    await js(`window.mediaWellRepairFixture.playback.element.pause()`);
+    // The same file says what it is again: reopening a different recording replaces playback; a refused file reads as moved.
+    await js(`${tileFor('Video')}.click()`);
+    await waitFor(() => js(`!!document.querySelector('.rc')`), 'a video opens');
+    assert.ok(await js(`!!document.querySelector('.rc-frame video')`), 'a video is shown in the stage');
+    sim.contentMoved = true;
+    await js(`window.mediaWellRepairFixture.playback.stop()`);
+    await js(`document.querySelector('.aw-back').click()`);
+    await waitFor(() => js(`!!document.querySelector('.mw-gallery-scroll')`), 'folder');
+    // A recording not played before (the browser keeps the bytes of one it has) whose file the engine now refuses.
+    await js(`[...document.querySelectorAll('.mw-tile')].filter(e => e.querySelector(':scope > small').textContent.startsWith('Audio'))[1].click()`);
+    await waitFor(() => js(`!!document.querySelector('.rc-moved')`), 'moved state', 12000);
+    const moved = await screen();
+    assert.match(await js(`document.querySelector('.rc-moved').innerText`), /This recording has moved\.[\s\S]*Find the file…/);
+    await shot('recording-moved');
+    sim.contentMoved = false;
   });
 
   const failed = results.filter(r => !r.ok);

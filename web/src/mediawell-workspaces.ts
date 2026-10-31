@@ -64,7 +64,7 @@ export function useWorkspaces(state: BrowseState, dispatch: (action: BrowseActio
     const c = s.activeKey ? s.collections[s.activeKey] : null;
     const selected = s.selectedIds.map(id => c?.items.find(row => row.id === id)).filter((row): row is NonNullable<typeof row> => !!row);
     if (selected.length > 512) throw Error('Save at most 512 selected items.');
-    return { layout: s.mode === 'gallery' ? 'grid' : 'picture', filter: s.query, sort: s.sort, inspector: s.inspector, scrollOffset: Math.round(s.galleryPosition?.offset ?? 0), active: c?.items.find(row => row.id === s.activeId) ? ref(c.items.find(row => row.id === s.activeId)!) : null, selection: selected.map(ref), anchor: c?.items.find(row => row.id === s.anchorId) ? ref(c.items.find(row => row.id === s.anchorId)!) : null };
+    return { layout: s.mode === 'picture-strip' ? 'picture' : 'grid', filter: s.query, sort: s.sort, inspector: s.inspector, scrollOffset: Math.round(s.galleryPosition?.offset ?? 0), active: c?.items.find(row => row.id === s.activeId) ? ref(c.items.find(row => row.id === s.activeId)!) : null, selection: selected.map(ref), anchor: c?.items.find(row => row.id === s.anchorId) ? ref(c.items.find(row => row.id === s.anchorId)!) : null };
   };
   type Operation = { current: () => boolean; say: (text: string) => void; revision: number };
   /** A silent run is the app's own bookkeeping: it shows no progress and no success message (a failure still speaks),
