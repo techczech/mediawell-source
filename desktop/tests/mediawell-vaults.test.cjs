@@ -567,7 +567,7 @@ test('the record folder is stored, re-checked and never inside a vault folder', 
 test('a suggestion authorises only creating an absent folder in the parent it verified', async t => {
   const { authority, dialog, folder, base, newVault, runtime } = await fixture(t);
   const existing = path.join(base, 'home', 'Taken record');
-  await fs.mkdir(existing);
+  await fs.mkdir(existing, { recursive: true });
   await fs.writeFile(path.join(existing, 'theirs.txt'), 'kept');
   dialog.paths = [await folder('One')];
   const { picks: [one] } = await authority.chooseFolders();
