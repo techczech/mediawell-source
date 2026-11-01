@@ -23,7 +23,7 @@ const hex = (n, width) => n.toString(16).padStart(width, '0');
 const svg = label => `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="440"><rect width="640" height="440" fill="#cfdfdf"/><circle cx="320" cy="190" r="110" fill="#286758"/><text x="320" y="400" font-size="30" text-anchor="middle" fill="#2c3d3a">${label}</text></svg>`;
 
 // ---- Simulated engine ----
-const sim = { locations: new Map(), next: 1, scenario: 'small', listLog: [], closed: [], revoked: [], ignoreRendererClose: false, availCalls: 0, saved: [], remembered: 0 };
+const sim = { locations: new Map(), next: 1, scenario: 'small', listLog: [], closed: [], revoked: [], ignoreRendererClose: false, availCalls: 0, saved: [], vaults: [], remembered: 0 };
 // A `mix` folder (the Folder screen's checks) also holds recordings and text files; the others keep pictures and documents only.
 const MIX = { 9: ['document', 'pdf'], 5: ['video', 'mp4'], 7: ['audio', 'm4a'], 3: ['text', 'txt'] };
 const item = (location, n) => {
@@ -66,6 +66,7 @@ async function route(req, res) {
     const options = sim.scenario === 'refused-previews' ? { target: 12, previewRefuse: 'The source changed since it was listed. Open the folder again to refresh it.', name: 'Changed sources' } : { target: 12, name: 'Synthetic small' };
     return send(200, { opened: true, location: stateOf(make(options)) });
   }
+  if (p === '/__fixture/vaults') return send(200, { vaults: sim.vaults });
   if (p === '/__fixture/close') {
     const id = url.searchParams.get('id');
     if (sim.ignoreRendererClose) return send(200, { locationId: id, revoked: false }); // unload: the asynchronous cleanup never completed
@@ -524,47 +525,49 @@ app.whenReady().then(async () => {
     assert.ok(Math.abs(after - before) <= 2, `Back restores the scroll position: ${before} -> ${after} (opened ${first})`);
   });
 
-  const startWindow = async saved => { window.setContentSize(1440, 900); sim.scenario = 'small'; sim.saved = saved; sim.remembered = 0; await window.loadURL(base + '#start'); await js('location.reload()'); await waitFor(() => js(`!!document.querySelector(".st-open")`), 'Start screen'); };
-  const row = (id, name, foundCount, inventoryComplete) => ({ workspaceId: hex(id, 32), view: { layout: 'grid', filter: '', sort: 'name' }, root: { name, foundCount, inventoryComplete, discovery: inventoryComplete ? 'complete' : 'running' } });
+  // Your vaults is where the app opens. The fixture's vault bridge lists sim.vaults; opening one opens a synthetic folder.
+  const startWindow = async vaults => { window.setContentSize(1440, 900); sim.scenario = 'small'; sim.vaults = vaults; sim.saved = []; sim.remembered = 0; await window.loadURL(base + '#start'); await js('location.reload()'); await waitFor(() => js(`document.querySelector(".vs-name")?.textContent === "Your vaults"`), 'Your vaults'); };
+  const place = (name, state = { state: 'available' }) => ({ name, displayPath: '/synthetic/' + name, disk: state.disk ?? null, ...state });
+  const vault = (id, name, folders, lastOpenedAt, record = place(name + ' record')) => ({ vaultId: hex(id, 32), name, createdAt: '2026-10-01T09:00:00.000Z', lastOpenedAt, localOnly: true, folders: folders.map((f, i) => ({ folderId: hex(id * 1000 + i, 32), ...f })), record });
 
-  await section('START first launch shows only the button, the line and the example link', async () => {
+  await section('START with no vaults shows Make your first vault, New vault…, the example link and the earlier pages', async () => {
     await startWindow([]);
-    assert.equal(await q('.st-open'), 'Open a folder…');
-    assert.equal(await q('.st-line'), 'Your files stay where they are. Nothing is copied, changed or uploaded.');
-    assert.equal(await q('.st-ex'), 'Try it with an example folder');
-    assert.deepEqual(await js(`[...document.querySelectorAll('.st-earlier button')].map(e => e.textContent)`), ['Search and ask', 'Library', 'Media', 'Processing', 'Browse', 'Get started'], 'the temporary line of earlier pages');
-    assert.equal(await js(`document.querySelector(".st-recent")`), null, 'no Your folders list');
+    await waitFor(() => js(`!!document.querySelector(".vs-first")`), 'first-vault card');
+    assert.equal(await q('.vs-first h2'), 'Make your first vault');
+    assert.equal(await q('.vs-first .vs-line'), 'A vault is a project: some folders, plus what MultiWell finds in them. Your files stay where they are.');
+    assert.equal(await q('.vs-first .vs-btn'), 'New vault…');
+    assert.equal(await q('.vs-link'), 'Try it with an example vault');
+    assert.deepEqual(await js(`[...document.querySelectorAll('.vs-earlier button')].map(e => e.textContent)`), ['Search and ask', 'Library', 'Media', 'Processing', 'Browse', 'Get started'], 'the temporary line of earlier pages');
+    assert.equal(await js(`document.querySelector(".vs-cards")`), null, 'no cards without vaults');
     assert.equal(await js(`document.querySelector(".aw-back")`), null, 'nothing to go back to');
     assert.equal(await js(`document.querySelector(".aw-find")`), null);
     await shot('start-first');
   });
 
-  await section('START a remembered folder shows its item count and no invented share; a failed reconnect marks it unavailable', async () => {
-    await startWindow([row(1, 'Exhibition research', 1240, true), row(2, 'Radio archive', 8312, false)]);
-    await waitFor(() => js(`document.querySelectorAll(".st-row").length===2`), 'remembered folders');
-    const rows = await js(`[...document.querySelectorAll(".st-row")].map(e => e.innerText.replace(/\\s+/g, " ").trim())`);
-    assert.deepEqual(rows, ['Exhibition research 1,240 items', 'Radio archive 8,312 items so far']);
-    assert.doesNotMatch(rows.join(), /%|searchable/);
+  await section('START vaults show as cards, most recent first, with folders and use, no invented counts; a vault with a disk away says so', async () => {
+    const today = new Date().toISOString();
+    await startWindow([
+      vault(1, 'Exhibition research', [place('Photos'), place('Notes')], today),
+      vault(2, 'Radio archive', [place('Tapes', { state: 'away', reason: 'not-connected', disk: 'Archive Disk' })], null),
+    ]);
+    await waitFor(() => js(`document.querySelectorAll(".vs-card").length === 2`), 'vault cards');
+    const cards = await js(`[...document.querySelectorAll(".vs-card")].map(e => e.innerText.replace(/\\s+/g, " ").trim())`);
+    assert.deepEqual(cards, ['Exhibition research 2 folders Used today', 'Radio archive 1 folder Disk not connected: Archive Disk. Connect it or choose where it moved. Not opened yet']);
+    assert.doesNotMatch(cards.join(), /%|searchable|items/);
+    assert.equal(await js(`document.querySelectorAll(".vs-ico.warn").length`), 1, 'only the vault with a disk away');
+    assert.equal(await js(`document.querySelector(".vs-first")`), null, 'no first-vault card once there are vaults');
+    assert.equal(await q('.vs-top .vs-btn'), 'New vault…');
     await shot('start-remembered');
-    await click('.st-row');
-    await waitFor(() => js(`!!document.querySelector(".st-ico.warn")`), 'unavailable state');
-    assert.match(await q('.st-row', 'innerText'), /Exhibition research\s+Disk not connected\. Connect it or choose where it moved\./);
-    assert.doesNotMatch(await q('.st-col', 'innerText'), /copy was kept/i);
-    assert.equal(await js(`document.querySelectorAll(".st-ico.warn").length`), 1, 'only the folder that failed');
-    assert.equal(await js(`document.querySelector(".st-row").disabled`), false, 'it can be tried again');
-    await shot('start-unavailable');
   });
 
-  await section('START opening a folder shows it, remembers it once, and Back on the Folder root returns to Start', async () => {
-    await startWindow([]);
-    await click('.st-open');
-    await waitFor(() => js(`!!document.querySelector(".fo") && !document.querySelector(".st-open")`), 'Folder screen');
-    await waitFor(() => sim.remembered === 1, 'folder remembered by the existing verb', 5000);
+  await section('START opening a vault shows its folder, and Back on the vault returns to Your vaults', async () => {
+    await startWindow([vault(1, 'Exhibition research', [place('Photos')], null)]);
+    await waitFor(() => js(`document.querySelectorAll(".vs-card").length === 1`), 'vault card');
+    await click('.vs-card');
+    await waitFor(() => js(`!!document.querySelector(".fo") && !document.querySelector(".vs-name")`), 'vault screen');
     assert.equal(await q('.aw-back'), 'Your vaults');
-    await delay(500);
-    assert.equal(sim.remembered, 1, 'remembered once');
     await click('.aw-back');
-    await waitFor(() => js(`!!document.querySelector(".st-open") && !document.querySelector(".fo")`), 'Start again');
+    await waitFor(() => js(`document.querySelector(".vs-name")?.textContent === "Your vaults" && !document.querySelector(".fo")`), 'Your vaults again');
   });
 
   await section('PHOTO a picture opens large with a strip, facts, Details and a disabled Add to a selection; arrows step; Back keeps the place; opening a folder shows no workspace message', async () => {

@@ -18,6 +18,8 @@
 //                                     restart on the activated runtime (runtime-setup-restart)
 //   migration                         synthetic Archive Search folder copied; then its engine
 //   migration-refusal                 an open old app and a loosened file each defer the copy
+//   library-refusal                   a move into My library under way, and an unreadable library record,
+//                                     each stop launch() at joinLibrary: no engine, no marker left, no data
 //   refusal                           launches without a valid isolated root exit before setup
 //   support-refusal                   a file, a link to the old folder or a shared folder in place
 //                                     of MediaWell's support folder, or of the browser profile folder
@@ -43,7 +45,7 @@ const { leasesReleased, LEASE_RELEASE_MS } = require('../mediawell-lease.cjs');
 const ROOT = path.resolve(__dirname, '../..');
 const CACHE = path.join(ROOT, '.build/cache');
 const LOGS = path.join(ROOT, '.build/preview-delivery/logs');
-const MODES = ['bootstrap', 'engine', 'recovery', 'journeys', 'migration', 'migration-refusal', 'refusal', 'support-refusal', 'runtime-setup', 'models'];
+const MODES = ['bootstrap', 'engine', 'recovery', 'journeys', 'migration', 'migration-refusal', 'library-refusal', 'refusal', 'support-refusal', 'runtime-setup', 'models'];
 const RUNTIME_MODES = ['engine', 'recovery', 'journeys', 'restart', 'migrated-engine', 'runtime-setup', 'runtime-setup-restart', 'models'];
 // The two modes that fetch from the network by design (pinned package host, model hosts).
 const NETWORK_MODES = ['runtime-setup', 'models'];
@@ -201,6 +203,27 @@ async function sequence(app, mode, root) {
       if (support.length) throw new Error(`migration-refusal: MediaWell created data beside a deferred copy (${variant}).`);
       results.push({ variant, migration: run.migration, legacyUnchanged: true, supportEmpty: true });
       for (const name of await fs.readdir(root)) await fs.rm(path.join(root, name), { recursive: true, force: true });
+    }
+    return results;
+  }
+  if (mode === 'library-refusal') {
+    // launch() joins the library before anything else. A live migration lock (this harness's own pid is a live
+    // process) and a damaged state file must each refuse, leave no app marker and start no engine or data folder.
+    const { migrationLockFile, libraryStateFile, appMarkerFile } = require('../mediawell-support.cjs');
+    const support = path.join(root, 'support');
+    for (const [variant, expected] of [['migrating', 'migrating'], ['unreadable', 'unreadable']]) {
+      await fs.rm(support, { recursive: true, force: true });
+      await fs.mkdir(path.join(support, 'browser'), { recursive: true, mode: 0o700 });
+      await fs.mkdir(path.join(support, 'vaults'), { mode: 0o700 });
+      if (variant === 'migrating') await fs.writeFile(migrationLockFile(support), String(process.pid), { mode: 0o600 });
+      else await fs.writeFile(libraryStateFile(support), '{ not json', { mode: 0o600 });
+      const run = await launch(app, 'library-refusal', root, 120_000);
+      if (run.code !== 0 || run.result?.ok !== true || run.result?.library !== expected) throw new Error(`library-refusal: ${variant} was not refused as ${expected} (exit ${run.code}, result ${JSON.stringify(run.result)}).`);
+      if (run.owned.length || run.result.childPids?.length) throw new Error(`library-refusal: an engine was started (${variant}).`);
+      if (await fs.lstat(appMarkerFile(support)).then(() => true, () => false)) throw new Error(`library-refusal: the app marker was left behind (${variant}).`);
+      if (await fs.lstat(path.join(support, 'data')).then(() => true, () => false)) throw new Error(`library-refusal: a data folder was created (${variant}).`);
+      if (await fs.lstat(path.join(root, CONTENT_SOCKET)).then(() => true, () => false)) throw new Error(`library-refusal: a content socket exists (${variant}).`);
+      results.push({ variant, exit: run.code, library: run.result.library, noEngine: true, markerReleased: true, noDataFolder: true });
     }
     return results;
   }

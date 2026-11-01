@@ -8,6 +8,7 @@ import type { SettingsState } from '@app-patterns/settings';
 import type { DesktopState } from './archive-desktop-api';
 import type { Recording } from './session-types';
 import type { BrowseOpenResult } from './mediawell-browse-types';
+import type { VaultBridge, VaultView } from './vault-api';
 import './session-styles.css';
 import './archive-desktop.css';
 
@@ -62,6 +63,19 @@ window.archiveDesktop = {
     recoverPage: async () => ({ bindings: [], nextOffset: null }),
     close: async locationId => { calls.push('browse.close'); return (await realFetch('/__fixture/close?id=' + locationId)).json(); },
   },
+  // Your vaults: the harness holds the list (/__fixture/vaults); opening one opens a synthetic folder in the simulated engine.
+  vaults: {
+    list: async () => { calls.push('vaults.list'); return (await realFetch('/__fixture/vaults')).json(); },
+    open: async (vault: string) => {
+      calls.push('vaults.open');
+      const { vaults } = await (await realFetch('/__fixture/vaults')).json() as { vaults: VaultView[] };
+      const found = vaults.find(entry => entry.vaultId === vault)!;
+      const opened = await (await realFetch('/__fixture/open')).json() as BrowseOpenResult;
+      if (!opened.opened) throw new Error('The synthetic folder did not open.');
+      return { opened: true, released: [], searchable: false, vault: { ...found, folders: [{ ...found.folders[0], location: opened.location }] } };
+    },
+    close: async () => ({ closed: true, accessReleased: true }),
+  } as unknown as VaultBridge,
 };
 
 // Client-side view of preview concurrency: a request is in flight from fetch() until its promise settles (response body read or aborted).
