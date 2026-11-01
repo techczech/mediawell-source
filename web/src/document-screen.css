@@ -65,7 +65,7 @@
 /* Text-like documents (ticket 25): one readable column of words, and quiet notes under the toolbar. */
 .do-note{flex:none;display:flex;flex-direction:column;gap:2px;padding:8px 16px;border-bottom:1px solid var(--line);background:var(--soft);color:var(--muted);font-size:13px;line-height:1.5}
 .do-textmid{align-items:center}
-.do-text{box-sizing:border-box;width:100%;max-width:780px;min-height:200px;margin:0 0 24px;padding:36px 48px;background:#fff;color:#1c2a33;box-shadow:0 3px 14px #16334a47;font-size:16px;line-height:1.6;overflow-wrap:anywhere}
+.do-text{flex:none;box-sizing:border-box;width:100%;max-width:780px;min-height:200px;margin:0 0 24px;padding:36px 48px;background:#fff;color:#1c2a33;box-shadow:0 3px 14px #16334a47;font-size:16px;line-height:1.6;overflow-wrap:anywhere}
 :root[data-theme=dark] .do-text{background:#1b2025;color:#dfe5e9;box-shadow:none}
 .do-plain{margin:0;font:14px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
 .do-html h1,.do-html h2,.do-html h3,.do-html h4,.do-html h5,.do-html h6{line-height:1.3;margin:1.2em 0 .5em}

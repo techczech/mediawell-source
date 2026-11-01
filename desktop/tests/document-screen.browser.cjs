@@ -292,6 +292,7 @@ async function main() {
     await until(`(${BODY}).length > 1000`, 'big text');
     assert.match(await evaluate(`document.querySelector('.do-note')?.textContent`), /Only the start of this document is shown\. The rest is not shown\./);
     assert.ok(await evaluate(`(${BODY}).length`) <= 1024 * 1024, 'bounded');
+    assert.equal(await evaluate(`(() => { const page = document.querySelector('.do-text'), text = page.firstElementChild; return text.getBoundingClientRect().bottom <= page.getBoundingClientRect().bottom + 1; })()`), true, 'the page holds all its text');
     await back();
     await openFile('Many.html');
     await until(`document.querySelectorAll('.do-html p').length > 1000`, 'many paragraphs');
