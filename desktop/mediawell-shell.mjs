@@ -10,6 +10,7 @@ import { saveResearch } from './mediawell-research.cjs';
 import { startSettingsBroker } from './mediawell-settings-broker.mjs';
 import { openTeaching } from './mediawell-teaching.mjs';
 import { bindBrowseOwner, createBrowseAuthority, installBrowseIpc } from './mediawell-browse.mjs';
+import { createVaultAuthority, installVaultIpc } from './mediawell-vaults.mjs';
 
 export async function installMediaWellShell({ electron, mainWindow, runtime, support, hidden, validateMain, teachingAssets = null, beforeProjectSwitch = () => {} }) {
   const { app, BrowserWindow, ipcMain, session, safeStorage } = electron;
@@ -54,6 +55,9 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   // under the same active-project lease; reads take issued references only.
   const browse = createBrowseAuthority({ runtime, dialog: electron.dialog, window: mainWindow, leased });
   bindBrowseOwner({ contents: mainWindow.webContents, authority: browse });
+  // Vaults and their remembered folders. The window's only way in; the content broker has none.
+  const vaults = createVaultAuthority({ runtime, support, dialog: electron.dialog, window: mainWindow, leased, beforeRestart: () => beforeProjectSwitch() });
+  bindBrowseOwner({ contents: mainWindow.webContents, authority: vaults });
   let contentBroker = null;
   try {
     contentBroker = await startContentBroker({ support, runtime, teaching, setup: runtimeSetup, browse });
@@ -118,6 +122,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   }
   const noArgs = args => { if (args.length) throw new TypeError('This action takes no arguments.'); };
   handles.push(...installBrowseIpc({ ipcMain, validateMain, authority: browse }));
+  handles.push(...installVaultIpc({ ipcMain, validateMain, authority: vaults }));
   handle('mediawell:save-research', validateMain, (id, ...args) => {
     noArgs(args); return leased(() => saveResearch({ runtime, dialog: electron.dialog, window: mainWindow, resultId: id }));
   });
@@ -187,7 +192,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   mainWindow.webContents.on('before-input-event', (event, input) => {
     if (input.type === 'keyDown' && !mainWindow.webContents.getURL().startsWith('http') && registry.commandForChord(registry.bindingsOf(store.view().keys), nativeChord(input)) === 'settings') { event.preventDefault(); host.openSettingsWindow(); }
   });
-  return { store, host, broker, slots, snapshot, sendCommand, teaching, leased, runtimeSetup, contentAccess: () => ({ ...contentAccess }),
+  return { store, host, broker, slots, snapshot, sendCommand, teaching, leased, runtimeSetup, vaults, contentAccess: () => ({ ...contentAccess }),
     close: async (step = () => {}) => {
       host.settingsWindow()?.destroy(); host.dispose();
       for (const channel of handles) ipcMain.removeHandler(channel);

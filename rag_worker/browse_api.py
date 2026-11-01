@@ -17,6 +17,7 @@ import threading
 
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import Response
+from starlette.concurrency import run_in_threadpool
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
@@ -79,6 +80,9 @@ class GrantRequest(BaseModel):
     path: StrictStr = Field(min_length=2, max_length=1023)
     device: StrictStr = Field(pattern=r'^[0-9]{1,20}$')
     inode: StrictStr = Field(pattern=r'^[0-9]{1,20}$')
+    pool: Literal['window', 'vault'] = 'window'
+    # Vault pool only, and required there: main's one-use id for cancelling this grant.
+    operationId: StrictStr | None = Field(default=None, pattern=ID)
 
 
 class RevokeRequest(BaseModel):
@@ -86,12 +90,22 @@ class RevokeRequest(BaseModel):
     locationId: StrictStr = Field(pattern=ID)
 
 
+class CancelRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    operationId: StrictStr = Field(pattern=ID)
+
+
 @control.post('/grant')
 async def grant(request: Request):
     _authorised(request)
     body = await _body(request, GrantRequest)
+    arguments = (body.path, body.device, body.inode, body.pool, body.operationId)
     try:
-        return registry.grant(body.path, body.device, body.inode)
+        # A vault grant binds off the event loop: a disk that stops answering must not hold up the
+        # cancel main sends when it gives up on this grant.
+        if body.pool == 'vault':
+            return await run_in_threadpool(registry.grant, *arguments)
+        return registry.grant(*arguments)
     except BrowseError as error:
         _refuse(error)
 
@@ -106,6 +120,16 @@ async def revoke(request: Request):
         _refuse(error)
     associations.forget(body.locationId)
     return result
+
+
+@control.post('/cancel')
+async def cancel_grant(request: Request):
+    _authorised(request)
+    body = await _body(request, CancelRequest)
+    revoked = _call(registry.cancel_grant, body.operationId)
+    if revoked is not None:
+        associations.forget(revoked)
+    return {'operationId': body.operationId, 'cancelled': True}
 
 
 LocationId = Path(pattern=ID)

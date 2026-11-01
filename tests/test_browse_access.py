@@ -170,6 +170,195 @@ class GrantTests(BrowseFixture):
         with self.assertRaises(BrowseError):
             self.registry.grant(str(self.root), str(st.st_dev), str(st.st_ino + 1))
 
+    def test_vault_pool_is_separate_and_keeps_every_grant_rule(self):
+        from rag_worker.browse_api import GrantRequest
+        from rag_worker.browse_locations import BrowseError, LocationRegistry, MAX_VAULT_LOCATIONS
+        from pydantic import ValidationError
+        self.assertEqual(MAX_VAULT_LOCATIONS, 64)
+        operations = iter(f'{number:032x}' for number in range(1, 100))
+        vault = lambda: {'pool': 'vault', 'operation': next(operations)}
+        registry = LocationRegistry(max_locations=1, max_vault_locations=2, import_root=str(self.base))
+        self.addCleanup(registry.close)
+        folders = [self.base / name for name in ('one', 'two', 'three', 'four')]
+        for folder in folders:
+            folder.mkdir()
+        ids = [(str(folder), str(os.stat(folder).st_dev), str(os.stat(folder).st_ino)) for folder in folders]
+        window = registry.grant(*ids[0])
+        with self.assertRaises(BrowseError):
+            registry.grant(*ids[1])
+        first = registry.grant(*ids[1], **vault())
+        registry.grant(*ids[2], **vault())
+        with self.assertRaises(BrowseError):
+            registry.grant(*ids[3], **vault())
+        # Releasing a vault grant frees the vault pool and not the window's.
+        registry.revoke(first['locationId'])
+        registry.grant(*ids[3], **vault())
+        with self.assertRaises(BrowseError):
+            registry.grant(*ids[1])
+        registry.revoke(window['locationId'])
+        registry.grant(*ids[1])
+        # The pool changes how many, never which: identity, links and the teaching root still bind.
+        vaults = LocationRegistry(import_root=str(self.root))
+        self.addCleanup(vaults.close)
+        st = os.stat(self.root)
+        link = self.base / 'vault-link'
+        link.symlink_to(self.root)
+        with self.assertRaises(BrowseError):
+            vaults.grant(str(self.root), str(st.st_dev), str(st.st_ino + 1), **vault())
+        with self.assertRaises(BrowseError):
+            vaults.grant(str(link), str(st.st_dev), str(st.st_ino), **vault())
+        outside = os.stat(self.outside)
+        with self.assertRaises(BrowseError):
+            vaults.grant(str(self.outside), str(outside.st_dev), str(outside.st_ino), **vault())
+        with self.assertRaises(BrowseError):
+            vaults.grant(str(self.root), str(st.st_dev), str(st.st_ino), pool='anything')
+        with self.assertRaises(ValidationError):
+            GrantRequest(path='/a/b', device='1', inode='2', pool='anything')
+
+    def test_vault_grant_operations_are_one_use_and_cancellable(self):
+        from rag_worker import browse_locations
+        from rag_worker.browse_locations import BrowseError, LocationRegistry, MAX_CANCELLED_GRANTS
+        registry = LocationRegistry()
+        self.addCleanup(registry.close)
+        st = os.stat(self.root)
+        root = (str(self.root), str(st.st_dev), str(st.st_ino))
+        first, second, third = 'a' * 32, 'b' * 32, 'c' * 32
+        # The id belongs to the vault pool: required there, refused for the window, and well formed.
+        for bad in ({'pool': 'vault'}, {'operation': first}, {'pool': 'vault', 'operation': 'A' * 32},
+                    {'pool': 'vault', 'operation': first + '\n'}, {'pool': 'vault', 'operation': 7}):
+            with self.assertRaises(BrowseError) as refused:
+                registry.grant(*root, **bad)
+            self.assertEqual(refused.exception.status, 422)
+        # A cancel for an admitted grant revokes it, and that id cannot be used again.
+        location = registry.grant(*root, pool='vault', operation=first)['locationId']
+        with self.assertRaises(BrowseError):
+            registry.grant(*root, pool='vault', operation=first)
+        self.assertEqual(registry.cancel_grant(first), location)
+        with self.assertRaises(BrowseError):
+            registry.state(location)
+        self.assertIsNone(registry.cancel_grant(first))
+        # A cancel that gets there first: the grant arriving late is refused.
+        registry.cancel_grant(second)
+        with self.assertRaises(BrowseError) as refused:
+            registry.grant(*root, pool='vault', operation=second)
+        self.assertEqual(refused.exception.status, 409)
+        # A cancel while the folder is being bound: refused at admission, and the descriptor closed.
+        bindings = []
+        real = browse_locations.RootBinding
+
+        def binding(*args):
+            bindings.append(real(*args))
+            registry.cancel_grant(third)
+            return bindings[-1]
+
+        with patch.object(browse_locations, 'RootBinding', binding), patch.object(real, 'close', autospec=True, side_effect=real.close) as closed:
+            with self.assertRaises(BrowseError):
+                registry.grant(*root, pool='vault', operation=third)
+        closed.assert_called_once_with(bindings[0])
+        self.assertEqual(registry._locations, {})
+        # A cancel never reaches a window grant, and the set stays bounded, oldest forgotten first.
+        window = registry.grant(*root)['locationId']
+        self.assertIsNone(registry.cancel_grant('d' * 32))
+        self.assertEqual(registry.state(window)['locationId'], window)
+        for number in range(MAX_CANCELLED_GRANTS + 10):
+            registry.cancel_grant(f'{number:032x}')
+        self.assertEqual(len(registry._cancelled), MAX_CANCELLED_GRANTS)
+        self.assertNotIn(first, registry._cancelled)
+        with self.assertRaises(BrowseError):
+            registry.cancel_grant('not an id')
+
+    def stalled_bindings(self, registry):
+        """Runs vault grants whose binding waits on `resume`; `start` returns once it has stalled."""
+        from rag_worker import browse_locations
+        from rag_worker.browse_locations import BrowseError
+        st = os.stat(self.root)
+        real = browse_locations.RootBinding
+        stalled, resume, closed, outcomes = threading.Semaphore(0), threading.Event(), [], {}
+        self.addCleanup(resume.set)
+
+        def binding(*args):
+            stalled.release()
+            resume.wait(30)
+            made = real(*args)
+            original = made.close
+            made.close = lambda: (closed.append(made), original())[1]
+            return made
+
+        def run(operation):
+            try:
+                outcomes[operation] = registry.grant(str(self.root), str(st.st_dev), str(st.st_ino), pool='vault', operation=operation)
+            except BrowseError as error:
+                outcomes[operation] = error
+
+        def start(operation):
+            thread = threading.Thread(target=run, args=(operation,), daemon=True)
+            thread.start()
+            self.assertTrue(stalled.acquire(timeout=10))
+            return thread
+
+        patcher = patch.object(browse_locations, 'RootBinding', binding)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return start, resume, closed, outcomes
+
+    def test_cancelled_binding_is_refused_after_any_number_of_later_cancels(self):
+        from rag_worker.browse_locations import LocationRegistry, MAX_CANCELLED_GRANTS
+        registry = LocationRegistry()
+        self.addCleanup(registry.close)
+        start, resume, closed, outcomes = self.stalled_bindings(registry)
+        stuck = 'e' * 32
+        thread = start(stuck)
+        registry.cancel_grant(stuck)
+        for number in range(MAX_CANCELLED_GRANTS + 10):
+            registry.cancel_grant(f'{number:032x}')
+        self.assertEqual(len(registry._cancelled), MAX_CANCELLED_GRANTS)
+        self.assertNotIn(stuck, registry._cancelled)
+        resume.set()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(outcomes[stuck].status, 409)
+        self.assertEqual(outcomes[stuck].detail, 'The operation was cancelled.')
+        self.assertEqual(len(closed), 1)
+        self.assertEqual(registry._locations, {})
+        # Finished, the mark moves to the history as any late cancel's would.
+        self.assertEqual(registry._binding, {})
+        self.assertIn(stuck, registry._cancelled)
+
+    def test_bindings_in_flight_are_bounded_and_a_cancel_frees_no_place(self):
+        from rag_worker import browse_locations
+        from rag_worker.browse_locations import BrowseError, LocationRegistry, MAX_BINDING_GRANTS
+        registry = LocationRegistry()
+        self.addCleanup(registry.close)
+        start, resume, _closed, outcomes = self.stalled_bindings(registry)
+        st = os.stat(self.root)
+        root = (str(self.root), str(st.st_dev), str(st.st_ino))
+        operations = [f'{number:032x}' for number in range(MAX_BINDING_GRANTS)]
+        threads = [start(operation) for operation in operations]
+        registry.cancel_grant(operations[0])
+
+        def refused(operation):
+            with self.assertRaises(BrowseError) as caught:
+                registry.grant(*root, pool='vault', operation=operation)
+            return caught.exception.status
+
+        self.assertEqual(refused('f' * 32), 429)
+        # One-use holds in flight too: a repeat neither binds nor ends the first one's tracking.
+        self.assertEqual(refused(operations[1]), 409)
+        self.assertIn(operations[1], registry._binding)
+        resume.set()
+        for thread in threads:
+            thread.join(10)
+            self.assertFalse(thread.is_alive())
+        self.assertEqual(outcomes[operations[0]].status, 409)
+        self.assertEqual(sum(isinstance(outcome, dict) for outcome in outcomes.values()), MAX_BINDING_GRANTS - 1)
+        self.assertEqual(registry._binding, {})
+        # Places are back, whichever way each grant ended.
+        self.assertRegex(registry.grant(*root, pool='vault', operation='f' * 32)['locationId'], HEX32)
+        # A binding that fails ends too.
+        with patch.object(browse_locations, 'RootBinding', side_effect=browse_locations.SourceRefused('unavailable')):
+            self.assertEqual(refused('9' * 32), 409)
+        self.assertEqual(registry._binding, {})
+
     def test_teaching_registry_confines_grants_to_seed_root(self):
         from rag_worker.browse_locations import BrowseError, LocationRegistry
         registry = LocationRegistry(import_root=str(self.root / 'album'))
@@ -728,6 +917,34 @@ class EngineRouteTests(unittest.TestCase):
             text = '\\n'.join(seen)
             for secret in ('synthetic-launch-token', CONTROL, 'http://127.0.0.1:19876', str(base / 'outside')):
                 assert secret not in text, secret
+            print('ok')
+        ''')
+
+    def test_vault_grant_cancel_needs_the_control_capability(self):
+        self.run_engine('''
+            base = Path(os.environ['TEST_BASE'])
+            st = os.stat(base / 'granted')
+            control = dict(AUTH, **{'X-MediaWell-Browse-Control': CONTROL})
+            operation = 'a' * 32
+            body = {'path': str(base / 'granted'), 'device': str(st.st_dev), 'inode': str(st.st_ino)}
+            post = lambda route, value, headers=control: record(client.post(f'/api/browse-control/{route}', json=value, headers=headers))
+            assert post('grant', dict(body, pool='vault')).status_code == 422
+            assert post('grant', dict(body, operationId=operation)).status_code == 422
+            assert post('grant', dict(body, pool='vault', operationId='A' * 32)).status_code == 422
+            response = post('grant', dict(body, pool='vault', operationId=operation))
+            assert response.status_code == 200, response.text
+            location = response.json()['locationId']
+            # Ordinary engine authentication alone does not cancel, and the grant survives.
+            assert post('cancel', {'operationId': operation}, AUTH).status_code == 403
+            assert post('cancel', {'operationId': operation}, dict(AUTH, **{'X-MediaWell-Browse-Control': '0' * 64})).status_code == 403
+            assert post('cancel', {'operationId': operation, 'extra': 1}).status_code == 422
+            assert get(f'/api/browse/locations/{location}').status_code == 200
+            answer = post('cancel', {'operationId': operation})
+            assert answer.status_code == 200 and answer.json() == {'operationId': operation, 'cancelled': True}, answer.text
+            assert get(f'/api/browse/locations/{location}').status_code == 404
+            late = 'b' * 32
+            assert post('cancel', {'operationId': late}).status_code == 200
+            assert post('grant', dict(body, pool='vault', operationId=late)).status_code == 409
             print('ok')
         ''')
 

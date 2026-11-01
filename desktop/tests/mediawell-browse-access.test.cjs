@@ -76,7 +76,14 @@ test('the browse control capability is per engine, main-only, enumerated and rot
   // The ordinary request path can never reach the control group, however it is spelled.
   for (const route of ['/api/browse-control/grant', '/api/browse-control/revoke', '/api/browse%2Dcontrol/grant', '/api//browse-control/grant', '/API/BROWSE-CONTROL/grant']) await assert.rejects(runtime.request(route, { method: 'POST', body: {} }));
   assert.ok(fetched.every(call => !call.options.headers['X-MediaWell-Browse-Control'] || call.url.endsWith('/api/browse-control/grant')));
+  // Cancelling a vault grant is a control operation like the others, and no ordinary route.
+  await runtime.browseControl('cancel', { operationId: '0'.repeat(32) });
+  assert.equal(fetched.at(-1).url, `${runtime.origin}/api/browse-control/cancel`);
+  assert.equal(fetched.at(-1).options.headers['X-MediaWell-Browse-Control'], first);
+  await assert.rejects(runtime.request('/api/browse-control/cancel', { method: 'POST', body: {} }));
+  assert.equal(runtime.engineRunning(), true);
   await runtime.stopEngine();
+  assert.equal(runtime.engineRunning(), false);
   await assert.rejects(runtime.browseControl('grant', {}), /unavailable/);
   await runtime.retry();
   assert.equal(runtime.state.status, 'ready');

@@ -1,0 +1,748 @@
+// Vaults and their remembered folder access (main process only).
+//
+// A vault is a name, one or more folders, a record-folder location and a Local only setting,
+// kept in the app's own support folder. macOS security-scoped bookmarks do not apply to this
+// app (docs/adr/decision-mediawell-browse-authority.md), so what is remembered is MultiWell's
+// own authority: each folder's resolved path, device and inode, plus its volume's UUID.
+//
+// The rules this module exists to hold:
+// - Only a native folder choice by the person adds a location. The window receives opaque,
+//   one-use pick tokens and display text; no path ever crosses the bridge towards main.
+// - Stored authority is re-checked every time, and only ever reaches the same folder: a link
+//   anywhere in the path, or a different directory at the path, is refused and shown as away,
+//   not re-granted. The engine then binds the folder itself and compares its identity, so
+//   a swap after this check is refused too.
+// - Nothing here reaches the headless content broker or the engine: the CLI and engine routes
+//   cannot list, add or open a vault. Turning Local only off takes a native question.
+// - Removing a vault or a folder forgets it and revokes its grants. It touches no file.
+//
+// Grants made here use the engine's own vault pool, so a vault's folders never compete with
+// the eight folders the window can hold open. Grants last as long as the window's page and the
+// engine; opening the vault again re-establishes them without asking.
+//
+// Access that should be gone is only reported gone when it is. A revocation that fails while
+// the engine is up is retried once, then the engine is restarted, since grants die with it. A
+// grant whose answer never arrived is cancelled by its one-use operation id, the same way.
+import fs from 'node:fs/promises';
+import { constants } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { BrowseRefused, LOCATION_FIELDS, checkedBrowseRoot, engineJson, pick } from './mediawell-browse.mjs';
+
+// `folders` is both the most one vault holds and the engine's vault pool
+// (MAX_VAULT_LOCATIONS in rag_worker/browse_locations.py), so any one vault can always open.
+export const VAULT_LIMITS = Object.freeze({ vaults: 256, folders: 64, nameChars: 120, picks: 128, storeBytes: 8 * 1024 * 1024 });
+const SCHEMA_VERSION = 1;
+const CHECK_MS = 5000;
+// A volume lookup answers inside the check above, so its failure still reaches the identity check.
+const VOLUME_MS = 3000;
+const ID = /^[0-9a-f]{32}$/, DIGITS = /^[0-9]{1,20}$/, UUID = /^[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}$/;
+const STAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const UNREADABLE = 'Your saved vaults could not be read. MultiWell has not changed them.';
+const UNSAVED = 'The vault could not be saved. Check available disk space.';
+const NO_VAULT = 'This vault no longer exists.';
+const NO_FOLDER = 'This folder is no longer in the vault.';
+const CHANGED = 'This folder changed since it was chosen. Choose it again.';
+const RECORD_INSIDE = 'The record folder cannot be inside one of your folders. Choose another place.';
+const RECORD_UNAVAILABLE = 'MultiWell could not use that record folder. Choose another place.';
+const ONE_FOLDER = 'A vault keeps at least one folder. Remove the vault instead.';
+const TOO_MANY = `A vault can hold up to ${VAULT_LIMITS.folders} folders.`;
+const NO_DIALOG = 'Choosing a folder is unavailable.';
+const NO_ROOM = 'MultiWell could not free room for this vault. Quit MultiWell and open it again.';
+const NOT_RELEASED = 'MultiWell could not release a folder it no longer trusts, so this vault did not open. Quit MultiWell and open it again.';
+const RESTARTED = 'MultiWell restarted its engine to release folder access. Open the vault again.';
+
+const object = (value, keys) => !!value && typeof value === 'object' && !Array.isArray(value) &&
+  Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
+const validPath = value => typeof value === 'string' && value.startsWith('/') && value !== '/' && !value.endsWith('/') && !value.includes('\0') &&
+  Buffer.byteLength(value) <= 1023 && path.normalize(value) === value;
+// RegExp.prototype.test coerces its argument (123 and ['123'] both pass), so the type comes first.
+const text = (pattern, value) => typeof value === 'string' && pattern.test(value);
+const validLocation = value => validPath(value.path) && text(DIGITS, value.device) && text(DIGITS, value.inode) && (value.volume === null || text(UUID, value.volume));
+const LOCATION_KEYS = ['path', 'device', 'inode', 'volume'];
+const validStamp = value => text(STAMP, value);
+
+function validVault(value) {
+  return object(value, ['id', 'name', 'createdAt', 'lastOpenedAt', 'localOnly', 'folders', 'record']) && text(ID, value.id) &&
+    typeof value.name === 'string' && cleanName(value.name) === value.name && validStamp(value.createdAt) && (value.lastOpenedAt === null || validStamp(value.lastOpenedAt)) &&
+    typeof value.localOnly === 'boolean' && Array.isArray(value.folders) && value.folders.length >= 1 && value.folders.length <= VAULT_LIMITS.folders &&
+    value.folders.every(folder => object(folder, ['id', ...LOCATION_KEYS]) && text(ID, folder.id) && validLocation(folder)) &&
+    new Set(value.folders.map(folder => folder.id)).size === value.folders.length &&
+    object(value.record, LOCATION_KEYS) && validLocation(value.record);
+}
+
+function validStore(value) {
+  return object(value, ['schemaVersion', 'vaults']) && value.schemaVersion === SCHEMA_VERSION && Array.isArray(value.vaults) &&
+    value.vaults.length <= VAULT_LIMITS.vaults && value.vaults.every(validVault) && new Set(value.vaults.map(vault => vault.id)).size === value.vaults.length;
+}
+
+// A person's vault name; null when it cannot be one.
+function cleanName(value) {
+  if (typeof value !== 'string') return null;
+  const name = value.trim();
+  return name && [...name].length <= VAULT_LIMITS.nameChars && !/\p{C}/u.test(name) ? name : null;
+}
+
+const missing = error => error?.code === 'ENOENT';
+
+// The durable file. A file that fails any check is refused and never overwritten: a damaged or
+// hand-edited store must not silently lose vaults, or silently admit a value (Local only off).
+class VaultFile {
+  constructor(support) {
+    this.directory = path.join(support, 'vaults');
+    this.filename = path.join(this.directory, 'vaults.json');
+  }
+
+  async #directory() {
+    const seen = await fs.lstat(this.directory);
+    if (!seen.isDirectory() || seen.isSymbolicLink() || seen.uid !== process.getuid() || (seen.mode & 0o022)) throw new BrowseRefused(UNREADABLE);
+  }
+
+  async read() {
+    let file;
+    try {
+      await this.#directory();
+      file = await fs.open(this.filename, constants.O_RDONLY | constants.O_NOFOLLOW);
+      const seen = await file.stat();
+      if (!seen.isFile() || seen.uid !== process.getuid() || seen.size > VAULT_LIMITS.storeBytes) throw new Error('storage');
+      const value = JSON.parse(await file.readFile('utf8'));
+      if (!validStore(value)) throw new Error('schema');
+      return value;
+    } catch (error) {
+      if (missing(error)) return { schemaVersion: SCHEMA_VERSION, vaults: [] };
+      throw new BrowseRefused(UNREADABLE);
+    } finally { await file?.close(); }
+  }
+
+  // Temporary file, flushed, renamed over the old one, directory flushed: a crash leaves the
+  // old store or the finished new one. The rename is the commit. A failure before it throws and
+  // nothing changed; a failure after it cannot be undone, so the caller goes on as committed
+  // and `durable: false` says the directory flush is unconfirmed.
+  async write(value) {
+    const bytes = JSON.stringify(value);
+    if (!validStore(value) || Buffer.byteLength(bytes) > VAULT_LIMITS.storeBytes) throw new BrowseRefused(UNSAVED);
+    await fs.mkdir(this.directory, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw new BrowseRefused(UNSAVED); });
+    await this.#directory();
+    const temporary = path.join(this.directory, `.vaults-${randomBytes(12).toString('hex')}.tmp`);
+    let file, folder, durable = true;
+    try {
+      file = await fs.open(temporary, 'wx', 0o600);
+      await file.writeFile(bytes);
+      await file.sync();
+      await file.close();
+      file = null;
+      await fs.rename(temporary, this.filename);
+    } catch {
+      await file?.close().catch(() => {});
+      await fs.rm(temporary, { force: true }).catch(() => {});
+      throw new BrowseRefused(UNSAVED);
+    }
+    try {
+      folder = await fs.open(this.directory, constants.O_RDONLY);
+      await folder.sync();
+    } catch { durable = false; }
+    finally { await folder?.close().catch(() => {}); }
+    return { durable };
+  }
+}
+
+const run = (file, args) => new Promise(resolve => {
+  execFile(file, args, { timeout: CHECK_MS, maxBuffer: 256 * 1024, env: { PATH: '/usr/bin:/bin:/usr/sbin:/sbin', LANG: 'C' } }, (error, stdout) => resolve(error ? null : stdout));
+});
+
+// The UUID of the volume holding a folder, or null where it has none (network shares). A device
+// number is assigned at mount and may differ after a reconnect or restart; this does not.
+export async function volumeIdentity(folder) {
+  const device = (await run('/usr/bin/stat', ['-f', '%Sd', folder]))?.trim();
+  if (!device || !/^disk[0-9]+(?:s[0-9]+)*$/.test(device)) return null;
+  const found = (await run('/usr/sbin/diskutil', ['info', '-plist', device]))?.match(/<key>VolumeUUID<\/key>\s*<string>([0-9A-Fa-f-]{36})<\/string>/)?.[1].toUpperCase();
+  return found && UUID.test(found) ? found : null;
+}
+
+const away = reason => ({ state: 'away', reason });
+const within = (work, fallback, ms = CHECK_MS) => {
+  let timer;
+  const late = new Promise(resolve => { timer = setTimeout(() => resolve(fallback), ms); timer.unref?.(); });
+  return Promise.race([work, late]).finally(() => clearTimeout(timer));
+};
+
+const inside = (child, parent) => child === parent || child.startsWith(`${parent}/`);
+const sameIdentity = (one, other) => one.device === other.device && one.inode === other.inode;
+const unconfirmed = saved => saved.durable ? {} : { durabilityUnconfirmed: true };
+
+export function createVaultAuthority({ runtime, support, dialog = null, window = null, leased = work => work(), volumeOf = volumeIdentity, volumes = '/Volumes', beforeRestart = () => {} }) {
+  const file = new VaultFile(support);
+  const picks = new Map();
+  // vault id -> (folder id -> location id), least recently opened vault first.
+  const grants = new Map();
+  // Control calls that did not land and could not be settled by a restart, by location or
+  // operation id: { operation, body, vault, folder }. Each may hold a pool slot, and each is
+  // retried before the next operation.
+  const stranded = new Map();
+  let grantsOf = null, ownerEpoch = 0, queue = Promise.resolve(), restarts = 0;
+
+  const serial = work => { const result = queue.then(work, work); queue = result.catch(() => {}); return result; };
+  const ready = () => { if (runtime.state?.status !== 'ready') throw new BrowseRefused('Start MultiWell and prepare its engine before opening a vault.'); };
+  const checkedId = (value, message) => { if (typeof value !== 'string' || !ID.test(value)) throw new BrowseRefused(message); return value; };
+  const vaultId = value => checkedId(value, 'Use a vault identifier issued by MultiWell.');
+  const folderId = value => checkedId(value, 'Use a folder identifier issued by MultiWell.');
+  const vaultIn = (store, id) => { const vault = store.vaults.find(entry => entry.id === id); if (!vault) throw new BrowseRefused(NO_VAULT); return vault; };
+  const disk = location => { const rest = path.relative(volumes, location); return rest && !rest.startsWith('..') ? rest.split('/')[0] : null; };
+  const display = location => { const home = os.homedir(); return location === home || location.startsWith(`${home}/`) ? `~${location.slice(home.length)}` : location; };
+  const described = location => ({ name: path.basename(location), displayPath: display(location), disk: disk(location) });
+
+  function lookFailed(error, current) {
+    if (missing(error)) return away(path.dirname(current) === volumes ? 'not-connected' : 'moved');
+    if (error?.code === 'ENOTDIR' || error?.code === 'ELOOP') return away('replaced');
+    return away('no-access');
+  }
+
+  async function look(entry, probe) {
+    let current = '';
+    for (const part of entry.path.split('/').slice(1)) {
+      current += `/${part}`;
+      let seen;
+      try { seen = await fs.lstat(current); } catch (error) { return lookFailed(error, current); }
+      if (seen.isSymbolicLink() || !seen.isDirectory()) return away('replaced');
+    }
+    let seen, real;
+    try { [seen, real] = await Promise.all([fs.lstat(entry.path, { bigint: true }), fs.realpath(entry.path)]); }
+    catch (error) { return lookFailed(error, entry.path); }
+    if (real !== entry.path || String(seen.ino) !== entry.inode) return away('replaced');
+    const device = String(seen.dev);
+    if (entry.volume && (probe || device !== entry.device)) {
+      // A stored UUID is compared on every open, and for the metadata-only list when the device
+      // number changed. A different UUID is another volume whatever its numbers say. Only a
+      // lookup that gives no answer falls back to the device and inode.
+      const volume = await within(Promise.resolve().then(() => volumeOf(entry.path)).catch(() => null), null, VOLUME_MS);
+      if (volume ? volume !== entry.volume : device !== entry.device) return away('replaced');
+    } else if (device !== entry.device) return away('replaced');
+    if (probe) {
+      // macOS asks for or refuses its own file-access consent here, not at a later read.
+      try { await (await fs.opendir(entry.path)).close(); } catch (error) { return lookFailed(error, entry.path); }
+    }
+    return { state: 'available', device };
+  }
+
+  // Whether a stored location is still the folder the person chose. A folder that does not
+  // answer in time counts as away, so one dead disk cannot hold up the rest of the vault.
+  const inspect = (entry, { probe = false } = {}) => within(look(entry, probe).catch(() => away('no-access')), away('not-connected'));
+
+  const stateOf = check => check.state === 'available' ? { state: 'available' } : { state: 'away', reason: check.reason };
+  const folderView = (folder, check) => ({ folderId: folder.id, ...described(folder.path), ...stateOf(check) });
+  const vaultView = (vault, checks) => ({
+    vaultId: vault.id, name: vault.name, createdAt: vault.createdAt, lastOpenedAt: vault.lastOpenedAt, localOnly: vault.localOnly,
+    folders: vault.folders.map((folder, index) => folderView(folder, checks[index])),
+    record: { ...described(vault.record.path), ...stateOf(checks[vault.folders.length]) },
+  });
+  const stored = vault => [...vault.folders, vault.record];
+
+  // A device number found stale (same volume, same inode) replaces the stored one.
+  function refreshed(vault, checks) {
+    let changed = false;
+    stored(vault).forEach((entry, index) => {
+      if (checks[index].state === 'available' && checks[index].device !== entry.device) { entry.device = checks[index].device; changed = true; }
+    });
+    return changed;
+  }
+
+  // Grants belong to one engine: once it has gone, nothing is held and nothing is owed.
+  function adopt() { grants.clear(); stranded.clear(); grantsOf = runtime.token; }
+
+  // Whether one revoke or cancel took effect. Twice against the engine, then a restart: the
+  // restart's stop is proven before it resolves, whether or not the next engine comes up. It is
+  // refused while another engine operation runs or when the old engine cannot be proven gone;
+  // that returns false. Status alone proves nothing: an engine whose stop failed is not 'ready'.
+  async function landed({ operation, body }) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await runtime.browseControl(operation, body);
+        if (response.ok || response.status === 404) return true;
+      } catch { /* judged below */ }
+      if (!runtime.engineRunning()) return true;
+    }
+    // Refused anyway, so the window is not taken down for nothing.
+    if (runtime.operation) return false;
+    try {
+      await Promise.resolve().then(beforeRestart).catch(() => {});
+      await runtime.switchProject(runtime.project);
+    } catch { return false; }
+    adopt();
+    restarts++;
+    return true;
+  }
+
+  async function attempt(key, request) {
+    const done = await landed(request);
+    if (done) stranded.delete(key); else stranded.set(key, request);
+    return done;
+  }
+
+  const revocation = (location, vault, folder) => ({ operation: 'revoke', body: { locationId: location }, vault, folder });
+  const release = (location, vault, folder) => attempt(location, revocation(location, vault, folder));
+  // True only when nothing of this vault, or of this one folder, is still owed a revocation.
+  const accessClear = (vault, folder) => ![...stranded.values()].some(entry => entry.vault === vault && (folder === undefined || entry.folder === folder));
+
+  // Grants belong to one engine; a restart or project switch has already dropped them.
+  async function settle() {
+    if (grantsOf !== runtime.token) adopt();
+    for (const [key, request] of [...stranded]) if (stranded.has(key) && !await attempt(key, request)) break;
+  }
+
+  async function releaseVault(id) {
+    const held = grants.get(id);
+    grants.delete(id);
+    let reachable = true;
+    for (const [folder, location] of held ?? []) {
+      if (reachable) reachable = await release(location, id, folder);
+      else stranded.set(location, revocation(location, id, folder));
+    }
+    return accessClear(id);
+  }
+
+  async function releaseFolder(id, folder) {
+    const held = grants.get(id), location = held?.get(folder);
+    held?.delete(folder);
+    if (location) await release(location, id, folder);
+    return accessClear(id, folder);
+  }
+
+  // The pool holds what is open and what could not be released. Another vault's grants go,
+  // least recently opened first, when this vault needs the room; opening that vault again asks
+  // nothing. `released` names only vaults whose access went, and no room means no open.
+  async function makeRoom(id, wanted) {
+    const released = [];
+    const others = () => [...grants].filter(([other]) => other !== id);
+    const taken = () => others().reduce((sum, [, held]) => sum + held.size, 0) + stranded.size;
+    for (const [other] of others()) {
+      if (taken() + wanted <= VAULT_LIMITS.folders) break;
+      if (!await releaseVault(other)) break;
+      released.push(other);
+    }
+    if (taken() + wanted > VAULT_LIMITS.folders) throw new BrowseRefused(NO_ROOM);
+    return released;
+  }
+
+  async function stillBound(location) {
+    try { return (await engineJson(await runtime.request(`/api/browse/locations/${location}/availability`))).root === 'available'; }
+    catch { return false; }
+  }
+
+  // A grant carries a one-use operation id. An engine refusal (4xx) is an answer: nothing was
+  // admitted. Anything else may have been admitted unseen, so the id is cancelled: the engine
+  // refuses a late admission or revokes one already made.
+  async function grantFolder(id, folder, device) {
+    const operationId = randomBytes(16).toString('hex');
+    const root = { path: folder.path, device, inode: folder.inode, pool: 'vault', operationId };
+    let response;
+    try {
+      response = await runtime.browseControl('grant', root);
+      const location = pick(await engineJson(response), LOCATION_FIELDS);
+      if (!text(ID, location.locationId)) throw new BrowseRefused('MultiWell returned an unexpected browse response.');
+      return location;
+    } catch (error) {
+      if (!(response?.status >= 400 && response.status < 500)) await attempt(operationId, { operation: 'cancel', body: { operationId }, vault: id, folder: folder.id });
+      throw error;
+    }
+  }
+
+  async function letGo(id, folder, location, held) {
+    held.delete(folder.id);
+    if (!await release(location, id, folder.id)) throw new BrowseRefused(NOT_RELEASED);
+  }
+
+  // `steady` throws once the engine this open began on has gone. A release can restart it, and a
+  // restart detaches `held`, so the check stands between the last release and the grant: a grant
+  // made past that point would be live on the new engine and tracked by nothing.
+  async function openFolder(id, folder, check, held, steady) {
+    const existing = held.get(folder.id);
+    if (check.state !== 'available') {
+      if (existing) await letGo(id, folder, existing, held);
+      return { check, location: null };
+    }
+    if (existing && await stillBound(existing)) {
+      try { return { check, location: pick(await engineJson(await runtime.request(`/api/browse/locations/${existing}`)), LOCATION_FIELDS) }; }
+      catch { /* granted again below */ }
+    }
+    if (existing) await letGo(id, folder, existing, held);
+    steady();
+    try {
+      const location = await grantFolder(id, folder, check.device);
+      held.set(folder.id, location.locationId);
+      return { check, location };
+    } catch {
+      // The engine's own identity check refused it: whatever is there now is not granted.
+      const again = await inspect(folder);
+      return { check: again.state === 'available' ? away('no-access') : again, location: null };
+    }
+  }
+
+  // Tokens name what a native dialog returned; nothing else can enter the store.
+  // A folder pick names at most one outstanding suggestion, which goes when the pick goes.
+  const drop = token => {
+    const entry = picks.get(token);
+    picks.delete(token);
+    if (entry?.suggestion) picks.delete(entry.suggestion);
+  };
+
+  function issue(kind, location, volume, identity, parent = null) {
+    while (picks.size >= VAULT_LIMITS.picks) drop(picks.keys().next().value);
+    const token = randomBytes(16).toString('hex');
+    picks.set(token, { kind, path: location, volume, identity, parent, suggestion: null });
+    return { pick: token, ...described(location) };
+  }
+
+  const pickOf = (token, kind) => {
+    const entry = typeof token === 'string' && ID.test(token) ? picks.get(token) : null;
+    if (!entry || entry.kind !== kind) throw new BrowseRefused('Choose the folder again.');
+    return entry;
+  };
+  const folderPicks = tokens => {
+    if (!Array.isArray(tokens) || tokens.length < 1 || tokens.length > VAULT_LIMITS.folders || new Set(tokens).size !== tokens.length) throw new BrowseRefused('Choose between 1 and 64 folders.');
+    return tokens.map(token => pickOf(token, 'folder'));
+  };
+  const locationOf = ({ path: where, volume, identity }) => ({ path: where, device: identity.device, inode: identity.inode, volume });
+
+  async function chosenFolders(entries, existing, record) {
+    const folders = [...existing];
+    const added = [];
+    for (const entry of entries) {
+      const location = locationOf(entry);
+      if ((await inspect(location, { probe: true })).state !== 'available') throw new BrowseRefused(CHANGED);
+      if (folders.some(folder => folder.inode === location.inode && folder.device === location.device)) throw new BrowseRefused('This folder is already in the vault.');
+      if (inside(record, location.path)) throw new BrowseRefused(RECORD_INSIDE);
+      const folder = { id: randomBytes(16).toString('hex'), ...location };
+      folders.push(folder);
+      added.push(folder);
+    }
+    if (folders.length > VAULT_LIMITS.folders) throw new BrowseRefused(TOO_MANY);
+    return added;
+  }
+
+  // Removes a record folder this call made, once the path is still that directory. rmdir also
+  // refuses anything with content in it.
+  async function unmake({ path: where, device, inode }) {
+    try {
+      const seen = await fs.lstat(where, { bigint: true });
+      if (seen.isDirectory() && !seen.isSymbolicLink() && sameIdentity({ device: String(seen.dev), inode: String(seen.ino) }, { device, inode })) await fs.rmdir(where);
+    } catch { /* left in place: an empty folder, and never someone else's */ }
+  }
+
+  // The record folder is made when the vault takes it, so its identity can be stored and
+  // re-checked like a folder's. Its contents are ticket 20's and later; it stays empty here.
+  // A chosen pick names a folder the native dialog returned. A suggestion authorises only
+  // creating an absent folder in the parent it verified: an existing target fails the mkdir.
+  async function recordFolder(entry, folders) {
+    if (folders.some(folder => inside(entry.path, folder.path))) throw new BrowseRefused(RECORD_INSIDE);
+    if (entry.identity) {
+      const location = locationOf(entry);
+      if ((await inspect(location)).state !== 'available') throw new BrowseRefused(CHANGED);
+      return { location, made: null };
+    }
+    const parent = path.dirname(entry.path);
+    let made;
+    try {
+      if (!sameIdentity(await checkedBrowseRoot(parent), entry.parent)) throw new BrowseRefused(RECORD_UNAVAILABLE);
+      await fs.mkdir(entry.path);
+      const seen = await fs.lstat(entry.path, { bigint: true });
+      made = { path: entry.path, device: String(seen.dev), inode: String(seen.ino) };
+    } catch { throw new BrowseRefused(RECORD_UNAVAILABLE); }
+    try {
+      const root = await checkedBrowseRoot(entry.path);
+      if (!sameIdentity(root, made) || !sameIdentity(await checkedBrowseRoot(parent), entry.parent)) throw new BrowseRefused(RECORD_UNAVAILABLE);
+      return { location: { path: root.path, device: root.device, inode: root.inode, volume: entry.volume }, made };
+    } catch {
+      await unmake(made);
+      throw new BrowseRefused(RECORD_UNAVAILABLE);
+    }
+  }
+
+  async function chosen(value) {
+    const root = await checkedBrowseRoot(value);
+    return { root, volume: await volumeOf(root.path).catch(() => null) };
+  }
+
+  // A native folder dialog; null when the person cancelled or the page that asked has gone.
+  async function ask(options) {
+    if (!dialog) throw new BrowseRefused(NO_DIALOG);
+    const epoch = ownerEpoch;
+    const choice = await dialog.showOpenDialog(window, options);
+    if (choice.canceled || !choice.filePaths?.length || epoch !== ownerEpoch) return null;
+    const found = [];
+    for (const value of choice.filePaths) found.push(await chosen(value));
+    return epoch === ownerEpoch ? found : null;
+  }
+
+  // The nearest place beside the first folder, on its disk and outside every chosen folder:
+  // { candidate, parent } when it is free, { candidate, exists } when something is there, or
+  // null. Whatever is there stays unnamed by any token.
+  async function suggestedPlace(name, entries) {
+    const leaf = [...`${name} record`.replace(/[/:\\]/g, '-').replace(/^\.+/, '')];
+    while (Buffer.byteLength(leaf.join('')) > 255) leaf.splice(leaf.length - 8, 1);
+    let parent = path.dirname(entries[0].path);
+    while (entries.some(entry => inside(parent, entry.path))) parent = path.dirname(parent);
+    if (parent === '/' || !leaf.length) return null;
+    const candidate = path.join(parent, leaf.join(''));
+    if (!validPath(candidate) || entries.some(entry => inside(candidate, entry.path))) return null;
+    let base;
+    try {
+      base = await checkedBrowseRoot(parent);
+      if (base.device !== (await fs.stat(entries[0].path, { bigint: true })).dev.toString()) return null;
+    } catch { return null; }
+    try {
+      await fs.lstat(candidate);
+      return { candidate, exists: true };
+    } catch (error) {
+      return missing(error) ? { candidate, parent: { device: base.device, inode: base.inode } } : null;
+    }
+  }
+
+  return {
+    // Every vault with each folder's state, most recently used first. Metadata only: no folder
+    // is opened or listed and no engine is needed, so it works before the engine is ready.
+    list: () => serial(async () => {
+      const store = await file.read();
+      const checked = await Promise.all(store.vaults.map(vault => Promise.all(stored(vault).map(entry => inspect(entry)))));
+      if (store.vaults.map((vault, index) => refreshed(vault, checked[index])).some(Boolean)) await file.write(store).catch(() => {});
+      const order = vault => vault.lastOpenedAt ?? vault.createdAt;
+      return { vaults: store.vaults.map((vault, index) => vaultView(vault, checked[index])).sort((a, b) => (order(a) < order(b) ? 1 : order(a) > order(b) ? -1 : 0)) };
+    }),
+
+    // New vault's Add a folder…: native dialog, one or more folders.
+    chooseFolders: () => leased(async () => {
+      const found = await ask({ title: 'Add a folder', buttonLabel: 'Add', properties: ['openDirectory', 'multiSelections', 'dontAddToRecent'] });
+      if (!found) return { chosen: false, picks: [] };
+      return { chosen: true, picks: found.map(({ root, volume }) => issue('folder', root.path, volume, { device: root.device, inode: root.inode })) };
+    }),
+
+    // Change… beside the record folder.
+    chooseRecordFolder: () => leased(async () => {
+      const found = await ask({ title: 'Choose the record folder', buttonLabel: 'Use this folder', properties: ['openDirectory', 'createDirectory', 'dontAddToRecent'] });
+      if (!found) return { chosen: false };
+      if (found.length !== 1) throw new BrowseRefused('Choose one record folder.');
+      return { chosen: true, ...issue('record', found[0].root.path, found[0].volume, { device: found[0].root.device, inode: found[0].root.inode }) };
+    }),
+
+    // The suggested record folder for the folders chosen so far. Main derives it from a native
+    // choice. `suggestion` is a pick only for a place that is free, and each folder pick has one
+    // outstanding: asking again invalidates the last. `existing` says what is already there, with
+    // no token: adopting that folder takes the native chooser. Both null when no place qualifies.
+    suggestRecordFolder: (name, tokens) => serial(async () => {
+      const entries = folderPicks(tokens);
+      for (const entry of entries) { if (entry.suggestion) picks.delete(entry.suggestion); entry.suggestion = null; }
+      const place = await within(suggestedPlace(cleanName(name) ?? 'Vault', entries).catch(() => null), null);
+      if (!place) return { suggestion: null, existing: null };
+      if (place.exists) return { suggestion: null, existing: described(place.candidate) };
+      const suggestion = issue('record', place.candidate, entries[0].volume, null, place.parent);
+      // The page can go during the checks, and issuing can push out the oldest pick.
+      if (tokens.some(token => !picks.has(token))) { picks.delete(suggestion.pick); throw new BrowseRefused('Choose the folder again.'); }
+      for (const entry of entries) entry.suggestion = suggestion.pick;
+      return { suggestion, existing: null };
+    }),
+
+    create: (name, folderTokens, recordToken) => serial(async () => {
+      const clean = cleanName(name);
+      if (!clean) throw new BrowseRefused('Give the vault a name.');
+      const entries = folderPicks(folderTokens), record = pickOf(recordToken, 'record');
+      const store = await file.read();
+      if (store.vaults.length >= VAULT_LIMITS.vaults) throw new BrowseRefused('You have reached the most vaults MultiWell can hold.');
+      if (store.vaults.some(vault => vault.name.toLowerCase() === clean.toLowerCase())) throw new BrowseRefused(`You already have a vault called ${clean}. Choose another name.`);
+      const folders = await chosenFolders(entries, [], record.path);
+      const { location, made } = await recordFolder(record, folders);
+      const vault = { id: randomBytes(16).toString('hex'), name: clean, createdAt: new Date().toISOString(), lastOpenedAt: null, localOnly: true, folders, record: location };
+      store.vaults.push(vault);
+      let saved;
+      try { saved = await file.write(store); }
+      catch (error) { if (made) await unmake(made); throw error; }
+      [...folderTokens, recordToken].forEach(drop);
+      return { ...vaultView(vault, await Promise.all(stored(vault).map(entry => inspect(entry)))), ...unconfirmed(saved) };
+    }),
+
+    rename: (id, name) => serial(async () => {
+      vaultId(id);
+      const clean = cleanName(name);
+      if (!clean) throw new BrowseRefused('Give the vault a name.');
+      const store = await file.read();
+      const vault = vaultIn(store, id);
+      if (store.vaults.some(other => other.id !== id && other.name.toLowerCase() === clean.toLowerCase())) throw new BrowseRefused(`You already have a vault called ${clean}. Choose another name.`);
+      vault.name = clean;
+      return { vaultId: id, name: clean, ...unconfirmed(await file.write(store)) };
+    }),
+
+    addFolders: (id, tokens) => serial(async () => {
+      vaultId(id);
+      const entries = folderPicks(tokens);
+      const store = await file.read();
+      const vault = vaultIn(store, id);
+      const added = await chosenFolders(entries, vault.folders, vault.record.path);
+      vault.folders.push(...added);
+      const saved = await file.write(store);
+      tokens.forEach(drop);
+      return { ...vaultView(vault, await Promise.all(stored(vault).map(entry => inspect(entry)))), ...unconfirmed(saved) };
+    }),
+
+    // Choose where it moved…: the person's native choice replaces the stored identity, and the
+    // old grant is revoked, so nothing stays reachable through the old binding.
+    relocateFolder: (id, folder) => leased(async () => {
+      vaultId(id); folderId(folder);
+      if (!vaultIn(await serial(() => file.read()), id).folders.some(entry => entry.id === folder)) throw new BrowseRefused(NO_FOLDER);
+      const found = await ask({ title: 'Choose where this folder moved', buttonLabel: 'Use this folder', properties: ['openDirectory', 'dontAddToRecent'] });
+      if (!found) return { relocated: false };
+      if (found.length !== 1) throw new BrowseRefused('Choose one folder.');
+      const { root, volume } = found[0];
+      return serial(async () => {
+        await settle();
+        const store = await file.read();
+        const vault = vaultIn(store, id);
+        const entry = vault.folders.find(candidate => candidate.id === folder);
+        if (!entry) throw new BrowseRefused(NO_FOLDER);
+        if (vault.folders.some(other => other.id !== folder && other.inode === root.inode && other.device === root.device)) throw new BrowseRefused('This folder is already in the vault.');
+        if (inside(vault.record.path, root.path)) throw new BrowseRefused(RECORD_INSIDE);
+        Object.assign(entry, { path: root.path, device: root.device, inode: root.inode, volume });
+        const saved = await file.write(store);
+        const accessReleased = await releaseFolder(id, folder);
+        return { relocated: true, accessReleased, vault: vaultView(vault, await Promise.all(stored(vault).map(item => inspect(item)))), ...unconfirmed(saved) };
+      });
+    }),
+
+    removeFolder: (id, folder) => leased(() => serial(async () => {
+      vaultId(id); folderId(folder);
+      await settle();
+      const store = await file.read();
+      const vault = vaultIn(store, id);
+      if (!vault.folders.some(entry => entry.id === folder)) throw new BrowseRefused(NO_FOLDER);
+      if (vault.folders.length === 1) throw new BrowseRefused(ONE_FOLDER);
+      vault.folders = vault.folders.filter(entry => entry.id !== folder);
+      const saved = await file.write(store);
+      return { removed: true, accessReleased: await releaseFolder(id, folder), ...unconfirmed(saved) };
+    })),
+
+    // Forgets the vault and revokes its grants. Its folders and record folder are not touched.
+    remove: id => leased(() => serial(async () => {
+      vaultId(id);
+      await settle();
+      const store = await file.read();
+      vaultIn(store, id);
+      store.vaults = store.vaults.filter(vault => vault.id !== id);
+      const saved = await file.write(store);
+      return { removed: true, accessReleased: await releaseVault(id), ...unconfirmed(saved) };
+    })),
+
+    // Replaces where the record will be kept. No record is moved.
+    setRecordFolder: (id, token) => serial(async () => {
+      vaultId(id);
+      const entry = pickOf(token, 'record');
+      const store = await file.read();
+      const vault = vaultIn(store, id);
+      const { location, made } = await recordFolder(entry, vault.folders);
+      vault.record = location;
+      let saved;
+      try { saved = await file.write(store); }
+      catch (error) { if (made) await unmake(made); throw error; }
+      picks.delete(token);
+      return { ...vaultView(vault, await Promise.all(stored(vault).map(item => inspect(item)))), ...unconfirmed(saved) };
+    }),
+
+    // Turning it on is one call. Turning it off is the person's native answer: the page cannot
+    // give it, so no renderer can open a vault to external models by itself.
+    setLocalOnly: (id, value) => leased(async () => {
+      vaultId(id);
+      if (typeof value !== 'boolean') throw new BrowseRefused('Choose whether this vault is Local only.');
+      const change = next => serial(async () => {
+        const store = await file.read();
+        vaultIn(store, id).localOnly = next;
+        return { vaultId: id, localOnly: next, ...unconfirmed(await file.write(store)) };
+      });
+      if (value) return change(true);
+      const vault = vaultIn(await serial(() => file.read()), id);
+      if (!vault.localOnly) return { vaultId: id, localOnly: false };
+      if (!dialog) throw new BrowseRefused(NO_DIALOG);
+      const answer = await dialog.showMessageBox(window, {
+        type: 'warning', message: `Turn off Local only for ${vault.name}?`, noLink: true,
+        detail: 'External models will be offered in this vault, marked Leaves this Mac. Nothing leaves yet: not until you run a task that uses one. Every run asks first and says what will be sent, how many items and to which company. You can tick Local only again at any time. No other vault changes.',
+        buttons: ['Keep Local only', 'Turn off'], defaultId: 0, cancelId: 0,
+      });
+      return answer.response === 1 ? change(false) : { vaultId: id, localOnly: true };
+    }),
+
+    // For model work (ticket 28), main process only. Anything but a stored false is Local only.
+    localOnly: id => serial(async () => vaultIn(await file.read(), vaultId(id)).localOnly !== false).catch(() => true),
+
+    // The stored record-folder location, re-checked, for main-process consumers (tickets 22 and
+    // 23); never sent to the window. Null while it is away.
+    recordLocation: id => serial(async () => {
+      const vault = vaultIn(await file.read(), vaultId(id));
+      return (await inspect(vault.record, { probe: true })).state === 'available' ? vault.record.path : null;
+    }),
+
+    // Re-checks every folder and the record folder, then grants what is still the chosen folder.
+    // A folder that is away stays out; the rest of the vault opens.
+    open: id => leased(() => serial(async () => {
+      vaultId(id);
+      ready();
+      if (runtime.project?.importRoot) throw new BrowseRefused('The teaching example opens only its own folder. Remove the example to open a vault.');
+      await settle();
+      ready();
+      // A restart ends every grant, those made by this open included, and the window's page with
+      // them. Nothing this open holds would be real, so it stops and says so. The count sees a
+      // restart made here, whether or not the next engine came up; the token sees one made elsewhere.
+      const engine = restarts;
+      const steady = () => { if (restarts !== engine || runtime.token !== grantsOf) throw new BrowseRefused(RESTARTED); };
+      const store = await file.read();
+      const vault = vaultIn(store, id);
+      const checks = await Promise.all(stored(vault).map(entry => inspect(entry, { probe: true })));
+      refreshed(vault, checks);
+      const released = await makeRoom(id, vault.folders.filter((_folder, index) => checks[index].state === 'available').length);
+      steady();
+      const held = grants.get(id) ?? new Map();
+      grants.delete(id);
+      grants.set(id, held);
+      const opened = [];
+      for (const [index, folder] of vault.folders.entries()) {
+        opened.push(await openFolder(id, folder, checks[index], held, steady));
+        steady();
+      }
+      vault.lastOpenedAt = new Date().toISOString();
+      await file.write(store).catch(() => {});
+      const view = vaultView(vault, [...opened.map(entry => entry.check), checks[vault.folders.length]]);
+      return { opened: true, released, vault: { ...view, folders: view.folders.map((folder, index) => ({ ...folder, location: opened[index].location })) } };
+    })),
+
+    close: id => leased(() => serial(async () => {
+      vaultId(id);
+      await settle();
+      return { closed: true, accessReleased: await releaseVault(id) };
+    })),
+
+    // The window's page is gone (reload, crash, close): its picks and grants go with it. A
+    // dialog still on screen returns nothing. Opening the vault again asks nothing.
+    async releaseOwned() {
+      ownerEpoch++;
+      picks.clear();
+      return serial(async () => {
+        await settle();
+        for (const id of [...grants.keys()]) await releaseVault(id);
+      });
+    },
+  };
+}
+
+// The window's verbs. Each carries only ids, pick tokens, a name or a boolean; every call is
+// validated as coming from the trusted main frame first. There is no path argument, and these
+// verbs are not in BROWSE_ACTIONS, so the headless content broker does not reach them.
+const VERBS = [['list', 0], ['chooseFolders', 0], ['chooseRecordFolder', 0], ['suggestRecordFolder', 2], ['create', 3], ['rename', 2], ['addFolders', 2],
+  ['relocateFolder', 2], ['removeFolder', 2], ['remove', 1], ['setRecordFolder', 2], ['setLocalOnly', 2], ['open', 1], ['close', 1]];
+
+export function installVaultIpc({ ipcMain, validateMain, authority }) {
+  return VERBS.map(([verb, count]) => {
+    const channel = `mediawell:vault-${verb}`;
+    ipcMain.handle(channel, (event, ...args) => {
+      validateMain(event);
+      if (args.length !== count) throw new TypeError('Invalid vault request.');
+      return authority[verb](...args);
+    });
+    return channel;
+  });
+}

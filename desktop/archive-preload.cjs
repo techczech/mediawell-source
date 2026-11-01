@@ -41,6 +41,24 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
     openFolder: () => ipcRenderer.invoke('mediawell:browse-open'),
     close: locationId => ipcRenderer.invoke('mediawell:browse-close', locationId),
   }),
+  // Vaults. Requests carry vault and folder ids, one-use pick tokens from a native choice, a
+  // name or a boolean. No path crosses towards main; what comes back is display text.
+  vaults: Object.freeze({
+    list: () => ipcRenderer.invoke('mediawell:vault-list'),
+    chooseFolders: () => ipcRenderer.invoke('mediawell:vault-chooseFolders'),
+    chooseRecordFolder: () => ipcRenderer.invoke('mediawell:vault-chooseRecordFolder'),
+    suggestRecordFolder: (name, picks) => ipcRenderer.invoke('mediawell:vault-suggestRecordFolder', name, picks),
+    create: (name, picks, record) => ipcRenderer.invoke('mediawell:vault-create', name, picks, record),
+    rename: (vault, name) => ipcRenderer.invoke('mediawell:vault-rename', vault, name),
+    addFolders: (vault, picks) => ipcRenderer.invoke('mediawell:vault-addFolders', vault, picks),
+    relocateFolder: (vault, folder) => ipcRenderer.invoke('mediawell:vault-relocateFolder', vault, folder),
+    removeFolder: (vault, folder) => ipcRenderer.invoke('mediawell:vault-removeFolder', vault, folder),
+    remove: vault => ipcRenderer.invoke('mediawell:vault-remove', vault),
+    setRecordFolder: (vault, pick) => ipcRenderer.invoke('mediawell:vault-setRecordFolder', vault, pick),
+    setLocalOnly: (vault, value) => ipcRenderer.invoke('mediawell:vault-setLocalOnly', vault, value),
+    open: vault => ipcRenderer.invoke('mediawell:vault-open', vault),
+    close: vault => ipcRenderer.invoke('mediawell:vault-close', vault),
+  }),
   // Get started lifecycle. Requests carry only an action and chapter; results are the
   // committed state. No paths, URLs or media cross this bridge.
   teaching: Object.freeze({

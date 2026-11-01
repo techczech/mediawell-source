@@ -132,7 +132,7 @@ async function exists(filename) {
 }
 
 // Browse grants: the only engine routes that need the per-engine control capability.
-const BROWSE_CONTROL = ['grant', 'revoke', 'workspace-recover'];
+const BROWSE_CONTROL = ['grant', 'revoke', 'cancel', 'workspace-recover'];
 const browseControlPath = route => { try { return /\/api\/+browse-control(?:\/|$)/i.test(decodeURIComponent(route)); } catch { return true; } };
 
 class ArchiveRuntime extends EventEmitter {
@@ -421,8 +421,13 @@ class ArchiveRuntime extends EventEmitter {
     });
   }
 
-  // The enumerated main-process browse control request (mediawell-browse.mjs): admit or
-  // revoke a native folder grant on the current engine. No caller-chosen route or header.
+  // Whether an engine this runtime owns may still be running and so hold folder grants. Status
+  // is not proof: a stop that was not proven leaves 'error' with its process group tracked, and
+  // a window that could not recover reports 'error' over a healthy engine.
+  engineRunning() { return Boolean(this.engine) || this.children.size > 0; }
+
+  // The enumerated main-process browse control request (mediawell-browse.mjs): admit, revoke or
+  // cancel a native folder grant on the current engine. No caller-chosen route or header.
   async browseControl(operation, body) {
     if (!BROWSE_CONTROL.includes(operation)) throw new TypeError('Unknown folder access operation.');
     const capability = this.#browseControl;

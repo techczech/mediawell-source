@@ -18,7 +18,7 @@ export const BROWSE_ACTIONS = [...WORKSPACE_ACTIONS, 'browse-task-plan', 'browse
   'browse-associate-text', 'browse-association', 'browse-associated-text', 'browse-unlink-text'];
 export const BROWSE_LIMITS = Object.freeze({ page: 250, read: 1024 * 1024, preview: 512 * 1024, request: 128 * 1024, response: 4 * 1024 * 1024, pathBytes: 1023 });
 const ID = /^[0-9a-f]{32}$/, REVISION = /^[0-9a-f]{64}$/, CURSOR = /^[0-9a-f]{40}$/;
-const LOCATION_FIELDS = ['locationId', 'engineEpoch', 'name', 'displayPath', 'discovery', 'inventoryComplete', 'foundCount', 'foundBytes', 'skipped', 'limitReached'];
+export const LOCATION_FIELDS = ['locationId', 'engineEpoch', 'name', 'displayPath', 'discovery', 'inventoryComplete', 'foundCount', 'foundBytes', 'skipped', 'limitReached'];
 const ITEM_FIELDS = ['locationId', 'itemId', 'revision', 'name', 'folder', 'kind', 'availability', 'sizeBytes', 'width', 'height', 'duration', 'catalogueId', 'previewState'];
 const PAGE_FIELDS = ['locationId', 'engineEpoch', 'cursor', 'foundCount', 'discovery', 'inventoryComplete'];
 const READ_FIELDS = ['locationId', 'itemId', 'revision', 'mime', 'offset', 'length', 'sizeBytes', 'eof', 'data'];
@@ -49,7 +49,7 @@ export class BrowseRefused extends Error {
   constructor(message) { super(message); this.name = 'BrowseRefused'; }
 }
 
-const pick = (value, fields) => {
+export const pick = (value, fields) => {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new BrowseRefused('MultiWell returned an unexpected browse response.');
   return Object.fromEntries(fields.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
 };
@@ -92,7 +92,7 @@ async function bounded(response, limit) {
   return Buffer.concat(chunks);
 }
 
-async function engineJson(response) {
+export async function engineJson(response) {
   const body = await bounded(response, BROWSE_LIMITS.response);
   let value;
   try { value = JSON.parse(body.toString('utf8')); } catch { throw new BrowseRefused('MultiWell returned an unexpected browse response.'); }

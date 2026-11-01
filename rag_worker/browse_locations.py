@@ -17,7 +17,7 @@ batch pause it observed: the check and the start of the next run happen under th
 locks, and every stop or run start advances the location's generation, so a demand
 computed before a stop (or before another run) starts nothing.
 """
-from collections import deque
+from collections import OrderedDict, deque
 import json
 import hmac
 import os
@@ -36,6 +36,17 @@ PAGE_DEFAULT, PAGE_MAX = 100, 250
 # Serialised page budget, below the 4 MiB browse response ceiling.
 PAGE_BYTES = 3 * 1024 * 1024
 MAX_LOCATIONS = 8
+# Grants a vault re-establishes on open have their own pool, so opening a vault can neither fill
+# nor be blocked by the eight folders a window opens by hand. It bounds the same things: one held
+# descriptor and one retained inventory each. Main caps a vault at this many folders.
+MAX_VAULT_LOCATIONS = 64
+# Cancelled vault grant operations kept, so an admission that arrives late is refused. Oldest
+# forgotten first: several full vaults' worth, and each entry is one 32-character id. Only for ids
+# not in flight: an id still binding keeps its cancellation in `_binding` until it has finished.
+MAX_CANCELLED_GRANTS = 256
+# Vault grants binding at once. Main binds one at a time, so more are stuck on a disk that stopped
+# answering, each holding a worker thread for as long as that lasts; a cancel frees none of them.
+MAX_BINDING_GRANTS = 8
 # New items one discovery run records before pausing for the consumer (not a total limit).
 DISCOVERY_BATCH = 100_000
 MAX_DEPTH = 64
@@ -104,9 +115,9 @@ class _Item:
 
 
 class _Location:
-    def __init__(self, registry, root):
+    def __init__(self, registry, root, pool='window', operation=None):
         self.id = secrets.token_hex(16)
-        self.registry, self.root = registry, root
+        self.registry, self.root, self.pool, self.operation = registry, root, pool, operation
         self.lock = threading.Lock()
         self.items, self.order = {}, []
         # Directories still to list: names below the root, their recorded identities, depth, and
@@ -121,6 +132,10 @@ class _Location:
         self.worker = None
 
 
+def _operation_id(value):
+    return isinstance(value, str) and ID.fullmatch(value) is not None
+
+
 def _display(parts):
     path = '/' + '/'.join(parts)
     home = os.environ.get('HOME', '')
@@ -130,18 +145,67 @@ def _display(parts):
 
 
 class LocationRegistry:
-    def __init__(self, *, import_root=None, max_locations=MAX_LOCATIONS, batch_items=DISCOVERY_BATCH, max_depth=MAX_DEPTH):
+    def __init__(self, *, import_root=None, max_locations=MAX_LOCATIONS, max_vault_locations=MAX_VAULT_LOCATIONS,
+                 batch_items=DISCOVERY_BATCH, max_depth=MAX_DEPTH):
         self.epoch = secrets.token_hex(16)
         self._key = secrets.token_bytes(32)
         self._import_root = import_root
-        self._max_locations, self._batch_items, self._max_depth = max_locations, batch_items, max_depth
+        self._limits = {'window': max_locations, 'vault': max_vault_locations}
+        self._batch_items, self._max_depth = batch_items, max_depth
         self._locations = {}
+        self._cancelled = OrderedDict()
+        # Operation id -> cancelled, from the first admission check until that grant has ended.
+        self._binding = {}
         self._lock = threading.Lock()
         self._closed = False
         self._slots = threading.BoundedSemaphore(DISCOVERY_WORKERS)
 
     # Grants (main-process control group only) ------------------------------------------
-    def grant(self, path, device, inode):
+    def _full(self, pool):
+        """Called with the registry lock held."""
+        return sum(1 for location in self._locations.values() if location.pool == pool) >= self._limits[pool]
+
+    def _admission(self, pool, operation):
+        """Why this grant cannot be admitted now, or None. Called with the registry lock held."""
+        if self._closed:
+            return BrowseError(503, 'MultiWell is closing.')
+        if operation is not None and (operation in self._cancelled or any(
+                location.operation == operation for location in self._locations.values())):
+            return refusal('cancelled')
+        if self._full(pool):
+            return BrowseError(409, 'Close a browsed folder before opening another.')
+        return None
+
+    def _start_binding(self, operation):
+        """Claims this grant's place in flight, or says why not. Called with the registry lock held."""
+        if operation is None:
+            return None
+        if operation in self._binding:
+            return refusal('cancelled')
+        if len(self._binding) >= MAX_BINDING_GRANTS:
+            return BrowseError(429, 'MultiWell is waiting for a folder to answer. Try again in a moment.')
+        self._binding[operation] = False
+        return None
+
+    def _end_binding(self, operation):
+        """A finished grant leaves flight; if cancelled on the way, its id joins the history."""
+        if operation is None:
+            return
+        with self._lock:
+            if self._binding.pop(operation):
+                self._remember_cancelled(operation)
+
+    def _remember_cancelled(self, operation):
+        """Called with the registry lock held."""
+        self._cancelled[operation] = True
+        while len(self._cancelled) > MAX_CANCELLED_GRANTS:
+            self._cancelled.popitem(last=False)
+
+    def grant(self, path, device, inode, pool='window', operation=None):
+        """Binds a folder. A vault grant carries main's one-use operation id; no other grant does."""
+        if pool not in self._limits or (operation is not None) != (pool == 'vault') or (
+                operation is not None and not _operation_id(operation)):
+            raise BrowseError(422, 'Invalid request. Check the selected values and retry.')
         parts = absolute_parts(path)
         try:
             device, inode = int(device), int(inode)
@@ -154,23 +218,26 @@ class LocationRegistry:
             if owned is None or tuple(parts[:len(owned)]) != tuple(owned):
                 raise BrowseError(409, 'The teaching example opens only its own example folder. Remove the example to browse your media.')
         with self._lock:
-            if self._closed:
-                raise BrowseError(503, 'MultiWell is closing.')
-            if len(self._locations) >= self._max_locations:
-                raise BrowseError(409, 'Close a browsed folder before opening another.')
+            refused = self._admission(pool, operation) or self._start_binding(operation)
+        if refused is not None:
+            raise refused
         try:
-            root = RootBinding(path, self._key, device, inode)
-        except SourceRefused:
-            raise BrowseError(409, 'Choose an existing folder without links in its path.') from None
-        location = _Location(self, root)
-        with self._lock:
-            if self._closed or len(self._locations) >= self._max_locations:
-                root.close()
-                raise BrowseError(503 if self._closed else 409, 'MultiWell is closing.' if self._closed else 'Close a browsed folder before opening another.')
-            self._locations[location.id] = location
-            with location.lock:
-                cancel = self._running(location)
-            self._launch(location, cancel)
+            try:
+                root = RootBinding(path, self._key, device, inode)
+            except SourceRefused:
+                raise BrowseError(409, 'Choose an existing folder without links in its path.') from None
+            location = _Location(self, root, pool, operation)
+            with self._lock:
+                refused = refusal('cancelled') if self._binding.get(operation) else self._admission(pool, operation)
+                if refused is not None:
+                    root.close()
+                    raise refused
+                self._locations[location.id] = location
+                with location.lock:
+                    cancel = self._running(location)
+                self._launch(location, cancel)
+        finally:
+            self._end_binding(operation)
         return self.state(location.id)
 
     def revoke(self, location_id):
@@ -180,6 +247,26 @@ class LocationRegistry:
             raise BrowseError(*UNKNOWN)
         self._retire(location)
         return {'locationId': location.id, 'revoked': True}
+
+    def cancel_grant(self, operation):
+        """Main gave up waiting for this vault grant. Admission and cancellation are ordered by the
+        registry lock: a grant still binding is marked and refused when it returns, however long
+        that takes, one not yet arrived is refused from the history, and one already admitted is
+        revoked here. Returns the revoked location's id, or None. Repeating a cancel is harmless."""
+        if not _operation_id(operation):
+            raise BrowseError(422, 'Invalid request. Check the selected values and retry.')
+        with self._lock:
+            location = next((held for held in self._locations.values() if held.operation == operation), None)
+            if location is not None:
+                del self._locations[location.id]
+            if operation in self._binding:
+                self._binding[operation] = True
+            else:
+                self._remember_cancelled(operation)
+        if location is None:
+            return None
+        self._retire(location)
+        return location.id
 
     def _retire(self, location):
         with location.lock:
