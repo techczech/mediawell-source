@@ -9,7 +9,7 @@ const { ArchiveRuntime, runtimeActions } = require('./archive-runtime.cjs');
 const { restoreArchiveRenderer } = require('./archive-renderer.cjs');
 const { mediaTarget, ArchiveMediaWindows } = require('./archive-media.cjs');
 const { ENGINE_CSP, bootstrapURL, exactOrigin, validateSender, chooseKind, allowNavigation, requestHeaders, modelLicenceURL, browseControlRoute } = require('./archive-security.cjs');
-const { prepareSupport, SUPPORT_REFUSED } = require('./mediawell-support.cjs');
+const { prepareSupport, SUPPORT_REFUSED, joinLibrary, leaveLibrary, LIBRARY_REFUSED } = require('./mediawell-support.cjs');
 
 const smoke = process.argv.includes('--smoke-test');
 const smokeMode = process.env.ARCHIVE_SEARCH_SMOKE_MODE || 'bootstrap';
@@ -157,6 +157,19 @@ async function launch() {
   if (smoke) app.dock?.hide();
   Menu.setApplicationMenu(null);
   const support = locations.support;
+  // Before anything reads the library: a running migration keeps the app out, and from here the
+  // app's marker keeps a migration from switching sides under it. The side is fixed for this run.
+  const library = joinLibrary(support);
+  if (!library.ok) {
+    if (smoke) finishSmoke({ ok: smokeMode === 'library-refusal', mode: smokeMode, packaged: app.isPackaged, library: library.reason });
+    else {
+      await dialog.showMessageBox({ type: 'warning', title: 'MultiWell', ...LIBRARY_REFUSED[library.reason] }).catch(() => {});
+      canQuit = true;
+      app.quit();
+    }
+    return;
+  }
+  process.once('exit', () => leaveLibrary(support));
   const resources = app.isPackaged ? process.resourcesPath : (process.env.ARCHIVE_SEARCH_RESOURCES || path.join(__dirname, 'resources'));
   const migration = await supportReady(resources);
   if (migration.outcome === 'deferred') {

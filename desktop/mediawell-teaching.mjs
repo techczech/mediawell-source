@@ -8,6 +8,7 @@ import fs from 'node:fs/promises';
 import { lstatSync } from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { libraryData } from './mediawell-support.cjs';
 import { ENGINE_START_MS, ENGINE_STOP_MS, LEASE_RELEASE_MS } from './archive-runtime.cjs';
 import { OWNED, ID, readBounded, inferenceActive, writeExclusive, syncFolder, readSeed as readSeedFiles, ownedBytes, verifyRoot, verifyStaging, removeVerified, emptyFolder, sha256 } from './mediawell-teaching-files.mjs';
 
@@ -123,7 +124,7 @@ const blank = () => ({ format: FORMAT, revision: 0, example: 'absent', project: 
 // Never used is the library alone; an unsafe, unreadable or incoherent record throws,
 // so the guard refuses instead of checking the wrong root.
 export function teachingDataRoots(support) {
-  const library = path.join(support, 'data'), folder = teachingFolder(support);
+  const library = libraryData(support), folder = teachingFolder(support);
   let stat;
   try { stat = lstatSync(folder); } catch (error) { if (error.code === 'ENOENT') return [library]; throw error; }
   if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== uid() || (stat.mode & 0o777) !== 0o700) throw new Error('The Get started records folder is unsafe.');
@@ -175,7 +176,7 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
     return blank();
   }
   const rootOf = value => value.rootName ? path.join(folder, value.rootName) : null;
-  const libraryProject = () => ({ data: path.join(support, 'data'), importRoot: null });
+  const libraryProject = () => ({ data: libraryData(support), importRoot: null });
   const exampleProject = value => ({ data: path.join(rootOf(value), 'data'), importRoot: path.join(rootOf(value), 'inputs') });
   const projectFor = value => value.project === 'example' && value.rootName === 'example' ? exampleProject(value) : libraryProject();
   const gone = { exampleId: null, rootName: null, root: null };

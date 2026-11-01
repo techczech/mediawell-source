@@ -142,7 +142,7 @@ export const HELPER_LIMITS = { input: 1024 * 1024, output: 1024 * 1024, probeMs:
 // The bundled base interpreter runs the engine's standard-library catalogue helper. It
 // is bounded in input, output and time; on a timeout or an output flood it is killed and
 // the refusal waits for its exit, so it never writes while a new attempt starts.
-function helper({ python, engine, limits = HELPER_LIMITS }, plan, timeout = limits.probeMs) {
+export function helper({ python, engine, limits = HELPER_LIMITS }, plan, timeout = limits.probeMs) {
   const input = JSON.stringify(plan);
   if (Buffer.byteLength(input) > limits.input) return Promise.reject(new MigrationDeferred('catalogue'));
   return new Promise((resolve, reject) => {
@@ -195,13 +195,15 @@ async function answers(socket) {
 // A running Archive Search always answers on its singleton socket. A live process number
 // in the singleton lock without that answer is a stale lock or a reused number: still
 // refused (nothing proves Archive Search closed), with guidance of its own.
-async function legacyActive(legacy, dataRoots, tools) {
-  const singleton = await fs.readlink(path.join(legacy, 'SingletonLock')).catch(() => null);
+const legacyActive = (legacy, dataRoots, tools) => appActive({ profile: legacy, content: path.join(legacy, 'cli', 'socket'), dataRoots, tools });
+
+// `profile` holds the app's Chromium singleton, `content` its content socket.
+export async function appActive({ profile, content, dataRoots, tools }) {
+  const singleton = await fs.readlink(path.join(profile, 'SingletonLock')).catch(() => null);
   const pid = Number(singleton?.match(/-(\d+)$/)?.[1]);
   if (Number.isSafeInteger(pid) && pid > 0 && await alive(pid))
-    return await answers(path.join(legacy, 'SingletonSocket')) ? 'active' : 'stale-singleton';
-  const socket = path.join(legacy, 'cli', 'socket');
-  if ((await fs.lstat(socket).catch(() => null))?.isSocket() && await answers(socket)) return 'active';
+    return await answers(path.join(profile, 'SingletonSocket')) ? 'active' : 'stale-singleton';
+  if ((await fs.lstat(content).catch(() => null))?.isSocket() && await answers(content)) return 'active';
   for (const data of dataRoots) if (inferenceActive(data)) return 'active';
   const locks = dataRoots.flatMap(data => ['desktop-controller.lock', 'ingestion.lock'].map(name => path.join(data, name)));
   return locks.length && (await helper(tools, { locks })).held ? 'active' : null;
@@ -210,7 +212,7 @@ async function legacyActive(legacy, dataRoots, tools) {
 // Engine operation records the new copy must not inherit as unfinished work: the engine
 // recovers them itself on its next start, so Archive Search is asked to do that first.
 // An unreadable record would block MediaWell's own guards, so it refuses as well.
-function interruptedWork(dataRoots) {
+export function interruptedWork(dataRoots) {
   const record = filename => {
     let raw;
     try { raw = readBounded(filename, 16 * 1024); } catch { defer('settings'); }
@@ -227,7 +229,7 @@ function interruptedWork(dataRoots) {
 // Data roots (folders holding a catalogue) of the inventoried tree.
 const catalogueFolders = entries => entries.filter(entry => entry.file && entry.parts.at(-1) === DATABASE).map(entry => entry.parts.slice(0, -1));
 
-async function freeBytes(folder) {
+export async function freeBytes(folder) {
   for (let current = folder; ; current = path.dirname(current)) {
     const stat = await fs.statfs(current).catch(() => null);
     if (stat) return stat.bavail * stat.bsize;
@@ -236,7 +238,7 @@ async function freeBytes(folder) {
 }
 
 // A real folder owned by this user that nobody else can change.
-async function privateFolder(folder, reason) {
+export async function privateFolder(folder, reason) {
   const stat = await fs.lstat(folder).catch(() => null);
   if (!stat || !stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid() || stat.mode & 0o022) defer(reason);
 }

@@ -13,7 +13,7 @@ from .desktop_config import (DesktopError, candidate_settings, private_json, pub
                              read_json, save_settings)
 from .desktop_jobs import JobManager, PENDING_PREDICATE, required_processing_roles
 from .desktop_models import CATALOGUE, model_state
-from .storage import DATA, database
+from .storage import DATA, database, index_root
 from .media_catalogue import coverage
 
 router = APIRouter(prefix="/api/desktop")
@@ -253,7 +253,7 @@ def export():
         passages = [dict(row) for row in db.execute("SELECT id,recording_id,start,end,text FROM passages ORDER BY recording_id,start")]
     transcripts = []
     for row in recordings:
-        transcript = read_json(DATA / "transcripts" / f"{row['id']}.json", None)
+        transcript = read_json(index_root() / "transcripts" / f"{row['id']}.json", None)
         if transcript:
             transcripts.append({"recording_id": row["id"], "cues": transcript["cues"], "engine": transcript["engine"]})
     return {"format": "archive-search-export/1", "recordings": recordings, "passages": passages, "transcripts": transcripts}

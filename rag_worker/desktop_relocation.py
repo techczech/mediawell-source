@@ -113,6 +113,10 @@ def relocate(path, old_roots, new_root):
     new = new_root.rstrip('/') + '/'
     if not olds or new in olds or not new.startswith('/') or any(not old.startswith('/') or new.startswith(old) for old in olds):
         raise Refused('invalid-plan')
+    # Only a copy is ever relocated. Resolved, so a link cannot make the original look like one.
+    resolved = os.path.realpath(path)
+    if any(resolved.startswith(os.path.realpath(old) + '/') for old in olds):
+        raise Refused('invalid-plan')
     db = sqlite3.connect(path, isolation_level=None)
     db.row_factory = sqlite3.Row
     try:
@@ -192,6 +196,11 @@ def main():
         if 'locks' in plan:
             print(json.dumps({'ok': True, 'held': held(plan['locks'])}))
             return
+        for verb in ('backup', 'clone_probe', 'compare', 'counts', 'rebind'):
+            if verb in plan:
+                from . import catalogue_copy
+                print(json.dumps({'ok': True, **getattr(catalogue_copy, verb)(**plan[verb])}))
+                return
         results = [relocate(item['path'], item['old_roots'], item['new_root']) for item in plan['databases']]
         print(json.dumps({'ok': True, 'databases': results}))
     except Refused as error:

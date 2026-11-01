@@ -22,7 +22,9 @@
 //
 // Access that should be gone is only reported gone when it is. A revocation that fails while
 // the engine is up is retried once, then the engine is restarted, since grants die with it. A
-// grant whose answer never arrived is cancelled by its one-use operation id, the same way.
+// grant whose answer never arrived is cancelled by its one-use operation id, the same way. A vault's
+// index goes with its access on every path, and is owed the same way: while its close is owed, the
+// vault's access is not reported gone.
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import os from 'node:os';
@@ -172,14 +174,36 @@ const inside = (child, parent) => child === parent || child.startsWith(`${parent
 const sameIdentity = (one, other) => one.device === other.device && one.inode === other.inode;
 const unconfirmed = saved => saved.durable ? {} : { durabilityUnconfirmed: true };
 
+// My library: a vault kept in MultiWell's own storage. Its folder and record folder are ordinary
+// private folders in the app's data (made by the caller), so it needs no special case in the store
+// and gets the same re-checks as any vault. Only the library migration calls this, with the app
+// proven closed. Repeating a call with the same id changes nothing, so a resumed migration is safe.
+export async function registerKeptVault(support, { id, name, folder, record, volumeOf = volumeIdentity, now = () => new Date() }) {
+  const file = new VaultFile(support);
+  const store = await file.read();
+  if (store.vaults.some(vault => vault.id === id)) return;
+  if (store.vaults.some(vault => vault.name.toLowerCase() === name.toLowerCase())) throw new BrowseRefused(`You already have a vault called ${name}.`);
+  const location = async where => {
+    const root = await checkedBrowseRoot(where);
+    return { path: root.path, device: root.device, inode: root.inode, volume: await volumeOf(root.path).catch(() => null) };
+  };
+  store.vaults.push({ id, name, createdAt: now().toISOString(), lastOpenedAt: null, localOnly: true,
+    folders: [{ id: randomBytes(16).toString('hex'), ...await location(folder) }], record: await location(record) });
+  await file.write(store);
+}
+
+export async function keptVaultExists(support, id) {
+  return (await new VaultFile(support).read()).vaults.some(vault => vault.id === id);
+}
+
 export function createVaultAuthority({ runtime, support, dialog = null, window = null, leased = work => work(), volumeOf = volumeIdentity, volumes = '/Volumes', beforeRestart = () => {} }) {
   const file = new VaultFile(support);
   const picks = new Map();
   // vault id -> (folder id -> location id), least recently opened vault first.
   const grants = new Map();
-  // Control calls that did not land and could not be settled by a restart, by location or
-  // operation id: { operation, body, vault, folder }. Each may hold a pool slot, and each is
-  // retried before the next operation.
+  // Control calls that did not land and could not be settled by a restart, by location, operation
+  // id or index key: { operation, body, vault, folder }. Each revocation or cancellation may hold a
+  // pool slot, and each is retried before the next operation.
   const stranded = new Map();
   let grantsOf = null, ownerEpoch = 0, queue = Promise.resolve(), restarts = 0;
 
@@ -280,6 +304,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
     return done;
   }
 
+  const indexKey = id => `index-${id}`;
   const revocation = (location, vault, folder) => ({ operation: 'revoke', body: { locationId: location }, vault, folder });
   const release = (location, vault, folder) => attempt(location, revocation(location, vault, folder));
   // True only when nothing of this vault, or of this one folder, is still owed a revocation.
@@ -294,7 +319,8 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
   async function releaseVault(id) {
     const held = grants.get(id);
     grants.delete(id);
-    let reachable = true;
+    // The index first: nothing may stay readable through it once the folders have gone.
+    let reachable = await attempt(indexKey(id), { operation: 'index-close', body: { vaultId: id }, vault: id });
     for (const [folder, location] of held ?? []) {
       if (reachable) reachable = await release(location, id, folder);
       else stranded.set(location, revocation(location, id, folder));
@@ -315,7 +341,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
   async function makeRoom(id, wanted) {
     const released = [];
     const others = () => [...grants].filter(([other]) => other !== id);
-    const taken = () => others().reduce((sum, [, held]) => sum + held.size, 0) + stranded.size;
+    const taken = () => others().reduce((sum, [, held]) => sum + held.size, 0) + [...stranded.values()].filter(entry => entry.operation !== 'index-close').length;
     for (const [other] of others()) {
       if (taken() + wanted <= VAULT_LIMITS.folders) break;
       if (!await releaseVault(other)) break;
@@ -324,6 +350,14 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
     if (taken() + wanted > VAULT_LIMITS.folders) throw new BrowseRefused(NO_ROOM);
     return released;
   }
+
+  // A vault's index opens beside the others. It is the app's own data, not folder access, so a
+  // failure here is not a failed open: the folders still work and a search says the vault is closed.
+  // Opening it answers a close still owed from an earlier release: the vault is in use again.
+  const indexOpen = async id => {
+    stranded.delete(indexKey(id));
+    try { return (await runtime.browseControl('index-open', { vaultId: id })).ok === true; } catch { return false; }
+  };
 
   async function stillBound(location) {
     try { return (await engineJson(await runtime.request(`/api/browse/locations/${location}/availability`))).root === 'available'; }
@@ -707,7 +741,8 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
       vault.lastOpenedAt = new Date().toISOString();
       await file.write(store).catch(() => {});
       const view = vaultView(vault, [...opened.map(entry => entry.check), checks[vault.folders.length]]);
-      return { opened: true, released, vault: { ...view, folders: view.folders.map((folder, index) => ({ ...folder, location: opened[index].location })) } };
+      const searchable = await indexOpen(id);
+      return { opened: true, released, searchable, vault: { ...view, folders: view.folders.map((folder, index) => ({ ...folder, location: opened[index].location })) } };
     })),
 
     close: id => leased(() => serial(async () => {

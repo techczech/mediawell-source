@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import sqlite3
 from contextlib import contextmanager
+from contextvars import ContextVar
 
 ROOT = Path(__file__).resolve().parent.parent
 DESKTOP = os.environ.get("SESSION_SEARCH_DESKTOP") == "1"
@@ -21,12 +22,44 @@ GEN_MODEL = "google/gemma-4-12b-qat"
 ASR_MODEL = "mlx-community/parakeet-tdt-0.6b-v3"
 os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
 os.environ.setdefault("DO_NOT_TRACK", "1")
+CATALOGUE = "session-search.sqlite3"
+# The vault index a block of work is scoped to: (vault id, root), or None for the engine's own
+# catalogue at DATA. `rag_worker/vault_index.py` is the interface; nothing else sets this.
+_index = ContextVar("vault_index", default=None)
+
+
+def index_root():
+    """The catalogue in force: the scoped vault's index, or DATA when no vault is scoped."""
+    scoped = _index.get()
+    return DATA if scoped is None else scoped[1]
+
+
+def current_vault():
+    scoped = _index.get()
+    return None if scoped is None else scoped[0]
+
+
+def vault_query():
+    """What a URL needs to name the scoped vault. Recording ids come from content, so one file in
+    two vaults has one id, and only this says which vault a URL means."""
+    vault = current_vault()
+    return f"?vault={vault}" if vault else ""
+
+
+@contextmanager
+def scoped_index(vault_id, root):
+    token = _index.set((vault_id, Path(root)))
+    try:
+        yield
+    finally:
+        _index.reset(token)
 
 
 @contextmanager
 def database():
-    DATA.mkdir(mode=0o700, exist_ok=True)
-    con = sqlite3.connect(DATA / "session-search.sqlite3", timeout=30)
+    root = index_root()
+    root.mkdir(mode=0o700, exist_ok=True)
+    con = sqlite3.connect(root / CATALOGUE, timeout=30)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA foreign_keys=ON")
@@ -89,12 +122,13 @@ def progress(**fields):
 
 def public_passage(row):
     from .media_sources import source_available
+    scope = vault_query()
     return {k: row[k] for k in ("id", "recording_id", "title", "start", "end", "text")} | {
         "media_kind": row["media_kind"], "duration": row["duration"],
         "width": row["width"], "height": row["height"], "mime_type": row["mime_type"],
-        "image_url": f"/api/images/{row['recording_id']}" if row["media_kind"] == "image" else None,
+        "image_url": f"/api/images/{row['recording_id']}{scope}" if row["media_kind"] == "image" else None,
         "source_available": source_available(row["path"]),
         "has_frame": bool(row["frame"]), "transcript_source": row["transcript_source"],
-        "media_url": f"/api/media/{row['recording_id']}",
-        "frame_url": f"/api/frames/{row['id']}" if row["frame"] else None,
+        "media_url": f"/api/media/{row['recording_id']}{scope}",
+        "frame_url": f"/api/frames/{row['id']}{scope}" if row["frame"] else None,
     }

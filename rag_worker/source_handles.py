@@ -103,6 +103,12 @@ def _walk(base_fd, names, expected=None):
     return os.dup(base_fd) if current == base_fd else current
 
 
+def revision_of(key, st):
+    """The keyed freshness hint of one stat result. A binding stores it with its key."""
+    message = f'{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}'.encode()
+    return hmac.new(key, message, 'sha256').hexdigest()
+
+
 def _refusal(error):
     if isinstance(error, SourceRefused):
         return error
@@ -177,8 +183,7 @@ class RootBinding:
             os.close(fd)
 
     def revision(self, st):
-        message = f'{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns}'.encode()
-        return hmac.new(self._key, message, 'sha256').hexdigest()
+        return revision_of(self._key, st)
 
     def open_directory(self, names, expected=None):
         with self.use() as root:

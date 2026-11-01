@@ -15,9 +15,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .desktop_config import DesktopError
-from .storage import DATA, DESKTOP, ROOT, database, initialise, public_passage
+from .storage import DATA, DESKTOP, ROOT, database, initialise, public_passage, vault_query
 from .media_catalogue import coverage, SOURCE_FIELDS, scope_clause
 from .media_sources import read_image, image_jpeg, source_available
+from .vault_index import VaultNotOpen, VaultScope, indexes
 
 if DESKTOP:
     _token = os.environ.get("SESSION_SEARCH_TOKEN", "")
@@ -63,6 +64,7 @@ if DESKTOP:
                        origins={f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"})
 else:
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver", TAILNET_HOST])
+app.add_middleware(VaultScope)
 _inference_slots = threading.BoundedSemaphore(2)
 
 
@@ -97,6 +99,8 @@ class SearchRequest(BaseModel):
     media_kind: Literal["audio", "video", "image"] | None = None
     limit: int = Field(default=8, ge=1, le=20)
     dimensions: Literal[768, 512, 256, 128] = 768
+    # Open vaults to search, one or several. Absent: the engine's own catalogue, as before.
+    vaults: list[str] | None = Field(default=None, min_length=1, max_length=256)
 
     @field_validator("query")
     @classmethod
@@ -108,6 +112,7 @@ class SearchRequest(BaseModel):
 
 class AnswerRequest(SearchRequest):
     limit: int = Field(default=4, ge=1, le=6)
+    vaults: None = None
     include_frames: bool = True
 
 
@@ -171,13 +176,14 @@ def source(recording_id: str):
         row = db.execute("SELECT * FROM recordings WHERE id=?", (recording_id,)).fetchone()
     if not row:
         raise HTTPException(404, "Source is unavailable.")
+    scope = vault_query()
     return {key: row[key] for key in ('id', 'title', 'media_kind', 'duration', 'width', 'height', 'mime_type', 'size_bytes', 'status', 'sha256', 'source_name')} | {
         'recording_id': row['id'], 'start': None if row['media_kind']=='image' else 0,
         'end': row['duration'], 'text': '', 'transcript_source': row['transcript_source'],
         'has_frame': row['media_kind']=='image',
-        'frame_url': f"/api/images/{row['id']}" if row['media_kind']=='image' else None,
-        'image_url': f"/api/images/{row['id']}" if row['media_kind']=='image' else None,
-        'media_url': f"/api/media/{row['id']}", 'source_available': source_available(row['path'])}
+        'frame_url': f"/api/images/{row['id']}{scope}" if row['media_kind']=='image' else None,
+        'image_url': f"/api/images/{row['id']}{scope}" if row['media_kind']=='image' else None,
+        'media_url': f"/api/media/{row['id']}{scope}", 'source_available': source_available(row['path'])}
 
 
 @app.post("/api/search")
@@ -189,9 +195,13 @@ def search(request: SearchRequest):
         started = time.monotonic()
         from .desktop_config import inference_activity
         with inference_activity() if DESKTOP else nullcontext():
-            result = retrieve(request.query, request.mode, request.recording_id, request.limit, request.dimensions, media_kind=request.media_kind)
+            if request.vaults:
+                result = indexes.search(request.query, request.vaults, mode=request.mode, recording_id=request.recording_id,
+                                        limit=request.limit, dimensions=request.dimensions, media_kind=request.media_kind)
+            else:
+                result = retrieve(request.query, request.mode, request.recording_id, request.limit, request.dimensions, media_kind=request.media_kind)
         return result | {"seconds": round(time.monotonic()-started, 2), "mode": request.mode}
-    except DesktopError as exc:
+    except (DesktopError, VaultNotOpen) as exc:
         raise HTTPException(409, str(exc)) from None
     except Exception:
         raise HTTPException(503, "Search is unavailable. Check the local model and try again.") from None

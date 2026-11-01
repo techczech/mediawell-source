@@ -3,6 +3,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { readPrivateJSON } from './mediawell-settings.mjs';
 import { normaliseWorkerAddress } from '../shared/mediawell-shell.mjs';
+import { libraryData } from './mediawell-support.cjs';
 
 export function privateSlots(slots, changed = () => {}, endpoint = () => '', changeProblem = () => null) {
   return {
@@ -19,7 +20,7 @@ export function privateSlots(slots, changed = () => {}, endpoint = () => '', cha
   };
 }
 export async function migrateEngineCredentials(support, slots, beforePurge, freshSlots) {
-  const filename = path.join(support, 'data/private-desktop-config.json');
+  const filename = path.join(libraryData(support), 'private-desktop-config.json');
   const old = await readPrivateJSON(filename);
   if (!old || !Object.hasOwn(old, 'remote_token')) return false;
   if (old.remote_token) {

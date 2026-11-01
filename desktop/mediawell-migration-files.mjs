@@ -53,7 +53,7 @@ export async function unchanged(root, entries, names, skip) {
   return now.every((entry, i) => entry.identity === entries[i].identity && entry.parts.join('/') === entries[i].parts.join('/'));
 }
 
-async function hashFile(filename) {
+export async function hashFile(filename) {
   const handle = await fs.open(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const hash = createHash('sha256'), buffer = Buffer.allocUnsafe(BLOCK);

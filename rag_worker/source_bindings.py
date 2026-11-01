@@ -7,8 +7,8 @@ from .source_handles import RootBinding, SourceRefused
 
 def binding_for(recording_id=None, *, path=None, expected_sha=None, database=None):
     if database is None:
-        from .storage import database, DESKTOP, DATA
-        if not DESKTOP or not (DATA / 'session-search.sqlite3').is_file():
+        from .storage import CATALOGUE, database, DESKTOP, index_root
+        if not DESKTOP or not (index_root() / CATALOGUE).is_file():
             return None
     with database() as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='canonical_source_bindings'").fetchone():

@@ -8,6 +8,7 @@ const { spawn, execFile } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const { createHash, randomBytes } = require('node:crypto');
 const { leasesReleased, LEASE_RELEASE_MS } = require('./mediawell-lease.cjs');
+const { libraryData } = require('./mediawell-support.cjs');
 const { RuntimeEnvironments, reference } = require('./mediawell-runtime-environments.cjs');
 
 const delay = (ms) => new Promise(resolve => setTimeout(resolve, ms));
@@ -132,7 +133,7 @@ async function exists(filename) {
 }
 
 // Browse grants: the only engine routes that need the per-engine control capability.
-const BROWSE_CONTROL = ['grant', 'revoke', 'cancel', 'workspace-recover'];
+const BROWSE_CONTROL = ['grant', 'revoke', 'cancel', 'workspace-recover', 'index-open', 'index-close'];
 const browseControlPath = route => { try { return /\/api\/+browse-control(?:\/|$)/i.test(decodeURIComponent(route)); } catch { return true; } };
 
 class ArchiveRuntime extends EventEmitter {
@@ -174,7 +175,7 @@ class ArchiveRuntime extends EventEmitter {
     this.operation = null;
     // The one active app-owned data root: the actual library, or the teaching
     // example (whose imports are limited to its own seed folder).
-    this.project = { data: path.join(this.support, 'data'), importRoot: null };
+    this.project = { data: libraryData(this.support), importRoot: null };
     // Renderer request admission; the epoch changes with each project switch.
     this.epoch = 0;
     this.gate = new EngineGate(this);
@@ -249,6 +250,7 @@ class ArchiveRuntime extends EventEmitter {
       UV_CACHE_DIR: path.join(this.support, 'cache/uv'),
       HF_HOME: path.join(this.support, 'models'), HF_HUB_DISABLE_TELEMETRY: '1', DO_NOT_TRACK: '1',
       SESSION_SEARCH_DESKTOP: '1', SESSION_SEARCH_DATA: this.project.data,
+      SESSION_SEARCH_VAULT_INDEXES: path.join(this.support, 'vaults', 'indexes'),
       ...(this.project.importRoot ? { SESSION_SEARCH_IMPORT_ROOT: this.project.importRoot } : {}),
       SESSION_SEARCH_VERSION: this.version,
       SESSION_SEARCH_FFMPEG: this.ffmpeg, SESSION_SEARCH_FFPROBE: this.ffprobe,

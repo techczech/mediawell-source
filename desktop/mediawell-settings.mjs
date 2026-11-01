@@ -6,6 +6,7 @@ import { SettingsStore } from '@app-patterns/settings/node';
 import { valueOf } from '@app-patterns/settings';
 import { schema, commandAdapter, legacyChord, settingsWriteRule, values, inferenceKeys } from '../shared/mediawell-shell.mjs';
 import { ArchivePreferences } from './archive-preferences.cjs';
+import { libraryData } from './mediawell-support.cjs';
 import { randomBytes } from 'node:crypto';
 import { teachingDataRoots } from './mediawell-teaching.mjs';
 
@@ -105,7 +106,7 @@ export const settingsOptions = (support, version) => {
 export async function seededSettings({ support, version }) {
   const old = new ArchivePreferences(support);
   const legacy = await readPrivateJSON(old.filename);
-  const engine = await readPrivateJSON(path.join(support, 'data/private-desktop-config.json'));
+  const engine = await readPrivateJSON(path.join(libraryData(support), 'private-desktop-config.json'));
   if (!legacy && !engine) return null;
   const { loadState } = await import('@app-patterns/settings');
   const { randomUUID } = await import('node:crypto');

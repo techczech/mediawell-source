@@ -27,6 +27,7 @@ from .storage import DATA
 from .browse_associations import TextAssociations
 from .browse_locations import BrowseError, LocationRegistry, PAGE_DEFAULT, PAGE_MAX
 from .browse_sources import BrowseSources, READ_MAX_BYTES
+from .vault_index import indexes
 
 CONTROL_HEADER = 'x-mediawell-browse-control'
 _capability = os.environ.pop('SESSION_SEARCH_BROWSE_CONTROL', '')
@@ -93,6 +94,29 @@ class RevokeRequest(BaseModel):
 class CancelRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     operationId: StrictStr = Field(pattern=ID)
+
+
+class VaultIndexRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    vaultId: StrictStr = Field(pattern=ID)
+
+
+# Main opens a vault's index with its folders. The index lives in the app's own data and is
+# named by the vault id alone, so these routes take no path.
+@control.post('/index-open')
+async def index_open(request: Request):
+    _authorised(request)
+    body = await _body(request, VaultIndexRequest)
+    await run_in_threadpool(indexes.open, body.vaultId)
+    return {'vaultId': body.vaultId, 'open': True}
+
+
+@control.post('/index-close')
+async def index_close(request: Request):
+    _authorised(request)
+    body = await _body(request, VaultIndexRequest)
+    indexes.close(body.vaultId)
+    return {'vaultId': body.vaultId, 'open': False}
 
 
 @control.post('/grant')

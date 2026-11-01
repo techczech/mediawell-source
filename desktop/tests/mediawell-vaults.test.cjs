@@ -21,7 +21,7 @@ function fakeRuntime() {
   let next = 0;
   const runtime = {
     state: { status: 'ready' }, token: 'engine-1', project: { data: '/synthetic', importRoot: null }, grants: [], revoked: [], cancelled: [], live: new Set(), stale: new Set(), restarts: 0,
-    failRevoke: 0, failCancel: 0, failRestart: false, stuck: false, refuseGrant: false, grantFault: null,
+    failRevoke: 0, failCancel: 0, failIndexClose: 0, failRestart: false, stuck: false, refuseGrant: false, grantFault: null, indexes: new Set(),
     engineRunning: () => runtime.stuck || runtime.state.status === 'ready',
     async switchProject(project) {
       assert.equal(project, runtime.project);
@@ -29,8 +29,15 @@ function fakeRuntime() {
       runtime.restarts++;
       runtime.token = `restarted-${runtime.restarts}`;
       runtime.live.clear();
+      runtime.indexes.clear();
     },
     async browseControl(operation, body) {
+      if (operation === 'index-open') { runtime.indexes.add(body.vaultId); return Response.json({ vaultId: body.vaultId, open: true }); }
+      if (operation === 'index-close') {
+        if (runtime.failIndexClose > 0) { runtime.failIndexClose--; throw new Error('engine unreachable'); }
+        runtime.indexes.delete(body.vaultId);
+        return Response.json({ vaultId: body.vaultId, open: false });
+      }
       if (operation === 'grant') {
         if (runtime.refuseGrant) return Response.json({ detail: 'Choose an existing folder without links in its path.' }, { status: 409 });
         runtime.grants.push(body);
@@ -436,6 +443,99 @@ test('eviction that cannot free a slot fails the open and reports nothing releas
   const opened = await authority.open(full.vaultId);
   assert.deepEqual(opened.released, []);
   assert.equal(opened.vault.folders.filter(entry => entry.location).length, 64);
+});
+
+test('every release closes the index: a vault that gives way, a closed window, a closed or removed vault', async t => {
+  const { authority, folder, newVault, runtime } = await fixture(t);
+  const many = await Promise.all(Array.from({ length: 64 }, (_, index) => folder(`F${index}`)));
+  const full = await newVault('Full', many);
+  const small = await newVault('Small', [await folder('S')]);
+  await authority.open(small.vaultId);
+  assert.deepEqual([...runtime.indexes], [small.vaultId]);
+  const opened = await authority.open(full.vaultId);
+  assert.deepEqual(opened.released, [small.vaultId]);
+  assert.deepEqual([...runtime.indexes], [full.vaultId], 'The vault that gave way stops being readable through its index.');
+  await authority.close(full.vaultId);
+  assert.equal(runtime.indexes.size, 0);
+  await authority.open(small.vaultId);
+  await authority.releaseOwned();
+  assert.equal(runtime.indexes.size, 0);
+  await authority.open(small.vaultId);
+  await authority.remove(small.vaultId);
+  assert.equal(runtime.indexes.size, 0);
+});
+
+test('an index close that fails is retried, then the engine restarts, and nothing says released until it is', async t => {
+  const { authority, folder, newVault, runtime } = await fixture(t);
+  const created = await newVault('Mine', [await folder('One')]);
+  await authority.open(created.vaultId);
+  // It fails twice: the restart ends the index with the engine.
+  runtime.failIndexClose = Infinity;
+  assert.deepEqual(await authority.close(created.vaultId), { closed: true, accessReleased: true });
+  assert.equal(runtime.restarts, 1);
+  assert.equal(runtime.indexes.size, 0);
+  assert.equal(runtime.live.size, 0);
+
+  // Neither the close nor the restart lands: it is owed, and says so.
+  runtime.failIndexClose = Infinity;
+  await authority.open(created.vaultId);
+  runtime.failRestart = true;
+  assert.deepEqual(await authority.close(created.vaultId), { closed: true, accessReleased: false });
+  assert.deepEqual([...runtime.indexes], [created.vaultId]);
+  assert.deepEqual(await authority.close(created.vaultId), { closed: true, accessReleased: false }, 'Asking again does not launder it.');
+  // The engine answers again: the next operation settles what was owed.
+  runtime.failIndexClose = 0;
+  await authority.list();
+  assert.deepEqual(await authority.close(created.vaultId), { closed: true, accessReleased: true });
+  assert.equal(runtime.indexes.size, 0);
+});
+
+test('a vault whose index will not close is not reported as released', async t => {
+  const { authority, folder, newVault, runtime } = await fixture(t);
+  const many = await Promise.all(Array.from({ length: 64 }, (_, index) => folder(`F${index}`)));
+  const full = await newVault('Full', many);
+  const small = await newVault('Small', [await folder('S')]);
+  await authority.open(small.vaultId);
+  const grants = runtime.grants.length;
+  runtime.failIndexClose = Infinity;
+  runtime.failRestart = true;
+  await assert.rejects(authority.open(full.vaultId), /could not free room/);
+  assert.equal(runtime.grants.length, grants);
+  runtime.failIndexClose = 0;
+  const opened = await authority.open(full.vaultId);
+  assert.deepEqual(opened.released, []);
+  assert.equal(opened.vault.folders.filter(entry => entry.location).length, 64);
+  assert.deepEqual([...runtime.indexes], [full.vaultId]);
+});
+
+test('an index close still owed takes no folder slot', async t => {
+  const { authority, folder, newVault, runtime } = await fixture(t);
+  const many = await Promise.all(Array.from({ length: 64 }, (_, index) => folder(`F${index}`)));
+  const full = await newVault('Full', many);
+  const gone = await folder('Gone');
+  const away = await newVault('Away', [gone]);
+  await fs.rm(gone, { recursive: true });
+  await authority.open(away.vaultId);
+  assert.deepEqual([...runtime.indexes], [away.vaultId]);
+  runtime.failIndexClose = Infinity;
+  runtime.failRestart = true;
+  assert.deepEqual(await authority.close(away.vaultId), { closed: true, accessReleased: false });
+  const opened = await authority.open(full.vaultId);
+  assert.equal(opened.vault.folders.filter(entry => entry.location).length, 64);
+});
+
+test('reopening a vault supersedes a close still owed, so a late retry cannot shut it', async t => {
+  const { authority, folder, newVault, runtime } = await fixture(t);
+  const created = await newVault('Mine', [await folder('One')]);
+  const other = await newVault('Other', [await folder('Two')]);
+  await authority.open(created.vaultId);
+  runtime.failIndexClose = Infinity;
+  runtime.failRestart = true;
+  await authority.close(created.vaultId);
+  await authority.open(created.vaultId);
+  runtime.failIndexClose = 0;
+  await authority.open(other.vaultId);
+  assert.deepEqual([...runtime.indexes].sort(), [created.vaultId, other.vaultId].sort());
 });
 
 test('a grant with no certain answer is cancelled by its one-use id; a refusal is not', async t => {
