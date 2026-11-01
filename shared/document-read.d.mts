@@ -1,7 +1,7 @@
 import type { PDFPageProxy } from 'pdfjs-dist';
 import type { TextItem, TextStyle } from 'pdfjs-dist/types/src/display/api';
-export const DOCUMENT_LIMITS: Readonly<{ bytes: number; pages: number; readBytes: number; rangeBytes: number; textBytes: number; textItems: number; cleanupEvery: number; imagePixels: number; openMs: number; pageMs: number; scanSample: number; scanTextChars: number }>;
-export type RefusalReason = 'password' | 'wrong-password' | 'damaged' | 'too-large' | 'too-many-pages' | 'timeout' | 'no-page' | 'cancelled';
+export const DOCUMENT_LIMITS: Readonly<{ bytes: number; pages: number; readBytes: number; rangeBytes: number; textBytes: number; textItems: number; cleanupEvery: number; imagePixels: number; openMs: number; pageMs: number; scanSample: number; scanTextChars: number; plainBytes: number; htmlBytes: number }>;
+export type RefusalReason = 'password' | 'wrong-password' | 'damaged' | 'too-large' | 'too-many-pages' | 'timeout' | 'no-page' | 'cancelled' | 'unreadable' | 'unsupported';
 export class DocumentRefused extends Error { reason: RefusalReason; constructor(reason: RefusalReason); }
 export const samplePages: (pages: number, count?: number) => number[];
 export type PageFacts = { page: number; pages: number; width: number; height: number; rotation: number; hasText: boolean };
@@ -21,3 +21,16 @@ export type OpenDocument = {
   scanned(): Promise<boolean>;
 };
 export function openPdf(request: { pdfjs: unknown; size: number; read: (offset: number, length: number) => Promise<Uint8Array>; password?: string; signal?: AbortSignal; options?: Record<string, unknown> }): Promise<OpenDocument>;
+
+export type DocumentFormat = 'pdf' | 'text' | 'markdown' | 'html' | 'rtf' | 'doc' | 'docx' | 'odt';
+export const documentFormat: (name: string) => DocumentFormat | null;
+export const BYTE_FORMATS: readonly DocumentFormat[];
+export const CONVERTED_FORMATS: readonly DocumentFormat[];
+/** How sure the encoding is: 'utf-8' and 'bom' are settled, 'declared' is the file's own word, 'guessed' is a guess. */
+export type TextEncodingFacts = { name: string; label: string; basis: 'utf-8' | 'bom' | 'declared' | 'guessed' };
+export function decodeText(bytes: Uint8Array, options?: { html?: boolean; cut?: boolean }): { text: string; encoding: TextEncodingFacts };
+export type TextContent = Readonly<{ html: string | null; text: string; truncated: boolean; encoding: TextEncodingFacts | null }>;
+export type TextFacts = { page: 1; pages: 1; format: DocumentFormat; hasText: boolean; truncated: boolean; encoding: TextEncodingFacts | null };
+export type TextWords = { page: 1; pages: 1; format: DocumentFormat; text: string; truncated: boolean; encoding: TextEncodingFacts | null };
+export type OpenTextDocument = { format: DocumentFormat; pages: 1; content: TextContent; page(number: number): Promise<TextFacts>; text(number: number): Promise<TextWords>; close(): Promise<void> };
+export function openTextDocument(request: { format: DocumentFormat; size: number; read: (offset: number, length: number) => Promise<Uint8Array>; convert?: () => Promise<{ html: string; truncated: boolean }>; signal?: AbortSignal }): Promise<OpenTextDocument>;

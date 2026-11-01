@@ -69,6 +69,8 @@ export type LinkedText = { association: TextLink; mime: 'text/plain'; text: stri
 export type BrowseText = BrowseItemRef & { mime: 'text/plain'; text: string };
 /** One checked byte range of a source, base64 encoded; at most 1 MiB. */
 export type BrowseRead = BrowseItemRef & { mime: string; offset: number; length: number; sizeBytes: number; eof: boolean; data: string };
+/** A Word, RTF or ODT file as the engine's textutil HTML. Untrusted until the shared sanitiser has cleaned it. */
+export type BrowseConvert = BrowseItemRef & { format: string; mime: 'text/html'; html: string; truncated: boolean };
 
 /** Size ceilings shared with the engine and the content socket. */
 export const BROWSE_LIMITS = { page: 250, read: 1024 * 1024, preview: 512 * 1024, text: 512 * 1024, response: 4 * 1024 * 1024 } as const;

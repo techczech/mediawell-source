@@ -175,7 +175,6 @@ class AssociationTests(unittest.TestCase):
             (notes, self.ref(self.items['lighthouse.txt']), 415),     # text target
             (picture, self.ref(self.items['quay.png']), 415),         # picture as text
             (picture, self.ref(self.items['page.html']), 415),        # HTML is never text here
-            (self.ref(self.items['page.html']), notes, 415),          # unsupported target
         ]
         for target, text, status in cases:
             with self.assertRaises(BrowseError) as caught:
@@ -183,6 +182,8 @@ class AssociationTests(unittest.TestCase):
             self.assertEqual(caught.exception.status, status)
         document = self.links.link(self.ref(self.items['report.pdf']), notes, True)
         self.assertEqual(document['availability'], 'available', 'documents may carry accompanying text')
+        page = self.links.link(self.ref(self.items['page.html']), notes, True)
+        self.assertEqual(page['availability'], 'available', 'HTML is a document now, so it may too')
 
     def test_unsupported_text_is_refused_before_linking(self):
         from rag_worker.browse_locations import BrowseError

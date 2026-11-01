@@ -1,4 +1,5 @@
 import { Link2, ShieldCheck, Unlink, X } from 'lucide-react';
+import { documentFormat } from '../../shared/document-read.mjs';
 import { fileSize, type CollectionItem } from './mediawell-browse-state';
 import { PreviewQueue } from './mediawell-browse-previews';
 import { ORIGIN_LABEL, type SourceTextState } from './mediawell-browse-text';
@@ -20,7 +21,7 @@ const unknown = (value: string | number | null | undefined, text?: string) => va
 function Measurement({ item }: { item: CollectionItem }) {
   if (item.kind === 'image') return <><dt>Dimensions</dt><dd>{item.width && item.height ? `${item.width.toLocaleString('en-GB')} × ${item.height.toLocaleString('en-GB')} pixels` : 'Not reported'}</dd></>;
   if (item.kind === 'audio' || item.kind === 'video') return <><dt>Duration</dt><dd>{unknown(item.duration, item.duration === null ? undefined : durationText(item.duration))}</dd></>;
-  if (item.kind === 'document') return <><dt>Pages</dt><dd>Not known: MultiWell has no document reader yet</dd></>;
+  if (item.kind === 'document') return <><dt>Pages</dt><dd>{documentFormat(item.name) ? 'Shown when it is opened' : 'Not known: MultiWell cannot read this kind of document yet'}</dd></>;
   return null;
 }
 

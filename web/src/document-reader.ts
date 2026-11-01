@@ -1,7 +1,7 @@
 // The window's half of the document seam: PDF.js in its worker, drawing one source read through the checked reader.
 // shared/document-read.mjs owns the rules (what is opened, how, under which limits); this file adds what only a window
 // can do: a page on a canvas, its text layer and thumbnails. It holds no path and no URL of the source.
-import { DocumentRefused, openPdf, type OpenDocument } from '../../shared/document-read.mjs';
+import { DocumentRefused, documentFormat, openPdf, openTextDocument, type OpenDocument, type OpenTextDocument } from '../../shared/document-read.mjs';
 import { browseApi } from './mediawell-browse-api';
 import type { BrowseItemRef } from './mediawell-browse-types';
 
@@ -127,6 +127,25 @@ export async function openReader(ref: BrowseItemRef, size: number, password: str
     for (const url of pictures.values()) URL.revokeObjectURL(url);
     pictures.clear();
   } };
+}
+
+/** A text-like document: text, Markdown, HTML, RTF, Word or ODT, one page, shown without a canvas or thumbnails. */
+export type TextReader = OpenTextDocument & {
+  /** Puts the sanitised HTML into `slot`. Only for documents that have HTML (`content.html`); text and Markdown are shown as written. */
+  show(slot: HTMLElement): { cut: boolean };
+};
+
+/** What the window reads as a text-like document, by its listed name. */
+export const isTextFormat = (name: string) => { const format = documentFormat(name); return !!format && format !== 'pdf'; };
+
+/** `signal` stops the reading, while it opens too. The same checked reads as a PDF's; Word, RTF and ODT go through the engine's textutil. */
+export async function openTextReader(ref: BrowseItemRef, name: string, size: number, signal: AbortSignal): Promise<TextReader> {
+  const format = documentFormat(name);
+  if (!format || format === 'pdf') throw new DocumentRefused('unsupported');
+  const view = await import('./document-html-view');
+  const read = async (offset: number, length: number) => decoded((await browseApi.read(ref, offset, length, signal)).data);
+  const opened = await openTextDocument({ format, size, read, convert: () => browseApi.convert(ref, signal), signal });
+  return { ...opened, show: slot => opened.content.html === null ? { cut: false } : view.showDocumentHtml(slot, opened.content.html) };
 }
 
 export { DocumentRefused };

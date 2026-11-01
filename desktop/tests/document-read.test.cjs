@@ -213,7 +213,7 @@ test('the scan check sees pictures only a decoder can read, from the CLI', async
   const { runDocument } = await import('../document-cli.mjs');
   const ids = ['a'.repeat(32), 'b'.repeat(32)], revision = 'c'.repeat(64);
   for (const bytes of [pdfs.jpxScanPdf(), pdfs.inlineJpxScanPdf()]) {
-    const request = async ({ input: { offset, length } }) => ({ sizeBytes: bytes.length, data: bytes.subarray(offset, offset + length).toString('base64') });
+    const request = async ({ action, input: { offset, length } }) => action === 'browse-inspect' ? { name: 'Scan.pdf', sizeBytes: bytes.length } : { sizeBytes: bytes.length, data: bytes.subarray(offset, offset + length).toString('base64') };
     assert.equal((await runDocument(['page', ...ids, '--revision', revision], { request })).scanned, true);
   }
 });
@@ -225,19 +225,50 @@ test('the CLI reads a page through issued references, with the password on stdin
   const requests = [];
   const request = async input => {
     requests.push(input);
+    if (input.action === 'browse-inspect') return { name: 'Locked.PDF', sizeBytes: locked.length };
     const { offset, length } = input.input;
     return { sizeBytes: locked.length, data: locked.subarray(offset, offset + length).toString('base64') };
   };
   const result = await runDocument(['text', ...ids, '--revision', revision, '--page', '3', '--password-stdin'], { request, stdin: Readable.from([Buffer.from('made-up secret\n')]) });
   assert.match(result.text, /Words on page 3/);
   assert.equal(result.pages, 4);
-  assert.ok(requests.every(({ action }) => action === 'browse-read'));
+  assert.ok(requests.every(({ action }) => action === 'browse-read' || action === 'browse-inspect'));
   assert.ok(!JSON.stringify(requests).includes('made-up'));
   const facts = await runDocument(['page', ...ids, '--revision', revision, '--password-stdin'], { request, stdin: Readable.from([Buffer.from('made-up secret')]) });
   assert.equal(facts.page, 1);
   assert.equal(facts.scanned, false);
   assert.throws(() => parseDocumentArgs(['text', ...ids, '--revision', revision, '--password', 'x']), /Invalid document option/);
   await assert.rejects(runDocument(['text', ...ids, '--revision', revision], { request }), error => error.reason === 'password' && error.code === 'MEDIAWELL_CONTENT_REFUSED');
+});
+
+test('text, HTML and converted documents read through the same verbs, sanitised, with an honest encoding', async () => {
+  const { openTextDocument, decodeText, documentFormat } = await import('../../shared/document-read.mjs');
+  const { runDocument } = await import('../document-cli.mjs');
+  assert.equal(documentFormat('a.html002'), 'html');
+  assert.equal(documentFormat('dump.sql'), null);
+  assert.deepEqual(decodeText(Buffer.from('caf\xe9', 'latin1')).encoding, { name: 'windows-1252', label: 'Windows-1252', basis: 'guessed' });
+  assert.equal(decodeText(Buffer.from('café')).encoding.basis, 'utf-8');
+  assert.equal(decodeText(Buffer.from('<meta charset="iso-8859-2"><p>\xe9', 'latin1'), { html: true }).encoding.basis, 'declared');
+  const page = '<p onclick="x()">Hi <a href="http://e.invalid/">link</a><img src="http://e.invalid/i.png" alt="Pic"><script>alert(1)</script></p><iframe src="http://e.invalid/">no</iframe>';
+  const ids = ['a'.repeat(32), 'b'.repeat(32)], revision = 'c'.repeat(64);
+  const make = (name, bytes, html) => async ({ action, input }) => {
+    if (action === 'browse-inspect') return { name, sizeBytes: bytes.length };
+    if (action === 'browse-convert') return { html, truncated: false };
+    return { sizeBytes: bytes.length, data: bytes.subarray(input.offset, input.offset + input.length).toString('base64') };
+  };
+  for (const [name, bytes, html] of [['x.html', Buffer.from(page)], ['x.docx', Buffer.from('PK'), page]]) {
+    const result = await runDocument(['text', ...ids, '--revision', revision], { request: make(name, bytes, html) });
+    assert.equal(result.text, 'Hi link Pic');
+    assert.equal(result.pages, 1);
+  }
+  const plain = await runDocument(['text', ...ids, '--revision', revision], { request: make('n.txt', Buffer.from('caf\xe9', 'latin1')) });
+  assert.equal(plain.encoding.basis, 'guessed');
+  assert.equal((await runDocument(['page', ...ids, '--revision', revision], { request: make('n.md', Buffer.from('# hi')) })).hasText, true);
+  await assert.rejects(runDocument(['text', ...ids, '--revision', revision], { request: make('dump.sql', Buffer.from('x')) }), error => error.reason === 'unsupported');
+  const big = Buffer.alloc(3 * 1024 * 1024, 'a');
+  const cut = await openTextDocument({ format: 'text', size: big.length, read: async (o, l) => big.subarray(o, o + l) });
+  assert.equal(cut.content.truncated, true);
+  assert.equal(cut.content.text.length, 1024 * 1024);
 });
 
 test('the desktop package carries the CLI, the shared seam and the library', async () => {

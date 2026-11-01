@@ -23,19 +23,26 @@ function chromeShell() {
   return found[0];
 }
 
-function listing() {
-  const files = { 'Essay.pdf': pdfs.textPdf(24), 'Scan.pdf': pdfs.scanPdf(3), 'Locked.pdf': pdfs.textPdf(3, { password: PASSWORD }), 'Broken.pdf': pdfs.garbagePdf(), 'Web page.pdf': Buffer.from('<!doctype html><script>alert(1)</script>'), 'Scripted.pdf': pdfs.scriptedPdf(), 'Huge page.pdf': pdfs.hugePagePdf(), 'Slides.pptx': Buffer.from('PK made up'), 'Old scan.pdf': pdfs.jpxScanPdf(), 'Slow.pdf': pdfs.textPdf(2), 'Dies.pdf': pdfs.textPdf(3000) };
-  const items = Object.entries(files).map(([name, bytes], index) => ({ locationId: LOCATION, itemId: hex(index + 1, 32), revision: hex(index + 1, 64), name, folder: '', kind: 'document', availability: 'available', sizeBytes: bytes.length, width: null, height: null, duration: null, catalogueId: null, previewState: 'unsupported' }));
+// A server standing for "the internet": a page that loads anything from it is a failure.
+const REMOTE_PAGE = name => `<!doctype html><html><head><title>Hidden title</title><meta http-equiv="refresh" content="0;url=http://127.0.0.1:{{PORT}}/refresh"><base href="http://127.0.0.1:{{PORT}}/"><link rel="stylesheet" href="http://127.0.0.1:{{PORT}}/style.css"><script>window.__ran = 1; fetch('http://127.0.0.1:{{PORT}}/script')</script></head><body onload="window.__ran = 2"><h1>Quarterly notes</h1><p>Plain <b>bold</b> and <i>italic</i> words, <a href="http://127.0.0.1:{{PORT}}/link" onclick="window.__ran = 3">a link</a>.</p><img src="http://127.0.0.1:{{PORT}}/pic.png" alt="Remote picture"><iframe src="http://127.0.0.1:{{PORT}}/frame">frame text</iframe><ul><li>First point</li><li>Second point</li></ul><table><tr><th>Name</th><th>Count</th></tr><tr><td>Boats</td><td>4</td></tr></table></body></html>`;
+const BIG_TEXT = Buffer.from('A line of made-up words in a very long file.\n'.repeat(30_000));
+
+function listing(remotePort) {
+  const kinds = { 'Notes.md': 'text', 'Old.txt': 'text', 'Big.txt': 'text', 'dump.sql': 'unsupported' };
+  const more = { 'Page.html': Buffer.from(REMOTE_PAGE().replaceAll('{{PORT}}', remotePort)), 'Notes.md': Buffer.from('# Notes\n\nSome *made-up* words.\n'), 'Old.txt': Buffer.from('caf\xe9 \x93quoted\x94 words', 'latin1'), 'Big.txt': BIG_TEXT,
+    'Many.html': Buffer.from('<html><body>' + '<p>a</p>'.repeat(240_000) + '</body></html>'), 'Letter.docx': Buffer.from('PK made up'), 'Broken.docx': Buffer.from('PK made up too'), 'dump.sql': Buffer.from('DROP TABLE people;'), 'Legacy.html001': Buffer.from('<html><head><meta charset="iso-8859-1"></head><body><p>caf\xe9 legacy</p></body></html>', 'latin1') };
+  const files = { 'Essay.pdf': pdfs.textPdf(24), 'Scan.pdf': pdfs.scanPdf(3), 'Locked.pdf': pdfs.textPdf(3, { password: PASSWORD }), 'Broken.pdf': pdfs.garbagePdf(), 'Web page.pdf': Buffer.from('<!doctype html><script>alert(1)</script>'), 'Scripted.pdf': pdfs.scriptedPdf(), 'Huge page.pdf': pdfs.hugePagePdf(), 'Slides.pptx': Buffer.from('PK made up'), 'Old scan.pdf': pdfs.jpxScanPdf(), 'Slow.pdf': pdfs.textPdf(2), 'Dies.pdf': pdfs.textPdf(3000), ...more };
+  const items = Object.entries(files).map(([name, bytes], index) => ({ locationId: LOCATION, itemId: hex(index + 1, 32), revision: hex(index + 1, 64), name, folder: '', kind: kinds[name] ?? 'document', availability: 'available', sizeBytes: bytes.length, width: null, height: null, duration: null, catalogueId: null, previewState: 'unsupported' }));
   const id = name => items.find(item => item.name === name).itemId;
-  return { items, bytes: new Map(items.map(item => [item.itemId, files[item.name]])), slow: id('Slow.pdf'), dies: id('Dies.pdf') };
+  return { items, bytes: new Map(items.map(item => [item.itemId, files[item.name]])), names: new Map(items.map(item => [item.itemId, item.name])), slow: id('Slow.pdf'), dies: id('Dies.pdf') };
 }
 
-function serve(dist, { items, bytes, slow, dies }) {
+function serve(dist, { items, bytes, names, slow, dies }) {
   const requests = [];
   let readsOfDies = 0;
   const answer = (item, url) => {
     const data = bytes.get(item), offset = Number(url.searchParams.get('offset')), part = data.subarray(offset, offset + Number(url.searchParams.get('length')));
-    return { mime: 'application/pdf', offset, length: part.length, sizeBytes: data.length, eof: offset + part.length >= data.length, data: part.toString('base64') };
+    return { mime: /\.pdf$/.test(names.get(item)) ? 'application/pdf' : 'text/plain', offset, length: part.length, sizeBytes: data.length, eof: offset + part.length >= data.length, data: part.toString('base64') };
   };
   const state = { locationId: LOCATION, engineEpoch: 'epoch-1', name: 'Exhibition research', displayPath: '/made/up/Exhibition research', discovery: 'complete', inventoryComplete: true, foundCount: items.length, foundBytes: 1000, skipped: 0, limitReached: false };
   const types = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.pfb': 'application/octet-stream', '.bcmap': 'application/octet-stream', '.wasm': 'application/wasm' };
@@ -52,9 +59,18 @@ function serve(dist, { items, bytes, slow, dies }) {
       if (read[1] === slow) return setTimeout(() => json(200, answer(read[1], url)), 400);
       if (read[1] === dies && ++readsOfDies > 3) return json(409, { detail: 'The source changed since it was listed. Open the folder again to refresh it.' });
       const data = bytes.get(read[1]), length = Number(url.searchParams.get('length'));
-      if (!data.subarray(0, 1024).includes('%PDF-')) return json(415, { detail: 'This file is not a PDF, so MultiWell does not read it.' });
+      if (/\.sql$/.test(names.get(read[1]))) return json(415, { detail: 'This file kind is not supported for this view.' });
+      if (/\.pdf$/.test(names.get(read[1])) && !data.subarray(0, 1024).includes('%PDF-')) return json(415, { detail: 'This file is not a PDF, so MultiWell does not read it.' });
       if (length > 1024 * 1024) return json(413, { detail: 'Ask for at most 1 MiB at a time.' });
       return json(200, answer(read[1], url));
+    }
+    const converted = url.pathname.match(/^\/api\/browse\/items\/[0-9a-f]{32}\/([0-9a-f]{32})\/convert$/);
+    if (converted) {
+      const name = names.get(converted[1]);
+      if (name === 'Broken.docx') return json(422, { detail: 'This document could not be read. It may be damaged. The original is unchanged.' });
+      // What textutil makes: styled paragraphs, a title, a remote image and a script nobody asked for.
+      return json(200, { locationId: LOCATION, itemId: converted[1], revision: hex(1, 64), format: 'docx', mime: 'text/html', truncated: false,
+        html: '<html><head><title>Hidden</title><style>p.p1{font:12px Times}</style></head><body><p class="p1" style="color:red"><span class="s1">Dear colleague, the <b>Word</b> letter says hello.</span></p><img src="http://remote.invalid/x.png"><script>window.__ran = 9</script></body></html>' });
     }
     if (url.pathname.startsWith('/api/')) return json(200, { association: null, target: {} });
     const file = path.join(dist, url.pathname === '/' ? 'src/document-screens.test.html' : decodeURIComponent(url.pathname));
@@ -63,6 +79,12 @@ function serve(dist, { items, bytes, slow, dies }) {
     res.end(fs.readFileSync(file));
   });
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve({ server, requests, origin: `http://127.0.0.1:${server.address().port}` })));
+}
+
+function remoteServer() {
+  const hits = [];
+  const server = http.createServer((req, res) => { hits.push(req.url); res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('remote'); });
+  return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve({ server, hits, port: server.address().port })));
 }
 
 async function browser(profile) {
@@ -111,11 +133,12 @@ async function main() {
   const shots = process.argv[2] ? path.resolve(process.argv[2]) : null;
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'document-screen-'));
   const dist = path.join(scratch, 'dist');
-  let chrome, engine;
+  let chrome, engine, remote;
   try {
     const built = spawnSync('npx', ['vite', 'build', '--config', 'vite.fixture.config.ts'], { cwd: path.join(root, 'web'), env: { ...process.env, MW_FIXTURE_OUT: dist }, encoding: 'utf8' });
     if (built.status !== 0) throw new Error('Fixture build failed: ' + built.stderr);
-    const files = listing();
+    remote = await remoteServer();
+    const files = listing(remote.port);
     engine = await serve(dist, files);
     chrome = await browser(path.join(scratch, 'profile'));
     const { page, evaluate, until, events } = chrome;
@@ -135,7 +158,7 @@ async function main() {
     await until(`document.querySelectorAll('.do-pg img').length >= 3`, 'thumbnails');
     assert.ok(await evaluate(`document.querySelectorAll('.do-pgw').length < 16`), 'only nearby thumbnails exist');
     assert.equal(await evaluate(`document.querySelector('.aw-back').textContent`), 'Back to Exhibition research');
-    assert.equal(await evaluate(`document.querySelector('.do-loc').textContent`), `Document ${files.items.findIndex(item => item.name === 'Essay.pdf') + 1} of ${files.items.length}`);
+    assert.equal(await evaluate(`document.querySelector('.do-loc').textContent`), `Document ${files.items.findIndex(item => item.name === 'Essay.pdf') + 1} of ${files.items.filter(item => item.kind !== 'unsupported').length}`);
     assert.equal(await evaluate(`[...document.querySelectorAll('.do-acts button')].map(button => button.textContent + ':' + button.disabled).join()`), 'Add to a selection:true,Show figures:true');
     assert.ok(await evaluate(`parseFloat(getComputedStyle(document.querySelector('.do-sheet canvas')).width) >= 800`), 'the page reads at a comfortable size');
     await shot('document-text');
@@ -233,6 +256,64 @@ async function main() {
     await until(PAINTED, 'huge page painted');
     assert.ok(await evaluate(`(() => { const c = document.querySelector('.do-sheet canvas'); return c.width * c.height <= 16000000; })()`), 'canvas bounded');
     await back();
+    // Text-like documents (ticket 25): sanitised, read-only, no thumbnails, no page turning, nothing requested from outside.
+    const BODY = `document.querySelector('.do-text')?.textContent ?? ''`;
+    await openFile('Page.html');
+    await until(`(${BODY}).includes('Quarterly notes')`, 'html text');
+    assert.equal(await evaluate(CAP), 'Page.html');
+    const html = await evaluate(`(() => { const doc = document.querySelector('.do-html'); return { text: doc.textContent, anchors: doc.querySelectorAll('a,img,script,iframe,link,meta,base,style,title,[href],[src],[style],[onclick],[class],[id]').length, tags: [...doc.querySelectorAll('*')].map(node => node.tagName).sort().filter((tag, at, all) => all.indexOf(tag) === at).join(), ran: window.__ran ?? null }; })()`);
+    assert.match(html.text, /Remote picture/, 'alt text stays');
+    assert.match(html.text, /a link/, 'link words stay');
+    assert.doesNotMatch(html.text, /Hidden title|frame text/);
+    assert.equal(html.anchors, 0, 'nothing loadable or active survives');
+    assert.deepEqual(html.tags.split(',').filter(tag => !['H1', 'P', 'B', 'I', 'SPAN', 'UL', 'LI', 'TABLE', 'TBODY', 'TR', 'TH', 'TD', 'DIV'].includes(tag)), []);
+    assert.equal(html.ran, null, 'the script did not run');
+    assert.equal(await evaluate(`document.querySelectorAll('.do-pages, .do-pgw, [aria-label="Previous page"], [aria-label="Next page"]').length`), 0, 'no thumbnails or page buttons');
+    assert.equal(await evaluate(`[...document.querySelectorAll('.do-acts button')].map(button => button.textContent + ':' + button.disabled).join()`), 'Add to a selection:true,Show figures:true');
+    assert.equal(await evaluate(`document.querySelectorAll('.do-note').length`), 0, 'no note for a plain UTF-8 file');
+    assert.equal(await evaluate(`location.href.startsWith(${JSON.stringify(engine.origin)})`), true);
+    await evaluate(`document.querySelector('.do-html span')?.click()`);
+    await shot('document-html');
+    await back();
+    assert.deepEqual(remote.hits, [], 'nothing was requested from outside');
+    await openFile('Notes.md');
+    await until(`(${BODY}).includes('Some *made-up* words.')`, 'markdown shown as written');
+    await back();
+    await openFile('Old.txt');
+    await until(`(${BODY}).includes('café “quoted” words')`, 'legacy text readable');
+    assert.match(await evaluate(`document.querySelector('.do-note')?.textContent`), /guessed Windows-1252\. Some characters may look wrong\./);
+    await shot('document-guessed-encoding');
+    await back();
+    await openFile('Legacy.html001');
+    await until(`(${BODY}).includes('café legacy')`, 'html001 variant, declared encoding');
+    assert.equal(await evaluate(`document.querySelectorAll('.do-note').length`), 0, 'a declared encoding is not a guess');
+    await back();
+    await openFile('Big.txt');
+    await until(`(${BODY}).length > 1000`, 'big text');
+    assert.match(await evaluate(`document.querySelector('.do-note')?.textContent`), /Only the start of this document is shown\. The rest is not shown\./);
+    assert.ok(await evaluate(`(${BODY}).length`) <= 1024 * 1024, 'bounded');
+    await back();
+    await openFile('Many.html');
+    await until(`document.querySelectorAll('.do-html p').length > 1000`, 'many paragraphs');
+    assert.ok(await evaluate(`document.querySelectorAll('.do-html p').length`) <= 60_000, 'node budget');
+    assert.equal(await evaluate(`[...document.querySelectorAll('.do-html p')].slice(0, -1).filter(p => !p.textContent).length`), 0, 'the start keeps its words');
+    assert.match(await until(`document.querySelector('.do-note')?.textContent`, 'cut note'), /The rest is not shown\./);
+    assert.equal(await evaluate(`!!document.querySelector('.do-failed')`), false);
+    await back();
+    await openFile('Letter.docx');
+    await until(`(${BODY}).includes('the Word letter says hello')`, 'word letter');
+    assert.equal(await evaluate(`document.querySelectorAll('.do-html img, .do-html script, .do-html style, .do-html [style]').length + ':' + (window.__ran ?? '')`), '0:');
+    await shot('document-word');
+    await back();
+    await openFile('Broken.docx');
+    await until(`document.querySelector('.do-failed')?.textContent.includes('could not be read')`, 'damaged document message');
+    await back();
+    if (await evaluate(`!!${tile('dump.sql')}`)) {
+      await evaluate(`${tile('dump.sql')}.click()`);
+      await new Promise(resolve => setTimeout(resolve, 200));
+      assert.equal(await evaluate(`!!document.querySelector('.do')`), false, 'sql is not a document');
+    }
+    assert.deepEqual(remote.hits, [], 'still nothing requested from outside');
     // Other documents keep selecting.
     await openFile('Slides.pptx');
     await until(`document.querySelector('.mw-tile.selected')?.textContent.includes('Slides.pptx')`, 'selected');
@@ -246,13 +327,15 @@ async function main() {
     const worker = engine.requests.filter(url => /pdf\.worker/.test(url));
     assert.ok(worker.length, 'the worker file was fetched from the same origin');
     const noise = events.filter(event => event.method === 'Log.entryAdded' && !/favicon/.test(event.params.entry.url ?? '') && (event.params.entry.level === 'error' || event.params.entry.source === 'security')).map(event => `${event.params.entry.text} ${event.params.entry.url ?? ''}`);
-    const expected = text => /status of (404|409|415)/.test(text);
+    const expected = text => /status of (404|409|415|422)/.test(text);
     assert.deepEqual(noise.filter(text => !expected(text)), [], 'no page policy violation or error');
     assert.ok(!events.some(event => event.method === 'Runtime.consoleAPICalled' && /fake worker/i.test(JSON.stringify(event.params.args))), 'PDF.js stayed in its worker');
     const missing = engine.requests.filter(url => /^\/pdfjs\//.test(url));
     process.stdout.write(`document screen: pass. ${engine.requests.length} requests, all same-origin; PDF.js data files used: ${[...new Set(missing)].join(' ')}\n`);
   } finally {
     chrome?.stop();
+    remote?.server.closeAllConnections();
+    remote?.server.close();
     engine?.server.closeAllConnections();
     engine?.server.close();
     fs.rmSync(scratch, { recursive: true, force: true });

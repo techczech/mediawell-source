@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { documentFormat } from '../../shared/document-read.mjs';
 import { File, FileText, Film, Image as ImageIcon, Music } from 'lucide-react';
 import type { CollectionItem } from './mediawell-browse-state';
 import { PreviewQueue } from './mediawell-browse-previews';
@@ -34,7 +35,7 @@ export function previewNote(item: CollectionItem, failed: boolean, rootUnavailab
   if (rootUnavailable) return 'Folder unavailable';
   if (refusal) return refusal;
   if (item.kind === 'image') return failed || item.previewState === 'failed' ? 'Preview could not be made' : item.previewState === 'unsupported' ? 'No preview for this image type' : null;
-  if (item.kind === 'document') return 'No reader for documents yet';
+  if (item.kind === 'document') return documentFormat(item.name) ? 'Opens in the document reader' : 'No reader for this kind of document yet';
   if (item.kind === 'text') return 'Text file';
   return 'No preview yet';
 }

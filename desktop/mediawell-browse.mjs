@@ -14,14 +14,15 @@ import { WORKSPACE_ACTIONS, workspaceInput, workspaceRead } from './mediawell-wo
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-export const BROWSE_ACTIONS = [...WORKSPACE_ACTIONS, 'browse-task-plan', 'browse-task-action', 'browse-registration-review', 'browse-registration-confirm', 'browse-registration-cancel', 'browse-registration-outcome', 'browse-open', 'browse-state', 'browse-list', 'browse-inspect', 'browse-preview', 'browse-read', 'browse-text', 'browse-stop', 'browse-resume', 'browse-close',
+export const BROWSE_ACTIONS = [...WORKSPACE_ACTIONS, 'browse-task-plan', 'browse-task-action', 'browse-registration-review', 'browse-registration-confirm', 'browse-registration-cancel', 'browse-registration-outcome', 'browse-open', 'browse-state', 'browse-list', 'browse-inspect', 'browse-preview', 'browse-read', 'browse-convert', 'browse-text', 'browse-stop', 'browse-resume', 'browse-close',
   'browse-associate-text', 'browse-association', 'browse-associated-text', 'browse-unlink-text'];
-export const BROWSE_LIMITS = Object.freeze({ page: 250, read: 1024 * 1024, preview: 512 * 1024, request: 128 * 1024, response: 4 * 1024 * 1024, pathBytes: 1023 });
+export const BROWSE_LIMITS = Object.freeze({ page: 250, read: 1024 * 1024, convert: 2 * 1024 * 1024, preview: 512 * 1024, request: 128 * 1024, response: 4 * 1024 * 1024, pathBytes: 1023 });
 const ID = /^[0-9a-f]{32}$/, REVISION = /^[0-9a-f]{64}$/, CURSOR = /^[0-9a-f]{40}$/;
 export const LOCATION_FIELDS = ['locationId', 'engineEpoch', 'name', 'displayPath', 'discovery', 'inventoryComplete', 'foundCount', 'foundBytes', 'skipped', 'limitReached'];
 const ITEM_FIELDS = ['locationId', 'itemId', 'revision', 'name', 'folder', 'kind', 'availability', 'sizeBytes', 'width', 'height', 'duration', 'catalogueId', 'previewState'];
 const PAGE_FIELDS = ['locationId', 'engineEpoch', 'cursor', 'foundCount', 'discovery', 'inventoryComplete'];
 const READ_FIELDS = ['locationId', 'itemId', 'revision', 'mime', 'offset', 'length', 'sizeBytes', 'eof', 'data'];
+const CONVERT_FIELDS = ['locationId', 'itemId', 'revision', 'format', 'mime', 'html', 'truncated'];
 const TEXT_FIELDS = ['locationId', 'itemId', 'revision', 'mime', 'text'];
 const REF_FIELDS = ['locationId', 'itemId', 'revision'];
 const LINK_FIELDS = ['origin', 'confirmedBy', 'remembered', 'linkedAt', 'availability'];
@@ -37,6 +38,7 @@ const INPUTS = {
   'browse-open': [['path'], []], 'browse-state': [['location'], []], 'browse-list': [['location'], ['cursor', 'limit']],
   'browse-inspect': [['location', 'item', 'revision'], []], 'browse-preview': [['location', 'item', 'revision'], []],
   'browse-text': [['location', 'item', 'revision'], []], 'browse-read': [['location', 'item', 'revision', 'offset', 'length'], []],
+  'browse-convert': [['location', 'item', 'revision'], []],
   'browse-stop': [['location'], []], 'browse-resume': [['location'], []], 'browse-close': [['location'], []],
   'browse-associate-text': [['location', 'item', 'revision', 'textLocation', 'textItem', 'textRevision', 'confirm'], []],
   'browse-association': [['location', 'item', 'revision'], []], 'browse-associated-text': [['location', 'item', 'revision'], []],
@@ -198,6 +200,11 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
         const chunk = pick(await engineJson(await runtime.request(`${item}/read?${query({ revision: input.revision, offset: String(input.offset), length: String(input.length) })}`)), READ_FIELDS);
         if (typeof chunk.data !== 'string' || Buffer.from(chunk.data, 'base64').length > BROWSE_LIMITS.read) throw new BrowseRefused('MultiWell returned an unexpected browse response.');
         return chunk;
+      }
+      case 'browse-convert': {
+        const answer = pick(await engineJson(await runtime.request(`${item}/convert?${query({ revision: input.revision })}`)), CONVERT_FIELDS);
+        if (typeof answer.html !== 'string' || answer.html.length > BROWSE_LIMITS.convert || typeof answer.truncated !== 'boolean') throw new BrowseRefused('MultiWell returned an unexpected browse response.');
+        return answer;
       }
       case 'browse-text': return pick(await engineJson(await runtime.request(`${item}/text?${query({ revision: input.revision })}`)), TEXT_FIELDS);
       case 'browse-associate-text': {

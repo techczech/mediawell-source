@@ -390,7 +390,7 @@ class DiscoveryTests(BrowseFixture):
         self.assertEqual(final['foundCount'], 5)
         self.assertGreaterEqual(final['skipped'], 3)
         kinds = {name: item['kind'] for name, item in items.items()}
-        self.assertEqual(kinds, {'top.png': 'image', 'photo.png': 'image', 'notes.txt': 'text', 'clip.mp4': 'video', 'page.html': 'unsupported'})
+        self.assertEqual(kinds, {'top.png': 'image', 'photo.png': 'image', 'notes.txt': 'text', 'clip.mp4': 'video', 'page.html': 'document'})
         self.assertEqual(items['photo.png']['folder'], 'album')
         for item in items.values():
             self.assertRegex(item['itemId'], HEX32)
@@ -653,8 +653,10 @@ class ReaderTests(BrowseFixture):
         self.assertEqual(text['mime'], 'text/plain')
         for name in ('page.html', 'clip.mp4'):
             self.assertEqual(self.refused(self.sources.text, *self.ref(name)).status, 415)
-        for name in ('page.html', 'notes.txt', 'clip.mp4'):
-            self.assertEqual(self.refused(self.sources.read, *self.ref(name), 0, 10).status, 415)
+        # Text and HTML are read as bytes, labelled by what they are (never executed); a video named as itself is checked as before.
+        self.assertEqual(self.sources.read(*self.ref('notes.txt'), 0, 10)['mime'], 'text/plain')
+        self.assertEqual(self.sources.read(*self.ref('page.html'), 0, 10)['mime'], 'text/html')
+        self.assertEqual(self.refused(self.sources.read, *self.ref('clip.mp4'), 0, 10).status, 415)
         self.assertEqual(self.refused(self.sources.preview, *self.ref('clip.mp4')).status, 415)
 
     def test_a_pdf_is_read_through_the_checked_reader_and_other_documents_are_not(self):

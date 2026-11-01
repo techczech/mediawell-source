@@ -1,6 +1,8 @@
 // The Document screen (contracts: document) for PDFs: page thumbnails down the left, the page readable in the middle
 // with its words selectable, previous and next page, and the three states the contract names: Has text, Scanned and
-// Password. Add to a selection and Show figures are drawn disabled until the Selection screen and the figures reader
+// Password. Text, Markdown, HTML, RTF, Word and ODT files (ticket 25) read in the same screen as one sanitised, read-only
+// page of words: page thumbnails and page turning do not apply to them and are not drawn, and two quiet notes (a guessed
+// text encoding, a long file cut short) sit under the toolbar in the same plain style as the opening note. Add to a selection and Show figures are drawn disabled until the Selection screen and the figures reader
 // exist. The folder controller keeps the selection and the gallery position; this file reads only through
 // document-reader.ts and writes nothing anywhere. A password lives in this screen's form until it is handed to the
 // reader, once, and goes no further.
@@ -10,7 +12,8 @@ import type { BrowseController } from './mediawell-browse-controller';
 import { BrowseRequestError, isDisconnected } from './mediawell-browse-api';
 import type { CollectionItem } from './mediawell-browse-state';
 import { refOf } from './mediawell-browse-text';
-import { DocumentRefused, openReader, type Reader } from './document-reader';
+import { DocumentRefused, isTextFormat, openReader, openTextReader, type Reader, type TextReader } from './document-reader';
+import { documentFormat } from '../../shared/document-read.mjs';
 import { AppWindow } from './app-window';
 import './document-screen.css';
 
@@ -29,21 +32,26 @@ const LOCKED_THUMBS = 6;
 
 const count = (value: number) => value.toLocaleString('en-GB');
 
-/** PDFs from a live folder are the documents this screen reads; other documents keep selecting until theirs arrive. */
-export const isReadableDocument = (item: CollectionItem) => item.kind === 'document' && /\.pdf$/i.test(item.name) && !!refOf(item);
+/** What this screen reads from a live folder: PDFs, HTML, RTF, Word and ODT (kind document) and plain text and Markdown (kind text). Other documents keep selecting. */
+export const isReadableDocument = (item: CollectionItem) => {
+  const format = documentFormat(item.name);
+  return !!format && !!refOf(item) && (item.kind === 'document' || (item.kind === 'text' && (format === 'text' || format === 'markdown')));
+};
 
 type Reading =
   | { state: 'opening' }
   | { state: 'locked'; wrong: boolean; busy: boolean }
   | { state: 'open'; reader: Reader; scanned: boolean }
+  | { state: 'text'; reader: TextReader }
   | { state: 'failed'; message: string };
 
-const failedText = (error: unknown) => error instanceof DocumentRefused || error instanceof BrowseRequestError ? error.message : 'This PDF could not be read. It may be damaged. The original is unchanged.';
+const failedText = (error: unknown, name: string) => error instanceof DocumentRefused || error instanceof BrowseRequestError ? error.message
+  : isTextFormat(name) ? 'This document could not be read. It may be damaged. The original is unchanged.' : 'This PDF could not be read. It may be damaged. The original is unchanged.';
 
 /** One open reader for one source: opened on arrival and on each password, closed on leaving. */
 function useReading(item: CollectionItem, onLost: () => void) {
   const [reading, setReading] = useState<Reading>({ state: 'opening' });
-  const held = useRef<Reader | null>(null);
+  const held = useRef<Reader | TextReader | null>(null);
   const turn = useRef(0);
   const ref = refOf(item);
   const key = ref ? `${ref.locationId}:${ref.itemId}:${ref.revision}` : '';
@@ -53,8 +61,8 @@ function useReading(item: CollectionItem, onLost: () => void) {
 
   const failed = useCallback((error: unknown) => {
     if (isDisconnected(error)) lost.current();
-    setReading({ state: 'failed', message: failedText(error) });
-  }, []);
+    setReading({ state: 'failed', message: failedText(error, item.name) });
+  }, [item.name]);
 
   const open = useCallback((password?: string) => {
     const mine = ++turn.current;
@@ -62,8 +70,15 @@ function useReading(item: CollectionItem, onLost: () => void) {
     stopping.current?.abort();
     const stop = stopping.current = new AbortController();
     void (async () => {
-      if (!ref || item.sizeBytes === null) { setReading({ state: 'failed', message: 'This PDF is no longer available from its folder.' }); return; }
+      if (!ref || item.sizeBytes === null) { setReading({ state: 'failed', message: `This ${isTextFormat(item.name) ? 'document' : 'PDF'} is no longer available from its folder.` }); return; }
       try {
+        if (isTextFormat(item.name)) {
+          const reader = await openTextReader(ref, item.name, item.sizeBytes, stop.signal);
+          if (!current()) { void reader.close(); return; }
+          held.current = reader;
+          setReading({ state: 'text', reader });
+          return;
+        }
         const reader = await openReader(ref, item.sizeBytes, password, stop.signal);
         if (!current()) { void reader.close(); return; }
         held.current = reader;
@@ -205,6 +220,32 @@ function LockCard({ wrong, busy, onUnlock }: { wrong: boolean; busy: boolean; on
   </form>;
 }
 
+/** The one page of a text-like document: Markdown and plain text as written, HTML and converted documents as sanitised nodes. */
+function TextSheet({ reader, onCut, onFailed }: { reader: TextReader; onCut: () => void; onFailed: (error: unknown) => void }) {
+  const slot = useRef<HTMLDivElement>(null);
+  const html = reader.content.html !== null;
+  // Anything that goes wrong building the page ends in the calm document message, never an uncaught error.
+  useLayoutEffect(() => {
+    if (!html || !slot.current) return;
+    try { if (reader.show(slot.current).cut) onCut(); } catch { onFailed(new DocumentRefused('unreadable')); }
+  }, [reader, html, onCut, onFailed]);
+  return <section className="do-mid do-textmid" data-part="page" aria-label="Document text" tabIndex={0}>
+    <article className={`do-text${html ? ' do-html' : ''}`}>{html ? <div ref={slot} /> : <pre className="do-plain">{reader.content.text}</pre>}</article>
+  </section>;
+}
+
+/** What the person should not take on trust: a guessed encoding, a long file cut short, a file with no words. */
+function TextNotes({ reader, cut }: { reader: TextReader; cut: boolean }) {
+  const { encoding, truncated: shortened, text } = reader.content;
+  const truncated = shortened || cut;
+  const notes = [
+    encoding?.basis === 'guessed' ? `This file does not say how its text is encoded, so MultiWell guessed ${encoding.label}. Some characters may look wrong.` : null,
+    truncated ? 'Only the start of this document is shown. The rest is not shown.' : null,
+    text.trim() ? null : 'This document has no text to show.',
+  ].filter((note): note is string => note !== null);
+  return notes.length ? <div className="do-note" data-part="notes" role="status">{notes.map(note => <span key={note}>{note}</span>)}</div> : null;
+}
+
 export function DocumentScreen({ browse, shell, documents, active, title, notices, status }: {
   browse: BrowseController;
   shell: DocumentShell;
@@ -250,14 +291,20 @@ function Reading({ item, browse, notices, onBack }: { item: CollectionItem; brow
 
   const caption = pages ? `${item.name}, page ${count(shown)} of ${count(pages)}` : item.name;
   const open = reading.state === 'open' ? reading : null;
+  const textual = isTextFormat(item.name);
+  const [cut, setCut] = useState(false);
+  const markCut = useCallback(() => setCut(true), []);
+  const live = !!open || reading.state === 'text';
   return <div ref={view} className="do" tabIndex={-1} onKeyDown={key} role="group" aria-label="Document">
     {notices}
     <div className="do-tool">
-      <button type="button" className="do-ico" aria-label="Previous page" onClick={() => go(shown - 1)} disabled={!pages || shown <= 1}><ChevronLeft size={16} aria-hidden="true" /></button>
-      <button type="button" className="do-ico" aria-label="Next page" onClick={() => go(shown + 1)} disabled={!pages || shown >= pages}><ChevronRight size={16} aria-hidden="true" /></button>
+      {!textual && <>
+        <button type="button" className="do-ico" aria-label="Previous page" onClick={() => go(shown - 1)} disabled={!pages || shown <= 1}><ChevronLeft size={16} aria-hidden="true" /></button>
+        <button type="button" className="do-ico" aria-label="Next page" onClick={() => go(shown + 1)} disabled={!pages || shown >= pages}><ChevronRight size={16} aria-hidden="true" /></button>
+      </>}
       <span className="do-cap" data-part="page" aria-live="polite">{caption}</span>
       <span className="do-sp" />
-      <div className={`do-acts${open ? '' : ' dim'}`} data-part="actions">
+      <div className={`do-acts${live ? '' : ' dim'}`} data-part="actions">
         <button type="button" className="do-btn" disabled title="Selections arrive with the Selection screen."><ListPlus size={15} aria-hidden="true" /><span>Add to a selection</span></button>
         <button type="button" className="do-btn" disabled title="Figures arrive with the figures reader."><Images size={15} aria-hidden="true" /><span>Show figures</span></button>
       </div>
@@ -266,15 +313,16 @@ function Reading({ item, browse, notices, onBack }: { item: CollectionItem; brow
       <TriangleAlert size={15} aria-hidden="true" /><span>This is a scan, so its words cannot be searched yet.</span>
       <button type="button" className="do-link" disabled title="Making a folder searchable arrives with the Searchable screen.">Make this folder searchable…</button>
     </div>}
+    {reading.state === 'text' && <TextNotes reader={reading.reader} cut={cut} />}
     <div className="do-body">
-      {open ? <>
+      {reading.state === 'text' ? <TextSheet reader={reading.reader} onCut={markCut} onFailed={failed} /> : open ? <>
         <Pages reader={open.reader} pages={pages} page={shown} onPick={setPage} />
         <Sheet reader={open.reader} page={shown} onFailed={failed} />
       </> : <>
-        <aside className="do-pages" data-part="pages" aria-label="Pages">
+        {!textual && <aside className="do-pages" data-part="pages" aria-label="Pages">
           <div className="do-secbar"><span>Pages</span></div>
           <div className="do-pgl still">{reading.state === 'locked' && Array.from({ length: LOCKED_THUMBS }, (_, number) => <span key={number} className="do-pgw still"><span className="do-pg"><span className="do-lockov"><Lock size={18} aria-hidden="true" /></span></span></span>)}</div>
-        </aside>
+        </aside>}
         <section className="do-mid still" data-part="page">
           {reading.state === 'opening' && <p className="do-wait" role="status">Opening…</p>}
           {reading.state === 'locked' && <><div className="do-sheet blank" /><LockCard wrong={reading.wrong} busy={reading.busy} onUnlock={unlock} /></>}

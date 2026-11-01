@@ -27,6 +27,7 @@ import stat
 import threading
 import time
 
+from .browse_documents import document_format, has_sql_name
 from .source_handles import RootBinding, SourceRefused, absolute_parts, valid_name
 
 ID = re.compile(r'^[0-9a-f]{32}$')
@@ -56,12 +57,17 @@ IMAGE = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff'}
 AUDIO = {'.mp3', '.wav', '.m4a', '.flac', '.ogg', '.aac'}
 VIDEO = {'.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi'}
 TEXT = {'.txt', '.md', '.vtt', '.srt'}
-# Listed so a person can see them; of these only PDFs have a reader (browse_sources.read).
+# Listed so a person can see them; of these PDFs, Word, RTF, ODT and HTML have a reader (browse_documents).
+# Plain text and Markdown stay kind 'text' and are read by the same document screen. `.sql` is neither.
 DOCUMENT = {'.pdf', '.doc', '.docx', '.ppt', '.pptx', '.key', '.pages', '.odt', '.odp', '.rtf', '.epub'}
 
 
 def kind_of(name):
+    if has_sql_name(name):
+        return 'unsupported'
     suffix = os.path.splitext(name)[1].lower()
+    if document_format(name) == 'html':
+        return 'document'
     for kind, suffixes in (('image', IMAGE), ('audio', AUDIO), ('video', VIDEO), ('text', TEXT), ('document', DOCUMENT)):
         if suffix in suffixes:
             return kind
@@ -86,6 +92,14 @@ REFUSALS = {
     'unsupported': (415, 'This file kind is not supported for this view.'),
     'not-media': (415, 'This file is not a supported picture, sound or video, so MultiWell does not read it.'),
     'not-pdf': (415, 'This file is not a PDF, so MultiWell does not read it.'),
+    'sql': (415, 'This file is a database dump, which MultiWell does not read.'),
+    'no-sandbox': (503, 'MultiWell cannot read Word, RTF and ODT files safely on this computer.'),
+    'not-text': (415, 'This file does not hold text, so MultiWell does not read it.'),
+    'not-document': (415, 'This file is not the kind of document its name says, so MultiWell does not read it.'),
+    'document-unreadable': (422, 'This document could not be read. It may be damaged. The original is unchanged.'),
+    'timeout': (422, 'This document took too long to read. The original is unchanged.'),
+    'no-converter': (503, 'MultiWell cannot read Word, RTF and ODT files on this computer.'),
+    'busy': (429, 'MultiWell is reading other documents. Try again shortly.'),
     'wrong-kind': (415, 'This file holds a different kind of media than its name says, so MultiWell does not read it.'),
     'unconfirmed': (415, 'MultiWell could not confirm whether this file holds sound or video, so it does not read it.'),
     'cancelled': (409, 'The operation was cancelled.'),

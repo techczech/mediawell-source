@@ -3,7 +3,9 @@
 Inspection re-checks availability without reading content. A preview decodes one
 requested picture (orientation and transparency handled as for imported images), at
 most 1,024 pixels on its longest edge and 512 KiB, and may be kept in an app-owned cache
-keyed by the item's observed revision. Reads return at most 1 MiB of supported media or PDF;
+keyed by the item's observed revision. Reads return at most 1 MiB of supported media, a PDF, plain
+text, Markdown or HTML (bytes, unparsed); `convert` returns the HTML textutil makes of a Word, RTF
+or ODT file, untrusted until the shared sanitiser has cleaned it;
 text returns at most 512 KiB of strict UTF-8 as plain text. Nothing here accepts a path.
 Before every read, the opened source's content must be supported media of its listed
 kind (browse_content): its own header, and for containers that can hold sound or video the
@@ -20,6 +22,7 @@ import warnings
 
 from .browse_cache import CACHE_BUDGET_BYTES, PreviewCache
 from .browse_content import media_type
+from .browse_documents import CONVERT_FORMATS, CONVERT_INPUT_MAX, HEAD_BYTES, READ_FORMATS, check_head, convert, document_format, is_sql_dump
 from .browse_locations import BrowseError, refusal
 from .media_sources import IMAGE_FORMATS, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS
 from .source_handles import SourceRefused, probe_media
@@ -128,12 +131,14 @@ class BrowseSources:
             raise BrowseError(422, 'Ask for a byte range within the file.')
         if length > READ_MAX_BYTES:
             raise BrowseError(413, 'Ask for at most 1 MiB at a time.')
-        if item.kind not in READABLE or (item.kind == 'document' and not item.name.lower().endswith('.pdf')):
+        fmt = document_format(item.name) if item.kind in ('document', 'text') else None
+        served = fmt in READ_FORMATS and fmt != 'pdf'  # text, Markdown and HTML: read as bytes, whichever kind lists them
+        if not served and (item.kind not in READABLE or (item.kind in ('document', 'text') and fmt != 'pdf')):
             raise BrowseError(*UNSUPPORTED_KIND)
         with self.registry.open_source(location_id, item_id, revision) as handle:
             try:
-                # Every admitted range, at any offset: this descriptor's content must be supported media.
-                mime = media_type(handle, item.kind, self._probe(location))
+                # Every admitted range, at any offset: this descriptor's content must be what its kind says.
+                mime = check_head(handle.read(0, HEAD_BYTES), fmt) if served else media_type(handle, item.kind, self._probe(location))
                 data = handle.read(offset, length)
                 handle.ensure_unchanged()
             except SourceRefused as error:
@@ -142,6 +147,31 @@ class BrowseSources:
         return {'locationId': location.id, 'itemId': item.id, 'revision': item.revision, 'mime': mime,
                 'offset': offset, 'length': len(data), 'sizeBytes': size, 'eof': offset + len(data) >= size,
                 'data': base64.b64encode(data).decode('ascii')}
+
+    def convert(self, location_id, item_id, revision):
+        """A Word, RTF or ODT file as HTML from macOS textutil (browse_documents), at most 32 MiB in.
+
+        The HTML is untrusted: the window and the CLI sanitise it with the same shared sanitiser before
+        showing or reading it. Nothing is written; the file's bytes go to textutil on stdin.
+        """
+        location, item = self.registry.resolve(location_id, item_id, revision)
+        fmt = document_format(item.name) if item.kind == 'document' else None
+        if fmt not in CONVERT_FORMATS:
+            raise BrowseError(*UNSUPPORTED_KIND)
+
+        def load():
+            with self.registry.open_source(location_id, item_id, revision) as handle:
+                try:
+                    return handle.read_all(CONVERT_INPUT_MAX)
+                except SourceRefused as error:
+                    raise refusal(error.reason) from None
+        try:
+            # The file is opened and buffered only once a conversion place is held (browse_documents.convert).
+            html, cut = convert(load, fmt)
+        except SourceRefused as error:
+            raise refusal(error.reason) from None
+        self.registry.ensure_granted(location_id)
+        return {'locationId': location.id, 'itemId': item.id, 'revision': item.revision, 'format': fmt, 'mime': 'text/html', 'html': html, 'truncated': cut}
 
     def content(self, location_id, item_id, revision, first, last):
         """One byte range of a sound or video source for a player's range request.
@@ -186,6 +216,8 @@ class BrowseSources:
                 content = handle.read_all(TEXT_MAX_BYTES)
             except SourceRefused as error:
                 raise refusal(error.reason) from None
+        if is_sql_dump(content):
+            raise refusal('sql')
         try:
             text = content.decode('utf-8', 'strict')
         except UnicodeDecodeError:

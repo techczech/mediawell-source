@@ -219,6 +219,11 @@ def item_read(location_id: str = LocationId, item_id: str = ItemId, revision: st
     return _call(sources.read, location_id, item_id, revision, offset, length)
 
 
+@router.get('/items/{location_id}/{item_id}/convert')
+def item_convert(location_id: str = LocationId, item_id: str = ItemId, revision: str = Revision):
+    return _call(sources.convert, location_id, item_id, revision)
+
+
 _RANGE = re.compile(r'bytes=(\d{0,16})-(\d{0,16})')
 # At most this many content responses (each up to READ_MAX_BYTES) exist at once, counted from
 # before the file is read until the response has finished sending or has failed.

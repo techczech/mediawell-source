@@ -126,8 +126,8 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
   };
   const hasScreen = (id: string) => { const item = shown.find(entry => entry.id === id); return item?.kind === 'image' || isRecording(item?.kind) || (!!item && isReadableDocument(item)); };
   const open = (id: string) => {
-    const kind = shown.find(item => item.id === id)?.kind;
-    if (isRecording(kind)) browse.openRecording(id); else if (kind === 'document') browse.openDocument(id); else browse.openPicture(id);
+    const found = shown.find(item => item.id === id);
+    if (isRecording(found?.kind)) browse.openRecording(id); else if (found && isReadableDocument(found)) browse.openDocument(id); else browse.openPicture(id);
     browse.setInspector('closed');
   };
   // Enter and double-click do what a plain click does: pictures, recordings and PDFs have their screens, the other kinds only select until theirs exist.
@@ -166,7 +166,7 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
   if (picture) return <PhotoScreen browse={browse} shell={shell} queue={queue} pictures={shown.filter(item => item.kind === 'image')} active={selected!} title={title} path={folder?.path ?? ''}
     rootUnavailable={rootUnavailable} notices={notices} status={status} />;
 
-  if (reading) return <DocumentScreen browse={browse} shell={shell} documents={shown.filter(item => item.kind === 'document')} active={selected!} title={title} notices={notices} status={status} />;
+  if (reading) return <DocumentScreen browse={browse} shell={shell} documents={shown.filter(item => item.kind === 'document' || isReadableDocument(item))} active={selected!} title={title} notices={notices} status={status} />;
 
   return <AppWindow
     back={vault ? vault.back : onStart ? { label: 'Your vaults', onBack: onStart } : null}

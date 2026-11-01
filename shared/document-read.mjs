@@ -7,9 +7,15 @@
 // the browser's font engine. Everything it does is under a deadline, and a deadline that passes destroys the
 // document, which ends its worker. Passwords stay in memory here and in PDF.js; verbosity 0 keeps PDF.js silent.
 // What PDF.js decodes for a page is held only while `withPage` work is running on that page.
+//
+// Text, Markdown, HTML, RTF, Word and ODT documents (ticket 25) go through the same seam: `openTextDocument` below gives
+// the same `page` and `text` verbs, on one page. Their bytes come through the same checked `read`; Word, RTF and ODT
+// reach macOS textutil in the engine through `convert`, and every piece of HTML, from a file or from textutil, passes
+// the one sanitiser in document-html.mjs before it is shown or turned into text.
 export const DOCUMENT_LIMITS = Object.freeze({
   bytes: 2 ** 30, pages: 100_000, readBytes: 1024 * 1024, rangeBytes: 256 * 1024, textBytes: 512 * 1024, textItems: 50_000,
   cleanupEvery: 8, imagePixels: 200_000_000, openMs: 60_000, pageMs: 60_000, scanSample: 6, scanTextChars: 16,
+  plainBytes: 1024 * 1024, htmlBytes: 2 * 1024 * 1024,
 });
 
 const REFUSALS = {
@@ -21,6 +27,8 @@ const REFUSALS = {
   timeout: 'This PDF took too long to read. The original is unchanged.',
   'no-page': 'This PDF has no such page.',
   cancelled: 'Reading this PDF was stopped.',
+  unsupported: 'This kind of file is not a document MultiWell reads.',
+  unreadable: 'This document could not be read. It may be damaged. The original is unchanged.',
 };
 
 /** A fixed, path-free refusal the window and the CLI may show as it stands. `reason` is a key of REFUSALS. */
@@ -186,5 +194,108 @@ export async function openPdf({ pdfjs, size, read, password, signal, options = {
         return read > 0 && found * 2 >= read;
       })();
     },
+  };
+}
+
+// ---- Text, Markdown, HTML, RTF, Word and ODT -------------------------------------------------------------------------
+
+// `.html001` and `.html002` are the CARE archive's variants of HTML. `.sql` is not a document and never will be one here.
+const HTML_SUFFIX = /^\.(?:html?|shtml)[0-9]{0,4}$/;
+// A name with a `sql` segment anywhere is never a document (mirrors browse_documents.has_sql_name).
+const SUFFIXES = { '.pdf': 'pdf', '.txt': 'text', '.md': 'markdown', '.rtf': 'rtf', '.doc': 'doc', '.docx': 'docx', '.odt': 'odt' };
+/** The format a file name lists: 'pdf', 'text', 'markdown', 'html', 'rtf', 'doc', 'docx', 'odt', or null. */
+export function documentFormat(name) {
+  if (String(name).toLowerCase().split('.').slice(1).includes('sql')) return null;
+  const suffix = /\.[^./\\]*$/.exec(String(name))?.[0].toLowerCase() ?? '';
+  return HTML_SUFFIX.test(suffix) ? 'html' : SUFFIXES[suffix] ?? null;
+}
+/** Formats read as bytes through the checked reader, and formats the engine converts with textutil. */
+export const BYTE_FORMATS = Object.freeze(['text', 'markdown', 'html']);
+export const CONVERTED_FORMATS = Object.freeze(['rtf', 'doc', 'docx', 'odt']);
+
+const CONTROLS = /[\u0000-\u0008\u000B\u000E-\u001F\u007F]/g;
+const LABELS = { 'utf-8': 'UTF-8', 'utf-16le': 'UTF-16', 'utf-16be': 'UTF-16', 'windows-1252': 'Windows-1252' };
+const labelOf = encoding => LABELS[encoding] ?? encoding.toUpperCase();
+
+/**
+ * Text from bytes: UTF-8 first; failing that the encoding an HTML file declares; failing that Windows-1252, a guess. A
+ * byte-order mark settles UTF-8 or UTF-16. `basis` says how sure: 'utf-8' and 'bom' are certain enough to say nothing,
+ * 'declared' is the file's own word, 'guessed' is ours and must be shown as a guess. With `cut` the input is the start of
+ * a longer file and may end mid-character: that tail is dropped rather than read as damage. Without it, a tail like that
+ * is damage, which is how a Latin-1 file ending in an accented letter is told from UTF-8.
+ */
+export function decodeText(bytes, { html = false, cut = false } = {}) {
+  let body = bytes, name = null, basis = 'utf-8';
+  if (body[0] === 0xEF && body[1] === 0xBB && body[2] === 0xBF) body = body.subarray(3);
+  else if (body[0] === 0xFF && body[1] === 0xFE) { name = 'utf-16le'; basis = 'bom'; body = body.subarray(2); }
+  else if (body[0] === 0xFE && body[1] === 0xFF) { name = 'utf-16be'; basis = 'bom'; body = body.subarray(2); }
+  let text = null;
+  if (name) text = new TextDecoder(name).decode(body.subarray(0, body.length - (body.length % 2)));
+  else {
+    try { text = new TextDecoder('utf-8', { fatal: true }).decode(body, { stream: cut }); name = 'utf-8'; } catch { /* not UTF-8 */ }
+  }
+  if (text === null) {
+    const declared = html ? /<meta[^>]+charset\s*=\s*["']?\s*([A-Za-z0-9_.:-]+)/i.exec(new TextDecoder('latin1').decode(body.subarray(0, 2048)))?.[1] : null;
+    let decoder = null;
+    try { decoder = declared ? new TextDecoder(declared) : null; } catch { /* a label this browser does not know */ }
+    if (decoder && !/^(utf-8|utf-16|utf-16le|utf-16be|x-user-defined|replacement)$/.test(decoder.encoding)) { name = decoder.encoding; basis = 'declared'; text = decoder.decode(body); }
+    else { name = 'windows-1252'; basis = 'guessed'; text = new TextDecoder('windows-1252').decode(body); }
+  }
+  return { text: text.replace(/\r\n?/g, '\n').replace(CONTROLS, ''), encoding: { name, label: labelOf(name), basis } };
+}
+
+const letterCount = text => text.replace(/\s/g, '').length;
+
+/**
+ * Opens one text-like document of `size` bytes. `format` is documentFormat's answer for a name in BYTE_FORMATS or
+ * CONVERTED_FORMATS. `read(offset, length)` is the checked byte read; `convert()` asks the engine for textutil's HTML of
+ * a converted format and resolves `{ html, truncated }`. Only the start of a long file is read (`plainBytes` of text,
+ * `htmlBytes` of HTML) and `truncated` says so. Rejects with DocumentRefused; a failure of `read` or `convert` rejects
+ * with that error, so the engine's own calm refusal reaches the person.
+ *
+ * `content.html` is sanitised HTML for html and converted formats and null for text and Markdown, which are shown as
+ * they are written. `content.text` is the words either way.
+ */
+export async function openTextDocument({ format, size, read, convert, signal }) {
+  const stopped = () => { if (signal?.aborted) throw new DocumentRefused('cancelled'); };
+  const wait = promise => within(promise, DOCUMENT_LIMITS.openMs, () => {});
+  stopped();
+  let html = null, text, truncated = false, encoding = null;
+  if (BYTE_FORMATS.includes(format)) {
+    if (!Number.isSafeInteger(size) || size < 0) throw new DocumentRefused('unreadable');
+    const limit = format === 'html' ? DOCUMENT_LIMITS.htmlBytes : DOCUMENT_LIMITS.plainBytes, want = Math.min(size, limit);
+    const bytes = new Uint8Array(want);
+    let have = 0;
+    while (have < want) {
+      const part = await wait(read(have, Math.min(want - have, DOCUMENT_LIMITS.readBytes)));
+      stopped();
+      if (!part.length) break;
+      if (part.length > want - have) throw new DocumentRefused('unreadable');
+      bytes.set(part, have);
+      have += part.length;
+    }
+    truncated = size > limit;
+    ({ text, encoding } = decodeText(bytes.subarray(0, have), { html: format === 'html', cut: truncated }));
+    if (format === 'html') {
+      const { sanitiseDocument } = await import('./document-html.mjs');
+      ({ html, text } = sanitiseDocument(text));
+    }
+  } else if (CONVERTED_FORMATS.includes(format)) {
+    const answer = await wait(convert());
+    stopped();
+    if (typeof answer?.html !== 'string') throw new DocumentRefused('unreadable');
+    const { sanitiseDocument } = await import('./document-html.mjs');
+    ({ html, text } = sanitiseDocument(answer.html));
+    truncated = answer.truncated === true;
+  } else throw new DocumentRefused('unreadable');
+  const content = Object.freeze({ html, text, truncated, encoding });
+  const only = number => { if (number !== 1) throw new DocumentRefused('no-page'); };
+  return {
+    format, pages: 1, content,
+    /** page verb: what the one page is. */
+    async page(number) { only(number); return { page: 1, pages: 1, format, hasText: letterCount(text) > 0, truncated, encoding }; },
+    /** text verb: the words of the document, at most the budget. */
+    async text(number) { only(number); return { page: 1, pages: 1, format, text, truncated, encoding }; },
+    async close() {},
   };
 }

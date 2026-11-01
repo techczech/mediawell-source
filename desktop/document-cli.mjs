@@ -1,11 +1,12 @@
-// `mediawell content document page|text`: the document read verbs (shared/document-read.mjs) for agents and scripts.
+// `mediawell content document page|text`: the document read verbs (shared/document-read.mjs) for agents and scripts, for
+// PDFs and for text, Markdown, HTML, RTF, Word and ODT files.
 // The file's bytes come over the content socket through the same checked read the window uses, in this process, so
 // PDF.js never runs in the app's privileged main process. A password arrives on stdin and goes no further than this
 // process: it is never an argument, and it never crosses the socket.
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { DocumentRefused, openPdf } from '../shared/document-read.mjs';
+import { DocumentRefused, documentFormat, openPdf, openTextDocument } from '../shared/document-read.mjs';
 
 const VERBS = ['page', 'text'];
 const FLAGS = ['--revision', '--page', '--agent'];
@@ -52,16 +53,34 @@ const library = async () => {
 /** `request` is requestContent bound to this app's support folder. */
 export async function runDocument(args, { request, stdin = process.stdin }) {
   const { verb, location, item, revision, page, passwordStdin, agent } = parseDocumentArgs(args);
+  const ref = { location, item, revision };
+  // The listed name says which reader: the engine checks the file's own bytes again on every read.
+  const listed = await request({ action: 'browse-inspect', agent, input: ref });
+  const format = documentFormat(listed.name);
+  const answered = { locationId: location, itemId: item, revision };
+  const refused = error => { if (error instanceof DocumentRefused) Object.assign(error, { code: 'MEDIAWELL_CONTENT_REFUSED' }); return error; };
+  if (!format) throw refused(new DocumentRefused('unsupported'));
+  const chunk = (offset, length) => request({ action: 'browse-read', agent, input: { ...ref, offset, length } });
+  if (format !== 'pdf') {
+    // Text and HTML arrive as checked bytes; Word, RTF and ODT arrive as textutil's HTML from the engine. The same
+    // sanitiser cleans every HTML before its words are read.
+    let document;
+    try {
+      document = await openTextDocument({
+        format, size: listed.sizeBytes, convert: () => request({ action: 'browse-convert', agent, input: ref }),
+        read: async (offset, length) => Buffer.from((await chunk(offset, length)).data, 'base64'),
+      });
+      return { ...answered, ...(verb === 'text' ? await document.text(page) : await document.page(page)) };
+    } catch (error) { throw refused(error); } finally { await document?.close(); }
+  }
   const password = passwordStdin ? await readPassword(stdin) : undefined;
-  const chunk = (offset, length) => request({ action: 'browse-read', agent, input: { location, item, revision, offset, length } });
   const { sizeBytes } = await chunk(0, 1);
   const read = async (offset, length) => Buffer.from((await chunk(offset, length)).data, 'base64');
   let document;
   try {
     document = await openPdf({ ...await library(), size: sizeBytes, read, password });
-    return { locationId: location, itemId: item, revision, ...(verb === 'text' ? await document.text(page) : { ...await document.page(page), scanned: await document.scanned() }) };
+    return { ...answered, ...(verb === 'text' ? await document.text(page) : { ...await document.page(page), scanned: await document.scanned() }) };
   } catch (error) {
-    if (error instanceof DocumentRefused) Object.assign(error, { code: 'MEDIAWELL_CONTENT_REFUSED' });
-    throw error;
+    throw refused(error);
   } finally { await document?.close(); }
 }

@@ -61,3 +61,22 @@
 .do .textLayer .markedContent{display:contents}
 .do .textLayer span[role=img]{user-select:none;cursor:default}
 .do .textLayer ::selection{background:#177364 ;background:color-mix(in srgb,var(--green),transparent 60%);color:transparent}
+
+/* Text-like documents (ticket 25): one readable column of words, and quiet notes under the toolbar. */
+.do-note{flex:none;display:flex;flex-direction:column;gap:2px;padding:8px 16px;border-bottom:1px solid var(--line);background:var(--soft);color:var(--muted);font-size:13px;line-height:1.5}
+.do-textmid{align-items:center}
+.do-text{box-sizing:border-box;width:100%;max-width:780px;min-height:200px;margin:0 0 24px;padding:36px 48px;background:#fff;color:#1c2a33;box-shadow:0 3px 14px #16334a47;font-size:16px;line-height:1.6;overflow-wrap:anywhere}
+:root[data-theme=dark] .do-text{background:#1b2025;color:#dfe5e9;box-shadow:none}
+.do-plain{margin:0;font:14px/1.55 ui-monospace,SFMono-Regular,Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.do-html h1,.do-html h2,.do-html h3,.do-html h4,.do-html h5,.do-html h6{line-height:1.3;margin:1.2em 0 .5em}
+.do-html h1{font-size:1.7em}.do-html h2{font-size:1.4em}.do-html h3{font-size:1.2em}
+.do-html p,.do-html ul,.do-html ol,.do-html dl,.do-html blockquote,.do-html pre{margin:0 0 1em}
+.do-html ul,.do-html ol{padding-left:1.6em}
+.do-html blockquote{padding-left:1em;border-left:3px solid #c3cfd4;color:#4a5963}
+:root[data-theme=dark] .do-html blockquote{border-left-color:#3a4650;color:#aebac2}
+.do-html pre,.do-html code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.9em}
+.do-html pre{white-space:pre-wrap;overflow-wrap:anywhere}
+.do-html table{border-collapse:collapse;max-width:100%;margin:0 0 1em;display:block;overflow-x:auto}
+.do-html th,.do-html td{border:1px solid #c3cfd4;padding:4px 8px;vertical-align:top;text-align:left}
+:root[data-theme=dark] .do-html th,:root[data-theme=dark] .do-html td{border-color:#3a4650}
+.do-html ul{list-style:disc}.do-html ol{list-style:decimal}

@@ -6,6 +6,7 @@
 // between them never makes a second one. Identities are the ids the
 // engine issued (or the canonical catalogue id); a name, an index or a path is never an
 // identity. Filename filtering and sorting use the displayed name only and never inference.
+import { documentFormat } from '../../shared/document-read.mjs';
 import type { BrowseDiscovery, BrowseItem, BrowseLocationState, BrowsePage } from './mediawell-browse-types';
 import { extend, noSelection, retain, selectOne, step, toggle, type Selection } from './mediawell-browse-selection';
 
@@ -70,16 +71,20 @@ export type BrowseSort = 'folder' | 'name' | 'kind';
 export type BrowseMode = 'gallery' | 'picture-strip' | 'recording' | 'document';
 export type InspectorView = 'closed' | 'details' | 'text';
 /** What the Folder screen's filters pick: 'every' shows every row (the older pages); 'media' is the Folder screen's All, the three
- *  groups a person can open (pictures, recordings, documents), leaving text files and unsupported files out. */
+ *  groups a person can open (pictures, recordings, documents), leaving transcripts and unsupported files out. */
 export type KindFilter = 'every' | 'media' | 'picture' | 'recording' | 'document';
-/** The Folder screen group an item belongs to, or null for text and unsupported files. */
-export const groupOf = (kind: ItemKind): Exclude<KindFilter, 'every' | 'media'> | null =>
-  kind === 'image' ? 'picture' : kind === 'audio' || kind === 'video' ? 'recording' : kind === 'document' ? 'document' : null;
+/** The Folder screen group an item belongs to, or null for transcripts and unsupported files. Plain text and Markdown files are documents the
+ *  Document screen reads (ticket 25), so they are listed with the documents; other text files (captions) stay outside the groups. */
+export const groupOf = (item: { kind: ItemKind; name: string }): Exclude<KindFilter, 'every' | 'media'> | null => {
+  const { kind } = item;
+  if (kind === 'text') { const format = documentFormat(item.name); return format === 'text' || format === 'markdown' ? 'document' : null; }
+  return kind === 'image' ? 'picture' : kind === 'audio' || kind === 'video' ? 'recording' : kind === 'document' ? 'document' : null;
+};
 /** Counts of what is held, per group; `media` is their sum and `other` is every row outside the groups. */
 export function kindCounts(collection: Collection | null) {
   const counts = { media: 0, picture: 0, recording: 0, document: 0, other: 0 };
   for (const item of collection?.items ?? []) {
-    const group = groupOf(item.kind);
+    const group = groupOf(item);
     if (group) { counts[group]++; counts.media++; } else counts.other++;
   }
   return counts;
@@ -320,7 +325,7 @@ const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'bas
 export function visibleItems(collection: Collection | null, query: string, sort: BrowseSort, kind: KindFilter = 'every'): CollectionItem[] {
   if (!collection) return [];
   const needle = query.trim().toLowerCase();
-  const inKind = (item: CollectionItem) => kind === 'every' || (kind === 'media' ? groupOf(item.kind) !== null : groupOf(item.kind) === kind);
+  const inKind = (item: CollectionItem) => kind === 'every' || (kind === 'media' ? groupOf(item) !== null : groupOf(item) === kind);
   const rows = collection.items.map((item, index) => ({ item, index })).filter(({ item }) => inKind(item) && (!needle || item.name.toLowerCase().includes(needle)));
   if (sort === 'name') rows.sort((a, b) => collator.compare(a.item.name, b.item.name) || a.index - b.index);
   else if (sort === 'kind') rows.sort((a, b) => collator.compare(a.item.kind, b.item.kind) || collator.compare(a.item.name, b.item.name) || a.index - b.index);
