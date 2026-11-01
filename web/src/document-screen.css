@@ -1,0 +1,63 @@
+/* The Document screen. Geometry follows the locked mockup; colours come from the theme variables, the grey reading desk is the mockup's. */
+.do{flex:1;min-height:0;display:flex;flex-direction:column;outline:none;color:var(--text);background:var(--surface)}
+.do .mw-banner{margin:8px 14px}
+.do-loc{color:var(--muted);font-size:14px}
+.do-tool{flex:none;height:42px;display:flex;align-items:center;gap:8px;padding:0 14px;background:var(--soft);border-bottom:1px solid var(--line)}
+.do-cap{font-size:13px;font-weight:600;margin-left:6px;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;font-variant-numeric:tabular-nums}
+.do-sp{flex:1}
+.do-acts{display:flex;gap:8px;flex:none}
+.do-acts.dim{opacity:.45;pointer-events:none}
+.mw-app .do-ico{width:28px;height:28px;padding:0;display:grid;place-items:center;border:1px solid var(--line);border-radius:6px;background:var(--surface);flex:none}
+.mw-app .do-ico:hover:not(:disabled){border-color:var(--green)}
+.mw-app .do-ico:disabled{opacity:.4;cursor:default}
+.mw-app .do-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:28px;padding:0 12px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font-size:13px;font-weight:500;white-space:nowrap}
+.mw-app .do-btn:hover:not(:disabled){border-color:var(--green)}
+.mw-app .do-btn.pri{background:var(--green);border-color:var(--green);color:var(--surface);font-weight:600}
+.mw-app .do-btn:disabled{opacity:.5;cursor:default}
+.do-scan{flex:none;display:flex;align-items:center;gap:9px;padding:8px 16px;border-bottom:1px solid #e0c48a;background:#fdf3dc;color:#5e3f08;font-size:13px;line-height:1.45}
+.do-scan svg{color:#a86d10;flex:none}
+.mw-app .do-link{height:auto;min-height:0;padding:0;border:0;background:none;box-shadow:none;font-weight:600;font-size:inherit;color:inherit;text-decoration:underline;text-underline-offset:2px;margin-left:2px}
+.mw-app .do-link:disabled{opacity:.6;cursor:default}
+.do-body{flex:1;min-height:0;display:flex;background:#c3cfd4}
+:root[data-theme=dark] .do-body{background:#0f1215}
+.do-pages{width:156px;flex:none;background:var(--soft);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
+.do-secbar{height:30px;flex:none;display:flex;align-items:center;padding:0 12px;font-size:11.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);border-bottom:1px solid var(--line)}
+.do-pgl{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden}
+.do-pgl.still{overflow:hidden;padding:12px 0;display:flex;flex-direction:column;gap:12px;align-items:center}
+.do-pgt{position:relative}
+.mw-app .do-pgw{position:absolute;left:0;right:0;display:flex;flex-direction:column;align-items:center;gap:3px;padding:12px 0 0;background:none;border:0}
+.do-pgw.still{position:static;padding:0;display:flex}
+.do-pg{position:relative;display:block;width:88px;height:117px;background:#fff;border:1px solid #aebfc5;overflow:hidden;border-radius:2px;box-shadow:0 1px 3px #16334a26}
+.do-pg img{display:block;width:100%;height:100%;object-fit:contain}
+.do-pgw.sel .do-pg{outline:3px solid var(--green);outline-offset:1px}
+.do-pgw em{font-style:normal;font-size:11px;color:var(--muted)}
+.do-pgw.sel em{color:var(--green);font-weight:700}
+.do-lockov{position:absolute;inset:0;background:#d5dee2;display:grid;place-items:center;color:#7d929c}
+.do-mid{flex:1;min-width:0;overflow:auto;padding:16px 24px;display:flex;flex-direction:column;align-items:center;outline:none;position:relative}
+.do-mid.still{overflow:hidden}
+.do-sheet{position:relative;flex:none;background:#fff;box-shadow:0 3px 14px #16334a47;min-width:320px;min-height:200px}
+.do-sheet canvas{display:block}
+.do-sheet.blank{width:560px;height:900px;filter:blur(7px);opacity:.7}
+.do-broken{position:absolute;left:0;right:0;top:40%;margin:0;padding:0 24px;text-align:center;font-size:14px;color:#3a4650}
+.do-wait{margin:80px 0 0;color:var(--muted);font-size:14px}
+.do-failed{margin-top:84px;max-width:420px;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:24px 22px;display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center;color:var(--muted)}
+.do-failed b{font-size:15px;font-weight:600;color:var(--text);line-height:1.45}
+.do-lock{position:absolute;left:50%;top:84px;transform:translateX(-50%);width:372px;background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:0 14px 40px #16334a55;padding:24px 22px 22px;display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center;z-index:3}
+.do-lock b{font-size:16px;font-weight:650;color:var(--text)}
+.do-mut{font-size:13px;line-height:1.5;color:var(--muted)}
+.do-wrong{font-size:13px;color:#a32a20}
+.do-lk{width:52px;height:52px;border-radius:50%;background:var(--selected);color:var(--green);display:grid;place-items:center;margin-bottom:4px}
+.do-row{display:flex;gap:8px;width:100%;margin-top:8px}
+.do-pw{flex:1;min-width:0;height:34px;display:flex;align-items:center;gap:7px;padding:0 8px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--muted)}
+.do-pw:focus-within{border-color:var(--green)}
+.mw-app .do-pw input,.mw-app .do-pw input:focus,.mw-app .do-pw input:focus-visible{flex:1;min-width:0;height:auto;border:0;outline:0;box-shadow:none;background:none;color:var(--text);font-size:13px;padding:0}
+.mw-app .do-clr{padding:0;width:22px;height:22px;display:grid;place-items:center;background:none;border:0;color:var(--muted)}
+.mw-app .do-lock .do-btn{height:34px}
+/* The words over the page, invisible and selectable: PDF.js's own text layer rules. */
+.do-words{position:absolute;inset:0}
+.do .textLayer{color-scheme:only light;position:absolute;text-align:initial;inset:0;overflow:clip;opacity:1;line-height:1;letter-spacing:normal;word-spacing:normal;text-size-adjust:none;forced-color-adjust:none;transform-origin:0 0;caret-color:CanvasText;z-index:0;--min-font-size:1;--text-scale-factor:calc(var(--total-scale-factor)*var(--min-font-size));--min-font-size-inv:calc(1/var(--min-font-size))}
+.do .textLayer :is(span,br){color:transparent;position:absolute;white-space:pre;cursor:text;transform-origin:0% 0%;user-select:text}
+.do .textLayer>:not(.markedContent),.do .textLayer .markedContent span:not(.markedContent){z-index:1;--font-height:0;font-size:calc(var(--text-scale-factor)*var(--font-height));--scale-x:1;--rotate:0deg;transform:rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv))}
+.do .textLayer .markedContent{display:contents}
+.do .textLayer span[role=img]{user-select:none;cursor:default}
+.do .textLayer ::selection{background:#177364 ;background:color-mix(in srgb,var(--green),transparent 60%);color:transparent}

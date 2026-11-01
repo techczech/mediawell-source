@@ -8,22 +8,23 @@
     "build": "tsc && vite build"
   },
   "dependencies": {
-    "react": "^19.2.0",
-    "react-dom": "^19.2.0",
-    "lucide-react": "^0.468.0",
-    "@radix-ui/react-dialog": "^1.1.0",
     "@app-patterns/commands": "file:../vendor/app-patterns/app-patterns-commands-0.4.2.tgz",
     "@app-patterns/settings": "file:../vendor/app-patterns/app-patterns-settings-0.4.1.tgz",
-    "@app-patterns/settings-react": "file:../vendor/app-patterns/app-patterns-settings-react-0.4.2.tgz"
+    "@app-patterns/settings-react": "file:../vendor/app-patterns/app-patterns-settings-react-0.4.2.tgz",
+    "@radix-ui/react-dialog": "^1.1.0",
+    "lucide-react": "^0.468.0",
+    "pdfjs-dist": "6.4.299",
+    "react": "^19.2.0",
+    "react-dom": "^19.2.0"
   },
   "devDependencies": {
-    "vite": "^7.1.0",
-    "typescript": "^5.9.0",
+    "@tailwindcss/vite": "^4.1.0",
     "@types/react": "^19.2.0",
     "@types/react-dom": "^19.2.0",
     "@vitejs/plugin-react": "^5.0.0",
     "tailwindcss": "^4.1.0",
-    "@tailwindcss/vite": "^4.1.0"
+    "typescript": "^5.9.0",
+    "vite": "^7.1.0"
   },
   "overrides": {
     "@app-patterns/commands": "file:../vendor/app-patterns/app-patterns-commands-0.4.2.tgz",

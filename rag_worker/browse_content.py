@@ -14,6 +14,9 @@ admits, whatever the requested offset. Two separate questions are answered:
    video); video requires a video stream. If no probe is available, such a file is refused
    with that reason rather than guessed from its name.
 
+3. A document is read only if it is a PDF: `%PDF-` near the start of the file (`PDF_HEADER_BYTES`,
+   as PDF readers accept). Nothing is parsed here; the reader treats the bytes as untrusted.
+
 The MIME type returned is the detected one. HTML, scripts, executables and every other
 content are refused because they are not on this list.
 
@@ -28,6 +31,7 @@ import struct
 from .source_handles import SourceRefused
 
 HEADER_BYTES = 4096
+PDF_HEADER_BYTES = 1024
 ID3_FOLLOW_BYTES = 16
 IMAGE_BRANDS = {b'heic', b'heix', b'hevc', b'hevx', b'heim', b'heis', b'mif1', b'msf1', b'avif', b'avis', b'jpgs'}
 QUICKTIME_ATOMS = {b'moov', b'mdat', b'wide', b'free', b'skip', b'pnot'}
@@ -181,6 +185,10 @@ def media_type(handle, kind, probe=None):
     """
     size = handle.size
     head = handle.read(0, HEADER_BYTES)
+    if kind == 'document':
+        if b'%PDF-' not in head[:PDF_HEADER_BYTES]:
+            raise SourceRefused('not-pdf')
+        return 'application/pdf'
     follow = None
     end = _id3_end(head)
     if end is not None:

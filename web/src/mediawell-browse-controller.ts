@@ -310,6 +310,8 @@ export function useBrowse(recordings: Recording[]) {
   const setMode = (mode: BrowseMode) => dispatch({ type: 'mode', mode, ...(mode !== 'gallery' && state.mode === 'gallery' ? { position: position() } : {}) });
   /** Where a search result or a transcript line asked the Recording screen to start: seconds, and a counter so asking again re-seeks. */
   const [moment, setMoment] = useState<{ id: string; at: number; token: number } | null>(null);
+  /** Where a search result asked the Document screen to open, with a counter so asking again turns to it again. */
+  const [leaf, setLeaf] = useState<{ id: string; page: number; token: number } | null>(null);
 
   return {
     task, registration, workspaces, state, dispatch, active, visible, order, selected, selection, view: viewState(active, visible.length), canOpen: !!bridge, opening, openError,
@@ -335,6 +337,12 @@ export function useBrowse(recordings: Recording[]) {
       dispatch({ type: 'open', id, mode: 'recording', position: state.mode === 'gallery' ? position() : undefined });
     },
     moment,
+    /** A PDF, optionally at a page: the Document screen, reading through the checked read-only path. */
+    openDocument: (id: string, page?: number) => {
+      setLeaf(page === undefined ? null : current => ({ id, page, token: (current?.token ?? 0) + 1 }));
+      dispatch({ type: 'open', id, mode: 'document', position: state.mode === 'gallery' ? position() : undefined });
+    },
+    leaf,
     mode: state.mode, setMode,
     text, linkable, linking, linkError, openLink: () => { if (linkable) { setLinkError(''); setLinking(true); } }, closeLink: () => setLinking(false), unlinkText,
     galleryAt, galleryPosition: state.galleryPosition, queryRevision: queryRevision(state),

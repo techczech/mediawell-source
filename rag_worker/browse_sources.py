@@ -3,11 +3,12 @@
 Inspection re-checks availability without reading content. A preview decodes one
 requested picture (orientation and transparency handled as for imported images), at
 most 1,024 pixels on its longest edge and 512 KiB, and may be kept in an app-owned cache
-keyed by the item's observed revision. Reads return at most 1 MiB of supported media;
+keyed by the item's observed revision. Reads return at most 1 MiB of supported media or PDF;
 text returns at most 512 KiB of strict UTF-8 as plain text. Nothing here accepts a path.
 Before every read, the opened source's content must be supported media of its listed
 kind (browse_content): its own header, and for containers that can hold sound or video the
-bounded descriptor probe's streams; the returned MIME type is the detected one. Previews are
+bounded descriptor probe's streams; the returned MIME type is the detected one. A PDF's bytes
+pass through unparsed: the document reader (shared/document-read.mjs) renders them. Previews are
 cached only in this engine's memory (browse_cache); nothing here writes, reads or removes
 cache files on disk.
 """
@@ -30,7 +31,7 @@ READ_MAX_BYTES = 1024 * 1024
 TEXT_MAX_BYTES = 512 * 1024
 DECODE_SLOTS = 4
 PROBE_SLOTS = 4
-READABLE = {'image', 'audio', 'video'}
+READABLE = {'image', 'audio', 'video', 'document'}
 UNSUPPORTED_KIND = (415, 'This file kind is not supported for this view.')
 
 
@@ -127,7 +128,7 @@ class BrowseSources:
             raise BrowseError(422, 'Ask for a byte range within the file.')
         if length > READ_MAX_BYTES:
             raise BrowseError(413, 'Ask for at most 1 MiB at a time.')
-        if item.kind not in READABLE:
+        if item.kind not in READABLE or (item.kind == 'document' and not item.name.lower().endswith('.pdf')):
             raise BrowseError(*UNSUPPORTED_KIND)
         with self.registry.open_source(location_id, item_id, revision) as handle:
             try:

@@ -56,7 +56,7 @@ IMAGE = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff'}
 AUDIO = {'.mp3', '.wav', '.m4a', '.flac', '.ogg', '.aac'}
 VIDEO = {'.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi'}
 TEXT = {'.txt', '.md', '.vtt', '.srt'}
-# Listed so a person can see them; no document reader exists yet.
+# Listed so a person can see them; of these only PDFs have a reader (browse_sources.read).
 DOCUMENT = {'.pdf', '.doc', '.docx', '.ppt', '.pptx', '.key', '.pages', '.odt', '.odp', '.rtf', '.epub'}
 
 
@@ -85,6 +85,7 @@ REFUSALS = {
     'too-large': (413, 'The source exceeds the size MultiWell reads for this view.'),
     'unsupported': (415, 'This file kind is not supported for this view.'),
     'not-media': (415, 'This file is not a supported picture, sound or video, so MultiWell does not read it.'),
+    'not-pdf': (415, 'This file is not a PDF, so MultiWell does not read it.'),
     'wrong-kind': (415, 'This file holds a different kind of media than its name says, so MultiWell does not read it.'),
     'unconfirmed': (415, 'MultiWell could not confirm whether this file holds sound or video, so it does not read it.'),
     'cancelled': (409, 'The operation was cancelled.'),

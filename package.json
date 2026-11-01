@@ -4,7 +4,7 @@
   "version": "0.4.0-alpha.4",
   "private": true,
   "description": "Local research across audio, video and images with a managed local runtime",
-  "author": "techczech Luke\u0161",
+  "author": "techczech",
   "main": "desktop/archive-main.cjs",
   "scripts": {
     "test": "node --test desktop/tests/*.test.cjs",
@@ -25,7 +25,8 @@
     "@app-patterns/commands": "file:./vendor/app-patterns/app-patterns-commands-0.4.2.tgz",
     "@app-patterns/settings": "file:./vendor/app-patterns/app-patterns-settings-0.4.1.tgz",
     "@app-patterns/settings-electron": "file:./vendor/app-patterns/app-patterns-settings-electron-0.4.3.tgz",
-    "@app-patterns/settings-react": "file:./vendor/app-patterns/app-patterns-settings-react-0.4.2.tgz"
+    "@app-patterns/settings-react": "file:./vendor/app-patterns/app-patterns-settings-react-0.4.2.tgz",
+    "pdfjs-dist": "6.4.299"
   },
   "bin": {
     "mediawell": "desktop/mediawell-cli.mjs"

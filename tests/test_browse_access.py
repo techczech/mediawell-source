@@ -657,6 +657,27 @@ class ReaderTests(BrowseFixture):
             self.assertEqual(self.refused(self.sources.read, *self.ref(name), 0, 10).status, 415)
         self.assertEqual(self.refused(self.sources.preview, *self.ref('clip.mp4')).status, 415)
 
+    def test_a_pdf_is_read_through_the_checked_reader_and_other_documents_are_not(self):
+        import base64
+        pdf = b'%PDF-1.7\n' + b'made up ' * 200
+        papers = self.root / 'papers'
+        papers.mkdir()
+        (papers / 'Essay.PDF').write_bytes(pdf)
+        (papers / 'old offset.pdf').write_bytes(b'junk before the header\n' + pdf)
+        (papers / 'page.pdf').write_bytes(b'<!doctype html><script>alert(1)</script>')
+        (papers / 'slides.pptx').write_bytes(pdf)
+        location = self.grant(papers)['locationId']
+        self.complete(location)
+        self.found = self.by_name(location)
+        chunk = self.sources.read(*self.ref('Essay.PDF'), 9, 16)
+        self.assertEqual((chunk['mime'], base64.b64decode(chunk['data'])), ('application/pdf', pdf[9:25]))
+        self.assertEqual(self.sources.read(*self.ref('old offset.pdf'), 0, 8)['mime'], 'application/pdf')
+        refused = self.refused(self.sources.read, *self.ref('page.pdf'), 0, 10)
+        self.assertEqual((refused.status, refused.detail), (415, 'This file is not a PDF, so MultiWell does not read it.'))
+        self.assertEqual(self.refused(self.sources.read, *self.ref('slides.pptx'), 0, 10).status, 415)
+        self.assertEqual(self.refused(self.sources.content, *self.ref('Essay.PDF'), 0, 10).status, 415)
+        self.assertEqual(self.refused(self.sources.text, *self.ref('Essay.PDF')).status, 415)
+
     def test_text_refuses_invalid_encoding_and_oversize(self):
         from rag_worker import browse_sources
         (self.root / 'bad.srt').write_bytes(b'1\n00:00:01,000 --> 00:00:02,000\n\xff\xfe\n')

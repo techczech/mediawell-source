@@ -50,8 +50,8 @@ async function inspect(bundle) {
   const files = listed.filter(p => { try { return !asar.statFile(archive, p).files; } catch { return false; } });
   const config = require(path.join(ROOT, 'desktop/archive-builder.cjs'));
   const explicit = config.files.filter(f => !f.includes('*'));
-  const missing = explicit.filter(f => !files.includes(f));
-  const extra = files.filter(f => !explicit.includes(f) && !/^node_modules\/@app-patterns\/(?:commands|settings|settings-electron|settings-react)\//.test(f));
+  const missing = [...explicit.filter(f => !files.includes(f)), ...require('./pdfjs-package-files.cjs').missingPdfjsFiles(ROOT, files)];
+  const extra = files.filter(f => !explicit.includes(f) && !/^node_modules\/(?:@app-patterns\/(?:commands|settings|settings-electron|settings-react)|pdfjs-dist)\//.test(f));
   check('asar-allowlist', !missing.length && !extra.length, { files: files.length, missing, extra });
   const asarDigests = {};
   for (const f of explicit) {
@@ -62,7 +62,7 @@ async function inspect(bundle) {
   const packaged = JSON.parse(asar.extractFile(archive, 'package.json'));
   check('asar-package-version', packaged.version === pkg.version && packaged.productName === 'MultiWell');
   // Framework files equal the verified installed release contents.
-  const framework = files.filter(f => f.startsWith('node_modules/@app-patterns/'));
+  const framework = files.filter(f => f.startsWith('node_modules/@app-patterns/') || f.startsWith('node_modules/pdfjs-dist/'));
   // electron-builder rewrites dependency package.json files; their identity must still match.
   let frameworkMismatch = 0, manifestsRewritten = 0;
   for (const f of framework) {

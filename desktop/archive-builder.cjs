@@ -11,9 +11,11 @@ module.exports = {
   directories: { output: 'desktop/release', buildResources: 'desktop/packaging' },
   artifactName: 'MediaWell-${version}-${arch}.${ext}',
   files: [
-    'package.json', 'shared/mediawell-shell.mjs', 'shared/mediawell-registration.mjs', 'shared/mediawell-tasks.mjs',
+    'package.json', 'shared/mediawell-shell.mjs', 'shared/mediawell-registration.mjs', 'shared/mediawell-tasks.mjs', 'shared/document-read.mjs',
     'node_modules/@app-patterns/{commands,settings,settings-electron,settings-react}/**/*',
-    'desktop/mediawell-cli.mjs', 'desktop/mediawell-credentials.mjs', 'desktop/mediawell-settings.mjs',
+    // The CLI's document verbs; the window's copy of PDF.js is inside web/dist. Its optional native canvas is not used.
+    'node_modules/pdfjs-dist/{package.json,LICENSE,legacy/build/pdf.mjs,legacy/build/pdf.worker.mjs,cmaps/*,wasm/*,iccs/*}', '!node_modules/@napi-rs/**',
+    'desktop/mediawell-cli.mjs', 'desktop/document-cli.mjs', 'desktop/mediawell-credentials.mjs', 'desktop/mediawell-settings.mjs',
     'desktop/mediawell-settings-broker.mjs', 'desktop/mediawell-shell.mjs',
     'desktop/mediawell-content.mjs', 'desktop/mediawell-content-cli.mjs', 'desktop/mediawell-research.cjs', 'desktop/mediawell-browse.mjs', 'desktop/mediawell-vaults.mjs', 'desktop/mediawell-workspaces.mjs',
     'desktop/mediawell-teaching.mjs', 'desktop/mediawell-teaching-files.mjs',

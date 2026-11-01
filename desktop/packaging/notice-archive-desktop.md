@@ -12,4 +12,6 @@ Bundled Python, uv and media-tool licences and the corresponding media-tool sour
 
 MediaWell does not bundle recordings, transcripts, user databases, model weights or developer environments. Its only bundled media are the five files of the synthetic CC0 teaching example. Exports are written only after an explicit destination choice.
 
+The PDF reader is PDF.js (pdfjs-dist), Copyright Mozilla and contributors, under the Apache License 2.0. The window's copy, with its licence and the licences of its image decoders, is in the engine's web/dist/pdfjs folder; the command line's copy is in node_modules/pdfjs-dist with its licence.
+
 The application icon is the locked MediaWell logo B, rendered from the project's own vector drawing.

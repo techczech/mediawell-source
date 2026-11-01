@@ -2,7 +2,7 @@ import { registrationReview, registrationOutcome } from '../../shared/mediawell-
 // Typed client for the engine's fixed /api/browse routes and the imported-library adapter.
 // Folder grants come only from the native dialog (window.archiveDesktop.browse); these calls
 // take issued references, never a path. The window's session supplies engine authentication.
-import type { BrowseAvailability, BrowseItemRef, BrowseLocationState, BrowsePage, BrowseText, LinkedText, TextLink, TextLinkState } from './mediawell-browse-types';
+import type { BrowseAvailability, BrowseItemRef, BrowseLocationState, BrowsePage, BrowseRead, BrowseText, LinkedText, TextLink, TextLinkState } from './mediawell-browse-types';
 import { CATALOGUE_KEY, type CollectionItem } from './mediawell-browse-state';
 import type { Recording } from './session-types';
 
@@ -47,6 +47,8 @@ export const browseApi = {
   resume: (location: string, signal?: AbortSignal) => call<BrowseLocationState>(`locations/${location}/resume`, true, signal),
   /** A text item's own content: strict UTF-8, at most 512 KiB, shown as plain text. */
   text: (ref: BrowseItemRef, signal?: AbortSignal) => call<BrowseText>(`${item(ref)}/text?revision=${ref.revision}`, false, signal),
+  /** One byte range of a source through the checked reader, at most 1 MiB. */
+  read: (ref: BrowseItemRef, offset: number, length: number, signal?: AbortSignal) => call<BrowseRead>(`${item(ref)}/read?revision=${ref.revision}&offset=${offset}&length=${length}`, false, signal),
   association: (ref: BrowseItemRef, signal?: AbortSignal) => call<TextLinkState>(`${item(ref)}/association?revision=${ref.revision}`, false, signal),
   linkedText: (ref: BrowseItemRef, signal?: AbortSignal) => call<LinkedText>(`${item(ref)}/associated-text?revision=${ref.revision}`, false, signal),
   /** Only after the person confirmed this exact pair; the engine refuses anything else. */

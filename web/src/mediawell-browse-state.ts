@@ -67,7 +67,7 @@ export type Collection = {
 };
 
 export type BrowseSort = 'folder' | 'name' | 'kind';
-export type BrowseMode = 'gallery' | 'picture-strip' | 'recording';
+export type BrowseMode = 'gallery' | 'picture-strip' | 'recording' | 'document';
 export type InspectorView = 'closed' | 'details' | 'text';
 /** What the Folder screen's filters pick: 'every' shows every row (the older pages); 'media' is the Folder screen's All, the three
  *  groups a person can open (pictures, recordings, documents), leaving text files and unsupported files out. */

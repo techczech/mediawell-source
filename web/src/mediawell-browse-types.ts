@@ -67,6 +67,8 @@ export type TextLink = {
 export type TextLinkState = { target: BrowseItemRef; association: TextLink | null };
 export type LinkedText = { association: TextLink; mime: 'text/plain'; text: string };
 export type BrowseText = BrowseItemRef & { mime: 'text/plain'; text: string };
+/** One checked byte range of a source, base64 encoded; at most 1 MiB. */
+export type BrowseRead = BrowseItemRef & { mime: string; offset: number; length: number; sizeBytes: number; eof: boolean; data: string };
 
 /** Size ceilings shared with the engine and the content socket. */
 export const BROWSE_LIMITS = { page: 250, read: 1024 * 1024, preview: 512 * 1024, text: 512 * 1024, response: 4 * 1024 * 1024 } as const;

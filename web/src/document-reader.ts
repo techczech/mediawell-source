@@ -1,0 +1,132 @@
+// The window's half of the document seam: PDF.js in its worker, drawing one source read through the checked reader.
+// shared/document-read.mjs owns the rules (what is opened, how, under which limits); this file adds what only a window
+// can do: a page on a canvas, its text layer and thumbnails. It holds no path and no URL of the source.
+import { DocumentRefused, openPdf, type OpenDocument } from '../../shared/document-read.mjs';
+import { browseApi } from './mediawell-browse-api';
+import type { BrowseItemRef } from './mediawell-browse-types';
+
+const CANVAS_PIXELS = 16_000_000;
+const CANVAS_EDGE = 8192;
+const THUMB_WIDTH = 176;
+const THUMBS_KEPT = 256;
+
+type Pdfjs = typeof import('pdfjs-dist');
+let library: Promise<Pdfjs> | null = null;
+/** Loaded on first use: the app's first screens do not carry PDF.js. Its worker and data files sit beside the build (vite.pdfjs.ts). */
+const pdfjs = () => library ??= import('pdfjs-dist').then(loaded => { loaded.GlobalWorkerOptions.workerSrc = new URL('pdfjs/pdf.worker.min.mjs', document.baseURI).href; return loaded; });
+
+const decoded = (data: string) => {
+  const raw = atob(data), bytes = new Uint8Array(raw.length);
+  for (let index = 0; index < raw.length; index++) bytes[index] = raw.charCodeAt(index);
+  return bytes;
+};
+
+/** The largest scale at or below `wanted` that keeps a page of this size inside the canvas limits. */
+export const boundedScale = (width: number, height: number, wanted: number) =>
+  Math.min(wanted, Math.sqrt(CANVAS_PIXELS / (width * height)), CANVAS_EDGE / Math.max(width, height));
+
+export type Reader = OpenDocument & {
+  /** Draws one page into `canvas` at `width` CSS pixels. `drawn.cancel()` stops it; a cancelled draw never settles as a failure. */
+  draw(number: number, canvas: HTMLCanvasElement, width: number): { done: Promise<boolean>; cancel: () => void };
+  /** Puts the page's selectable words, at `width` CSS pixels, into `slot`, whole and only if `signal` has not fired by then. */
+  textLayer(number: number, slot: HTMLElement, width: number, signal: AbortSignal): Promise<void>;
+  /** A small picture of a page. `wanted` is asked again at the page's turn, so pages scrolled past are skipped. */
+  thumbnail(number: number, wanted: () => boolean): Promise<string | null>;
+};
+
+/** `signal` stops the reading, while it opens too: its requests end and its worker goes. */
+export async function openReader(ref: BrowseItemRef, size: number, password: string | undefined, signal: AbortSignal): Promise<Reader> {
+  const library = await pdfjs();
+  const assets = new URL('pdfjs/', document.baseURI).href;
+  const controller = new AbortController();
+  signal.addEventListener('abort', () => controller.abort(), { once: true });
+  if (signal.aborted) controller.abort();
+  const read = async (offset: number, length: number) => decoded((await browseApi.read(ref, offset, length, controller.signal)).data);
+  const opened = await openPdf({ pdfjs: library, size, read, password, signal: controller.signal, options: {
+    standardFontDataUrl: `${assets}standard_fonts/`, cMapUrl: `${assets}cmaps/`, cMapPacked: true, iccUrl: `${assets}iccs/`, wasmUrl: `${assets}wasm/`,
+  } });
+  const pictures = new Map<number, string>();
+  let queue: Promise<unknown> = Promise.resolve();
+  let closed = false;
+
+  const draw: Reader['draw'] = (number, canvas, width) => {
+    let task: { cancel: () => void } | null = null, stopped = false;
+    const done = opened.withPage(number, async page => {
+      if (stopped) return false;
+      const base = page.getViewport({ scale: 1 });
+      const fit = width / base.width;
+      const viewport = page.getViewport({ scale: boundedScale(base.width, base.height, fit * Math.min(window.devicePixelRatio || 1, 2)) });
+      const paper = document.createElement('canvas');
+      paper.width = Math.floor(viewport.width); paper.height = Math.floor(viewport.height);
+      try {
+        const rendering = page.render({ canvas: paper, viewport });
+        task = rendering;
+        await opened.bounded(rendering.promise);
+        if (stopped) return false;
+        // Swapped in whole, so a page turn never shows a half-drawn sheet.
+        canvas.width = paper.width; canvas.height = paper.height;
+        canvas.getContext('2d')!.drawImage(paper, 0, 0);
+        canvas.style.width = `${Math.round(base.width * fit)}px`;
+        canvas.style.height = `${Math.round(base.height * fit)}px`;
+        return true;
+      } catch (error) {
+        if ((error as Error)?.name === 'RenderingCancelledException') return false;
+        throw error;
+      } finally { paper.width = paper.height = 0; }
+    });
+    return { done, cancel: () => { stopped = true; task?.cancel(); } };
+  };
+
+  const textLayer: Reader['textLayer'] = (number, slot, width, signal) => opened.withPage(number, async page => {
+    const scale = width / page.getViewport({ scale: 1 }).width;
+    const words = await opened.content(page);
+    if (signal.aborted) return;
+    // Built apart from the page, so work that has gone stale never touches what is on screen.
+    const layer = document.createElement('div');
+    layer.className = 'textLayer';
+    layer.style.setProperty('--scale-factor', String(scale));
+    layer.style.setProperty('--total-scale-factor', String(scale));
+    const building = new library.TextLayer({ textContentSource: words, container: layer, viewport: page.getViewport({ scale }) });
+    const cancel = () => building.cancel();
+    signal.addEventListener('abort', cancel, { once: true });
+    try { await opened.bounded(building.render()); }
+    catch (error) { if (signal.aborted) return; throw error; }
+    finally { signal.removeEventListener('abort', cancel); }
+    if (!signal.aborted) slot.replaceChildren(layer);
+  });
+
+  const makeThumbnail = (number: number) => opened.withPage(number, async page => {
+    const base = page.getViewport({ scale: 1 });
+    const viewport = page.getViewport({ scale: boundedScale(base.width, base.height, THUMB_WIDTH / base.width) });
+    const paper = document.createElement('canvas');
+    paper.width = Math.max(1, Math.floor(viewport.width)); paper.height = Math.max(1, Math.floor(viewport.height));
+    try {
+      await opened.bounded(page.render({ canvas: paper, viewport }).promise);
+      const blob = await new Promise<Blob | null>(resolve => paper.toBlob(resolve, 'image/jpeg', .8));
+      if (!blob || closed) return null;
+      const url = URL.createObjectURL(blob);
+      pictures.set(number, url);
+      if (pictures.size > THUMBS_KEPT) { const [oldest, stale] = pictures.entries().next().value!; pictures.delete(oldest); URL.revokeObjectURL(stale); }
+      return url;
+    } finally { paper.width = paper.height = 0; }
+  });
+  // One at a time, in the order asked: the open page's own drawing stays ahead of a long column of thumbnails.
+  const thumbnail: Reader['thumbnail'] = (number, wanted) => {
+    const held = pictures.get(number);
+    if (held) return Promise.resolve(held);
+    const turn = queue.then(() => closed || !wanted() ? null : pictures.get(number) ?? makeThumbnail(number));
+    queue = turn.catch(() => null);
+    return turn;
+  };
+
+  return { ...opened, draw, textLayer, thumbnail, close: async () => {
+    if (closed) return;
+    closed = true;
+    controller.abort();
+    await opened.close();
+    for (const url of pictures.values()) URL.revokeObjectURL(url);
+    pictures.clear();
+  } };
+}
+
+export { DocumentRefused };

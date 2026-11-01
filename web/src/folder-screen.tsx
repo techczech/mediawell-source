@@ -1,7 +1,7 @@
 // The Folder screen (contracts: folder): what is in the folder, as a large grid of real thumbnails, with
 // pictures, recordings and documents as filters and one line on what can be searched so far. The folder
 // browsing controller (mediawell-browse-controller) drives it unchanged; this file is its view. Opening a
-// picture hands the window to the Photo screen; the controller keeps the gallery position for the way back.
+// picture, recording or PDF hands the window to its screen; the controller keeps the gallery position for the way back.
 import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { ChevronDown, FileText, Film, Image as ImageIcon, Info, LoaderCircle, Settings2, Check, FolderOpen } from 'lucide-react';
 import type { BrowseController } from './mediawell-browse-controller';
@@ -11,6 +11,7 @@ import { SourceGrid, type CardClick } from './mediawell-source-grid';
 import { SourceInspector } from './mediawell-source-inspector';
 import { PhotoScreen } from './photo-screen';
 import { RecordingScreen } from './recording-screen';
+import { DocumentScreen, isReadableDocument } from './document-screen';
 import { playback } from './recording-player';
 import { LinkTextDialog } from './mediawell-link-text';
 import { RegistrationPanel } from './mediawell-registration';
@@ -105,6 +106,7 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
   const shown = folder ? visible : [];
   const picture = !!folder && browse.mode === 'picture-strip' && !!selected;
   const recording = !!folder && browse.mode === 'recording' && !!selected && isRecording(selected.kind);
+  const reading = !!folder && browse.mode === 'document' && !!selected && isReadableDocument(selected);
   const rootUnavailable = folder?.root === 'unavailable';
   const title = !folder ? 'MultiWell' : opened ? folder.title : 'Kept in MultiWell';
   const filtered = state.kind !== 'media' || !!state.query.trim();
@@ -115,19 +117,20 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
   const emptyView: ViewState = !opened ? 'no-folder' : browse.view === 'failed' || browse.view === 'disconnected' || browse.view === 'unavailable' ? browse.view : summary?.phase === 'looking' ? 'searching' : 'stopped';
   const nothingHere = folder && summary && !shown.length ? (summary.counts.media > 0 ? 'filtered' : summary.phase === 'empty' && opened ? 'empty' : 'other') : null;
 
-  // A plain click opens what has a screen (pictures, recordings) and otherwise selects with its details; Command and Shift select.
+  // A plain click opens what has a screen (pictures, recordings, PDFs) and otherwise selects with its details; Command and Shift select.
   const click = ({ id, toggle, extend }: CardClick) => {
     if (toggle) return browse.toggle(id);
     if (extend) return browse.extend(id);
     if (hasScreen(id)) return open(id);
     browse.select(id, true);
   };
-  const hasScreen = (id: string) => { const kind = shown.find(item => item.id === id)?.kind; return kind === 'image' || isRecording(kind); };
+  const hasScreen = (id: string) => { const item = shown.find(entry => entry.id === id); return item?.kind === 'image' || isRecording(item?.kind) || (!!item && isReadableDocument(item)); };
   const open = (id: string) => {
-    if (isRecording(shown.find(item => item.id === id)?.kind)) browse.openRecording(id); else browse.openPicture(id);
+    const kind = shown.find(item => item.id === id)?.kind;
+    if (isRecording(kind)) browse.openRecording(id); else if (kind === 'document') browse.openDocument(id); else browse.openPicture(id);
     browse.setInspector('closed');
   };
-  // Enter and double-click do what a plain click does: pictures and recordings have their screens, the other kinds only select until theirs exist.
+  // Enter and double-click do what a plain click does: pictures, recordings and PDFs have their screens, the other kinds only select until theirs exist.
   const openItem = (id: string) => hasScreen(id) ? open(id) : browse.select(id, true);
 
   const looking = folder?.discovery === 'running';
@@ -162,6 +165,8 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
 
   if (picture) return <PhotoScreen browse={browse} shell={shell} queue={queue} pictures={shown.filter(item => item.kind === 'image')} active={selected!} title={title} path={folder?.path ?? ''}
     rootUnavailable={rootUnavailable} notices={notices} status={status} />;
+
+  if (reading) return <DocumentScreen browse={browse} shell={shell} documents={shown.filter(item => item.kind === 'document')} active={selected!} title={title} notices={notices} status={status} />;
 
   return <AppWindow
     back={vault ? vault.back : onStart ? { label: 'Your vaults', onBack: onStart } : null}
