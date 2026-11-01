@@ -54,6 +54,8 @@ export type ArchiveDesktopBridge = {
   runtimeSetup?: import('../../desktop/mediawell-runtime-setup.mjs').RuntimeSetupBridge;
   /** Folder browsing (desktop/mediawell-browse.mjs); absent means unavailable. */
   browse?: import('./mediawell-browse-types').BrowseBridge;
+  /** Vaults and their remembered folder access (desktop/mediawell-vaults.mjs); absent means unavailable. */
+  vaults?: import('./vault-api').VaultBridge;
   shellState?(): Promise<SettingsState & { version: string; contentAccess?: { available: boolean; detail?: string } }>;
   openSettings?(section?: string): Promise<boolean>;
   rebindCommand?(id: string, chord: string): Promise<{ ok: boolean; error?: string }>;

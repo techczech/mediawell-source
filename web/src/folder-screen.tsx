@@ -17,6 +17,7 @@ import { RegistrationPanel } from './mediawell-registration';
 import { SelectedTaskPanel } from './mediawell-task-panel';
 import { Banner, Empty } from './mediawell-browser';
 import { AppWindow } from './app-window';
+import type { VaultFrame } from './vault-frame';
 import './folder-screen.css';
 
 export type FolderShell = {
@@ -65,7 +66,7 @@ const FILTERS: { id: Exclude<KindFilter, 'every'>; label: string; Icon?: typeof 
   { id: 'document', label: 'Documents', Icon: FileText },
 ];
 
-export function FolderScreen({ browse, shell, banners, aside, status, onOpenSource, onStart, earlier }: {
+export function FolderScreen({ browse, shell, banners, aside, status, onOpenSource, onStart, earlier, vault }: {
   browse: BrowseController;
   shell: FolderShell;
   /** Messages about the engine or library that sit above the grid. */
@@ -79,6 +80,8 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
   onStart?: () => void;
   /** The earlier pages, reachable from the folder menu while the new screens are built. */
   earlier?: EarlierLink[];
+  /** Inside a vault: what the vault replaces (its name and switcher, menu, Back) and adds (record bar, folder chips, notices). */
+  vault?: VaultFrame;
 }) {
   const queue = useMemo(() => new PreviewQueue(), []);
   useEffect(() => () => queue.dispose(), [queue]);
@@ -95,8 +98,9 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
 
   const { state, active, visible, selected, selection, workspaces } = browse;
   // With no folder opened, the media already added to the app (the imported library, and the teaching example) show as one more collection.
-  const folder = active;
-  const opened = active?.source === 'folder';
+  // A vault shows only its own folders, never the imported library that the controller falls back to.
+  const folder = vault && active?.key !== browse.group?.key ? null : active;
+  const opened = folder?.source === 'folder';
   const summary = folder ? folderSummary(folder) : null;
   const shown = folder ? visible : [];
   const picture = !!folder && browse.mode === 'picture-strip' && !!selected;
@@ -127,7 +131,7 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
   const openItem = (id: string) => hasScreen(id) ? open(id) : browse.select(id, true);
 
   const looking = folder?.discovery === 'running';
-  const tools = <>
+  const tools = vault ? vault.tools : <>
     <FolderMenu onSettings={shell.onSettings} earlier={earlier} />
     {opened && <>
     {looking && <button type="button" className="fo-btn" onClick={() => void browse.stop()}>Stop looking</button>}
@@ -141,7 +145,8 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
       {workspaces.busy && <div className="mw-banner"><span>Workspace operation in progress…</span><button type="button" onClick={workspaces.cancel}>Cancel</button></div>}
       {banners}
       {folder && <Banner collection={folder} browse={browse} compact />}
-      {browse.openError && <div className="mw-banner warning" role="alert"><span>{browse.openError}</span><button type="button" onClick={browse.dismissOpenError}>Dismiss</button></div>}
+      {vault?.notices}
+      {!vault && browse.openError && <div className="mw-banner warning" role="alert"><span>{browse.openError}</span><button type="button" onClick={browse.dismissOpenError}>Dismiss</button></div>}
       {browse.linkError && <div className="mw-banner warning" role="alert"><span>{browse.linkError}</span></div>}
       {state.notice && <div className="mw-banner" role="status"><span>{state.notice}</span><button type="button" onClick={() => browse.dispatch({ type: 'dismiss-notice' })}>Dismiss</button></div>}
   </>;
@@ -159,21 +164,23 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
     rootUnavailable={rootUnavailable} notices={notices} status={status} />;
 
   return <AppWindow
-    back={onStart ? { label: 'Your folders', onBack: onStart } : null}
-    location={<><h1 ref={shell.heading} tabIndex={-1} className="fo-name">{title}</h1>{folder && summary && (opened || summary.counts.media > 0) && <span className="fo-count">, {phrase}</span>}</>}
+    back={vault ? vault.back : onStart ? { label: 'Your vaults', onBack: onStart } : null}
+    location={vault ? vault.location : <><h1 ref={shell.heading} tabIndex={-1} className="fo-name">{title}</h1>{folder && summary && (opened || summary.counts.media > 0) && <span className="fo-count">, {phrase}</span>}</>}
     tools={tools}
-    find={{ value: state.query, onChange: browse.setQuery, label: 'Find in this folder', placeholder: 'Find in this folder', inputRef: shell.findInput, disabled: !folder || !folder.items.length }}
+    find={{ value: state.query, onChange: browse.setQuery, label: vault?.findLabel ?? 'Find in this folder', placeholder: vault?.findLabel ?? 'Find in this folder', inputRef: shell.findInput, disabled: !folder || !folder.items.length }}
     bindings={shell.bindings}
     onPalette={shell.onPalette}
     onCheat={shell.onCheat}
     onSettings={shell.onSettings}
     status={<>
+      {vault?.status}
       {opened && summary?.phase !== "empty" && <span className="fo-stat"><Info size={14} aria-hidden="true" /><span>Only file names can be searched so far.</span></span>}
       {folder?.key.startsWith('saved:') && <span className="fo-note">Saved references · cached previews</span>}
       {selection.length > 1 && <span className="fo-note">{count(selection.length)} selected{hiddenLabel}</span>}
       {status}
     </>}>
     <div className="fo">
+      {vault?.above}
       {folder && summary && (opened || summary.counts.media > 0) && <div className={`fo-bar${summary.phase === 'empty' ? ' fo-dim' : ''}`} role="group" aria-label="Show" data-part="filters">
         <div className="fo-seg">
           {FILTERS.map(({ id, label, Icon }) => {
@@ -193,9 +200,9 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
               position={{ restore: browse.galleryPosition, queryRevision: browse.queryRevision, report: (anchorId, offset) => { browse.galleryAt.current = { anchorId, offset }; } }} />
             : nothingHere === 'empty' ? <div className="fo-empty" role="status">
                 <span className="fo-big"><FolderOpen size={34} aria-hidden="true" /></span>
-                <b>No pictures, recordings or documents here.</b>
-                {summary!.skipped > 0 && <span className="fo-mut">{count(summary!.skipped)} other {summary!.skipped === 1 ? 'file was' : 'files were'} skipped.</span>}
-                {browse.canOpen && <button type="button" className="fo-primary" onClick={() => void browse.openFolder()} disabled={browse.opening}><FolderOpen size={15} aria-hidden="true" />Choose another folder</button>}
+                <b>{vault?.empty ?? 'No pictures, recordings or documents here.'}</b>
+                {summary && summary.skipped > 0 && <span className="fo-mut">{count(summary!.skipped)} other {summary!.skipped === 1 ? 'file was' : 'files were'} skipped.</span>}
+                {!vault && browse.canOpen && <button type="button" className="fo-primary" onClick={() => void browse.openFolder()} disabled={browse.opening}><FolderOpen size={15} aria-hidden="true" />Choose another folder</button>}
               </div>
             : nothingHere === 'filtered' ? <div className="fo-empty" role="status">
                 <b>Nothing here matches.</b>

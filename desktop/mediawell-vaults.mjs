@@ -378,6 +378,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
       return location;
     } catch (error) {
       if (!(response?.status >= 400 && response.status < 500)) await attempt(operationId, { operation: 'cancel', body: { operationId }, vault: id, folder: folder.id });
+      if (response?.status === 429 && error && typeof error === 'object') error.busy = true;
       throw error;
     }
   }
@@ -406,7 +407,9 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
       const location = await grantFolder(id, folder, check.device);
       held.set(folder.id, location.locationId);
       return { check, location };
-    } catch {
+    } catch (error) {
+      // The engine was busy (429): nothing is wrong with the folder, so the person is told to try again.
+      if (error?.busy === true) return { check: away('try-again'), location: null };
       // The engine's own identity check refused it: whatever is there now is not granted.
       const again = await inspect(folder);
       return { check: again.state === 'available' ? away('no-access') : again, location: null };

@@ -1,0 +1,121 @@
+/* Your vaults, New vault and the vault frame. Geometry follows the drawings in docs/design/2026-10-31-multiwell-vaults;
+   colours come from the theme variables. Selectors start with .mw-app to outrank its generic button rules. */
+.vs-name{font-size:15px;font-weight:650;letter-spacing:0;color:var(--text)}
+.vs-stage{flex:1;min-height:0;overflow:auto;display:flex;justify-content:center;background:var(--stage);padding:36px 24px}
+.vs-col{width:min(820px,100%);display:flex;flex-direction:column;gap:18px;align-self:flex-start}
+.vs-top{display:flex;gap:12px;align-items:center;justify-content:flex-end}
+.mw-app .vs-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:28px;padding:0 12px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font-size:13px;font-weight:500;white-space:nowrap}
+.mw-app .vs-btn:hover:not(:disabled){background:var(--selected)}
+.mw-app .vs-btn.pri{background:var(--green);border-color:var(--green);color:var(--surface);font-weight:600}
+.mw-app .vs-btn.pri:hover:not(:disabled){filter:brightness(.92);background:var(--green)}
+.mw-app .vs-btn.sm{height:24px;padding:0 9px;font-size:12.5px}
+.mw-app .vs-btn:disabled{opacity:.45}
+.vs-cards{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.mw-app .vs-card{position:relative;display:flex;align-items:center;gap:14px;padding:16px 18px;background:var(--surface);border:1px solid var(--line);border-radius:12px;box-shadow:0 1px 2px #16334a1a;text-align:left}
+.mw-app .vs-card:hover:not(:disabled){border-color:var(--green);background:var(--selected)}
+.vs-ico{width:40px;height:40px;border-radius:9px;background:var(--selected);color:var(--green);display:grid;place-items:center;flex:none}
+.vs-ico.warn{background:#fbe9c4;color:#8a5a0b}
+.vs-t{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px;padding-right:40px}
+.vs-t b{font-size:16px;font-weight:600;overflow:hidden;text-overflow:ellipsis}
+.vs-t .m{font-size:13px;color:var(--muted);line-height:1.45}
+.vs-t .m.warn{color:#7a4b04}
+.vs-used{position:absolute;right:16px;top:14px;font-size:12px;color:var(--muted)}
+.vs-go{position:absolute;right:14px;bottom:16px;color:var(--muted)}
+.vs-line{display:flex;align-items:center;justify-content:center;gap:8px;font-size:14px;color:var(--muted);margin:0}
+.vs-line svg{color:var(--green);flex:none}
+.vs-first{display:flex;flex-direction:column;align-items:center;gap:12px;text-align:center;background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:44px 40px 34px;margin-top:40px}
+.vs-first h2{font-size:21px;font-weight:650;margin:6px 0 0}
+.vs-first .vs-line{max-width:520px;line-height:1.5;font-size:14.5px}
+.vs-big{width:72px;height:72px;border-radius:50%;background:var(--selected);border:1px solid var(--line);display:grid;place-items:center;color:var(--green)}
+.mw-app .vs-lg .vs-btn{height:36px;padding:0 18px;font-size:14px;border-radius:7px}
+.mw-app .vs-link{align-self:center;display:inline-flex;align-items:center;gap:6px;color:var(--green);text-decoration:underline;text-underline-offset:2px;font-size:13.5px;background:transparent;border:0}
+.vs-earlier{display:flex;flex-wrap:wrap;justify-content:center;gap:4px 12px;font-size:12.5px;color:var(--muted);margin:0}
+.mw-app .vs-earlier button{color:var(--green);text-decoration:underline;text-underline-offset:2px;font-size:12.5px;background:transparent;border:0}
+.vs-stage .mw-banner{margin:0}
+.vs-sp{flex:1}
+.vs-note{display:flex;align-items:center;gap:9px;padding:9px 12px;border-radius:8px;border:1px solid #e6cf93;background:#fff6e1;color:#5e3f08;font-size:13px;line-height:1.45}
+.vs-note.bad{border-color:#eab4ad;background:#fdeeec;color:#6e231c}
+.mw-app .vs-icobtn{display:grid;place-items:center;width:24px;height:24px;padding:0;border:0;border-radius:6px;background:transparent;color:var(--muted)}
+.mw-app .vs-icobtn:hover{background:var(--selected)}
+/* New vault */
+.nv-stage{align-items:flex-start}
+.nv-card{width:min(700px,100%);background:var(--surface);border:1px solid var(--line);border-radius:12px;overflow:hidden;box-shadow:0 1px 2px #16334a1a;display:flex;flex-direction:column;gap:14px;padding-bottom:20px}
+.nv-h{margin:0;padding:14px 24px;border-bottom:1px solid var(--line);font-size:16px;font-weight:650}
+.nv-body{padding:8px 24px 0;display:flex;flex-direction:column;gap:20px}
+.nv-f{display:flex;flex-direction:column;gap:7px}
+.nv-l{font-size:12px;font-weight:700;letter-spacing:.05em;text-transform:uppercase;color:var(--muted)}
+.mw-app .nv-in{height:38px;border:1px solid var(--line);border-radius:7px;padding:0 12px;font-size:15px;background:var(--surface);color:var(--text);width:100%}
+.mw-app .nv-in.bad{border-color:#a8362b;background:#fdeeec}
+.nv-err{color:#a8362b;font-size:13px}
+.nv-folders{display:flex;flex-direction:column;gap:8px;align-items:flex-start}
+.nv-row{display:flex;align-items:center;gap:12px;width:100%;padding:8px 10px;border:1px solid var(--line);border-radius:9px;background:var(--soft)}
+.nv-row .vs-ico{width:34px;height:34px}
+.nv-row .vs-t{padding-right:0}
+.nv-row .vs-t b{font-size:14px}
+.nv-row .path,.nv-rec .path{font:12.5px ui-monospace,"SF Mono",Menlo,monospace}
+.nv-empty{width:100%;padding:18px;border:1px dashed var(--line);border-radius:9px;color:var(--muted);text-align:center;font-size:13.5px}
+.nv-rec{display:flex;align-items:center;gap:10px;padding:9px 12px;border:1px solid var(--line);border-radius:7px;background:var(--surface)}
+.nv-rec .path{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nv-rec.bad{border-color:#a8362b;background:#fdeeec}
+.nv-sub{display:block;margin-top:6px;color:var(--muted);font-size:12.5px}
+.nv-line{justify-content:flex-start;font-size:13.5px;padding:0 24px;margin-top:8px}
+.nv-body .nv-line{padding:0;margin-top:10px}
+.nv-body .vs-note{margin-top:8px}
+.nv-card>.vs-note{margin:0 24px}
+.nv-acts{display:flex;align-items:center;gap:12px;border-top:1px solid var(--line);padding:16px 24px 0;margin-top:2px}
+.nv-hint{font-size:13px;color:var(--muted)}
+/* The vault frame */
+.vf-h1{display:flex;align-items:center;overflow:visible}
+.aw-loc:has(.vf-switch){overflow:visible}
+.vf-switch{position:relative;display:inline-flex}
+.mw-app .vf-namebtn{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 6px;border:0;border-radius:6px;background:transparent;font:inherit;font-weight:650;color:var(--text)}
+.mw-app .vf-namebtn:hover,.mw-app .vf-namebtn[aria-expanded=true]{background:var(--selected)}
+.vf-dim{position:fixed;inset:46px 0 28px 0;background:#16334a40;z-index:5}
+.vf-pop{position:absolute;left:0;top:32px;width:400px;z-index:6;background:var(--surface);border:1px solid var(--line);border-radius:10px;box-shadow:0 14px 40px #16334a55;padding:6px;font-weight:400}
+.vf-cap{font-size:11.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted);padding:6px 10px 4px}
+.mw-app .vf-row{display:flex;align-items:center;gap:12px;width:100%;padding:8px 10px;border:0;border-radius:7px;background:transparent;text-align:left}
+.mw-app .vf-row:hover{background:var(--selected)}
+.mw-app .vf-row.cur{background:var(--selected)}
+.vf-row>svg{color:var(--green);flex:none}
+.vf-row.cur>svg{margin:0 6px}
+.vf-t{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
+.vf-t b{font-size:14px;font-weight:600}
+.vf-t span{font-size:12.5px;color:var(--muted)}
+.vf-t span.warn{color:#7a4b04}
+.vf-ico{width:30px;height:30px;border-radius:7px;background:var(--selected);color:var(--text);display:grid;place-items:center;flex:none}
+.vf-ico.warn{background:#fbe9c4;color:#8a5a0b}
+.vf-hr{height:1px;background:var(--line);margin:5px 0}
+.vf-none{margin:6px 10px;font-size:13px;color:var(--muted)}
+.vf-record{display:flex;align-items:center;gap:12px;padding:8px 14px;border-bottom:1px solid var(--line);background:var(--soft);flex-wrap:wrap;font-size:13px}
+.vf-record b{font-weight:600}
+.vf-record b.warn{color:#8a5a0b}
+.vf-path{color:var(--muted);font:12px ui-monospace,Menlo,monospace}
+.vf-sp{flex:1}
+.mw-app .vf-link{display:inline;padding:0;border:0;background:transparent;color:var(--green);text-decoration:underline;text-underline-offset:2px;font:inherit;font-weight:600}
+.vf-note{display:flex;align-items:center;gap:9px;padding:8px 14px;border:1px solid #e6cf93;background:#fff6e1;color:#5e3f08;font-size:13px;line-height:1.45}
+.vf-note svg{color:#8a5a0b;flex:none}
+.vf-note.banner,.fo .vf-note{margin:0;border-width:1px 0}
+.vf-chips{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:8px 14px;background:var(--soft);border-bottom:1px solid var(--line)}
+.mw-app .chip,.vf-chips .chip{display:inline-flex;align-items:center;gap:7px;height:28px;padding:0 12px;border-radius:999px;border:1px solid var(--line);background:var(--surface);font-size:13px;font-weight:500;white-space:nowrap}
+.chip small{font-size:12px;opacity:.75;font-variant-numeric:tabular-nums}
+.mw-app button.chip:hover:not([aria-pressed=true]){background:var(--selected)}
+.mw-app .chip[aria-pressed=true]{background:var(--green);border-color:var(--green);color:var(--surface);font-weight:600}
+.chip.warn{background:#fff6e1;border-color:#e6cf93;border-style:dashed;color:#7a4b04}
+.chip.warn small{opacity:1}
+.vf-modal{position:fixed;inset:0;background:#16334a55;z-index:20;display:grid;place-items:center}
+.vf-dialog{width:min(440px,92vw);background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:12px;box-shadow:0 14px 40px #16334a55;padding:20px 22px;display:flex;flex-direction:column;gap:12px}
+.vf-dialog h2{margin:0;font-size:16px;font-weight:650}
+.vf-dialog p{margin:0;font-size:14px;line-height:1.5}
+.vf-field{display:flex;flex-direction:column;gap:6px;font-size:12px;font-weight:700;color:var(--muted)}
+.mw-app .vf-field input{height:36px;border:1px solid var(--line);border-radius:7px;padding:0 10px;font-size:14px;font-weight:400;color:var(--text);background:var(--surface)}
+.mw-app .vf-field input.bad{border-color:#a8362b;background:#fdeeec}
+.vf-err{color:#a8362b !important}
+.vf-acts{display:flex;justify-content:flex-end;gap:10px}
+.mw-app .vf-acts button{height:30px;padding:0 14px;border-radius:6px;border:1px solid var(--line);background:var(--surface);font-size:13px;font-weight:500}
+.mw-app .vf-acts button.pri{background:var(--green);border-color:var(--green);color:var(--surface);font-weight:600}
+.mw-app .vf-acts button.danger{background:#a8362b;border-color:#a8362b;color:#fff;font-weight:600}
+.mw-app .vf-acts button:disabled{opacity:.45}
+:root[data-theme=dark] .vs-note,:root[data-theme=dark] .vf-note,:root[data-theme=dark] .chip.warn{background:#3a2b22;border-color:#7a5a3a;color:#f0c9ad}
+:root[data-theme=dark] .vs-note.bad,:root[data-theme=dark] .nv-rec.bad,:root[data-theme=dark] .nv-in.bad{background:#3a2222;color:#f2b8b0}
+:root[data-theme=dark] .vs-ico.warn,:root[data-theme=dark] .vf-ico.warn{background:#4a3a1c;color:#f0c98a}
+@media (max-width:760px){.vs-cards{grid-template-columns:1fr}}

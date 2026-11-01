@@ -1,0 +1,213 @@
+// What a vault adds to the folder screen: its name with the switcher, the folder menu, the folder chips,
+// the notices for a folder or record that is away, and the dialogs for Rename vault and Remove vault.
+// The grid, filters and the item screens are the folder screen's own; this file draws no item.
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
+import { Check, ChevronDown, Layers, HardDrive, Plus, TriangleAlert, X } from 'lucide-react';
+import type { BrowseController } from './mediawell-browse-controller';
+import { folderSummary, groupCollection } from './mediawell-browse-state';
+import type { VaultSession } from './vault-session';
+import { awayWords, foldersLine, plural, vaultAwayShort, type VaultFolder } from './vault-api';
+import './vault-screens.css';
+
+/** The parts of the folder screen that a vault replaces or adds. */
+export type VaultFrame = {
+  back: { label: string; onBack: () => void };
+  location: ReactNode;
+  tools: ReactNode;
+  findLabel: string;
+  /** Between the window bar and the filters: the record bar and the folder chips. */
+  above: ReactNode;
+  notices: ReactNode;
+  status: ReactNode;
+  /** The grid's empty states in a vault: nothing to offer except what the vault itself can do. */
+  empty: string;
+};
+
+/** Closes a popover on a click outside it or Escape. */
+function useDismiss(open: boolean, close: () => void) {
+  const wrap = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (event: MouseEvent) => { if (!wrap.current?.contains(event.target as Node)) close(); };
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') close(); };
+    document.addEventListener('mousedown', away);
+    document.addEventListener('keydown', escape);
+    return () => { document.removeEventListener('mousedown', away); document.removeEventListener('keydown', escape); };
+  }, [open, close]);
+  return wrap;
+}
+
+function Switcher({ name, session, onVaults, onNew, onSwitch }: { name: string; session: VaultSession; onVaults: () => void; onNew: () => void; onSwitch: (id: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const wrap = useDismiss(open, () => setOpen(false));
+  const toggle = () => { if (!open) void session.reload(); setOpen(value => !value); };
+  const others = (session.vaults ?? []).filter(vault => vault.vaultId !== session.current?.view.vaultId);
+  const choose = (action: () => void) => () => { setOpen(false); action(); };
+  return <span className="vf-switch" ref={wrap}>
+    <button type="button" className="vf-namebtn" aria-haspopup="menu" aria-expanded={open} onClick={toggle}>
+      <span>{name}</span><ChevronDown size={14} aria-hidden="true" />
+    </button>
+    {open && <>
+      <div className="vf-dim" aria-hidden="true" onMouseDown={() => setOpen(false)} />
+      <div className="vf-pop" role="menu" aria-label="Switch vault">
+        <div className="vf-cap">Switch vault</div>
+        <button type="button" role="menuitem" className="vf-row cur" onClick={() => setOpen(false)}>
+          <Check size={16} aria-hidden="true" />
+          <span className="vf-t"><b>{name}</b><span>{`${foldersLine(session.current!.view)}, current vault`}</span></span>
+        </button>
+        {others.map(vault => {
+          const away = vaultAwayShort(vault);
+          return <button key={vault.vaultId} type="button" role="menuitem" className="vf-row" onClick={choose(() => onSwitch(vault.vaultId))}>
+            <span className={`vf-ico${away ? ' warn' : ''}`}>{away ? <HardDrive size={15} aria-hidden="true" /> : <Layers size={15} aria-hidden="true" />}</span>
+            <span className="vf-t"><b>{vault.name}</b>{away ? <span className="warn">{away}</span> : <span>{foldersLine(vault)}</span>}</span>
+          </button>;
+        })}
+        {session.vaults && !others.length && <p className="vf-none">No other vaults yet.</p>}
+        <div className="vf-hr" />
+        <button type="button" role="menuitem" className="vf-row plain" onClick={choose(onVaults)}><span className="vf-t"><b>Your vaults</b></span></button>
+        <button type="button" role="menuitem" className="vf-row plain" onClick={choose(onNew)}><Plus size={15} aria-hidden="true" /><span className="vf-t"><b>New vault…</b></span></button>
+      </div>
+    </>}
+  </span>;
+}
+
+function VaultMenu({ session, onRename, onRemove }: { session: VaultSession; onRename: () => void; onRemove: () => void }) {
+  const [open, setOpen] = useState(false);
+  const wrap = useDismiss(open, () => setOpen(false));
+  const run = (action: () => void) => () => { setOpen(false); action(); };
+  return <span className="fo-menuwrap" ref={wrap}>
+    <button type="button" className="fo-menubtn" aria-label="Folder menu" aria-haspopup="menu" aria-expanded={open} onClick={() => setOpen(value => !value)}><ChevronDown size={15} aria-hidden="true" /></button>
+    {open && <div className="fo-pop" role="menu">
+      <button type="button" role="menuitem" disabled={!!session.opening} onClick={run(() => void session.addFolder())}><span>Add a folder…</span></button>
+      <button type="button" role="menuitem" onClick={run(onRename)}><span>Rename vault…</span></button>
+      <button type="button" role="menuitem" onClick={run(onRemove)}><span>Remove vault…</span></button>
+    </div>}
+  </span>;
+}
+
+function Dialog({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+  const box = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    box.current?.querySelector<HTMLElement>('input, button')?.focus();
+    const escape = (event: KeyboardEvent) => { if (event.key === 'Escape') onClose(); };
+    document.addEventListener('keydown', escape);
+    return () => document.removeEventListener('keydown', escape);
+  }, [onClose]);
+  return <div className="vf-modal" onMouseDown={event => { if (event.target === event.currentTarget) onClose(); }}>
+    <div className="vf-dialog" role="dialog" aria-modal="true" aria-labelledby="vf-dialog-title" ref={box}>
+      <h2 id="vf-dialog-title">{title}</h2>
+      {children}
+    </div>
+  </div>;
+}
+
+function RenameDialog({ session, onClose }: { session: VaultSession; onClose: () => void }) {
+  const current = session.current!.view.name;
+  const [name, setName] = useState(current);
+  const taken = (session.vaults ?? []).some(vault => vault.vaultId !== session.current!.view.vaultId && vault.name.toLowerCase() === name.trim().toLowerCase());
+  const ready = !!name.trim() && name.trim() !== current && !taken && !session.opening;
+  const save = async () => { if (ready && await session.rename(name.trim())) onClose(); };
+  return <Dialog title="Rename vault" onClose={onClose}>
+    <label className="vf-field"><span>Name</span><input type="text" value={name} maxLength={120} className={taken ? 'bad' : ''} onChange={event => setName(event.target.value)} onKeyDown={event => { if (event.key === 'Enter') void save(); }} /></label>
+    {taken && <p className="vf-err" role="alert">You already have a vault called {name.trim()}. Choose another name.</p>}
+    {session.error && <p className="vf-err" role="alert">{session.error}</p>}
+    <div className="vf-acts"><button type="button" onClick={onClose}>Cancel</button><button type="button" className="pri" disabled={!ready} onClick={() => void save()}>Rename</button></div>
+  </Dialog>;
+}
+
+function RemoveDialog({ session, onClose, onRemoved }: { session: VaultSession; onClose: () => void; onRemoved: () => void }) {
+  const go = async () => { if (await session.removeVault()) { onClose(); onRemoved(); } };
+  return <Dialog title={`Remove ${session.current!.view.name}?`} onClose={onClose}>
+    <p>Your files are not touched. Only this vault is forgotten: its folders and its record folder stay where they are.</p>
+    {session.error && <p className="vf-err" role="alert">{session.error}</p>}
+    <div className="vf-acts"><button type="button" onClick={onClose}>Cancel</button><button type="button" className="danger" disabled={!!session.opening} onClick={() => void go()}>Remove vault</button></div>
+  </Dialog>;
+}
+
+/** The dialogs of a vault, opened from its folder menu. */
+function Dialogs({ session, which, close, onRemoved }: { session: VaultSession; which: 'rename' | 'remove' | null; close: () => void; onRemoved: () => void }) {
+  if (!which || !session.current) return null;
+  return which === 'rename' ? <RenameDialog session={session} onClose={close} /> : <RemoveDialog session={session} onClose={close} onRemoved={onRemoved} />;
+}
+
+function FolderNote({ folder, session }: { folder: VaultFolder; session: VaultSession }) {
+  if (folder.state !== 'away') return null;
+  const busy = folder.reason === 'try-again';
+  return <div className="vf-note warn" role="status">
+    <TriangleAlert size={15} aria-hidden="true" />
+    <span>{awayWords(folder.name, folder)} Its items are not shown.{' '}
+      {busy ? <button type="button" className="vf-link" disabled={!!session.opening} onClick={() => void session.enter(session.current!.view.vaultId)}>Try again</button>
+        : <>{folder.reason === 'not-connected' ? 'Connect the disk, or ' : ''}<button type="button" className="vf-link" disabled={!!session.opening} onClick={() => void session.relocate(folder.folderId)}>{folder.reason === 'not-connected' ? 'choose where it moved…' : 'Choose where it moved…'}</button></>}
+    </span>
+  </div>;
+}
+
+function RecordBar({ session }: { session: VaultSession }) {
+  const { record } = session.current!.view;
+  const away = record.state === 'away';
+  return <>
+    <div className="vf-record" data-part="record">
+      <b className={away ? 'warn' : ''}>{away ? 'Record folder not connected' : 'Record folder'}</b>
+      <span className="vf-path">{away ? `${record.name}${record.disk ? `, on ${record.disk}` : ''}` : `${record.name}, ${record.displayPath}`}</span>
+      <span className="vf-sp" />
+      {away && <button type="button" className="vf-link" disabled={!!session.opening} onClick={() => void session.chooseRecord()}>Choose where it moved…</button>}
+    </div>
+    {away && record.state === 'away' && <div className="vf-note warn banner" role="status">
+      <TriangleAlert size={15} aria-hidden="true" />
+      <span>{record.reason === 'not-connected' ? `The record is on ${record.disk ?? 'a disk'}, which is not connected.` : awayWords('The record folder', record)} Items still open, but tags and transcripts cannot be read or saved until it is.</span>
+    </div>}
+  </>;
+}
+
+/** Everything the folder screen takes from a vault. A vault is the session's `current`; the group is its open folders. */
+export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, heading }: {
+  session: VaultSession; browse: BrowseController; onVaults: () => void; onNew: () => void; onSwitch: (id: string) => void;
+  heading: RefObject<HTMLHeadingElement | null>;
+}): VaultFrame {
+  const [which, setWhich] = useState<'rename' | 'remove' | null>(null);
+  const dialogs = { which, set: setWhich };
+  const open = session.current!;
+  const { group } = browse;
+  const away = open.view.folders.filter(folder => folder.state === 'away');
+  const counts = (key: string) => { const held = browse.state.collections[key]; return held ? folderSummary(held) : null; };
+  const whole = browse.active ? folderSummary(browse.active) : null;
+  const everything = group ? folderSummary(groupCollection({ ...group, focus: null }, browse.state.collections)) : null;
+  const focused = open.view.folders.find(folder => folder.state === 'available' && folder.location?.locationId === group?.focus);
+  const shown = whole && (whole.counts.media > 0 || whole.phase === 'done') ? plural(whole.counts.media, 'item') + (whole.phase === 'looking' ? ' so far' : '') + (away.length > 0 && !group?.focus ? ' shown' : '') : null;
+  return {
+    back: { label: 'Your vaults', onBack: onVaults },
+    location: <>
+      <h1 ref={heading} tabIndex={-1} className="fo-name vf-h1">
+        <Switcher name={open.view.name} session={session} onVaults={onVaults} onNew={onNew} onSwitch={onSwitch} />
+      </h1>
+      {(focused || shown) && <span className="fo-count">{focused ? `, ${focused.name}` : ''}{shown ? `, ${shown}` : ''}</span>}
+    </>,
+    tools: <VaultMenu session={session} onRename={() => dialogs.set('rename')} onRemove={() => dialogs.set('remove')} />,
+    findLabel: 'Find in this vault',
+    above: <>
+      <RecordBar session={session} />
+      {open.view.folders.length > 0 && <div className="vf-chips" role="group" aria-label="Folders" data-part="folders">
+        <button type="button" className="chip" aria-pressed={!group?.focus} onClick={() => browse.focusGroup(null)}>
+          <span>All</span>{everything && everything.phase !== 'looking' && (everything.counts.media > 0 || everything.phase === 'done') && <small>{everything.counts.media.toLocaleString('en-GB')}</small>}
+        </button>
+        {open.view.folders.map(folder => {
+          if (folder.state === 'away' || !folder.location) return <span key={folder.folderId} className="chip warn" title={awayWords(folder.name, folder.state === 'away' ? folder : { ...folder, reason: 'no-access' })}>
+            <HardDrive size={13} aria-hidden="true" /><span>{folder.name}</span><small>{folder.state === 'away' ? ({ 'not-connected': 'not connected', 'try-again': 'try again', moved: 'moved', replaced: 'changed', 'no-access': 'not available' } as const)[folder.reason] : 'not available'}</small>
+          </span>;
+          const key = folder.location.locationId, own = counts(key);
+          return <button key={folder.folderId} type="button" className="chip" aria-pressed={group?.focus === key} onClick={() => browse.focusGroup(key)}>
+            <span>{folder.name}</span>{own && own.phase !== 'looking' && <small>{own.counts.media.toLocaleString('en-GB')}</small>}
+          </button>;
+        })}
+      </div>}
+    </>,
+    notices: <>
+      {session.error && <div className="mw-banner warning" role="alert"><span>{session.error}</span><button type="button" onClick={session.clearError}>Dismiss</button></div>}
+      {session.notes.map(note => <div key={note.id} className="mw-banner" role="status"><span>{note.text}</span><button type="button" aria-label="Dismiss note" onClick={() => session.dismiss(note.id)}><X size={12} aria-hidden="true" /></button></div>)}
+      {away.map(folder => <FolderNote key={folder.folderId} folder={folder} session={session} />)}
+      <Dialogs session={session} which={dialogs.which} close={() => dialogs.set(null)} onRemoved={onVaults} />
+    </>,
+    status: open.searchable ? null : <span className="fo-note">This vault's search could not be opened. File names can still be searched.</span>,
+    empty: away.length === open.view.folders.length ? 'Every folder in this vault is away, so there is nothing to show yet.' : 'No pictures, recordings or documents here.',
+  };
+}

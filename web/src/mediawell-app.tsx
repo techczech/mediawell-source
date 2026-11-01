@@ -1,4 +1,4 @@
-import { useEffect,useRef,type ReactNode } from 'react';
+import { useEffect,useRef,useState,type ReactNode } from 'react';
 import { Film,FolderOpen,HelpCircle,Images,LayoutList,Library,ListChecks,MessageSquare,Plus,Radio,Search,Settings2,Wrench,X } from 'lucide-react';
 import { registry } from '../../shared/mediawell-shell.mjs';
 import { DesktopPanel } from './archive-desktop';
@@ -12,7 +12,12 @@ import { SetupPanel } from './mediawell-setup-panel';
 import { MediaBrowser } from './mediawell-browser';
 import { FolderScreen,type EarlierLink } from './folder-screen';
 import { desktopApi } from './archive-desktop-api';
-import { StartScreen,useRememberOpenedFolders } from './start-screen';
+import { useRememberOpenedFolders } from './start-screen';
+import { VaultsScreen } from './vaults-screen';
+import { NewVaultScreen } from './new-vault-screen';
+import { VaultScreen } from './vault-screen';
+import { useVaultSession } from './vault-session';
+import { UNCONFIRMED } from './vault-api';
 import './mediawell-views.css';
 import logo from './assets/mediawell-logo';
 function LibraryTable({ app }: {
@@ -302,6 +307,22 @@ export default function MediaWellApp() {
             command.run(); }); } }:command),...teaching.commands];
   const overlays=<Overlays app={app} commands={commands} />;
   useRememberOpenedFolders(app.browse);
+  const session=useVaultSession(app.browse);
+  const [creating,setCreating]=useState(false);
+  const atHome=app.view==='folder'&&app.atStart&&app.panel!=='get-started';
+  // Your vaults is read again each time it is shown, and New vault reads the names already used.
+  useEffect(() => { if(atHome||creating)
+    void session.reload(); },[atHome,creating]); // eslint-disable-line react-hooks/exhaustive-deps
+  const toVaults=() => { session.leave(); setCreating(false); app.setAtStart(true); };
+  /** Opening a vault leaves the example first, as opening a folder did. */
+  const openVault=(id: string) => { const gate=leaveExample();
+    const go=() => void session.enter(id).then(done => { if(done)
+        app.setAtStart(false); });
+    if(gate===true)
+      go();
+    else
+      void gate.then(done => { if(done)
+        go(); }); };
   // The example opens through the teaching verbs; Start is left once the example reports itself open.
   const exampleAsked=useRef(false);
   useEffect(() => { if(exampleAsked.current&&teaching.state.example==='open') {
@@ -325,20 +346,56 @@ export default function MediaWellApp() {
       {teaching.error}
     </p>}
   </>;
+  if(app.view==='folder'&&creating&&app.panel!=='get-started')
+    return <div className="mw-app mw-view-folder">
+      <NewVaultScreen
+        shell={shell}
+        existing={session.vaults??[]}
+        onBack={toVaults}
+        onCreated={vault => { setCreating(false);
+          void session.enter(vault.vaultId).then(done => { session.say(vault.durabilityUnconfirmed&&UNCONFIRMED);
+            app.setAtStart(!done); }); }} />
+      {overlays}
+    </div>;
   if(app.view==='folder'&&app.atStart&&app.panel!=='get-started')
     return <div className="mw-app mw-view-folder">
-      <StartScreen
-        browse={app.browse}
+      <VaultsScreen
+        session={session}
         shell={shell}
         banners={banners}
-        beforeOpen={leaveExample}
         earlier={earlierLinks(app,'start')}
+        onNew={() => { const gate=leaveExample();
+          if(gate===true)
+            setCreating(true);
+          else
+            void gate.then(done => { if(done)
+              setCreating(true); }); }}
+        onOpen={openVault}
         example={{ disabled: !teaching.available||teaching.pending,isOpen: exampleOpen,onRemove: removeExample,onOpen: () => {
           if(exampleOpen)
             return app.setAtStart(false);
           exampleAsked.current=true;
           void teaching.change({ action: 'open' });
         } }} />
+      {overlays}
+    </div>;
+  if(app.view==='folder'&&app.panel!=='get-started'&&session.current)
+    return <div className="mw-app mw-view-folder">
+      <VaultScreen
+        session={session}
+        browse={app.browse}
+        shell={{ ...shell,findInput: app.queryInput }}
+        onVaults={toVaults}
+        onNew={() => setCreating(true)}
+        onSwitch={id => void session.enter(id)}
+        onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }}
+        banners={banners}
+        aside={<SetupPanel
+          setup={app.setup}
+          desktopState={app.desktop.state}
+          openSettings={section => void app.desktop.bridge?.openSettings?.(section)}
+          openModels={() => app.desktop.execute('desktop-models')}
+          workBlock={setupWorkBlock(app)} />} />
       {overlays}
     </div>;
   if(app.view==='folder'&&app.panel!=='get-started')

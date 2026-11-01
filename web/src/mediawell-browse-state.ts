@@ -88,8 +88,12 @@ export function kindCounts(collection: Collection | null) {
  *  was scrolled past, and which filter/sort that described. Restored by id, never by index. */
 export type GalleryPosition = { anchorId: string | null; offset: number; queryRevision: string };
 
+/** A vault's folders shown as one collection: `keys` are the open folder collections; `focus` narrows it to one of them. */
+export type CollectionGroup = { key: string; title: string; keys: string[]; focus: string | null };
+
 export type BrowseState = Selection & {
   collections: Record<string, Collection>;
+  group: CollectionGroup | null;
   order: string[];
   activeKey: string | null;
   contextRevision: number;
@@ -104,13 +108,17 @@ export type BrowseState = Selection & {
   notice: string | null;
 };
 
-export const initialBrowseState: BrowseState = { collections: {}, order: [], activeKey: null, contextRevision: 0, query: '', sort: 'folder', kind: 'every', ...noSelection,
+export const initialBrowseState: BrowseState = { collections: {}, group: null, order: [], activeKey: null, contextRevision: 0, query: '', sort: 'folder', kind: 'every', ...noSelection,
   mode: 'gallery', inspector: 'details', galleryPosition: null, notice: null };
 
 export type BrowseAction =
   | { type: 'workspace-offline'; key: string; previews: Record<string, string | null> }
   | { type: 'workspace'; contextRevision?: number; collection: Collection; view: { query: string; selectedIds: string[]; activeId: string | null; anchorId: string | null; mode: BrowseMode; sort: BrowseSort; inspector: InspectorView; galleryPosition: GalleryPosition | null } }
   | { type: 'opened'; location: BrowseLocationState }
+  /** Shows the opened folders `keys` as one collection (a vault); `leave` removes them again. */
+  | { type: 'group'; key: string; title: string; keys: string[] }
+  | { type: 'focus'; key: string | null }
+  | { type: 'leave' }
   /** `keepFlags`: the page started before a newer state answer, so it adds rows but does not move discovery flags. */
   | { type: 'page'; page: BrowsePage; keepFlags?: boolean }
   | { type: 'root'; key: string; root: 'unknown' | 'available' | 'unavailable' }
@@ -154,6 +162,24 @@ const withState = (collection: Collection, location: BrowseLocationState): Colle
   foundBytes: location.foundBytes, skipped: location.skipped, limitReached: location.limitReached, disconnected: false, failure: null,
 });
 
+/** The group's open folders as one collection, or just the focused one. Rows keep each folder's order, one folder after another. */
+export function groupCollection(group: CollectionGroup, collections: Record<string, Collection>): Collection {
+  const held = (group.focus ? [group.focus] : group.keys).map(key => collections[key]).filter((entry): entry is Collection => !!entry);
+  const all = (test: (entry: Collection) => boolean) => held.every(test);
+  const any = (test: (entry: Collection) => boolean) => held.some(test);
+  return {
+    key: group.key, source: 'folder', title: group.title, path: '', locationId: null, engineEpoch: null, items: held.flatMap(entry => entry.items), cursor: null,
+    discovery: any(entry => entry.discovery === 'running') ? 'running' : any(entry => entry.discovery === 'stopping') ? 'stopping' : any(entry => entry.discovery === 'failed') ? 'failed'
+      : any(entry => entry.discovery === 'stopped') ? 'stopped' : 'complete',
+    inventoryComplete: all(entry => entry.inventoryComplete), retrieved: all(entry => entry.retrieved),
+    foundCount: held.reduce((sum, entry) => sum + entry.foundCount, 0), foundBytes: held.reduce((sum, entry) => sum + entry.foundBytes, 0),
+    listedBytes: held.reduce((sum, entry) => sum + entry.listedBytes, 0), skipped: held.reduce((sum, entry) => sum + entry.skipped, 0),
+    limitReached: any(entry => entry.limitReached), disconnected: held.length > 0 && all(entry => entry.disconnected),
+    root: !held.length ? 'available' : all(entry => entry.root === 'unavailable') ? 'unavailable' : any(entry => entry.root === 'available') ? 'available' : 'unknown',
+    failure: held.length > 0 && all(entry => !!entry.failure) ? held[0].failure : null,
+  };
+}
+
 /** Engine epoch change: the old cursor and rows belong to a previous engine. They are dropped
  *  rather than matched by position, and a selection is kept only if its id is issued again. */
 function resetEpoch(collection: Collection, epoch: string): Collection {
@@ -173,7 +199,7 @@ export function browseReducer(state: BrowseState, action: BrowseAction): BrowseS
   const next = reduceBrowse(state, action);
   // Intent and authority changes count even when React batches A -> B -> A.
   // Appending discovery pages and rendering the same view do not change intent.
-  const changesContext = ['opened', 'activate', 'close', 'failed', 'disconnected', 'select', 'toggle', 'extend', 'step', 'mode', 'open', 'inspector', 'query', 'sort', 'kind'].includes(action.type)
+  const changesContext = ['opened', 'group', 'focus', 'leave', 'activate', 'close', 'failed', 'disconnected', 'select', 'toggle', 'extend', 'step', 'mode', 'open', 'inspector', 'query', 'sort', 'kind'].includes(action.type)
     || (action.type === 'workspace' && action.contextRevision === undefined);
   return next !== state && changesContext ? { ...next, contextRevision: state.contextRevision + 1 } : next;
 }
@@ -192,6 +218,16 @@ function reduceBrowse(state: BrowseState, action: BrowseAction): BrowseState {
       const collection = existing ? withState(existing, action.location) : folderCollection(action.location);
       return clear({ ...state, collections: { ...state.collections, [key]: collection }, order: state.order.includes(key) ? state.order : [...state.order, key],
         activeKey: key, query: '', notice: null });
+    }
+    case 'group': return clear({ ...state, group: { key: action.key, title: action.title, keys: action.keys, focus: null }, activeKey: action.key, query: '', notice: null });
+    case 'focus': return state.group && state.group.focus !== action.key && (action.key === null || state.group.keys.includes(action.key))
+      ? clear({ ...state, group: { ...state.group, focus: action.key } }) : state;
+    case 'leave': {
+      if (!state.group) return state;
+      const gone = new Set(state.group.keys);
+      const collections = Object.fromEntries(Object.entries(state.collections).filter(([key]) => !gone.has(key)));
+      const order = state.order.filter(key => !gone.has(key));
+      return clear({ ...state, collections, order, group: null, activeKey: order[0] ?? null, query: '', notice: null });
     }
     case 'location': {
       const current = state.collections[action.location.locationId];

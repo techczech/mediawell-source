@@ -1,0 +1,425 @@
+// Deterministic synthetic renderer fixture for Your vaults, New vault, the vault screen and the switcher, with a fake
+// `archiveDesktop.vaults`. Never imported by the application entry. Open it with a hash:
+//   #check            runs every assertion below and writes PASS or the failures into #result
+//   #<scene>          drives the real app to one drawn state and stops, for a screenshot
+// Run: in web/, `npx vite build --config vite.fixture.config.ts` (writes /tmp/mwfixture), then
+//   chrome-headless-shell --no-sandbox --allow-file-access-from-files --virtual-time-budget=90000 --dump-dom \
+//     file:///tmp/mwfixture/src/vault-screens.test.html#check      (add --screenshot=<png> for a scene)
+// Scenes: first, normal, missing, newvault-empty, newvault-ready, newvault-changed, newvault-inside, newvault-taken,
+//         vault-all, vault-one, vault-missing, vault-recordaway, vault-busy, switcher, switcher-few, switcher-missing
+import { createRoot } from 'react-dom/client';
+import App from './session-app';
+import type { SettingsState } from '@app-patterns/settings';
+import type { VaultBridge, VaultView, VaultFolder, VaultOpened, Pick, AwayReason } from './vault-api';
+import { usedWords, vaultAwayLine, awayWords } from './vault-api';
+import { newVaultHint } from './new-vault-screen';
+import './session-styles.css';
+import './archive-desktop.css';
+
+const settings = { settings: {}, keys: {}, changes: [] } as unknown as SettingsState;
+const respond = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
+const art = (label: string, fill: string) => 'data:image/svg+xml,' + encodeURIComponent(`<svg xmlns="http://www.w3.org/2000/svg" width="480" height="320"><rect width="480" height="320" fill="${fill}"/><circle cx="240" cy="150" r="90" fill="#286758"/><text x="240" y="290" font-size="26" text-anchor="middle" fill="#2c3d3a">${label}</text></svg>`);
+const hex = (n: number, width = 32) => n.toString(16).padStart(width, '0');
+const ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
+
+// ---- The fake store ----
+type Spec = { id: number; name: string; used: number | null; folders: { name: string; path: string; disk: string | null; away?: AwayReason; items: number }[]; record: { name: string; path: string; disk: string | null; away?: AwayReason } };
+let specs: Spec[] = [];
+let nextId = 100;
+const reset = () => {
+  specs = [
+    { id: 1, name: 'Lecture archive', used: 0, folders: [{ name: 'Lectures 2024', path: '~/Documents/Teaching/Lectures 2024', disk: null, items: 14 }, { name: 'Lectures 2025', path: '~/Documents/Teaching/Lectures 2025', disk: null, items: 10 }, { name: 'Seminar recordings', path: '/Volumes/example/private-path Archive/Seminars', disk: 'Seagate Archive', items: 8 }], record: { name: 'Lecture archive record', path: '~/Documents/Teaching/Lecture archive record', disk: null } },
+    { id: 2, name: 'AI talks 2026', used: 1, folders: [{ name: 'Talks', path: '~/Talks', disk: null, items: 6 }, { name: 'Slides', path: '~/Slides', disk: null, items: 4 }], record: { name: 'AI talks 2026 record', path: '~/AI talks 2026 record', disk: null } },
+    { id: 3, name: 'Family photos', used: 14, folders: [{ name: 'Photos', path: '/Volumes/example/private-path Disk/Photos', disk: 'Photo Disk', items: 9 }], record: { name: 'Family photos record', path: '/Volumes/example/private-path Disk/Family photos record', disk: 'Photo Disk' } },
+  ];
+};
+const view = (spec: Spec): VaultView => ({
+  vaultId: hex(spec.id), name: spec.name, createdAt: ago(30), lastOpenedAt: spec.used === null ? null : ago(spec.used), localOnly: true,
+  folders: spec.folders.map((folder, index): VaultFolder => ({ folderId: hex(spec.id * 1000 + index), name: folder.name, displayPath: folder.path, disk: folder.disk, ...(folder.away ? { state: 'away', reason: folder.away } : { state: 'available' }) })),
+  record: { name: spec.record.name, displayPath: spec.record.path, disk: spec.record.disk, ...(spec.record.away ? { state: 'away' as const, reason: spec.record.away } : { state: 'available' as const }) },
+});
+const family = () => specs.find(spec => spec.id === 3)!;
+
+// ---- Fake engine: locations and items ----
+const locations = new Map<string, { name: string; path: string; items: number; serial: number }>();
+const KINDS = ['image', 'video', 'document', 'audio', 'image', 'image'] as const;
+const itemOf = (locationId: string, serial: number, n: number) => {
+  const kind = KINDS[n % KINDS.length];
+  return { locationId, itemId: hex(serial * 1000 + n), revision: hex(n + 1, 64), name: `${locations.get(locationId)!.name} ${kind === 'image' ? 'picture' : kind} ${n + 1}.${kind === 'image' ? 'jpg' : kind === 'video' ? 'mp4' : kind === 'audio' ? 'm4a' : 'pdf'}`, folder: '', kind,
+    availability: 'available', sizeBytes: 2000 + n, width: kind === 'image' ? 480 : null, height: kind === 'image' ? 320 : null, duration: kind === 'video' ? 3125 : kind === 'audio' ? 1700 : null, catalogueId: null, previewState: kind === 'image' ? 'not-prepared' : 'unsupported' };
+};
+const stateOf = (id: string) => { const l = locations.get(id)!; return { locationId: id, engineEpoch: 'epoch-1', name: l.name, displayPath: l.path, discovery: 'complete', inventoryComplete: true, foundCount: l.items, foundBytes: l.items * 2000, skipped: 0, limitReached: false }; };
+
+// ---- The fake vaults bridge, recording its calls ----
+const calls: string[] = [];
+const faults = { busyGrant: false, refuseCreate: '' as string, openFails: false, listFails: false, relocateTo: '' };
+let pickSeq = 0;
+const picks = new Map<string, Pick>();
+const issue = (name: string, path: string, disk: string | null): Pick => { const pick = hex(++pickSeq + 5000); const value = { pick, name, displayPath: path, disk }; picks.set(pick, value); return value; };
+let nextFolderChoice: Pick[] = [];
+let nextRecordChoice: Pick | null = null;
+const refuse = (text: string) => new Error(`Error invoking remote method 'mediawell:vault': BrowseRefused: ${text}`);
+
+const vaults: VaultBridge = {
+  list: async () => { calls.push('list'); if (faults.listFails) throw refuse('Your saved vaults could not be read. MultiWell has not changed them.'); return { vaults: [...specs].sort((a, b) => (a.used ?? 1e9) - (b.used ?? 1e9)).map(view) }; },
+  chooseFolders: async () => { calls.push('chooseFolders'); const found = nextFolderChoice; nextFolderChoice = []; return { chosen: found.length > 0, picks: found }; },
+  chooseRecordFolder: async () => { calls.push('chooseRecordFolder'); const found = nextRecordChoice; nextRecordChoice = null; return found ? { chosen: true as const, ...found } : { chosen: false as const }; },
+  suggestRecordFolder: async (name, tokens) => {
+    calls.push(`suggest:${name}:${tokens.length}`);
+    const first = picks.get(tokens[0])!;
+    const parent = first.displayPath.replace(/\/[^/]+$/, '');
+    return { suggestion: issue(`${name || 'Vault'} record`, `${parent}/${name || 'Vault'} record`, first.disk), existing: null };
+  },
+  create: async (name, tokens, record) => {
+    calls.push(`create:${name}:${tokens.length}:${picks.get(record)!.displayPath}`);
+    if (faults.refuseCreate) throw refuse(faults.refuseCreate);
+    const spec: Spec = { id: nextId++, name, used: null, folders: tokens.map(token => ({ ...picks.get(token)!, path: picks.get(token)!.displayPath, items: 5 })), record: { name: picks.get(record)!.name, path: picks.get(record)!.displayPath, disk: picks.get(record)!.disk } };
+    specs.push(spec);
+    return { ...view(spec), durabilityUnconfirmed: true as const };
+  },
+  rename: async (id, name) => { calls.push(`rename:${name}`); const spec = specs.find(s => hex(s.id) === id)!; spec.name = name; return { vaultId: id, name }; },
+  addFolders: async (id, tokens) => { calls.push(`addFolders:${tokens.length}`); const spec = specs.find(s => hex(s.id) === id)!; spec.folders.push(...tokens.map(token => ({ ...picks.get(token)!, path: picks.get(token)!.displayPath, items: 3 }))); return view(spec); },
+  relocateFolder: async (id, folder) => {
+    calls.push('relocateFolder');
+    const spec = specs.find(s => hex(s.id) === id)!;
+    const entry = spec.folders[Number(BigInt('0x' + folder) % 1000n)];
+    if (!faults.relocateTo) return { relocated: false as const };
+    Object.assign(entry, { away: undefined, path: faults.relocateTo, disk: null });
+    return { relocated: true as const, accessReleased: true, vault: view(spec) };
+  },
+  removeFolder: async () => ({ removed: true as const, accessReleased: true }),
+  remove: async id => { calls.push('remove'); specs = specs.filter(s => hex(s.id) !== id); return { removed: true as const, accessReleased: false }; },
+  setRecordFolder: async (id, pick) => { calls.push('setRecordFolder'); const spec = specs.find(s => hex(s.id) === id)!; const choice = picks.get(pick)!; spec.record = { name: choice.name, path: choice.displayPath, disk: choice.disk }; return view(spec); },
+  open: async id => {
+    calls.push(`open:${id.slice(-3)}`);
+    if (faults.openFails) throw refuse('Start MultiWell and prepare its engine before opening a vault.');
+    const spec = specs.find(s => hex(s.id) === id)!;
+    spec.used = 0;
+    const v = view(spec);
+    const folders = v.folders.map((folder, index) => {
+      if (folder.state === 'away') return { ...folder, location: null };
+      if (faults.busyGrant && index === 0) return { ...folder, state: 'away' as const, reason: 'try-again' as const, location: null };
+      const key = hex(spec.id * 10 + index + 500);
+      locations.set(key, { name: spec.folders[index].name, path: spec.folders[index].path, items: spec.folders[index].items, serial: spec.id * 10 + index });
+      return { ...folder, location: stateOf(key) };
+    });
+    return { opened: true, released: spec.id === 2 ? [hex(3)] : [], searchable: true, vault: { ...v, folders } } as VaultOpened;
+  },
+  close: async () => ({ closed: true as const, accessReleased: true }),
+};
+
+window.archiveDesktop = {
+  version: 'synthetic-renderer', shellState: async () => settings as SettingsState & { version: string },
+  onShellChanged: () => () => {}, onCommand: () => () => {}, commandContext: async () => {}, openSettings: async () => true,
+  rebindCommand: async () => ({ ok: true }), frameCommand: async () => {}, chooseSources: async () => [], saveExport: async () => ({ saved: true }), saveResearch: async () => ({ saved: true }),
+  browse: { openFolder: async () => ({ opened: false as const }), close: async (locationId: string) => ({ locationId, revoked: true }) },
+  vaults,
+};
+
+window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
+  const url = String(input);
+  let m = url.match(/^\/api\/browse\/locations\/([0-9a-f]{32})\/items/);
+  if (m) { const l = locations.get(m[1]); if (!l) return respond({ detail: 'Unknown folder.' }, 404); return respond({ locationId: m[1], engineEpoch: 'epoch-1', items: Array.from({ length: l.items }, (_, n) => itemOf(m![1], l.serial, n)), cursor: null, foundCount: l.items, discovery: 'complete', inventoryComplete: true }); }
+  m = url.match(/^\/api\/browse\/locations\/([0-9a-f]{32})\/availability/);
+  if (m) return respond({ locationId: m[1], engineEpoch: 'epoch-1', root: 'available' });
+  m = url.match(/^\/api\/browse\/locations\/([0-9a-f]{32})$/);
+  if (m) return locations.has(m[1]) ? respond(stateOf(m[1])) : respond({ detail: 'Unknown folder.' }, 404);
+  if (/^\/api\/browse\/items\/.+\/preview/.test(url)) return new Response(decodeURIComponent(art('preview', '#cfdfdf').replace('data:image/svg+xml,', '')), { headers: { 'Content-Type': 'image/svg+xml' } });
+  if (/^\/api\/browse\/workspaces/.test(url)) return respond({ workspaces: [], nextOffset: null });
+  const path = url.replace(/^\/api\//, '');
+  void options;
+  if (path === 'recordings') return respond([]);
+  if (path === 'status' || path.startsWith('status?')) return respond({ recordings: 0, indexed: 0, coverage: { total: 0, searchable: 0, omitted: 0, pending: 0, failed: 0, ineligible: 0, media_kind: null, mode: 'combined' }, errors: 0, duration: 0, indexed_duration: 0, passages: 0, visual_passages: 0, silent_recordings: 0, progress: { state: 'idle' } });
+  if (path === 'desktop/state') return respond({ version: 'synthetic-engine', models: [], settings: { inference_mode: 'local', remote_url: '', remote_consent: false, remote_token_set: false }, processing_ready: false, pending_recordings: 0, job: { state: 'idle', queued: 0, completed: 0 }, role_destinations: {}, history: [] });
+  if (path === 'research/results') return respond([]);
+  return respond({ detail: `Unimplemented synthetic fixture: ${path}` }, 404);
+}) as typeof fetch;
+
+// ---- Driving the real app ----
+const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+async function until<T>(test: () => T | null | undefined | false, what: string, ms = 4000): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) { const found = test(); if (found) return found; if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`); await delay(25); }
+}
+const q = (selector: string) => document.querySelector<HTMLElement>(selector);
+const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)];
+const text = (selector = '.mw-app') => q(selector)?.innerText ?? '';
+const byText = (selector: string, wanted: string, exact = true) => all(selector).find(el => exact ? el.textContent!.trim() === wanted : el.textContent!.includes(wanted));
+const click = async (selector: string, wanted: string, exact = true) => { (await until(() => byText(selector, wanted, exact), `${wanted} (${selector})`)).click(); await delay(30); };
+const typeInto = async (input: HTMLInputElement, value: string) => {
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+  input.dispatchEvent(new Event('input', { bubbles: true }));
+  await delay(30);
+};
+const home = async () => until(() => q('.vs-name')?.textContent === 'Your vaults', 'Your vaults');
+const intoVault = async (name: string) => { await home(); await until(() => byText('.vs-card b', name), `${name} card`); await click('.vs-card', name, false); await until(() => q('.vf-namebtn'), 'the vault screen'); await until(() => all('.mw-tile').length, 'items'); };
+const openSwitcher = async () => { await click('.vf-namebtn', text('.vf-namebtn').trim(), false); await until(() => q('.vf-pop'), 'the switcher'); };
+
+async function fillNewVault(kind: 'empty' | 'ready' | 'changed' | 'inside' | 'taken') {
+  await home(); await click('.vs-btn', 'New vault…'); await until(() => q('.nv-card'), 'New vault');
+  if (kind === 'empty') return;
+  nextFolderChoice = [issue('Interviews', '/Volumes/example/private-path Disk/Interviews', 'Archive Disk'), issue('Papers', '/Volumes/example/private-path Disk/Papers', 'Archive Disk')];
+  await click('.vs-btn', 'Add a folder…');
+  await typeInto(q('input[aria-label=Name]') as HTMLInputElement, kind === 'taken' ? 'AI talks 2026' : 'Carer study');
+  await until(() => q('.nv-rec .path')?.textContent?.includes('record'), 'the suggested record folder', 3000);
+  if (kind === 'changed') { nextRecordChoice = issue('Carer study record', '/Volumes/example/private-path Disk/Carer study record', 'Backup Disk'); await click('.vs-btn', 'Change…'); await until(() => q('.nv-rec .path')?.textContent?.includes('Backup Disk'), 'the chosen record folder'); }
+  if (kind === 'inside') { nextRecordChoice = issue('record', '/Volumes/example/private-path Disk/Interviews/record', 'Archive Disk'); await click('.vs-btn', 'Change…'); await until(() => q('.nv-rec.bad'), 'the refused record folder'); }
+}
+
+const scenes: Record<string, () => Promise<void>> = {
+  first: async () => { specs = []; await home(); await until(() => q('.vs-first'), 'the first-time card'); },
+  normal: async () => { await home(); await until(() => all('.vs-card').length === 3, 'three cards'); },
+  missing: async () => { family().folders[0].away = 'not-connected'; await refreshHome(); await until(() => all('.vs-card').length === 3, 'three cards'); },
+  'newvault-empty': () => fillNewVault('empty'), 'newvault-ready': () => fillNewVault('ready'), 'newvault-changed': () => fillNewVault('changed'),
+  'newvault-inside': () => fillNewVault('inside'), 'newvault-taken': () => fillNewVault('taken'),
+  'vault-all': () => intoVault('Lecture archive'),
+  'vault-one': async () => { await intoVault('Lecture archive'); await click('.vf-chips .chip', 'Lectures 2025', false); await delay(100); },
+  'vault-missing': async () => { specs[0].folders[2].away = 'not-connected'; await intoVault('Lecture archive'); },
+  'vault-recordaway': async () => { specs[0].record = { ...specs[0].record, path: '/Volumes/example/private-path Disk/Lecture archive record', disk: 'Archive Disk', away: 'not-connected' }; await intoVault('Lecture archive'); },
+  'vault-busy': async () => { faults.busyGrant = true; await intoVault('Lecture archive'); },
+  switcher: async () => { await intoVault('Lecture archive'); await openSwitcher(); },
+  'switcher-few': async () => { specs = [specs[0]]; await intoVault('Lecture archive'); await openSwitcher(); },
+  'switcher-missing': async () => { family().folders[0].away = 'not-connected'; await intoVault('Lecture archive'); await openSwitcher(); },
+};
+
+// ---- Assertions ----
+const failures: string[] = [];
+let passed = 0;
+const check = (ok: unknown, what: string) => { if (ok) passed++; else failures.push(what); };
+const same = (got: unknown, want: unknown, what: string) => check(JSON.stringify(got) === JSON.stringify(want), `${what}: got ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`);
+const toHome = async () => { if (q('.vf-modal')) document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); const back = q('.aw-back'); if (back && !q('.vs-name')) { back.click(); await delay(50); } };
+// The app reads the vault list each time Your vaults is shown, so a changed fake store is shown by leaving and returning.
+const refreshHome = async () => { if (!q('.vs-name')) return; byText('.vs-btn', 'New vault…')?.click(); await until(() => q('.nv-card'), 'New vault'); q('.aw-back')!.click(); await home(); await delay(80); };
+const section = async (name: string, run: () => Promise<void>) => { try { await toHome(); reset(); await refreshHome(); calls.length = 0; Object.assign(faults, { busyGrant: false, refuseCreate: '', openFails: false, listFails: false, relocateTo: '' }); await run(); } catch (error) { failures.push(`${name}: ${error instanceof Error ? error.message : error}`); } };
+
+async function checks() {
+  // pure words
+  check(usedWords(ago(0)) === 'Used today' && usedWords(ago(1)) === 'Used yesterday' && usedWords(ago(3)) === 'Used 3 days ago' && usedWords(ago(14)) === 'Used 2 weeks ago' && usedWords(null) === 'Not opened yet', 'usedWords');
+  same(newVaultHint({ name: '', folders: 0, taken: false, record: false, inside: false }).hint, 'Give it a name and add a folder.', 'empty hint');
+  same(newVaultHint({ name: 'x', folders: 0, taken: false, record: false, inside: false }).hint, 'Add a folder.', 'folder hint');
+  same(newVaultHint({ name: 'x', folders: 1, taken: false, record: true, inside: true }).problem, 'inside', 'inside outranks');
+  check(awayWords('Photos', { name: 'Photos', displayPath: '', disk: null, reason: 'try-again' }) === 'MultiWell was busy and could not open Photos. Try again.', 'try-again words');
+  check(!/not connected|unreadable/i.test(awayWords('Photos', { name: 'Photos', displayPath: '', disk: null, reason: 'try-again' })), 'try-again is not called unreadable or away');
+  const sample = view(specs[0]);
+  check(vaultAwayLine(sample) === null, 'a vault with nothing away has no away line');
+
+  await section('first launch', async () => {
+    specs = [];
+    await home();
+    await until(() => q('.vs-first'), 'first-time card');
+    check(text('.vs-first').includes('Make your first vault'), 'Make your first vault is shown');
+    check(text('.vs-first').includes('A vault is a project: some folders, plus what MultiWell finds in them. Your files stay where they are.'), 'one line says what a vault is');
+    check(!!byText('.vs-first button', 'New vault…'), 'New vault… is offered');
+    check(!q('.aw-find'), 'no search box on Your vaults');
+    check(!q('.vs-cards'), 'no cards when there are no vaults');
+  });
+
+  await section('returning person', async () => {
+    await home();
+    await until(() => all('.vs-card').length === 3, 'cards');
+    same(all('.vs-card b').map(b => b.textContent), ['Lecture archive', 'AI talks 2026', 'Family photos'], 'most recently used first');
+    check(text('.vs-cards').includes('3 folders') && text('.vs-cards').includes('Used today') && text('.vs-cards').includes('Used yesterday') && text('.vs-cards').includes('Used 2 weeks ago'), 'folders and use are on the cards');
+    check(!/searchable|items\b/.test(text('.vs-cards')), 'no invented item counts or searchable shares on cards');
+    await click('.vs-card', 'AI talks 2026', false);
+    await until(() => q('.vf-namebtn'), 'vault screen');
+    check(calls.filter(c => c.startsWith('open:')).length === 1 && !calls.includes('chooseFolders'), 'one click opens the vault and no folder is chosen again');
+    check(text('.vf-namebtn') === 'AI talks 2026', 'the vault name is in the window location');
+    await until(() => text().includes('let go of the folder access of Family photos'), 'the released note');
+  });
+
+  await section('disk away on the card and in the vault', async () => {
+    family().folders[0].away = 'not-connected';
+    await refreshHome();
+    await until(() => all('.vs-card').length === 3, 'cards');
+    const card = all('.vs-card').find(c => c.textContent!.includes('Family photos'))!;
+    check(card.textContent!.includes('Disk not connected: Photo Disk. Connect it or choose where it moved.'), 'the card names the disk');
+    check(!(card as HTMLButtonElement).disabled, 'the card still opens');
+    card.click();
+    await until(() => q('.vf-namebtn'), 'vault');
+    await until(() => text('.vf-note').includes('Photos is on Photo Disk, which is not connected.'), 'the folder note');
+    check(text('.vf-note').includes('Its items are not shown.'), 'the note says what is left out');
+    check(!!byText('.vf-note button', 'choose where it moved…'), 'the way to put it right is offered');
+    check(!!q('.chip.warn') && text('.chip.warn').includes('not connected'), 'the chip says not connected');
+    check(!q('.fo-primary'), 'no stray Choose another folder button inside a vault');
+  });
+
+  await section('busy engine is try again, not unreadable', async () => {
+    faults.busyGrant = true;
+    await intoVault('Lecture archive');
+    check(text('.vf-note').includes('MultiWell was busy and could not open Lectures 2024. Try again.'), 'says try again');
+    faults.busyGrant = false;
+    await click('.vf-note button', 'Try again');
+    await until(() => !q('.vf-note.warn') || !text('.vf-note').includes('busy'), 'opened again');
+  });
+
+  await section('vault home: chips, counts, record', async () => {
+    await intoVault('Lecture archive');
+    await until(() => all('.vf-chips .chip').length === 4, 'four chips');
+    check(text('.vf-chips').includes('All'), 'All chip');
+    check(text('.aw-loc').startsWith('Lecture archive') && /, 32 items/.test(text('.aw-loc')), 'location is the vault name and its real item count');
+    check(text('.vf-record').includes('Record folder') && text('.vf-record').includes('~/Documents/Teaching/Lecture archive record'), 'the record folder is named with its place');
+    check(!text('.vf-record').includes('up to date'), 'no claim the record is up to date without data');
+    check(!byText('button', 'Browse by tag') && !byText('button', 'Works') && !byText('button', 'Models'), 'no tag, works or models controls without data');
+    check(q('.aw-find input')?.getAttribute('aria-label') === 'Find in this vault', 'one search box: Find in this vault');
+    const before = all('.mw-tile').length;
+    await click('.vf-chips .chip', 'Lectures 2025', false);
+    await delay(100);
+    check(all('.mw-tile').length < before && text('.aw-loc').includes('Lectures 2025'), 'a folder chip narrows the grid and the location');
+    await click('.vf-chips .chip', 'All', false);
+    check(all('.mw-tile').length === before, 'All shows the whole vault again');
+  });
+
+  await section('record disk away', async () => {
+    specs[0].record = { ...specs[0].record, path: '/Volumes/example/private-path Disk/rec', disk: 'Archive Disk', away: 'not-connected' };
+    await intoVault('Lecture archive');
+    check(text('.vf-record').includes('Record folder not connected') && text('.vf-record').includes('on Archive Disk'), 'the bar names the disk');
+    check(text('.vf-note.banner').includes('Items still open, but tags and transcripts cannot be read or saved until it is.'), 'the note says what still works');
+    nextRecordChoice = issue('rec', '/Volumes/example/private-path', 'Backup');
+    await click('.vf-record button', 'Choose where it moved…');
+    await until(() => calls.includes('setRecordFolder'), 'record chosen');
+    await until(() => text('.vf-record').includes('/Volumes/example/private-path'), 'record now available');
+  });
+
+  await section('switcher', async () => {
+    await intoVault('Lecture archive');
+    await openSwitcher();
+    check(text('.vf-cap').toLowerCase() === 'switch vault', 'headed Switch vault');
+    check(text('.vf-row.cur').includes('Lecture archive') && text('.vf-row.cur').includes('current vault'), 'the current vault is ticked and named');
+    same(all('.vf-row:not(.cur):not(.plain) b').map(b => b.textContent), ['AI talks 2026', 'Family photos'], 'the other vaults');
+    check(!!byText('.vf-row.plain', 'Your vaults') && !!byText('.vf-row.plain', 'New vault…'), 'Your vaults and New vault… are in the list');
+    await click('.vf-row', 'AI talks 2026', false);
+    await until(() => text('.vf-namebtn') === 'AI talks 2026', 'switched');
+    check(!q('.vf-pop'), 'the list closes after choosing');
+    await openSwitcher();
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await until(() => !q('.vf-pop'), 'Escape closes the list');
+  });
+
+  await section('switcher with few vaults and an away disk', async () => {
+    specs = [specs[0]];
+    await intoVault('Lecture archive');
+    await openSwitcher();
+    check(text('.vf-pop').includes('No other vaults yet.'), 'says there are no other vaults');
+    reset();
+    family().folders[0].away = 'not-connected';
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    await delay(50);
+    await openSwitcher();
+    await until(() => text('.vf-pop').includes('Disk not connected: Photo Disk'), 'away disk marked in the list');
+    check(!byText('.vf-row', 'Family photos', false)!.hasAttribute('disabled'), 'an away vault can still be chosen');
+  });
+
+  await section('new vault', async () => {
+    await fillNewVault('empty');
+    check(text('.nv-folders').includes('No folders yet. Add one or more.'), 'empty folder list says so');
+    check(text('.nv-card').includes('Add a folder first. The record folder is suggested from it.'), 'empty record says add a folder first');
+    check(text('.nv-acts').includes('Give it a name and add a folder.'), 'the hint says what is missing');
+    check((byText('.nv-acts button', 'Create vault') as HTMLButtonElement).disabled, 'Create vault is unavailable');
+    check(text('.nv-card').includes('Your files stay where they are. Nothing is copied, changed or uploaded. You can add more folders later.'), 'the promise is on the screen');
+    nextFolderChoice = [issue('Interviews', '/Volumes/example/private-path Disk/Interviews', 'Archive Disk'), issue('Papers', '/Volumes/example/private-path Disk/Papers', 'Archive Disk')];
+    await click('.vs-btn', 'Add a folder…');
+    await typeInto(q('input[aria-label=Name]') as HTMLInputElement, 'Carer study');
+    await until(() => q('.nv-rec .path')?.textContent === '/Volumes/example/private-path Disk/Carer study record', 'suggested record folder');
+    check(text('.nv-card').includes('Suggested: on the same disk as your first folder, outside it.'), 'says it is suggested');
+    check(text('.nv-card').includes('The record is where MultiWell keeps what it and you know about each item'), 'first-time words about the record');
+    check(!(byText('.nv-acts button', 'Create vault') as HTMLButtonElement).disabled, 'Create vault is available when ready');
+    // removing the first folder re-suggests from the next
+    (q('[aria-label="Remove Interviews from the list"]') as HTMLElement).click();
+    await delay(600);
+    check(calls.some(c => c === 'suggest:Carer study:1'), 'the suggestion follows the folders');
+    // changed record folder: another disk warns
+    nextRecordChoice = issue('Carer study record', '/Volumes/example/private-path Disk/Carer study record', 'Backup Disk');
+    await click('.vs-btn', 'Change…');
+    await until(() => text('.nv-card').includes('Chosen by you.'), 'chosen');
+    check(text('.vs-note.warn').includes('This is not the disk your folders are on. If it is not connected, the record is not available.'), 'other-disk warning');
+    check(!(byText('.nv-acts button', 'Create vault') as HTMLButtonElement).disabled, 'still creatable on another disk');
+    // inside a folder
+    nextRecordChoice = issue('record', '/Volumes/example/private-path Disk/Papers/record', 'Archive Disk');
+    await click('.vs-btn', 'Change…');
+    await until(() => q('.nv-rec.bad'), 'inside marked');
+    check(text('.vs-note.bad').includes('The record folder cannot be inside one of your folders. Choose another place.'), 'inside message');
+    check((byText('.nv-acts button', 'Create vault') as HTMLButtonElement).disabled, 'Create vault unavailable when inside');
+    nextRecordChoice = issue('Carer study record', '/Volumes/example/private-path Disk/Carer study record', 'Archive Disk');
+    await click('.vs-btn', 'Change…');
+    await until(() => !q('.nv-rec.bad'), 'inside cleared');
+    // create
+    (byText('.nv-acts button', 'Create vault') as HTMLButtonElement).click();
+    await until(() => q('.vf-namebtn'), 'the vault opens');
+    check(calls.some(c => c === 'create:Carer study:1:/Volumes/example/private-path Disk/Carer study record'), 'create sent the folders and the record');
+    check(text().includes('could not confirm that it reached the disk'), 'unconfirmed durability is said in words');
+    check(text('.vf-namebtn') === 'Carer study', 'the new vault is open');
+  });
+
+  await section('new vault, name taken and refusals', async () => {
+    await fillNewVault('taken');
+    check(text('.nv-err').includes('You already have a vault called AI talks 2026. Choose another name.'), 'taken name is named');
+    check((byText('.nv-acts button', 'Create vault') as HTMLButtonElement).disabled, 'Create vault unavailable when taken');
+    await typeInto(q('input[aria-label=Name]') as HTMLInputElement, 'Fresh');
+    faults.refuseCreate = 'The record folder cannot be inside one of your folders. Choose another place.';
+    await until(() => !(byText('.nv-acts button', 'Create vault') as HTMLButtonElement).disabled, 'create enabled');
+    (byText('.nv-acts button', 'Create vault') as HTMLButtonElement).click();
+    await until(() => text('.nv-card').includes('cannot be inside one of your folders'), 'the refusal text shows');
+    check(!!q('.nv-card'), 'stays on New vault after a refusal');
+    await click('.nv-acts button', 'Cancel');
+    await home();
+  });
+
+  await section('menu: add, rename, remove', async () => {
+    await intoVault('AI talks 2026');
+    (q('[aria-label="Folder menu"]') as HTMLElement).click();
+    await until(() => q('.fo-pop'), 'menu');
+    same(all('.fo-pop [role=menuitem]').map(e => e.textContent), ['Add a folder…', 'Rename vault…', 'Remove vault…'], 'the folder menu holds exactly the contract items');
+    nextFolderChoice = [issue('More', '~/More', null)];
+    await click('.fo-pop [role=menuitem]', 'Add a folder…');
+    await until(() => calls.includes('addFolders:1'), 'added');
+    await until(() => q('.vf-chips') && all('.vf-chips .chip').length === 4, 'the new folder is a chip');
+    (q('[aria-label="Folder menu"]') as HTMLElement).click();
+    await click('.fo-pop [role=menuitem]', 'Rename vault…');
+    const input = await until(() => q('.vf-dialog input') as HTMLInputElement, 'rename dialog');
+    await typeInto(input, 'Family photos');
+    check(text('.vf-dialog').includes('You already have a vault called Family photos. Choose another name.'), 'rename refuses a taken name');
+    await typeInto(input, 'AI talks');
+    await click('.vf-dialog button', 'Rename');
+    await until(() => text('.vf-namebtn') === 'AI talks', 'renamed');
+    (q('[aria-label="Folder menu"]') as HTMLElement).click();
+    await click('.fo-pop [role=menuitem]', 'Remove vault…');
+    check(text('.vf-dialog').includes('Your files are not touched. Only this vault is forgotten'), 'Remove vault says the files are not touched first');
+    check(!calls.includes('remove'), 'nothing removed before it is confirmed');
+    await click('.vf-dialog button', 'Remove vault');
+    await home();
+    await until(() => all('.vs-card').length === 2, 'two cards left');
+    check(text().includes('could not confirm that it let go of the folder access'), 'accessReleased false is said in words');
+  });
+
+  await section('refusals while opening', async () => {
+    faults.openFails = true;
+    await home();
+    await until(() => all('.vs-card').length === 3, 'cards');
+    await click('.vs-card', 'Lecture archive', false);
+    await until(() => text().includes('Start MultiWell and prepare its engine before opening a vault.'), 'refusal text');
+    check(!q('.vf-namebtn'), 'stays on Your vaults');
+    faults.listFails = true;
+    await click('.mw-banner button', 'Dismiss').catch(() => {});
+  });
+
+  await section('back to Your vaults', async () => {
+    await intoVault('Lecture archive');
+    check(text('.aw-back') === 'Your vaults', 'Back says Your vaults');
+    q('.aw-back')!.click();
+    await home();
+    check(!q('.vf-namebtn'), 'left the vault');
+  });
+}
+
+const route = location.hash.slice(1);
+createRoot(document.getElementById('root')!).render(<App />);
+reset();
+(async () => {
+  const result = document.getElementById('result')!;
+  result.dataset.state = 'running';
+  try {
+    if (route === 'check') { await checks(); result.textContent = failures.length ? `FAIL ${failures.length} (passed ${passed})\n${failures.join('\n')}` : `PASS ${passed}`; }
+    else if (scenes[route]) { await scenes[route](); result.textContent = `SCENE ${route}`; }
+  } catch (error) { result.textContent = `ERROR ${error instanceof Error ? error.message : error}\n${failures.join('\n')}`; }
+  result.dataset.state = 'done';
+})();

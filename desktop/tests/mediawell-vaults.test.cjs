@@ -249,6 +249,15 @@ test('the engine refusing its own identity check leaves the folder away, not gra
   assert.deepEqual([vault.folders[0].state, vault.folders[0].reason, vault.folders[0].location], ['away', 'no-access', null]);
 });
 
+test('a busy engine (429) leaves the folder away as try-again, not as unreadable', async t => {
+  const { authority, folder, newVault, runtime } = await fixture(t);
+  const created = await newVault('Mine', [await folder('One')]);
+  runtime.grantFault = () => Response.json({ detail: 'Too many requests.' }, { status: 429 });
+  const { vault } = await authority.open(created.vaultId);
+  assert.deepEqual([vault.folders[0].state, vault.folders[0].reason, vault.folders[0].location], ['away', 'try-again', null]);
+  assert.deepEqual(runtime.cancelled, []);
+});
+
 test('a stale device number is refreshed on the same volume and refused on any other', async t => {
   const { authority, make, folder, newVault, runtime, stored, storeFile } = await fixture(t);
   const one = await folder('One');

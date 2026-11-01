@@ -10,10 +10,10 @@ import { useWorkspaces } from './mediawell-workspaces';
 // order the replies arrive in, and aborts the older requests. Grants opened by this window are
 // owned by it: they are closed when the window's page goes away.
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react';
-import { browseReducer, hiddenSelected, initialBrowseState, queryRevision, selectedItem, selectedItems, selectionOutsideFilter, viewState, visibleItems, CATALOGUE_KEY,
-  type BrowseAction, type BrowseMode, type BrowseSort, type GalleryPosition, type InspectorView, type KindFilter } from './mediawell-browse-state';
+import { browseReducer, groupCollection, hiddenSelected, initialBrowseState, queryRevision, selectedItem, selectedItems, selectionOutsideFilter, viewState, visibleItems, CATALOGUE_KEY,
+  type BrowseAction, type BrowseMode, type BrowseState, type BrowseSort, type GalleryPosition, type InspectorView, type KindFilter } from './mediawell-browse-state';
 import { browseApi, catalogueItems, isCancelled, isDisconnected, BrowseRequestError } from './mediawell-browse-api';
-import type { BrowsePage } from './mediawell-browse-types';
+import type { BrowseLocationState, BrowsePage } from './mediawell-browse-types';
 import { refOf, useSourceText } from './mediawell-browse-text';
 import type { Recording } from './session-types';
 
@@ -175,6 +175,19 @@ export function useBrowse(recordings: Recording[]) {
     }
   }, [bridge, opening, pump]);
 
+  /** A vault's folders, already granted by the vault authority, shown as one collection named `title`. The vault
+   *  authority owns these grants (it closes them with the vault), so they are not added to `owned`. */
+  const openGroup = useCallback((key: string, title: string, locations: BrowseLocationState[]) => {
+    for (const location of locations) { dispatch({ type: 'opened', location }); void pump(location.locationId); }
+    dispatch({ type: 'group', key, title, keys: locations.map(location => location.locationId) });
+  }, [pump]);
+  /** Leaves the vault: its folders go from the window; the vault authority still holds their access. */
+  const leaveGroup = useCallback(() => {
+    const keys = stateRef.current.group?.keys ?? [];
+    for (const key of keys) { runs.current.delete(key); abortAll(key); authorities.current.delete(key); }
+    dispatch({ type: 'leave' });
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
   const control = useCallback(async (verb: 'stop' | 'resume') => {
     const key = stateRef.current.activeKey;
     const collection = key ? stateRef.current.collections[key] : null;
@@ -194,7 +207,7 @@ export function useBrowse(recordings: Recording[]) {
 
   const retry = useCallback(() => {
     const key = stateRef.current.activeKey;
-    if (key && key !== CATALOGUE_KEY) void pump(key);
+    if (key && stateRef.current.collections[key] && key !== CATALOGUE_KEY) void pump(key);
   }, [pump]);
 
   const closeFolder = useCallback(async (key: string) => {
@@ -254,17 +267,24 @@ export function useBrowse(recordings: Recording[]) {
     await Promise.all([located, rooted]);
   }, [pump]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const activeFolder = state.activeKey && state.activeKey !== CATALOGUE_KEY && !state.activeKey.startsWith('saved:') ? state.activeKey : null;
+  const inGroup = !!state.group && state.activeKey === state.group.key;
+  /** The folders whose access is rechecked: the open one, or every folder of the open vault. */
+  const watched = (key: string | null, group: BrowseState['group']): string[] => group && key === group.key ? group.keys
+    : key && key !== CATALOGUE_KEY && !key.startsWith('saved:') ? [key] : [];
+  const watchedKeys = watched(state.activeKey, state.group).join(' ');
   useEffect(() => {
-    if (!activeFolder) return;
-    void check(activeFolder);
-    const timer = setInterval(() => void check(activeFolder), STATE_CHECK_MS);
+    const keys = watchedKeys ? watchedKeys.split(' ') : [];
+    if (!keys.length) return;
+    const all = () => keys.forEach(key => void check(key));
+    all();
+    const timer = setInterval(all, STATE_CHECK_MS);
     return () => clearInterval(timer);
-  }, [activeFolder, check]);
+  }, [watchedKeys, check]);
 
-  const recheck = useCallback(() => { const key = stateRef.current.activeKey; if (key && key !== CATALOGUE_KEY && !key.startsWith('saved:')) void check(key); }, [check]);
+  const recheck = useCallback(() => { const { activeKey, group } = stateRef.current; watched(activeKey, group).forEach(key => void check(key)); }, [check]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const active = state.activeKey ? state.collections[state.activeKey] ?? null : null;
+  const active = useMemo(() => inGroup ? groupCollection(state.group!, state.collections) : state.activeKey ? state.collections[state.activeKey] ?? null : null,
+    [inGroup, state.group, state.collections, state.activeKey]);
   const visible = useMemo(() => visibleItems(active, state.query, state.sort, state.kind), [active, state.query, state.sort, state.kind]);
   /** The one visible ordering, as ids: the gallery, the strip, ranges and Previous/Next all use it. */
   const order = useMemo(() => visible.map(item => item.id), [visible]);
@@ -301,6 +321,7 @@ export function useBrowse(recordings: Recording[]) {
     inspector: state.inspector,
     setInspector: (inspector: InspectorView) => dispatch({ type: 'inspector', inspector }),
     toggleInspector: () => dispatch({ type: 'inspector', inspector: state.inspector === 'closed' || !selection.length ? 'details' : 'closed' }),
+    openGroup, leaveGroup, group: state.group, focusGroup: (key: string | null) => dispatch({ type: 'focus', key }),
     openFolder, closeFolder, stop: () => control('stop'), resume: () => control('resume'), retry, recheck, move,
     select: (id: string | null, reveal = false) => dispatch({ type: 'select', id, reveal }),
     toggle: (id: string) => dispatch({ type: 'toggle', id }),

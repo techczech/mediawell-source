@@ -393,13 +393,13 @@ app.whenReady().then(async () => {
       return { title, filters, total: total === undefined ? null : num(total), looking: /still looking/.test(title), found: !!document.querySelector('.fo-found'), stop: [...document.querySelectorAll('.aw-bar button')].some(b => b.textContent === 'Stop looking'), tiles: document.querySelectorAll('.mw-tile').length }; })()`);
     const sum = r => r.filters.filter(f => f.count !== null).reduce((n, f) => n + f.count, 0);
     // The open folder menu and the Start screen's "Earlier pages (temporary)" line are outside this rule for the preview: they name the old pages on purpose.
-    const visibleText = () => js(`(() => { const root = document.querySelector('.mw-app'); const hidden = [...root.querySelectorAll('.fo-pop, .st-earlier')]; const before = hidden.map(e => e.style.display); hidden.forEach(e => { e.style.display = 'none'; }); const text = root.innerText; hidden.forEach((e, i) => { e.style.display = before[i]; }); return text; })()`);
+    const visibleText = () => js(`(() => { const root = document.querySelector('.mw-app'); const hidden = [...root.querySelectorAll('.fo-pop, .vs-earlier')]; const before = hidden.map(e => e.style.display); hidden.forEach(e => { e.style.display = 'none'; }); const text = root.innerText; hidden.forEach((e, i) => { e.style.display = before[i]; }); return text; })()`);
     // Nothing opened yet: the media already added show as one collection, and no old page is named.
     await folderWindow('mixed-slow');
     await waitFor(() => read().then(r => r.total === 3), 'kept media');
     const opening = await visibleText();
     assert.doesNotMatch(opening, /\b(Browse|Library|Research Desk|Media)\b/, 'no old page name on the opening window: ' + opening.slice(0, 300));
-    assert.equal(await q('.aw-back'), 'Your folders', 'Back on the Folder root leads to Start');
+    assert.equal(await q('.aw-back'), 'Your vaults', 'Back on the Folder root leads to Start');
     assert.equal(await js(`!!document.querySelector('.aw-find input[aria-label="Find in this folder"]') && !!document.querySelector('[aria-label="Command palette"]') && !!document.querySelector('[aria-label="Settings"]') && !!document.querySelector('.aw-cheat')`), true, 'Find, palette hint, Settings gear and shortcuts hint');
     assert.equal(await js(`document.querySelector('.aw-cheat').textContent.includes('Keyboard shortcuts')`), true);
     // Still looking: counts so far agree with each other at every poll, recordings show their length, only file names can be searched.
@@ -560,7 +560,7 @@ app.whenReady().then(async () => {
     await click('.st-open');
     await waitFor(() => js(`!!document.querySelector(".fo") && !document.querySelector(".st-open")`), 'Folder screen');
     await waitFor(() => sim.remembered === 1, 'folder remembered by the existing verb', 5000);
-    assert.equal(await q('.aw-back'), 'Your folders');
+    assert.equal(await q('.aw-back'), 'Your vaults');
     await delay(500);
     assert.equal(sim.remembered, 1, 'remembered once');
     await click('.aw-back');
