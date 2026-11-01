@@ -51,7 +51,7 @@ async function inspect(bundle) {
   const config = require(path.join(ROOT, 'desktop/archive-builder.cjs'));
   const explicit = config.files.filter(f => !f.includes('*'));
   const missing = [...explicit.filter(f => !files.includes(f)), ...require('./pdfjs-package-files.cjs').missingPdfjsFiles(ROOT, files)];
-  const extra = files.filter(f => !explicit.includes(f) && !/^node_modules\/(?:@app-patterns\/(?:commands|settings|settings-electron|settings-react)|pdfjs-dist)\//.test(f));
+  const extra = files.filter(f => !explicit.includes(f) && !/^node_modules\/(?:@app-patterns\/(?:commands|settings|settings-electron|settings-react)|pdfjs-dist|sanitize-html|htmlparser2|domelementtype|domhandler|domutils|dom-serializer|entities|escape-string-regexp|is-plain-object|launder|dayjs|parse-srcset|postcss|nanoid|picocolors|source-map-js)\//.test(f));
   check('asar-allowlist', !missing.length && !extra.length, { files: files.length, missing, extra });
   const asarDigests = {};
   for (const f of explicit) {
