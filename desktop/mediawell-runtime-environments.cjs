@@ -15,6 +15,14 @@
 // Every kind runs with PYTHONPYCACHEPREFIX=/dev/null (launchSpec): Python then never
 // reads a __pycache__ folder beside a source, so executed bytes are the verified files.
 // Any unrecorded file, a bytecode cache included, makes an environment unusable.
+// One exception, for a staged environment at startup selection: when the only problems are
+// unrecorded caches (`*.pyc`/`*.pyo` regular files directly inside a `__pycache__` folder,
+// written by a Python run started without -B), those exact files are removed through the
+// bundled interpreter (descriptors, no links followed) and the whole tree is verified again
+// by SHA-256; it stays usable only then ('repaired' receipt). A cache that is a link or not
+// a regular file, or any other extra, missing or changed file, keeps the 'bytecode' verdict
+// and nothing is removed. A staged environment that an earlier start set aside for exactly
+// that reason is restored the same way when its identity still matches ('restored').
 //
 // A staged environment is reused only while its receipt's artifact identity equals the
 // current catalogue's closure for its groups (same Python, target and engine contract):
@@ -42,7 +50,7 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { createHash } = require('node:crypto');
 const { identity: canonicalIdentity, buildMediaWellRuntimeCatalog } = require('./mediawell-runtime-planner.cjs');
-const { writeOwnedFile, NO_BYTECODE } = require('./mediawell-runtime-owned-files.cjs');
+const { writeOwnedFile, runOwned, NO_BYTECODE } = require('./mediawell-runtime-owned-files.cjs');
 const { validNativeRecord, matchesNative, readRegular, nativeReadLimit } = require('./mediawell-native-identity.cjs');
 
 const ENGINE_CONTRACT = 'archive-search/1';
@@ -58,6 +66,8 @@ const isBytes = n => Number.isSafeInteger(n) && n >= 0;
 const safeRelative = rel => typeof rel === 'string' && rel.length > 0 && rel.length <= 4096 && !rel.startsWith('/') && !rel.includes('\\') && !rel.includes('\0') && rel.split('/').every(part => part && part !== '.' && part !== '..');
 // Executed-byte names: never read from a cache (prefix) and never accepted unrecorded.
 const BYTECODE = rel => rel.endsWith('.pyc') || rel.split('/').includes('__pycache__');
+// A removable cache: a .pyc/.pyo file directly inside a __pycache__ folder.
+const CACHE = rel => { const parts = rel.split('/'); return parts.length >= 2 && parts.at(-2) === '__pycache__' && /\.py[co]$/.test(parts.at(-1)); };
 // NO_BYTECODE (defined with the owned-file helper, re-exported here): engine processes
 // look for bytecode caches only under a prefix where none can exist.
 const CATALOGUE = 'engine/runtime-catalogue-mediawell.json';
@@ -167,6 +177,75 @@ async function nativeIntact(filename, expected) {
   return matchesNative(bytes, expected.native);
 }
 
+// Unrecorded caches of a tree as [rel, device, inode], or null when any unrecorded cache
+// name is a link or not a regular file (then nothing may be removed).
+async function unrecordedCaches(root, files) {
+  const found = [];
+  const walk = async rel => {
+    for (const entry of await fs.readdir(path.join(root, rel), { withFileTypes: true })) {
+      const child = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) { await walk(child); continue; }
+      if (Object.hasOwn(files, child) || !CACHE(child)) continue;
+      if (!entry.isFile()) throw new Error('not regular');
+      const stat = await fs.lstat(path.join(root, child), { bigint: true });
+      if (!stat.isFile()) throw new Error('not regular');
+      found.push([child, String(stat.dev), String(stat.ino)]);
+    }
+  };
+  try { await walk(''); return found; } catch { return null; }
+}
+
+// Removes listed caches inside <base>/<parts...>/environment: each folder is opened without
+// following a link (the chain down to the stage must be private folders of this user), and a
+// file is unlinked only while it is still the regular file [device, inode] that was listed
+// and sits directly in a __pycache__ folder. Emptied __pycache__ folders are removed.
+const REPAIR = String.raw`
+import json, os, stat, sys
+req = json.loads(sys.stdin.read())
+F = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0)
+def done(v):
+    sys.stdout.write(json.dumps(v) + '\n'); sys.exit(0)
+def mine(fd, private):
+    st = os.fstat(fd)
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == req['uid'] and (not private or not (st.st_mode & 0o022))
+try:
+    fd = os.open(req['base'], F)
+    if not mine(fd, True): done({'ok': False, 'removed': 0})
+    for i, part in enumerate(req['parts']):
+        nfd = os.open(part, F, dir_fd=fd); os.close(fd); fd = nfd
+        if not mine(fd, i < len(req['parts']) - 1): done({'ok': False, 'removed': 0})
+except OSError:
+    done({'ok': False, 'removed': 0})
+def within(rel, act):
+    parts, opened, d = rel.split('/'), [], fd
+    try:
+        for p in parts[:-1]:
+            d = os.open(p, F, dir_fd=d); opened.append(d)
+        return act(d, parts[-1])
+    except OSError:
+        return False
+    finally:
+        for o in opened: os.close(o)
+def unlink(d, name, dev, ino):
+    st = os.stat(name, dir_fd=d, follow_symlinks=False)
+    if not stat.S_ISREG(st.st_mode) or str(st.st_dev) != dev or str(st.st_ino) != ino: return False
+    os.unlink(name, dir_fd=d); return True
+removed, folders = 0, set()
+for rel, dev, ino in req['files']:
+    parts = rel.split('/')
+    if len(parts) < 2 or parts[-2] != '__pycache__' or not parts[-1].endswith(('.pyc', '.pyo')) or any(p in ('', '.', '..') for p in parts): continue
+    if within(rel, lambda d, n: unlink(d, n, dev, ino)):
+        removed += 1; folders.add('/'.join(parts[:-1]))
+def rmdir(d, name):
+    # rmdir never follows a link and fails on a folder that is not empty.
+    if stat.S_ISDIR(os.stat(name, dir_fd=d, follow_symlinks=False).st_mode):
+        os.rmdir(name, dir_fd=d)
+    return True
+for folder in folders:
+    within(folder, rmdir)
+done({'ok': True, 'removed': removed})
+`;
+
 const privateDirectory = (stat, uid) => stat.isDirectory() && !stat.isSymbolicLink() && stat.uid === uid && !(stat.mode & 0o022);
 
 // Real folders owned by this user, protected from other writers, for each named ancestor.
@@ -227,7 +306,11 @@ class RuntimeEnvironments {
 
   // An app-owned staged environment with a complete verified receipt whose artifacts are
   // still the current catalogue's closure for its groups.
-  async staged(id, { full = false } = {}) {
+  // With `repair` (startup selection only), unrecorded caches are removed as described in
+  // the header; the result then carries `repaired` (how many files were removed). With
+  // `identity`, a different environment identity is refused before anything is checked
+  // or removed.
+  async staged(id, { full = false, repair = false, identity: expected = null } = {}) {
     if (typeof id !== 'string' || !STAGE_ID.test(id)) return { kind: 'staged', id, problem: 'id' };
     await this.bindRoot();
     if (!await ownedChain(this.support, ['runtime', 'environments', id], this.uid)) return { kind: 'staged', id, problem: 'ownership' };
@@ -238,11 +321,38 @@ class RuntimeEnvironments {
     if (!python || !validReceipt(receipt, id)) return { kind: 'staged', id, problem: 'receipt' };
     const identity = environmentIdentity({ target: receipt.target, python, artifacts: receipt.artifacts });
     if (identity !== receipt.identity) return { kind: 'staged', id, problem: 'python' };
+    if (expected !== null && identity !== expected) return { kind: 'staged', id, problem: 'identity' };
     const catalog = await this.currentCatalog();
     if (!catalog) return { kind: 'staged', id, problem: 'catalogue' };
     if (requiredIdentity(catalog, python, receipt.groups) !== identity) return { kind: 'staged', id, problem: 'outdated' };
-    const problem = await verifyTree(path.join(root, 'environment'), receipt.files, { full });
-    return { kind: 'staged', id, identity, groups: receipt.groups, boot: path.join(root, 'environment/boot'), root, regularBytes: receipt.regularBytes ?? null, problem };
+    let problem = await verifyTree(path.join(root, 'environment'), receipt.files, { full });
+    let repaired = 0;
+    if (problem === 'bytecode' && repair) {
+      const removed = await this.removeCaches(id, receipt.files);
+      if (removed > 0) {
+        problem = await verifyTree(path.join(root, 'environment'), receipt.files, { full: true });
+        if (!problem) repaired = removed;
+      }
+    }
+    return { kind: 'staged', id, identity, groups: receipt.groups, boot: path.join(root, 'environment/boot'), root, regularBytes: receipt.regularBytes ?? null, problem, ...(repaired ? { repaired } : {}) };
+  }
+
+  // Removes a staged environment's unrecorded caches when they are its only problem (every
+  // other file exactly as recorded, nothing else extra, no link). Returns how many files
+  // were removed: 0 when refused or nothing could be removed.
+  async removeCaches(id, files) {
+    const folder = path.join(this.stagePath(id), 'environment');
+    const caches = await unrecordedCaches(folder, files);
+    if (!caches?.length) return 0;
+    const listed = new Set(caches.map(([rel]) => rel));
+    if (await verifyTree(folder, files, { full: true, ignore: rel => listed.has(rel) })) return 0;   // hashed: a same-size change refuses before anything goes
+    try {
+      const result = await runOwned(this.spawnProcess, this.python, ['-I', '-S', '-B', '-c', REPAIR], {
+        cwd: '/', env: { PATH: '/usr/bin:/bin', LANG: 'en_GB.UTF-8', ...NO_BYTECODE }, timeout: 60_000, capture: 64 * 1024,
+        input: JSON.stringify({ base: this.support, parts: ['runtime', 'environments', id, 'environment'], uid: this.uid, files: caches }) });
+      const answer = JSON.parse(result.output.trim().split('\n').at(-1));
+      return result.code === 0 && answer?.ok === true && Number.isSafeInteger(answer.removed) ? answer.removed : 0;
+    } catch { return 0; }
   }
 
   // An earlier release's full virtualenv whose lock and runtime manifest are unchanged.
@@ -277,14 +387,14 @@ class RuntimeEnvironments {
   // a legacy virtualenv still resolves to it. Never Homebrew or a developer environment.
   async launchSpec(selection) {
     if (selection.kind === 'legacy-full') {
-      if (selection.direct) return { executable: path.join(selection.environment, 'bin/python3'), prefix: [], env: { ...NO_BYTECODE }, pathEntries: [path.join(selection.environment, 'bin')] };
+      if (selection.direct) return { executable: path.join(selection.environment, 'bin/python3'), prefix: ['-B'], env: { ...NO_BYTECODE }, pathEntries: [path.join(selection.environment, 'bin')] };
       const boot = path.join(this.root, 'boot', selection.id);
       const text = `# Generated by MediaWell for an earlier runtime.\nimport site\nsite.addsitedir(${JSON.stringify(selection.site)})\n`;
       // Made (private) when missing; left as it is when it already holds this text.
       await this.writeOwned(['runtime', 'boot', selection.id], 'sitecustomize.py', text, { same: true });
-      return { executable: this.python, prefix: ['-s'], env: { PYTHONPATH: boot, ...NO_BYTECODE }, pathEntries: [] };
+      return { executable: this.python, prefix: ['-s', '-B'], env: { PYTHONPATH: boot, ...NO_BYTECODE }, pathEntries: [] };
     }
-    return { executable: this.python, prefix: ['-s'], env: { PYTHONPATH: selection.boot, ...NO_BYTECODE }, pathEntries: [] };
+    return { executable: this.python, prefix: ['-s', '-B'], env: { PYTHONPATH: selection.boot, ...NO_BYTECODE }, pathEntries: [] };
   }
 
   async readRecord() {
@@ -321,15 +431,15 @@ class RuntimeEnvironments {
 
   // One candidate's verified selection or its problem; a failure while resolving it (a
   // damaged file, an unreadable folder) is that candidate's problem, never the caller's.
-  async resolveSafely(candidate) {
+  async resolveSafely(candidate, options = {}) {
     if (!validReference(candidate)) return { kind: 'unknown', problem: 'reference' };
-    try { return await this.resolve(candidate); }
+    try { return await this.resolve(candidate, options); }
     catch { return { kind: candidate.kind, id: candidate.id, problem: 'unreadable' }; }
   }
 
-  async resolve(reference) {
+  async resolve(reference, { repair = false, identity = null } = {}) {
     if (!reference || reference.kind === 'bundled-base') return this.bundledBase();
-    if (reference.kind === 'staged') return this.staged(reference.id);
+    if (reference.kind === 'staged') return this.staged(reference.id, { repair, identity });
     if (reference.kind === 'legacy-full') {
       const legacy = this.lockInputs?.requirements ? await this.legacyFull(this.lockInputs) : null;
       return legacy && legacy.id === reference.id ? legacy : { kind: 'legacy-full', id: reference.id, problem: 'changed' };
@@ -375,9 +485,24 @@ class RuntimeEnvironments {
     let selection = null, from = null;
     for (const [slot, candidate] of [['active', record?.active], ['previous', record?.previous]]) {
       if (!candidate) continue;
-      const resolved = await this.resolveSafely(candidate);
+      const resolved = await this.resolveSafely(candidate, { repair: true });
+      if (resolved?.repaired) note('repaired', { target: candidate, removed: resolved.repaired });
       if (resolved && !resolved.problem) { selection = resolved; from = slot; break; }
       note('environment-unusable', { target: candidate, problem: resolved?.problem || 'unknown' });
+    }
+    // An earlier start set aside a staged environment only for bytecode caches: restore it
+    // when it now repairs and verifies and is still the environment that record named.
+    if (from === 'active' && selection?.kind === 'bundled-base' && !receipts.length) {
+      const target = bytecodeFallback(record);
+      const resolved = target && await this.resolveSafely(target, { repair: true, identity: target.identity });
+      if (resolved && !resolved.problem && resolved.kind === 'staged' && resolved.id === target.id && resolved.identity === target.identity) {
+        note('restored', { from: reference(selection), to: reference(resolved), removed: resolved.repaired ?? 0 });
+        const base = selection;
+        selection = resolved;
+        try { await this.writeRecord({ ...record, pending: null, active: reference(resolved), previous: reference(base), receipts: [...(record.receipts || []), ...receipts] }); }
+        catch { /* The decision stands for this run. */ }
+        return { selection, receipts };
+      }
     }
     if (!selection && !record && requirements) {
       selection = await this.legacyFull({ requirements, runtimeManifest });
@@ -397,6 +522,27 @@ class RuntimeEnvironments {
     }
     return { selection, receipts };
   }
+}
+
+// The staged environment the record's latest change of environment set aside for bytecode
+// caches alone: that change is a startup 'fallback' to the bundled basic engine, directly
+// preceded (same startup) by the 'environment-unusable' receipts of that start, the first of
+// which (the then active environment) is a staged one with problem 'bytecode' and a recorded
+// identity. Anything else (an interrupted activation, a damaged record, a later
+// activation, failed start or restore) returns null.
+const CHANGES = new Set(['fallback', 'start-failed', 'activated', 'restored', 'activation-refused', 'activation-interrupted', 'record-damaged']);
+function bytecodeFallback(record) {
+  const receipts = Array.isArray(record?.receipts) ? record.receipts : [];
+  let at = receipts.length - 1;
+  while (at >= 0 && !CHANGES.has(receipts[at]?.event)) at--;
+  const change = receipts[at];
+  if (change?.event !== 'fallback' || change.to?.kind !== 'bundled-base' || record.active?.kind !== 'bundled-base') return null;
+  let i = at - 1, first = null;
+  while (i >= 0 && receipts[i]?.event === 'environment-unusable') first = receipts[i--];
+  if (i >= 0 && ['activation-interrupted', 'record-damaged'].includes(receipts[i]?.event)) return null;
+  const target = first?.target;
+  if (first?.problem !== 'bytecode' || !validReference(target) || target.kind !== 'staged' || typeof target.identity !== 'string' || !HASH.test(target.identity)) return null;
+  return { kind: 'staged', id: target.id, identity: target.identity };
 }
 
 // Identity of the current catalogue's closure for these groups (what a stage must equal).

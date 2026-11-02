@@ -56,7 +56,8 @@ test('fresh setup waits for explicit action, installs the hashed lock with bundl
   assert.ok(install.args.includes('--require-hashes'));
   assert.equal(install.args[install.args.indexOf('--only-binary') + 1], ':all:');
   assert.ok(install.args.includes(runtime.requirements));
-  assert.ok(calls[2].args[1].includes('mlx.core, parakeet_mlx, sentence_transformers, mlx_vlm'));
+  assert.equal(calls[2].args[0], '-B');
+  assert.ok(calls[2].args[2].includes('mlx.core, parakeet_mlx, sentence_transformers, mlx_vlm'));
   assert.equal(install.options.shell, false);
   assert.equal(install.options.detached, true);
   assert.equal(calls[3].options.env.SESSION_SEARCH_DESKTOP, '1');

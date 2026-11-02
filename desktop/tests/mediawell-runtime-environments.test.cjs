@@ -56,11 +56,11 @@ async function resourcesFixture(dir, { base = true, python: real = true } = {}) 
   return { resources, python };
 }
 
-async function stagedFixture(support, python, { id = 'b'.repeat(32), groups = ['base', 'local_search'], code = 'Y = 1\n' } = {}) {
+async function stagedFixture(support, python, { id = 'b'.repeat(32), groups = ['base', 'local_search'], code = 'Y = 1\n', more = {} } = {}) {
   const folder = path.join(support, 'runtime/environments', id);
   await fs.mkdir(folder, { recursive: true, mode: 0o700 });
   for (const part of ['runtime', 'runtime/environments']) await fs.chmod(path.join(support, part), 0o700);
-  const files = await writeTree(path.join(folder, 'environment'), { 'boot/sitecustomize.py': '# boot\n', 'site-packages/mw_search/__init__.py': code });
+  const files = await writeTree(path.join(folder, 'environment'), { 'boot/sitecustomize.py': '# boot\n', 'site-packages/mw_search/__init__.py': code, ...more });
   const artifacts = [...baseArtifacts, searchArtifact].map(a => ({ name: a.name, version: a.version, sha256: a.sha256 }));
   const identity = environmentIdentity({ target, python, artifacts });
   await fs.writeFile(path.join(folder, 'environment.json'), JSON.stringify({ format: ENVIRONMENT_FORMAT, id, identity, target, python, engineContract: 'archive-search/1', groups, artifacts, files, regularBytes: 20 }));
@@ -109,7 +109,8 @@ test('the bundled basic engine starts the library with the bundled interpreter a
   assert.equal(calls.length, 1, 'no venv, uv or import-check process ran');
   const [engine] = engines();
   assert.equal(engine.executable, path.join(resources, 'runtime/python/bin/python3'));
-  assert.deepEqual(engine.args.slice(0, 3), ['-s', '-m', 'uvicorn']);
+  assert.deepEqual(engine.args.slice(0, 4), ['-s', '-B', '-m', 'uvicorn'], 'never writes bytecode beside the environment');
+  assert.equal(engine.options.env.PYTHONDONTWRITEBYTECODE, '1');
   assert.equal(engine.options.env.PYTHONPATH, path.join(resources, 'runtime/base-engine/boot'));
   assert.equal(engine.options.env.SESSION_SEARCH_FFMPEG, path.join(resources, 'runtime/bin/ffmpeg'), 'bundled media tools are kept');
   assert.ok(!engine.options.env.PATH.includes('runtime/' + '0.3.0'), 'no virtualenv is on PATH');
@@ -409,4 +410,144 @@ test('a read-only runtime folder or an unavailable bundled interpreter refuses t
   const recorded = await facts(path.join(g.runtime, 'active-runtime.json'));
   assert.equal((await broken.select()).selection.id, staged.id, 'startup still chooses; its fallback record is not written');
   assert.deepEqual(await facts(path.join(g.runtime, 'active-runtime.json')), recorded);
+});
+
+// Bytecode caches written by a Python run without -B (2026-10-31): only unrecorded caches
+// are removed, only when they are the sole problem, and the tree is then fully re-verified.
+const RECORDED_PYC = 'site-packages/mw_search/__pycache__/recorded.cpython-312.pyc';
+async function cacheFixture(t) {
+  const dir = await scratch(t, 'bc-');
+  const { resources, python } = await resourcesFixture(dir);
+  const support = path.join(dir, 'support');
+  await fs.mkdir(support, { mode: 0o700 });
+  const staged = await stagedFixture(support, python, { more: { [RECORDED_PYC]: 'recorded bytes' } });
+  const environment = path.join(staged.folder, 'environment');
+  const environments = new RuntimeEnvironments({ resources, support });
+  await environments.writeRecord({ active: { kind: 'staged', id: staged.id, identity: staged.identity }, previous: null, pending: null });
+  const plant = async (rel, text = 'cache') => { await fs.mkdir(path.dirname(path.join(environment, rel)), { recursive: true }); await fs.writeFile(path.join(environment, rel), text); };
+  const exists = rel => fs.lstat(path.join(environment, rel)).then(() => true, () => false);
+  return { dir, resources, support, staged, environment, environments, plant, exists };
+}
+
+test('unrecorded bytecode caches alone are removed and the staged environment stays usable', async t => {
+  const f = await cacheFixture(t);
+  await f.plant('site-packages/mw_search/__pycache__/__init__.cpython-312.pyc');
+  await f.plant('site-packages/__pycache__/typing_extensions.cpython-312.pyo');
+  assert.equal((await f.environments.staged(f.staged.id)).problem, 'bytecode', 'without repair the verdict is unchanged');
+  const { selection, receipts } = await f.environments.select();
+  assert.equal(selection.kind, 'staged');
+  assert.equal(selection.id, f.staged.id);
+  assert.deepEqual(receipts.map(r => r.event), ['repaired']);
+  assert.equal(receipts[0].removed, 2);
+  const record = await f.environments.readRecord();
+  assert.equal(record.active.id, f.staged.id);
+  assert.ok(record.receipts.some(r => r.event === 'repaired' && r.removed === 2 && r.target.id === f.staged.id), 'the repair is recorded');
+  assert.equal(await f.exists('site-packages/mw_search/__pycache__/__init__.cpython-312.pyc'), false);
+  assert.equal(await f.exists('site-packages/__pycache__'), false, 'an emptied cache folder is removed');
+  assert.equal(await fs.readFile(path.join(f.environment, RECORDED_PYC), 'utf8'), 'recorded bytes', 'recorded bytecode is untouched');
+  assert.equal((await f.environments.staged(f.staged.id, { full: true })).problem, null);
+});
+
+test('a bytecode cache that is a link keeps the environment unusable and nothing is removed', async t => {
+  const f = await cacheFixture(t);
+  await f.plant('site-packages/mw_search/__pycache__/__init__.cpython-312.pyc');
+  await fs.symlink('../__init__.py', path.join(f.environment, 'site-packages/mw_search/__pycache__/linked.cpython-312.pyc'));
+  const { selection, receipts } = await f.environments.select();
+  assert.equal(selection.kind, 'bundled-base');
+  assert.ok(receipts.some(r => r.event === 'environment-unusable' && ['bytecode', 'link'].includes(r.problem)), 'today\'s verdict (by directory order)');
+  assert.ok(!receipts.some(r => r.event === 'repaired'));
+  assert.equal(await f.exists('site-packages/mw_search/__pycache__/__init__.cpython-312.pyc'), true, 'the regular cache is kept');
+  assert.equal(await f.exists('site-packages/mw_search/__pycache__/linked.cpython-312.pyc'), true, 'the link is kept');
+});
+
+test('a bytecode cache with any other extra or changed file keeps the environment unusable and nothing is removed', async t => {
+  for (const other of ['extra', 'changed', 'stray-pyc']) {
+    const f = await cacheFixture(t);
+    await f.plant('site-packages/mw_search/__pycache__/__init__.cpython-312.pyc');
+    if (other === 'extra') await f.plant('site-packages/mw_search/notes.txt', 'note');
+    if (other === 'changed') await fs.writeFile(path.join(f.environment, 'site-packages/mw_search/__init__.py'), 'Z = 22\n');
+    if (other === 'stray-pyc') await f.plant('site-packages/mw_search/legacy.pyc');
+    const { selection, receipts } = await f.environments.select();
+    assert.equal(selection.kind, 'bundled-base', other);
+    assert.ok(receipts.some(r => r.event === 'environment-unusable'), other);
+    assert.ok(!receipts.some(r => r.event === 'repaired'), other);
+    assert.equal(await f.exists('site-packages/mw_search/__pycache__/__init__.cpython-312.pyc'), true, `${other}: the cache is kept`);
+    assert.equal(await fs.readFile(path.join(f.environment, RECORDED_PYC), 'utf8'), 'recorded bytes');
+  }
+});
+
+test('a staged environment set aside only for bytecode caches is restored at the next start when it repairs and matches', async t => {
+  const f = await cacheFixture(t);
+  const cache = 'site-packages/mw_search/__pycache__/__init__.cpython-312.pyc';
+  // The record an earlier release wrote when it set the environment aside for caches.
+  const base = await f.environments.bundledBase();
+  const target = { kind: 'staged', id: f.staged.id, identity: f.staged.identity };
+  const to = { kind: 'bundled-base', id: 'bundled-base', identity: base.identity };
+  const at = '2026-10-31T02:45:00.000Z';
+  const fallen = await f.environments.writeRecord({ ...(await f.environments.readRecord()), active: to, previous: null,
+    receipts: [{ at, event: 'activated', to: target }, { at, event: 'environment-unusable', target, problem: 'bytecode' }, { at, event: 'fallback', to }] });
+  await f.plant(cache);
+  // A receipt naming another identity is not restored.
+  const tampered = fallen.receipts.map(r => r.event === 'environment-unusable' ? { ...r, target: { ...r.target, identity: sha('other') } } : r);
+  await f.environments.writeRecord({ ...fallen, receipts: tampered });
+  assert.equal((await f.environments.select()).selection.kind, 'bundled-base', 'identity mismatch: not restored');
+  assert.equal(await f.exists(cache), true, 'and nothing was removed');
+  await f.environments.writeRecord({ ...(await f.environments.readRecord()), receipts: fallen.receipts });
+  const { selection, receipts } = await f.environments.select();
+  assert.equal(selection.kind, 'staged');
+  assert.equal(selection.id, f.staged.id);
+  assert.deepEqual(receipts.map(r => r.event), ['restored']);
+  assert.equal(receipts[0].removed, 1);
+  const record = await f.environments.readRecord();
+  assert.deepEqual(record.active, { kind: 'staged', id: f.staged.id, identity: f.staged.identity });
+  assert.equal(record.previous.kind, 'bundled-base');
+  assert.equal(await f.exists(cache), false);
+  assert.equal(await fs.readFile(path.join(f.environment, RECORDED_PYC), 'utf8'), 'recorded bytes');
+  const again = await f.environments.select();
+  assert.equal(again.selection.id, f.staged.id);
+  assert.deepEqual(again.receipts, [], 'the next start keeps it without a new event');
+});
+
+test('a bytecode fallback followed by an interrupted activation is not restored', async t => {
+  const f = await cacheFixture(t);
+  const cache = 'site-packages/mw_search/__pycache__/__init__.cpython-312.pyc';
+  const base = await f.environments.bundledBase();
+  const target = { kind: 'staged', id: f.staged.id, identity: f.staged.identity };
+  const to = { kind: 'bundled-base', id: 'bundled-base', identity: base.identity };
+  const at = '2026-10-31T02:45:00.000Z';
+  await f.environments.writeRecord({ ...(await f.environments.readRecord()), active: to, previous: null,
+    receipts: [{ at, event: 'activated', to: target }, { at, event: 'environment-unusable', target, problem: 'bytecode' }, { at, event: 'fallback', to },
+      { at, event: 'activation-interrupted', target }] });
+  await f.plant(cache);
+  assert.equal((await f.environments.select()).selection.kind, 'bundled-base', 'the later attempt wins over the old fallback');
+  assert.equal(await f.exists(cache), true, 'and nothing was removed');
+});
+
+test('caches are not removed when another file changed but kept its size', async t => {
+  const f = await cacheFixture(t);
+  const cache = 'site-packages/mw_search/__pycache__/__init__.cpython-312.pyc';
+  const file = path.join(f.environment, 'site-packages/mw_search/__init__.py');
+  const before = await fs.readFile(file);
+  await fs.writeFile(file, Buffer.from(before.toString('latin1').replace(/./, ch => ch === 'Z' ? 'Y' : 'Z'), 'latin1'));
+  await f.plant(cache);
+  assert.equal((await f.environments.select()).selection.kind, 'bundled-base');
+  assert.equal(await f.exists(cache), true, 'a same-size change is caught before any cache goes');
+});
+
+test('a fallback for any other problem is never restored', async t => {
+  const f = await cacheFixture(t);
+  await fs.writeFile(path.join(f.environment, 'site-packages/mw_search/__init__.py'), 'Z = 22\n');
+  assert.equal((await f.environments.select()).selection.kind, 'bundled-base');
+  await fs.writeFile(path.join(f.environment, 'site-packages/mw_search/__init__.py'), 'Y = 1\n');
+  assert.equal((await f.environments.select()).selection.kind, 'bundled-base', "a 'changed' fallback stays");
+});
+
+test('every launch specification starts Python with -B and no bytecode writes', async t => {
+  const f = await cacheFixture(t);
+  const staged = await f.environments.staged(f.staged.id);
+  for (const spec of [await f.environments.launchSpec(staged), await f.environments.launchSpec({ kind: 'legacy-full', id: 'legacy-0123456789abcdef', environment: '/earlier', direct: true })]) {
+    assert.ok(spec.prefix.includes('-B'));
+    assert.equal(spec.env.PYTHONDONTWRITEBYTECODE, '1');
+    assert.equal(spec.env.PYTHONPYCACHEPREFIX, '/dev/null');
+  }
 });

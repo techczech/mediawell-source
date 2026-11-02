@@ -305,7 +305,7 @@ class ArchiveRuntime extends EventEmitter {
         this.update('installing', 'packages', 'Downloading and installing verified runtime packages. This may take several minutes.');
         await this.run(this.uv, ['pip', 'install', '--python', this.venvPython, '--require-hashes', '--only-binary', ':all:', '--index-url', 'https://pypi.org/simple', '--index-strategy', 'first-index', '-r', this.requirements]);
         this.update('installing', 'verification', 'Checking the installed runtime.', null, 0.95);
-        await this.run(this.venvPython, ['-c', 'import uvicorn, fastapi, numpy, torch, mlx.core, parakeet_mlx, sentence_transformers, mlx_vlm']);
+        await this.run(this.venvPython, ['-B', '-c', 'import uvicorn, fastapi, numpy, torch, mlx.core, parakeet_mlx, sentence_transformers, mlx_vlm']);
         await fs.writeFile(this.marker, JSON.stringify(this.identity), { mode: 0o600 });
         this.selection = null;
         this.spec = null;
@@ -326,7 +326,7 @@ class ArchiveRuntime extends EventEmitter {
     const selection = this.selection;
     // Without a selection (the earlier full-install path) the engine runs in its virtualenv.
     let spec;
-    try { spec = selection ? await this.environments.launchSpec(selection) : { executable: this.venvPython, prefix: [], env: {}, pathEntries: [path.join(this.environment, 'bin')] }; }
+    try { spec = selection ? await this.environments.launchSpec(selection) : { executable: this.venvPython, prefix: ['-B'], env: {}, pathEntries: [path.join(this.environment, 'bin')] }; }
     catch { if (!this.closed) this.update('error', 'engine', 'The archive engine could not start.', 'Choose Retry. Your recordings and index are preserved.'); return; }
     this.spec = spec;
     const port = await freePort();

@@ -125,7 +125,7 @@ class JobManager:
                 validate(selected['task_operation_id'])
                 with database() as db:
                     db.execute("UPDATE selected_task_operations SET state='running',attempts=attempts+1 WHERE operation_id=?", (selected['task_operation_id'],))
-            args = [sys.executable, "-m", "rag_worker.desktop_jobs", operation]
+            args = [sys.executable, "-B", "-m", "rag_worker.desktop_jobs", operation]
             if selected:
                 args.extend(['--task-operation', selected['task_operation_id']])
             if operation == "import":
@@ -148,7 +148,7 @@ class JobManager:
                     child_env["HF_HUB_OFFLINE"] = "0"
                 self.require_open()
                 lease_fd = self.file_lock.fileno()
-                supervisor = [sys.executable, "-m", "rag_worker.desktop_supervisor", "--lease-fd", str(lease_fd), "--", *args]
+                supervisor = [sys.executable, "-B", "-m", "rag_worker.desktop_supervisor", "--lease-fd", str(lease_fd), "--", *args]
                 self.process = subprocess.Popen(supervisor, env=child_env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
                                                 stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(lease_fd,))
                 self.operation = operation

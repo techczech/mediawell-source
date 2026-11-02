@@ -287,7 +287,7 @@ def workspace(suffix):
     try:
         if stat.S_IMODE(os.lstat(folder).st_mode) != 0o700:
             raise SourceRefused('no-sandbox')
-        warden = subprocess.Popen([sys.executable, '-I', '-S', '-c', WARDEN, folder, office_socket(os.path.join(folder, 'profile'))],
+        warden = subprocess.Popen([sys.executable, '-I', '-S', '-B', '-c', WARDEN, folder, office_socket(os.path.join(folder, 'profile'))],
                                   stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, cwd='/',
                                   env={'PATH': '/usr/bin:/bin'}, start_new_session=True)
         yield Workspace(folder, suffix)
@@ -318,7 +318,7 @@ class _Run:
         if not _runnable(SANDBOX_EXEC):
             raise SourceRefused('no-sandbox')     # never unsandboxed
         guard = subprocess.Popen(
-            [sys.executable, '-I', '-S', '-c', GUARD, self.space.folder, str(PDF_MAX), str(MEMORY_MAX), SANDBOX_EXEC, '-p', profile, *command],
+            [sys.executable, '-I', '-S', '-B', '-c', GUARD, self.space.folder, str(PDF_MAX), str(MEMORY_MAX), SANDBOX_EXEC, '-p', profile, *command],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True, cwd=self.space.folder,
             env={'PATH': '/usr/bin:/bin', 'LANG': 'en_US.UTF-8', 'HOME': self.space.home, 'TMPDIR': self.space.temp}, start_new_session=True)
         reason = None
