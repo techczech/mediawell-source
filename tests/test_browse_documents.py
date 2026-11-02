@@ -5,6 +5,7 @@ made with macOS textutil from a small HTML file with no remote parts, in the scr
 """
 import base64
 import os
+import signal
 import stat
 import subprocess
 import sys
@@ -93,6 +94,57 @@ class ConvertTests(unittest.TestCase):
         # textutil would load a remote image for HTML input; forcing the format means HTML named .doc is refused instead.
         with self.assertRaises(SourceRefused):
             convert(b'<html><body><img src="http://127.0.0.1:9/x.png"></body></html>', 'doc')
+
+    def _converting_under_a_supervisor(self, seconds):
+        """A job worker in the middle of a conversion, as the supervisor runs one: (supervisor, worker pid)."""
+        script = self.folder / f'stuck-{seconds}'
+        script.write_text(f'#!/bin/sh\nsleep {seconds}\n')
+        script.chmod(stat.S_IRWXU)
+        pid_file = self.folder / f'worker-{seconds}'
+        worker = (f'import os; open({str(pid_file)!r}, "w").write(str(os.getpid()))\n'
+                  'from rag_worker.browse_documents import convert\n'
+                  f'convert(b"{{\\\\rtf1 hello}}", "rtf", executable={str(script)!r}, deadline=120.0, extra_reads={self.fake_reads!r}, own_group=False)\n')
+        lease = open(self.folder / f'lease-{seconds}', 'a')
+        self.addCleanup(lease.close)
+        supervisor = subprocess.Popen(
+            [sys.executable, '-m', 'rag_worker.desktop_supervisor', '--lease-fd', str(lease.fileno()), '--', sys.executable, '-c', worker],
+            stdin=subprocess.PIPE, pass_fds=(lease.fileno(),), cwd=Path(__file__).parents[1], env=os.environ | {'PYTHONPATH': str(Path(__file__).parents[1])})
+        self.addCleanup(lambda: (supervisor.stdin.close(), supervisor.wait(timeout=15)))
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not self._alive(seconds):
+            time.sleep(.05)
+        self.assertTrue(self._alive(seconds), 'the converter started')
+        return supervisor, int(pid_file.read_text())
+
+    @staticmethod
+    def _alive(seconds):
+        # Exact, not pgrep -f: a shell that merely mentions the number must not count.
+        listed = subprocess.run(['/bin/ps', '-A', '-o', 'stat=,command='], capture_output=True, text=True).stdout
+        return any(not line.split(maxsplit=1)[0].startswith('Z') and line.split(maxsplit=1)[1:] == [f'sleep {seconds}'] for line in listed.splitlines() if line.strip())
+
+    def test_killing_a_worker_outright_takes_its_conversion_with_it(self):
+        _supervisor, worker = self._converting_under_a_supervisor(61.37)
+        os.kill(worker, signal.SIGKILL)  # no `finally` runs in the worker
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and self._alive(61.37):
+            time.sleep(.05)
+        self.assertFalse(self._alive(61.37), 'the converter outlived a hard-killed worker')
+
+    def test_stopping_a_job_takes_its_conversion_with_it(self):
+        supervisor, _worker = self._converting_under_a_supervisor(61.41)
+        supervisor.stdin.close()  # how JobManager.stop asks
+        supervisor.wait(timeout=15)
+        self.assertFalse(self._alive(61.41), 'the supervisor returned with the converter alive')
+
+    def test_a_worker_conversion_past_its_deadline_kills_the_converter_not_the_worker(self):
+        script = self.folder / 'stuck-own'
+        script.write_text('#!/bin/sh\nexec sleep 61.53\n')
+        script.chmod(stat.S_IRWXU)
+        with self.assertRaises(SourceRefused) as caught:
+            convert(b'{\\rtf1 hello}', 'rtf', executable=str(script), deadline=1.0, extra_reads=self.fake_reads, own_group=False)
+        self.assertEqual(caught.exception.reason, 'timeout')
+        time.sleep(.3)
+        self.assertFalse(self._alive(61.53))
 
     def test_a_stuck_converter_is_killed_at_the_deadline(self):
         script = self.folder / 'stuck'

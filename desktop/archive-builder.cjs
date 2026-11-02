@@ -19,7 +19,7 @@ module.exports = {
     'node_modules/{sanitize-html,htmlparser2,domelementtype,domhandler,domutils,dom-serializer,entities,escape-string-regexp,is-plain-object,launder,dayjs,parse-srcset,postcss,nanoid,picocolors,source-map-js}/**/*',
     'desktop/mediawell-cli.mjs', 'desktop/document-cli.mjs', 'desktop/mediawell-credentials.mjs', 'desktop/mediawell-settings.mjs',
     'desktop/mediawell-settings-broker.mjs', 'desktop/mediawell-shell.mjs',
-    'desktop/mediawell-content.mjs', 'desktop/mediawell-content-cli.mjs', 'desktop/mediawell-research.cjs', 'desktop/mediawell-browse.mjs', 'desktop/mediawell-vaults.mjs', 'desktop/mediawell-workspaces.mjs',
+    'desktop/mediawell-content.mjs', 'desktop/mediawell-content-cli.mjs', 'desktop/mediawell-research.cjs', 'desktop/mediawell-browse.mjs', 'desktop/mediawell-vaults.mjs', 'desktop/mediawell-tasks.mjs', 'desktop/mediawell-workspaces.mjs',
     'desktop/mediawell-teaching.mjs', 'desktop/mediawell-teaching-files.mjs',
     'desktop/mediawell-migration.mjs', 'desktop/mediawell-migration-files.mjs', 'desktop/mediawell-support.cjs', 'desktop/mediawell-lease.cjs',
     'desktop/mediawell-runtime-environments.cjs', 'desktop/mediawell-native-identity.cjs', 'desktop/mediawell-runtime-preparation.cjs', 'desktop/mediawell-runtime-owned-files.cjs', 'desktop/mediawell-runtime-host.cjs',

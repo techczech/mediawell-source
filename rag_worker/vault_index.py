@@ -102,10 +102,14 @@ class VaultIndexes:
         from .vault_record import RecordStore
         store = RecordStore.in_folder(record_root, source_root)
         try:
-            rows, problems = store.rebuild_all()
+            return self.replace_record_items(vault_id, store)
         finally:
             store.close()
+
+    def replace_record_items(self, vault_id, store):
+        """`refresh_record_items` for a store already open."""
         import json
+        rows, problems = store.rebuild_all()
         with self.using(vault_id), database() as db:
             db.execute(RECORD_TABLE)
             db.execute('DELETE FROM record_items')

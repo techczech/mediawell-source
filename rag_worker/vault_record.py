@@ -1,14 +1,15 @@
 """The record: one Markdown file per item (YAML front matter, then the person's body).
 
-Standalone module. Nothing in the running engine imports it yet.
+Used by the task runner (`rag_worker/task_runner.py`) and the vault index.
 
 Format (schema_version 1), identical in both placements::
 
     ---
     schema_version: 1
     fingerprint: <sha256 hex of the original's bytes>
-    path: <path relative to the vault, e.g. interviews/a.mp3>
-    kind: text|pdf|image|audio|video
+    path: <path relative to the vault, e.g. interviews/a.mp3; in a store made with `for_vault`
+          the first segment is the vault folder's id, so two folders can share a name>
+    kind: text|pdf|document|image|audio|video
     work_id: <optional; several files may share one>
     person:            # the person's own tags and notes (never written by machine verbs)
       tags: [...]
@@ -17,8 +18,9 @@ Format (schema_version 1), identical in both placements::
       entries:
         <field>:
           active: {id, text, model, provider?, instruction_version, input_digest, generated_at}
+                  # the `tags` field also has `tags: [...]`, its text as a list, for finding items by tag
           earlier: [ ...kept earlier revisions... ]
-    proposals: [ {id, field, text, ..., state: pending|edited|rejected} ]
+    proposals: [ {id, field, text, task?, ..., state: pending|edited|rejected} ]
     ---
     <the person's free text, exactly as written>
 
@@ -66,6 +68,7 @@ import stat
 import sys
 import unicodedata
 import warnings
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -73,15 +76,20 @@ from typing import Iterator
 
 import yaml  # PyYAML, declared in pyproject.toml; safe_load only, and anchors/aliases are refused
 
+from .browse_documents import document_format
+
 SCHEMA_VERSION = 1
 VAULT_DIR = '_multiwell'           # vault-level files live in <root>/_multiwell/
-VAULT_FILES = ('selections', 'works')
+VAULT_FILES = ('selections', 'works', 'tasks')
 MAX_RECORD_BYTES = 8 * 1024 * 1024
+MAX_TAG_CHARS = 200                # the longest tag a scope can name
+MAX_MODEL_TAGS = 100               # on one entry
 _CHUNK = 1024 * 1024
 
 KIND_EXTENSIONS = {
     'text': {'.txt', '.md', '.markdown', '.vtt', '.srt'},
     'pdf': {'.pdf'},
+    'document': {'.doc', '.docx', '.rtf', '.odt'},      # and every name the reader takes for HTML (kind_for)
     'image': {'.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.heic'},
     'audio': {'.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg', '.aiff'},
     'video': {'.mp4', '.mov', '.m4v', '.mkv', '.avi', '.webm'},
@@ -123,13 +131,26 @@ class ProposalError(RecordError):
     pass
 
 
+class TooLarge(RecordError):
+    """An original is larger than the caller will read; nothing was returned."""
+
+
 def kind_for(name: str) -> str | None:
     """Item kind from a file name, or None. Any name with a `.sql` component (any case) is None,
     as is anything unlisted."""
     segments = name.lower().split('.')
     if 'sql' in segments[1:]:
         return None
-    return _EXT_TO_KIND.get(os.path.splitext(name)[1].lower())
+    kind = _EXT_TO_KIND.get(os.path.splitext(name)[1].lower())
+    return 'document' if kind is None and document_format(name) == 'html' else kind
+
+
+def parse_tags(text: str) -> tuple[list[str], int]:
+    """A model's tags, from the text it returned, separated by commas or lines and without repeats,
+    and how many were dropped for being too long or past the most one entry keeps."""
+    found = list(dict.fromkeys(t for t in (part.strip() for part in re.split(r'[,\n]', text)) if t))
+    kept = [t for t in found if len(t) <= MAX_TAG_CHARS][:MAX_MODEL_TAGS]
+    return kept, len(found) - len(kept)
 
 
 def digest_of(data: bytes | str) -> str:
@@ -334,18 +355,21 @@ class PreviousVersionNotKept(UserWarning):
     it is left at its temporary `.mw-*.tmp` name in the same folder."""
 
 
-def _install(dir_fd: int, tmp: str, name: str, base: str | None, own: str) -> None:
+def _install(dir_fd: int, tmp: str, name: str, base: str | None, own: str, last_check=None) -> None:
     """Put `tmp` in place of `name` only if `name` still holds the bytes with digest `base` (None: absent).
 
     `own` is the digest of the bytes this save wrote into `tmp`. Before the swap `tmp` is ours alone and is
     unlinked on any failure. After the swap nothing is ever unlinked: `tmp` holds what was at `name`, and an
-    editor may still hold it open."""
+    editor may still hold it open. `last_check`, if given, runs just before the swap, with the directory lock
+    held: if it raises, the file is untouched."""
     try:
         if _renameatx is None:
             raise UnsafeDisk('this disk cannot safely hold a record (no exclusive rename); nothing was changed')
         if _digest_at(dir_fd, name) != base:
             raise ConflictError('the record changed on disk since it was read; reload and retry')
         _step('before_swap')
+        if last_check is not None:
+            last_check()
         try:
             _renameatx(dir_fd, tmp, name, _RENAME_EXCL if base is None else _RENAME_SWAP)
         except OSError as exc:
@@ -400,7 +424,7 @@ def _install(dir_fd: int, tmp: str, name: str, base: str | None, own: str) -> No
                         f'and another version is kept in {kept}{note}')
 
 
-def _atomic_write(dir_fd: int, name: str, data: bytes, base: str | None) -> None:
+def _atomic_write(dir_fd: int, name: str, data: bytes, base: str | None, last_check=None) -> None:
     """Old file or complete new file, never a partial one; refused if `name` no longer matches `base`."""
     tmp = f'.mw-{secrets.token_hex(6)}.tmp'
     own = hashlib.sha256(data).hexdigest()
@@ -422,7 +446,7 @@ def _atomic_write(dir_fd: int, name: str, data: bytes, base: str | None) -> None
         except OSError:
             pass
         raise
-    _install(dir_fd, tmp, name, base, own)
+    _install(dir_fd, tmp, name, base, own, last_check)
     _step('renamed')
     _fsync(dir_fd)
     _step('dir_synced')
@@ -510,6 +534,9 @@ def _validate_item(meta: dict, rel: str) -> None:
                     or not all(isinstance(e, dict) for e in entry.get('earlier', [])) \
                     or not isinstance(entry['active'].get('text', ''), str):
                 raise CorruptRecord(f'machine entry {name!r} is malformed')
+            made_tags = entry['active'].get('tags', [])
+            if not isinstance(made_tags, list) or not all(isinstance(t, str) for t in made_tags):
+                raise CorruptRecord(f'machine entry {name!r} has malformed tags')
     if 'proposals' in meta:
         proposals = meta['proposals']
         if not isinstance(proposals, list) \
@@ -535,6 +562,15 @@ class ItemIdentity:
 
 
 @dataclass(frozen=True)
+class Original:
+    """A file in the vault folders, as listed: nothing in it comes from reading the file."""
+    path: str
+    kind: str
+    size: int
+    mtime: float
+
+
+@dataclass(frozen=True)
 class IndexRow:
     fingerprint: str
     path: str
@@ -545,6 +581,7 @@ class IndexRow:
     machine: dict          # field -> active text
     pending_proposals: int
     record: str            # record path relative to the store root
+    machine_tags: tuple[str, ...] = ()   # accepted from a model; provenance is on the entry, apart from `tags`
 
 
 @dataclass(frozen=True)
@@ -651,7 +688,7 @@ class Record:
         rev = self._make_revision(field_, text, model, provider, instruction_version, input_digest, generated_at,
                                   variant)
         if extra:
-            rev.update(extra)
+            rev.update({key: value for key, value in (extra or {}).items() if key not in ('tags', 'tags_dropped')})
         entries = self._block('machine').setdefault('entries', {})
         entry = entries.get(field_)
         if entry is None:
@@ -681,6 +718,10 @@ class Record:
             rev['provider'] = provider
         rev.update({'instruction_version': instruction_version, 'input_digest': input_digest,
                     'generated_at': generated_at or _now()})
+        if field_ == 'tags':
+            rev['tags'], dropped = parse_tags(text)
+            if dropped:
+                rev['tags_dropped'] = dropped
         return rev
 
     # -- proposals
@@ -693,7 +734,7 @@ class Record:
 
     def _suppressed(self, field_: str, instruction_version: str, input_digest: str) -> bool:
         for p in self.proposals:
-            if (p.get('state') == 'rejected' and p.get('field') == field_
+            if (p.get('state') == 'rejected' and not p.get('reasked_at') and p.get('field') == field_
                     and p.get('instruction_version') == instruction_version
                     and p.get('input_digest') == input_digest):
                 return True
@@ -704,17 +745,55 @@ class Record:
                     return True
         return False
 
+    def knows(self, field_: str, instruction_version: str, input_digest: str) -> bool:
+        """Whether this field, instruction and input already has a result here, waiting, accepted or
+        rejected. Asking the model again could only add nothing, so a resumed run asks first."""
+        return self._suppressed(field_, instruction_version, input_digest) or any(
+            p.get('field') == field_ and p.get('instruction_version') == instruction_version
+            and p.get('input_digest') == input_digest and not p.get('reasked_at') for p in self.proposals)
+
+    @staticmethod
+    def _task_of(proposal: dict) -> str | None:
+        """The task that asked. An older proposal has no `task`; its version label is `<task id>.<n>`."""
+        label = proposal.get('instruction_version')
+        return proposal.get('task') or (label.rsplit('.', 1)[0] if isinstance(label, str) and '.' in label else None)
+
+    def rejected_for(self, task: str) -> bool:
+        """Whether a person rejected this task's result for this item. It holds across edits of the
+        instruction, until they ask again (`reask`)."""
+        return any(p.get('state') == 'rejected' and self._task_of(p) == task and not p.get('reasked_at')
+                   for p in self.proposals)
+
+    def reask(self, task: str) -> bool:
+        """The person asks this task about this item again. The rejected result stays, marked, until
+        an identical new one replaces it. Returns True when there was something to lift."""
+        self._writable()
+        found = [p for p in self.meta.get('proposals', []) if p.get('state') == 'rejected' and self._task_of(p) == task
+                 and not p.get('reasked_at')]
+        for p in found:
+            p['reasked_at'] = _now()
+        return bool(found)
+
     def propose(self, field_: str, text: str, *, model: str, instruction_version: str, input_digest: str,
-                provider: str | None = None, generated_at: str | None = None) -> str | None:
-        """Store a proposal. Returns its id, or None if not offered (already rejected, accepted or stored)."""
+                provider: str | None = None, generated_at: str | None = None,
+                confidence: float | None = None, task: str | None = None) -> str | None:
+        """Store a proposal. Returns its id, or None if not offered (already rejected, accepted or stored).
+        `confidence` is kept only when the model gave one (0 to 1). `task` names the task asking, so
+        that a rejection holds for that task and item."""
         self._writable()
         _clean_field(field_)
         rev = self._make_revision(field_, text, model, provider, instruction_version, input_digest, generated_at)
         if self._suppressed(field_, instruction_version, input_digest):
             return None
-        if any(p['id'] == rev['id'] for p in self.proposals):
+        if any(p['id'] == rev['id'] and not p.get('reasked_at') for p in self.proposals):
             return None
+        if self.proposals:
+            self.meta['proposals'] = [p for p in self.proposals if p['id'] != rev['id']]
         rev['field'] = field_
+        if task is not None:
+            rev['task'] = task
+        if confidence is not None:
+            rev['confidence'] = confidence
         rev['state'] = 'pending'
         self.meta.setdefault('proposals', []).append(rev)
         return rev['id']
@@ -784,7 +863,8 @@ class Record:
             fingerprint=self.meta['fingerprint'], path=self.meta['path'], kind=self.meta['kind'],
             work_id=self.meta.get('work_id'), tags=tuple(self.tags), notes=self.notes,
             machine={k: v['active'].get('text', '') for k, v in entries.items()},
-            pending_proposals=len(self.pending_proposals()), record=record_path)
+            pending_proposals=len(self.pending_proposals()), record=record_path,
+            machine_tags=tuple(dict.fromkeys(t for v in entries.values() for t in v['active'].get('tags', ()))))
 
 
 # ---------------------------------------------------------------- store
@@ -834,13 +914,21 @@ def _open_root(path: Path) -> int:
 class RecordStore:
     """Where records live. Build with `in_folder` (default) or `beside` (explicit)."""
 
-    def __init__(self, root: Path, source_root: Path, beside: bool):
+    def __init__(self, root: Path, source_root: Path | None, beside: bool, folders: dict[str, Path] | None = None):
         self.root = root
         self.source_root = source_root
         self.beside = beside
+        self._folders = tuple(folders or ())   # a vault's folder ids; each is an item path's first segment
         self._fds: dict[str, int] = {}
         self._fds['root'] = _open_root(root)
-        self._fds['source'] = self._fds['root'] if beside else _open_root(source_root)
+        try:
+            for key, folder in (folders or {}).items():
+                self._fds['folder:' + key] = _open_root(folder)
+            if folders is None:
+                self._fds['source'] = self._fds['root'] if beside else _open_root(source_root)
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
         """Release the retained root descriptors."""
@@ -875,6 +963,24 @@ class RecordStore:
         return cls(rec.resolve(strict=True), vault, beside=False)
 
     @classmethod
+    def for_vault(cls, record_root: str | os.PathLike, folders: dict[str, str | os.PathLike]) -> 'RecordStore':
+        """Records for a vault of one or more folders, in its record folder, which must already exist. An item's
+        path is `<folder id>/<path inside the folder>`: the id, unlike a folder's name, is unique in the vault
+        and survives the folder moving. Refused if the record folder and any vault folder contain each other."""
+        if not folders or not all(isinstance(key, str) and re.fullmatch(r'[0-9a-f]{32}', key) for key in folders):
+            raise ContainmentError('a vault needs at least one folder, each named by its id')
+        rec = Path(record_root).resolve(strict=True)
+        resolved = {key: Path(folder).resolve(strict=True) for key, folder in folders.items()}
+        for folder in resolved.values():
+            if not folder.is_dir():
+                raise ContainmentError('vault folder is not a folder')
+            if _identity(folder) in _chain(rec):
+                raise ContainmentError('a record folder inside a vault folder is refused')
+            if _identity(rec) in _chain(folder):
+                raise ContainmentError('a vault folder inside the record folder is refused')
+        return cls(rec, None, False, resolved)
+
+    @classmethod
     def beside(cls, original_root: str | os.PathLike, *, confirm_write_beside_original: bool = False) -> 'RecordStore':
         """Records next to each original (`name.ext.md`). Writes into the source folder, so it must be asked for."""
         if confirm_write_beside_original is not True:
@@ -891,25 +997,47 @@ class RecordStore:
             raise RecordError('store is closed')
         return os.dup(self._fds['root' if which == 'root' else 'source'])
 
+    def identity_of(self, folder: str | None = None) -> tuple[int, int]:
+        """(device, inode) of the record root, or of one vault folder, as actually opened."""
+        fd = self._fds.get('root' if folder is None else 'folder:' + folder)
+        if fd is None:
+            raise RecordError('no such folder')
+        st = os.fstat(fd)
+        return (st.st_dev, st.st_ino)
+
+    def _source(self, parts: tuple[str, ...]) -> tuple[int, tuple[str, ...]]:
+        """The folder an item lives in (a fresh descriptor the caller closes) and its path inside that folder."""
+        if not self._folders:
+            return self._root_fd('source'), parts
+        if not self._fds:
+            raise RecordError('store is closed')
+        fd = self._fds.get('folder:' + parts[0])
+        if fd is None or len(parts) < 2 or _is_reserved(parts[1]):
+            raise ContainmentError('not in one of this vault\'s folders')
+        return os.dup(fd), parts[1:]
+
+    @property
+    def folders(self) -> tuple[str, ...]:
+        return self._folders
+
     def _record_parts(self, rel: str) -> tuple[str, ...]:
         parts = check_rel(rel)
         if kind_for(parts[-1]) is None:
             raise UnsupportedKind(f'not a supported item kind: {parts[-1]}')
+        if self._folders and len(parts) > 1 and _is_reserved(parts[1]):
+            raise ContainmentError('reserved folder name')
         return parts[:-1] + (parts[-1] + '.md',)
 
     # -- originals (read-only)
-    def identify(self, rel: str) -> ItemIdentity:
-        """Fingerprint an original: streamed SHA-256 over a read-only descriptor. Unsupported kinds are never opened."""
-        parts = check_rel(rel)
-        kind = kind_for(parts[-1])
-        if kind is None:
-            raise UnsupportedKind(f'not a supported item kind: {parts[-1]}')
-        root_fd = self._root_fd('source')
+    @contextmanager
+    def _original(self, parts: tuple[str, ...]):
+        """An original opened read-only, never through a symlink: (descriptor, stat)."""
+        root_fd, inside = self._source(parts)
         try:
-            dir_fd = _walk(root_fd, parts[:-1])
+            dir_fd = _walk(root_fd, inside[:-1])
             try:
                 try:
-                    fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0), dir_fd=dir_fd)
+                    fd = os.open(inside[-1], os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0), dir_fd=dir_fd)
                 except OSError as exc:
                     if exc.errno == errno.ELOOP:
                         raise ContainmentError('original is a symlink') from exc
@@ -918,28 +1046,93 @@ class RecordStore:
                     st = os.fstat(fd)
                     if not stat.S_ISREG(st.st_mode):
                         raise ContainmentError('original is not a regular file')
-                    h = hashlib.sha256()
-                    while True:
-                        chunk = os.read(fd, _CHUNK)
-                        if not chunk:
-                            break
-                        h.update(chunk)
+                    yield fd, st
                 finally:
                     os.close(fd)
             finally:
                 os.close(dir_fd)
         finally:
             os.close(root_fd)
+
+    def read_original(self, rel: str, limit: int) -> bytes:
+        """The bytes of an original of a supported kind, at most `limit`; a larger file is refused."""
+        parts = check_rel(rel)
+        if kind_for(parts[-1]) is None:
+            raise UnsupportedKind(f'not a supported item kind: {parts[-1]}')
+        with self._original(parts) as (fd, st):
+            if st.st_size > limit:
+                raise TooLarge('original is too large to read here')
+            chunks, total = [], 0
+            while total <= limit:
+                chunk = os.read(fd, _CHUNK)
+                if not chunk:
+                    return b''.join(chunks)
+                total += len(chunk)
+                chunks.append(chunk)
+        raise TooLarge('original is too large to read here')
+
+    def originals(self) -> Iterator[Original | RebuildProblem]:
+        """Every file of a supported kind in the vault's folders, listed and never opened. Dot-files, symlinks
+        and `.sql` names are left out; a folder that cannot be listed is a RebuildProblem and the rest go on."""
+        for key in self._folders or ('',):
+            fd, prefix = (self._root_fd('source'), ()) if not key else (os.dup(self._fds['folder:' + key]), (key,))
+            try:
+                yield from self._list(fd, prefix)
+            finally:
+                os.close(fd)
+
+    def _list(self, fd: int, prefix: tuple[str, ...]) -> Iterator[Original | RebuildProblem]:
+        try:
+            with os.scandir(fd) as it:
+                children = sorted(it, key=lambda e: e.name)
+        except OSError as exc:
+            yield RebuildProblem('/'.join(prefix) or '.', f'cannot list folder: {exc.strerror}')
+            return
+        for entry in children:
+            name = entry.name
+            where = prefix + (name,)
+            # The reserved name is refused at the top of each folder, which is one segment down in a vault.
+            if name.startswith('.') or (len(prefix) == (1 if self._folders else 0) and _is_reserved(name)):
+                continue
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    sub = _open_dir(name, fd, False)
+                    try:
+                        yield from self._list(sub, where)
+                    finally:
+                        os.close(sub)
+                    continue
+                kind = kind_for(name)
+                if kind is not None and entry.is_file(follow_symlinks=False):
+                    st = entry.stat(follow_symlinks=False)
+                    yield Original('/'.join(where), kind, st.st_size, st.st_mtime)
+            except (OSError, ContainmentError) as exc:
+                yield RebuildProblem('/'.join(where), f'cannot read: {exc}')
+
+    def identify(self, rel: str) -> ItemIdentity:
+        """Fingerprint an original: streamed SHA-256 over a read-only descriptor. Unsupported kinds are never opened."""
+        parts = check_rel(rel)
+        kind = kind_for(parts[-1])
+        if kind is None:
+            raise UnsupportedKind(f'not a supported item kind: {parts[-1]}')
+        h = hashlib.sha256()
+        with self._original(parts) as (fd, st):
+            while True:
+                chunk = os.read(fd, _CHUNK)
+                if not chunk:
+                    break
+                h.update(chunk)
         return ItemIdentity(h.hexdigest(), rel, kind, st.st_size)
 
     def _original_exists(self, rel: str) -> bool:
         try:
-            parts = check_rel(rel)
-            root_fd = self._root_fd('source')
+            root_fd, inside = self._source(check_rel(rel))
             try:
-                dir_fd = _walk(root_fd, parts[:-1])
+                dir_fd = _walk(root_fd, inside[:-1])
                 try:
-                    os.stat(parts[-1], dir_fd=dir_fd, follow_symlinks=False)
+                    os.stat(inside[-1], dir_fd=dir_fd, follow_symlinks=False)
                     return True
                 finally:
                     os.close(dir_fd)
@@ -1006,8 +1199,9 @@ class RecordStore:
             raise ContainmentError('record location does not match its identity')
         return parts
 
-    def save(self, record: Record) -> None:
-        """Atomically write the record; refuse if the file on disk is not the one that was read."""
+    def save(self, record: Record, last_check=None) -> None:
+        """Atomically write the record; refuse if the file on disk is not the one that was read.
+        `last_check` may raise to call the save off at the last moment, under the write lock."""
         parts = self._destination(record)
         record._writable()
         if _check_schema(record.meta):  # pragma: no cover - guarded by read_only
@@ -1037,7 +1231,7 @@ class RecordStore:
                     on_disk = None if current is None else hashlib.sha256(current).hexdigest()
                     if on_disk != record._base:
                         raise ConflictError('the record changed on disk since it was read; reload and retry')
-                    _atomic_write(dir_fd, parts[-1], data, record._base)
+                    _atomic_write(dir_fd, parts[-1], data, record._base, last_check)
                 finally:
                     fcntl.flock(dir_fd, fcntl.LOCK_UN)
             finally:

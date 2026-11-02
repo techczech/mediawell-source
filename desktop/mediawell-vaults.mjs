@@ -205,6 +205,9 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
   // id or index key: { operation, body, vault, folder }. Each revocation or cancellation may hold a
   // pool slot, and each is retried before the next operation.
   const stranded = new Map();
+  // Counts changes to what a task may reach. A place carries the count it was looked up at, and
+  // the engine refuses one older than the last change it was told of.
+  let workEpoch = 1;
   let grantsOf = null, ownerEpoch = 0, queue = Promise.resolve(), restarts = 0;
 
   const serial = work => { const result = queue.then(work, work); queue = result.catch(() => {}); return result; };
@@ -316,6 +319,11 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
     for (const [key, request] of [...stranded]) if (stranded.has(key) && !await attempt(key, request)) break;
   }
 
+  // A task must not outlive what it read through: this returns once the engine has fenced the
+  // vault and any worker on it has gone, and is owed like a revocation otherwise. The vault's own
+  // release does the same through `index-close`.
+  const fenceTasks = (id, folder) => attempt(`tasks-${id}-${folder}`, { operation: 'task-revoke', body: { vaultId: id, epoch: ++workEpoch }, vault: id, folder });
+
   async function releaseVault(id) {
     const held = grants.get(id);
     grants.delete(id);
@@ -329,6 +337,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
   }
 
   async function releaseFolder(id, folder) {
+    await fenceTasks(id, folder);
     const held = grants.get(id), location = held?.get(folder);
     held?.delete(folder);
     if (location) await release(location, id, folder);
@@ -341,7 +350,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
   async function makeRoom(id, wanted) {
     const released = [];
     const others = () => [...grants].filter(([other]) => other !== id);
-    const taken = () => others().reduce((sum, [, held]) => sum + held.size, 0) + [...stranded.values()].filter(entry => entry.operation !== 'index-close').length;
+    const taken = () => others().reduce((sum, [, held]) => sum + held.size, 0) + [...stranded.values()].filter(entry => !['index-close', 'task-revoke'].includes(entry.operation)).length;
     for (const [other] of others()) {
       if (taken() + wanted <= VAULT_LIMITS.folders) break;
       if (!await releaseVault(other)) break;
@@ -679,6 +688,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
       try { saved = await file.write(store); }
       catch (error) { if (made) await unmake(made); throw error; }
       picks.delete(token);
+      await fenceTasks(id, 'record');
       return { ...vaultView(vault, await Promise.all(stored(vault).map(item => inspect(item)))), ...unconfirmed(saved) };
     }),
 
@@ -713,6 +723,23 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
       const vault = vaultIn(await file.read(), vaultId(id));
       return (await inspect(vault.record, { probe: true })).state === 'available' ? vault.record.path : null;
     }),
+
+    // Where an open vault's files are, for tasks (main process only, never sent to the window):
+    // the folders still the ones chosen, and the record folder. A folder that is away stays out,
+    // as it does on open. Null when the vault is not open or its record folder is away: a task has
+    // nowhere to write.
+    workPlace: id => serial(async () => {
+      const vault = vaultIn(await file.read(), vaultId(id));
+      if (!grants.has(id)) return null;
+      const checks = await Promise.all(stored(vault).map(entry => inspect(entry, { probe: true })));
+      const place = (entry, check) => ({ path: entry.path, device: check.device, inode: entry.inode });
+      const record = checks[vault.folders.length];
+      const folders = vault.folders.flatMap((folder, index) => checks[index].state === 'available' ? [{ id: folder.id, ...place(folder, checks[index]) }] : []);
+      return record.state === 'available' && folders.length ? { epoch: workEpoch, record: place(vault.record, record), folders } : null;
+    }),
+
+    // The vaults open now. A task runs only in one of these.
+    opened: () => [...grants.keys()],
 
     // Re-checks every folder and the record folder, then grants what is still the chosen folder.
     // A folder that is away stays out; the rest of the vault opens.

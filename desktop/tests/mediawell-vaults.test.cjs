@@ -21,7 +21,7 @@ function fakeRuntime() {
   let next = 0;
   const runtime = {
     state: { status: 'ready' }, token: 'engine-1', project: { data: '/synthetic', importRoot: null }, grants: [], revoked: [], cancelled: [], live: new Set(), stale: new Set(), restarts: 0,
-    failRevoke: 0, failCancel: 0, failIndexClose: 0, failRestart: false, stuck: false, refuseGrant: false, grantFault: null, indexes: new Set(),
+    failRevoke: 0, failCancel: 0, failIndexClose: 0, failTaskRevoke: 0, taskRevoked: [], failRestart: false, stuck: false, refuseGrant: false, grantFault: null, indexes: new Set(),
     engineRunning: () => runtime.stuck || runtime.state.status === 'ready',
     async switchProject(project) {
       assert.equal(project, runtime.project);
@@ -50,6 +50,11 @@ function fakeRuntime() {
         if (runtime.failCancel > 0) { runtime.failCancel--; throw new Error('engine unreachable'); }
         runtime.cancelled.push(body.operationId);
         return Response.json({ operationId: body.operationId, cancelled: true });
+      }
+      if (operation === 'task-revoke') {
+        if (runtime.failTaskRevoke > 0) { runtime.failTaskRevoke--; return Response.json({ detail: 'still stopping' }, { status: 409 }); }
+        runtime.taskRevoked.push(body);
+        return Response.json({ vaultId: body.vaultId, revoked: true });
       }
       assert.equal(operation, 'revoke');
       if (runtime.failRevoke > 0) { runtime.failRevoke--; throw new Error('engine unreachable'); }
@@ -595,6 +600,45 @@ test('a stopped engine has no grants to revoke and vaults still list', async t =
   assert.equal((await authority.list()).vaults.length, 1);
   await assert.rejects(authority.open(created.vaultId), /prepare its engine/);
   assert.deepEqual(await authority.remove(created.vaultId), { removed: true, accessReleased: true });
+});
+
+test('a task learns where a vault is only while it is open, and never a folder that is away', async t => {
+  const { authority, newVault, folder, runtime } = await fixture(t);
+  const lectures = await folder('Lectures'), seminars = await folder('Seminars');
+  const { vaultId } = await newVault('Tasks', [lectures, seminars]);
+  assert.equal(await authority.workPlace(vaultId), null, 'not open yet');
+  await authority.open(vaultId);
+  assert.deepEqual(authority.opened(), [vaultId]);
+  const place = await authority.workPlace(vaultId);
+  assert.deepEqual(place.folders.map(entry => entry.path), [lectures, seminars]);
+  assert.equal(place.record.path.endsWith('Tasks record'), true);
+  await fs.rename(seminars, `${seminars} moved`);
+  assert.deepEqual((await authority.workPlace(vaultId)).folders.map(entry => entry.path), [lectures]);
+  await fs.rename(place.record.path, `${place.record.path} moved`);
+  assert.equal(await authority.workPlace(vaultId), null, 'no record folder, nowhere to write');
+  await authority.close(vaultId);
+  assert.deepEqual(authority.opened(), []);
+  assert.equal(runtime.state.status, 'ready');
+});
+
+test('removing, moving or replacing a folder stops tasks first, and access is not reported gone until they have', async t => {
+  const { authority, newVault, folder, runtime, dialog } = await fixture(t);
+  const lectures = await folder('Lectures'), seminars = await folder('Seminars'), third = await folder('Third');
+  const { vaultId, folders } = await newVault('Tasks', [lectures, seminars, third]);
+  await authority.open(vaultId);
+  const before = (await authority.workPlace(vaultId)).epoch;
+  runtime.failTaskRevoke = 2;
+  runtime.failRestart = true;
+  const first = await authority.removeFolder(vaultId, folders[1].folderId);
+  assert.equal(first.accessReleased, false, 'a worker that may still be reading is not reported gone');
+  runtime.failRestart = false;
+  const second = await authority.removeFolder(vaultId, folders[2].folderId);
+  assert.equal(second.accessReleased, true);
+  assert.ok(runtime.taskRevoked.length >= 2);
+  const after = (await authority.workPlace(vaultId)).epoch;
+  assert.ok(after > before, 'a place looked up before the change is now stale');
+  assert.equal(runtime.taskRevoked.at(-1).epoch, after);
+  dialog.paths = [];
 });
 
 test('the teaching example keeps its folder confinement', async t => {

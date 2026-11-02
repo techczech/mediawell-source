@@ -1,0 +1,1140 @@
+"""Tasks and the runner. Made-up items in temporary folders and a fake model; no real model runs.
+
+Most tests call the runner's own loop. `test_through_job_manager` starts the real worker through
+JobManager, with the fake model planted by a temporary `sitecustomize`, since nothing in the app
+may offer a way to name one.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import unittest
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from rag_worker import task_ledger as ledger, task_models, task_runner as runner, task_scope, vault_record  # noqa: E402
+from rag_worker.desktop_config import DesktopError  # noqa: E402
+from rag_worker.storage import database  # noqa: E402
+from rag_worker.task_models import THIS_MAC, ItemFailed, ModelInfo, ModelRef, ModelResult, ModelUnavailable  # noqa: E402
+from rag_worker.task_runner import Place, TaskRuns, handle, run_items, vault_store  # noqa: E402
+from rag_worker.task_store import TaskError  # noqa: E402
+from rag_worker.vault_index import VaultIndexes, indexes  # noqa: E402
+from rag_worker.vault_record import RecordStore  # noqa: E402
+
+ROOT = Path(__file__).parents[1]
+VAULT, ONE, TWO = 'a' * 32, '1' * 32, '2' * 32
+FAKE = {'source': 'fake', 'id': 'reader'}
+ALL_KINDS = frozenset({'text', 'pdf', 'document', 'image', 'audio', 'video'})
+
+
+class FakeModel:
+    def __init__(self, runs=THIS_MAC, provider=None, reads=ALL_KINDS):
+        self.runs, self.provider, self.reads = runs, provider, reads
+        self.seen, self.fail, self.issue, self.stop_after = [], set(), None, None
+        self.seconds = iter(())
+
+    def info(self, ref):
+        return ModelInfo('Fake reader', self.reads, self.runs, self.provider)
+
+    def ready(self, ref):
+        return self.issue
+
+    def call(self, ref, request):
+        data = request.read()
+        self.seen.append(data)
+        if data in self.fail:
+            raise ItemFailed('The model could not read this one.')
+        if self.stop_after is not None and len(self.seen) >= self.stop_after:
+            self.issue = 'Fake reader is not on this Mac.'
+        return ModelResult(f'{request.instruction}: {data.decode("utf-8", "replace")}', confidence=.9)
+
+
+class FakeManager:
+    """JobManager's surface. A started job runs when the test says."""
+
+    def __init__(self):
+        self.started, self.is_busy = [], False
+
+    def busy(self):
+        return self.is_busy
+
+    def job(self):
+        return {'task_run_id': self.started[-1]['run_id'] if self.is_busy else None}
+
+    def start(self, operation, payload):
+        assert operation == 'task'
+        self.started.append(payload)
+
+    def pause(self):
+        pass
+
+    def stop(self):
+        self.is_busy = False
+
+
+def write(folder, rel, data=None, age=600):
+    path = folder / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes((rel if data is None else data).encode() if not isinstance(data, bytes) else data)
+    when = time.time() - age
+    os.utime(path, (when, when))
+    return path
+
+
+def spec(**changes):
+    return {'name': 'Describe', 'instruction': 'Describe it', 'model': FAKE, 'output': {'kind': 'description'},
+            'scope': {'type': 'vault'}} | changes
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.base = tempfile.TemporaryDirectory()
+        self.addCleanup(self.base.cleanup)
+        base = Path(self.base.name).resolve()
+        self.base_path = base
+        self.one, self.two, self.record = base / 'one', base / 'two', base / 'record'
+        for folder in (self.one, self.two, self.record):
+            folder.mkdir()
+        indexes._base = base / 'indexes'
+        self.addCleanup(setattr, indexes, '_base', None)
+        self.addCleanup(indexes.close, VAULT)
+        indexes.open(VAULT)
+        self.model = FakeModel()
+        task_models.register_source('fake', self.model)
+        self.addCleanup(task_models._sources.pop, 'fake', None)
+        self.manager = FakeManager()
+
+    def place(self):
+        def where(path, **extra):
+            seen = os.stat(path)
+            return dict(path=str(path), device=str(seen.st_dev), inode=str(seen.st_ino), **extra)
+        return Place(VAULT, where(self.record), (where(self.one, id=ONE), where(self.two, id=TWO)))
+
+    def verb(self, verb, **args):
+        return handle(self.manager, self.place(), verb, args)
+
+    def work(self, run_id=None, cancelled=lambda: False):
+        """Do what the worker would do for the last job started."""
+        run_id = run_id or self.manager.started[-1]['run_id']
+        with vault_store(self.place()) as store:
+            run_items(store, run_id, cancelled, lambda **_: None)
+        return self.verb('status', runId=run_id)
+
+    def store(self):
+        store = RecordStore.for_vault(self.record, {ONE: self.one, TWO: self.two})
+        self.addCleanup(store.close)
+        return store
+
+    def tree(self):
+        return {str(p): p.read_bytes() for folder in (self.one, self.two) for p in sorted(folder.rglob('*')) if p.is_file()}
+
+    def records(self):
+        return sorted(str(p.relative_to(self.record)) for p in self.record.rglob('*.md') if p.parts[-2] != '_multiwell')
+
+
+class TaskStoreTests(Base):
+    def test_a_task_survives_and_editing_keeps_the_earlier_version(self):
+        task = self.verb('create', spec=spec())
+        edited = self.verb('edit', taskId=task['id'], changes={'instruction': 'Describe it briefly'})
+        self.assertEqual((edited['version'], edited['instruction']), (2, 'Describe it briefly'))
+        unchanged = self.verb('edit', taskId=task['id'], changes={'instruction': 'Describe it briefly', 'review': False})
+        self.assertEqual(unchanged['version'], 2)
+        # A fresh store is a relaunch: the file is all there is.
+        again = self.verb('get', taskId=task['id'])
+        self.assertEqual([v['instruction'] for v in again['versions']], ['Describe it', 'Describe it briefly'])
+        self.assertFalse(again['review'])
+        self.assertIn('Describe it briefly', (self.record / '_multiwell/tasks.md').read_text())
+
+    def test_review_is_on_unless_turned_off_and_a_bad_task_is_refused(self):
+        self.assertTrue(self.verb('create', spec=spec())['review'])
+        for bad in (spec(scope={'type': 'kind', 'kinds': ['sql']}), spec(scope={'type': 'item', 'path': '../x.txt'}),
+                    spec(scope={'type': 'selection', 'paths': ['/etc/passwd']}), spec(schedule='hourly'), spec(review='no'),
+                    spec(output={'kind': 'poem'}), spec(instruction=' ')):
+            with self.assertRaises(TaskError):
+                self.verb('create', spec=bad)
+
+    def test_two_tasks_do_not_suppress_each_other(self):
+        write(self.one, 'a.txt')
+        first = self.verb('create', spec=spec())
+        second = self.verb('create', spec=spec(name='Other', instruction='Say what it is'))
+        self.verb('run', taskId=first['id'])
+        self.work()
+        self.verb('run', taskId=second['id'])
+        self.work()
+        self.assertEqual(len(self.store().load(f'{ONE}/a.txt').proposals), 2)
+
+    def test_a_damaged_tasks_file_is_refused_and_left_alone(self):
+        self.verb('create', spec=spec())
+        file = self.record / '_multiwell/tasks.md'
+        damaged = file.read_text().replace('versions:', 'versions_gone:')
+        file.write_text(damaged)
+        with self.assertRaises(TaskError):
+            self.verb('create', spec=spec())
+        self.assertEqual(file.read_text(), damaged)
+
+
+class ScopeTests(Base):
+    def fill(self):
+        write(self.one, 'a.txt')
+        write(self.one, 'sub/b.png')
+        write(self.two, 'c.mp3')
+        write(self.two, 'dump.sql', 'secret')
+        write(self.two, 'dump.sql.txt', 'secret')
+        write(self.two, 'x.sql/inner.txt', 'secret')
+        write(self.one, '.hidden.txt')
+        (self.one / 'link.txt').symlink_to(self.one / 'a.txt')
+
+    def test_each_scope(self):
+        self.fill()
+        store = self.store()
+        store.save(self._tagged(store))
+        paths = lambda scope: [entry.path for entry in task_scope.resolve(store, scope)]  # noqa: E731
+        everything = [f'{ONE}/a.txt', f'{ONE}/sub/b.png', f'{TWO}/c.mp3']
+        self.assertEqual(paths({'type': 'vault'}), everything)
+        self.assertEqual(paths({'type': 'folder', 'path': f'{ONE}/sub'}), [f'{ONE}/sub/b.png'])
+        self.assertEqual(paths({'type': 'folder', 'path': TWO}), [f'{TWO}/c.mp3'])
+        self.assertEqual(paths({'type': 'kind', 'kinds': ['audio', 'image']}), everything[1:])
+        self.assertEqual(paths({'type': 'tag', 'tag': 'kept'}), [f'{ONE}/a.txt'])
+        self.assertEqual(paths({'type': 'item', 'path': f'{TWO}/c.mp3'}), [f'{TWO}/c.mp3'])
+        self.assertEqual(paths({'type': 'selection', 'paths': everything[:2]}), everything[:2])
+
+    @staticmethod
+    def _tagged(store):
+        record = store.create(store.identify(f'{ONE}/a.txt'))
+        record.add_tag('kept')
+        return record
+
+    def test_sql_is_never_given_to_a_model_even_when_named(self):
+        self.fill()
+        before = self.tree()
+        named = [f'{TWO}/dump.sql', f'{TWO}/dump.sql.txt', f'{TWO}/x.sql/inner.txt']
+        task = self.verb('create', spec=spec(scope={'type': 'selection', 'paths': named}))
+        self.verb('run', taskId=task['id'])
+        status = self.work()
+        self.assertEqual((status['done'], status['failed']), (0, 3))
+        self.assertEqual(self.model.seen, [])
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.tree(), before)
+
+    def test_sample_picks_five_that_differ_the_same_way_each_time(self):
+        for n in range(30):
+            write(self.one, f'scans/s{n}.png', 'x' * (n + 1))
+        for n in range(6):
+            write(self.two, f'talk/t{n}.mp3', 'x' * 900)
+            write(self.two, f'papers/p{n}.pdf')
+        items = task_scope.listed(self.store())
+        chosen = task_scope.pick_sample(items)
+        self.assertEqual(len(chosen), 5)
+        self.assertEqual({entry.kind for entry in chosen}, {'image', 'audio', 'pdf'})
+        self.assertEqual(chosen, task_scope.pick_sample(list(reversed(items))))
+        pictures = [entry for entry in items if entry.kind == 'image']
+        sizes = [entry.size for entry in task_scope.pick_sample(pictures)]
+        self.assertGreater(max(sizes) - min(sizes), 15, 'one kind: chosen to differ in size')
+        self.assertEqual(len(task_scope.pick_sample(items[:3])), 3)
+
+    def test_coverage_matches_what_the_record_holds(self):
+        write(self.one, 'a.txt')
+        write(self.one, 'b.txt')
+        write(self.one, 'c.png')
+        task = self.verb('create', spec=spec(review=False, scope={'type': 'kind', 'kinds': ['text']}))
+        self.verb('run', taskId=task['id'])
+        self.work()
+        other = self.verb('create', spec=spec(name='Topics', output={'kind': 'field', 'name': 'Topics'}, scope={'type': 'item', 'path': f'{ONE}/c.png'}))
+        self.verb('run', taskId=other['id'])
+        self.work()
+        found = self.verb('coverage')['kinds']
+        self.assertEqual(found['text'], {'items': 2, 'recorded': 2, 'fields': {'description': 2}, 'waiting': 0})
+        self.assertEqual(found['image'], {'items': 1, 'recorded': 1, 'fields': {}, 'waiting': 1})
+        rows = self.store().rebuild_all()[0]
+        self.assertEqual(sum(len(row.machine) for row in rows), 2)
+
+    def test_time_range_is_a_low_and_a_high_or_nothing(self):
+        self.assertEqual(task_scope.time_range({'image': 10}, {'image': [1.0, 3.0]})['low_seconds'], 10)
+        self.assertEqual(task_scope.time_range({'image': 10}, {'image': [1.0, 3.0]})['high_seconds'], 30)
+        self.assertFalse(task_scope.time_range({'image': 10}, {'image': [2.0]})['measured'])
+        self.assertFalse(task_scope.time_range({'image': 10}, {'image': [2.0, 2.0]})['measured'])
+        partly = task_scope.time_range({'image': 10, 'audio': 1}, {'image': [1.0, 3.0]})
+        self.assertEqual((partly['measured'], partly['unmeasured']), (False, ['audio']))
+
+
+class RunnerTests(Base):
+    def task(self, **changes):
+        return self.verb('create', spec=spec(**changes))
+
+    def test_review_on_writes_only_proposals_and_review_off_marks_entries(self):
+        write(self.one, 'a.txt')
+        store = self.store()
+        record = store.create(store.identify(f'{ONE}/a.txt'))
+        record.add_tag('mine')
+        record.set_notes('my note')
+        record.set_body('my text\n')
+        store.save(record)
+        before = self.tree()
+        task = self.task()
+        self.verb('run', taskId=task['id'])
+        self.work()
+        kept = self.store().load(f'{ONE}/a.txt')
+        self.assertEqual(kept.machine_entry('description'), None)
+        self.assertEqual(kept.pending_proposals()[0]['confidence'], .9)
+        self.verb('edit', taskId=task['id'], changes={'review': False, 'instruction': 'Again'})
+        self.verb('run', taskId=task['id'])
+        self.work()
+        kept = self.store().load(f'{ONE}/a.txt')
+        entry = kept.machine_entry('description')['active']
+        self.assertEqual((entry['model'], entry['instruction_version'], entry['input_digest']),
+                         ('Fake reader', f"{task['id']}.2", hashlib.sha256(b'a.txt').hexdigest()))
+        self.assertTrue(entry['generated_at'])
+        self.assertNotIn('provider', entry)
+        self.assertEqual((kept.tags, kept.notes, kept.body), (['mine'], 'my note', 'my text\n'))
+        self.assertEqual(self.tree(), before)
+
+    def test_a_failed_item_is_listed_and_the_rest_go_on(self):
+        for n in range(5):
+            write(self.one, f'{n}.txt')
+        self.model.fail = {b'2.txt'}
+        task = self.task()
+        self.verb('run', taskId=task['id'])
+        status = self.work()
+        self.assertEqual((status['state'], status['done'], status['failed']), ('finished', 4, 1))
+        self.assertEqual(self.verb('failures', runId=status['runId'])['failures'],
+                         [{'path': f'{ONE}/2.txt', 'reason': 'The model could not read this one.'}])
+
+    def test_a_file_gone_since_the_plan_is_listed(self):
+        write(self.one, 'a.txt')
+        path = write(self.one, 'b.txt')
+        task = self.task()
+        self.verb('run', taskId=task['id'])
+        run_id = self.manager.started[-1]['run_id']
+        with vault_store(self.place()) as store:
+            ledger.plan_items(run_id, task_scope.resolve(store, {'type': 'vault'}), 1)
+        path.unlink()
+        status = self.work()
+        self.assertEqual((status['done'], status['failed']), (1, 1))
+        self.assertIn('no longer', self.verb('failures', runId=run_id)['failures'][0]['reason'])
+
+    def test_a_paused_run_resumes_without_repeating(self):
+        for n in range(6):
+            write(self.one, f'{n}.txt')
+        task = self.task()
+        self.verb('run', taskId=task['id'])
+        calls = iter([False, False, True])
+        status = self.work(cancelled=lambda: next(calls, True))
+        self.assertEqual((status['state'], status['done'], status['remaining']), ('paused', 2, 4))
+        resumed = self.verb('run', taskId=task['id'])
+        self.assertEqual(resumed['runId'], status['runId'])
+        self.assertEqual(self.work()['state'], 'finished')
+        self.assertEqual(len(self.model.seen), 6)
+        self.assertEqual(sum(len(self.store().load(f'{ONE}/{n}.txt').proposals) for n in range(6)), 6)
+
+    def test_a_crash_after_the_save_repeats_nothing(self):
+        write(self.one, 'a.txt')
+        write(self.one, 'b.txt')
+        task = self.task(review=False)
+        self.verb('run', taskId=task['id'])
+        real = ledger.finish_item
+
+        def crash(row, *args, **kwargs):
+            raise SystemExit('power cut')
+        with mock.patch.object(ledger, 'finish_item', crash), self.assertRaises(SystemExit):
+            self.work()
+        self.assertEqual(self.verb('status', runId=self.manager.started[-1]['run_id'])['state'], 'paused')
+        self.assertIs(ledger.finish_item, real)
+        self.verb('run', taskId=task['id'])
+        status = self.work()
+        self.assertEqual((status['done'], status['skipped']), (1, 1))
+        self.assertEqual(len(self.model.seen), 2, 'the saved item is not given to the model again')
+        self.assertEqual(self.store().load(f'{ONE}/a.txt').machine_entry('description')['earlier'], [])
+
+    def test_a_person_saving_at_the_same_moment_keeps_their_change(self):
+        write(self.one, 'a.txt')
+        task = self.task(review=False)
+        self.verb('run', taskId=task['id'])
+        real, raced = RecordStore.save, []
+
+        def save(store, record, last_check=None):
+            if not raced:
+                raced.append(1)
+                other = self.store()
+                mine = other.create(other.identify(f'{ONE}/a.txt'))
+                mine.add_tag('mine')
+                other.save(mine)
+            real(store, record, last_check)
+        with mock.patch.object(RecordStore, 'save', save):
+            status = self.work()
+        self.assertEqual(status['done'], 1)
+        kept = self.store().load(f'{ONE}/a.txt')
+        self.assertEqual(kept.tags, ['mine'])
+        self.assertIsNotNone(kept.machine_entry('description'))
+
+    def test_a_changed_original_is_reported_never_rekeyed(self):
+        path = write(self.one, 'a.txt')
+        task = self.task()
+        self.verb('run', taskId=task['id'])
+        self.work()
+        path.write_bytes(b'different')
+        self.verb('edit', taskId=task['id'], changes={'instruction': 'Again'})
+        self.verb('run', taskId=task['id'])
+        status = self.work()
+        self.assertEqual(status['failed'], 1)
+        self.assertIn('changed', self.verb('failures', runId=status['runId'])['failures'][0]['reason'])
+
+    def test_a_rejected_result_is_not_asked_for_again(self):
+        write(self.one, 'a.txt')
+        task = self.task()
+        self.verb('run', taskId=task['id'])
+        self.work()
+        store = self.store()
+        record = store.load(f'{ONE}/a.txt')
+        record.reject_proposal(record.proposals[0]['id'])
+        store.save(record)
+        self.verb('run', taskId=task['id'])
+        status = self.work()
+        self.assertEqual((status['skipped'], len(self.model.seen)), (1, 1))
+
+    def test_sample_writes_nothing_and_keeps_the_same_five(self):
+        for n in range(9):
+            write(self.one, f'{n}.txt', 'x' * n)
+        task = self.task()
+        first = self.verb('sample', taskId=task['id'])
+        self.work()
+        second = self.verb('sample', taskId=task['id'], candidates=[
+            {'model': FAKE, 'instruction': 'One way'}, {'model': FAKE, 'instruction': 'Another way'}])
+        self.work()
+        shown = self.verb('sampleResults', runId=second['runId'])
+        self.assertEqual(len(shown['items']), 10)
+        self.assertTrue(shown['items'][1]['result']['text'].startswith('Another way'))
+        one = {row['path'] for row in self.verb('sampleResults', runId=first['runId'])['items']}
+        self.assertEqual(len(one), 5)
+        self.assertEqual(one, {row['path'] for row in shown['items']})
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.store().rebuild_all(), ([], []))
+        self.assertEqual(self.verb('coverage')['kinds']['text'], {'items': 9, 'recorded': 0, 'fields': {}, 'waiting': 0})
+
+    def test_time_range_comes_from_what_was_measured(self):
+        for n in range(6):
+            write(self.one, f'{n}.txt')
+        task = self.task()
+        self.assertFalse(self.verb('timeRange', taskId=task['id'])['measured'])
+        clock = iter([0, 2, 0, 4, 0, 3, 0, 3, 0, 3])
+        real = task_models.call_model
+        self.verb('sample', taskId=task['id'])
+        with mock.patch.object(runner, 'call_model', lambda ref, request, vault_id: real(ref, request, vault_id=vault_id, clock=lambda: next(clock))):
+            self.work()
+        shown = self.verb('timeRange', taskId=task['id'])
+        self.assertEqual((shown['measured'], shown['low_seconds'], shown['high_seconds'], shown['items']), (True, 12, 24, 6))
+
+    def test_a_model_that_goes_away_makes_the_run_wait(self):
+        for n in range(4):
+            write(self.one, f'{n}.txt')
+        self.model.stop_after = 2
+        task = self.task()
+        self.verb('run', taskId=task['id'])
+        status = self.work()
+        self.assertEqual((status['state'], status['done'], status['failed']), ('waiting', 2, 0))
+        self.assertIn('not on this Mac', status['reason'])
+        self.model.issue = self.model.stop_after = None
+        self.assertEqual(self.verb('tick', idleSeconds=0)['started'], status['runId'])
+        self.assertEqual(self.work()['done'], 4)
+
+    def test_a_model_that_is_missing_at_the_start_waits_and_runs_nothing(self):
+        write(self.one, 'a.txt')
+        self.model.issue = 'Fake reader is not on this Mac.'
+        status = self.verb('run', taskId=self.task()['id'])
+        self.assertEqual(status['state'], 'waiting')
+        self.assertEqual(self.manager.started, [])
+
+    def test_one_task_at_a_time_and_the_next_waits(self):
+        write(self.one, 'a.txt')
+        first, second = self.task(), self.task(name='Other')
+        self.verb('run', taskId=first['id'])
+        self.manager.is_busy = True
+        queued = self.verb('run', taskId=second['id'])
+        self.assertEqual(queued['state'], 'queued')
+        self.assertEqual(len(self.manager.started), 1)
+        self.manager.is_busy = False
+        self.work(self.manager.started[0]['run_id'])
+        self.assertEqual(self.verb('tick', idleSeconds=0)['started'], queued['runId'])
+
+    def test_stop_keeps_results_and_ends_the_run(self):
+        for n in range(3):
+            write(self.one, f'{n}.txt')
+        task = self.task()
+        self.verb('run', taskId=task['id'])
+        run_id = self.manager.started[-1]['run_id']
+        calls = iter([False, True])
+        self.work(cancelled=lambda: next(calls, True))
+        stopped = self.verb('stop', runId=run_id)
+        self.assertEqual(stopped['state'], 'stopped')
+        self.assertEqual(self.records(), [f'{ONE}/0.txt.md'])
+        self.assertNotEqual(self.verb('run', taskId=task['id'])['runId'], run_id)
+
+    def test_a_new_kind_of_work_needs_no_change_to_the_runner(self):
+        write(self.one, 'a.txt')
+        stored = {}
+
+        class Vectors:
+            def already_done(self, job):
+                return job.identity.fingerprint in stored
+
+            def accept(self, outcome):
+                if outcome.result.payload is None:
+                    raise ItemFailed('No vector.')
+
+            def deliver(self, job, outcome):
+                stored[job.identity.fingerprint] = outcome.result.payload
+
+        class Embedder(FakeModel):
+            def call(self, ref, request):
+                return ModelResult(payload=[0.0] * 768)
+        task_models.register_source('fake', Embedder())
+        with mock.patch.dict(runner.WORK, {'vectors': Vectors()}), mock.patch.dict(runner.OUTPUTS, {'embedding': 'vectors'}), \
+                mock.patch.dict('rag_worker.task_store.OUTPUTS', {'embedding': 'vectors'}):
+            task = self.task(output={'kind': 'embedding'})
+            self.verb('run', taskId=task['id'])
+            status = self.work()
+        self.assertEqual((status['done'], len(next(iter(stored.values())))), (1, 768))
+        self.assertEqual(self.records(), [])
+
+    def test_a_vault_folder_swapped_for_another_is_refused(self):
+        write(self.one, 'a.txt')
+        place = self.place()
+        moved = self.base_path / 'other'
+        self.one.rename(moved)
+        self.one.mkdir()
+        with self.assertRaises(DesktopError):
+            handle(self.manager, place, 'list', {})
+
+
+class CheckTests(Base):
+    """The one place ticket 28's check goes: it refuses unless a source says it runs on this Mac."""
+
+    def test_only_a_model_that_says_it_runs_here_is_used(self):
+        write(self.one, 'a.txt')
+        before = self.tree()
+        task = self.verb('create', spec=spec(review=False))
+        for model in (FakeModel(runs='leaves-this-mac', provider='SomeCompany'), FakeModel(runs=task_models.UNKNOWN)):
+            task_models.register_source('fake', model)
+            status = self.verb('run', taskId=task['id'])
+            self.assertEqual(status['state'], 'refused')
+            self.assertEqual(self.manager.started, [])
+            self.assertEqual(model.seen, [])
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.tree(), before)
+        self.assertEqual(self.verb('tick', idleSeconds=9999)['started'], None)
+
+    def test_every_call_is_checked_not_only_the_start(self):
+        write(self.one, 'a.txt')
+        write(self.one, 'b.txt')
+        task = self.verb('create', spec=spec())
+        self.verb('run', taskId=task['id'])
+        self.model.runs = 'leaves-this-mac'
+        status = self.work()
+        self.assertEqual((status['state'], status['done']), ('refused', 0))
+        self.assertEqual(self.model.seen, [])
+
+    def test_a_sample_is_checked_too(self):
+        write(self.one, 'a.txt')
+        task = self.verb('create', spec=spec())
+        self.model.runs = 'leaves-this-mac'
+        self.assertEqual(self.verb('sample', taskId=task['id'])['state'], 'refused')
+
+    def test_an_unknown_source_is_refused(self):
+        task = self.verb('create', spec=spec(model={'source': 'nobody', 'id': 'x'}))
+        self.assertEqual(self.verb('run', taskId=task['id'])['state'], 'refused')
+
+    def test_multiwell_model_never_follows_settings_to_another_computer(self):
+        import rag_worker.desktop_inference as inference
+        write(self.one, 'a.txt')
+        source = task_models.MultiWellSource()
+        ref = ModelRef('multiwell', 'generation')
+        request = task_models.ModelRequest('Describe', 'description', 'text', '.txt', lambda: b'item words')
+        with mock.patch.object(inference, 'local_generate', return_value={'text': 'made', 'truncated': False}) as local, \
+                mock.patch.object(inference, 'generate', side_effect=AssertionError('followed Settings')):
+            result = source.call(ref, request)
+        self.assertEqual(result.text, 'made')
+        self.assertIn('item words', local.call_args.args[0])
+        self.assertEqual(source.info(ref).runs, THIS_MAC)
+
+
+class ScheduleTests(Base):
+    def run_due(self):
+        return self.verb('tick', idleSeconds=0)['started']
+
+    def test_only_when_i_press_run_never_starts_itself(self):
+        write(self.one, 'a.txt')
+        self.verb('create', spec=spec(schedule='manual'))
+        self.assertIsNone(self.verb('tick', idleSeconds=99999)['started'])
+
+    def test_now_runs_once_per_version(self):
+        write(self.one, 'a.txt')
+        task = self.verb('create', spec=spec(schedule='now'))
+        self.assertTrue(self.run_due())
+        self.work()
+        self.assertIsNone(self.run_due())
+        self.verb('edit', taskId=task['id'], changes={'instruction': 'Again'})
+        self.assertTrue(self.run_due())
+
+    def test_when_idle_waits_for_the_mac_to_be_idle(self):
+        write(self.one, 'a.txt')
+        self.verb('create', spec=spec(schedule='idle'))
+        self.assertIsNone(self.verb('tick', idleSeconds=30)['started'])
+        self.assertTrue(self.verb('tick', idleSeconds=runner.IDLE_AFTER_SECONDS)['started'])
+
+    def test_a_paused_task_stays_paused(self):
+        write(self.one, 'a.txt')
+        self.verb('create', spec=spec(schedule='now'))
+        run_id = self.run_due()
+        self.work(cancelled=lambda: True)
+        self.assertEqual(self.verb('status', runId=run_id)['state'], 'paused')
+        self.assertIsNone(self.run_due())
+
+    def test_nothing_starts_while_a_job_runs(self):
+        write(self.one, 'a.txt')
+        self.verb('create', spec=spec(schedule='now'))
+        self.manager.is_busy = True
+        self.assertIsNone(self.run_due())
+        self.assertEqual(self.manager.started, [])
+
+    def test_new_files_runs_only_on_items_new_to_the_folders(self):
+        write(self.one, 'old.txt')
+        task = self.verb('create', spec=spec(schedule='arrival'))
+        self.assertIsNone(self.run_due())
+        write(self.one, 'new.txt')
+        write(self.two, 'also.txt')
+        write(self.one, 'copying.txt', age=0)
+        write(self.one, 'dump.sql')
+        self.assertTrue(self.run_due())
+        status = self.work()
+        self.assertEqual(status['total'], 2)
+        self.assertEqual(len(self.model.seen), 2)
+        self.assertEqual(self.records(), [f'{TWO}/also.txt.md', f'{ONE}/new.txt.md'] if ONE > TWO else [f'{ONE}/new.txt.md', f'{TWO}/also.txt.md'])
+        self.assertIsNone(self.run_due(), 'each new file runs once')
+        os.utime(self.one / 'copying.txt', (time.time() - 600, time.time() - 600))
+        self.assertTrue(self.run_due(), 'once it has settled')
+        self.assertEqual(self.work()['total'], 1)
+        self.assertEqual(self.verb('get', taskId=task['id'])['schedule'], 'arrival')
+
+    def test_a_moved_file_with_a_record_is_not_new(self):
+        write(self.one, 'a.txt')
+        task = self.verb('create', spec=spec(schedule='arrival', scope={'type': 'vault'}))
+        self.verb('run', taskId=task['id'])
+        self.work()
+        (self.one / 'a.txt').rename(self.one / 'b.txt')
+        self.assertIsNone(self.run_due())
+
+    def test_a_lost_baseline_runs_nothing(self):
+        write(self.one, 'a.txt')
+        task = self.verb('create', spec=spec(schedule='arrival'))
+        with indexes.using(VAULT), database() as db:
+            db.execute('DELETE FROM task_seen')
+        self.assertIsNone(self.run_due())
+        self.assertIsNone(self.run_due())
+        self.assertEqual(self.manager.started, [])
+        self.assertEqual(self.verb('get', taskId=task['id'])['schedule'], 'arrival')
+
+
+class RecordStoreForVaultTests(Base):
+    def test_folders_keep_apart_and_the_rebuild_reads_them_all(self):
+        write(self.one, 'same.txt', 'one')
+        write(self.two, 'same.txt', 'two')
+        store = self.store()
+        for key in (ONE, TWO):
+            store.save(store.create(store.identify(f'{key}/same.txt')))
+        rows, problems = store.rebuild_all()
+        self.assertEqual((len(rows), problems), (2, []))
+        self.assertEqual(store.match(store.identify(f'{ONE}/same.txt')).status, 'same')
+        self.assertEqual(indexes.replace_record_items(VAULT, store), {'items': 2, 'problems': 0})
+
+    def test_refuses_what_is_not_the_vaults(self):
+        (self.base_path / 'outside.txt').write_text('no')
+        (self.one / 'out.txt').symlink_to(self.base_path / 'outside.txt')
+        store = self.store()
+        for bad in (f'{ONE}/out.txt', f'{"3" * 32}/a.txt', ONE):
+            with self.assertRaises(vault_record.RecordError):
+                store.identify(bad)
+        for overlapping in ({ONE: self.record / 'inside'}, {ONE: self.base_path}):
+            (self.record / 'inside').mkdir(exist_ok=True)
+            with self.assertRaises(vault_record.ContainmentError):
+                RecordStore.for_vault(self.record, overlapping)
+        with self.assertRaises(vault_record.ContainmentError):
+            RecordStore.for_vault(self.record, {'names': self.one})
+
+    def test_read_original_refuses_too_large_and_sql(self):
+        write(self.one, 'a.txt', 'x' * 100)
+        write(self.one, 'b.sql', 'secret')
+        store = self.store()
+        with self.assertRaises(vault_record.TooLarge):
+            store.read_original(f'{ONE}/a.txt', 10)
+        with self.assertRaises(vault_record.UnsupportedKind):
+            store.read_original(f'{ONE}/b.sql', 1000)
+
+
+JOB_SCRIPT = '''
+import hashlib, json, os, sys, time
+from pathlib import Path
+from rag_worker import desktop_jobs as j, storage as s, task_ledger as ledger, task_runner as runner
+from rag_worker.vault_index import indexes
+manager = j.JobManager()
+base = Path(os.environ['TEST_BASE'])
+vault = 'a' * 32
+folder, record = base / 'one', base / 'record'
+folder.mkdir(); record.mkdir()
+total = int(os.environ['TEST_ITEMS'])
+for n in range(total):
+    (folder / f'{n:05}.txt').write_text(str(n))
+(folder / 'bad.txt').write_text('bad')
+(folder / 'dump.sql').write_text('secret')
+def where(path, **extra):
+    seen = os.stat(path)
+    return dict(path=str(path), device=str(seen.st_dev), inode=str(seen.st_ino), **extra)
+place = runner.Place(vault, where(record), (where(folder, id='1' * 32),))
+indexes.open(vault)
+def verb(name, **args):
+    return runner.handle(manager, place, name, args)
+task = verb('create', spec=dict(name='Read', instruction='Read', model=dict(source='fake', id='reader'), output=dict(kind='description'), scope=dict(type='vault')))
+run = verb('run', taskId=task['id'])
+assert run['state'] == 'starting', run
+# Pause part way through, by the same request the app sends.
+deadline = time.monotonic() + 30
+while verb('status', runId=run['runId'])['done'] < 20 and time.monotonic() < deadline:
+    time.sleep(.02)
+verb('pause', runId=run['runId'])
+while manager.busy() and time.monotonic() < deadline + 30:
+    time.sleep(.02)
+paused = verb('status', runId=run['runId'])
+assert paused['state'] == 'paused' and paused['done'] >= 20 and paused['remaining'] > 0, paused
+resumed = verb('run', taskId=task['id'])
+assert resumed['runId'] == run['runId'], resumed
+deadline = time.monotonic() + float(os.environ['TEST_SECONDS'])
+while manager.busy() and time.monotonic() < deadline:
+    time.sleep(.1)
+final = verb('status', runId=run['runId'])
+assert final['state'] == 'finished', final
+assert (final['done'], final['failed'], final['total']) == (total, 1, total + 1), final
+assert verb('failures', runId=run['runId'])['failures'][0]['reason'] == 'The model could not read this one.'
+calls = (base / 'calls.txt').read_text().split()
+assert len(calls) == len(set(calls)) == total + 1, 'an item was given to the model twice'
+assert 'secret' not in calls
+assert verb('coverage')['kinds']['text']['waiting'] == total
+assert manager.job()['state'] == 'idle', manager.job()
+assert indexes.record_items(vault)[0]['pending_proposals'] == 1
+manager.close()
+print('passed')
+'''
+FAKE_PLANT = '''
+import os, time
+from rag_worker import task_models as m
+class Fake:
+    def info(self, ref):
+        return m.ModelInfo('Fake reader', frozenset({'text'}), m.THIS_MAC)
+    def ready(self, ref):
+        return None
+    def call(self, ref, request):
+        data = request.read().decode()
+        with open(os.path.join(os.environ['TEST_BASE'], 'calls.txt'), 'a') as stream:
+            stream.write(data.replace(' ', '') + '\\n')
+        if data == 'bad':
+            raise m.ItemFailed('The model could not read this one.')
+        return m.ModelResult('made: ' + data)
+m.register_source('fake', Fake())
+'''
+
+
+class ReviewFixTests(Base):
+    def task(self, **changes):
+        return self.verb('create', spec=spec(**changes))
+
+    # 1: revocation
+    def test_a_worker_told_to_stop_writes_nothing_it_was_holding(self):
+        write(self.one, 'a.txt')
+        task = self.task(review=False)
+        self.verb('run', taskId=task['id'])
+        run_id = self.manager.started[-1]['run_id']
+        with vault_store(self.place()) as store:
+            run_items(store, run_id, lambda: False, lambda **_: None, lambda: True)
+        status = self.verb('status', runId=run_id)
+        self.assertEqual((status['state'], status['remaining']), ('paused', 1))
+        self.assertEqual(self.records(), [])
+
+    def test_a_stop_during_the_write_drops_the_result_and_leaves_the_item_to_do(self):
+        write(self.one, 'a.txt')
+        store = self.store()
+        record = store.create(store.identify(f'{ONE}/a.txt'))
+        record.add_tag('mine')
+        store.save(record)
+        on_disk = (self.record / ONE / 'a.txt.md').read_bytes()
+        task = self.task(review=False)
+        self.verb('run', taskId=task['id'])
+        run_id = self.manager.started[-1]['run_id']
+        answers = iter([False])  # free after the model returns; stopped by the time the record is locked
+        with vault_store(self.place()) as store:
+            run_items(store, run_id, lambda: False, lambda **_: None, lambda: next(answers, True))
+        status = self.verb('status', runId=run_id)
+        self.assertEqual((status['state'], status['done'], status['remaining']), ('paused', 0, 1))
+        self.assertEqual((self.record / ONE / 'a.txt.md').read_bytes(), on_disk)
+        self.assertEqual([p.name for p in (self.record / ONE).iterdir() if p.name.startswith('.mw-')], [])
+        self.verb('run', taskId=task['id'])
+        self.assertEqual(self.work()['done'], 1)
+
+    def test_a_place_from_before_a_revocation_is_refused_and_the_worker_stopped(self):
+        task = self.task()
+        self.verb('run', taskId=task['id'])
+        self.manager.is_busy = True
+        self.manager.job = lambda: {'task_run_id': 'x', 'task_vault_id': VAULT}
+        self.addCleanup(runner._fences.clear)
+        runner.revoke(self.manager, VAULT, 5)
+        self.assertFalse(self.manager.is_busy)
+        with self.assertRaises(TaskError):
+            handle(self.manager, self.place(), 'list', {})
+        handle(self.manager, self._at(5), 'list', {})
+
+    def _at(self, epoch):
+        place = self.place()
+        return Place(place.vault_id, place.record, place.folders, epoch)
+
+    def test_another_vaults_worker_is_left_alone(self):
+        self.manager.is_busy = True
+        self.manager.job = lambda: {'task_run_id': 'x', 'task_vault_id': 'b' * 32}
+        runner.stop_worker(self.manager, VAULT)
+        self.assertTrue(self.manager.is_busy)
+
+    # 2: resume
+    def test_a_paused_run_is_not_resumed_on_an_old_plan(self):
+        write(self.one, 'a.txt')
+        write(self.one, 'b.txt')
+        def changed(change):
+            task = self.task(review=False)
+            first = self.verb('run', taskId=task['id'])
+            self.work(cancelled=lambda: True)
+            self.verb('edit', taskId=task['id'], changes=change)
+            second = self.verb('run', taskId=task['id'])
+            self.assertNotEqual(second['runId'], first['runId'])
+            self.assertEqual(self.verb('status', runId=first['runId'])['state'], 'stopped')
+            self.work()
+        entry = lambda name: self.store().load(f'{ONE}/{name}').machine_entry('description')  # noqa: E731
+        changed({'review': True})
+        self.assertIsNone(entry('a.txt'), 'review turned on: no entry goes straight in')
+        changed({'scope': {'type': 'item', 'path': f'{ONE}/a.txt'}})
+        self.assertIsNotNone(entry('a.txt'))
+        self.assertIsNone(entry('b.txt'), 'scope narrowed: the old plan is not used')
+
+    def test_queued_work_is_not_admitted_on_an_old_plan(self):
+        write(self.one, 'a.txt')
+        task = self.task(review=False)
+        self.manager.is_busy = True
+        queued = self.verb('run', taskId=task['id'])
+        self.verb('edit', taskId=task['id'], changes={'review': True})
+        self.manager.is_busy = False
+        self.assertIsNone(self.verb('tick', idleSeconds=0)['started'])
+        self.assertEqual(self.verb('status', runId=queued['runId'])['state'], 'stopped')
+        self.assertEqual(self.manager.started, [])
+
+    # 3: reserved folder
+    def test_the_reserved_folder_inside_a_vault_folder_is_never_an_item(self):
+        write(self.one, '_multiwell/tasks.txt', 'private')
+        write(self.one, '_MultiWell/other.txt', 'private')
+        write(self.one, 'sub/_multiwell/fine.txt', 'kept')
+        self.assertEqual([entry.path for entry in task_scope.listed(self.store())], [f'{ONE}/sub/_multiwell/fine.txt'])
+        task = self.task(scope={'type': 'item', 'path': f'{ONE}/_multiwell/tasks.txt'})
+        self.verb('run', taskId=task['id'])
+        status = self.work()
+        self.assertEqual((status['failed'], self.model.seen, self.records()), (1, [], []))
+        with self.assertRaises(vault_record.ContainmentError):
+            self.store().load(f'{ONE}/_multiwell/tasks.txt')
+
+    # 4: rejection
+    def test_a_rejection_holds_across_instruction_edits_until_asked_again(self):
+        write(self.one, 'a.txt')
+        task = self.task()
+        self.verb('run', taskId=task['id'])
+        self.work()
+        store = self.store()
+        record = store.load(f'{ONE}/a.txt')
+        record.reject_proposal(record.proposals[0]['id'])
+        store.save(record)
+        self.verb('edit', taskId=task['id'], changes={'instruction': 'Reworded'})
+        self.verb('run', taskId=task['id'])
+        self.assertEqual((self.work()['skipped'], len(self.model.seen)), (1, 1))
+        other = self.task(name='Another task')
+        self.verb('run', taskId=other['id'])
+        self.assertEqual(self.work()['done'], 1, 'another task is not bound by it')
+        with self.assertRaises(TaskError):
+            self.verb('reask', taskId=other['id'], path=f'{ONE}/a.txt')
+        self.verb('reask', taskId=task['id'], path=f'{ONE}/a.txt')
+        self.verb('run', taskId=task['id'])
+        self.assertEqual(self.work()['done'], 1)
+        waiting = [p for p in self.store().load(f'{ONE}/a.txt').pending_proposals() if p.get('task') == task['id']]
+        self.assertEqual(len(waiting), 1)
+
+    def test_a_proposal_with_no_task_field_is_placed_by_its_version_label(self):
+        write(self.one, 'a.txt')
+        task = self.task()
+        self.verb('run', taskId=task['id'])
+        self.work()
+        store = self.store()
+        record = store.load(f'{ONE}/a.txt')
+        record.reject_proposal(record.proposals[0]['id'])
+        del record.meta['proposals'][0]['task']
+        store.save(record)
+        kept = self.store().load(f'{ONE}/a.txt')
+        self.assertTrue(kept.rejected_for(task['id']))
+        self.assertFalse(kept.rejected_for('someone-else'))
+        self.assertTrue(kept.reask(task['id']))
+        self.assertFalse(kept.rejected_for(task['id']))
+
+    def test_asking_again_replaces_an_identical_rejected_result(self):
+        write(self.one, 'a.txt')
+        task = self.task()
+        self.verb('run', taskId=task['id'])
+        self.work()
+        store = self.store()
+        record = store.load(f'{ONE}/a.txt')
+        record.reject_proposal(record.proposals[0]['id'])
+        store.save(record)
+        self.verb('reask', taskId=task['id'], path=f'{ONE}/a.txt')
+        self.verb('run', taskId=task['id'])
+        self.assertEqual(self.work()['done'], 1)
+        self.assertEqual([p['state'] for p in self.store().load(f'{ONE}/a.txt').proposals], ['pending'])
+
+    # 5: documents
+    RTF = r'{\rtf1\ansi Rent arrears in the paper.\par}'
+
+    def test_documents_are_items_and_read_through_the_readers_conversion(self):
+        write(self.one, 'paper.rtf', self.RTF)
+        write(self.one, 'page.html001', '<html><head><title>no</title><script>no()</script></head><body><p>Seen &amp; read</p></body></html>')
+        write(self.one, 'dump.html', '-- MySQL dump 10.13\nsecret')
+        write(self.one, 'fake.docx', 'not a word file')
+        write(self.one, 'x.sql.html', 'secret')
+        self.assertEqual(self.verb('coverage')['kinds']['document']['items'], 4)
+        task = self.task(scope={'type': 'kind', 'kinds': ['document']})
+        self.verb('run', taskId=task['id'])
+        status = self.work()
+        self.assertEqual((status['done'], status['failed']), (2, 2), self.verb('failures', runId=status['runId']))
+        given = b' '.join(self.model.seen)
+        self.assertIn(b'Rent arrears in the paper.', given)
+        self.assertIn(b'Seen & read', given)
+        self.assertNotIn(b'no()', given)
+        self.assertNotIn(b'secret', given)
+        self.assertNotIn(b'rtf1', given)
+
+    def test_a_model_that_cannot_take_an_item_says_so_for_that_item(self):
+        write(self.one, 'paper.rtf', self.RTF)
+        write(self.one, 'notes.txt')
+        task_models.register_source('fake', FakeModel(reads=frozenset({'text'})))
+        task = self.task()
+        self.verb('run', taskId=task['id'])
+        status = self.work()
+        self.assertEqual((status['done'], status['failed']), (1, 1))
+        self.assertEqual(self.verb('failures', runId=status['runId'])['failures'],
+                         [{'path': f'{ONE}/paper.rtf', 'reason': 'This model cannot read this kind of file.'}])
+
+    def test_a_text_file_that_is_a_dump_inside_is_not_given_to_a_model(self):
+        write(self.one, 'renamed.txt', '-- PostgreSQL database dump\nsecret')
+        task = self.task()
+        self.verb('run', taskId=task['id'])
+        self.assertEqual((self.work()['failed'], self.model.seen), (1, []))
+
+    # 6: model-made tags
+    def test_accepted_model_tags_are_found_by_a_tag_scope_and_stay_apart(self):
+        write(self.one, 'a.txt', 'alpha, beta')
+        write(self.one, 'b.txt', 'gamma')
+        store = self.store()
+        mine = store.create(store.identify(f'{ONE}/b.txt'))
+        mine.add_tag('alpha')
+        store.save(mine)
+
+        class Tagger(FakeModel):
+            def call(self, ref, request):
+                return ModelResult('alpha, beta\nalpha')
+        task_models.register_source('fake', Tagger())
+        task = self.task(output={'kind': 'tags'}, scope={'type': 'item', 'path': f'{ONE}/a.txt'})
+        self.verb('run', taskId=task['id'])
+        self.work()
+        scope = {'type': 'tag', 'tag': 'beta'}
+        self.assertEqual(task_scope.resolve(self.store(), scope), [], 'a proposal is not yet a tag')
+        store = self.store()
+        record = store.load(f'{ONE}/a.txt')
+        record.accept_proposal(record.proposals[0]['id'])
+        store.save(record)
+        kept = self.store().load(f'{ONE}/a.txt')
+        entry = kept.machine_entry('tags')['active']
+        self.assertEqual((entry['tags'], entry['model']), (['alpha', 'beta'], 'Fake reader'))
+        self.assertEqual(kept.tags, [])
+        self.assertEqual([e.path for e in task_scope.resolve(self.store(), scope)], [f'{ONE}/a.txt'])
+        both = {'type': 'tag', 'tag': 'alpha'}
+        self.assertEqual([e.path for e in task_scope.resolve(self.store(), both)], [f'{ONE}/a.txt', f'{ONE}/b.txt'])
+
+    def test_model_tags_are_bounded_and_the_excess_is_noted(self):
+        long = 'x' * (vault_record.MAX_TAG_CHARS + 1)
+        fit = 'y' * vault_record.MAX_TAG_CHARS
+        many = ', '.join(f't{n}' for n in range(vault_record.MAX_MODEL_TAGS + 5))
+        write(self.one, 'a.txt')
+        store = self.store()
+        record = store.create(store.identify(f'{ONE}/a.txt'))
+        record.add_machine_revision('tags', f'{long}, {fit}, {many}', model='m', instruction_version='t.1', input_digest='d')
+        entry = record.machine_entry('tags')['active']
+        self.assertEqual(len(entry['tags']), vault_record.MAX_MODEL_TAGS)
+        self.assertEqual(entry['tags'][0], fit)
+        self.assertEqual(entry['tags_dropped'], 7)
+        record.add_machine_revision('tags', 'a, b', model='m', instruction_version='t.2', input_digest='d')
+        self.assertNotIn('tags_dropped', record.machine_entry('tags')['active'])
+
+    # 7: schedules
+    def test_a_waiting_idle_task_waits_for_idle_and_a_person_can_override(self):
+        write(self.one, 'a.txt')
+        task = self.task(schedule='idle')
+        self.model.issue = 'Fake reader is not on this Mac.'
+        self.assertIsNone(self.verb('tick', idleSeconds=runner.IDLE_AFTER_SECONDS)['started'])
+        run = self.verb('list')[0]['lastRun']
+        self.assertEqual(run['state'], 'waiting')
+        self.model.issue = None
+        self.assertIsNone(self.verb('tick', idleSeconds=5)['started'])
+        self.assertEqual(self.manager.started, [])
+        self.assertEqual(self.verb('tick', idleSeconds=runner.IDLE_AFTER_SECONDS)['started'], run['runId'])
+        self.work()
+        self.verb('edit', taskId=task['id'], changes={'instruction': 'Again'})
+        self.model.issue = 'Fake reader is not on this Mac.'
+        self.assertIsNone(self.verb('tick', idleSeconds=runner.IDLE_AFTER_SECONDS)['started'])
+        self.model.issue = None
+        started = len(self.manager.started)
+        self.verb('run', taskId=task['id'])
+        self.assertEqual(len(self.manager.started), started + 1, 'at no idle time at all')
+
+    def test_a_waiting_run_a_schedule_started_ends_when_the_schedule_is_gone(self):
+        write(self.one, 'a.txt')
+        task = self.task(schedule='now')
+        self.model.issue = 'Fake reader is not on this Mac.'
+        self.verb('tick', idleSeconds=0)
+        run = self.verb('list')[0]['lastRun']
+        self.verb('edit', taskId=task['id'], changes={'schedule': 'manual'})
+        self.model.issue = None
+        self.assertIsNone(self.verb('tick', idleSeconds=0)['started'])
+        self.assertEqual(self.verb('status', runId=run['runId'])['state'], 'stopped')
+
+
+class ThroughJobManager(unittest.TestCase):
+    def test_through_job_manager(self):
+        """1,400 items through the real worker: paused, resumed, one failing, none repeated."""
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            hooks, data = base / 'hooks', base / 'data'
+            hooks.mkdir()
+            data.mkdir()
+            (hooks / 'sitecustomize.py').write_text(FAKE_PLANT)
+            env = os.environ | dict(
+                SESSION_SEARCH_DESKTOP='1', SESSION_SEARCH_DATA=str(data), SESSION_SEARCH_VAULT_INDEXES=str(base / 'indexes'),
+                HOME=str(base), TEST_BASE=str(base), TEST_ITEMS=os.environ.get('TASK_TEST_ITEMS', '1400'), TEST_SECONDS='300',
+                PYTHONPATH=os.pathsep.join((str(hooks), str(ROOT))), SESSION_SEARCH_TOKEN='synthetic', SESSION_SEARCH_VERSION='task-test')
+            result = subprocess.run([sys.executable, '-B', '-c', textwrap.dedent(JOB_SCRIPT)], cwd=ROOT, env=env, text=True,
+                                    capture_output=True, timeout=420)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+REVOKE_SCRIPT = '''
+import os, time
+from pathlib import Path
+from fastapi.testclient import TestClient
+from rag_worker.api import app
+from rag_worker.desktop_api import manager
+base = Path(os.environ['TEST_BASE'])
+vault, folder, record = 'a' * 32, base / 'one', base / 'record'
+folder.mkdir(); record.mkdir()
+for n in range(50):
+    (folder / f'{n:03}.txt').write_text('slow')
+where = lambda path, **extra: dict(path=str(path), device=str(os.stat(path).st_dev), inode=str(os.stat(path).st_ino), **extra)
+place = dict(record=where(record), folders=[where(folder, id='1' * 32)])
+host = {'host': '127.0.0.1:8765', 'authorization': 'Bearer synthetic', 'origin': 'http://127.0.0.1:8765', 'x-mediawell-browse-control': 'c' * 64}
+with TestClient(app, base_url='http://127.0.0.1:8765') as client:
+    def task(verb, epoch=1, **args):
+        return client.post('/api/browse-control/task', json=dict(vaultId=vault, epoch=epoch, verb=verb, args=args, **place), headers=host)
+    def running():
+        made = task('create', spec=dict(name='Read', instruction='Read', model=dict(source='fake', id='reader'), output=dict(kind='description'), scope=dict(type='vault')))
+        assert made.status_code == 200, made.text
+        run = task('run', taskId=made.json()['id']).json()
+        assert run['state'] == 'starting', run
+        deadline = time.monotonic() + 30
+        while task('status', runId=run['runId']).json()['done'] < 1 and time.monotonic() < deadline:
+            time.sleep(.02)
+        return run['runId']
+    assert client.post('/api/browse-control/index-open', json=dict(vaultId=vault), headers=host).status_code == 200
+    run = running()
+    assert manager.busy()
+    assert client.post('/api/browse-control/task-revoke', json=dict(vaultId=vault, epoch=2), headers=host).status_code == 200
+    assert not manager.busy(), 'revoked with the worker still alive'
+    assert task('status', runId=run).status_code == 409, 'a place from before the change'
+    assert task('status', epoch=2, runId=run).json()['state'] == 'paused'
+    made = task('list', epoch=2).json()
+    run = task('run', epoch=2, taskId=made[0]['id']).json()
+    assert run['state'] == 'starting', run
+    assert manager.busy()
+    assert client.post('/api/browse-control/index-close', json=dict(vaultId=vault), headers=host).status_code == 200
+    assert not manager.busy(), 'closed with the worker still alive'
+    calls = (base / 'calls.txt').read_text().count('slow')
+    time.sleep(.5)
+    assert (base / 'calls.txt').read_text().count('slow') == calls, 'still reading after release'
+    closed = task('run', epoch=2, taskId=made[0]['id'])
+    assert closed.status_code == 409 and closed.json()['detail'] == 'This vault is not open.', closed.text
+print('passed')
+'''
+SLOW_PLANT = FAKE_PLANT.replace("data = request.read().decode()", "data = request.read().decode(); time.sleep(.05)")
+
+
+class RevocationThroughTheEngine(unittest.TestCase):
+    def test_release_answers_only_once_the_worker_has_gone(self):
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            hooks = base / 'hooks'
+            hooks.mkdir()
+            (base / 'data').mkdir()
+            (hooks / 'sitecustomize.py').write_text(SLOW_PLANT)
+            env = os.environ | dict(SESSION_SEARCH_DESKTOP='1', SESSION_SEARCH_DATA=str(base / 'data'), SESSION_SEARCH_VAULT_INDEXES=str(base / 'indexes'),
+                                    SESSION_SEARCH_TOKEN='synthetic', SESSION_SEARCH_VERSION='task-test', SESSION_SEARCH_PORT='8765', HOME=str(base),
+                                    TEST_BASE=str(base), SESSION_SEARCH_BROWSE_CONTROL='c' * 64, PYTHONPATH=os.pathsep.join((str(hooks), str(ROOT))))
+            result = subprocess.run([sys.executable, '-B', '-c', textwrap.dedent(REVOKE_SCRIPT)], cwd=ROOT, env=env, text=True, capture_output=True, timeout=180)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+class RouteTests(unittest.TestCase):
+    def test_the_control_route_needs_the_capability_and_a_proper_place(self):
+        script = textwrap.dedent('''
+            import os
+            from fastapi.testclient import TestClient
+            from pathlib import Path
+            from rag_worker.api import app
+            base = Path(os.environ['TEST_BASE'])
+            vault, folder, record = 'a' * 32, base / 'one', base / 'record'
+            folder.mkdir(); record.mkdir()
+            where = lambda path, **extra: dict(path=str(path), device=str(os.stat(path).st_dev), inode=str(os.stat(path).st_ino), **extra)
+            body = dict(vaultId=vault, epoch=0, verb='create', record=where(record), folders=[where(folder, id='1' * 32)], args=dict(spec=dict(
+                name='Read', instruction='Read', model=dict(source='multiwell', id='generation'), output=dict(kind='description'), scope=dict(type='vault'))))
+            host = {'host': '127.0.0.1:8765', 'authorization': 'Bearer synthetic', 'origin': 'http://127.0.0.1:8765'}
+            allowed = host | {'x-mediawell-browse-control': 'c' * 64}
+            with TestClient(app, base_url='http://127.0.0.1:8765') as client:
+                assert client.post('/api/browse-control/task', json=body, headers=host).status_code == 403
+                closed = client.post('/api/browse-control/task', json=body, headers=allowed)
+                assert closed.status_code == 409 and closed.json()['detail'] == 'This vault is not open.', closed.text
+                assert client.post('/api/browse-control/index-open', json=dict(vaultId=vault), headers=allowed).status_code == 200
+                made = client.post('/api/browse-control/task', json=body, headers=allowed)
+                assert made.status_code == 200 and made.json()['review'] is True, made.text
+                body['verb'] = 'nonsense'
+                assert client.post('/api/browse-control/task', json=body, headers=allowed).status_code == 409
+                assert client.post('/api/browse-control/task', json=dict(body, folders=[where(folder)]), headers=allowed).status_code == 422
+            print('passed')
+        ''')
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory).resolve()
+            (base / 'data').mkdir()
+            env = os.environ | dict(SESSION_SEARCH_DESKTOP='1', SESSION_SEARCH_DATA=str(base / 'data'), SESSION_SEARCH_VAULT_INDEXES=str(base / 'indexes'),
+                                    SESSION_SEARCH_TOKEN='synthetic', SESSION_SEARCH_VERSION='task-test', SESSION_SEARCH_PORT='8765', HOME=str(base),
+                                    TEST_BASE=str(base), SESSION_SEARCH_BROWSE_CONTROL='c' * 64, PYTHONPATH=str(ROOT))
+            result = subprocess.run([sys.executable, '-B', '-c', script], cwd=ROOT, env=env, text=True, capture_output=True, timeout=120)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main()

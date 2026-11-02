@@ -153,11 +153,15 @@ def place():
     return _Place()
 
 
-def convert(content, fmt, *, executable=TEXTUTIL, deadline=CONVERT_DEADLINE, output_max=CONVERT_OUTPUT_MAX, extra_reads=()):
+def convert(content, fmt, *, executable=TEXTUTIL, deadline=CONVERT_DEADLINE, output_max=CONVERT_OUTPUT_MAX, extra_reads=(), own_group=True):
     """(html, cut) from the bytes of a DOC, DOCX, RTF or ODT file. Raises SourceRefused.
 
     `content` is the bytes, or a function that returns them: it is then called only once a conversion place is
-    held, so requests that wait do not hold a file in memory. `deadline` is one total for the running conversion."""
+    held, so requests that wait do not hold a file in memory. `deadline` is one total for the running conversion.
+
+    `own_group=False` is for a job worker: the converter stays in the worker's process group, so whatever ends
+    that group ends the converter, even a SIGKILL that never reaches the `finally` here. The engine has no such
+    owner and keeps the converter in its own group."""
     if not os.path.isfile(executable) or not os.access(executable, os.X_OK):
         raise SourceRefused('no-converter')
     if not os.path.isfile(SANDBOX_EXEC) or not os.access(SANDBOX_EXEC, os.X_OK):
@@ -169,13 +173,14 @@ def convert(content, fmt, *, executable=TEXTUTIL, deadline=CONVERT_DEADLINE, out
         end = time.monotonic() + deadline
         remaining = lambda: max(0.0, end - time.monotonic())  # noqa: E731
         process = None
+        kill = _kill if own_group else (lambda running: running.kill())  # never the caller's own group
         try:
             try:
                 process = subprocess.Popen(
                     [SANDBOX_EXEC, '-p', sandbox_profile(extra_reads), executable, '-convert', 'html', '-stdin', '-stdout', '-format', given,
                      '-noload', '-nostore', '-strip', '-encoding', 'UTF-8'],
                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, shell=False, close_fds=True,
-                    cwd='/', env={'PATH': '/usr/bin:/bin', 'LANG': 'en_US.UTF-8', 'HOME': '/var/empty'}, start_new_session=True)
+                    cwd='/', env={'PATH': '/usr/bin:/bin', 'LANG': 'en_US.UTF-8', 'HOME': '/var/empty'}, start_new_session=own_group)
             except OSError:
                 raise SourceRefused('no-converter') from None
             collected, state = bytearray(), {'cut': False}
@@ -199,7 +204,7 @@ def convert(content, fmt, *, executable=TEXTUTIL, deadline=CONVERT_DEADLINE, out
                             return
                         collected.extend(part)
                     state['cut'] = True
-                    _kill(process)  # enough was read: the start is shown, the rest is not
+                    kill(process)  # enough was read: the start is shown, the rest is not
                 except (OSError, ValueError):
                     pass
 
@@ -208,12 +213,12 @@ def convert(content, fmt, *, executable=TEXTUTIL, deadline=CONVERT_DEADLINE, out
                 worker.start()
             workers[1].join(remaining())
             if workers[1].is_alive():
-                _kill(process)
+                kill(process)
                 raise SourceRefused('timeout')
             try:
                 process.wait(timeout=remaining())
             except subprocess.TimeoutExpired:
-                _kill(process)
+                kill(process)
                 raise SourceRefused('timeout') from None
             if not state['cut'] and process.returncode != 0:
                 raise SourceRefused('document-unreadable')
@@ -223,7 +228,7 @@ def convert(content, fmt, *, executable=TEXTUTIL, deadline=CONVERT_DEADLINE, out
             return _CONTROLS.sub(' ', data.decode('utf-8', 'ignore')), state['cut']
         finally:
             if process is not None:
-                _kill(process)
+                kill(process)
                 for stream in (process.stdin, process.stdout):
                     try:
                         stream.close()

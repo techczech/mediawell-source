@@ -34,6 +34,7 @@ _capability = os.environ.pop('SESSION_SEARCH_BROWSE_CONTROL', '')
 CONTROL = _capability if re.fullmatch(r'[0-9a-f]{64}', _capability) else None
 del _capability
 MAX_BODY_BYTES = 128 * 1024
+MAX_TASK_BYTES = 8 * 1024 * 1024  # a task's selection names its items; the most a tasks file holds
 ID = r'^[0-9a-f]{32}$'
 REVISION = r'^[0-9a-f]{64}$'
 CURSOR = r'^[0-9a-f]{40}$'
@@ -57,13 +58,13 @@ def _refuse(error):
     raise HTTPException(error.status, error.detail) from None
 
 
-async def _bounded(request):
-    if len(await request.body()) > MAX_BODY_BYTES:
+async def _bounded(request, limit=MAX_BODY_BYTES):
+    if len(await request.body()) > limit:
         raise HTTPException(413, 'Request is too large.')
 
 
-async def _body(request, model):
-    await _bounded(request)
+async def _body(request, model, limit=MAX_BODY_BYTES):
+    await _bounded(request, limit)
     try:
         return model.model_validate_json(await request.body())
     except ValidationError:
@@ -115,8 +116,64 @@ async def index_open(request: Request):
 async def index_close(request: Request):
     _authorised(request)
     body = await _body(request, VaultIndexRequest)
-    indexes.close(body.vaultId)
+    from .desktop_api import manager, safe_control
+    from .task_runner import stop_worker
+
+    def close():
+        # Under the control lock, so a task verb is either finished or will find the vault closed.
+        indexes.close(body.vaultId)
+        stop_worker(manager, body.vaultId)
+    await run_in_threadpool(safe_control, close)
     return {'vaultId': body.vaultId, 'open': False}
+
+
+class TaskRevokeRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    vaultId: StrictStr = Field(pattern=ID)
+    epoch: int = Field(ge=1)
+
+
+# A folder of a vault that stays open has gone or changed. The answer means no task still reads it.
+@control.post('/task-revoke')
+async def task_revoke(request: Request):
+    _authorised(request)
+    body = await _body(request, TaskRevokeRequest)
+    from .desktop_api import manager, safe_control
+    from .task_runner import revoke
+    await run_in_threadpool(safe_control, lambda: revoke(manager, body.vaultId, body.epoch))
+    return {'vaultId': body.vaultId, 'revoked': True}
+
+
+class TaskFolder(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    id: StrictStr | None = Field(default=None, pattern=ID)
+    path: StrictStr = Field(min_length=2, max_length=1023)
+    device: StrictStr = Field(pattern=r'^[0-9]{1,20}$')
+    inode: StrictStr = Field(pattern=r'^[0-9]{1,20}$')
+
+
+class TaskRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    vaultId: StrictStr = Field(pattern=ID)
+    epoch: int = Field(ge=0)
+    verb: StrictStr = Field(max_length=32)
+    args: dict
+    record: TaskFolder
+    folders: list[TaskFolder] = Field(min_length=1, max_length=64)
+
+
+# A task verb from main, which re-checked the vault's folders just now and sends where they are.
+# Only this control route carries a path. The engine then proves each is the same folder.
+@control.post('/task')
+async def task(request: Request):
+    _authorised(request)
+    body = await _body(request, TaskRequest, MAX_TASK_BYTES)
+    if any(folder.id is None for folder in body.folders):
+        raise HTTPException(422, 'Invalid request. Check the selected values and retry.')
+    from .desktop_api import manager, safe_control
+    from .task_runner import Place, handle
+    place = Place(body.vaultId, body.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in body.folders), body.epoch)
+    return await run_in_threadpool(safe_control, lambda: handle(manager, place, body.verb, body.args))
 
 
 @control.post('/grant')

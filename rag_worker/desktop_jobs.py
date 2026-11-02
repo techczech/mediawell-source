@@ -15,6 +15,7 @@ from .embedding_space import PENDING_PREDICATE
 from .storage import DATA, DESKTOP, database, initialise, progress
 
 JOB = "desktop-job.json"
+TASK_REQUEST = "desktop-task-request.json"
 IDLE = {"state": "idle", "phase": "", "completed": 0, "queued": 0}
 
 
@@ -129,6 +130,8 @@ class JobManager:
                 args.extend(['--task-operation', selected['task_operation_id']])
             if operation == "import":
                 private_json(DATA / "desktop-import-request.json", payload if isinstance(payload, dict) else {"paths": payload})
+            if operation == "task":
+                private_json(DATA / TASK_REQUEST, payload)
             if operation == "download":
                 self.model = payload
                 private_json(DATA / f"desktop-model-{payload}.json", {"status": "downloading", "downloaded_bytes": 0})
@@ -136,7 +139,7 @@ class JobManager:
             else:
                 previous = self.job()
                 private_json(DATA / JOB, IDLE | {"state": "importing" if operation == "import" else "processing",
-                                               "phase": "starting", "task_operation_id": selected["task_operation_id"] if selected else None, "import_id": payload.get("import_id") if operation == "import" and isinstance(payload, dict) else None,
+                                               "phase": "starting", "task_operation_id": selected["task_operation_id"] if selected else None, "task_run_id": payload["run_id"] if operation == "task" else None, "task_vault_id": payload["place"]["vault_id"] if operation == "task" else None, "import_id": payload.get("import_id") if operation == "import" and isinstance(payload, dict) else None,
                                                "import_report": {} if operation == "import" else previous.get("import_report", {})})
             (DATA / "desktop-pause-request").unlink(missing_ok=True)
             try:
@@ -155,7 +158,7 @@ class JobManager:
 
     def pause(self):
         with self.lock:
-            if self.busy() and self.operation in {"process", "import"}:
+            if self.busy() and self.operation in {"process", "import", "task"}:
                 (DATA / "desktop-pause-request").touch(mode=0o600)
                 private_json(DATA / JOB, self.job() | {"state": "pausing"})
 
@@ -272,7 +275,7 @@ def _run_processing(cancelled, update, task_operation_id=None):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("operation", choices=["import", "process", "download"])
+    parser.add_argument("operation", choices=["import", "process", "download", "task"])
     parser.add_argument("--task-operation")
     parser.add_argument("--model", choices=list(CATALOGUE))
     args = parser.parse_args()
@@ -298,7 +301,7 @@ def main():
         previous = read_json(DATA / JOB, {})
         if cancelled() and fields.get("state") in {"processing", "importing"}:
             fields["state"] = "pausing"
-        value = IDLE | {"task_operation_id": previous.get("task_operation_id"), "import_id": previous.get("import_id"), "import_report": previous.get("import_report", {})} | fields
+        value = IDLE | {"task_operation_id": previous.get("task_operation_id"), "task_run_id": previous.get("task_run_id"), "task_vault_id": previous.get("task_vault_id"), "import_id": previous.get("import_id"), "import_report": previous.get("import_report", {})} | fields
         private_json(DATA / JOB, value)
         progress(**{k: v for k, v in value.items() if k != "import_report"})
 
@@ -312,6 +315,12 @@ def main():
                 paths = plan["paths"]
                 request.unlink(missing_ok=True)
                 import_sources(paths, update, cancelled, expected=plan.get("expected"))
+            elif args.operation == "task":
+                from .task_runner import run_job
+                request = DATA / TASK_REQUEST
+                plan = read_json(request, {})
+                request.unlink(missing_ok=True)
+                run_job(plan, cancelled, update, lambda: stop)
             else:
                 from .desktop_config import inference_settings
                 with inference_settings():

@@ -41,6 +41,9 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
     openFolder: () => ipcRenderer.invoke('mediawell:browse-open'),
     close: locationId => ipcRenderer.invoke('mediawell:browse-close', locationId),
   }),
+  // Tasks in a vault. Requests carry a vault id and the verb's own values, never where a file is.
+  tasks: Object.freeze(Object.fromEntries(['list', 'get', 'create', 'edit', 'run', 'sample', 'status', 'pause', 'stop', 'failures', 'sampleResults', 'coverage', 'reask', 'timeRange']
+    .map(verb => [verb, (...args) => ipcRenderer.invoke(`mediawell:task-${verb}`, ...args)]))),
   // Vaults. Requests carry vault and folder ids, one-use pick tokens from a native choice, a
   // name or a boolean. No path crosses towards main; what comes back is display text.
   vaults: Object.freeze({
