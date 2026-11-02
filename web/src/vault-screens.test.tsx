@@ -89,6 +89,7 @@ const vaults: VaultBridge = {
   },
   removeFolder: async () => ({ removed: true as const, accessReleased: true }),
   remove: async id => { calls.push('remove'); specs = specs.filter(s => hex(s.id) !== id); return { removed: true as const, accessReleased: false }; },
+  setLocalOnly: async (id, value) => { calls.push(`setLocalOnly:${value}`); return { vaultId: id, localOnly: value }; },
   setRecordFolder: async (id, pick) => { calls.push('setRecordFolder'); const spec = specs.find(s => hex(s.id) === id)!; const choice = picks.get(pick)!; spec.record = { name: choice.name, path: choice.displayPath, disk: choice.disk }; return view(spec); },
   open: async id => {
     calls.push(`open:${id.slice(-3)}`);
@@ -259,7 +260,13 @@ async function checks() {
     check(text('.aw-loc').startsWith('Lecture archive') && /, 32 items/.test(text('.aw-loc')), 'location is the vault name and its real item count');
     check(text('.vf-record').includes('Record folder') && text('.vf-record').includes('~/Documents/Teaching/Lecture archive record'), 'the record folder is named with its place');
     check(!text('.vf-record').includes('up to date'), 'no claim the record is up to date without data');
-    check(!byText('button', 'Browse by tag') && !byText('button', 'Works') && !byText('button', 'Models'), 'no tag, works or models controls without data');
+    check(!byText('button', 'Browse by tag') && !byText('button', 'Works'), 'no tag or works controls without data');
+    check(!!byText('.vf-places button', 'Files') && !!byText('.vf-places button', 'Models') && q('.vf-places button[aria-pressed=true]')?.textContent === 'Files', 'Files and Models are two equal places, Files chosen');
+    await click('.vf-places button', 'Models');
+    await until(() => byText('.fo-seg button', 'Models') && text('.mx-stage').includes('Model shelf'), 'the Models place opens beside Files');
+    check(text('.aw-loc').startsWith('Lecture archive') && text('.aw-back') === 'Your vaults', 'Models keeps the vault name and Back to Your vaults');
+    await click('.vf-places button', 'Files');
+    await until(() => all('.vf-chips .chip').length === 4, 'Files brings the vault back with its chips');
     check(q('.aw-find input')?.getAttribute('aria-label') === 'Find in this vault', 'one search box: Find in this vault');
     const before = all('.mw-tile').length;
     await click('.vf-chips .chip', 'Lectures 2025', false);
@@ -316,6 +323,7 @@ async function checks() {
     check(text('.nv-acts').includes('Give it a name and add a folder.'), 'the hint says what is missing');
     check((byText('.nv-acts button', 'Create vault') as HTMLButtonElement).disabled, 'Create vault is unavailable');
     check(text('.nv-card').includes('Your files stay where they are. Nothing is copied, changed or uploaded. You can add more folders later.'), 'the promise is on the screen');
+    check(text('[data-part=firsttasks]').includes('Add a folder first. Starter tasks are offered for the kinds of file in it.'), 'the models step waits for a folder');
     nextFolderChoice = [issue('Interviews', '/Volumes/example/private-path Disk/Interviews', 'Archive Disk'), issue('Papers', '/Volumes/example/private-path Disk/Papers', 'Archive Disk')];
     await click('.vs-btn', 'Add a folder…');
     await typeInto(q('input[aria-label=Name]') as HTMLInputElement, 'Carer study');
@@ -323,6 +331,13 @@ async function checks() {
     check(text('.nv-card').includes('Suggested: on the same disk as your first folder, outside it.'), 'says it is suggested');
     check(text('.nv-card').includes('The record is where MultiWell keeps what it and you know about each item'), 'first-time words about the record');
     check(!(byText('.nv-acts button', 'Create vault') as HTMLButtonElement).disabled, 'Create vault is available when ready');
+    const first = text('[data-part=firsttasks]');
+    check(first.toLowerCase().includes('what should models do first?') && first.toLowerCase().includes('optional') && ['Transcribe speech', 'Describe pictures', 'Read scanned text', 'List topics', 'Find faces'].every(name => first.includes(name)), 'the first step offers the five starters');
+    check(first.includes('Needs a face model that MultiWell does not have yet') && (byText('[data-part=firsttasks] button', 'Find faces', false) as HTMLButtonElement).disabled, 'Find faces is shown as unavailable and says why');
+    check(first.includes('Runs on this Mac.') && first.includes('not measured on this Mac yet'), 'the summary promises no time it has not measured');
+    await click('[data-part=skipfirst]', 'Skip this step');
+    check(text('[data-part=firsttasks]').includes('Skipping. Choose later in Models') && text('[data-part=firstsummary]').includes('Nothing will run.') && !(byText('.nv-acts button', 'Create vault') as HTMLButtonElement).disabled, 'skipping says nothing will run and loses nothing else');
+    await click('[data-part=skipfirst]', 'Skipping. Choose later in Models');
     // removing the first folder re-suggests from the next
     (q('[aria-label="Remove Interviews from the list"]') as HTMLElement).click();
     await delay(600);

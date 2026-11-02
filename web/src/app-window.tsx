@@ -5,7 +5,9 @@ import type { ReactNode, Ref } from 'react';
 import { ChevronLeft, Search, Settings2, SquareTerminal, X } from 'lucide-react';
 import './app-window.css';
 
-export type WindowFind = { value: string; onChange: (value: string) => void; label: string; placeholder: string; inputRef?: Ref<HTMLInputElement>; disabled?: boolean };
+export type WindowFind = { value: string; onChange: (value: string) => void; label: string; placeholder: string; inputRef?: Ref<HTMLInputElement>; disabled?: boolean;
+  /** Enter in the box. Without it, the box only filters as it is typed. */
+  onSubmit?: () => void };
 
 export function AppWindow({ back, location, tools, find, bindings, onPalette, onCheat, onSettings, status, children }: {
   /** Where Back goes, named in words; null on a screen with nowhere to go back to. */
@@ -30,7 +32,7 @@ export function AppWindow({ back, location, tools, find, bindings, onPalette, on
       <span className="aw-sp" />
       {find && <label className={`aw-find${find.disabled ? ' disabled' : ''}`}>
         <Search size={15} aria-hidden="true" />
-        <input ref={find.inputRef} type="text" aria-label={find.label} placeholder={find.placeholder} value={find.value} disabled={find.disabled} maxLength={200} onChange={event => find.onChange(event.target.value)} />
+        <input ref={find.inputRef} type="text" aria-label={find.label} placeholder={find.placeholder} value={find.value} disabled={find.disabled} maxLength={200} onChange={event => find.onChange(event.target.value)} onKeyDown={event => { if (event.key === 'Enter' && find.onSubmit) { event.preventDefault(); find.onSubmit(); } }} />
         {find.value && <button type="button" className="aw-clear" aria-label="Clear Find" onClick={() => find.onChange('')}><X size={11} aria-hidden="true" /></button>}
       </label>}
       <button type="button" className="aw-pal" aria-label="Command palette" onClick={onPalette}><SquareTerminal size={16} aria-hidden="true" /><kbd>{bindings.palette || 'Unassigned'}</kbd></button>

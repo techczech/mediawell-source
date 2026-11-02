@@ -3,11 +3,14 @@
 // the record folder is suggested by main beside the first folder's disk and outside it, and Create vault
 // makes the vault and the empty record folder. The starter-tasks step (ticket 34) joins below the record folder.
 import { useEffect, useRef, useState } from 'react';
-import { Folder, HardDrive, Plus, X } from 'lucide-react';
+import { Check, Folder, HardDrive, Plus, X } from 'lucide-react';
 import { AppWindow } from './app-window';
 import type { HomeShell } from './vaults-screen';
 import { vaultBridge, vaultRefusal, type Pick, type VaultView } from './vault-api';
+import { desktopApi } from './archive-desktop-api';
+import { STARTERS, gigabytes, type DesktopModelRow, type Starter } from './tasks-api';
 import './vault-screens.css';
+import './models-screens.css';
 
 type RecordChoice = { kind: 'suggested' | 'chosen'; pick: Pick };
 
@@ -33,7 +36,8 @@ export function NewVaultScreen({ shell, existing, onBack, onCreated }: {
   /** The names already used, so a repeated name is refused before it is sent. */
   existing: VaultView[];
   onBack: () => void;
-  onCreated: (vault: VaultView) => void;
+  /** The starter tasks ticked on the first step: the window saves them in the new vault, which then opens on Models. */
+  onCreated: (vault: VaultView, starters: Starter['id'][]) => void;
 }) {
   const bridge = vaultBridge();
   const [name, setName] = useState('');
@@ -44,6 +48,14 @@ export function NewVaultScreen({ shell, existing, onBack, onCreated }: {
   const [busy, setBusy] = useState(false);
   const chosen = useRef(false);
   chosen.current = record?.kind === 'chosen';
+  // What should models do first: optional, and only saved. Nothing runs until the vault is open and the models are on this Mac.
+  const [ticked, setTicked] = useState<Starter['id'][]>(['transcribe', 'describe', 'scans']);
+  const [skipping, setSkipping] = useState(false);
+  const [models, setModels] = useState<DesktopModelRow[] | null>(null);
+  useEffect(() => { let live = true; desktopApi.state().then(state => { if (live) setModels(state.models as DesktopModelRow[]); }).catch(() => {}); return () => { live = false; }; }, []);
+  const chosenStarters = skipping ? [] : ticked;
+  const toGet = models ? [...new Set(STARTERS.filter(starter => chosenStarters.includes(starter.id) && starter.modelId).map(starter => starter.modelId))]
+    .map(id => models.find(row => row.id === id)).filter((row): row is DesktopModelRow => !!row && row.status !== 'ready') : null;
 
   const taken = existing.find(vault => vault.name.toLowerCase() === name.trim().toLowerCase())?.name ?? null;
   const first = folders[0];
@@ -95,7 +107,7 @@ export function NewVaultScreen({ shell, existing, onBack, onCreated }: {
   const create = async () => {
     if (!bridge || busy || problem || !record) return;
     setBusy(true); setError('');
-    try { onCreated(await bridge.create(name.trim(), folders.map(folder => folder.pick), record.pick.pick)); }
+    try { onCreated(await bridge.create(name.trim(), folders.map(folder => folder.pick), record.pick.pick), chosenStarters); }
     catch (failure) { setError(vaultRefusal(failure, 'MultiWell could not make the vault.')); setBusy(false); }
   };
 
@@ -140,6 +152,24 @@ export function NewVaultScreen({ shell, existing, onBack, onCreated }: {
               {!strictlyInside && elsewhere && <div className="vs-note warn" role="status"><HardDrive size={15} aria-hidden="true" /><span>This is not the disk your folders are on. If it is not connected, the record is not available.</span></div>}
               {folders.length > 0 && <p className="vs-line nv-line"><span>The record is where MultiWell keeps what it and you know about each item: tags, transcripts and notes, as plain files you can read without MultiWell. It sits outside your folders, so they stay as they are. Choose another place if you prefer.</span></p>}
             </div>
+          </div>
+          <div className="nv-f" data-part="firsttasks">
+            <span className="nv-l" id="nv-first">What should models do first? {folders.length > 0 && <span className="nv-opt">Optional</span>}</span>
+            {!folders.length ? <div className="nv-empty">Add a folder first. Starter tasks are offered for the kinds of file in it.</div> : <div role="group" aria-labelledby="nv-first" className="nv-first">
+              <span className="nv-sub">Each is a starter task you can change later in Models. Counts appear there once the vault is open; nothing in your folders is read to make this choice.</span>
+              {STARTERS.map(starter => {
+                const on = !skipping && ticked.includes(starter.id);
+                const note = starter.unavailable ?? (starter.viaProcessing ? `${starter.model}. Runs from Models, in processing.` : `${starter.model}.`);
+                return <button key={starter.id} type="button" role="checkbox" aria-checked={on} disabled={!!starter.unavailable || skipping} className={`mx-opt nv-opt-row${on ? ' on' : ''}`}
+                  onClick={() => setTicked(held => held.includes(starter.id) ? held.filter(id => id !== starter.id) : [...held, starter.id])}>
+                  <span className="mx-bx">{on && <Check size={12} strokeWidth={3.5} aria-hidden="true" />}</span><span className="nv-optt"><span>{starter.name}</span><small>{note}</small></span>
+                </button>;
+              })}
+              <p className="vs-line nv-line" data-part="firstsummary"><span>{skipping || !chosenStarters.length ? 'Nothing will run. Choose tasks later from Models.'
+                : `Runs on this Mac.${toGet && toGet.length ? ` Downloads ${gigabytes(toGet.reduce((sum, row) => sum + row.size_bytes, 0))} once.` : ''} How long it takes is not measured on this Mac yet. You can use the vault meanwhile.`}</span></p>
+              <button type="button" role="checkbox" aria-checked={skipping} className={`mx-opt${skipping ? ' on' : ''}`} data-part="skipfirst" onClick={() => setSkipping(value => !value)}>
+                <span className="mx-bx">{skipping && <Check size={12} strokeWidth={3.5} aria-hidden="true" />}</span><span>{skipping ? 'Skipping. Choose later in Models' : 'Skip this step'}</span></button>
+            </div>}
           </div>
         </div>
         {error && <div className="vs-note bad" role="alert"><span>{error}</span></div>}

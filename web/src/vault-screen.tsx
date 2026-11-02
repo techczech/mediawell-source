@@ -10,9 +10,13 @@ type Props = Omit<ComponentProps<typeof FolderScreen>, 'vault' | 'onStart' | 'ea
   onVaults: () => void;
   onNew: () => void;
   onSwitch: (id: string) => void;
+  /** Opens the Models place of this vault, beside Files. */
+  onModels?: () => void;
+  /** Enter in the Find box opens Find in this vault with those words. */
+  onFind?: (query: string) => void;
 };
 
-export function VaultScreen({ session, onVaults, onNew, onSwitch, ...screen }: Props) {
-  const frame = useVaultFrame({ session, browse: screen.browse, onVaults, onNew, onSwitch, heading: screen.shell.heading });
+export function VaultScreen({ session, onVaults, onNew, onSwitch, onModels, onFind, ...screen }: Props) {
+  const frame = useVaultFrame({ session, browse: screen.browse, onVaults, onNew, onSwitch, onModels, onFind, heading: screen.shell.heading });
   return <FolderScreen {...screen} vault={frame} />;
 }

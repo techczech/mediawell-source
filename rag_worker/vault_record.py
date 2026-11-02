@@ -62,6 +62,7 @@ Dot-files are not indexed by a rebuild.
 """
 from __future__ import annotations
 
+from collections import Counter
 import errno
 import fcntl
 import hashlib
@@ -586,6 +587,7 @@ class IndexRow:
     pending_proposals: int
     record: str            # record path relative to the store root
     machine_tags: tuple[str, ...] = ()   # accepted from a model; provenance is on the entry, apart from `tags`
+    pending_tasks: tuple = ()            # (task id, proposals awaiting review) for each task that asked; a proposal with no task is not counted
 
 
 @dataclass(frozen=True)
@@ -868,6 +870,7 @@ class Record:
             work_id=self.meta.get('work_id'), tags=tuple(self.tags), notes=self.notes,
             machine={k: v['active'].get('text', '') for k, v in entries.items()},
             pending_proposals=len(self.pending_proposals()), record=record_path,
+            pending_tasks=tuple(sorted(Counter(t for t in map(self._task_of, self.pending_proposals()) if t).items())),
             machine_tags=tuple(dict.fromkeys(t for v in entries.values() for t in v['active'].get('tags', ()))))
 
 

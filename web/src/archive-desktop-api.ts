@@ -56,6 +56,10 @@ export type ArchiveDesktopBridge = {
   browse?: import('./mediawell-browse-types').BrowseBridge;
   /** Vaults and their remembered folder access (desktop/mediawell-vaults.mjs); absent means unavailable. */
   vaults?: import('./vault-api').VaultBridge;
+  /** Tasks in a vault (desktop/mediawell-tasks.mjs); absent means unavailable. */
+  tasks?: import('./tasks-api').TaskBridge;
+  /** The model shelf, shared by every vault (desktop/mediawell-model-keys.mjs); absent means unavailable. */
+  modelShelf?: import('./tasks-api').ShelfBridge;
   shellState?(): Promise<SettingsState & { version: string; contentAccess?: { available: boolean; detail?: string } }>;
   openSettings?(section?: string): Promise<boolean>;
   rebindCommand?(id: string, chord: string): Promise<{ ok: boolean; error?: string }>;
@@ -76,6 +80,8 @@ export const desktopApi = {
   state: () => api<DesktopState>('desktop/state'),
   download: (id: string) => api<DesktopState>('desktop/models/download', { id }),
   cancel: (id: string) => api<DesktopState>('desktop/models/cancel', { id }),
+  /** Takes MultiWell's own copy of a model off this Mac; asked first on the shelf. */
+  remove: (id: string) => api<DesktopState>('desktop/models/remove', { id }),
   analyseImport: (paths: string[]) => api<ImportAnalysis>('desktop/import/analyse', { paths }),
   previewImport: (paths: string[]) => api<ImportPreview>('desktop/import/preview', { paths }),
   cancelImport: (confirmation_id: string) => api<{cancelled:boolean}>('desktop/import/cancel', { confirmation_id }),

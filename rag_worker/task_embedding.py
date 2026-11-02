@@ -360,11 +360,12 @@ def coverage(store, watch=None, entries=None):
     Only a run can say an item that looks changed truly is: it compares the bytes."""
     space = space_for()
     held = places.embedded(space.id)
+    worded = places.with_words(space.id)
     kinds = {}
     found = set()
 
     def line(kind):
-        return kinds.setdefault(kind, {'items': 0, 'embedded': 0, 'changed': 0, 'waiting': 0, 'places': 0})
+        return kinds.setdefault(kind, {'items': 0, 'embedded': 0, 'changed': 0, 'waiting': 0, 'places': 0, 'words': 0})
     for entry in listed(store, watch) if entries is None else entries:
         counts = line(entry.kind)
         counts['items'] += 1
@@ -377,7 +378,8 @@ def coverage(store, watch=None, entries=None):
         else:
             counts['embedded'] += 1
             counts['places'] += row['places']
-    totals = {name: sum(line_[name] for line_ in kinds.values()) for name in ('items', 'embedded', 'changed', 'waiting', 'places')}
+            counts['words'] += entry.path in worded
+    totals = {name: sum(line_[name] for line_ in kinds.values()) for name in ('items', 'embedded', 'changed', 'waiting', 'places', 'words')}
     return {'kinds': kinds, 'total': totals, 'removed': len(set(held) - found), 'compatible': places_status()['compatible']}
 
 

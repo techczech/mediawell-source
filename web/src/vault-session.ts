@@ -118,6 +118,17 @@ export function useVaultSession(browse: BrowseController) {
     return true;
   }, [bridge, exclusive, reload, say]);
 
+  /** Local only is one setting of this vault. Turning it off is answered in main's own dialog; what comes back is what was saved. */
+  const setLocalOnly = useCallback(async (value: boolean): Promise<boolean | null> => {
+    const id = currentRef.current?.view.vaultId;
+    if (!id) return null;
+    const done = await exclusive(() => bridge!.setLocalOnly(id, value), 'MultiWell could not change Local only.');
+    if (!done) return null;
+    setCurrent(held => held && held.view.vaultId === id ? { ...held, view: { ...held.view, localOnly: done.localOnly } } : held);
+    say(done.durabilityUnconfirmed && UNCONFIRMED, done.stopFailed && 'Local only is on, but MultiWell could not confirm that the work already running has stopped.');
+    return done.localOnly;
+  }, [bridge, exclusive, say]);
+
   const removeVault = useCallback(async (): Promise<boolean> => {
     const id = currentRef.current?.view.vaultId;
     if (!id) return false;
@@ -147,6 +158,6 @@ export function useVaultSession(browse: BrowseController) {
     return () => clearInterval(timer);
   }, [bridge, waiting, id, reload, enter]);
 
-  return { available: !!bridge, vaults, listError, reload, current, opening, error, clearError: () => setError(''), notes, say, dismiss, enter, leave, addFolder, relocate, chooseRecord, rename, removeVault };
+  return { available: !!bridge, vaults, listError, reload, current, opening, error, clearError: () => setError(''), notes, say, dismiss, enter, leave, addFolder, relocate, chooseRecord, rename, removeVault, setLocalOnly };
 }
 export type VaultSession = ReturnType<typeof useVaultSession>;

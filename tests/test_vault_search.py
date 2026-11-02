@@ -346,7 +346,7 @@ class ResumingTests(SearchBase):
         self.assertEqual(self.verb('searchCoverage')['total']['changed'], 1)
         self.rerun(task)
         self.assertEqual([row['text'] for row in self.places()], ['quite different now'])
-        self.assertEqual(self.verb('searchCoverage')['total'], {'items': 1, 'embedded': 1, 'changed': 0, 'waiting': 0, 'places': 1})
+        self.assertEqual(self.verb('searchCoverage')['total'], {'items': 1, 'embedded': 1, 'changed': 0, 'waiting': 0, 'places': 1, 'words': 1})
         self.assertTrue(path.exists())
 
     def test_an_item_with_only_a_new_date_is_not_embedded_again(self):
@@ -846,7 +846,7 @@ class CoverageTests(SearchBase):
         task = self.verb('create', spec=SEARCH_TASK | {'scope': {'type': 'kind', 'kinds': ['pdf']}})
         self.work(self.verb('run', taskId=task['id'])['runId'])
         found = self.verb('searchCoverage')
-        self.assertEqual(found['kinds']['pdf'], {'items': 1, 'embedded': 1, 'changed': 0, 'waiting': 0, 'places': 1})
+        self.assertEqual(found['kinds']['pdf'], {'items': 1, 'embedded': 1, 'changed': 0, 'waiting': 0, 'places': 1, 'words': 1})
         self.assertEqual(found['kinds']['text']['waiting'], 2)
         self.assertEqual(found['total']['items'], 4)
         self.assertTrue(found['compatible'])

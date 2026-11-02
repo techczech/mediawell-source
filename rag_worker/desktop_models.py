@@ -76,6 +76,81 @@ def model_state(key):
             "packages_ready": package_detail is None, "package_group": PACKAGE_GROUPS[key][0], "package_detail": package_detail}
 
 
+REMOVE_REFUSED = "MultiWell did not remove this model: its files in the shared cache are not laid out as expected. Nothing was changed."
+
+
+def _unread(_error):
+    """A folder that cannot be read could hide an entry or a use of a blob, so the whole removal stops first."""
+    raise DesktopError(REMOVE_REFUSED)
+
+
+def _links_of(folder):
+    """Every entry under a snapshot folder, never following one: (the entry, what it points at once resolved). A real
+    file or folder is not a link and has no target; folders are returned so they can be removed once empty."""
+    links, folders = [], []
+    for here, names, files in os.walk(folder, followlinks=False, onerror=_unread):
+        for name in files + [n for n in names if os.path.islink(os.path.join(here, n))]:
+            path = os.path.join(here, name)
+            links.append((path, os.path.realpath(path) if os.path.islink(path) else None))
+        folders += [os.path.join(here, n) for n in names if not os.path.islink(os.path.join(here, n))]
+    return links, folders
+
+
+def remove(key, cache_dir=None):
+    """Takes MultiWell's pinned copy of one model off this Mac. It lives in the shared Hugging Face cache, so other
+    tools that use it would have to download it again. Only this catalogue's repository and its pinned revision are
+    touched, written out here and not left to the cache scanner: the revision's snapshot folder is walked without
+    following anything out of it; every entry must be a link to a file inside this repository's own `blobs` folder,
+    or nothing is removed; a blob goes only if no other snapshot of this repository uses it; then the snapshot folder
+    and any ref naming this revision go. The repository's folder is never removed, nor is any other repository, even
+    one that holds the same revision hash. Records, vaults and indexes are not touched. Returns the bytes freed."""
+    row = CATALOGUE[key]
+    if cache_dir is None:
+        from huggingface_hub.constants import HF_HUB_CACHE as cache_dir
+    repo = os.path.join(os.path.realpath(cache_dir), "models--" + row["repo"].replace("/", "--"))
+    revision = row["revision"]
+    snapshots = os.path.join(repo, "snapshots")
+    snapshot = os.path.join(snapshots, revision)
+    freed = 0
+    if os.path.lexists(snapshot):
+        blobs, refs = os.path.join(repo, "blobs"), os.path.join(repo, "refs")
+        if any(os.path.islink(path) for path in (repo, snapshots, snapshot, blobs, refs)) or not os.path.isdir(snapshot):
+            raise DesktopError(REMOVE_REFUSED)
+        inside = os.path.realpath(blobs) + os.sep
+        links, folders = _links_of(snapshot)
+        for path, target in links:
+            if target is None or not target.startswith(inside) or not os.path.isfile(target):
+                raise DesktopError(REMOVE_REFUSED)
+        used = set()
+        for other in os.listdir(snapshots):
+            if other != revision and os.path.isdir(os.path.join(snapshots, other)) and not os.path.islink(os.path.join(snapshots, other)):
+                used |= {target for _, target in _links_of(os.path.join(snapshots, other))[0] if target}
+        named = []
+        for here, _, files in os.walk(refs, followlinks=False, onerror=_unread):
+            for name in files:
+                path = os.path.join(here, name)
+                if os.path.islink(path):
+                    continue
+                try:
+                    with open(path) as stream:
+                        if stream.read(200).strip() == revision:
+                            named.append(path)
+                except (OSError, UnicodeDecodeError):
+                    raise DesktopError(REMOVE_REFUSED) from None
+        for path, target in links:
+            os.unlink(path)
+            if target not in used and os.path.isfile(target):
+                freed += os.path.getsize(target)
+                os.unlink(target)
+                used.add(target)
+        for folder in sorted(folders, key=len, reverse=True) + [snapshot]:
+            os.rmdir(folder)
+        for path in named:
+            os.unlink(path)
+    private_json(DATA / f"desktop-model-{key}.json", {"status": "absent"})
+    return freed
+
+
 def require_models(keys):
     for key in keys:
         require_packages(key)

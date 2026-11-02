@@ -15,6 +15,8 @@ export type VaultFrame = {
   location: ReactNode;
   tools: ReactNode;
   findLabel: string;
+  /** Enter in Find: opens the Find screen with what was typed. */
+  onFind?: (query: string) => void;
   /** Between the window bar and the filters: the record bar and the folder chips. */
   above: ReactNode;
   notices: ReactNode;
@@ -24,7 +26,7 @@ export type VaultFrame = {
 };
 
 /** Closes a popover on a click outside it or Escape. */
-function useDismiss(open: boolean, close: () => void) {
+export function useDismiss(open: boolean, close: () => void) {
   const wrap = useRef<HTMLSpanElement>(null);
   useEffect(() => {
     if (!open) return;
@@ -37,7 +39,7 @@ function useDismiss(open: boolean, close: () => void) {
   return wrap;
 }
 
-function Switcher({ name, session, onVaults, onNew, onSwitch }: { name: string; session: VaultSession; onVaults: () => void; onNew: () => void; onSwitch: (id: string) => void }) {
+export function Switcher({ name, session, onVaults, onNew, onSwitch }: { name: string; session: VaultSession; onVaults: () => void; onNew: () => void; onSwitch: (id: string) => void }) {
   const [open, setOpen] = useState(false);
   const wrap = useDismiss(open, () => setOpen(false));
   const toggle = () => { if (!open) void session.reload(); setOpen(value => !value); };
@@ -69,6 +71,21 @@ function Switcher({ name, session, onVaults, onNew, onSwitch }: { name: string; 
       </div>
     </>}
   </span>;
+}
+
+/** Files and Models: two places of one vault, equal, one click apart. The vault's name stays in the window location in both. */
+export function PlaceSwitch({ place, onFiles, onModels }: { place: 'files' | 'models'; onFiles: () => void; onModels: () => void }) {
+  return <div className="fo-seg vf-places" role="group" aria-label="Places in this vault" data-part="views">
+    <button type="button" aria-pressed={place === 'files'} aria-label={place === 'files' ? 'Files' : 'Files, opens the vault'} onClick={place === 'files' ? undefined : onFiles}>Files</button>
+    <button type="button" aria-pressed={place === 'models'} onClick={place === 'models' ? undefined : onModels}>Models</button>
+  </div>;
+}
+
+/** The count in the window location, from every folder of the vault at once. */
+export function vaultItemsLine(browse: BrowseController): string | null {
+  const { group } = browse;
+  const all = group ? folderSummary(groupCollection({ ...group, focus: null }, browse.state.collections)) : null;
+  return all && (all.counts.media > 0 || all.phase === 'done') ? plural(all.counts.media, 'item') + (all.phase === 'looking' ? ' so far' : '') : null;
 }
 
 function VaultMenu({ session, onRename, onRemove }: { session: VaultSession; onRename: () => void; onRemove: () => void }) {
@@ -160,8 +177,8 @@ function RecordBar({ session }: { session: VaultSession }) {
 }
 
 /** Everything the folder screen takes from a vault. A vault is the session's `current`; the group is its open folders. */
-export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, heading }: {
-  session: VaultSession; browse: BrowseController; onVaults: () => void; onNew: () => void; onSwitch: (id: string) => void;
+export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onModels, onFind, heading }: {
+  session: VaultSession; browse: BrowseController; onVaults: () => void; onNew: () => void; onSwitch: (id: string) => void; onModels?: () => void; onFind?: (query: string) => void;
   heading: RefObject<HTMLHeadingElement | null>;
 }): VaultFrame {
   const [which, setWhich] = useState<'rename' | 'remove' | null>(null);
@@ -184,8 +201,10 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, head
     </>,
     tools: <VaultMenu session={session} onRename={() => dialogs.set('rename')} onRemove={() => dialogs.set('remove')} />,
     findLabel: 'Find in this vault',
+    onFind,
     above: <>
       <RecordBar session={session} />
+      {onModels && <div className="vf-placebar"><PlaceSwitch place="files" onFiles={() => {}} onModels={onModels} /></div>}
       {open.view.folders.length > 0 && <div className="vf-chips" role="group" aria-label="Folders" data-part="folders">
         <button type="button" className="chip" aria-pressed={!group?.focus} onClick={() => browse.focusGroup(null)}>
           <span>All</span>{everything && everything.phase !== 'looking' && (everything.counts.media > 0 || everything.phase === 'done') && <small>{everything.counts.media.toLocaleString('en-GB')}</small>}

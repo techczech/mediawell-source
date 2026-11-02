@@ -248,8 +248,9 @@ class ScopeTests(Base):
         self.verb('run', taskId=other['id'])
         self.work()
         found = self.verb('coverage')['kinds']
-        self.assertEqual(found['text'], {'items': 2, 'recorded': 2, 'fields': {'description': 2}, 'waiting': 0})
-        self.assertEqual(found['image'], {'items': 1, 'recorded': 1, 'fields': {}, 'waiting': 1})
+        self.assertEqual(found['text'], {'items': 2, 'recorded': 2, 'fields': {'description': 2}, 'waiting': 0, 'waitingBy': {}})
+        self.assertEqual({k: v for k, v in found['image'].items() if k != 'waitingBy'}, {'items': 1, 'recorded': 1, 'fields': {}, 'waiting': 1})
+        self.assertEqual(sum(found['image']['waitingBy'].values()), 1)
         rows = self.store().rebuild_all()[0]
         self.assertEqual(sum(len(row.machine) for row in rows), 2)
 
@@ -281,6 +282,11 @@ class RunnerTests(Base):
         kept = self.store().load(f'{ONE}/a.txt')
         self.assertEqual(kept.machine_entry('description'), None)
         self.assertEqual(kept.pending_proposals()[0]['confidence'], .9)
+        # Waiting results are counted for the task that made them, not for every task of that kind.
+        other = self.task(name='Another')
+        waiting = self.verb('coverage')['kinds']['text']
+        self.assertEqual(waiting['waitingBy'], {task['id']: 1})
+        self.assertNotIn(other['id'], waiting['waitingBy'])
         self.verb('edit', taskId=task['id'], changes={'review': False, 'instruction': 'Again'})
         self.verb('run', taskId=task['id'])
         self.work()
@@ -413,7 +419,7 @@ class RunnerTests(Base):
         self.assertEqual(one, {row['path'] for row in shown['items']})
         self.assertEqual(self.records(), [])
         self.assertEqual(self.store().rebuild_all(), ([], []))
-        self.assertEqual(self.verb('coverage')['kinds']['text'], {'items': 9, 'recorded': 0, 'fields': {}, 'waiting': 0})
+        self.assertEqual(self.verb('coverage')['kinds']['text'], {'items': 9, 'recorded': 0, 'fields': {}, 'waiting': 0, 'waitingBy': {}})
 
     def test_time_range_comes_from_what_was_measured(self):
         for n in range(6):

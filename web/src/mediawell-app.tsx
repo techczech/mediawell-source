@@ -18,6 +18,14 @@ import { NewVaultScreen } from './new-vault-screen';
 import { VaultScreen } from './vault-screen';
 import { useVaultSession } from './vault-session';
 import { UNCONFIRMED } from './vault-api';
+import { ModelsScreen } from './models-screen';
+import { ShelfScreen } from './model-shelf';
+import { FindScreen, locate } from './find-screen';
+import { useModelWork } from './models-session';
+import { vaultItemsLine } from './vault-frame';
+import { isReadableDocument } from './document-screen';
+import type { CollectionItem } from './mediawell-browse-state';
+import { STARTERS,type FindHit } from './tasks-api';
 import './mediawell-views.css';
 import logo from './assets/mediawell-logo';
 function LibraryTable({ app }: {
@@ -281,6 +289,12 @@ function earlierLinks(app: MediaWellController,from: 'start'|'folder'): EarlierL
     { id: 'get-started',label: 'Get started',run: () => app.setPanel('get-started') },
   ];
 }
+/** The Models place of the open vault. Its reads and changes live in `useModelWork`, one per vault shown. */
+function ModelsPlace(props: Omit<React.ComponentProps<typeof ModelsScreen>, 'work'>) {
+  const work=useModelWork(props.session.current!.view.vaultId);
+  return <ModelsScreen {...props} work={work} />;
+}
+type Place='files'|'models'|'shelf'|'find';
 export default function MediaWellApp() {
   const app=useMediaWell();
   const teaching=useTeaching(app);
@@ -309,10 +323,43 @@ export default function MediaWellApp() {
   useRememberOpenedFolders(app.browse);
   const session=useVaultSession(app.browse);
   const [creating,setCreating]=useState(false);
+  // Inside a vault: Files (the folder screen), Models, the Model shelf, or Find. Leaving or changing vault returns to Files.
+  const [place,setPlace]=useState<Place>('files');
+  const [shelfFocus,setShelfFocus]=useState<string|null>(null);
+  const [findQuery,setFindQuery]=useState('');
+  const openedId=session.current?.view.vaultId;
+  /** Where the next vault opens: Models, right after New vault saved starter tasks. */
+  const openOn=useRef<Place|null>(null);
+  useEffect(() => { setPlace(openOn.current??'files'); openOn.current=null; },[openedId]);
+  /** A result of a vault that was not open: waits for that vault's folders to be listed, then opens it at its moment or page. */
+  const pendingHit=useRef<{ vaultId: string; hit: FindHit; until: number }|null>(null);
+  const showItem=(item: CollectionItem,hit: FindHit|null) => {
+    setPlace('files');
+    const kind=item.kind;
+    if(kind==='audio'||kind==='video')
+      app.browse.openRecording(item.id,hit?.place.start);
+    else if(kind==='image')
+      app.browse.openPicture(item.id);
+    else if(isReadableDocument(item))
+      app.browse.openDocument(item.id,hit?.place.page);
+    else
+      app.browse.select(item.id,true);
+  };
   const atHome=app.view==='folder'&&app.atStart&&app.panel!=='get-started';
   // Your vaults is read again each time it is shown, and New vault reads the names already used.
   useEffect(() => { if(atHome||creating)
     void session.reload(); },[atHome,creating]); // eslint-disable-line react-hooks/exhaustive-deps
+  /** The starters ticked in New vault are saved as tasks of the new vault. Transcribe speech is not a task the engine can run, so it is not saved. */
+  const saveStarters=async (vaultId: string,ids: string[]) => {
+    const bridge=window.archiveDesktop?.tasks;
+    const failed: string[]=[];
+    for(const starter of STARTERS.filter(entry => ids.includes(entry.id)&&entry.spec)) {
+      try { await bridge?.create(vaultId,starter.spec!); }
+      catch { failed.push(starter.name); }
+    }
+    if(failed.length)
+      session.say(`MultiWell could not save ${failed.join(', ')}. Choose it again in Models.`);
+  };
   const toVaults=() => { session.leave(); setCreating(false); app.setAtStart(true); };
   /** Opening a vault leaves the example first, as opening a folder did. */
   const openVault=(id: string) => { const gate=leaveExample();
@@ -323,6 +370,19 @@ export default function MediaWellApp() {
     else
       void gate.then(done => { if(done)
         go(); }); };
+  useEffect(() => {
+    const wait=pendingHit.current;
+    const open=session.current;
+    if(!wait||!open||open.view.vaultId!==wait.vaultId)
+      return;
+    const item=locate(app.browse,open.view as never,wait.hit.path);
+    if(item) {
+      pendingHit.current=null;
+      showItem(item,wait.hit);
+    }
+    else if(Date.now()>wait.until)
+      pendingHit.current=null;
+  });
   // The example opens through the teaching verbs; Start is left once the example reports itself open.
   const exampleAsked=useRef(false);
   useEffect(() => { if(exampleAsked.current&&teaching.state.example==='open') {
@@ -352,8 +412,13 @@ export default function MediaWellApp() {
         shell={shell}
         existing={session.vaults??[]}
         onBack={toVaults}
-        onCreated={vault => { setCreating(false);
-          void session.enter(vault.vaultId).then(done => { session.say(vault.durabilityUnconfirmed&&UNCONFIRMED);
+        onCreated={(vault,starters) => { setCreating(false);
+          openOn.current=starters.length&&window.archiveDesktop?.tasks? 'models':null;
+          void session.enter(vault.vaultId).then(async done => { session.say(vault.durabilityUnconfirmed&&UNCONFIRMED);
+            if(done)
+              await saveStarters(vault.vaultId,starters);
+            else
+              openOn.current=null;
             app.setAtStart(!done); }); }} />
       {overlays}
     </div>;
@@ -379,6 +444,36 @@ export default function MediaWellApp() {
         } }} />
       {overlays}
     </div>;
+  if(app.view==='folder'&&app.panel!=='get-started'&&session.current&&place!=='files') {
+    const here={ ...shell,findInput: app.queryInput };
+    const processing=() => { setPlace('files'); app.setup.openPanel(); };
+    return <div className="mw-app mw-view-folder">
+      {place==='models'&&<ModelsPlace
+        key={session.current.view.vaultId}
+        session={session}
+        shell={here}
+        itemsLine={vaultItemsLine(app.browse)}
+        onVaults={toVaults}
+        onNew={() => setCreating(true)}
+        onSwitch={id => void session.enter(id)}
+        onFiles={() => setPlace('files')}
+        onShelf={id => { setShelfFocus(id??null); setPlace('shelf'); }}
+        onProcessing={processing} />}
+      {place==='shelf'&&<ShelfScreen shell={here} focusId={shelfFocus} onBack={() => setPlace('models')} onProcessing={processing} />}
+      {place==='find'&&<FindScreen
+        session={session}
+        browse={app.browse}
+        shell={here}
+        initial={findQuery}
+        onBack={() => setPlace('files')}
+        onOpenHere={showItem}
+        onOpenElsewhere={(id,hit) => { pendingHit.current={ vaultId: id,hit,until: Date.now()+30000 };
+          void session.enter(id).then(done => { if(!done)
+            pendingHit.current=null; }); }}
+        onMakeSearchable={() => setPlace('models')} />}
+      {overlays}
+    </div>;
+  }
   if(app.view==='folder'&&app.panel!=='get-started'&&session.current)
     return <div className="mw-app mw-view-folder">
       <VaultScreen
@@ -388,6 +483,8 @@ export default function MediaWellApp() {
         onVaults={toVaults}
         onNew={() => setCreating(true)}
         onSwitch={id => void session.enter(id)}
+        onModels={() => setPlace('models')}
+        onFind={query => { setFindQuery(query); setPlace('find'); }}
         onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }}
         banners={banners}
         aside={<SetupPanel

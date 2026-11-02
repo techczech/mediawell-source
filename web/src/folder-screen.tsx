@@ -172,7 +172,7 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
     back={vault ? vault.back : onStart ? { label: 'Your vaults', onBack: onStart } : null}
     location={vault ? vault.location : <><h1 ref={shell.heading} tabIndex={-1} className="fo-name">{title}</h1>{folder && summary && (opened || summary.counts.media > 0) && <span className="fo-count">, {phrase}</span>}</>}
     tools={tools}
-    find={{ value: state.query, onChange: browse.setQuery, label: vault?.findLabel ?? 'Find in this folder', placeholder: vault?.findLabel ?? 'Find in this folder', inputRef: shell.findInput, disabled: !folder || !folder.items.length }}
+    find={{ value: state.query, onChange: browse.setQuery, label: vault?.findLabel ?? 'Find in this folder', placeholder: vault?.findLabel ?? 'Find in this folder', inputRef: shell.findInput, disabled: !folder || !folder.items.length, onSubmit: vault?.onFind ? () => vault.onFind!(state.query) : undefined }}
     bindings={shell.bindings}
     onPalette={shell.onPalette}
     onCheat={shell.onCheat}

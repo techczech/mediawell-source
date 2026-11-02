@@ -28,6 +28,8 @@ export type VaultBridge = {
   removeFolder(vault: string, folder: string): Promise<{ removed: true; accessReleased: boolean } & Saved>;
   remove(vault: string): Promise<{ removed: true; accessReleased: boolean } & Saved>;
   setRecordFolder(vault: string, pick: string): Promise<VaultView>;
+  /** Turning it off is main's own native question: the page cannot answer it. `localOnly` in the answer is what was saved. */
+  setLocalOnly(vault: string, value: boolean): Promise<{ vaultId: string; localOnly: boolean; stopFailed?: true } & Saved>;
   open(vault: string): Promise<VaultOpened>;
   close(vault: string): Promise<{ closed: true; accessReleased: boolean }>;
 };

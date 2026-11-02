@@ -128,6 +128,12 @@ def embedded(space):
         return {row['path']: dict(row) for row in db.execute('SELECT path,kind,signature,size,mtime,places FROM index_items WHERE space=?', (space,))}
 
 
+def with_words(space):
+    """The paths that have words in the index: at least one text place. A scanned page has only a picture place."""
+    with database() as db:
+        return {row['path'] for row in db.execute("SELECT DISTINCT path FROM index_places WHERE space=? AND view='text'", (space,))}
+
+
 def held():
     """(items, vectors) this index holds, in any space: what a rebuild would remove."""
     with database() as db:

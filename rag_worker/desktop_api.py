@@ -139,6 +139,18 @@ def model_cancel(request: ModelRequest):
     return safe_control(operation)
 
 
+@router.post("/models/remove")
+def model_remove(request: ModelRequest):
+    """Takes one of MultiWell's own models off this Mac, asked first in the window. Not while a job or a download is running."""
+    def operation():
+        if manager.busy():
+            raise DesktopError("An archive job or model download is running. Wait for it to finish, then remove the model.")
+        from .desktop_models import remove
+        remove(request.id)
+        return state()
+    return safe_control(operation)
+
+
 def validate_import_paths(paths):
     from .import_preflight import real_path
     if any(not path or len(path) > 8192 or "\x00" in path for path in paths):
