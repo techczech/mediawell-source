@@ -1,6 +1,6 @@
 ---
 title: MediaWell desktop preview licences and signing
-version: 0.4.0-alpha.6
+version: 0.4.0-alpha.7
 status: private-preview
 ---
 
