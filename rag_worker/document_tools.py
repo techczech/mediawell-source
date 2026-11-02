@@ -103,13 +103,31 @@ class Tools:
         return '+'.join(name for name, found in (('libreoffice', self.soffice), ('pandoc', self.pandoc)) if found) or 'none'
 
 
-def _runnable(path):
-    return os.path.isfile(path) and os.access(path, os.X_OK)
+def _quarantined(path):
+    """True when macOS still flags the file as a download nobody has approved. Running one makes Gatekeeper put up
+    its "could not verify" dialog and the run waits on it, so such a copy is treated as not there. A flag whose
+    approved bit (0x40) is set, as on an app you have opened once, is fine. Read through libc, since Python has no
+    getxattr on macOS; anything unexpected counts as not flagged."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        name, size = os.fsencode(os.path.realpath(path)), 256
+        value = ctypes.create_string_buffer(size)
+        found = libc.getxattr(name, b'com.apple.quarantine', value, ctypes.c_size_t(size), ctypes.c_uint32(0), ctypes.c_int(0))
+        if found < 0:
+            return False
+        return not int(value.raw[:found].split(b';')[0], 16) & 0x40
+    except (OSError, AttributeError, ValueError):
+        return False
+
+
+def _runnable(path, gatekeeper=False):
+    return os.path.isfile(path) and os.access(path, os.X_OK) and not (gatekeeper and _quarantined(path))
 
 
 def find_tools():
     """What is at the fixed locations. Reads no more than the file system's entries."""
-    return Tools(SOFFICE if _runnable(SOFFICE) else None, next((path for path in PANDOCS if _runnable(path)), None))
+    return Tools(SOFFICE if _runnable(SOFFICE, True) else None, next((path for path in PANDOCS if _runnable(path, True)), None))
 
 
 def office_url(profile):
@@ -496,7 +514,7 @@ def tool_versions(tools):
     versions = {}
     if tools.soffice:
         versions['LibreOffice'] = _office_version(tools.soffice)
-    pandocs = (tools.pandoc,) if tools.pandoc not in PANDOCS else tuple(path for path in PANDOCS if _runnable(path))
+    pandocs = (tools.pandoc,) if tools.pandoc not in PANDOCS else tuple(path for path in PANDOCS if _runnable(path, True))
     for path in pandocs if tools.pandoc else ():
         found = _pandoc_version(path, tools.extra_reads)
         if found:

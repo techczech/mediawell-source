@@ -779,6 +779,18 @@ class Plain(unittest.TestCase):
             self.assertIsNone(tools.pandoc)
             self.assertEqual(versions, {})
 
+    def test_an_unapproved_download_is_never_run(self):
+        # Running a copy macOS still flags as an unchecked download puts up Gatekeeper's "could not verify" dialog.
+        with tempfile.TemporaryDirectory() as folder:
+            tool = Path(folder, 'pandoc')
+            tool.write_text('#!/bin/sh\n')
+            tool.chmod(0o755)
+            self.assertTrue(document_tools._runnable(str(tool), True))
+            subprocess.run(['/usr/bin/xattr', '-w', 'com.apple.quarantine', '0083;65f7bf8f;Safari;', str(tool)], check=True)
+            self.assertFalse(document_tools._runnable(str(tool), True))
+            subprocess.run(['/usr/bin/xattr', '-w', 'com.apple.quarantine', '03c1;6ad922bb;;', str(tool)], check=True)
+            self.assertTrue(document_tools._runnable(str(tool), True))    # approved once: fine
+
     def test_what_each_format_needs(self):
         none, office, pandoc, both = Tools(), Tools('s'), Tools(None, 'p'), Tools('s', 'p')
         self.assertEqual(missing_for('slides', '.ppt', none), (('LibreOffice',), ()))
