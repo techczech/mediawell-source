@@ -57,9 +57,9 @@ class RemoveOwnModel(unittest.TestCase):
         self.assertIn('absent', (self.root / 'data' / 'desktop-model-embedding.json').read_text())
 
     def test_linked_blobs_or_refs_stop_it_before_anything_goes(self):
+        planted(self.ours, ROW['revision'])
         for name in ('blobs', 'refs'):
             with self.subTest(name):
-                planted(self.ours, ROW['revision'])
                 real = self.ours / name
                 moved = self.root / ('moved-' + name)
                 real.rename(moved)
