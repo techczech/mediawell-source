@@ -42,8 +42,14 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
     close: locationId => ipcRenderer.invoke('mediawell:browse-close', locationId),
   }),
   // Tasks in a vault. Requests carry a vault id and the verb's own values, never where a file is.
-  tasks: Object.freeze(Object.fromEntries(['list', 'get', 'create', 'edit', 'run', 'sample', 'status', 'pause', 'stop', 'failures', 'sampleResults', 'coverage', 'reask', 'timeRange']
+  tasks: Object.freeze(Object.fromEntries(['list', 'get', 'create', 'edit', 'run', 'sample', 'status', 'pause', 'stop', 'failures', 'sampleResults', 'coverage', 'reask', 'timeRange', 'models']
     .map(verb => [verb, (...args) => ipcRenderer.invoke(`mediawell:task-${verb}`, ...args)]))),
+  // The Model shelf, shared by every vault. A key goes one way: nothing here ever returns one.
+  modelShelf: Object.freeze({
+    list: () => ipcRenderer.invoke('mediawell:model-shelf'),
+    addKey: (service, key) => ipcRenderer.invoke('mediawell:model-addKey', service, key),
+    removeKey: service => ipcRenderer.invoke('mediawell:model-removeKey', service),
+  }),
   // Vaults. Requests carry vault and folder ids, one-use pick tokens from a native choice, a
   // name or a boolean. No path crosses towards main; what comes back is display text.
   vaults: Object.freeze({

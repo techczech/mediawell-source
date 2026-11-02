@@ -1016,3 +1016,162 @@ test('real engine: nine remembered folders open, links stay out and a swap is re
   assert.equal((await runtime.request(`/api/browse/locations/${locations[1]}`)).status, 404);
   assert.equal(await fs.readFile(path.join(secret, 'secret.txt'), 'utf8'), 'not chosen');
 });
+
+test('a locked vault stays Local only, keyed on its id, and no verb lifts the lock', async t => {
+  const { authority, folder, newVault, dialog, stored, make, storeFile, support } = await fixture(t);
+  const name = 'Not the name that matters';
+  const locked = await newVault(name, [await folder('One')]);
+  const other = await newVault('CARE', [await folder('Two')]);
+  const { lockLocalOnly } = await vaults();
+  assert.equal((await lockLocalOnly(support, locked.vaultId)).localOnlyLocked, true);
+
+  dialog.answers.push(1, 1, 1);
+  await assert.rejects(authority.setLocalOnly(locked.vaultId, false), /stays Local only/);
+  await assert.rejects(make().setLocalOnly(locked.vaultId, false), /stays Local only/);
+  assert.equal(await authority.localOnly(locked.vaultId), true);
+  // A rename changes nothing, and a vault merely called CARE is not locked.
+  await authority.rename(locked.vaultId, 'Renamed');
+  await assert.rejects(authority.setLocalOnly(locked.vaultId, false), /stays Local only/);
+  assert.deepEqual(await authority.setLocalOnly(other.vaultId, false), { vaultId: other.vaultId, localOnly: false });
+  assert.deepEqual(await authority.setLocalOnly(locked.vaultId, true), { vaultId: locked.vaultId, localOnly: true });
+
+  const entry = (await stored()).vaults.find(vault => vault.id === locked.vaultId);
+  assert.deepEqual([entry.localOnly, entry.localOnlyLocked], [true, true]);
+  assert.equal((await authority.list()).vaults.find(vault => vault.vaultId === locked.vaultId).localOnlyLocked, true);
+  assert.equal(Object.hasOwn((await authority.list()).vaults.find(vault => vault.vaultId === other.vaultId), 'localOnlyLocked'), false);
+
+  // Locking a vault with Local only off turns it on, and a store that says otherwise is refused whole.
+  await lockLocalOnly(support, other.vaultId);
+  assert.equal(await authority.localOnly(other.vaultId), true);
+  const value = JSON.parse(await fs.readFile(storeFile, 'utf8'));
+  for (const bad of [{ localOnly: false }, { localOnlyLocked: false }, { localOnlyLocked: 'yes' }]) {
+    await fs.writeFile(storeFile, JSON.stringify({ ...value, vaults: value.vaults.map(vault => vault.id === locked.vaultId ? { ...vault, ...bad } : vault) }));
+    await assert.rejects(authority.list(), /could not be read/);
+  }
+  await fs.writeFile(storeFile, JSON.stringify(value));
+  await assert.rejects(lockLocalOnly(support, 'not an id'), /identifier/);
+  await assert.rejects(lockLocalOnly(support, 'f'.repeat(32)), /no longer exists/);
+  assert.equal(Object.hasOwn(authority, 'lockLocalOnly'), false);
+});
+
+test('the person\'s command locks by id, needs the app closed, and offers no undo', async t => {
+  const { spawnSync } = require('node:child_process');
+  const { folder, newVault, stored, support } = await fixture(t);
+  const { vaultId } = await newVault('Made up', [await folder('One')]);
+  const env = { ...process.env, MEDIAWELL_SUPPORT: support };
+  delete env.ELECTRON_RUN_AS_NODE;
+  const cli = (...args) => spawnSync(process.execPath, ['desktop/mediawell-cli.mjs', 'vault', ...args], { cwd: root, env, encoding: 'utf8' });
+  const locked = () => stored().then(store => store.vaults[0].localOnlyLocked === true);
+
+  assert.match(cli('lock-local-only', vaultId).stderr, /Quit MultiWell/);
+  assert.match(cli('lock-local-only', '--app-is-closed').stderr, /Use: mediawell/);
+  assert.match(cli('unlock-local-only', vaultId, '--app-is-closed').stderr, /could not complete/);
+  assert.match(cli('lock-local-only', 'f'.repeat(32), '--app-is-closed').stderr, /no longer exists/);
+  await fs.mkdir(path.join(support, 'browser'), { recursive: true });
+  await fs.symlink(`made-up-host-${process.pid}`, path.join(support, 'browser/SingletonLock'));
+  assert.match(cli('lock-local-only', vaultId, '--app-is-closed').stderr, /appears to be running/);
+  assert.equal(await locked(), false);
+  await fs.rm(path.join(support, 'browser/SingletonLock'));
+
+  const done = cli('lock-local-only', vaultId, '--app-is-closed');
+  assert.equal(done.status, 0, done.stderr);
+  assert.deepEqual(JSON.parse(done.stdout), { vaultId, name: 'Made up', localOnly: true, localOnlyLocked: true });
+  assert.equal(await locked(), true);
+});
+
+test('once Local only reports on, the vault\'s worker has stopped and no key can be had', async t => {
+  const { modelAccess } = await import('../mediawell-model-keys.mjs');
+  const { authority, folder, newVault, dialog, runtime, make } = await fixture(t);
+  const { vaultId } = await newVault('Made up', [await folder('One')]);
+  dialog.answers.push(1);
+  await authority.setLocalOnly(vaultId, false);
+  assert.deepEqual(runtime.taskRevoked, [], 'turning it off stops nothing');
+
+  // The stop comes after the save and before the answer.
+  let saved = null;
+  const revoke = runtime.browseControl;
+  runtime.browseControl = async (operation, body) => {
+    if (operation === 'task-revoke') saved = await make().localOnly(vaultId);
+    return revoke.call(runtime, operation, body);
+  };
+  assert.deepEqual(await authority.setLocalOnly(vaultId, true), { vaultId, localOnly: true });
+  assert.equal(saved, true);
+  assert.deepEqual(runtime.taskRevoked.map(entry => entry.vaultId), [vaultId]);
+  const place = runtime.taskRevoked[0].epoch;
+  await authority.setLocalOnly(vaultId, true);
+  assert.equal(runtime.taskRevoked.length, 1, 'already on: a local run is left alone');
+
+  // The key being read while the setting comes on: the answer carries none.
+  dialog.answers.push(1);
+  await authority.setLocalOnly(vaultId, false);
+  let release, reading;
+  const read = new Promise(resolve => { reading = resolve; });
+  const keys = { has: async () => true, get: () => { reading(); return new Promise(resolve => { release = () => resolve('sk-made-up-marker'); }); } };
+  const asked = modelAccess({ keys, vaults: authority })(vaultId, 'openai');
+  await read;
+  await authority.setLocalOnly(vaultId, true);
+  release();
+  assert.deepEqual(await asked, { localOnly: true, services: ['openai'] });
+  assert.ok(runtime.taskRevoked.at(-1).epoch > place);
+});
+
+// Attempts already under way finish in their own time, so these look until the thing has happened.
+async function until(done) {
+  for (let tries = 0; tries < 400; tries++) {
+    if (await done()) return;
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.fail('it did not happen');
+}
+
+test('a stop that fails still saves the setting, says so, and stays owed', async t => {
+  const { modelAccess } = await import('../mediawell-model-keys.mjs');
+  const { authority, folder, newVault, dialog, runtime } = await fixture(t);
+  const { vaultId } = await newVault('Made up', [await folder('One')]);
+  dialog.answers.push(1);
+  await authority.setLocalOnly(vaultId, false);
+  runtime.failTaskRevoke = 1000;
+  runtime.failRestart = true;
+  const shown = dialog.asked.length;
+  assert.deepEqual(await authority.setLocalOnly(vaultId, true), { vaultId, localOnly: true, stopFailed: true });
+  assert.equal(await authority.localOnly(vaultId), true);
+  await until(() => dialog.asked.length > shown);
+  const warning = dialog.asked.at(-1);
+  assert.equal(dialog.asked.length, shown + 1);
+  assert.match(warning.message, /could not stop the work running in Made up/);
+  assert.match(warning.detail, /cannot be recalled/);
+
+  // A second on does not report success, and off cannot bring a key back while the stop is owed.
+  assert.equal((await authority.setLocalOnly(vaultId, true)).stopFailed, true);
+  await until(() => dialog.asked.length > shown + 1);
+  dialog.answers.push(1);
+  await authority.setLocalOnly(vaultId, false);
+  assert.equal(await authority.localOnly(vaultId), true, 'no key for this vault meanwhile');
+  const access = modelAccess({ keys: { has: async () => true, get: async () => 'sk-made-up-marker' }, vaults: authority });
+  assert.equal((await access(vaultId, 'openai')).key, undefined);
+
+  // The next request carries the stop, and when it lands the setting is what was saved.
+  const asked = runtime.taskRevoked.length;
+  runtime.failTaskRevoke = 0;
+  await until(async () => { await authority.list(); return runtime.taskRevoked.length > asked; });
+  await until(async () => !await authority.localOnly(vaultId));
+  assert.equal((await access(vaultId, 'openai')).key, 'sk-made-up-marker');
+});
+
+test('each ask for a key retries a stop that is owed', async t => {
+  const { authority, folder, newVault, dialog, runtime } = await fixture(t);
+  const { vaultId } = await newVault('Made up', [await folder('One')]);
+  dialog.answers.push(1);
+  await authority.setLocalOnly(vaultId, false);
+  runtime.failTaskRevoke = 1000;
+  runtime.failRestart = true;
+  await authority.setLocalOnly(vaultId, true);
+  runtime.failTaskRevoke = 0;
+  await until(async () => { assert.equal(await authority.localOnly(vaultId), true); return runtime.taskRevoked.length >= 1; });
+});
+
+test('the lock is not among the window\'s verbs', async () => {
+  const { installVaultIpc } = await vaults();
+  const channels = installVaultIpc({ ipcMain: { handle: () => {} }, validateMain: () => {}, authority: {} });
+  assert.equal(channels.some(channel => /lock/i.test(channel)), false);
+});

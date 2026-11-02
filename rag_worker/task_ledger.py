@@ -28,8 +28,14 @@ SCHEMA = (
     'CREATE TABLE IF NOT EXISTS task_measures (model TEXT NOT NULL, kind TEXT NOT NULL, seconds REAL NOT NULL, at TEXT NOT NULL)',
     'CREATE INDEX IF NOT EXISTS task_measure_model ON task_measures(model, kind)',
     'CREATE TABLE IF NOT EXISTS task_seen (task_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (task_id, path))',
+    # What one launch of a run may send: prepared by a worker, asked, granted, then live while a
+    # worker holds it. The nonce is only its digest. A resumed run asks again, and that replaces all of this.
+    'CREATE TABLE IF NOT EXISTS task_send_asks (run_id TEXT PRIMARY KEY, nonce TEXT NOT NULL, binding TEXT NOT NULL, state TEXT NOT NULL, left_out TEXT NOT NULL, at TEXT NOT NULL)',
+    '''CREATE TABLE IF NOT EXISTS task_send_items (
+        run_id TEXT NOT NULL, seq INTEGER NOT NULL, candidate INTEGER NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL,
+        source TEXT NOT NULL, model TEXT NOT NULL, fingerprint TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (run_id, seq, candidate))''',
 )
-ACTIVE = ('starting', 'running')
+ACTIVE = ('starting', 'running', 'preparing')
 RESUMABLE = ('queued', 'paused', 'waiting')
 MEASURES_KEPT = 50
 BASELINE = ''   # the row in task_seen that says a task's baseline has been taken
@@ -101,6 +107,82 @@ def plan_items(run_id, entries, candidates, seen_task=None):
         if seen_task is not None:
             db.executemany('INSERT OR IGNORE INTO task_seen VALUES(?,?)', [(seen_task, entry.path) for entry in entries])
         db.execute('UPDATE task_runs SET planned=1 WHERE id=?', (run_id,))
+
+
+def prepared_send(run_id, rows, left_out):
+    """What the worker found would leave. Any earlier question for this run is gone with it."""
+    with _db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        drop_send(run_id, db)
+        db.execute('INSERT INTO task_send_asks VALUES(?,?,?,?,?,?)', (run_id, '', '', 'prepared', json.dumps(left_out), _now()))
+        db.executemany('INSERT INTO task_send_items(run_id,seq,candidate,path,kind,source,model,fingerprint) VALUES(?,?,?,?,?,?,?,?)',
+                       [(run_id, row['seq'], row['candidate'], row['path'], row['kind'], row['source'], row['model'], row['fingerprint']) for row in rows])
+
+
+def ask_send(run_id, nonce, binding):
+    """The question goes to main. A new one replaces one that was never answered."""
+    with _db() as db:
+        db.execute("UPDATE task_send_asks SET nonce=?,binding=?,state='asked' WHERE run_id=? AND state IN ('prepared','asked')", (nonce, binding, run_id))
+
+
+def send_rows(run_id):
+    with _db() as db:
+        return [dict(row) for row in db.execute('SELECT * FROM task_send_items WHERE run_id=? ORDER BY seq,candidate', (run_id,))]
+
+
+def send_left_out(run_id):
+    with _db() as db:
+        row = db.execute('SELECT left_out FROM task_send_asks WHERE run_id=?', (run_id,)).fetchone()
+    return [] if row is None else json.loads(row['left_out'])
+
+
+def drop_send(run_id, db=None):
+    if db is None:
+        with _db() as opened:
+            return drop_send(run_id, opened)
+    db.execute('DELETE FROM task_send_asks WHERE run_id=?', (run_id,))
+    db.execute('DELETE FROM task_send_items WHERE run_id=?', (run_id,))
+
+
+def grant_send(run_id, nonce, binding):
+    """The person said yes to exactly this. One answer: a second, or one for anything else, is False."""
+    with _db() as db:
+        return db.execute("UPDATE task_send_asks SET state='granted' WHERE run_id=? AND state='asked' AND nonce=? AND binding=?",
+                          (run_id, nonce, binding)).rowcount == 1
+
+
+def send_state(run_id):
+    with _db() as db:
+        row = db.execute('SELECT state FROM task_send_asks WHERE run_id=?', (run_id,)).fetchone()
+    return None if row is None else row['state']
+
+
+def set_send_state(run_id, was, now):
+    with _db() as db:
+        db.execute('UPDATE task_send_asks SET state=? WHERE run_id=? AND state=?', (now, run_id, was))
+
+
+def send_fingerprint(row):
+    with _db() as db:
+        found = db.execute('SELECT fingerprint FROM task_send_items WHERE run_id=? AND seq=? AND candidate=?',
+                           (row['run_id'], row['seq'], row['candidate'])).fetchone()
+    return None if found is None else found['fingerprint']
+
+
+def claim_send(row, kind, source, model, fingerprint):
+    """This item's one place in a live confirmation, taken before it leaves. It answers False for
+    anything the person did not allow, and for a second try at the same item."""
+    with _db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        live = db.execute("SELECT 1 FROM task_send_asks WHERE run_id=? AND state='live'", (row['run_id'],)).fetchone()
+        return live is not None and db.execute(
+            'UPDATE task_send_items SET sent=1 WHERE run_id=? AND seq=? AND candidate=? AND sent=0 AND path=? AND kind=? AND source=? AND model=? AND fingerprint=?',
+            (row['run_id'], row['seq'], row['candidate'], row['path'], kind, source, model, fingerprint)).rowcount == 1
+
+
+def sent(run_id):
+    with _db() as db:
+        return db.execute('SELECT COUNT(*) AS n FROM task_send_items WHERE run_id=? AND sent=1', (run_id,)).fetchone()['n']
 
 
 def pending(run_id):

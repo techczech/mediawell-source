@@ -1,0 +1,334 @@
+"""The model sources beyond MultiWell's own: LM Studio on this Mac, and the external services.
+
+Every address is fixed here, in code: no setting, environment value or task can point a key or an
+item anywhere else. No request follows a redirect, uses a proxy from the environment or echoes what
+came back: what a server says is reduced to its status, and each status to fixed words. A key goes
+in a header, never a URL, because a URL can reach a log.
+
+An external source holds no key. `request.permit` is the only way to one, and only `call_model`
+gives a request that (see `task_models`), so these adapters cannot be a second route to a provider.
+
+LM Studio counts as this Mac because of its address alone, a loopback address written as a number.
+What it reports says what models it has and nothing about where they run.
+
+The request shapes are the providers' stable, documented ones, kept thin. Nothing here adds a kind
+of input: PDF pages and frames are ticket 33's, so these sources read what `task_input` gives as
+text and as pictures, and a kind they do not declare fails for that item alone.
+"""
+import base64
+from dataclasses import dataclass
+import ipaddress
+import json
+import re
+import socket
+import threading
+import time
+from typing import Callable
+from urllib.parse import quote, urlsplit
+
+import httpx
+
+from .task_models import (LEAVES, THIS_MAC, ItemFailed, ModelInfo, ModelRef, ModelRefused, ModelResult, ModelUnavailable, check_picture, item_prompt,
+                          register_source, vault_access)
+
+LM_STUDIO_ORIGIN = 'http://127.0.0.1:1234'
+BASES = {'openai': 'https://api.openai.com', 'openrouter': 'https://openrouter.ai',
+         'anthropic': 'https://api.anthropic.com', 'google': 'https://generativelanguage.googleapis.com'}
+READS = frozenset({'text', 'document', 'image'})
+PICTURES = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif'}
+MAX_ANSWER_BYTES = 8 * 1024 * 1024
+MAX_LISTED = 1000
+MAX_ANSWER_TOKENS = 4096        # Anthropic requires a limit; the others take their own default
+LISTING_SECONDS = 5             # how long what LM Studio reported is believed
+MODEL_ID = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9_:/+-]|\.(?!\.)){0,127}$')
+NOT_TEXT_MODEL = re.compile(r'embed|moderation|whisper|tts|dall-e|image|audio|realtime|transcribe|sora', re.IGNORECASE)
+NOT_RUNNING = 'LM Studio is not running. Open LM Studio and start its server, then check again.'
+
+
+class _NoAnswer(Exception):
+    """Nothing usable came back. Its text is never shown."""
+
+
+def loopback_origin(value):
+    """`value`, if it is an address on this Mac written as a number. A name is refused: what a name
+    points at can change."""
+    parts = urlsplit(value)
+    host = parts.hostname
+    try:
+        if parts.scheme != 'http' or host is None or str(ipaddress.ip_address(host)) not in ('127.0.0.1', '::1'):
+            raise ValueError
+        if not parts.port or parts.path or parts.query or parts.fragment or parts.username or parts.password:
+            raise ValueError
+    except ValueError:
+        raise ModelRefused('LM Studio can only be reached on this Mac.') from None
+    return value
+
+
+def _exchange(base, method, path, *, headers=None, payload=None, seconds=600):
+    """(status, parsed body or None), within `seconds` for the whole exchange. A timeout on the
+    socket is per read, so a server that trickles would hold it for ever, in the headers as well as
+    the body. The exchange has its own thread, and at the deadline its socket is shut, which ends
+    the thread: nothing is left behind. Nothing about a failure survives but that it failed."""
+    answers, sockets, late = [], [], threading.Event()
+
+    def trace(name, info):
+        """httpcore names each connection as it is made, so it can be shut before a response starts."""
+        if name in ('connection.connect_tcp.complete', 'connection.start_tls.complete') and info.get('return_value') is not None:
+            sockets.append(info['return_value'].get_extra_info('socket'))
+            if late.is_set():
+                _shut(sockets)
+
+    def exchange():
+        try:
+            answers.append(_fetch(base, method, path, headers, payload, seconds, time.monotonic() + seconds, trace))
+        except Exception:  # noqa: BLE001 - its text may carry anything the server or the transport held
+            pass
+    worker = threading.Thread(target=exchange, daemon=True)
+    worker.start()
+    worker.join(seconds)
+    if worker.is_alive():
+        late.set()
+        _shut(sockets)
+        worker.join(1)
+    if not answers:
+        raise _NoAnswer
+    return answers[0]
+
+
+def _shut(sockets):
+    for sock in list(sockets):
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+
+def _fetch(base, method, path, headers, payload, seconds, end, trace):
+    with httpx.Client(base_url=base, timeout=httpx.Timeout(seconds, connect=min(seconds, 10)), trust_env=False, follow_redirects=False) as client:
+        with client.stream(method, path, headers=headers, extensions={'trace': trace}, **({} if payload is None else {'json': payload})) as response:
+            raw, total = [], 0
+            for chunk in response.iter_bytes():
+                total += len(chunk)
+                if total > MAX_ANSWER_BYTES or time.monotonic() > end:
+                    raise _NoAnswer
+                raw.append(chunk)
+            status = response.status_code
+    try:
+        return status, json.loads(b''.join(raw))
+    except ValueError:
+        return status, None
+
+
+def _picture(request):
+    data = request.read()
+    check_picture(len(data))
+    return PICTURES[request.suffix], base64.b64encode(data).decode()
+
+
+def _chat(model, words, picture):
+    parts = [{'type': 'text', 'text': words}]
+    if picture:
+        parts.append({'type': 'image_url', 'image_url': {'url': f'data:{picture[0]};base64,{picture[1]}'}})
+    return {'model': model, 'messages': [{'role': 'user', 'content': parts}], 'stream': False}
+
+
+def _chat_answer(body):
+    choice = body['choices'][0]
+    return choice['message']['content'], choice.get('finish_reason') == 'length'
+
+
+def _anthropic(model, words, picture):
+    parts = [{'type': 'text', 'text': words}]
+    if picture:
+        parts.insert(0, {'type': 'image', 'source': {'type': 'base64', 'media_type': picture[0], 'data': picture[1]}})
+    return {'model': model, 'max_tokens': MAX_ANSWER_TOKENS, 'messages': [{'role': 'user', 'content': parts}]}
+
+
+def _anthropic_answer(body):
+    text = ''.join(part['text'] for part in body['content'] if part.get('type') == 'text')
+    return text, body.get('stop_reason') == 'max_tokens'
+
+
+def _google(model, words, picture):
+    parts = [{'text': words}]
+    if picture:
+        parts.append({'inline_data': {'mime_type': picture[0], 'data': picture[1]}})
+    return {'contents': [{'role': 'user', 'parts': parts}]}
+
+
+def _google_answer(body):
+    candidate = body['candidates'][0]
+    return ''.join(part.get('text', '') for part in candidate['content']['parts']), candidate.get('finishReason') == 'MAX_TOKENS'
+
+
+def _ids(body):
+    return [row['id'] for row in body['data']]
+
+
+def _google_ids(body):
+    return [row['name'].removeprefix('models/') for row in body['models'] if 'generateContent' in row.get('supportedGenerationMethods', ())]
+
+
+def _bearer(key):
+    return {'Authorization': f'Bearer {key}'}
+
+
+@dataclass(frozen=True)
+class Service:
+    company: str
+    send_path: Callable         # model id -> path
+    headers: Callable           # key -> headers
+    ask: Callable               # (model, words, picture) -> body
+    answer: Callable            # body -> (text, cut off?)
+    list_path: str
+    ids: Callable               # body -> model ids
+    key_path: str               # a request that needs a working key, and sends nothing else
+
+
+SERVICES = {
+    'openai': Service('OpenAI', lambda model: '/v1/chat/completions', _bearer, _chat, _chat_answer, '/v1/models', _ids, '/v1/models'),
+    # OpenRouter's model list is public, so it says nothing about a key.
+    'openrouter': Service('OpenRouter', lambda model: '/api/v1/chat/completions', _bearer, _chat, _chat_answer, '/api/v1/models', _ids, '/api/v1/auth/key'),
+    'anthropic': Service('Anthropic', lambda model: '/v1/messages', lambda key: {'x-api-key': key, 'anthropic-version': '2023-06-01'},
+                         _anthropic, _anthropic_answer, '/v1/models', _ids, '/v1/models'),
+    'google': Service('Google', lambda model: f"/v1beta/models/{quote(model, safe='')}:generateContent", lambda key: {'x-goog-api-key': key},
+                      _google, _google_answer, '/v1beta/models', _google_ids, '/v1beta/models'),
+}
+
+
+def check_key(provider, key):
+    """Whether a company takes this key: 'accepted', 'refused' or 'unknown', when it did not say.
+    The key alone goes, to its own company."""
+    service = SERVICES.get(provider)
+    if service is None:
+        return 'unknown'
+    try:
+        status, _ = _exchange(BASES[provider], 'GET', service.key_path, headers=service.headers(key), seconds=20)
+    except _NoAnswer:
+        return 'unknown'
+    return 'accepted' if status == 200 else 'refused' if status in (400, 401, 403) else 'unknown'
+
+
+class ExternalSource:
+    def __init__(self, name):
+        self.name, self.service = name, SERVICES[name]
+
+    def info(self, ref):
+        if not MODEL_ID.fullmatch(ref.id):
+            raise ModelRefused('This model is not one MultiWell can use.')
+        return ModelInfo(ref.id, READS, LEAVES, self.service.company, frozenset(PICTURES))
+
+    def ready(self, ref):
+        if self.name not in vault_access(None).services:
+            return f'There is no key for {self.service.company} on this Mac.'
+        return None
+
+    def listing(self, vault_id):
+        """What the company reports, for a vault that may use it. A Local only vault gets no key
+        from main, so this asks nobody."""
+        key = vault_access(vault_id, self.name).key
+        if not key:
+            return []
+        try:
+            status, body = _exchange(BASES[self.name], 'GET', self.service.list_path, headers=self.service.headers(key), seconds=20)
+            ids = self.service.ids(body) if status == 200 else []
+        except (_NoAnswer, KeyError, TypeError, AttributeError):
+            return []
+        return [ModelRef(self.name, value) for value in ids[:MAX_LISTED]
+                if isinstance(value, str) and MODEL_ID.fullmatch(value) and not NOT_TEXT_MODEL.search(value)]
+
+    def call(self, ref, request):
+        if request.permit is None:
+            raise ModelRefused('This item may not be sent.')
+        words, wants_picture = item_prompt(request)
+        body = self.service.ask(ref.id, words, _picture(request) if wants_picture else None)
+        key = request.permit()      # the last step: nothing after this can fail for a local reason
+        company = self.service.company
+        try:
+            status, answer = _exchange(BASES[self.name], 'POST', self.service.send_path(ref.id), headers=self.service.headers(key), payload=body)
+        except _NoAnswer:
+            raise ModelUnavailable(f'{company} did not answer. Check the connection, then run the task again.') from None
+        if status in (401, 403):
+            raise ModelUnavailable(f'{company} did not accept your key. Check it on the Model shelf, then run the task again.')
+        if status == 429:
+            raise ModelUnavailable(f'{company} says this key has reached its limit for now. Run the task again later.')
+        if status != 200 and 400 <= status < 500:
+            raise ItemFailed(f'{company} could not use this item.')
+        if status != 200:
+            raise ModelUnavailable(f'{company} did not answer. Check the connection, then run the task again.')
+        return _result(self.service.answer, answer, key)
+
+
+def _result(read, body, key=None):
+    try:
+        text, cut = read(body)
+    except (KeyError, IndexError, TypeError, AttributeError):
+        raise ItemFailed('The model returned an answer MultiWell could not read.') from None
+    if not isinstance(text, str):
+        raise ItemFailed('The model returned an answer MultiWell could not read.')
+    if key and key in text:     # an answer goes into the record, and a key never does
+        raise ItemFailed('The model returned an answer MultiWell could not keep.')
+    return ModelResult(text, truncated=cut)
+
+
+class LMStudioSource:
+    """Whatever LM Studio is serving, at its address on this Mac. Nothing here uses a key."""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock, self.seen, self.seen_at = clock, None, None
+
+    @staticmethod
+    def _models():
+        """{id: reads} of what it is serving, or None if it does not answer. Its fuller list says
+        which models are loaded and which take pictures; the plain one is what every version has."""
+        try:
+            origin = loopback_origin(LM_STUDIO_ORIGIN)
+            status, body = _exchange(origin, 'GET', '/api/v0/models', seconds=3)
+            if status == 200:
+                return {row['id']: READS if row.get('type') == 'vlm' else READS - {'image'} for row in body['data']
+                        if isinstance(row['id'], str) and row.get('type') != 'embeddings' and row.get('state', 'loaded') == 'loaded'}
+            status, body = _exchange(origin, 'GET', '/v1/models', seconds=3)
+            if status == 200:
+                return {row['id']: READS - {'image'} for row in body['data'] if isinstance(row['id'], str) and 'embed' not in row['id'].lower()}
+        except (ModelRefused, _NoAnswer, KeyError, TypeError, AttributeError):
+            pass
+        return None
+
+    def _listed(self):
+        now = self.clock()
+        if self.seen_at is None or now - self.seen_at >= LISTING_SECONDS:
+            self.seen, self.seen_at = self._models(), now
+        return self.seen
+
+    def info(self, ref):
+        loopback_origin(LM_STUDIO_ORIGIN)
+        reads = (self._listed() or {}).get(ref.id, READS - {'image'})
+        return ModelInfo(ref.id, reads, THIS_MAC, pictures=frozenset(PICTURES))
+
+    def ready(self, ref):
+        models = self._listed()
+        if models is None:
+            return NOT_RUNNING
+        return None if ref.id in models else f'{ref.id} is not loaded in LM Studio.'
+
+    def state(self):
+        return 'not-running' if self._listed() is None else 'running'
+
+    def listing(self, vault_id):
+        return [ModelRef('lmstudio', name) for name in self._listed() or ()]
+
+    def call(self, ref, request):
+        words, wants_picture = item_prompt(request)
+        body = _chat(ref.id, words, _picture(request) if wants_picture else None)
+        try:
+            status, answer = _exchange(loopback_origin(LM_STUDIO_ORIGIN), 'POST', '/v1/chat/completions', payload=body)
+        except _NoAnswer:
+            raise ModelUnavailable(NOT_RUNNING) from None
+        if status != 200:
+            raise ItemFailed('LM Studio could not use this item.')
+        return _result(_chat_answer, answer)
+
+
+register_source('lmstudio', LMStudioSource())
+for _name in SERVICES:
+    register_source(_name, ExternalSource(_name))

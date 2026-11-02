@@ -1,0 +1,263 @@
+'use strict';
+// Keys and what the engine may be told, the question before a run, and the window's surface. A
+// fake engine and a fake keychain, and one test of the real code on a throwaway keychain file.
+// Nothing reaches the login keychain, a provider or LM Studio.
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const keys = () => import('../mediawell-model-keys.mjs');
+const tasks = () => import('../mediawell-tasks.mjs');
+const MARKER = 'sk-made-up-marker-7f3a9c';
+const VAULT = 'a'.repeat(32);
+const PLACE = { record: { path: '/made-up/record', device: '1', inode: '2' }, folders: [{ id: '1'.repeat(32), path: '/made-up/one', device: '1', inode: '3' }] };
+
+function memory() {
+  const held = new Map();
+  return { held, has: async id => held.has(id), get: async id => held.get(id) ?? null, set: async (id, key) => { held.set(id, key); return true; }, remove: async id => held.delete(id) };
+}
+const ready = answer => ({ state: { status: 'ready' }, calls: [], async browseControl(operation, body) { this.calls.push([operation, body]); return Response.json({ answer }); } });
+
+test('a key the company accepts goes to the keychain; one it does not is not saved', async () => {
+  const { createModelKeys } = await keys();
+  const keychain = memory();
+  const accepted = ready('accepted');
+  const store = createModelKeys({ keychain, runtime: accepted });
+  assert.deepEqual(await store.add('openai', MARKER), { ok: true });
+  assert.equal(keychain.held.get('openai'), MARKER);
+  assert.deepEqual(accepted.calls, [['model-key-check', { provider: 'openai', key: MARKER }]]);
+  assert.deepEqual((await store.list()).filter(row => row.key).map(row => row.id), ['openai']);
+  assert.equal(JSON.stringify(await store.list()).includes(MARKER), false);
+
+  for (const [answer, words] of [['refused', /did not accept/], ['unknown', /could not be reached/]]) {
+    const result = await createModelKeys({ keychain, runtime: ready(answer) }).add('google', MARKER);
+    assert.equal(result.ok, false);
+    assert.match(result.error, words);
+    assert.match(result.error, /Nothing was saved/);
+    assert.equal(result.error.includes(MARKER), false);
+    assert.equal(keychain.held.has('google'), false);
+  }
+});
+
+test('a key that is not a key, or a service that is not one, reaches nothing', async () => {
+  const { createModelKeys } = await keys();
+  const keychain = memory(), runtime = ready('accepted');
+  const store = createModelKeys({ keychain, runtime });
+  for (const bad of ['short', `${MARKER}\ndelete-keychain`, `${MARKER}" -U`, `${MARKER} x`, 7, null]) assert.equal((await store.add('openai', bad)).ok, false);
+  await assert.rejects(store.add('elsewhere', MARKER), /Choose one/);
+  await assert.rejects(store.remove('__proto__'), /Choose one/);
+  assert.deepEqual(runtime.calls, []);
+  assert.equal(keychain.held.size, 0);
+});
+
+test('removing a key deletes it, and says so only when it has gone', async () => {
+  const { createModelKeys, modelAccess } = await keys();
+  const keychain = memory();
+  keychain.held.set('openai', MARKER);
+  const store = createModelKeys({ keychain, runtime: ready('accepted') });
+  const access = modelAccess({ keys: store, vaults: { localOnly: async () => false } });
+  assert.deepEqual((await access(VAULT, null)).services, ['openai']);
+  assert.deepEqual(await store.remove('openai'), { ok: true });
+  assert.equal(keychain.held.has('openai'), false);
+  assert.deepEqual(await access(VAULT, null), { localOnly: false, services: [] });
+  assert.deepEqual(await access(VAULT, 'openai'), { localOnly: false, services: [] });
+  const stuck = { ...memory(), has: async () => true, remove: async () => false };
+  assert.equal((await createModelKeys({ keychain: stuck, runtime: ready('accepted') }).remove('openai')).ok, false);
+});
+
+test('a Local only vault is given no key, and nor is anything that is not a vault', async () => {
+  const { createModelKeys, modelAccess } = await keys();
+  const keychain = memory();
+  keychain.held.set('openai', MARKER);
+  let local = true;
+  const access = modelAccess({ keys: createModelKeys({ keychain, runtime: ready('accepted') }), vaults: { localOnly: async () => local } });
+  assert.deepEqual(await access(VAULT, 'openai'), { localOnly: true, services: ['openai'] });
+  local = false;
+  assert.equal((await access(VAULT, 'openai')).key, MARKER);
+  for (const vault of [null, undefined, 'not a vault', 7]) assert.equal(JSON.stringify(await access(vault, 'openai')).includes(MARKER), false);
+  assert.equal(JSON.stringify(await access(VAULT, 'elsewhere')).includes(MARKER), false);
+  assert.equal(JSON.stringify(await access(VAULT, null)).includes(MARKER), false);
+  local = true;                                 // and it is judged at each ask
+  assert.equal((await access(VAULT, 'openai')).key, undefined);
+});
+
+test('the broker needs its credential, takes a small body, and fails closed', async t => {
+  const { startSettingsBroker } = await import('../mediawell-settings-broker.mjs');
+  const broker = await startSettingsBroker({}, {});
+  t.after(() => broker.close());
+  const post = (body, headers = { authorization: `Bearer ${broker.token}` }) => fetch(`${broker.origin}/model-access`, { method: 'POST', body, headers });
+  const good = JSON.stringify({ vaultId: VAULT, provider: 'openai' });
+  assert.equal((await post(good)).status, 503, 'not serving models yet');
+  broker.serveModels(async () => ({ localOnly: false, services: ['openai'], key: MARKER }));
+  assert.equal((await post(good, {})).status, 403);
+  assert.equal((await post(good, { authorization: 'Bearer wrong' })).status, 403);
+  assert.equal((await post(good, { authorization: `Bearer ${broker.token}`, origin: 'http://example.test' })).status, 403);
+  assert.equal((await post('x'.repeat(4096))).status, 503);
+  assert.equal((await post('not json')).status, 503);
+  assert.equal((await fetch(`${broker.origin}/model-access`, { headers: { authorization: `Bearer ${broker.token}` } })).status, 403);
+  assert.equal((await (await post(good)).json()).key, MARKER);
+  broker.serveModels(async () => { throw new Error(MARKER); });
+  const failed = await post(good);
+  assert.equal(failed.status, 503);
+  assert.equal(await failed.text(), '');
+});
+
+const canKeychain = process.platform === 'darwin' && require('node:fs').existsSync('/usr/bin/security');
+test('the real Keychain code, on a throwaway keychain file: stored, read, removed, and off every argument list', { skip: !canKeychain && 'no security tool' }, async t => {
+  const { createKeychain, createModelKeys } = await keys();
+  const { spawn } = require('node:child_process');
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'multiwell-keychain-'));
+  const file = path.join(directory, 'made-up.keychain-db');
+  t.after(async () => {
+    spawnSync('/usr/bin/security', ['delete-keychain', file]);
+    await fs.rm(directory, { recursive: true, force: true });
+  });
+  assert.equal(spawnSync('/usr/bin/security', ['create-keychain', '-p', 'made-up-password', file]).status, 0);
+  const seen = [];
+  const keychain = createKeychain({ keychain: file, spawnProcess: (command, args, options) => { seen.push({ command, args }); return spawn(command, args, options); } });
+  const store = createModelKeys({ keychain, runtime: ready('accepted') });
+  assert.equal(await keychain.get('openai'), null);
+  assert.deepEqual(await store.add('openai', MARKER), { ok: true });
+  assert.equal(await keychain.get('openai'), MARKER);
+  assert.deepEqual((await store.list()).filter(row => row.key).map(row => row.id), ['openai']);
+  assert.deepEqual(await store.remove('openai'), { ok: true });
+  assert.equal(await keychain.has('openai'), false);
+  assert.ok(seen.length > 3);
+  for (const { command, args } of seen) {
+    assert.equal(command, '/usr/bin/security');
+    assert.equal(args.join(' ').includes(MARKER), false, 'a key on an argument list can be read by any process');
+    assert.ok(args[0] === '-i' || args.includes(file), 'every call names the throwaway keychain');
+  }
+  assert.equal(spawnSync('/usr/bin/security', ['list-keychains']).stdout.toString().includes(file), false, 'left out of the search list');
+});
+
+function engine({ asked = null, grant = { runId: 'run', state: 'starting' } } = {}) {
+  const calls = [];
+  const runtime = { state: { status: 'ready' }, async browseControl(operation, body) {
+    calls.push(body.verb);
+    if (body.verb === 'askRun' || body.verb === 'askSample') return Response.json(asked ?? { asks: false });
+    if (body.verb === 'grantSend') return Response.json({ ...grant, nonce: body.args.nonce });
+    if (body.verb === 'cancelSend') return Response.json({ runId: body.args.runId, state: 'stopped' });
+    return Response.json({ runId: 'run', state: 'starting', verb: body.verb });
+  } };
+  return { calls, runtime, vaults: { workPlace: async () => PLACE, opened: () => [] } };
+}
+const ASKED = { asks: true, runId: 'run', nonce: 'made-up-nonce', taskName: 'Summarise papers', items: 450, leftOut: [{ reason: 'This item is too long for this model.', items: 2 }, { reason: 'This model cannot read this kind of file.', items: 1 }],
+  sends: [{ company: 'OpenAI', model: 'made-up-model', items: 450, kinds: ['document'] }] };
+
+test('a run with nothing to ask about needs no question', async () => {
+  const { createTaskAuthority } = await tasks();
+  const { calls, runtime, vaults } = engine();
+  const dialog = { showMessageBox: async () => assert.fail('nothing to ask') };
+  const authority = createTaskAuthority({ runtime, vaults, dialog });
+  assert.equal((await authority.run(VAULT, 'task')).verb, 'run');
+  assert.equal((await authority.sample(VAULT, 'task')).verb, 'sample');
+  assert.deepEqual(calls, ['askRun', 'run', 'askSample', 'sample']);
+});
+
+test('the question is main\'s, in the engine\'s own numbers, and only Run in it starts the run', async () => {
+  const { createTaskAuthority } = await tasks();
+  const shown = [];
+  for (const [response, verb] of [[0, 'cancelSend'], [1, 'grantSend']]) {
+    const { calls, runtime, vaults } = engine({ asked: ASKED });
+    const dialog = { showMessageBox: async (window, options) => { shown.push([window, options]); return { response }; } };
+    const result = await createTaskAuthority({ runtime, vaults, dialog, window: 'main window' }).run(VAULT, 'task');
+    assert.deepEqual(calls, ['askRun', verb]);
+    assert.equal(calls.includes('run'), false, 'the plain verb is not used');
+    if (response === 0) assert.equal(result.cancelled, true);
+  }
+  const [window, options] = shown[0];
+  assert.equal(window, 'main window');
+  assert.equal(options.message, 'Send 450 documents to OpenAI?');
+  assert.deepEqual([options.buttons, options.cancelId, options.defaultId], [['Cancel', 'Run'], 0, 0]);
+  for (const words of ['Kinds sent: documents', 'How many: 450 items', 'OpenAI', 'made-up-model', 'Also sent: your instruction', 'Not sent:', 'tags, notes and the record', 'Left out, not sent: 2 items. This item is too long', 'Left out, not sent: 1 item. This model cannot read']) assert.ok(options.detail.includes(words), words);
+  assert.equal(JSON.stringify(options).includes(ASKED.nonce), false);
+});
+
+test('while a worker prepares the window has its answer, and the question comes up when it knows', async () => {
+  const { createTaskAuthority } = await tasks();
+  const calls = [];
+  let looks = 0;
+  const reply = { askRun: { preparing: true, runId: 'run', view: { runId: 'run', state: 'preparing' } },
+    askStatus: () => (++looks < 3 ? { preparing: true, runId: 'run', view: {} } : ASKED), grantSend: { runId: 'run', state: 'starting' } };
+  const runtime = { state: { status: 'ready' }, async browseControl(_operation, body) {
+    calls.push(body.verb);
+    const value = reply[body.verb];
+    return Response.json(typeof value === 'function' ? value() : value);
+  } };
+  let question;
+  const asked = new Promise(resolve => { question = resolve; });
+  const dialog = { showMessageBox: async (_window, options) => { question(options); return { response: 1 }; } };
+  const authority = createTaskAuthority({ runtime, vaults: { workPlace: async () => PLACE, opened: () => [] }, dialog, pollMs: 2 });
+  assert.deepEqual(await authority.run(VAULT, 'task'), { runId: 'run', state: 'preparing', preparing: true });
+  assert.deepEqual(calls, ['askRun']);
+  assert.equal((await asked).message, 'Send 450 documents to OpenAI?');
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(calls, ['askRun', 'askStatus', 'askStatus', 'askStatus', 'grantSend']);
+});
+
+test('a preparation that ends without a question stops being followed', async () => {
+  const { createTaskAuthority } = await tasks();
+  const calls = [];
+  const runtime = { state: { status: 'ready' }, async browseControl(_operation, body) {
+    calls.push(body.verb);
+    return Response.json(body.verb === 'askRun' ? { preparing: true, runId: 'run', view: {} } : { ended: true, view: {} });
+  } };
+  const dialog = { showMessageBox: async () => assert.fail('nothing to ask') };
+  await createTaskAuthority({ runtime, vaults: { workPlace: async () => PLACE, opened: () => [] }, dialog, pollMs: 1 }).run(VAULT, 'task');
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(calls, ['askRun', 'askStatus']);
+});
+
+test('a question that cannot be put, or is dismissed, sends nothing', async () => {
+  const { createTaskAuthority } = await tasks();
+  for (const dialog of [null, { showMessageBox: async () => { throw new Error('gone'); } }, { showMessageBox: async () => ({}) }]) {
+    const { calls, runtime, vaults } = engine({ asked: ASKED });
+    const authority = createTaskAuthority({ runtime, vaults, dialog });
+    await authority.run(VAULT, 'task').catch(error => assert.match(error.message, /nothing was sent/));
+    assert.deepEqual(calls, ['askRun', 'cancelSend']);
+  }
+});
+
+test('one question at a time: a page cannot stack them up, and its value is not the answer', async () => {
+  const { createTaskAuthority } = await tasks();
+  const { calls, runtime, vaults } = engine({ asked: ASKED });
+  let answer;
+  const dialog = { showMessageBox: () => new Promise(resolve => { answer = resolve; }) };
+  const authority = createTaskAuthority({ runtime, vaults, dialog });
+  const first = authority.run(VAULT, 'task');
+  await new Promise(resolve => setTimeout(resolve, 5));
+  await assert.rejects(authority.run(VAULT, 'task', { nonce: 'forged', confirmed: true }), /other run/);
+  answer({ response: 0 });
+  await first;
+  assert.deepEqual(calls, ['askRun', 'cancelSend']);
+});
+
+test('the window has no verb that says yes, and no way to a key', async () => {
+  const { installTaskIpc } = await tasks();
+  const { installModelIpc } = await keys();
+  const channels = new Map();
+  const ipcMain = { handle: (channel, fn) => channels.set(channel, fn) };
+  const seen = [];
+  installTaskIpc({ ipcMain, validateMain: event => seen.push(event), authority: { models: (...args) => args } });
+  installModelIpc({ ipcMain, validateMain: event => seen.push(event), keys: { add: () => ({ ok: true }), remove: () => ({ ok: true }) }, shelf: () => ({ services: [] }) });
+  for (const channel of channels.keys()) assert.doesNotMatch(channel, /askRun|askSample|grant|cancelSend|confirm|nonce|tick|getKey/i, channel);
+  assert.ok(channels.has('mediawell:task-models') && channels.has('mediawell:model-shelf') && channels.has('mediawell:model-addKey') && channels.has('mediawell:model-removeKey'));
+  assert.throws(() => channels.get('mediawell:task-run')('event', 'a', 'task', 'yes'), /Invalid task request/);
+  assert.throws(() => channels.get('mediawell:model-addKey')('event', 'openai'), /Invalid model request/);
+  const preload = await fs.readFile(path.join(__dirname, '../archive-preload.cjs'), 'utf8');
+  assert.doesNotMatch(preload, /grantSend|askRun|cancelSend/);
+  assert.ok(seen.length >= 2);
+});
+
+test('the words in the question agree when one item, several kinds or two companies go', async () => {
+  const { sendQuestion } = await tasks();
+  assert.equal(sendQuestion({ taskName: 'T', items: 1, leftOut: [], sends: [{ company: 'Google', model: 'm', items: 1, kinds: ['image'] }] }).message, 'Send 1 item to Google?');
+  assert.equal(sendQuestion({ taskName: 'T', items: 3, leftOut: [], sends: [{ company: 'Google', model: 'm', items: 3, kinds: ['image', 'text'] }] }).message, 'Send 3 items to Google?');
+  const both = sendQuestion({ taskName: 'T', items: 10, leftOut: [], sends: [{ company: 'OpenAI', model: 'a', items: 5, kinds: ['text'] }, { company: 'Anthropic', model: 'b', items: 5, kinds: ['text'] }] });
+  assert.equal(both.message, 'Send 10 text files to OpenAI and Anthropic?');
+  assert.ok(both.detail.includes('OpenAI, a: 5 text files') && both.detail.includes('Anthropic, b: 5 text files'));
+});

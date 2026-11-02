@@ -9,7 +9,7 @@ import re
 
 from .browse_documents import CONVERT_FORMATS, CONVERT_INPUT_MAX, HEAD_BYTES, check_head, convert, document_format, is_sql_dump
 from .source_handles import SourceRefused
-from .task_models import MAX_READ_BYTES, ItemFailed
+from .task_models import MAX_PROMPT_CHARS, MAX_READ_BYTES, ItemFailed, check_picture
 from .vault_record import TooLarge, digest_of
 
 _BLOCKS = {'p', 'div', 'br', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'blockquote', 'pre'}
@@ -89,6 +89,17 @@ def _document(store, identity):
     if not words:
         raise ItemFailed(UNREADABLE)
     return words.encode()
+
+
+def check_size(kind, path, size):
+    """Refuses, from its size alone, an item that could only be refused after reading it. A
+    character is at most four bytes, so longer text cannot fit whatever it says."""
+    if kind == 'image':
+        check_picture(size)
+    elif kind == 'text' and size > 4 * MAX_PROMPT_CHARS:
+        raise ItemFailed('This item is too long for this model.')
+    elif kind == 'document' and size > (CONVERT_INPUT_MAX if document_format(path.rsplit('/', 1)[-1]) in CONVERT_FORMATS else MAX_READ_BYTES):
+        raise ItemFailed('This file is too large to give to a model.')
 
 
 def item_content(store, identity):

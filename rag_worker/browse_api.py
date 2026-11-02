@@ -176,6 +176,38 @@ async def task(request: Request):
     return await run_in_threadpool(safe_control, lambda: handle(manager, place, body.verb, body.args))
 
 
+class ModelOffersRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    kind: StrictStr | None = Field(default=None, max_length=16)
+
+
+# The shelf: what any vault can use on this Mac. External models are asked for by vault, as a task
+# verb, so this answers with no vault and offers none.
+@control.post('/model-offers')
+async def model_offers(request: Request):
+    _authorised(request)
+    body = await _body(request, ModelOffersRequest)
+    from .task_models import offers
+    from . import task_sources  # noqa: F401
+    return await run_in_threadpool(offers, None, body.kind)
+
+
+class ModelKeyRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    provider: StrictStr = Field(max_length=16)
+    key: StrictStr = Field(min_length=8, max_length=1024)
+
+
+# Saving a key: the key alone goes to its company, to see that it works. Main stores it. The
+# answer never carries the key, and a body that fails to validate is answered in fixed words.
+@control.post('/model-key-check')
+async def model_key_check(request: Request):
+    _authorised(request)
+    body = await _body(request, ModelKeyRequest)
+    from .task_sources import check_key
+    return {'answer': await run_in_threadpool(check_key, body.provider, body.key)}
+
+
 @control.post('/grant')
 async def grant(request: Request):
     _authorised(request)

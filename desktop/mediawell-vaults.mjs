@@ -14,6 +14,12 @@
 //   a swap after this check is refused too.
 // - Nothing here reaches the headless content broker or the engine: the CLI and engine routes
 //   cannot list, add or open a vault. Turning Local only off takes a native question.
+// - Turning Local only on stops the vault's worker before it reports on, so that once the setting
+//   says on nothing more leaves. If the stop fails the setting is still saved, the person is told in a
+//   native warning, the stop is retried on every later request, and the vault gets no key until it lands.
+// - A vault's Local only can be locked on, by vault id, for good (the CARE archive's rule). Only a
+//   person's command sets a lock, with the app closed (`lockLocalOnly`), no verb lifts it, and a
+//   store where a locked vault is not Local only is refused whole.
 // - Removing a vault or a folder forgets it and revokes its grants. It touches no file.
 //
 // Grants made here use the engine's own vault pool, so a vault's folders never compete with
@@ -55,6 +61,9 @@ const NO_DIALOG = 'Choosing a folder is unavailable.';
 const NO_ROOM = 'MultiWell could not free room for this vault. Quit MultiWell and open it again.';
 const NOT_RELEASED = 'MultiWell could not release a folder it no longer trusts, so this vault did not open. Quit MultiWell and open it again.';
 const RESTARTED = 'MultiWell restarted its engine to release folder access. Open the vault again.';
+const NOT_STOPPED = name => ({ type: 'warning', noLink: true, buttons: ['OK'], message: `MultiWell could not stop the work running in ${name}.`,
+  detail: 'Local only is on, and this vault gets no key, so no new item can be sent. Work already running may carry on until MultiWell stops it, and it keeps trying. Quit MultiWell to be sure. A request already on its way to a company cannot be recalled.' });
+const LOCKED = 'This vault stays Local only. Its archive does not allow sending anything to hosted services.';
 
 const object = (value, keys) => !!value && typeof value === 'object' && !Array.isArray(value) &&
   Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
@@ -66,8 +75,14 @@ const validLocation = value => validPath(value.path) && text(DIGITS, value.devic
 const LOCATION_KEYS = ['path', 'device', 'inode', 'volume'];
 const validStamp = value => text(STAMP, value);
 
+// The lock is written only on a vault that has one, so a store without locks is the same as before.
+function validLock(value) {
+  return !Object.hasOwn(value, 'localOnlyLocked') || (value.localOnlyLocked === true && value.localOnly === true);
+}
+
 function validVault(value) {
-  return object(value, ['id', 'name', 'createdAt', 'lastOpenedAt', 'localOnly', 'folders', 'record']) && text(ID, value.id) &&
+  const keys = ['id', 'name', 'createdAt', 'lastOpenedAt', 'localOnly', 'folders', 'record'];
+  return object(value, Object.hasOwn(value ?? {}, 'localOnlyLocked') ? [...keys, 'localOnlyLocked'] : keys) && validLock(value) && text(ID, value.id) &&
     typeof value.name === 'string' && cleanName(value.name) === value.name && validStamp(value.createdAt) && (value.lastOpenedAt === null || validStamp(value.lastOpenedAt)) &&
     typeof value.localOnly === 'boolean' && Array.isArray(value.folders) && value.folders.length >= 1 && value.folders.length <= VAULT_LIMITS.folders &&
     value.folders.every(folder => object(folder, ['id', ...LOCATION_KEYS]) && text(ID, folder.id) && validLocation(folder)) &&
@@ -196,6 +211,18 @@ export async function keptVaultExists(support, id) {
   return (await new VaultFile(support).read()).vaults.some(vault => vault.id === id);
 }
 
+// Holds Local only on for this vault for good. For the person's `mediawell vault lock-local-only`
+// command alone, with the app proven closed. Keyed on the id, one way, and in no verb.
+export async function lockLocalOnly(support, id) {
+  if (!text(ID, id)) throw new BrowseRefused('Use a vault identifier issued by MultiWell.');
+  const file = new VaultFile(support);
+  const store = await file.read();
+  const vault = store.vaults.find(entry => entry.id === id);
+  if (!vault) throw new BrowseRefused(NO_VAULT);
+  Object.assign(vault, { localOnly: true, localOnlyLocked: true });
+  return { vaultId: id, name: vault.name, localOnly: true, localOnlyLocked: true, ...unconfirmed(await file.write(store)) };
+}
+
 export function createVaultAuthority({ runtime, support, dialog = null, window = null, leased = work => work(), volumeOf = volumeIdentity, volumes = '/Volumes', beforeRestart = () => {} }) {
   const file = new VaultFile(support);
   const picks = new Map();
@@ -210,7 +237,9 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
   let workEpoch = 1;
   let grantsOf = null, ownerEpoch = 0, queue = Promise.resolve(), restarts = 0;
 
-  const serial = work => { const result = queue.then(work, work); queue = result.catch(() => {}); return result; };
+  // Vaults whose worker was told to stop and has not been proved gone, with the attempt under way.
+  const stopsOwed = new Map();
+  const serial = work => { retryStops(); const result = queue.then(work, work); queue = result.catch(() => {}); return result; };
   const ready = () => { if (runtime.state?.status !== 'ready') throw new BrowseRefused('Start MultiWell and prepare its engine before opening a vault.'); };
   const checkedId = (value, message) => { if (typeof value !== 'string' || !ID.test(value)) throw new BrowseRefused(message); return value; };
   const vaultId = value => checkedId(value, 'Use a vault identifier issued by MultiWell.');
@@ -260,7 +289,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
   const stateOf = check => check.state === 'available' ? { state: 'available' } : { state: 'away', reason: check.reason };
   const folderView = (folder, check) => ({ folderId: folder.id, ...described(folder.path), ...stateOf(check) });
   const vaultView = (vault, checks) => ({
-    vaultId: vault.id, name: vault.name, createdAt: vault.createdAt, lastOpenedAt: vault.lastOpenedAt, localOnly: vault.localOnly,
+    vaultId: vault.id, name: vault.name, createdAt: vault.createdAt, lastOpenedAt: vault.lastOpenedAt, localOnly: vault.localOnly, ...(vault.localOnlyLocked ? { localOnlyLocked: true } : {}),
     folders: vault.folders.map((folder, index) => folderView(folder, checks[index])),
     record: { ...described(vault.record.path), ...stateOf(checks[vault.folders.length]) },
   });
@@ -323,6 +352,21 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
   // vault and any worker on it has gone, and is owed like a revocation otherwise. The vault's own
   // release does the same through `index-close`.
   const fenceTasks = (id, folder) => attempt(`tasks-${id}-${folder}`, { operation: 'task-revoke', body: { vaultId: id, epoch: ++workEpoch }, vault: id, folder });
+
+  // One attempt at a time for a vault. True once its worker is proved gone.
+  function stopWorker(id) {
+    const under = stopsOwed.get(id);
+    if (under) return under;
+    const attempted = fenceTasks(id, 'local-only').catch(() => false).then(stopped => {
+      if (stopped) stopsOwed.delete(id); else stopsOwed.set(id, null);
+      return stopped;
+    });
+    stopsOwed.set(id, attempted);
+    return attempted;
+  }
+
+  // Not awaited: the engine may be waiting on the very request that got here.
+  function retryStops() { for (const [id, under] of stopsOwed) if (!under) void stopWorker(id); }
 
   async function releaseVault(id) {
     const held = grants.get(id);
@@ -699,11 +743,23 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
       if (typeof value !== 'boolean') throw new BrowseRefused('Choose whether this vault is Local only.');
       const change = next => serial(async () => {
         const store = await file.read();
-        vaultIn(store, id).localOnly = next;
-        return { vaultId: id, localOnly: next, ...unconfirmed(await file.write(store)) };
+        const vault = vaultIn(store, id);
+        // Looked at again here: the lock may have been set while the question was open.
+        if (vault.localOnlyLocked && !next) throw new BrowseRefused(LOCKED);
+        const turnedOn = next && (!vault.localOnly || stopsOwed.has(id));
+        vault.localOnly = next;
+        const saved = unconfirmed(await file.write(store));
+        // Saved first: a worker that outlives this must find the setting on at its next item.
+        const stopped = !turnedOn || await stopWorker(id);
+        return { vaultId: id, localOnly: next, ...saved, ...(stopped ? {} : { stopFailed: true }) };
       });
-      if (value) return change(true);
+      if (value) {
+        const answer = await change(true);
+        if (answer.stopFailed && dialog) void file.read().then(store => dialog.showMessageBox(window, NOT_STOPPED(vaultIn(store, id).name))).catch(() => {});
+        return answer;
+      }
       const vault = vaultIn(await serial(() => file.read()), id);
+      if (vault.localOnlyLocked) throw new BrowseRefused(LOCKED);
       if (!vault.localOnly) return { vaultId: id, localOnly: false };
       if (!dialog) throw new BrowseRefused(NO_DIALOG);
       const answer = await dialog.showMessageBox(window, {
@@ -714,8 +770,14 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
       return answer.response === 1 ? change(false) : { vaultId: id, localOnly: true };
     }),
 
-    // For model work (ticket 28), main process only. Anything but a stored false is Local only.
-    localOnly: id => serial(async () => vaultIn(await file.read(), vaultId(id)).localOnly !== false).catch(() => true),
+    // For model work, main process only. Anything but a stored false is Local only. The engine
+    // asks this while it may hold its control lock, and a queued job here can be waiting on that
+    // lock, so this is not queued: a read sees the store from before or after a rename.
+    // It stays Local only while a stop is owed, so that vault gets no key meanwhile; each ask retries.
+    localOnly: async id => {
+      if (stopsOwed.has(id)) { retryStops(); return true; }
+      try { return vaultIn(await file.read(), vaultId(id)).localOnly !== false; } catch { return true; }
+    },
 
     // The stored record-folder location, re-checked, for main-process consumers (tickets 22 and
     // 23); never sent to the window. Null while it is away.

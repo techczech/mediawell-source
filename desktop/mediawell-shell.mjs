@@ -9,9 +9,10 @@ import { startContentBroker, ContentAccessUnavailable } from './mediawell-conten
 import { saveResearch } from './mediawell-research.cjs';
 import { startSettingsBroker } from './mediawell-settings-broker.mjs';
 import { openTeaching } from './mediawell-teaching.mjs';
-import { bindBrowseOwner, createBrowseAuthority, installBrowseIpc } from './mediawell-browse.mjs';
+import { bindBrowseOwner, createBrowseAuthority, engineJson, installBrowseIpc } from './mediawell-browse.mjs';
 import { createVaultAuthority, installVaultIpc } from './mediawell-vaults.mjs';
 import { createTaskAuthority, installTaskIpc } from './mediawell-tasks.mjs';
+import { createKeychain, createModelKeys, installModelIpc, modelAccess, noKeychain } from './mediawell-model-keys.mjs';
 
 export async function installMediaWellShell({ electron, mainWindow, runtime, support, hidden, validateMain, teachingAssets = null, beforeProjectSwitch = () => {} }) {
   const { app, BrowserWindow, ipcMain, session, safeStorage } = electron;
@@ -60,8 +61,11 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   const vaults = createVaultAuthority({ runtime, support, dialog: electron.dialog, window: mainWindow, leased, beforeRestart: () => beforeProjectSwitch() });
   bindBrowseOwner({ contents: mainWindow.webContents, authority: vaults });
   // Tasks in an open vault, and the schedules that start them. The window names a vault; main says where it is.
-  const tasks = createTaskAuthority({ runtime, vaults, idleSeconds: () => electron.powerMonitor.getSystemIdleTime() });
+  const tasks = createTaskAuthority({ runtime, vaults, dialog: electron.dialog, window: mainWindow, idleSeconds: () => electron.powerMonitor.getSystemIdleTime() });
   tasks.start();
+  // Keys for the external services, in the Keychain. Hidden tests never reach the Keychain.
+  const modelKeys = createModelKeys({ keychain: hidden ? noKeychain : createKeychain(), runtime });
+  broker.serveModels(modelAccess({ keys: modelKeys, vaults }));
   let contentBroker = null;
   try {
     contentBroker = await startContentBroker({ support, runtime, teaching, setup: runtimeSetup, browse });
@@ -128,6 +132,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   handles.push(...installBrowseIpc({ ipcMain, validateMain, authority: browse }));
   handles.push(...installVaultIpc({ ipcMain, validateMain, authority: vaults }));
   handles.push(...installTaskIpc({ ipcMain, validateMain, authority: tasks }));
+  handles.push(...installModelIpc({ ipcMain, validateMain, keys: modelKeys, shelf: async () => ({ services: await modelKeys.list(), ...await engineJson(await runtime.browseControl('model-offers', {})) }) }));
   handle('mediawell:save-research', validateMain, (id, ...args) => {
     noArgs(args); return leased(() => saveResearch({ runtime, dialog: electron.dialog, window: mainWindow, resultId: id }));
   });

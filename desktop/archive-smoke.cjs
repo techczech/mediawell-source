@@ -14,7 +14,7 @@ async function waitFor(check, timeout = 30_000) {
 
 const MODES = ['bootstrap', 'engine', 'recovery', 'journeys', 'restart', 'migration', 'migrated-engine', 'models', 'runtime-setup', 'runtime-setup-restart'];
 // The exact bridge the renderer may hold (archive-preload.cjs); any other name is a failure.
-const BRIDGE = ['browse', 'chooseSources', 'commandContext', 'frameCommand', 'onCommand', 'onShellChanged', 'openSettings', 'prepareRuntime', 'rebindCommand', 'retryRuntime', 'runtimeSetup', 'runtimeStatus', 'saveExport', 'saveResearch', 'shellState', 'tasks', 'teaching', 'vaults', 'version'];
+const BRIDGE = ['browse', 'chooseSources', 'commandContext', 'frameCommand', 'modelShelf', 'onCommand', 'onShellChanged', 'openSettings', 'prepareRuntime', 'rebindCommand', 'retryRuntime', 'runtimeSetup', 'runtimeStatus', 'saveExport', 'saveResearch', 'shellState', 'tasks', 'teaching', 'vaults', 'version'];
 const SETUP_BRIDGE = ['activate', 'begin', 'cancel', 'discard', 'inspect', 'onChanged', 'pause', 'recheck', 'resume', 'state'];
 // Approved browsing, workspace recovery and selected-task operations; no renderer path grant.
 const BROWSE_BRIDGE = ['close', 'openFolder', 'reconnect', 'recoverPage', 'taskAction', 'taskPlan'];

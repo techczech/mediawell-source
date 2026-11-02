@@ -423,7 +423,7 @@ class RunnerTests(Base):
         clock = iter([0, 2, 0, 4, 0, 3, 0, 3, 0, 3])
         real = task_models.call_model
         self.verb('sample', taskId=task['id'])
-        with mock.patch.object(runner, 'call_model', lambda ref, request, vault_id: real(ref, request, vault_id=vault_id, clock=lambda: next(clock))):
+        with mock.patch.object(runner, 'call_model', lambda ref, request, vault_id, send: real(ref, request, vault_id=vault_id, send=send, clock=lambda: next(clock))):
             self.work()
         shown = self.verb('timeRange', taskId=task['id'])
         self.assertEqual((shown['measured'], shown['low_seconds'], shown['high_seconds'], shown['items']), (True, 12, 24, 6))

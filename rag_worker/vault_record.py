@@ -1126,6 +1126,11 @@ class RecordStore:
                 h.update(chunk)
         return ItemIdentity(h.hexdigest(), rel, kind, st.st_size)
 
+    def size_of(self, rel: str) -> int:
+        """An original's size, without reading any of it."""
+        with self._original(check_rel(rel)) as (_fd, st):
+            return st.st_size
+
     def _original_exists(self, rel: str) -> bool:
         try:
             root_fd, inside = self._source(check_rel(rel))

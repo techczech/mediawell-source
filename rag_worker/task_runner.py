@@ -14,19 +14,32 @@ Finished means written. An item is marked done after the record is saved, so a c
 repeats no result: the next attempt finds it in the record and asks no model. A sample goes through
 the same loop and stops short of the work's delivery: its results stay in the ledger, and nothing
 reaches the record.
+
+A run that uses an external model is confirmed first, by main's native question, never by the
+window. `askRun` or `askSample` starts a job that reads the exact items, since a large vault must
+not hold the control lock: a release or a revoke ends that job like any other. `askStatus` then gives
+main what will leave, with a one-use nonce that goes no further than main, and `grantSend` is the
+answer. The confirmation covers one launch of one run, so a run that stops short asks again for
+what is left, and a schedule can never give one.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
+import json
 import os
+import secrets
+import time
 
 from .desktop_config import DesktopError
-from .task_input import item_content
-from .task_models import ItemFailed, ModelRef, ModelRefused, ModelRequest, ModelUnavailable, call_model, model_issue
+from .task_input import check_size, item_content
+from .task_models import (CANNOT_READ, LEAVES, NOT_CONFIRMED, ItemFailed, ModelRef, ModelRefused, ModelRequest, ModelUnavailable, NeedsConfirmation, call_model,
+                          can_read, check_picture, item_words, model_info, model_issue, model_leaves, offers, vault_access)
 from . import task_ledger as ledger
+from . import task_sources  # noqa: F401 - registers LM Studio and the external services
 from .task_scope import coverage, listed, new_items, pick_sample, readable, resolve, scope_digest, time_range
 from .task_store import OUTPUTS, TaskError, TaskStore, clean_candidate, clean_scope
 from .vault_index import VaultNotOpen, indexes
-from .vault_record import ConflictError, ContainmentError, CorruptRecord, FutureSchema, Original, RecordError, RecordStore, UnsupportedKind
+from .vault_record import ConflictError, ContainmentError, CorruptRecord, FutureSchema, Original, RecordError, RecordStore, UnsupportedKind, kind_for
 
 IDLE_AFTER_SECONDS = 300
 MAX_CANDIDATES = 4
@@ -37,6 +50,11 @@ CHANGED = 'This file has changed since its record was made. Nothing was written.
 RECORD_BUSY = 'The record of this item kept changing, so nothing was written. Run the task again for it.'
 REVOKED = "Access to this vault's folders changed, so this run stopped."
 TASK_CHANGED = 'The task changed after this run was planned.'
+SEND_CHANGED = 'What this run would send changed. Run it again to see what will leave.'
+ITEM_CHANGED = 'This file changed after you confirmed sending it, so it was not sent.'
+BUSY = 'Another task is running. Run this one when it has finished.'
+PREPARE_LATE = 'Finding out what this run would send took too long, so nothing was sent.'
+PREPARE_SECONDS = 1800
 
 
 class _Revoked(Exception):
@@ -158,6 +176,70 @@ class RecordWork:
 WORK = {'record': RecordWork()}
 
 
+class RunSend:
+    """A run's confirmation, as the model check sees it. `needs` is the state that counts: granted
+    to admit a run, live for a worker's item. `unchanged` raises if what was confirmed has moved."""
+
+    def __init__(self, run_id, needs, row=None, unchanged=None, fingerprint=None):
+        self.run_id, self.needs, self.row, self.unchanged, self.fingerprint = run_id, needs, row, unchanged, fingerprint
+
+    def live(self):
+        return ledger.send_state(self.run_id) == self.needs
+
+    def claim(self, use):
+        if self.row is None:
+            raise ModelRefused(NOT_CONFIRMED)
+        self.unchanged()
+        # The bytes about to go were proved to be this fingerprint when they were read (task_input).
+        if ledger.send_fingerprint(self.row) not in (None, self.fingerprint):
+            raise ItemFailed(ITEM_CHANGED)
+        if not ledger.claim_send(self.row, use.kind, use.ref.source, use.ref.id, self.fingerprint):
+            raise ModelRefused(NOT_CONFIRMED)
+
+
+def _plan_of(vault_id, task, candidates, paths=None, trigger='person'):
+    return {'vault_id': vault_id, 'label': task['label'], 'review': task['review'], 'scope': task['scope'],
+            'scope_digest': scope_digest(task['scope']), 'paths': paths, 'candidates': candidates, 'trigger': trigger}
+
+
+def _current(task):
+    return {'model': task['model'], 'instruction': task['instruction'], 'output': task['output'], 'label': task['label']}
+
+
+def plan_matches(run, task):
+    """Whether the task still is what this run planned: everything the plan captured. A run on new
+    files keeps its own items; they are part of why it exists, not of the task."""
+    if task is None:
+        return False
+    fresh = _plan_of(run['plan']['vault_id'], task, [])
+    same = all(run['plan'].get(key) == fresh[key] for key in ('vault_id', 'label', 'review', 'scope', 'scope_digest'))
+    return same and (run['mode'] == 'sample' or run['plan']['candidates'] == [_current(task)])
+
+
+def _in_scope(store, scope, path):
+    """Only a tag scope can lose an item without the task changing."""
+    if scope['type'] != 'tag':
+        return True
+    record = store.load(path)
+    if record is None:
+        return False
+    row = record.row('')
+    return scope['tag'] in row.tags or scope['tag'] in row.machine_tags
+
+
+def _still_confirmed(store, run, row):
+    """Between a person's yes and this item leaving, the task or its scope may have moved on."""
+    def check():
+        try:
+            task = next((entry for entry in TaskStore(store).list() if entry['id'] == run['task_id']), None)
+            same = plan_matches(run, task) and _in_scope(store, run['plan']['scope'], row['path'])
+        except (OSError, RecordError):
+            same = False
+        if not same:
+            raise ModelRefused(SEND_CHANGED)
+    return check
+
+
 def _reason(error):
     """What a failure says. Only text written for the person passes through."""
     if isinstance(error, (ItemFailed, DesktopError)):
@@ -183,6 +265,8 @@ def _do_item(store, run, row, revoked):
         raise ItemFailed(NOT_READ)
     if row['path'].split('/')[0] not in store.folders:
         raise ItemFailed(GONE)
+    if model_leaves(ModelRef(**candidate['model'])):
+        check_size(kind_for(row['path'].rsplit('/', 1)[-1]), row['path'], store.size_of(row['path']))
     identity = store.identify(row['path'])
     work = WORK[OUTPUTS[candidate['output']['kind']]]
     def still_ours():
@@ -197,7 +281,8 @@ def _do_item(store, run, row, revoked):
     request = ModelRequest(candidate['instruction'], candidate['output']['kind'], identity.kind, suffix,
                            lambda: item_content(store, identity))
     ref = ModelRef(**candidate['model'])
-    outcome = call_model(ref, request, vault_id=run['plan']['vault_id'])
+    send = RunSend(run['id'], 'live', row, _still_confirmed(store, run, row), identity.fingerprint)
+    outcome = call_model(ref, request, vault_id=run['plan']['vault_id'], send=send)
     still_ours()
     work.accept(outcome)
     ledger.measure(ref.key, identity.kind, outcome.seconds)
@@ -262,13 +347,91 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
     update(state='idle', phase='', completed=finished, queued=total)
 
 
+def _going(store, run, row, candidate, info):
+    """This item's identity if it will leave, None if the record already has the result, or
+    ItemFailed saying why it certainly cannot go: the same limits the send applies, so what the
+    question counts is what goes. A size that decides it is looked at before anything is read."""
+    path = row['path']
+    if not readable(path):
+        raise ItemFailed(NOT_READ)
+    if path.split('/')[0] not in store.folders:
+        raise ItemFailed(GONE)
+    if not can_read(info, row['kind'], os.path.splitext(path)[1].lower()):
+        raise ItemFailed(CANNOT_READ)
+    try:
+        check_size(row['kind'], path, store.size_of(path))
+        identity = store.identify(path)
+        job = Job(store, identity, candidate, run['plan']['review'], run['task_id'])
+        if run['mode'] != 'sample' and WORK[OUTPUTS[candidate['output']['kind']]].already_done(job):
+            return None
+        if row['kind'] != 'image':
+            item_words(item_content(store, identity))
+        return identity
+    except Exception as error:  # noqa: BLE001 - one item must never stop the question
+        raise ItemFailed(_reason(error)) from None
+
+
+def _binding(run, rows):
+    plan = run['plan']
+    whole = {'run': run['id'], 'task': run['task_id'], 'mode': run['mode'], 'vault': plan['vault_id'], 'label': plan['label'],
+             'scope': plan['scope_digest'], 'candidates': plan['candidates'], 'rows': rows}
+    return hashlib.sha256(json.dumps(whole, sort_keys=True).encode()).hexdigest()
+
+
+def prepare_send(store, run_id, cancelled, update, revoked=lambda: False, seconds=PREPARE_SECONDS, clock=time.monotonic):
+    """The worker's side of a question: exactly what would leave, in order, and how many items stay
+    behind for each reason. Stopped like any job, and given an overall deadline."""
+    run = ledger.run(run_id)
+    if run is None or run['state'] != 'preparing':
+        return
+    end = clock() + seconds
+
+    def halt(reason=None):
+        ledger.set_state(run_id, 'paused', reason)
+        update(state='idle', phase='', completed=0, queued=0)
+    if not run['planned']:
+        ledger.plan_items(run_id, _planned_entries(store, run), len(run['plan']['candidates']), run['task_id'] if run['plan'].get('paths') is not None else None)
+    rows, left = [], {}
+    pending = ledger.pending(run_id)
+    for number, row in enumerate(pending):
+        if cancelled() or revoked():
+            return halt()
+        if clock() > end:
+            return halt(PREPARE_LATE)
+        update(state='processing', phase='task', completed=number, queued=len(pending))
+        candidate = run['plan']['candidates'][row['candidate']]
+        ref = ModelRef(**candidate['model'])
+        try:
+            info = model_info(ref)
+        except ModelRefused:    # the run is refused for this before anything goes
+            continue
+        if info.runs != LEAVES:
+            continue
+        try:
+            identity = _going(store, run, row, candidate, info)
+        except ItemFailed as error:
+            left[str(error)] = left.get(str(error), 0) + 1
+            continue
+        if identity is not None:
+            rows.append({'seq': row['seq'], 'candidate': row['candidate'], 'path': row['path'], 'kind': row['kind'],
+                         'source': ref.source, 'model': ref.id, 'fingerprint': identity.fingerprint})
+    if cancelled() or revoked():    # the last read may have outlasted either: no question from late work
+        return halt()
+    if clock() > end:
+        return halt(PREPARE_LATE)
+    ledger.prepared_send(run_id, rows, [{'reason': reason, 'items': count} for reason, count in sorted(left.items())])
+    ledger.set_state(run_id, 'asking')
+    update(state='idle', phase='', completed=len(pending), queued=len(pending))
+
+
 def run_job(request, cancelled, update, revoked=lambda: False):
     """The worker's side, under the job leases. Its catalogue stays the engine's; only this
     vault's index and record are written."""
     place = place_from(request['place'])
     indexes.open(place.vault_id)
+    work = prepare_send if request.get('prepare') else run_items
     with vault_store(place) as store:
-        run_items(store, request['run_id'], cancelled, update, revoked)
+        work(store, request['run_id'], cancelled, update, revoked)
 
 
 class TaskRuns:
@@ -291,28 +454,24 @@ class TaskRuns:
     def _task_of(self, run):
         return next((task for task in self.tasks.list() if task['id'] == run['task_id']), None)
 
-    def _matches(self, run, task):
-        """Whether the task still is what this run planned: everything the plan captured. A run
-        on new files keeps its own items; they are part of why it exists, not of the task."""
-        if task is None:
-            return False
-        fresh = self._plan(task, [])
-        same = all(run['plan'].get(key) == fresh[key] for key in ('vault_id', 'label', 'review', 'scope', 'scope_digest'))
-        return same and (run['mode'] == 'sample' or run['plan']['candidates'] == [self._current(task)])
-
     def _launch(self, run_id):
         """The one way a run is admitted, new or resumed, by a person or a schedule. A run that no
-        longer matches its task ends here, so nothing is written to an old plan."""
+        longer matches its task ends here, so nothing is written to an old plan. A run that would
+        send and has no confirmation waits for a person; a schedule cannot give one."""
         run = ledger.run(run_id)
-        if not self._matches(run, self._task_of(run)):
+        if not plan_matches(run, self._task_of(run)):
+            ledger.drop_send(run_id)
             ledger.set_state(run_id, 'stopped', TASK_CHANGED)
             return
         try:
             for candidate in run['plan']['candidates']:
-                issue = model_issue(ModelRef(**candidate['model']), self.place.vault_id)
+                issue = model_issue(ModelRef(**candidate['model']), self.place.vault_id, send=RunSend(run_id, 'granted'))
                 if issue:
                     ledger.set_state(run_id, 'waiting', issue)
                     return
+        except NeedsConfirmation as error:
+            ledger.set_state(run_id, 'paused', str(error))
+            return
         except ModelRefused as error:
             ledger.set_state(run_id, 'refused', str(error))
             return
@@ -320,24 +479,135 @@ class TaskRuns:
             ledger.set_state(run_id, 'queued', 'Another task is running. This one starts next.')
             return
         ledger.set_state(run_id, 'starting')
+        ledger.set_send_state(run_id, 'granted', 'live')
         place = self.place
         try:
             self.manager.start('task', {'run_id': run_id, 'place': dict(
                 vault_id=place.vault_id, record=place.record, folders=list(place.folders), epoch=place.epoch)})
         except DesktopError as error:
+            ledger.set_send_state(run_id, 'live', 'granted')
             ledger.set_state(run_id, 'queued', str(error))
 
     def _plan(self, task, candidates, paths=None, trigger='person'):
-        return {'vault_id': self.place.vault_id, 'label': task['label'], 'review': task['review'], 'scope': task['scope'],
-                'scope_digest': scope_digest(task['scope']), 'paths': paths, 'candidates': candidates, 'trigger': trigger}
-
-    def _current(self, task):
-        return {'model': task['model'], 'instruction': task['instruction'], 'output': task['output'], 'label': task['label']}
+        return _plan_of(self.place.vault_id, task, candidates, paths, trigger)
 
     def _new_run(self, task, paths=None, trigger='person'):
-        run_id = ledger.new_run(task['id'], 'run', self._plan(task, [self._current(task)], paths, trigger), 'queued')
+        run_id = ledger.new_run(task['id'], 'run', self._plan(task, [_current(task)], paths, trigger), 'queued')
         self._launch(run_id)
         return run_id
+
+    # -- what leaves this Mac, for main's question
+    def _may_send(self, candidates):
+        """Whether these need the question. In a Local only vault they do not: they are refused."""
+        return any(model_leaves(ModelRef(**entry['model'])) for entry in candidates) and not vault_access(self.place.vault_id).local_only
+
+    @staticmethod
+    def _digest(nonce):
+        return hashlib.sha256(nonce.encode()).hexdigest()
+
+    def _prepare(self, run_id):
+        """Hands the reading of what would leave to a worker, under the job path: it can be stopped,
+        and it holds nothing here. One job runs at a time, so a busy engine says so."""
+        ledger.drop_send(run_id)
+        ledger.set_state(run_id, 'preparing')
+        place = self.place
+        try:
+            self.manager.start('task', {'run_id': run_id, 'prepare': True, 'place': dict(
+                vault_id=place.vault_id, record=place.record, folders=list(place.folders), epoch=place.epoch)})
+        except DesktopError as error:
+            ledger.set_state(run_id, 'paused', str(error))
+            raise TaskError(BUSY) from None
+        return self._preparing(ledger.run(run_id))
+
+    def _preparing(self, run):
+        return {'preparing': True, 'runId': run['id'], 'view': self._view(run)}
+
+    def _question(self, run, task):
+        """The prepared items, as main's question. Only this holds a nonce, and it goes no further."""
+        rows = ledger.send_rows(run['id'])
+        nonce = secrets.token_hex(32)
+        ledger.ask_send(run['id'], self._digest(nonce), _binding(run, rows))
+        if not rows:    # nothing would leave, so there is nothing to ask
+            ledger.grant_send(run['id'], self._digest(nonce), _binding(run, rows))
+            self._launch(run['id'])
+            return {'asks': False, 'view': self.status(run['id'])}
+        sends = {}
+        for row in rows:
+            company = model_info(ModelRef(row['source'], row['model'])).provider
+            line = sends.setdefault((company, row['model']), {'company': company, 'model': row['model'], 'items': 0, 'kinds': set()})
+            line['items'] += 1
+            line['kinds'].add(row['kind'])
+        return {'asks': True, 'runId': run['id'], 'nonce': nonce, 'taskName': task['name'], 'items': len(rows), 'leftOut': ledger.send_left_out(run['id']),
+                'sends': [line | {'kinds': sorted(line['kinds'])} for line in sends.values()]}
+
+    def _ask(self, run, task):
+        ready = run['state'] == 'asking' and ledger.send_state(run['id']) in ('prepared', 'asked')
+        return self._question(run, task) if ready else self._prepare(run['id'])
+
+    def askRun(self, taskId):
+        """Main's first step on Run. `asks` False means Run needs no question, or the run is already
+        going, or there was nothing to ask about. `preparing` means a worker is finding out what
+        would leave, and `askStatus` says when it knows. Nothing here reads an item."""
+        task = self.tasks.get(taskId)
+        if not self._may_send([_current(task)]):
+            return {'asks': False}
+        for run in ledger.runs(task['id'], mode='run'):
+            run = self._settled(run)
+            if run['state'] == 'preparing':
+                return self._preparing(run)
+            if run['state'] in ledger.ACTIVE or (run['state'] in ledger.RESUMABLE and ledger.send_state(run['id']) == 'granted'):
+                return {'asks': False}
+            if run['state'] in (*ledger.RESUMABLE, 'asking'):
+                if plan_matches(run, task):
+                    return self._ask(run, task)
+                ledger.drop_send(run['id'])
+                ledger.set_state(run['id'], 'stopped', TASK_CHANGED)
+        self._free()
+        return self._prepare(ledger.new_run(task['id'], 'run', self._plan(task, [_current(task)]), 'preparing'))
+
+    def askSample(self, taskId, candidates=None):
+        task = self.tasks.get(taskId)
+        columns = self._columns(task, candidates)
+        if not self._may_send(columns):
+            return {'asks': False}
+        self._free()
+        return self._prepare(ledger.new_run(task['id'], 'sample', self._plan(task, columns), 'preparing'))
+
+    def _free(self):
+        if self.manager.busy():
+            raise TaskError(BUSY)
+
+    def askStatus(self, runId):
+        """Main's look at a preparation. `ended` means there will be no question for this run."""
+        run = self._run_of(runId)
+        if run['state'] == 'preparing' or self._holds(run['id']):   # or its worker is on its way out
+            return self._preparing(run)
+        task = self._task_of(run)
+        if run['state'] == 'asking' and plan_matches(run, task):
+            return self._question(run, task)
+        return {'ended': True, 'view': self._view(run)}
+
+    def grantSend(self, runId, nonce):
+        """The person's yes, carried by main. It holds only for what they were shown: the rows are
+        fixed, and each is proved again as it leaves, so nothing here reads an item."""
+        run = self._run_of(runId)
+        same = isinstance(nonce, str) and plan_matches(run, self._task_of(run))
+        if not same or not ledger.grant_send(run['id'], self._digest(nonce), _binding(run, ledger.send_rows(run['id']))):
+            if ledger.send_state(run['id']) == 'asked':
+                self.cancelSend(runId)
+            raise TaskError(SEND_CHANGED)
+        self._launch(run['id'])
+        return self.status(runId)
+
+    def cancelSend(self, runId):
+        """No: nothing is sent, and a run that existed only for this question ends."""
+        run = self._run_of(runId)
+        ledger.drop_send(run['id'])
+        if run['state'] == 'asking':
+            tally = ledger.counts(run['id'])
+            begun = tally['done'] + tally['skipped'] + tally['failed'] > 0
+            ledger.set_state(run['id'], 'paused' if begun else 'stopped', 'Cancelled. Nothing was sent.')
+        return self.status(runId)
 
     # -- verbs
     def list(self):
@@ -390,15 +660,16 @@ class TaskRuns:
         """Try the task on the sample, with its own model and instruction or with up to four
         others. Tries are kept in the ledger. Nothing reaches the record."""
         task = self.tasks.get(taskId)
-        if candidates is None:
-            columns = [self._current(task)]
-        elif isinstance(candidates, list) and 1 <= len(candidates) <= MAX_CANDIDATES:
-            columns = [clean_candidate(entry) | {'output': task['output'], 'label': task['label']} for entry in candidates]
-        else:
-            raise TaskError('Try one to four candidates.')
-        run_id = ledger.new_run(task['id'], 'sample', self._plan(task, columns), 'queued')
+        run_id = ledger.new_run(task['id'], 'sample', self._plan(task, self._columns(task, candidates)), 'queued')
         self._launch(run_id)
         return self.status(run_id)
+
+    def _columns(self, task, candidates):
+        if candidates is None:
+            return [_current(task)]
+        if isinstance(candidates, list) and 1 <= len(candidates) <= MAX_CANDIDATES:
+            return [clean_candidate(entry) | {'output': task['output'], 'label': task['label']} for entry in candidates]
+        raise TaskError('Try one to four candidates.')
 
     def _run_of(self, run_id):
         run = ledger.run(run_id)
@@ -410,7 +681,8 @@ class TaskRuns:
         tally = ledger.counts(run['id'])
         return {'runId': run['id'], 'taskId': run['task_id'], 'mode': run['mode'], 'state': run['state'], 'reason': run['reason'],
                 'review': run['plan']['review'], 'total': sum(tally.values()), 'done': tally['done'], 'skipped': tally['skipped'],
-                'failed': tally['failed'], 'remaining': tally['pending'], 'createdAt': run['created_at'], 'finishedAt': run['finished_at']}
+                'failed': tally['failed'], 'remaining': tally['pending'], 'sent': ledger.sent(run['id']),
+                'createdAt': run['created_at'], 'finishedAt': run['finished_at']}
 
     def status(self, runId):
         return self._view(self._run_of(runId))
@@ -421,6 +693,7 @@ class TaskRuns:
         if self._holds(run['id']):
             self.manager.pause()
         elif run['state'] in ('queued', 'waiting'):
+            ledger.drop_send(run['id'])
             ledger.set_state(run['id'], 'paused')
         return self.status(runId)
 
@@ -429,7 +702,8 @@ class TaskRuns:
         run = self._run_of(runId)
         if self._holds(run['id']):
             self.manager.stop()
-        if run['state'] in (*ledger.ACTIVE, *ledger.RESUMABLE):
+        if run['state'] in (*ledger.ACTIVE, *ledger.RESUMABLE, 'asking'):
+            ledger.drop_send(run['id'])
             ledger.set_state(run['id'], 'stopped')
         return self.status(runId)
 
@@ -447,6 +721,10 @@ class TaskRuns:
 
     def coverage(self):
         return coverage(self.store)
+
+    def models(self, kind=None):
+        """What can read this kind of file, for this vault."""
+        return offers(self.place.vault_id, kind)
 
     def timeRange(self, taskId, scope=None, model=None):
         """The time this task would take on this Mac, from what was measured here."""
@@ -520,7 +798,8 @@ class TaskRuns:
 VERBS = {'list': (), 'get': ('taskId',), 'create': ('spec',), 'edit': ('taskId', 'changes'), 'run': ('taskId',),
          'sample': ('taskId', 'candidates'), 'status': ('runId',), 'pause': ('runId',), 'stop': ('runId',),
          'failures': ('runId', 'offset'), 'sampleResults': ('runId',), 'coverage': (), 'reask': ('taskId', 'path'),
-         'timeRange': ('taskId', 'scope', 'model'), 'tick': ('idleSeconds',)}
+         'timeRange': ('taskId', 'scope', 'model'), 'tick': ('idleSeconds',), 'models': ('kind',),
+         'askRun': ('taskId',), 'askSample': ('taskId', 'candidates'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',)}
 
 
 def handle(manager, place, verb, args):

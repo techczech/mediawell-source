@@ -133,7 +133,7 @@ async function exists(filename) {
 }
 
 // Browse grants: the only engine routes that need the per-engine control capability.
-const BROWSE_CONTROL = ['grant', 'revoke', 'cancel', 'workspace-recover', 'index-open', 'index-close', 'task', 'task-revoke'];
+const BROWSE_CONTROL = ['grant', 'revoke', 'cancel', 'workspace-recover', 'index-open', 'index-close', 'task', 'task-revoke', 'model-offers', 'model-key-check'];
 const browseControlPath = route => { try { return /\/api\/+browse-control(?:\/|$)/i.test(decodeURIComponent(route)); } catch { return true; } };
 
 class ArchiveRuntime extends EventEmitter {
