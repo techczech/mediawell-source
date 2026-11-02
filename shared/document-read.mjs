@@ -12,6 +12,10 @@
 // the same `page` and `text` verbs, on one page. Their bytes come through the same checked `read`; Word, RTF and ODT
 // reach macOS textutil in the engine through `convert`, and every piece of HTML, from a file or from textutil, passes
 // the one sanitiser in document-html.mjs before it is shown or turned into text.
+//
+// Presentations, spreadsheets, old word processors and EPUB (tickets 35 and 36) are read through what LibreOffice and pandoc
+// make in the engine: a presentation's PDF goes to `openPdf` and a text to `openTextDocument` as Markdown, each with a `read`
+// of that made file. `untilPrepared` waits for it, and each slide is a page like any other.
 export const DOCUMENT_LIMITS = Object.freeze({
   bytes: 2 ** 30, pages: 100_000, readBytes: 1024 * 1024, rangeBytes: 256 * 1024, textBytes: 512 * 1024, textItems: 50_000,
   cleanupEvery: 8, imagePixels: 200_000_000, openMs: 60_000, pageMs: 60_000, scanSample: 6, scanTextChars: 16,
@@ -202,8 +206,15 @@ export async function openPdf({ pdfjs, size, read, password, signal, options = {
 // `.html001` and `.html002` are the CARE archive's variants of HTML. `.sql` is not a document and never will be one here.
 const HTML_SUFFIX = /^\.(?:html?|shtml)[0-9]{0,4}$/;
 // A name with a `sql` segment anywhere is never a document (mirrors browse_documents.has_sql_name).
-const SUFFIXES = { '.pdf': 'pdf', '.txt': 'text', '.md': 'markdown', '.rtf': 'rtf', '.doc': 'doc', '.docx': 'docx', '.odt': 'odt' };
-/** The format a file name lists: 'pdf', 'text', 'markdown', 'html', 'rtf', 'doc', 'docx', 'odt', or null. */
+const FAMILIES = {
+  slides: ['.ppt', '.pptx', '.pptm', '.pps', '.ppsx', '.key', '.odp'],
+  sheet: ['.xls', '.xlsx', '.xlsm', '.ods', '.wk1', '.wk3', '.wk4', '.123'],
+  wordproc: ['.wpd', '.wp', '.wp5', '.wp6', '.602', '.wps'],
+  epub: ['.epub'],
+};
+const SUFFIXES = { '.pdf': 'pdf', '.txt': 'text', '.md': 'markdown', '.rtf': 'rtf', '.doc': 'doc', '.docx': 'docx', '.odt': 'odt',
+  ...Object.fromEntries(Object.entries(FAMILIES).flatMap(([family, suffixes]) => suffixes.map(suffix => [suffix, family]))) };
+/** The format a file name lists: 'pdf', 'text', 'markdown', 'html', 'rtf', 'doc', 'docx', 'odt', 'slides', 'sheet', 'wordproc', 'epub', or null. */
 export function documentFormat(name) {
   if (String(name).toLowerCase().split('.').slice(1).includes('sql')) return null;
   const suffix = /\.[^./\\]*$/.exec(String(name))?.[0].toLowerCase() ?? '';
@@ -212,6 +223,25 @@ export function documentFormat(name) {
 /** Formats read as bytes through the checked reader, and formats the engine converts with textutil. */
 export const BYTE_FORMATS = Object.freeze(['text', 'markdown', 'html']);
 export const CONVERTED_FORMATS = Object.freeze(['rtf', 'doc', 'docx', 'odt']);
+/** Formats read only through what the engine makes with LibreOffice and pandoc. */
+export const DERIVED_FORMATS = Object.freeze(Object.keys(FAMILIES));
+
+/**
+ * Asks the engine for a file's prepared form until there is an answer. `prepare()` always answers at once, so waiting here
+ * holds nothing in the engine; `onWait` runs once, the first time the answer is to wait. Rejects with DocumentRefused
+ * ('cancelled' or 'timeout'), or with `prepare`'s own error.
+ */
+export async function untilPrepared({ prepare, onWait, signal, everyMs = 700, withinMs = 900_000, sleep = ms => new Promise(done => setTimeout(done, ms)) }) {
+  const end = Date.now() + withinMs;
+  for (let told = false; ;) {
+    if (signal?.aborted) throw new DocumentRefused('cancelled');
+    const answer = await prepare();
+    if (answer?.state !== 'preparing') return answer;
+    if (!told) { told = true; onWait?.(); }
+    if (Date.now() >= end) throw new DocumentRefused('timeout');
+    await sleep(everyMs);
+  }
+}
 
 const CONTROLS = /[\u0000-\u0008\u000B\u000E-\u001F\u007F]/g;
 const LABELS = { 'utf-8': 'UTF-8', 'utf-16le': 'UTF-16', 'utf-16be': 'UTF-16', 'windows-1252': 'Windows-1252' };

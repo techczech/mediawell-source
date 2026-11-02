@@ -4,7 +4,9 @@
 // page of words: page thumbnails and page turning do not apply to them and are not drawn, and two quiet notes (a guessed
 // text encoding, a long file cut short) sit under the toolbar in the same plain style as the opening note. Add to a selection and Show figures are drawn disabled until the Selection screen and the figures reader
 // exist. The folder controller keeps the selection and the gallery position; this file reads only through
-// document-reader.ts and writes nothing anywhere. A password lives in this screen's form until it is handed to the
+// document-reader.ts and writes nothing anywhere. Presentations open as slides from a PDF the engine makes, and sheets,
+// old word processors and EPUB as its text: the engine does that work apart from the request, so this screen shows a
+// quiet Preparing note until it is done, and names a tool that is missing. The screen has no control for any of it. A password lives in this screen's form until it is handed to the
 // reader, once, and goes no further.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
 import { ChevronLeft, ChevronRight, Eye, EyeOff, FileWarning, Images, ListPlus, Lock, TriangleAlert } from 'lucide-react';
@@ -12,7 +14,7 @@ import type { BrowseController } from './mediawell-browse-controller';
 import { BrowseRequestError, isDisconnected } from './mediawell-browse-api';
 import type { CollectionItem } from './mediawell-browse-state';
 import { refOf } from './mediawell-browse-text';
-import { DocumentRefused, isTextFormat, openReader, openTextReader, type Reader, type TextReader } from './document-reader';
+import { DocumentRefused, isMadeFormat, isSlides, isTextFormat, openMadeText, openReader, openTextReader, preparedForm, type Reader, type TextReader } from './document-reader';
 import { documentFormat } from '../../shared/document-read.mjs';
 import { AppWindow } from './app-window';
 import './document-screen.css';
@@ -32,7 +34,7 @@ const LOCKED_THUMBS = 6;
 
 const count = (value: number) => value.toLocaleString('en-GB');
 
-/** What this screen reads from a live folder: PDFs, HTML, RTF, Word and ODT (kind document) and plain text and Markdown (kind text). Other documents keep selecting. */
+/** What this screen reads from a live folder: PDFs, HTML, RTF, Word, ODT, presentations, sheets, old word processors and EPUB (kind document) and plain text and Markdown (kind text). Other documents keep selecting. */
 export const isReadableDocument = (item: CollectionItem) => {
   const format = documentFormat(item.name);
   return !!format && !!refOf(item) && (item.kind === 'document' || (item.kind === 'text' && (format === 'text' || format === 'markdown')));
@@ -40,13 +42,14 @@ export const isReadableDocument = (item: CollectionItem) => {
 
 type Reading =
   | { state: 'opening' }
+  | { state: 'preparing' }
   | { state: 'locked'; wrong: boolean; busy: boolean }
   | { state: 'open'; reader: Reader; scanned: boolean }
-  | { state: 'text'; reader: TextReader }
+  | { state: 'text'; reader: TextReader; note?: string }
   | { state: 'failed'; message: string };
 
 const failedText = (error: unknown, name: string) => error instanceof DocumentRefused || error instanceof BrowseRequestError ? error.message
-  : isTextFormat(name) ? 'This document could not be read. It may be damaged. The original is unchanged.' : 'This PDF could not be read. It may be damaged. The original is unchanged.';
+  : isTextFormat(name) || isMadeFormat(name) ? 'This document could not be read. It may be damaged. The original is unchanged.' : 'This PDF could not be read. It may be damaged. The original is unchanged.';
 
 /** One open reader for one source: opened on arrival and on each password, closed on leaving. */
 function useReading(item: CollectionItem, onLost: () => void) {
@@ -70,7 +73,7 @@ function useReading(item: CollectionItem, onLost: () => void) {
     stopping.current?.abort();
     const stop = stopping.current = new AbortController();
     void (async () => {
-      if (!ref || item.sizeBytes === null) { setReading({ state: 'failed', message: `This ${isTextFormat(item.name) ? 'document' : 'PDF'} is no longer available from its folder.` }); return; }
+      if (!ref || item.sizeBytes === null) { setReading({ state: 'failed', message: `This ${isTextFormat(item.name) || isMadeFormat(item.name) ? 'document' : 'PDF'} is no longer available from its folder.` }); return; }
       try {
         if (isTextFormat(item.name)) {
           const reader = await openTextReader(ref, item.name, item.sizeBytes, stop.signal);
@@ -79,7 +82,22 @@ function useReading(item: CollectionItem, onLost: () => void) {
           setReading({ state: 'text', reader });
           return;
         }
-        const reader = await openReader(ref, item.sizeBytes, password, stop.signal);
+        let made = false, size = item.sizeBytes;
+        if (isMadeFormat(item.name)) {
+          const form = await preparedForm(ref, stop.signal, () => { if (current()) setReading({ state: 'preparing' }); });
+          if (!current()) return;
+          if (form.state !== 'ready') { setReading({ state: 'failed', message: form.message ?? 'This document could not be read. It may be damaged. The original is unchanged.' }); return; }
+          if (!form.pdfBytes) {
+            const reader = await openMadeText(ref, form.textBytes ?? 0, stop.signal);
+            if (!current()) { void reader.close(); return; }
+            held.current = reader;
+            setReading({ state: 'text', reader, note: [form.message, form.truncated ? 'Only the start of this document was kept.' : null].filter(Boolean).join(' ') || undefined });
+            return;
+          }
+          made = true;
+          size = form.pdfBytes;
+        }
+        const reader = await openReader(ref, size, password, stop.signal, made);
         if (!current()) { void reader.close(); return; }
         held.current = reader;
         setReading({ state: 'open', reader, scanned: false });
@@ -235,13 +253,14 @@ function TextSheet({ reader, onCut, onFailed }: { reader: TextReader; onCut: () 
 }
 
 /** What the person should not take on trust: a guessed encoding, a long file cut short, a file with no words. */
-function TextNotes({ reader, cut }: { reader: TextReader; cut: boolean }) {
+function TextNotes({ reader, cut, note }: { reader: TextReader; cut: boolean; note?: string }) {
   const { encoding, truncated: shortened, text } = reader.content;
   const truncated = shortened || cut;
   const notes = [
     encoding?.basis === 'guessed' ? `This file does not say how its text is encoded, so MultiWell guessed ${encoding.label}. Some characters may look wrong.` : null,
     truncated ? 'Only the start of this document is shown. The rest is not shown.' : null,
     text.trim() ? null : 'This document has no text to show.',
+    note ?? null,
   ].filter((note): note is string => note !== null);
   return notes.length ? <div className="do-note" data-part="notes" role="status">{notes.map(note => <span key={note}>{note}</span>)}</div> : null;
 }
@@ -291,7 +310,7 @@ function Reading({ item, browse, notices, onBack }: { item: CollectionItem; brow
 
   const caption = pages ? `${item.name}, page ${count(shown)} of ${count(pages)}` : item.name;
   const open = reading.state === 'open' ? reading : null;
-  const textual = isTextFormat(item.name);
+  const textual = reading.state === 'text' || isTextFormat(item.name) || (isMadeFormat(item.name) && !isSlides(item.name));
   const [cut, setCut] = useState(false);
   const markCut = useCallback(() => setCut(true), []);
   const live = !!open || reading.state === 'text';
@@ -313,7 +332,7 @@ function Reading({ item, browse, notices, onBack }: { item: CollectionItem; brow
       <TriangleAlert size={15} aria-hidden="true" /><span>This is a scan, so its words cannot be searched yet.</span>
       <button type="button" className="do-link" disabled title="Making a folder searchable arrives with the Searchable screen.">Make this folder searchable…</button>
     </div>}
-    {reading.state === 'text' && <TextNotes reader={reading.reader} cut={cut} />}
+    {reading.state === 'text' && <TextNotes reader={reading.reader} cut={cut} note={reading.note} />}
     <div className="do-body">
       {reading.state === 'text' ? <TextSheet reader={reading.reader} onCut={markCut} onFailed={failed} /> : open ? <>
         <Pages reader={open.reader} pages={pages} page={shown} onPick={setPage} />
@@ -325,6 +344,7 @@ function Reading({ item, browse, notices, onBack }: { item: CollectionItem; brow
         </aside>}
         <section className="do-mid still" data-part="page">
           {reading.state === 'opening' && <p className="do-wait" role="status">Opening…</p>}
+          {reading.state === 'preparing' && <p className="do-wait" role="status">Preparing this document…</p>}
           {reading.state === 'locked' && <><div className="do-sheet blank" /><LockCard wrong={reading.wrong} busy={reading.busy} onUnlock={unlock} /></>}
           {reading.state === 'failed' && <div className="do-failed" role="alert"><FileWarning size={26} aria-hidden="true" /><b>{reading.message}</b></div>}
         </section>

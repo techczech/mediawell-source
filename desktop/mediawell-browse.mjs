@@ -14,7 +14,7 @@ import { WORKSPACE_ACTIONS, workspaceInput, workspaceRead } from './mediawell-wo
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
-export const BROWSE_ACTIONS = [...WORKSPACE_ACTIONS, 'browse-task-plan', 'browse-task-action', 'browse-registration-review', 'browse-registration-confirm', 'browse-registration-cancel', 'browse-registration-outcome', 'browse-open', 'browse-state', 'browse-list', 'browse-inspect', 'browse-preview', 'browse-read', 'browse-convert', 'browse-text', 'browse-stop', 'browse-resume', 'browse-close',
+export const BROWSE_ACTIONS = [...WORKSPACE_ACTIONS, 'browse-task-plan', 'browse-task-action', 'browse-registration-review', 'browse-registration-confirm', 'browse-registration-cancel', 'browse-registration-outcome', 'browse-open', 'browse-state', 'browse-list', 'browse-inspect', 'browse-preview', 'browse-read', 'browse-convert', 'browse-prepare', 'browse-derived', 'browse-text', 'browse-stop', 'browse-resume', 'browse-close',
   'browse-associate-text', 'browse-association', 'browse-associated-text', 'browse-unlink-text'];
 export const BROWSE_LIMITS = Object.freeze({ page: 250, read: 1024 * 1024, convert: 2 * 1024 * 1024, preview: 512 * 1024, request: 128 * 1024, response: 4 * 1024 * 1024, pathBytes: 1023 });
 const ID = /^[0-9a-f]{32}$/, REVISION = /^[0-9a-f]{64}$/, CURSOR = /^[0-9a-f]{40}$/;
@@ -23,6 +23,8 @@ const ITEM_FIELDS = ['locationId', 'itemId', 'revision', 'name', 'folder', 'kind
 const PAGE_FIELDS = ['locationId', 'engineEpoch', 'cursor', 'foundCount', 'discovery', 'inventoryComplete'];
 const READ_FIELDS = ['locationId', 'itemId', 'revision', 'mime', 'offset', 'length', 'sizeBytes', 'eof', 'data'];
 const CONVERT_FIELDS = ['locationId', 'itemId', 'revision', 'format', 'mime', 'html', 'truncated'];
+const PREPARE_FIELDS = ['locationId', 'itemId', 'revision', 'format', 'state', 'pdfBytes', 'textBytes', 'tools', 'truncated', 'missing', 'message', 'sheets'];
+const DERIVED_FIELDS = ['locationId', 'itemId', 'revision', 'output', 'mime', 'offset', 'length', 'sizeBytes', 'eof', 'data'];
 const TEXT_FIELDS = ['locationId', 'itemId', 'revision', 'mime', 'text'];
 const REF_FIELDS = ['locationId', 'itemId', 'revision'];
 const LINK_FIELDS = ['origin', 'confirmedBy', 'remembered', 'linkedAt', 'availability'];
@@ -38,7 +40,8 @@ const INPUTS = {
   'browse-open': [['path'], []], 'browse-state': [['location'], []], 'browse-list': [['location'], ['cursor', 'limit']],
   'browse-inspect': [['location', 'item', 'revision'], []], 'browse-preview': [['location', 'item', 'revision'], []],
   'browse-text': [['location', 'item', 'revision'], []], 'browse-read': [['location', 'item', 'revision', 'offset', 'length'], []],
-  'browse-convert': [['location', 'item', 'revision'], []],
+  'browse-convert': [['location', 'item', 'revision'], []], 'browse-prepare': [['location', 'item', 'revision'], []],
+  'browse-derived': [['location', 'item', 'revision', 'output', 'offset', 'length'], []],
   'browse-stop': [['location'], []], 'browse-resume': [['location'], []], 'browse-close': [['location'], []],
   'browse-associate-text': [['location', 'item', 'revision', 'textLocation', 'textItem', 'textRevision', 'confirm'], []],
   'browse-association': [['location', 'item', 'revision'], []], 'browse-associated-text': [['location', 'item', 'revision'], []],
@@ -142,19 +145,63 @@ function linkProjection(value) {
   return { target: pick(value.target, REF_FIELDS), text: pick(value.text, LINKED_TEXT_FIELDS), ...link };
 }
 
-export function createBrowseAuthority({ runtime, dialog = null, window = null, leased = work => work() }) {
+export function createBrowseAuthority({ runtime, dialog = null, window = null, leased = work => work(), beforeRestart = () => {} }) {
   const ready = () => { if (runtime.state?.status !== 'ready') throw new BrowseRefused('Start MultiWell and prepare its engine before browsing a folder.'); };
   // Owner binding for the window's unsaved grants. A grant opened by the window's dialog lives
   // only as long as the renderer page that holds its list: when that page goes away (reload,
   // crash, close) nothing is left to close it, and the engine caps grants at eight. Grants made
   // through the CLI's explicit folder are never owned here and are never released by it.
   const owned = new Set();
-  let ownerEpoch = 0;
+  // Revocations of grants whose page has gone that did not land, as in the vault authority: they keep
+  // being owed, and are retried before the next grant and at the next release.
+  const owed = new Set();
+  let ownerEpoch = 0, ownedBy = runtime.token, draining = Promise.resolve();
   const revoke = locationId => runtime.browseControl('revoke', { locationId });
+  // Grants belong to one engine: once it has gone, nothing is held and nothing is owed.
+  const adopt = () => { if (ownedBy !== runtime.token) { owned.clear(); owed.clear(); ownedBy = runtime.token; } };
+
+  // Whether a revocation took effect. A 503 is a normal answer here: the folder's conversion has not
+  // stopped. Twice against the engine, then a restart, whose stop is proven before it resolves; it is
+  // refused while another engine operation runs, or when the old engine cannot be proven gone.
+  async function landed(locationId) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const response = await revoke(locationId);
+        if (response.ok || response.status === 404) return true;
+      } catch { /* judged below */ }
+      if (!runtime.engineRunning()) return true;
+    }
+    if (runtime.operation) return false;
+    try {
+      await Promise.resolve().then(beforeRestart).catch(() => {});
+      await runtime.switchProject(runtime.project);
+    } catch { return false; }
+    adopt();
+    return true;
+  }
+
+  // One at a time, however many of a page's events ask. Resolves with how many revocations landed.
+  const drain = () => {
+    const turn = draining.then(async () => {
+      adopt();
+      let revoked = 0;
+      for (const locationId of [...owed]) {
+        if (!owed.has(locationId)) continue;
+        if (!await landed(locationId)) break;
+        owed.delete(locationId);
+        revoked++;
+      }
+      return revoked;
+    });
+    draining = turn.catch(() => {});
+    return turn;
+  };
+  const letGo = locationId => { owed.add(locationId); return drain(); };
 
   async function grant(value) {
     const root = await checkedBrowseRoot(value);
     ready();
+    await drain();
     return pick(await engineJson(await runtime.browseControl('grant', root)), LOCATION_FIELDS);
   }
 
@@ -206,6 +253,13 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
         if (typeof answer.html !== 'string' || answer.html.length > BROWSE_LIMITS.convert || typeof answer.truncated !== 'boolean') throw new BrowseRefused('MultiWell returned an unexpected browse response.');
         return answer;
       }
+      case 'browse-prepare': return pick(await engineJson(await runtime.request(`${item}/prepare?${query({ revision: input.revision })}`, { method: 'POST', body: {} })), PREPARE_FIELDS);
+      case 'browse-derived': {
+        if (input.output !== 'pdf' && input.output !== 'text') throw new BrowseRefused('Ask for the PDF or the text.');
+        const chunk = pick(await engineJson(await runtime.request(`${item}/derived?${query({ revision: input.revision, output: input.output, offset: String(input.offset), length: String(input.length) })}`)), DERIVED_FIELDS);
+        if (typeof chunk.data !== 'string' || Buffer.from(chunk.data, 'base64').length > BROWSE_LIMITS.read) throw new BrowseRefused('MultiWell returned an unexpected browse response.');
+        return chunk;
+      }
       case 'browse-text': return pick(await engineJson(await runtime.request(`${item}/text?${query({ revision: input.revision })}`)), TEXT_FIELDS);
       case 'browse-associate-text': {
         const body = { target: { locationId: input.location, itemId: input.item, revision: input.revision },
@@ -247,7 +301,7 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
       if (epoch !== ownerEpoch || !owned.has(location)) throw new BrowseRefused('The workspace request ended. Choose its folder again.');
     } catch (error) {
       owned.delete(location);
-      await revoke(location).catch(() => {});
+      await letGo(location);
       throw error;
     }
     if (!Array.isArray(value.bindings) || value.bindings.length > 250) throw new BrowseRefused('Unexpected recovery page.');
@@ -265,13 +319,13 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
       if (choice.filePaths.length !== 1) throw new BrowseRefused(ROOT_REFUSED);
       const location = await grant(choice.filePaths[0]);
       try {
-        if (epoch !== ownerEpoch) { await revoke(location.locationId); return { opened: false }; }
+        if (epoch !== ownerEpoch) { await letGo(location.locationId); return { opened: false }; }
         owned.add(location.locationId);
         const recovery = await recoverPage(workspace, location.locationId);
-        if (epoch !== ownerEpoch) { await revoke(location.locationId); owned.delete(location.locationId); return { opened: false }; }
+        if (epoch !== ownerEpoch) { owned.delete(location.locationId); await letGo(location.locationId); return { opened: false }; }
         return { opened: true, location, recovery };
       } catch (error) {
-        if (owned.delete(location.locationId)) await revoke(location.locationId).catch(() => {});
+        if (owned.delete(location.locationId)) await letGo(location.locationId);
         throw error;
       }
     }),
@@ -287,7 +341,7 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
       const location = await grant(choice.filePaths[0]);
       if (epoch !== ownerEpoch) {
         // The page that asked has gone away while the dialog was open: nothing could ever close this grant.
-        await revoke(location.locationId).catch(() => {});
+        await letGo(location.locationId);
         return { opened: false };
       }
       owned.add(location.locationId);
@@ -304,12 +358,12 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
     // opened by a dialog still on screen. CLI grants are not in `owned` and stay.
     async releaseOwned() {
       ownerEpoch++;
-      const held = [...owned];
+      adopt();
+      for (const locationId of owned) owed.add(locationId);
       owned.clear();
-      let revoked = 0;
-      if (runtime.state?.status !== 'ready') return revoked;
-      for (const locationId of held) { try { await revoke(locationId); revoked++; } catch { /* already revoked or the engine stopped */ } }
-      return revoked;
+      // A status short of ready can still have a running engine: an unproven stop is one.
+      if (!runtime.engineRunning()) { owed.clear(); return 0; }
+      return drain();
     },
     // Headless operations; the content broker already holds the active-project lease.
     task(request) { return leased(() => this.dispatch(request)); },
@@ -323,7 +377,7 @@ export function createBrowseAuthority({ runtime, dialog = null, window = null, l
         try {
           const result = await engineJson(await runtime.browseControl('workspace-recover', { workspaceId: value.workspace, locationId: location.locationId, offset: value.offset ?? 0, limit: value.limit ?? 250 }));
           return { location, ...pick(result, ['workspaceId', 'locationId', 'bindings', 'nextOffset', 'associationsRestored', 'availability']) };
-        } catch (error) { await revoke(location.locationId).catch(() => {}); throw error; }
+        } catch (error) { await letGo(location.locationId); throw error; }
       }
       const value = checkedInput(action, input);
       if (action === 'browse-open') return grant(value.path);

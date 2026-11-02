@@ -45,6 +45,58 @@ const json = async response => response.json();
 const settled = async (runtime, id) => { for (let i = 0; i < 200; i++) { const s = await json(await runtime.request(`/api/browse/locations/${id}`)); if (s.discovery === 'complete') return s; await delay(15); } throw new Error('discovery did not settle'); };
 const mod = () => import(pathToFileURL(process.env.MEDIAWELL_BROWSE_MODULE || path.join(root, 'desktop/mediawell-browse.mjs')).href);
 
+test('a stop that has not landed is not a release: it is retried, restarted past, and stays owed', async () => {
+  const { createBrowseAuthority } = await mod();
+  const location = id => id.repeat(32);
+  const made = (answers) => {
+    const runtime = { token: 'one', project: {}, state: { status: 'ready' }, operation: null, asked: [], restarts: 0, engineRunning: () => true,
+      async browseControl(operation, body) {
+        if (operation === 'grant') return Response.json({ locationId: answers.next() ?? location('a') });
+        runtime.asked.push(body.locationId);
+        return new Response('{}', { status: answers.status() });
+      },
+      async switchProject() { runtime.restarts++; runtime.token = 'two'; } };
+    return runtime;
+  };
+  const folder = await fs.mkdtemp(path.join(require('node:os').tmpdir(), 'mw-owner-'));
+  const real = await fs.realpath(folder);
+  const dialog = { showOpenDialog: async () => ({ canceled: false, filePaths: [real] }) };
+  try {
+    // 503 twice, then a restart: the release is real only because the restart ended the engine.
+    let runtime = made({ next: () => null, status: () => 503 });
+    let authority = createBrowseAuthority({ runtime, dialog });
+    await authority.openFolder();
+    assert.equal(await authority.releaseOwned(), 1);
+    assert.deepEqual([runtime.asked.length, runtime.restarts], [2, 1]);
+    // A restart that is refused: nothing is reported, ownership stays, and the next release asks again.
+    const statuses = [503, 503, 404];
+    runtime = made({ next: () => null, status: () => statuses.shift() });
+    runtime.operation = 'busy';
+    authority = createBrowseAuthority({ runtime, dialog });
+    await authority.openFolder();
+    assert.equal(await authority.releaseOwned(), 0, 'a 503 counts as nothing');
+    assert.equal(runtime.asked.length, 2);
+    assert.equal(await authority.releaseOwned(), 1, 'still owed, so asked again');
+    assert.deepEqual(runtime.asked, [location('a'), location('a'), location('a')]);
+    assert.equal(await authority.releaseOwned(), 0, 'and then settled');
+    assert.equal(runtime.asked.length, 3);
+    // Three events for one page leaving ask once.
+    const once = [200];
+    runtime = made({ next: () => null, status: () => once.shift() ?? 500 });
+    authority = createBrowseAuthority({ runtime, dialog });
+    await authority.openFolder();
+    assert.deepEqual((await Promise.all([authority.releaseOwned(), authority.releaseOwned(), authority.releaseOwned()])).reduce((sum, value) => sum + value), 1);
+    assert.equal(runtime.asked.length, 1);
+    // An engine that has gone took its grants with it.
+    runtime = made({ next: () => null, status: () => 503 });
+    runtime.engineRunning = () => false;
+    authority = createBrowseAuthority({ runtime, dialog });
+    await authority.openFolder();
+    assert.equal(await authority.releaseOwned(), 0);
+    assert.equal(runtime.asked.length, 0);
+  } finally { await fs.rm(folder, { recursive: true, force: true }); }
+});
+
 test('real engine: a page that goes away releases its eight unsaved grants; the CLI grant stays', { skip, timeout: 120_000 }, async t => {
   const { runtime, tree } = await start(t);
   const { createBrowseAuthority } = await mod();

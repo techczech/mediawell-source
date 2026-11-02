@@ -420,9 +420,11 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
   // A grant carries a one-use operation id. An engine refusal (4xx) is an answer: nothing was
   // admitted. Anything else may have been admitted unseen, so the id is cancelled: the engine
   // refuses a late admission or revokes one already made.
-  async function grantFolder(id, folder, device) {
+  // `record` is the record folder as just checked, or null when it is away: what the engine makes
+  // of this folder's files goes under the record only if it knows where that is.
+  async function grantFolder(id, folder, device, record) {
     const operationId = randomBytes(16).toString('hex');
-    const root = { path: folder.path, device, inode: folder.inode, pool: 'vault', operationId };
+    const root = { path: folder.path, device, inode: folder.inode, pool: 'vault', operationId, ...(record ? { vault: { id, folder: folder.id, record } } : {}) };
     let response;
     try {
       response = await runtime.browseControl('grant', root);
@@ -444,7 +446,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
   // `steady` throws once the engine this open began on has gone. A release can restart it, and a
   // restart detaches `held`, so the check stands between the last release and the grant: a grant
   // made past that point would be live on the new engine and tracked by nothing.
-  async function openFolder(id, folder, check, held, steady) {
+  async function openFolder(id, folder, check, held, steady, record) {
     const existing = held.get(folder.id);
     if (check.state !== 'available') {
       if (existing) await letGo(id, folder, existing, held);
@@ -457,7 +459,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
     if (existing) await letGo(id, folder, existing, held);
     steady();
     try {
-      const location = await grantFolder(id, folder, check.device);
+      const location = await grantFolder(id, folder, check.device, record);
       held.set(folder.id, location.locationId);
       return { check, location };
     } catch (error) {
@@ -733,6 +735,8 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
       catch (error) { if (made) await unmake(made); throw error; }
       picks.delete(token);
       await fenceTasks(id, 'record');
+      // Best effort: if this is lost, what is made from now on goes to the private cache or the old record until the vault next opens.
+      if (grants.has(id)) await runtime.browseControl('vault-record', { vaultId: id, record: { path: location.path, device: location.device, inode: location.inode } }).catch(() => {});
       return { ...vaultView(vault, await Promise.all(stored(vault).map(item => inspect(item)))), ...unconfirmed(saved) };
     }),
 
@@ -826,8 +830,10 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
       grants.delete(id);
       grants.set(id, held);
       const opened = [];
+      const recordCheck = checks[vault.folders.length];
+      const record = recordCheck.state === 'available' ? { path: vault.record.path, device: recordCheck.device, inode: vault.record.inode } : null;
       for (const [index, folder] of vault.folders.entries()) {
-        opened.push(await openFolder(id, folder, checks[index], held, steady));
+        opened.push(await openFolder(id, folder, checks[index], held, steady, record));
         steady();
       }
       vault.lastOpenedAt = new Date().toISOString();

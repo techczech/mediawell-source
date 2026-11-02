@@ -1,9 +1,9 @@
 // The window's half of the document seam: PDF.js in its worker, drawing one source read through the checked reader.
 // shared/document-read.mjs owns the rules (what is opened, how, under which limits); this file adds what only a window
 // can do: a page on a canvas, its text layer and thumbnails. It holds no path and no URL of the source.
-import { DocumentRefused, documentFormat, openPdf, openTextDocument, type OpenDocument, type OpenTextDocument } from '../../shared/document-read.mjs';
+import { DERIVED_FORMATS, DocumentRefused, documentFormat, openPdf, openTextDocument, untilPrepared, type OpenDocument, type OpenTextDocument } from '../../shared/document-read.mjs';
 import { browseApi } from './mediawell-browse-api';
-import type { BrowseItemRef } from './mediawell-browse-types';
+import type { BrowseItemRef, BrowsePrepared } from './mediawell-browse-types';
 
 const CANVAS_PIXELS = 16_000_000;
 const CANVAS_EDGE = 8192;
@@ -34,14 +34,15 @@ export type Reader = OpenDocument & {
   thumbnail(number: number, wanted: () => boolean): Promise<string | null>;
 };
 
-/** `signal` stops the reading, while it opens too: its requests end and its worker goes. */
-export async function openReader(ref: BrowseItemRef, size: number, password: string | undefined, signal: AbortSignal): Promise<Reader> {
+/** `signal` stops the reading, while it opens too: its requests end and its worker goes. With `made`, the PDF read is the one
+ *  the engine made of this file, not the file. */
+export async function openReader(ref: BrowseItemRef, size: number, password: string | undefined, signal: AbortSignal, made = false): Promise<Reader> {
   const library = await pdfjs();
   const assets = new URL('pdfjs/', document.baseURI).href;
   const controller = new AbortController();
   signal.addEventListener('abort', () => controller.abort(), { once: true });
   if (signal.aborted) controller.abort();
-  const read = async (offset: number, length: number) => decoded((await browseApi.read(ref, offset, length, controller.signal)).data);
+  const read = async (offset: number, length: number) => decoded((await (made ? browseApi.derived(ref, 'pdf', offset, length, controller.signal) : browseApi.read(ref, offset, length, controller.signal))).data);
   const opened = await openPdf({ pdfjs: library, size, read, password, signal: controller.signal, options: {
     standardFontDataUrl: `${assets}standard_fonts/`, cMapUrl: `${assets}cmaps/`, cMapPacked: true, iccUrl: `${assets}iccs/`, wasmUrl: `${assets}wasm/`,
   } });
@@ -136,7 +137,22 @@ export type TextReader = OpenTextDocument & {
 };
 
 /** What the window reads as a text-like document, by its listed name. */
-export const isTextFormat = (name: string) => { const format = documentFormat(name); return !!format && format !== 'pdf'; };
+export const isTextFormat = (name: string) => { const format = documentFormat(name); return !!format && format !== 'pdf' && !DERIVED_FORMATS.includes(format); };
+/** What the window reads through a form the engine makes with LibreOffice or pandoc. */
+export const isMadeFormat = (name: string) => { const format = documentFormat(name); return !!format && DERIVED_FORMATS.includes(format); };
+/** Whether this name opens as slides, so its pages are drawn while it is prepared. */
+export const isSlides = (name: string) => documentFormat(name) === 'slides';
+
+/** Waits for the engine's answer on this file's prepared form. `onWait` runs if there is a wait. */
+export const preparedForm = (ref: BrowseItemRef, signal: AbortSignal, onWait?: () => void): Promise<BrowsePrepared> =>
+  untilPrepared({ prepare: () => browseApi.prepare(ref, signal), onWait, signal });
+
+/** The text the engine made of a file, shown as it was written. */
+export async function openMadeText(ref: BrowseItemRef, size: number, signal: AbortSignal): Promise<TextReader> {
+  const read = async (offset: number, length: number) => decoded((await browseApi.derived(ref, 'text', offset, length, signal)).data);
+  const opened = await openTextDocument({ format: 'markdown', size, read, signal });
+  return { ...opened, show: () => ({ cut: false }) };
+}
 
 /** `signal` stops the reading, while it opens too. The same checked reads as a PDF's; Word, RTF and ODT go through the engine's textutil. */
 export async function openTextReader(ref: BrowseItemRef, name: string, size: number, signal: AbortSignal): Promise<TextReader> {

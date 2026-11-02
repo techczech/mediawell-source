@@ -271,6 +271,29 @@ test('text, HTML and converted documents read through the same verbs, sanitised,
   assert.equal(cut.content.text.length, 1024 * 1024);
 });
 
+test('made documents wait in the engine, never here, and read through the same verbs', async () => {
+  const { DERIVED_FORMATS, documentFormat, untilPrepared, DocumentRefused } = await import('../../shared/document-read.mjs');
+  const { runDocument } = await import('../document-cli.mjs');
+  assert.deepEqual([...DERIVED_FORMATS], ['slides', 'sheet', 'wordproc', 'epub']);
+  for (const [name, format] of [['a.PPT', 'slides'], ['a.key', 'slides'], ['a.odp', 'slides'], ['a.xls', 'sheet'], ['a.602', 'wordproc'], ['a.wpd', 'wordproc'], ['a.epub', 'epub'], ['a.sql.ppt', null], ['a.pages', null]]) assert.equal(documentFormat(name), format, name);
+  let asked = 0, waits = 0;
+  const answer = await untilPrepared({ prepare: async () => ({ state: ++asked < 3 ? 'preparing' : 'ready' }), onWait: () => waits++, sleep: async () => {} });
+  assert.deepEqual([answer.state, asked, waits], ['ready', 3, 1]);
+  await assert.rejects(untilPrepared({ prepare: async () => ({ state: 'preparing' }), withinMs: 0, sleep: async () => {} }), error => error instanceof DocumentRefused && error.reason === 'timeout');
+  const stopped = AbortSignal.abort();
+  await assert.rejects(untilPrepared({ prepare: async () => assert.fail('asked'), signal: stopped }), error => error.reason === 'cancelled');
+  const ids = ['a'.repeat(32), 'b'.repeat(32)], revision = 'c'.repeat(64), made = Buffer.from('## First\n\nharbour,12\n');
+  const request = async ({ action, input }) => {
+    if (action === 'browse-inspect') return { name: 'book.xls', sizeBytes: 9 };
+    if (action === 'browse-prepare') return { state: 'ready', pdfBytes: 0, textBytes: made.length };
+    assert.deepEqual([action, input.output], ['browse-derived', 'text']);
+    return { data: made.subarray(input.offset, input.offset + input.length).toString('base64') };
+  };
+  assert.match((await runDocument(['text', ...ids, '--revision', revision], { request })).text, /harbour,12/);
+  await assert.rejects(runDocument(['text', ...ids, '--revision', revision], { request: async ({ action }) => action === 'browse-inspect' ? { name: 'old.ppt' } : { state: 'needs-tool', message: 'LibreOffice is not installed.' } }),
+    error => /LibreOffice is not installed/.test(error.message) && error.code === 'MEDIAWELL_CONTENT_REFUSED');
+});
+
 test('the desktop package carries the CLI, the shared seam and the library', async () => {
   const builder = require('../archive-builder.cjs');
   for (const file of ['shared/document-read.mjs', 'desktop/document-cli.mjs']) assert.ok(builder.files.includes(file), file);

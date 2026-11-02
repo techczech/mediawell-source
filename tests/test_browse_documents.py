@@ -36,7 +36,7 @@ class FormatTests(unittest.TestCase):
     def test_names_list_formats_and_sql_is_never_one(self):
         expected = {'a.txt': 'text', 'A.MD': 'markdown', 'a.html': 'html', 'a.HTM': 'html', 'a.shtml': 'html', 'a.html001': 'html',
                     'a.html002': 'html', 'a.htm001': 'html', 'a.rtf': 'rtf', 'a.doc': 'doc', 'a.docx': 'docx', 'a.odt': 'odt', 'a.pdf': 'pdf',
-                    'a.sql': None, 'a.sql.bak': None, 'a.htmlx': None, 'a.html12345': None, 'a.pptx': None, 'a.xls': None, 'a.vtt': None, 'noext': None}
+                    'a.sql': None, 'a.sql.bak': None, 'a.htmlx': None, 'a.html12345': None, 'a.pptx': 'slides', 'a.xls': 'sheet', 'a.pages': None, 'a.vtt': None, 'noext': None}
         for name, fmt in expected.items():
             self.assertEqual(document_format(name), fmt, name)
         for name in ('dump.sql', 'dump.SQL.txt', 'x.sql.txt', 'x.sql.html', 'x.Sql.docx', '.sql', 'a.sql.md'):

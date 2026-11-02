@@ -27,7 +27,7 @@ import stat
 import threading
 import time
 
-from .browse_documents import document_format, has_sql_name
+from .browse_documents import DERIVE_SUFFIXES, document_format, has_sql_name
 from .source_handles import RootBinding, SourceRefused, absolute_parts, valid_name
 
 ID = re.compile(r'^[0-9a-f]{32}$')
@@ -57,9 +57,9 @@ IMAGE = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff'}
 AUDIO = {'.mp3', '.wav', '.m4a', '.flac', '.ogg', '.aac'}
 VIDEO = {'.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi'}
 TEXT = {'.txt', '.md', '.vtt', '.srt'}
-# Listed so a person can see them; of these PDFs, Word, RTF, ODT and HTML have a reader (browse_documents).
+# Listed so a person can see them; of these all but `.pages` have a reader (browse_documents, document_derived).
 # Plain text and Markdown stay kind 'text' and are read by the same document screen. `.sql` is neither.
-DOCUMENT = {'.pdf', '.doc', '.docx', '.ppt', '.pptx', '.key', '.pages', '.odt', '.odp', '.rtf', '.epub'}
+DOCUMENT = {'.pdf', '.doc', '.docx', '.pages', '.odt', '.rtf', *DERIVE_SUFFIXES}
 
 
 def kind_of(name):
@@ -99,6 +99,8 @@ REFUSALS = {
     'document-unreadable': (422, 'This document could not be read. It may be damaged. The original is unchanged.'),
     'timeout': (422, 'This document took too long to read. The original is unchanged.'),
     'no-converter': (503, 'MultiWell cannot read Word, RTF and ODT files on this computer.'),
+    'too-much-memory': (422, 'This document needed more memory than MultiWell allows a conversion, so it was stopped. The original is unchanged.'),
+    'memory-unwatched': (503, 'MultiWell could not watch how much memory this conversion was using, so it stopped it. The original is unchanged.'),
     'busy': (429, 'MultiWell is reading other documents. Try again shortly.'),
     'wrong-kind': (415, 'This file holds a different kind of media than its name says, so MultiWell does not read it.'),
     'unconfirmed': (415, 'MultiWell could not confirm whether this file holds sound or video, so it does not read it.'),
@@ -145,6 +147,8 @@ class _Location:
         self.generation = 0
         self.cancel = threading.Event()
         self.worker = None
+        # For a folder of a vault: (vault id, folder id). Main sends these with the grant; see `vault_record_of`.
+        self.vault = None
 
 
 def _operation_id(value):
@@ -171,6 +175,8 @@ class LocationRegistry:
         self._cancelled = OrderedDict()
         # Operation id -> cancelled, from the first admission check until that grant has ended.
         self._binding = {}
+        # Vault id -> where main last said its record folder is ({path, device, inode}).
+        self._records = {}
         self._lock = threading.Lock()
         self._closed = False
         self._slots = threading.BoundedSemaphore(DISCOVERY_WORKERS)
@@ -216,10 +222,11 @@ class LocationRegistry:
         while len(self._cancelled) > MAX_CANCELLED_GRANTS:
             self._cancelled.popitem(last=False)
 
-    def grant(self, path, device, inode, pool='window', operation=None):
-        """Binds a folder. A vault grant carries main's one-use operation id; no other grant does."""
+    def grant(self, path, device, inode, pool='window', operation=None, vault=None):
+        """Binds a folder. A vault grant carries main's one-use operation id; no other grant does.
+        `vault`, for a vault grant, is {id, folder, record: {path, device, inode}}."""
         if pool not in self._limits or (operation is not None) != (pool == 'vault') or (
-                operation is not None and not _operation_id(operation)):
+                operation is not None and not _operation_id(operation)) or (vault is not None and pool != 'vault'):
             raise BrowseError(422, 'Invalid request. Check the selected values and retry.')
         parts = absolute_parts(path)
         try:
@@ -242,18 +249,34 @@ class LocationRegistry:
             except SourceRefused:
                 raise BrowseError(409, 'Choose an existing folder without links in its path.') from None
             location = _Location(self, root, pool, operation)
+            location.vault = (vault['id'], vault['folder']) if vault else None
             with self._lock:
                 refused = refusal('cancelled') if self._binding.get(operation) else self._admission(pool, operation)
                 if refused is not None:
                     root.close()
                     raise refused
                 self._locations[location.id] = location
+                if vault:
+                    self._records[vault['id']] = vault['record']
                 with location.lock:
                     cancel = self._running(location)
                 self._launch(location, cancel)
         finally:
             self._end_binding(operation)
         return self.state(location.id)
+
+    def set_vault_record(self, vault_id, record):
+        """The vault's record folder moved. Work already running keeps the one it opened."""
+        with self._lock:
+            self._records[vault_id] = record
+
+    def vault_record_of(self, location):
+        """(vault id, folder id, record place) of a vault's folder; None for a folder opened by hand."""
+        if location.vault is None:
+            return None
+        with self._lock:
+            record = self._records.get(location.vault[0])
+        return None if record is None else (*location.vault, record)
 
     def revoke(self, location_id):
         with self._lock:

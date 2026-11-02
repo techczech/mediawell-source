@@ -22,10 +22,12 @@ export type OpenDocument = {
 };
 export function openPdf(request: { pdfjs: unknown; size: number; read: (offset: number, length: number) => Promise<Uint8Array>; password?: string; signal?: AbortSignal; options?: Record<string, unknown> }): Promise<OpenDocument>;
 
-export type DocumentFormat = 'pdf' | 'text' | 'markdown' | 'html' | 'rtf' | 'doc' | 'docx' | 'odt';
+export type DocumentFormat = 'pdf' | 'text' | 'markdown' | 'html' | 'rtf' | 'doc' | 'docx' | 'odt' | 'slides' | 'sheet' | 'wordproc' | 'epub';
 export const documentFormat: (name: string) => DocumentFormat | null;
 export const BYTE_FORMATS: readonly DocumentFormat[];
 export const CONVERTED_FORMATS: readonly DocumentFormat[];
+export const DERIVED_FORMATS: readonly DocumentFormat[];
+export function untilPrepared<T extends { state: string }>(request: { prepare: () => Promise<T>; onWait?: () => void; signal?: AbortSignal; everyMs?: number; withinMs?: number; sleep?: (ms: number) => Promise<unknown> }): Promise<T>;
 /** How sure the encoding is: 'utf-8' and 'bom' are settled, 'declared' is the file's own word, 'guessed' is a guess. */
 export type TextEncodingFacts = { name: string; label: string; basis: 'utf-8' | 'bom' | 'declared' | 'guessed' };
 export function decodeText(bytes: Uint8Array, options?: { html?: boolean; cut?: boolean }): { text: string; encoding: TextEncodingFacts };

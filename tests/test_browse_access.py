@@ -895,6 +895,65 @@ class EngineRouteTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return base, result.stdout
 
+    def test_conversion_routes_answer_at_once_and_a_vault_grant_names_its_record(self):
+        self.run_engine('''
+            import time
+            base = Path(os.environ['TEST_BASE'])
+            granted = base / 'granted'
+            (granted / 'deck.ppt').write_bytes(b'not a presentation')
+            (granted / 'odd.pages').write_bytes(b'PK')
+            folder = base / 'record'
+            folder.mkdir()
+            control = dict(AUTH, **{'X-MediaWell-Browse-Control': CONTROL})
+            st, place = os.stat(granted), os.stat(folder)
+            answer = client.post('/api/browse-control/grant', headers=control, json={'path': str(granted), 'device': str(st.st_dev), 'inode': str(st.st_ino), 'pool': 'vault', 'operationId': 'd' * 32,
+                                 'vault': {'id': 'e' * 32, 'folder': 'f' * 32, 'record': {'path': str(folder), 'device': str(place.st_dev), 'inode': str(place.st_ino)}}})
+            assert answer.status_code == 200, answer.text
+            location = answer.json()['locationId']
+            settle(location)
+            rows = {row['name']: row for row in get(f'/api/browse/locations/{location}/items').json()['items']}
+            ask = lambda row: client.post(f"/api/browse/items/{location}/{row['itemId']}/prepare", params={'revision': row['revision']}, headers=AUTH, json={})
+            assert ask(rows['odd.pages']).status_code == 415
+            assert client.post(f"/api/browse/items/{location}/{rows['deck.ppt']['itemId']}/prepare", params={'revision': rows['deck.ppt']['revision']}, json={}).status_code in (401, 403)
+            first = ask(rows['deck.ppt'])
+            assert first.status_code == 200 and first.json()['state'] in ('preparing', 'failed'), first.text
+            for _ in range(500):
+                answer = ask(rows['deck.ppt']).json()
+                if answer['state'] != 'preparing':
+                    break
+                time.sleep(.01)
+            assert answer['state'] == 'failed' and 'not the kind of document' in answer['message'], answer
+            read = get(f"/api/browse/items/{location}/{rows['deck.ppt']['itemId']}/derived", revision=rows['deck.ppt']['revision'], output='pdf', offset=0, length=10)
+            assert read.status_code == 409, read.text
+            assert get(f"/api/browse/items/{location}/{rows['deck.ppt']['itemId']}/derived", revision=rows['deck.ppt']['revision'], output='other', offset=0, length=10).status_code == 422
+            moved = client.post('/api/browse-control/vault-record', headers=AUTH, json={'vaultId': 'e' * 32, 'record': {'path': str(folder), 'device': '1', 'inode': '2'}})
+            assert moved.status_code == 403
+            moved = client.post('/api/browse-control/vault-record', headers=control, json={'vaultId': 'e' * 32, 'record': {'path': str(folder), 'device': '1', 'inode': '2'}})
+            assert moved.status_code == 200, moved.text
+            # A conversion that will not stop: the revoke fails, and goes on failing, until it has ended.
+            from rag_worker import browse_api, document_derived
+            document_derived._STOP_WAIT = 0.05
+            job = document_derived._Job('k', location, 'i', 'r')
+            browse_api.conversions._running = job
+            revoke = lambda: client.post('/api/browse-control/revoke', headers=control, json={'locationId': location}).status_code
+            assert revoke() == 503
+            assert revoke() == 503, 'asking again is not a release'
+            job.done.set()
+            browse_api.conversions._running = None
+            assert revoke() == 404
+            # The same for a cancelled grant.
+            answer = client.post('/api/browse-control/grant', headers=control, json={'path': str(granted), 'device': str(st.st_dev), 'inode': str(st.st_ino), 'pool': 'vault', 'operationId': 'a' * 32})
+            location = answer.json()['locationId']
+            job = document_derived._Job('k', location, 'i', 'r')
+            browse_api.conversions._running = job
+            cancel = lambda: client.post('/api/browse-control/cancel', headers=control, json={'operationId': 'a' * 32}).status_code
+            assert cancel() == 503
+            assert cancel() == 503
+            job.done.set()
+            browse_api.conversions._running = None
+            assert cancel() == 200
+        ''')
+
     def test_grant_requires_the_main_only_control_capability(self):
         self.run_engine('''
             base = Path(os.environ['TEST_BASE'])

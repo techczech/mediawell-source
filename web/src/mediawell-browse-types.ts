@@ -71,6 +71,8 @@ export type BrowseText = BrowseItemRef & { mime: 'text/plain'; text: string };
 export type BrowseRead = BrowseItemRef & { mime: string; offset: number; length: number; sizeBytes: number; eof: boolean; data: string };
 /** A Word, RTF or ODT file as the engine's textutil HTML. Untrusted until the shared sanitiser has cleaned it. */
 export type BrowseConvert = BrowseItemRef & { format: string; mime: 'text/html'; html: string; truncated: boolean };
+/** Where a file's prepared form stands. `message` names a missing tool or why it failed, and may be shown as it stands. */
+export type BrowsePrepared = BrowseItemRef & { format: string; state: 'preparing' | 'ready' | 'failed' | 'needs-tool'; pdfBytes?: number; textBytes?: number; truncated?: boolean; missing?: string[]; message?: string | null };
 
 /** Size ceilings shared with the engine and the content socket. */
 export const BROWSE_LIMITS = { page: 250, read: 1024 * 1024, preview: 512 * 1024, text: 512 * 1024, response: 4 * 1024 * 1024 } as const;

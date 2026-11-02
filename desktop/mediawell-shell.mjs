@@ -55,7 +55,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   const leased = work => runtimeSetup ? runtimeSetup.lease.guard(work) : teaching ? teaching.guard(work) : work();
   // Folder browsing: native grants from the window's dialog or the CLI's explicit folder,
   // under the same active-project lease; reads take issued references only.
-  const browse = createBrowseAuthority({ runtime, dialog: electron.dialog, window: mainWindow, leased });
+  const browse = createBrowseAuthority({ runtime, dialog: electron.dialog, window: mainWindow, leased, beforeRestart: () => beforeProjectSwitch() });
   bindBrowseOwner({ contents: mainWindow.webContents, authority: browse });
   // Vaults and their remembered folders. The window's only way in; the content broker has none.
   const vaults = createVaultAuthority({ runtime, support, dialog: electron.dialog, window: mainWindow, leased, beforeRestart: () => beforeProjectSwitch() });

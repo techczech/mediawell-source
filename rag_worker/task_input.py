@@ -1,50 +1,22 @@
 """What a model is given for an item: the content the app's own reader would show, checked the same
 way. Word, RTF and ODT go through the reader's sandboxed conversion (`browse_documents.convert`),
-in the worker's process group, so that stopping the job stops the conversion;
+in the worker's process group, so that stopping the job stops the conversion. Presentations, sheets,
+old word processors and EPUB give the text LibreOffice and pandoc made (`document_derived.item_text`).
+With `keep`, a run's item, that text and for Word, RTF and ODT too goes into the record. This is the one
+place converted text enters a record: opening a file writes none. Off, as for a sample, nothing is written.
 HTML is taken apart here and never rendered. Audio, video and PDF pages are ticket 33's: until then
 those items are handed over as their bytes, for a model that says it can read them.
 """
-from html.parser import HTMLParser
-import re
-
-from .browse_documents import CONVERT_FORMATS, CONVERT_INPUT_MAX, HEAD_BYTES, check_head, convert, document_format, is_sql_dump
+from .browse_documents import CONVERT_FORMATS, CONVERT_INPUT_MAX, DERIVE_FORMATS, HEAD_BYTES, check_head, convert, document_format, is_sql_dump, words_of
+from .browse_locations import REFUSALS
+from .document_derived import MissingTool, item_text
+from .document_tools import INPUT_MAX
 from .source_handles import SourceRefused
 from .task_models import MAX_PROMPT_CHARS, MAX_READ_BYTES, ItemFailed, check_picture
 from .vault_record import TooLarge, digest_of
 
-_BLOCKS = {'p', 'div', 'br', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'blockquote', 'pre'}
-_HIDDEN = {'script', 'style', 'head', 'title', 'template', 'noscript'}
 NOT_READ = 'MultiWell does not read this kind of file.'
 UNREADABLE = 'This document could not be read.'
-
-
-class _Words(HTMLParser):
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.parts, self.hidden = [], 0
-
-    def handle_starttag(self, tag, attrs):
-        if tag in _HIDDEN:
-            self.hidden += 1
-        elif tag in _BLOCKS:
-            self.parts.append('\n')
-
-    def handle_endtag(self, tag):
-        if tag in _HIDDEN and self.hidden:
-            self.hidden -= 1
-        elif tag in _BLOCKS:
-            self.parts.append('\n')
-
-    def handle_data(self, data):
-        if not self.hidden:
-            self.parts.append(data)
-
-
-def words_of(html):
-    parser = _Words()
-    parser.feed(html)
-    parser.close()
-    return re.sub(r'\n\s*\n\s*', '\n\n', ''.join(parser.parts)).strip()
 
 
 def _bytes_of(store, identity, limit):
@@ -65,8 +37,28 @@ def _checked_head(data, fmt):
         raise ItemFailed(NOT_READ if error.reason == 'sql' else UNREADABLE) from None
 
 
-def _document(store, identity):
+def _reason_for(error):
+    if error.reason == 'sql':
+        return NOT_READ
+    return REFUSALS[error.reason][1] if error.reason in ('timeout', 'too-much-memory', 'memory-unwatched', 'too-large') else UNREADABLE
+
+
+def _document(store, identity, keep):
     fmt = document_format(identity.path.rsplit('/', 1)[-1])
+    if fmt in DERIVE_FORMATS:
+        try:
+            return item_text(store, identity, fmt, keep=keep).encode()
+        except MissingTool as error:
+            raise ItemFailed(str(error)) from None
+        except SourceRefused as error:
+            raise ItemFailed(_reason_for(error)) from None
+    if fmt in CONVERT_FORMATS and keep:
+        # A task's item is the act that puts a Word, RTF or ODT file's text into the record. Without the tools, or if they
+        # fail, the model still gets textutil's words below.
+        try:
+            return item_text(store, identity, fmt, keep=True).encode()
+        except (MissingTool, SourceRefused):
+            pass
     if fmt in CONVERT_FORMATS:
         def load():
             data = _bytes_of(store, identity, CONVERT_INPUT_MAX)
@@ -98,14 +90,16 @@ def check_size(kind, path, size):
         check_picture(size)
     elif kind == 'text' and size > 4 * MAX_PROMPT_CHARS:
         raise ItemFailed('This item is too long for this model.')
-    elif kind == 'document' and size > (CONVERT_INPUT_MAX if document_format(path.rsplit('/', 1)[-1]) in CONVERT_FORMATS else MAX_READ_BYTES):
-        raise ItemFailed('This file is too large to give to a model.')
+    elif kind == 'document':
+        fmt = document_format(path.rsplit('/', 1)[-1])
+        if size > (INPUT_MAX if fmt in DERIVE_FORMATS else CONVERT_INPUT_MAX if fmt in CONVERT_FORMATS else MAX_READ_BYTES):
+            raise ItemFailed('This file is too large to give to a model.')
 
 
-def item_content(store, identity):
+def item_content(store, identity, keep=False):
     """The bytes a model gets for an item. A text item is its bytes, a document its words."""
     if identity.kind == 'document':
-        return _document(store, identity)
+        return _document(store, identity, keep)
     data = _bytes_of(store, identity, MAX_READ_BYTES)
     if identity.kind == 'text':
         _checked_head(data, 'text')

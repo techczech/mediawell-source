@@ -313,7 +313,7 @@ class ConfirmationTests(Sources):
         def stop_after_two():
             looked.append(1)
             return len(looked) > 2
-        with vault_store(self.place()) as store, mock.patch('rag_worker.task_runner.item_content', side_effect=lambda *a: b'x') as read:
+        with vault_store(self.place()) as store, mock.patch('rag_worker.task_runner.item_content', side_effect=lambda *a, **k: b'x') as read:
             runner.prepare_send(store, run, stop_after_two, lambda **_: None)
         self.assertEqual(read.call_count, 2)
         self.assertEqual(self.verb('status', runId=run)['state'], 'paused')
@@ -329,7 +329,7 @@ class ConfirmationTests(Sources):
         def stop_on_the_last_look():
             looked.append(1)
             return len(looked) > 5
-        with vault_store(self.place()) as store, mock.patch('rag_worker.task_runner.item_content', side_effect=lambda *a: b'x'):
+        with vault_store(self.place()) as store, mock.patch('rag_worker.task_runner.item_content', side_effect=lambda *a, **k: b'x'):
             runner.prepare_send(store, answer['runId'], stop_on_the_last_look, lambda **_: None)
         self.assertEqual(self.verb('status', runId=answer['runId'])['state'], 'paused', 'late work asks nothing')
         self.assertEqual(self.provider.connections, 0)
@@ -419,6 +419,29 @@ class ConfirmationTests(Sources):
         status = self.work()
         self.assertEqual(status['state'], 'refused')
         self.assertEqual(self.provider.connections, 0)
+
+    def test_text_that_differs_from_what_the_question_counted_fails_that_item_alone(self):
+        write(self.one, 'a.txt')
+        write(self.one, 'b.txt')
+        self.open_vault()
+        self.confirm(self.asked(self.task()))
+        real = runner.item_content
+        changed = lambda store, identity, keep=False: b'other words' if identity.path.endswith('a.txt') else real(store, identity, keep=keep)
+        with mock.patch('rag_worker.task_runner.item_content', changed):
+            status = self.work()
+        self.assertEqual((status['state'], len(self.sends())), ('finished', 1))
+        self.assertNotIn(b'other words', b''.join(str(row).encode() for row in self.provider.requests))
+        self.assertEqual([row['reason'] for row in self.verb('failures', runId=status['runId'])['failures']], [runner.TEXT_CHANGED])
+
+    def test_a_question_from_before_digests_were_kept_sends_no_text(self):
+        write(self.one, 'a.txt')
+        self.open_vault()
+        asked = self.asked(self.task())
+        with mock.patch('rag_worker.task_runner.ledger.send_content_digest', return_value=None):
+            self.confirm(asked)
+            status = self.work()
+        self.assertEqual(len(self.sends()), 0)
+        self.assertEqual(status['state'], 'finished')
 
     def test_an_item_leaving_a_tag_scope_after_the_yes_is_not_sent(self):
         write(self.one, 'a.txt')
@@ -947,11 +970,11 @@ RELEASE_PLANT = WORKER_PLANT + '''
 import time
 from rag_worker import task_runner
 real = task_runner.item_content
-def slowly(store, identity):
+def slowly(store, identity, keep=False):
     with open(os.path.join(os.environ['TEST_BASE'], 'read.txt'), 'a') as stream:
         stream.write('x')
     time.sleep(.05)
-    return real(store, identity)
+    return real(store, identity, keep=keep)
 task_runner.item_content = slowly
 '''
 

@@ -27,6 +27,7 @@ from .storage import DATA
 from .browse_associations import TextAssociations
 from .browse_locations import BrowseError, LocationRegistry, PAGE_DEFAULT, PAGE_MAX
 from .browse_sources import BrowseSources, READ_MAX_BYTES
+from .document_derived import Conversions
 from .vault_index import indexes
 
 CONTROL_HEADER = 'x-mediawell-browse-control'
@@ -42,12 +43,14 @@ CURSOR = r'^[0-9a-f]{40}$'
 registry = LocationRegistry(import_root=os.environ.get('SESSION_SEARCH_IMPORT_ROOT') or None)
 sources = BrowseSources(registry, ffprobe=os.environ.get('SESSION_SEARCH_FFPROBE') or None)
 associations = TextAssociations(registry, sources)
+conversions = Conversions(registry)
 workspaces = WorkspaceOperations(DATA, registry, associations)
 control = APIRouter(prefix='/api/browse-control')
 router = APIRouter(prefix='/api/browse')
 
 
 def close():
+    conversions.close()
     workspaces.close()
     associations.clear()
     registry.close()
@@ -77,6 +80,20 @@ def _authorised(request):
         raise HTTPException(403, 'Folder access is available only from the MultiWell app.')
 
 
+class RecordPlace(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    path: StrictStr = Field(min_length=2, max_length=1023)
+    device: StrictStr = Field(pattern=r'^[0-9]{1,20}$')
+    inode: StrictStr = Field(pattern=r'^[0-9]{1,20}$')
+
+
+class VaultPlace(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    id: StrictStr = Field(pattern=ID)
+    folder: StrictStr = Field(pattern=ID)
+    record: RecordPlace
+
+
 class GrantRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     path: StrictStr = Field(min_length=2, max_length=1023)
@@ -85,6 +102,8 @@ class GrantRequest(BaseModel):
     pool: Literal['window', 'vault'] = 'window'
     # Vault pool only, and required there: main's one-use id for cancelling this grant.
     operationId: StrictStr | None = Field(default=None, pattern=ID)
+    # Vault pool only: which vault's folder this is, so what is made of its files goes under its record.
+    vault: VaultPlace | None = None
 
 
 class RevokeRequest(BaseModel):
@@ -208,11 +227,23 @@ async def model_key_check(request: Request):
     return {'answer': await run_in_threadpool(check_key, body.provider, body.key)}
 
 
+# A cancelled grant whose conversion has not ended: a repeat of the cancel finds no grant, and must still wait for this.
+_cancels_owed = {}
+
+
+async def _conversion_stopped(location_id):
+    """Answers only once this folder's conversion has ended. A stop that has not landed is a failure, not a release. Main
+    treats it as any failed revocation: it asks again, then restarts the engine, whose end ends the tool through its guard,
+    and until that lands it keeps reporting that access was not released."""
+    if not await run_in_threadpool(conversions.stop, location_id):
+        raise HTTPException(503, 'A conversion of this folder has not stopped yet.')
+
+
 @control.post('/grant')
 async def grant(request: Request):
     _authorised(request)
     body = await _body(request, GrantRequest)
-    arguments = (body.path, body.device, body.inode, body.pool, body.operationId)
+    arguments = (body.path, body.device, body.inode, body.pool, body.operationId, body.vault.model_dump() if body.vault else None)
     try:
         # A vault grant binds off the event loop: a disk that stops answering must not hold up the
         # cancel main sends when it gives up on this grant.
@@ -230,8 +261,12 @@ async def revoke(request: Request):
     try:
         result = registry.revoke(body.locationId)
     except BrowseError as error:
-        _refuse(error)
+        # Revoked already, but its conversion had not ended: main is asking again, and the answer is still owed.
+        if error.status != 404 or not conversions.stopping(body.locationId):
+            _refuse(error)
+        result = {'locationId': body.locationId, 'revoked': True}
     associations.forget(body.locationId)
+    await _conversion_stopped(body.locationId)
     return result
 
 
@@ -239,10 +274,27 @@ async def revoke(request: Request):
 async def cancel_grant(request: Request):
     _authorised(request)
     body = await _body(request, CancelRequest)
-    revoked = _call(registry.cancel_grant, body.operationId)
+    revoked = _call(registry.cancel_grant, body.operationId) or _cancels_owed.get(body.operationId)
     if revoked is not None:
         associations.forget(revoked)
+        _cancels_owed[body.operationId] = revoked
+        await _conversion_stopped(revoked)
+        del _cancels_owed[body.operationId]
     return {'operationId': body.operationId, 'cancelled': True}
+
+
+class VaultRecordRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    vaultId: StrictStr = Field(pattern=ID)
+    record: RecordPlace
+
+
+@control.post('/vault-record')
+async def vault_record(request: Request):
+    _authorised(request)
+    body = await _body(request, VaultRecordRequest)
+    registry.set_vault_record(body.vaultId, body.record.model_dump())
+    return {'vaultId': body.vaultId}
 
 
 LocationId = Path(pattern=ID)
@@ -311,6 +363,19 @@ def item_read(location_id: str = LocationId, item_id: str = ItemId, revision: st
 @router.get('/items/{location_id}/{item_id}/convert')
 def item_convert(location_id: str = LocationId, item_id: str = ItemId, revision: str = Revision):
     return _call(sources.convert, location_id, item_id, revision)
+
+
+# A window asks and is answered at once: the conversion runs on one worker, never on the request.
+@router.post('/items/{location_id}/{item_id}/prepare')
+async def item_prepare(request: Request, location_id: str = LocationId, item_id: str = ItemId, revision: str = Revision):
+    await _empty(request)
+    return _call(conversions.prepare, location_id, item_id, revision)
+
+
+@router.get('/items/{location_id}/{item_id}/derived')
+def item_derived(location_id: str = LocationId, item_id: str = ItemId, revision: str = Revision, output: Literal['pdf', 'text'] = Query(),
+                 offset: int = Query(ge=0, le=2**53), length: int = Query(ge=1, le=READ_MAX_BYTES)):
+    return _call(conversions.read, location_id, item_id, revision, output, offset, length)
 
 
 _RANGE = re.compile(r'bytes=(\d{0,16})-(\d{0,16})')

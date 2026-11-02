@@ -1,5 +1,8 @@
 """Which browsed files are documents MultiWell reads, and how Word, RTF and ODT become HTML.
 
+Formats that need LibreOffice or pandoc (slides, sheets, old word processors, EPUB) are named here
+too; document_derived.py makes their readable forms.
+
 Formats are named by suffix (`document_format`). A suffix only lists a file: before any byte is
 returned the file's own leading bytes must fit the format (`check_head`), and Word, RTF and ODT
 are checked against their container signature before macOS `textutil` sees them.
@@ -29,6 +32,8 @@ import subprocess
 import threading
 import time
 
+from html.parser import HTMLParser
+
 from .source_handles import SourceRefused
 
 TEXTUTIL = '/usr/bin/textutil'
@@ -41,9 +46,16 @@ HEAD_BYTES = 4096
 TEXT_FORMATS = {'text', 'markdown'}
 READ_FORMATS = {'pdf', 'text', 'markdown', 'html'}          # served as bytes by the checked reader
 CONVERT_FORMATS = {'doc', 'docx', 'rtf', 'odt'}             # served as HTML from textutil
+# Read through a form LibreOffice or pandoc makes (document_derived). `slides` open as a PDF, the others as text.
+DERIVE_FORMATS = {'slides', 'sheet', 'wordproc', 'epub'}
+SLIDE_SUFFIXES = ('.ppt', '.pptx', '.pptm', '.pps', '.ppsx', '.key', '.odp')
+SHEET_SUFFIXES = ('.xls', '.xlsx', '.xlsm', '.ods', '.wk1', '.wk3', '.wk4', '.123')
+WORDPROC_SUFFIXES = ('.wpd', '.wp', '.wp5', '.wp6', '.602', '.wps')
+DERIVE_SUFFIXES = (*SLIDE_SUFFIXES, *SHEET_SUFFIXES, *WORDPROC_SUFFIXES, '.epub')
 # `.html001`, `.html002`, `.htm001` are the CARE archive's variants of HTML.
 _HTML_SUFFIX = re.compile(r'\.(?:html?|shtml)[0-9]{0,4}')
-_SUFFIXES = {'.pdf': 'pdf', '.txt': 'text', '.md': 'markdown', '.rtf': 'rtf', '.doc': 'doc', '.docx': 'docx', '.odt': 'odt'}
+_SUFFIXES = {'.pdf': 'pdf', '.txt': 'text', '.md': 'markdown', '.rtf': 'rtf', '.doc': 'doc', '.docx': 'docx', '.odt': 'odt', '.epub': 'epub',
+             **dict.fromkeys(SLIDE_SUFFIXES, 'slides'), **dict.fromkeys(SHEET_SUFFIXES, 'sheet'), **dict.fromkeys(WORDPROC_SUFFIXES, 'wordproc')}
 _slots = threading.BoundedSemaphore(CONVERT_SLOTS)
 _CONTROLS = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
 _OLE = b'\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1'
@@ -73,6 +85,40 @@ def document_format(name):
     if _HTML_SUFFIX.fullmatch(suffix):
         return 'html'
     return _SUFFIXES.get(suffix)
+
+
+_BLOCKS = {'p', 'div', 'br', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'table', 'blockquote', 'pre'}
+_HIDDEN = {'script', 'style', 'head', 'title', 'template', 'noscript'}
+
+
+class _Words(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts, self.hidden = [], 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in _HIDDEN:
+            self.hidden += 1
+        elif tag in _BLOCKS:
+            self.parts.append('\n')
+
+    def handle_endtag(self, tag):
+        if tag in _HIDDEN and self.hidden:
+            self.hidden -= 1
+        elif tag in _BLOCKS:
+            self.parts.append('\n')
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.parts.append(data)
+
+
+def words_of(html):
+    """The words of untrusted HTML, taken apart and never rendered."""
+    parser = _Words()
+    parser.feed(html)
+    parser.close()
+    return re.sub(r'\n\s*\n\s*', '\n\n', ''.join(parser.parts)).strip()
 
 
 def _texty(head):

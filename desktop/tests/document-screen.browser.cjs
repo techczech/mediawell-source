@@ -31,14 +31,29 @@ function listing(remotePort) {
   const kinds = { 'Notes.md': 'text', 'Old.txt': 'text', 'Big.txt': 'text', 'dump.sql': 'unsupported' };
   const more = { 'Page.html': Buffer.from(REMOTE_PAGE().replaceAll('{{PORT}}', remotePort)), 'Notes.md': Buffer.from('# Notes\n\nSome *made-up* words.\n'), 'Old.txt': Buffer.from('caf\xe9 \x93quoted\x94 words', 'latin1'), 'Big.txt': BIG_TEXT,
     'Many.html': Buffer.from('<html><body>' + '<p>a</p>'.repeat(240_000) + '</body></html>'), 'Letter.docx': Buffer.from('PK made up'), 'Broken.docx': Buffer.from('PK made up too'), 'dump.sql': Buffer.from('DROP TABLE people;'), 'Legacy.html001': Buffer.from('<html><head><meta charset="iso-8859-1"></head><body><p>caf\xe9 legacy</p></body></html>', 'latin1') };
-  const files = { 'Essay.pdf': pdfs.textPdf(24), 'Scan.pdf': pdfs.scanPdf(3), 'Locked.pdf': pdfs.textPdf(3, { password: PASSWORD }), 'Broken.pdf': pdfs.garbagePdf(), 'Web page.pdf': Buffer.from('<!doctype html><script>alert(1)</script>'), 'Scripted.pdf': pdfs.scriptedPdf(), 'Huge page.pdf': pdfs.hugePagePdf(), 'Slides.pptx': Buffer.from('PK made up'), 'Old scan.pdf': pdfs.jpxScanPdf(), 'Slow.pdf': pdfs.textPdf(2), 'Dies.pdf': pdfs.textPdf(3000), ...more };
+  const files = { 'Essay.pdf': pdfs.textPdf(24), 'Scan.pdf': pdfs.scanPdf(3), 'Locked.pdf': pdfs.textPdf(3, { password: PASSWORD }), 'Broken.pdf': pdfs.garbagePdf(), 'Web page.pdf': Buffer.from('<!doctype html><script>alert(1)</script>'), 'Scripted.pdf': pdfs.scriptedPdf(), 'Huge page.pdf': pdfs.hugePagePdf(), 'Slides.pages': Buffer.from('PK made up'), 'Deck.pptx': Buffer.from('PK made up deck'), 'Words only.pptx': Buffer.from('PK made up words'), 'Old deck.ppt': Buffer.from('made up old deck'), 'Stuck.ppt': Buffer.from('made up stuck deck'), 'Book.xls': Buffer.from('made up book'), 'Old scan.pdf': pdfs.jpxScanPdf(), 'Slow.pdf': pdfs.textPdf(2), 'Dies.pdf': pdfs.textPdf(3000), ...more };
   const items = Object.entries(files).map(([name, bytes], index) => ({ locationId: LOCATION, itemId: hex(index + 1, 32), revision: hex(index + 1, 64), name, folder: '', kind: kinds[name] ?? 'document', availability: 'available', sizeBytes: bytes.length, width: null, height: null, duration: null, catalogueId: null, previewState: 'unsupported' }));
   const id = name => items.find(item => item.name === name).itemId;
   return { items, bytes: new Map(items.map(item => [item.itemId, files[item.name]])), names: new Map(items.map(item => [item.itemId, item.name])), slow: id('Slow.pdf'), dies: id('Dies.pdf') };
 }
 
+const DECK = pdfs.textPdf(3);
+const MADE_TEXT = { 'Words only.pptx': Buffer.from('## Slide 1\n\nThe words of a slide.\n'), 'Book.xls': Buffer.from('## First\n\nharbour,12\n') };
+
 function serve(dist, { items, bytes, names, slow, dies }) {
   const requests = [];
+  const asked = new Map();
+  // What the engine answers about a presentation or sheet: at once, whatever the conversion is doing.
+  const form = name => {
+    const times = (asked.get(name) ?? 0) + 1;
+    asked.set(name, times);
+    if (name === 'Deck.pptx') return times < 3 ? { state: 'preparing' } : { state: 'ready', pdfBytes: DECK.length, textBytes: 10 };
+    if (name === 'Words only.pptx') return { state: 'ready', pdfBytes: 0, textBytes: MADE_TEXT[name].length, message: 'LibreOffice is not installed. With it, MultiWell can read presentations as slides, spreadsheets and old word-processor files.', missing: ['LibreOffice'] };
+    if (name === 'Book.xls') return { state: 'ready', pdfBytes: 0, textBytes: MADE_TEXT[name].length };
+    if (name === 'Old deck.ppt') return { state: 'needs-tool', missing: ['LibreOffice'], message: 'LibreOffice is not installed. With it, MultiWell can read presentations as slides, spreadsheets and old word-processor files.' };
+    if (name === 'Stuck.ppt') return { state: 'failed', message: 'This document took too long to read. The original is unchanged.' };
+    throw new Error(`the window asked to prepare ${name}, which it reads itself`);
+  };
   let readsOfDies = 0;
   const answer = (item, url) => {
     const data = bytes.get(item), offset = Number(url.searchParams.get('offset')), part = data.subarray(offset, offset + Number(url.searchParams.get('length')));
@@ -63,6 +78,14 @@ function serve(dist, { items, bytes, names, slow, dies }) {
       if (/\.pdf$/.test(names.get(read[1])) && !data.subarray(0, 1024).includes('%PDF-')) return json(415, { detail: 'This file is not a PDF, so MultiWell does not read it.' });
       if (length > 1024 * 1024) return json(413, { detail: 'Ask for at most 1 MiB at a time.' });
       return json(200, answer(read[1], url));
+    }
+    const prepared = url.pathname.match(/^\/api\/browse\/items\/[0-9a-f]{32}\/([0-9a-f]{32})\/prepare$/);
+    if (prepared) { assert.equal(req.method, 'POST'); return json(200, form(names.get(prepared[1]))); }
+    const derived = url.pathname.match(/^\/api\/browse\/items\/[0-9a-f]{32}\/([0-9a-f]{32})\/derived$/);
+    if (derived) {
+      const data = url.searchParams.get('output') === 'pdf' ? DECK : MADE_TEXT[names.get(derived[1])];
+      const offset = Number(url.searchParams.get('offset')), part = data.subarray(offset, offset + Number(url.searchParams.get('length')));
+      return json(200, { offset, length: part.length, sizeBytes: data.length, eof: offset + part.length >= data.length, data: part.toString('base64') });
     }
     const converted = url.pathname.match(/^\/api\/browse\/items\/[0-9a-f]{32}\/([0-9a-f]{32})\/convert$/);
     if (converted) {
@@ -315,9 +338,34 @@ async function main() {
       assert.equal(await evaluate(`!!document.querySelector('.do')`), false, 'sql is not a document');
     }
     assert.deepEqual(remote.hits, [], 'still nothing requested from outside');
+    // A presentation: a quiet note while the engine prepares it, then slides as pages, read from what was made.
+    await openFile('Deck.pptx');
+    await until(`document.querySelector('.do-wait')?.textContent.includes('Preparing this document')`, 'preparing note');
+    await shot('document-preparing');
+    await until(PAINTED, 'slide drawn');
+    await until(`document.querySelector('.do-tool .do-cap')?.textContent === 'Deck.pptx, page 1 of 3'`, 'slide addressed as a page');
+    assert.equal(await evaluate(`document.querySelectorAll('.do-pgw').length`), 3);
+    assert.ok(engine.requests.some(url => /\/derived\?.*output=pdf/.test(url)), 'the PDF came from what was made');
+    await back();
+    await openFile('Words only.pptx');
+    await until(`(${BODY}).includes('The words of a slide.')`, 'words without LibreOffice');
+    assert.match(await until(`document.querySelector('.do-note')?.textContent`, 'what is missing'), /LibreOffice is not installed/);
+    assert.equal(await evaluate(`!!document.querySelector('[aria-label="Next page"]')`), false, 'one page of text has no page turning');
+    await shot('document-words-only');
+    await back();
+    await openFile('Old deck.ppt');
+    await until(`document.querySelector('.do-failed')?.textContent.includes('LibreOffice is not installed')`, 'the missing tool is named');
+    await shot('document-needs-tool');
+    await back();
+    await openFile('Stuck.ppt');
+    await until(`document.querySelector('.do-failed')?.textContent.includes('took too long')`, 'the reason is given');
+    await back();
+    await openFile('Book.xls');
+    await until(`(${BODY}).includes('harbour,12')`, 'a sheet as text');
+    await back();
     // Other documents keep selecting.
-    await openFile('Slides.pptx');
-    await until(`document.querySelector('.mw-tile.selected')?.textContent.includes('Slides.pptx')`, 'selected');
+    await openFile('Slides.pages');
+    await until(`document.querySelector('.mw-tile.selected')?.textContent.includes('Slides.pages')`, 'selected');
     assert.ok(!(await evaluate(`!!document.querySelector('.do')`)));
     // Dark theme of the two states with most of their own colour.
     await load('?theme=dark');

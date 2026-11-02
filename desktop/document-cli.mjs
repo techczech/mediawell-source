@@ -1,12 +1,13 @@
 // `mediawell content document page|text`: the document read verbs (shared/document-read.mjs) for agents and scripts, for
-// PDFs and for text, Markdown, HTML, RTF, Word and ODT files.
+// PDFs, for text, Markdown, HTML, RTF, Word and ODT files, and for presentations, sheets, old word processors and EPUB,
+// read through what the engine makes of them with LibreOffice and pandoc.
 // The file's bytes come over the content socket through the same checked read the window uses, in this process, so
 // PDF.js never runs in the app's privileged main process. A password arrives on stdin and goes no further than this
 // process: it is never an argument, and it never crosses the socket.
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { DocumentRefused, documentFormat, openPdf, openTextDocument } from '../shared/document-read.mjs';
+import { DERIVED_FORMATS, DocumentRefused, documentFormat, openPdf, openTextDocument, untilPrepared } from '../shared/document-read.mjs';
 
 const VERBS = ['page', 'text'];
 const FLAGS = ['--revision', '--page', '--agent'];
@@ -60,6 +61,17 @@ export async function runDocument(args, { request, stdin = process.stdin }) {
   const answered = { locationId: location, itemId: item, revision };
   const refused = error => { if (error instanceof DocumentRefused) Object.assign(error, { code: 'MEDIAWELL_CONTENT_REFUSED' }); return error; };
   if (!format) throw refused(new DocumentRefused('unsupported'));
+  if (DERIVED_FORMATS.includes(format)) {
+    let document;
+    try {
+      const form = await untilPrepared({ prepare: () => request({ action: 'browse-prepare', agent, input: ref }) });
+      if (form.state !== 'ready') throw Object.assign(new Error(form.message ?? 'This document could not be read.'), { code: 'MEDIAWELL_CONTENT_REFUSED' });
+      const made = output => async (offset, length) => Buffer.from((await request({ action: 'browse-derived', agent, input: { ...ref, output, offset, length } })).data, 'base64');
+      document = form.pdfBytes ? await openPdf({ ...await library(), size: form.pdfBytes, read: made('pdf') })
+        : await openTextDocument({ format: 'markdown', size: form.textBytes ?? 0, read: made('text') });
+      return { ...answered, ...(verb === 'text' ? await document.text(page) : await document.page(page)) };
+    } catch (error) { throw refused(error); } finally { await document?.close(); }
+  }
   const chunk = (offset, length) => request({ action: 'browse-read', agent, input: { ...ref, offset, length } });
   if (format !== 'pdf') {
     // Text and HTML arrive as checked bytes; Word, RTF and ODT arrive as textutil's HTML from the engine. The same

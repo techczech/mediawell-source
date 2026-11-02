@@ -39,6 +39,10 @@ Writes are temp file + fsync + atomic replace + directory fsync (and fsync of th
 directory created), under an advisory lock on the directory, and refused when the file on disk
 changed since it was read.
 
+Files too heavy or too binary for a record (the PDF of a presentation, a conversion's CSVs) sit in
+`<record_root>/_multiwell/derived/`, opened with `derived_folder`, and are named by the original's
+fingerprint in document_derived.py. A rebuild does not read them, and they can always be made again.
+
 Nothing is deleted at save time. The replace is an exclusive swap (renamex_np/renameatx_np
 RENAME_SWAP; RENAME_EXCL for a new file). Just before it the file is re-read and compared; after it the
 swapped-out bytes are compared with what was read. If they differ they are swapped back and a ConflictError
@@ -76,7 +80,7 @@ from typing import Iterator
 
 import yaml  # PyYAML, declared in pyproject.toml; safe_load only, and anchors/aliases are refused
 
-from .browse_documents import document_format
+from .browse_documents import DERIVE_SUFFIXES, document_format
 
 SCHEMA_VERSION = 1
 VAULT_DIR = '_multiwell'           # vault-level files live in <root>/_multiwell/
@@ -89,7 +93,7 @@ _CHUNK = 1024 * 1024
 KIND_EXTENSIONS = {
     'text': {'.txt', '.md', '.markdown', '.vtt', '.srt'},
     'pdf': {'.pdf'},
-    'document': {'.doc', '.docx', '.rtf', '.odt'},      # and every name the reader takes for HTML (kind_for)
+    'document': {'.doc', '.docx', '.rtf', '.odt', *DERIVE_SUFFIXES},   # and every name the reader takes for HTML (kind_for)
     'image': {'.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.heic'},
     'audio': {'.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg', '.aiff'},
     'video': {'.mp4', '.mov', '.m4v', '.mkv', '.avi', '.webm'},
@@ -1125,6 +1129,34 @@ class RecordStore:
                     break
                 h.update(chunk)
         return ItemIdentity(h.hexdigest(), rel, kind, st.st_size)
+
+    def copy_original(self, rel: str, target_fd: int, limit: int) -> str:
+        """Copy an original of a supported kind into an open file, at most `limit` bytes; return the
+        digest of what was copied."""
+        parts = check_rel(rel)
+        if kind_for(parts[-1]) is None:
+            raise UnsupportedKind(f'not a supported item kind: {parts[-1]}')
+        h = hashlib.sha256()
+        total = 0
+        with self._original(parts) as (fd, st):
+            if st.st_size > limit:
+                raise TooLarge('original is too large to read here')
+            while chunk := os.read(fd, _CHUNK):
+                total += len(chunk)
+                if total > limit:
+                    raise TooLarge('original is too large to read here')
+                h.update(chunk)
+                os.write(target_fd, chunk)
+        return h.hexdigest()
+
+    def derived_folder(self, create: bool = False) -> int:
+        """A descriptor on `_multiwell/derived` in the record folder; the caller closes it. Raises
+        FileNotFoundError when it is absent and `create` is off."""
+        root_fd = self._root_fd()
+        try:
+            return _walk(root_fd, (VAULT_DIR, 'derived'), create)
+        finally:
+            os.close(root_fd)
 
     def size_of(self, rel: str) -> int:
         """An original's size, without reading any of it."""

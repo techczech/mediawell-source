@@ -33,7 +33,7 @@ SCHEMA = (
     'CREATE TABLE IF NOT EXISTS task_send_asks (run_id TEXT PRIMARY KEY, nonce TEXT NOT NULL, binding TEXT NOT NULL, state TEXT NOT NULL, left_out TEXT NOT NULL, at TEXT NOT NULL)',
     '''CREATE TABLE IF NOT EXISTS task_send_items (
         run_id TEXT NOT NULL, seq INTEGER NOT NULL, candidate INTEGER NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL,
-        source TEXT NOT NULL, model TEXT NOT NULL, fingerprint TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (run_id, seq, candidate))''',
+        source TEXT NOT NULL, model TEXT NOT NULL, fingerprint TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0, content_digest TEXT, PRIMARY KEY (run_id, seq, candidate))''',
 )
 ACTIVE = ('starting', 'running', 'preparing')
 RESUMABLE = ('queued', 'paused', 'waiting')
@@ -46,6 +46,8 @@ def _db():
     with database() as db:
         for statement in SCHEMA:
             db.execute(statement)
+        if not any(column['name'] == 'content_digest' for column in db.execute('PRAGMA table_info(task_send_items)')):
+            db.execute('ALTER TABLE task_send_items ADD COLUMN content_digest TEXT')
         yield db
 
 
@@ -115,8 +117,8 @@ def prepared_send(run_id, rows, left_out):
         db.execute('BEGIN IMMEDIATE')
         drop_send(run_id, db)
         db.execute('INSERT INTO task_send_asks VALUES(?,?,?,?,?,?)', (run_id, '', '', 'prepared', json.dumps(left_out), _now()))
-        db.executemany('INSERT INTO task_send_items(run_id,seq,candidate,path,kind,source,model,fingerprint) VALUES(?,?,?,?,?,?,?,?)',
-                       [(run_id, row['seq'], row['candidate'], row['path'], row['kind'], row['source'], row['model'], row['fingerprint']) for row in rows])
+        db.executemany('INSERT INTO task_send_items(run_id,seq,candidate,path,kind,source,model,fingerprint,content_digest) VALUES(?,?,?,?,?,?,?,?,?)',
+                       [(run_id, row['seq'], row['candidate'], row['path'], row['kind'], row['source'], row['model'], row['fingerprint'], row.get('content_digest')) for row in rows])
 
 
 def ask_send(run_id, nonce, binding):
@@ -167,6 +169,14 @@ def send_fingerprint(row):
         found = db.execute('SELECT fingerprint FROM task_send_items WHERE run_id=? AND seq=? AND candidate=?',
                            (row['run_id'], row['seq'], row['candidate'])).fetchone()
     return None if found is None else found['fingerprint']
+
+
+def send_content_digest(row):
+    """The digest of what the question counted for this item, or None: a picture is its fingerprint."""
+    with _db() as db:
+        found = db.execute('SELECT content_digest FROM task_send_items WHERE run_id=? AND seq=? AND candidate=?',
+                           (row['run_id'], row['seq'], row['candidate'])).fetchone()
+    return None if found is None else found['content_digest']
 
 
 def claim_send(row, kind, source, model, fingerprint):

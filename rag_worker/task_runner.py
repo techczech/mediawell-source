@@ -39,7 +39,7 @@ from . import task_sources  # noqa: F401 - registers LM Studio and the external 
 from .task_scope import coverage, listed, new_items, pick_sample, readable, resolve, scope_digest, time_range
 from .task_store import OUTPUTS, TaskError, TaskStore, clean_candidate, clean_scope
 from .vault_index import VaultNotOpen, indexes
-from .vault_record import ConflictError, ContainmentError, CorruptRecord, FutureSchema, Original, RecordError, RecordStore, UnsupportedKind, kind_for
+from .vault_record import ConflictError, ContainmentError, CorruptRecord, FutureSchema, Original, RecordError, RecordStore, UnsupportedKind, digest_of, kind_for
 
 IDLE_AFTER_SECONDS = 300
 MAX_CANDIDATES = 4
@@ -52,6 +52,7 @@ REVOKED = "Access to this vault's folders changed, so this run stopped."
 TASK_CHANGED = 'The task changed after this run was planned.'
 SEND_CHANGED = 'What this run would send changed. Run it again to see what will leave.'
 ITEM_CHANGED = 'This file changed after you confirmed sending it, so it was not sent.'
+TEXT_CHANGED = 'The text of this file came out differently from the text you confirmed, so it was not sent.'
 BUSY = 'Another task is running. Run this one when it has finished.'
 PREPARE_LATE = 'Finding out what this run would send took too long, so nothing was sent.'
 PREPARE_SECONDS = 1800
@@ -186,6 +187,14 @@ class RunSend:
     def live(self):
         return ledger.send_state(self.run_id) == self.needs
 
+    def counted(self, kind, data):
+        """Raises unless these are the bytes the question counted for this item. The same fingerprint is not enough: a
+        conversion can give other text from the same original, with another tool or none. A picture goes as itself."""
+        if ledger.send_fingerprint(self.row) not in (None, self.fingerprint):
+            raise ItemFailed(ITEM_CHANGED)
+        if kind != 'image' and ledger.send_content_digest(self.row) != digest_of(data):
+            raise ItemFailed(TEXT_CHANGED)
+
     def claim(self, use):
         if self.row is None:
             raise ModelRefused(NOT_CONFIRMED)
@@ -278,10 +287,16 @@ def _do_item(store, run, row, revoked):
         return 'skipped', None
 
     suffix = os.path.splitext(identity.path)[1].lower()
-    request = ModelRequest(candidate['instruction'], candidate['output']['kind'], identity.kind, suffix,
-                           lambda: item_content(store, identity))
     ref = ModelRef(**candidate['model'])
     send = RunSend(run['id'], 'live', row, _still_confirmed(store, run, row), identity.fingerprint)
+    leaves = model_leaves(ref)
+
+    def content():
+        data = item_content(store, identity, keep=not sample)
+        if leaves:      # before anything is built from it, and before its place in the confirmation is taken
+            send.counted(identity.kind, data)
+        return data
+    request = ModelRequest(candidate['instruction'], candidate['output']['kind'], identity.kind, suffix, content)
     outcome = call_model(ref, request, vault_id=run['plan']['vault_id'], send=send)
     still_ours()
     work.accept(outcome)
@@ -348,7 +363,7 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
 
 
 def _going(store, run, row, candidate, info):
-    """This item's identity if it will leave, None if the record already has the result, or
+    """(identity, digest of what would go) if this item will leave, None if the record already has the result, or
     ItemFailed saying why it certainly cannot go: the same limits the send applies, so what the
     question counts is what goes. A size that decides it is looked at before anything is read."""
     path = row['path']
@@ -364,9 +379,11 @@ def _going(store, run, row, candidate, info):
         job = Job(store, identity, candidate, run['plan']['review'], run['task_id'])
         if run['mode'] != 'sample' and WORK[OUTPUTS[candidate['output']['kind']]].already_done(job):
             return None
-        if row['kind'] != 'image':
-            item_words(item_content(store, identity))
-        return identity
+        if row['kind'] == 'image':
+            return identity, None
+        data = item_content(store, identity, keep=run['mode'] != 'sample')
+        item_words(data)
+        return identity, digest_of(data)
     except Exception as error:  # noqa: BLE001 - one item must never stop the question
         raise ItemFailed(_reason(error)) from None
 
@@ -408,13 +425,13 @@ def prepare_send(store, run_id, cancelled, update, revoked=lambda: False, second
         if info.runs != LEAVES:
             continue
         try:
-            identity = _going(store, run, row, candidate, info)
+            going = _going(store, run, row, candidate, info)
         except ItemFailed as error:
             left[str(error)] = left.get(str(error), 0) + 1
             continue
-        if identity is not None:
+        if going is not None:
             rows.append({'seq': row['seq'], 'candidate': row['candidate'], 'path': row['path'], 'kind': row['kind'],
-                         'source': ref.source, 'model': ref.id, 'fingerprint': identity.fingerprint})
+                         'source': ref.source, 'model': ref.id, 'fingerprint': going[0].fingerprint, 'content_digest': going[1]})
     if cancelled() or revoked():    # the last read may have outlasted either: no question from late work
         return halt()
     if clock() > end:
