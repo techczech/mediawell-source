@@ -38,8 +38,9 @@ def bundled_ffmpeg():
     return str(candidate)
 
 
-def _decode(handle, args, limit, *, cancelled=None, timeout=40, ffmpeg=None):
-    """Drain at most limit bytes; every exit kills/reaps the entire owned group."""
+def _decode(handle, args, limit, *, cancelled=None, timeout=40, ffmpeg=None, seek=None):
+    """Drain at most limit bytes; every exit kills/reaps the entire owned group. `seek` jumps there
+    before reading, so that a frame late in a long file does not decode everything before it."""
     if cancelled and cancelled():
         raise SourceRefused('cancelled')
     fd = os.dup(handle.fileno())
@@ -48,7 +49,7 @@ def _decode(handle, args, limit, *, cancelled=None, timeout=40, ffmpeg=None):
         os.lseek(fd, 0, os.SEEK_SET)
         process = subprocess.Popen([ffmpeg or bundled_ffmpeg(), '-nostdin', '-v', 'error',
             '-threads', '1', '-protocol_whitelist', 'fd', '-format_whitelist', PROBE_FORMATS,
-            '-fd', str(fd), '-i', 'fd:', *args], pass_fds=(fd,), close_fds=True,
+            *(() if seek is None else ('-ss', str(seek))), '-fd', str(fd), '-i', 'fd:', *args], pass_fds=(fd,), close_fds=True,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             start_new_session=True, env={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
     finally:
@@ -125,6 +126,18 @@ def frame_jpeg(recording_id, sample_time, *, cancelled=None, database=None, ffmp
         if not result.startswith(b'\xff\xd8') or not result.endswith(b'\xff\xd9'):
             raise SourceRefused('unsupported')
         return result
+
+
+def frame_at(handle, sample_time, *, cancelled=None, ffmpeg=None):
+    """The same bounded frame from a descriptor the caller holds: a vault's item has no catalogue row."""
+    if not isinstance(sample_time, (int, float)) or not math.isfinite(sample_time) or sample_time < 0:
+        raise SourceRefused('unsupported')
+    result = _decode(handle, ['-map', '0:v:0', '-an', '-frames:v', '1', '-vf', 'scale=768:432:force_original_aspect_ratio=decrease',
+        '-threads', '1', '-c:v', 'mjpeg', '-q:v', '4', '-f', 'image2pipe', 'pipe:1'],
+        MAX_JPEG, cancelled=cancelled, ffmpeg=ffmpeg, seek=sample_time)
+    if not result.startswith(b'\xff\xd8') or not result.endswith(b'\xff\xd9'):
+        raise SourceRefused('unsupported')
+    return result
 
 
 def extract_frame(recording, sample_time, frame, *, cancelled=None):

@@ -13,13 +13,15 @@ import secrets
 import unicodedata
 
 from .desktop_config import DesktopError
+from .embedding_space import makes_vectors
 from .vault_record import KIND_EXTENSIONS, MAX_TAG_CHARS, CorruptRecord, check_rel, _now
 
 SCHEDULES = ('now', 'idle', 'arrival', 'manual')
 SCOPES = ('vault', 'folder', 'kind', 'tag', 'selection', 'item')
-FIXED_FIELDS = {'description': 'description', 'tags': 'tags', 'transcript': 'transcript'}
+FIXED_FIELDS = {'description': 'description', 'tags': 'tags', 'transcript': 'transcript', 'embedding': 'embedding'}
 # Each output says which kind of work makes it (task_runner.WORK).
-OUTPUTS = {'description': 'record', 'tags': 'record', 'field': 'record', 'match': 'record', 'transcript': 'record'}
+OUTPUTS = {'description': 'record', 'tags': 'record', 'field': 'record', 'match': 'record', 'transcript': 'record', 'embedding': 'embedding'}
+MIN_FRAME_SECONDS, MAX_FRAME_SECONDS = 1, 3600
 MAX_NAME = 120
 MAX_INSTRUCTION = 20_000
 
@@ -92,13 +94,31 @@ def _output(value, task_id):
     kind = value.get('kind') if isinstance(value, dict) else None
     if kind not in OUTPUTS:
         raise TaskError('Choose what this task makes.')
+    frames = _frames(value)
     if kind == 'match':
-        return {'kind': kind, 'field': f'match-{task_id}'}
+        return {'kind': kind, 'field': f'match-{task_id}'} | frames
     if kind != 'field':
-        return {'kind': kind, 'field': FIXED_FIELDS.get(kind, kind)}
+        return {'kind': kind, 'field': FIXED_FIELDS.get(kind, kind)} | frames
     name = _text(value.get('name'), MAX_NAME, 'Give the field a name.')
     slug = _slug(name)
-    return {'kind': kind, 'name': name, 'field': slug if slug[:1].isalpha() else f'field-{task_id}'}
+    return {'kind': kind, 'name': name, 'field': slug if slug[:1].isalpha() else f'field-{task_id}'} | frames
+
+
+def _frames(value):
+    """The interval a task states for a video's frames. It goes with the output, so a new interval
+    is a new version, and a run says which it used."""
+    if 'frame_seconds' not in value:
+        return {}
+    seconds = value['frame_seconds']
+    if type(seconds) is not int or not MIN_FRAME_SECONDS <= seconds <= MAX_FRAME_SECONDS:
+        raise TaskError('Choose how many seconds apart the frames are, from 1 to 3600.')
+    return {'frame_seconds': seconds}
+
+
+def _paired(model, output):
+    """A model that makes vectors makes nothing else, and nothing else makes vectors."""
+    if makes_vectors(model) != (output['kind'] == 'embedding'):
+        raise TaskError('Search needs MultiWell\'s own search model, and that model does nothing else.')
 
 
 def view(task):
@@ -168,8 +188,10 @@ class TaskStore:
 
     @staticmethod
     def _version(number, instruction, model, output):
+        chosen = _model(model)
+        _paired(chosen, output)
         return {'version': number, 'instruction': _text(instruction, MAX_INSTRUCTION, 'Say what this task should do.'),
-                'model': _model(model), 'output': output, 'created_at': _now()}
+                'model': chosen, 'output': output, 'created_at': _now()}
 
     def edit(self, task_id, changes):
         """Change a task. Only the fields named change."""

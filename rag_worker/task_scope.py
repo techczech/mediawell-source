@@ -24,8 +24,16 @@ def readable(path):
     return kind_for(parts[-1]) is not None and not any(has_sql_name(part) for part in parts)
 
 
-def listed(store):
-    return [entry for entry in store.originals() if isinstance(entry, Original) and readable(entry.path)]
+def listed(store, watch=None):
+    """The items in the folders. `watch` is called for each and may raise: a walk outside the control lock
+    must end when the vault's folders change, as a job does."""
+    found = []
+    for entry in store.originals():
+        if watch is not None:
+            watch()
+        if isinstance(entry, Original) and readable(entry.path):
+            found.append(entry)
+    return found
 
 
 def _unlisted(path):

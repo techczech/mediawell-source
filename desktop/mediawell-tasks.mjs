@@ -15,23 +15,32 @@ export const TICK_MS = 120_000;
 const PREPARE_POLL_MS = 1000;
 const AWAY = 'This vault is not open, or its record folder is not connected.';
 const NO_QUESTION = 'MultiWell could not ask you about this run, so nothing was sent.';
+const NO_REBUILD_QUESTION = 'MultiWell could not ask you about this, so the search index was not changed.';
 const ONE_QUESTION = 'Answer the question about the other run first.';
 const KINDS = { text: 'text files', document: 'documents', image: 'pictures', pdf: 'PDFs', audio: 'audio', video: 'video' };
 const ALL_KINDS = Object.keys(KINDS);
 const VERBS = {
   list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId'], sample: ['taskId', 'candidates'],
   status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset'], sampleResults: ['runId'], coverage: [], reask: ['taskId', 'path'],
-  timeRange: ['taskId', 'scope', 'model'], models: ['kind'],
+  timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchCoverage: [], makeSearchable: [],
 };
+const FIND_FIELDS = ['query', 'picture', 'kinds', 'limit'];
+
 
 const joined = values => values.length > 1 ? `${values.slice(0, -1).join(', ')} and ${values.at(-1)}` : values[0];
 const counted = (count, kinds) => `${count} ${count === 1 ? 'item' : kinds.length === 1 ? KINDS[kinds[0]] ?? 'items' : 'items'}`;
+// A PDF goes as its page text and scanned pages and a video as sampled frames, never as the file.
+const asSent = kinds => joined([
+  ...(kinds.some(kind => kind !== 'pdf' && kind !== 'video') ? ['the whole files'] : []),
+  ...(kinds.includes('pdf') ? ['PDFs as their text and pictures of scanned pages'] : []),
+  ...(kinds.includes('video') ? ['video as frames sampled from it'] : []),
+]);
 
 // The words of the question, from what the engine fixed. Each line is what one run will do.
 export function sendQuestion({ taskName, items, leftOut, sends }) {
   const companies = [...new Set(sends.map(line => line.company))];
   const kinds = [...new Set(sends.flatMap(line => line.kinds))];
-  const facts = sends.map(line => `${line.company}, ${line.model}: ${counted(line.items, line.kinds)}, the whole files`);
+  const facts = sends.map(line => `${line.company}, ${line.model}: ${counted(line.items, line.kinds)}, ${asSent(line.kinds)}`);
   const unsent = ALL_KINDS.filter(kind => !kinds.includes(kind)).map(kind => KINDS[kind]);
   return {
     type: 'warning', noLink: true, message: `Send ${counted(items, kinds)} to ${joined(companies)}?`,
@@ -43,9 +52,24 @@ export function sendQuestion({ taskName, items, leftOut, sends }) {
   };
 }
 
+const duration = seconds => seconds < 90 ? 'about a minute' : seconds < 5400 ? `about ${Math.round(seconds / 60)} minutes` : `about ${Math.round(seconds / 3600)} hours`;
+
+// The words of the question, from what the engine fixed. A healthy index says so.
+export function rebuildQuestion({ vaultName, needed, items, vectors, time, cost }) {
+  const again = time?.measured ? `from ${duration(time.low_seconds)} to ${duration(time.high_seconds)} on this Mac` : 'as long as the first run; it has not been measured here yet';
+  return {
+    type: 'warning', noLink: true, message: `Rebuild the search index of ${vaultName}?`,
+    detail: [needed ? 'This index was made by a different model, so it cannot be searched until it is rebuilt.' : 'This index is healthy and does not need rebuilding.',
+      `What goes: ${vectors} search ${vectors === 1 ? 'vector' : 'vectors'} for ${items} ${items === 1 ? 'item' : 'items'}.`, cost, `Making them again takes ${again}.`, 'No other vault changes.'].join('\n'),
+    buttons: ['Keep the index', 'Rebuild'], defaultId: 0, cancelId: 0,
+  };
+}
+
 export function createTaskAuthority({ runtime, vaults, dialog = null, window = null, idleSeconds = () => 0, every = TICK_MS, pollMs = PREPARE_POLL_MS }) {
-  let timer = null, ticking = false, asking = false;
+  let timer = null, ticking = null, asking = false;
   const following = new Set();
+  // Vaults with a rebuild question open. Nothing is scheduled there until it is answered.
+  const rebuilding = new Set();
 
   async function call(id, verb, args) {
     const place = await vaults.workPlace(id);
@@ -56,13 +80,14 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
   // Failures here are not anyone's to read: the next tick looks again, and a run says its own state.
   async function tick() {
     if (ticking || runtime.state?.status !== 'ready') return;
-    ticking = true;
-    try {
+    ticking = (async () => {
       for (const id of vaults.opened()) {
+        if (rebuilding.has(id)) continue;
         const result = await call(id, 'tick', { idleSeconds: idleSeconds() }).catch(() => null);
         if (result?.started) break;
       }
-    } finally { ticking = false; }
+    })().finally(() => { ticking = null; });
+    await ticking;
   }
 
   // The person's answer. The nonce stays in here.
@@ -115,8 +140,40 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     return call(id, verb, args);
   }]));
 
+  // Destroying vectors is the person's own answer, in main's window. The window can only start this:
+  // the verb and its nonce do not reach it, and the yes holds for this vault's index as it was shown.
+  async function rebuildIndex(id) {
+    if (asking) throw new BrowseRefused(ONE_QUESTION);
+    if (!dialog) throw new BrowseRefused(NO_REBUILD_QUESTION);
+    asking = true;
+    rebuilding.add(id);
+    try {
+      await ticking;      // a tick already under way has its say first, so the question sees what it started
+      const { nonce, ...asked } = await call(id, 'askRebuild', {});
+      const answer = await Promise.resolve().then(async () => dialog.showMessageBox(window, rebuildQuestion({ ...asked, vaultName: await vaults.vaultName(id) }))).catch(() => null);
+      if (answer?.response !== 1) return { cancelled: true };
+      return await call(id, 'rebuildIndex', { nonce });
+    } finally { asking = false; rebuilding.delete(id); }
+  }
+
+  // One query across chosen vaults. Main names what is reachable now and looks again at the end, so a
+  // vault released while the engine was answering gives nothing. Only the page of results is looked at.
+  async function find(ids, request) {
+    if (!Array.isArray(ids) || !ids.length || request === null || typeof request !== 'object') throw new TypeError('Invalid search request.');
+    const looked = await Promise.all([...new Set(ids)].map(async id => [id, await vaults.workPlace(id).catch(() => null)]));
+    const placed = new Map(looked.filter(([, place]) => place));
+    const away = looked.filter(([, place]) => !place).map(([id]) => ({ vault_id: id, searched: false, message: AWAY }));
+    if (!placed.size) return { hits: [], vaults: away };
+    const asked = Object.fromEntries(FIND_FIELDS.filter(name => request[name] !== undefined).map(name => [name, request[name]]));
+    const found = await engineJson(await runtime.browseControl('find', { ...asked, vaults: [...placed].map(([vaultId, place]) => ({ vaultId, ...place })) }));
+    const held = id => placed.has(id) && vaults.stillHeld(id, placed.get(id).epoch);
+    return { ...found, hits: found.hits.filter(hit => held(hit.vault_id)), vaults: [...found.vaults.map(line => held(line.vault_id) ? line : { vault_id: line.vault_id, searched: false, message: AWAY }), ...away] };
+  }
+
   return {
     ...verbs,
+    rebuildIndex,
+    find,
     run: (id, taskId) => confirmed(id, 'askRun', { taskId }, () => verbs.run(id, taskId)),
     sample: (id, taskId, candidates) => confirmed(id, 'askSample', candidates === undefined ? { taskId } : { taskId, candidates }, () => verbs.sample(id, taskId, candidates)),
     tick,
@@ -129,7 +186,8 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
 // trusted main frame. The tick is not one of them, and these are not in BROWSE_ACTIONS, so the
 // headless content broker does not reach them.
 export function installTaskIpc({ ipcMain, validateMain, authority }) {
-  return Object.entries(VERBS).map(([verb, names]) => {
+  const channels = [['rebuildIndex', []], ['find', ['request']], ...Object.entries(VERBS)];
+  return channels.map(([verb, names]) => {
     const channel = `mediawell:task-${verb}`;
     ipcMain.handle(channel, (event, ...args) => {
       validateMain(event);

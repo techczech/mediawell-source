@@ -6,7 +6,8 @@ Each index has the same layout as the engine's own data folder and lives in the 
 An index is not yet derived data. Until ticket 23 puts the content into records, an index holding
 migrated data is authoritative: its recordings, passages and research exist nowhere else in the
 vault, and only `record_items` can be restored from the record. Embeddings stay rebuildable by
-reprocessing.
+reprocessing: what that costs is in `index_places`, which holds a vault's items as places. `find`
+is the search over them, in one vault or several.
 
 `indexes.using(id)` scopes a block to one index, and every `database()` in that block follows
 it. This is for reads (search and catalogue reads). Writing into a vault's index stays one
@@ -15,11 +16,13 @@ meaning what they say (docs/plans/2026-10-31-mediawell-screen-redesign/
 note-22-one-index-per-vault-obstacles.md).
 """
 from contextlib import contextmanager
+from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
 import stat
 import threading
+from typing import Callable
 from urllib.parse import parse_qs
 
 from .desktop_config import DesktopError
@@ -27,6 +30,7 @@ from .storage import database, initialise, scoped_index
 
 ID = re.compile(r'^[0-9a-f]{32}$')
 MAX_OPEN = 256  # VAULT_LIMITS.vaults in desktop/mediawell-vaults.mjs
+CANDIDATES_PER_RESULT = 4   # ranked for each result asked for: some merge, and some have gone from the folders
 # GET routes that read one catalogue row or its file. `?vault=` names the index they read, and
 # on any other route it is refused: a scope that was silently ignored would answer from the wrong
 # catalogue.
@@ -41,10 +45,20 @@ class VaultNotOpen(Exception):
     """Fixed text only: no path or catalogue content."""
 
 
+@dataclass(frozen=True)
+class SearchGuard:
+    """What one search may return from one vault, from what main says now (task_runner.find_places)."""
+    vault_id: str
+    folders: tuple              # the ids of the vault's folders now
+    reachable: Callable         # (hit) -> may this result still be returned?
+    live: Callable              # () -> does main's word on this vault still stand?
+
+
 class VaultIndexes:
     def __init__(self, base=None):
         self._base = base
         self._open = {}
+        self._generations = {}      # counts each close: a search that spans one answers from nothing
         self._lock = threading.Lock()
 
     def _root(self, vault_id):
@@ -75,12 +89,16 @@ class VaultIndexes:
             self._private_folder(root)
             with scoped_index(vault_id, root):
                 initialise()
+                with database() as db:
+                    from .index_places import ensure
+                    ensure(db)
             self._open[vault_id] = root
         return root
 
     def close(self, vault_id):
         with self._lock:
             self._open.pop(vault_id, None)
+            self._generations[vault_id] = self._generations.get(vault_id, 0) + 1
 
     def opened(self):
         with self._lock:
@@ -145,6 +163,84 @@ class VaultIndexes:
         # Scores share a scale across vaults: cosine similarity, or reciprocal rank for combined.
         hits.sort(key=lambda pair: (-pair[1]['score'], pair[0], pair[1]['id']))
         return {'hits': [hit for _, hit in hits[:limit]], 'vaults': vaults}
+
+    def find(self, guards, query=None, picture=None, *, kinds=None, limit=8):
+        """One query, in words or a picture, across vaults, as ranked places. Each `SearchGuard` names a vault and
+        what may be returned from it, as main sees it now. Every hit names its vault, its kind and its place. A
+        vault that cannot be searched is reported and the others still answer; a vault that was not open
+        when the query began refuses it, as `search` does.
+
+        The query is embedded once and on this Mac. Vectors in one space compare directly, but the words of
+        a query lie closer to words than to pictures, so a picture would never reach the top on similarity alone.
+        So words and pictures are each ranked across all the vaults, and fused by reciprocal rank (index_places.fuse).
+        `score` is that; `similarity` is the cosine.
+
+        Only the page about to be returned is checked against its source, so a large vault stays fast, walking down
+        the ranking from candidates enough for a page. If a vault's access changed at any point, by a close, a
+        reopening or a fence, nothing of it comes back.
+        """
+        from . import index_places as places
+        from .embedding_space import places_status, require_compatible, space_for
+        guards = list({guard.vault_id: guard for guard in guards}.values())
+        with self._lock:
+            if any(guard.vault_id not in self._open for guard in guards):
+                raise VaultNotOpen('This vault is not open.')
+            generations = {guard.vault_id: self._generations.get(guard.vault_id, 0) for guard in guards}
+        space, vector = space_for(), None
+        found, vaults = {view: [] for view in places.VIEWS}, {}
+        wide = limit * CANDIDATES_PER_RESULT
+
+        def gone(vault_id):
+            vaults[vault_id] = {'vault_id': vault_id, 'searched': False, 'message': 'Access to this vault changed, so it was not searched.'}
+
+        def live(guard):
+            with self._lock:
+                return self._generations.get(guard.vault_id, 0) == generations[guard.vault_id] and guard.vault_id in self._open and guard.live()
+        for order, guard in enumerate(guards):
+            vault_id, folders = guard.vault_id, sorted(guard.folders)
+            if not live(guard):
+                gone(vault_id)
+                continue
+            try:
+                with self.using(vault_id), database() as db:
+                    current = places_status(db)['compatible']
+                    try:
+                        require_compatible(db)
+                        catalogue = True
+                    except DesktopError:
+                        catalogue = False
+                    if vector is None and (current or catalogue) and places.holds_anything(db, space.id):
+                        vector = space.query_vector(query, picture)
+                    vaults[vault_id] = {'vault_id': vault_id, 'searched': current or catalogue, 'rebuild': not current, 'kinds': places.counts(db, space.id, folders) if current else {}}
+                    if not current:
+                        vaults[vault_id]['message'] = "This vault's search index was made by a different model. Rebuild it to search it again."
+                    if vector is None:
+                        continue
+                    for view in places.VIEWS:
+                        hits = places.nearest_places(db, space.id, vector, view, kinds, wide, folders) if current else []
+                        hits += places.nearest_passages(db, vector, view, kinds, wide) if catalogue else []
+                        found[view] += [(order, hit | {'vault_id': vault_id}) for hit in hits]
+            except VaultNotOpen:
+                gone(vault_id)
+        by_vault = {guard.vault_id: guard for guard in guards}
+        kept = []
+        for hit in places.fuse(found, 'text' if picture is None else 'picture'):
+            if len(kept) >= limit:
+                break
+            try:
+                with self.using(hit['vault_id']):
+                    if by_vault[hit['vault_id']].reachable(hit):
+                        kept.append(hit)
+                    else:
+                        vaults[hit['vault_id']]['dropped'] = vaults[hit['vault_id']].get('dropped', 0) + 1
+            except VaultNotOpen:
+                gone(hit['vault_id'])
+        # The last look. Anything after this is main's: it looks again before the window sees a result.
+        for guard in guards:
+            if not live(guard):
+                gone(guard.vault_id)
+                kept = [hit for hit in kept if hit['vault_id'] != guard.vault_id]
+        return {'hits': [{key: value for key, value in hit.items() if not key.startswith('_')} for hit in kept], 'vaults': list(vaults.values())}
 
 
 indexes = VaultIndexes()

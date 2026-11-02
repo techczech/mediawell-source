@@ -235,6 +235,8 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
   // Counts changes to what a task may reach. A place carries the count it was looked up at, and
   // the engine refuses one older than the last change it was told of.
   let workEpoch = 1;
+  // The count at each vault's last change of access: a search looked up before it answers for nothing.
+  const accessChanged = new Map();
   let grantsOf = null, ownerEpoch = 0, queue = Promise.resolve(), restarts = 0;
 
   // Vaults whose worker was told to stop and has not been proved gone, with the attempt under way.
@@ -351,7 +353,10 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
   // A task must not outlive what it read through: this returns once the engine has fenced the
   // vault and any worker on it has gone, and is owed like a revocation otherwise. The vault's own
   // release does the same through `index-close`.
-  const fenceTasks = (id, folder) => attempt(`tasks-${id}-${folder}`, { operation: 'task-revoke', body: { vaultId: id, epoch: ++workEpoch }, vault: id, folder });
+  const fenceTasks = (id, folder) => {
+    accessChanged.set(id, ++workEpoch);
+    return attempt(`tasks-${id}-${folder}`, { operation: 'task-revoke', body: { vaultId: id, epoch: workEpoch }, vault: id, folder });
+  };
 
   // One attempt at a time for a vault. True once its worker is proved gone.
   function stopWorker(id) {
@@ -371,6 +376,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
   async function releaseVault(id) {
     const held = grants.get(id);
     grants.delete(id);
+    accessChanged.set(id, ++workEpoch);
     // The index first: nothing may stay readable through it once the folders have gone.
     let reachable = await attempt(indexKey(id), { operation: 'index-close', body: { vaultId: id }, vault: id });
     for (const [folder, location] of held ?? []) {
@@ -803,6 +809,13 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
       const folders = vault.folders.flatMap((folder, index) => checks[index].state === 'available' ? [{ id: folder.id, ...place(folder, checks[index]) }] : []);
       return record.state === 'available' && folders.length ? { epoch: workEpoch, record: place(vault.record, record), folders } : null;
     }),
+
+    // Whether what was looked up at `epoch` still stands. Not queued, and it reads no file: it is the
+    // last step before a search's results reach the window, so a release before it wins.
+    stillHeld: (id, epoch) => grants.has(id) && (accessChanged.get(id) ?? 0) <= epoch,
+
+    // A vault's name, for main's own questions.
+    vaultName: id => serial(async () => vaultIn(await file.read(), vaultId(id)).name),
 
     // The vaults open now. A task runs only in one of these.
     opened: () => [...grants.keys()],

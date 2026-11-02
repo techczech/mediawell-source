@@ -7,8 +7,9 @@ plan, since listing a large vault must not hold up a request, and a run keeps it
 Generic over kinds of work. A kind of work (`WORK`) says whether an item is already done, whether
 what the model returned is usable, and where it goes. `RecordWork` writes into the record, through
 the record's own verbs: a proposal, or with review off an entry, and never a person's block. Work
-whose result goes elsewhere, such as embedding items into the one 768-dimension space, registers
-itself in `WORK` with an output in `task_store.OUTPUTS`, and the loop here does not change.
+whose result goes elsewhere registers itself in `WORK` with an output in `task_store.OUTPUTS`. So
+`EmbedWork` puts every kind of item into the one 768-dimension space (task_embedding): it has `embed`,
+since an item can take many calls to its model, and can be stopped between them.
 
 Finished means written. An item is marked done after the record is saved, so a crash in between
 repeats no result: the next attempt finds it in the record and asks no model. A sample goes through
@@ -31,15 +32,18 @@ import secrets
 import time
 
 from .desktop_config import DesktopError
-from .task_input import check_size, item_content
+from .index_places import held as held_places
+from .task_embedding import REBUILD_COST, EmbedWork, coverage as search_coverage, plan as search_plan, blocked as search_blocked, still_reachable, task_spec as search_task
+from .embedding_space import ask_rebuild, makes_vectors, places_status, rebuild_places
+from .task_input import DEFAULT_FRAME_SECONDS, check_size, item_parts
 from .task_models import (CANNOT_READ, LEAVES, NOT_CONFIRMED, ItemFailed, ModelRef, ModelRefused, ModelRequest, ModelUnavailable, NeedsConfirmation, call_model,
                           can_read, check_picture, item_words, model_info, model_issue, model_leaves, offers, vault_access)
 from . import task_ledger as ledger
 from . import task_sources  # noqa: F401 - registers LM Studio and the external services
 from .task_scope import coverage, listed, new_items, pick_sample, readable, resolve, scope_digest, time_range
 from .task_store import OUTPUTS, TaskError, TaskStore, clean_candidate, clean_scope
-from .vault_index import VaultNotOpen, indexes
-from .vault_record import ConflictError, ContainmentError, CorruptRecord, FutureSchema, Original, RecordError, RecordStore, UnsupportedKind, digest_of, kind_for
+from .vault_index import SearchGuard, VaultNotOpen, indexes
+from .vault_record import ConflictError, ContainmentError, CorruptRecord, FutureSchema, Original, RecordError, RecordStore, UnsupportedKind, kind_for
 
 IDLE_AFTER_SECONDS = 300
 MAX_CANDIDATES = 4
@@ -49,6 +53,7 @@ NOT_READ = 'MultiWell does not read this kind of file.'
 CHANGED = 'This file has changed since its record was made. Nothing was written.'
 RECORD_BUSY = 'The record of this item kept changing, so nothing was written. Run the task again for it.'
 REVOKED = "Access to this vault's folders changed, so this run stopped."
+REBUILD_CHANGED = "This vault's search index changed since you were asked. Nothing was rebuilt."
 TASK_CHANGED = 'The task changed after this run was planned.'
 SEND_CHANGED = 'What this run would send changed. Run it again to see what will leave.'
 ITEM_CHANGED = 'This file changed after you confirmed sending it, so it was not sent.'
@@ -60,6 +65,10 @@ PREPARE_SECONDS = 1800
 
 class _Revoked(Exception):
     """The job was told to stop: nothing more is written, whatever the model just returned."""
+
+
+class _Paused(Exception):
+    """Pause, between two batches of a long item. What is stored stays, and the item carries on from there."""
 
 
 @dataclass(frozen=True)
@@ -100,9 +109,8 @@ def _same(store, expected, folder=None):
         raise DesktopError('A vault folder changed. Open the vault again.')
 
 
-@contextmanager
-def vault_store(place):
-    """The vault's record store, proven to be the folders main checked, and its index in scope."""
+def _checked_store(place):
+    """The vault's record store, proven to be the folders main checked. The caller closes it."""
     try:
         store = RecordStore.for_vault(place.record['path'], {folder['id']: folder['path'] for folder in place.folders})
     except (OSError, RecordError):
@@ -111,10 +119,44 @@ def vault_store(place):
         _same(store, place.record)
         for folder in place.folders:
             _same(store, folder, folder['id'])
+    except BaseException:
+        store.close()
+        raise
+    return store
+
+
+@contextmanager
+def vault_store(place):
+    """The vault's record store, proven to be the folders main checked, and its index in scope."""
+    store = _checked_store(place)
+    try:
         with indexes.using(place.vault_id):
             yield store
     finally:
         store.close()
+
+
+def find_places(places, query=None, picture=None, *, kinds=None, limit=8):
+    """A search from main, across the places it re-checked just now. The folders named there are the grant: an item
+    outside them is not found, and a vault whose place has been fenced since gives nothing. It holds no lock."""
+    stores, away = {}, []
+    guards = []
+    try:
+        for place in places:
+            try:
+                stores[place.vault_id] = store = _checked_store(place)
+            except (DesktopError, RecordError, OSError):
+                away.append({'vault_id': place.vault_id, 'searched': False, 'message': 'The folders of this vault are not available.'})
+                continue
+            paths = tuple(folder['path'] for folder in place.folders)
+            guards.append(SearchGuard(place.vault_id, tuple(folder['id'] for folder in place.folders),
+                                      lambda hit, store=store, paths=paths: still_reachable(store, hit, paths),
+                                      lambda place=place: place.epoch >= _fences.get(place.vault_id, 0)))
+        found = indexes.find(guards, query, picture, kinds=kinds, limit=limit)
+    finally:
+        for store in stores.values():
+            store.close()
+    return found | {'vaults': found['vaults'] + away}
 
 
 @dataclass(frozen=True)
@@ -126,6 +168,9 @@ class Job:
     review: bool
     task_id: str
     last_check: object = None   # raises if this job has been told to stop; run at the last moment of a write
+    halt: object = None         # the same, or a pause: for work that can stop part way through an item
+    seen: tuple = ()            # the file's size and date, looked at before it was fingerprinted
+    started: float = 0.0        # when this item was begun, for work that measures itself
 
     @property
     def field(self):
@@ -174,7 +219,7 @@ class RecordWork:
         raise ItemFailed(RECORD_BUSY)
 
 
-WORK = {'record': RecordWork()}
+WORK = {'record': RecordWork(), 'embedding': EmbedWork()}
 
 
 class RunSend:
@@ -187,12 +232,13 @@ class RunSend:
     def live(self):
         return ledger.send_state(self.run_id) == self.needs
 
-    def counted(self, kind, data):
-        """Raises unless these are the bytes the question counted for this item. The same fingerprint is not enough: a
-        conversion can give other text from the same original, with another tool or none. A picture goes as itself."""
+    def counted(self, kind, digest):
+        """Raises unless what is about to go is what the question counted for this item, by the digest of all of it. The
+        same fingerprint is not enough: a conversion can give other text from the same original, with another tool or none,
+        and a PDF's pages or a video's frames can come out differently. A picture goes as itself."""
         if ledger.send_fingerprint(self.row) not in (None, self.fingerprint):
             raise ItemFailed(ITEM_CHANGED)
-        if kind != 'image' and ledger.send_content_digest(self.row) != digest_of(data):
+        if kind != 'image' and ledger.send_content_digest(self.row) != digest:
             raise ItemFailed(TEXT_CHANGED)
 
     def claim(self, use):
@@ -266,9 +312,13 @@ def _reason(error):
     return 'This item could not be done. Check the file and try again.'
 
 
-def _do_item(store, run, row, revoked):
+def _frames_of(candidate):
+    return candidate['output'].get('frame_seconds', DEFAULT_FRAME_SECONDS)
+
+
+def _do_item(store, run, row, revoked, cancelled=lambda: False):
     """One item. Returns what the ledger should say; an exception is a failure of this item, except
-    the two that stop the run."""
+    the ones that stop the run."""
     candidate = run['plan']['candidates'][row['candidate']]
     if not readable(row['path']):
         raise ItemFailed(NOT_READ)
@@ -276,12 +326,19 @@ def _do_item(store, run, row, revoked):
         raise ItemFailed(GONE)
     if model_leaves(ModelRef(**candidate['model'])):
         check_size(kind_for(row['path'].rsplit('/', 1)[-1]), row['path'], store.size_of(row['path']))
+    started = time.monotonic()
+    seen = store.seen(row['path'])
     identity = store.identify(row['path'])
     work = WORK[OUTPUTS[candidate['output']['kind']]]
     def still_ours():
         if revoked():
             raise _Revoked
-    job = Job(store, identity, candidate, run['plan']['review'], run['task_id'], still_ours)
+
+    def between():
+        still_ours()
+        if cancelled():
+            raise _Paused
+    job = Job(store, identity, candidate, run['plan']['review'], run['task_id'], still_ours, between, seen, started)
     sample = run['mode'] == 'sample'
     if not sample and work.already_done(job):
         return 'skipped', None
@@ -290,13 +347,17 @@ def _do_item(store, run, row, revoked):
     ref = ModelRef(**candidate['model'])
     send = RunSend(run['id'], 'live', row, _still_confirmed(store, run, row), identity.fingerprint)
     leaves = model_leaves(ref)
+    if hasattr(work, 'embed'):
+        return _embedded(work, job, ref, run, send, sample, still_ours)
+    parts = []
 
     def content():
-        data = item_content(store, identity, keep=not sample)
-        if leaves:      # before anything is built from it, and before its place in the confirmation is taken
-            send.counted(identity.kind, data)
-        return data
-    request = ModelRequest(candidate['instruction'], candidate['output']['kind'], identity.kind, suffix, content)
+        if not parts:
+            parts.append(item_parts(store, identity, keep=not sample, frame_seconds=_frames_of(candidate), pictures='image' in model_info(ref).reads))
+            if leaves:      # before anything is built from it, and before its place in the confirmation is taken
+                send.counted(identity.kind, parts[0].digest)
+        return parts[0]
+    request = ModelRequest(candidate['instruction'], candidate['output']['kind'], identity.kind, suffix, lambda: content().words, pictures=lambda: content().pictures)
     outcome = call_model(ref, request, vault_id=run['plan']['vault_id'], send=send)
     still_ours()
     work.accept(outcome)
@@ -306,6 +367,25 @@ def _do_item(store, run, row, revoked):
                         'model': outcome.info.name, 'provider': outcome.info.provider}
     work.deliver(job, outcome)
     return 'done', None
+
+
+def _embedded(work, job, ref, run, send, sample, still_ours):
+    """An item of work that calls its model many times, each call checked like any other."""
+    suffix = os.path.splitext(job.identity.path)[1].lower()
+
+    def ask(read):
+        request = ModelRequest(job.candidate['instruction'], job.candidate['output']['kind'], job.identity.kind, suffix, read)
+        outcome = call_model(ref, request, vault_id=run['plan']['vault_id'], send=send)
+        still_ours()
+        work.accept(outcome)
+        return outcome
+    made = work.embed(job, ask, sample)
+    if made['seconds'] is not None:
+        ledger.measure(ref.key, job.identity.kind, made['seconds'])
+    if not sample:
+        return 'done', None
+    return 'done', {'text': f"{made['places']} places tried", 'confidence': None, 'seconds': made['seconds'] or 0,
+                    'model': model_info(ref).name, 'provider': None}
 
 
 def _planned_entries(store, run):
@@ -339,8 +419,12 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
             return
         update(state='processing', phase='task', completed=finished, queued=total)
         try:
-            state, result = _do_item(store, run, row, revoked)
+            state, result = _do_item(store, run, row, revoked, cancelled)
             ledger.finish_item(row, state, result=result)
+        except _Paused:
+            ledger.set_state(run_id, 'paused')
+            update(state='idle', phase='', completed=finished, queued=total)
+            return
         except _Revoked:
             ledger.set_state(run_id, 'paused', REVOKED)
             update(state='idle', phase='', completed=finished, queued=total)
@@ -358,6 +442,10 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
         finished += 1
     if run['mode'] != 'sample':
         indexes.replace_record_items(run['plan']['vault_id'], store)
+        for candidate in run['plan']['candidates']:
+            work = WORK[OUTPUTS[candidate['output']['kind']]]
+            if hasattr(work, 'finish'):     # what a kind of work does once a run has seen the whole scope
+                work.finish(store, run)
     ledger.set_state(run_id, 'finished')
     update(state='idle', phase='', completed=finished, queued=total)
 
@@ -381,9 +469,11 @@ def _going(store, run, row, candidate, info):
             return None
         if row['kind'] == 'image':
             return identity, None
-        data = item_content(store, identity, keep=run['mode'] != 'sample')
-        item_words(data)
-        return identity, digest_of(data)
+        parts = item_parts(store, identity, keep=run['mode'] != 'sample', frame_seconds=_frames_of(candidate), pictures='image' in info.reads)
+        item_words(parts.words)
+        for picture in parts.pictures:
+            check_picture(len(picture.data))
+        return identity, parts.digest
     except Exception as error:  # noqa: BLE001 - one item must never stop the question
         raise ItemFailed(_reason(error)) from None
 
@@ -685,7 +775,10 @@ class TaskRuns:
         if candidates is None:
             return [_current(task)]
         if isinstance(candidates, list) and 1 <= len(candidates) <= MAX_CANDIDATES:
-            return [clean_candidate(entry) | {'output': task['output'], 'label': task['label']} for entry in candidates]
+            columns = [clean_candidate(entry) | {'output': task['output'], 'label': task['label']} for entry in candidates]
+            if any(makes_vectors(entry['model']) != (entry['output']['kind'] == 'embedding') for entry in columns):
+                raise TaskError('Search needs MultiWell\'s own search model, and that model does nothing else.')
+            return columns
         raise TaskError('Try one to four candidates.')
 
     def _run_of(self, run_id):
@@ -738,6 +831,47 @@ class TaskRuns:
 
     def coverage(self):
         return coverage(self.store)
+
+    # -- making the vault searchable: the runner's own task, and what a person sees before starting it
+    def _watch(self):
+        """For a walk of the folders outside the control lock: it ends when access to them changes."""
+        if self.place.epoch < _fences.get(self.place.vault_id, 0) or self.place.vault_id not in indexes.opened():
+            raise TaskError("This vault's folders changed. Try again.")
+
+    def searchPlan(self):
+        """Download, time and place for the whole vault, or why it cannot start."""
+        return search_plan(self.store, busy=self.manager.busy(), watch=self._watch)
+
+    def searchCoverage(self):
+        return search_coverage(self.store, self._watch)
+
+    def makeSearchable(self):
+        """The whole vault, in one action. The plan is the run's rows in the ledger, so it survives
+        anything, and Run carries on from where it got to. Nothing here lists a folder."""
+        reason = search_blocked(self.manager.busy())
+        if reason:
+            raise TaskError(reason)
+        ours = search_task()
+        task = next((entry for entry in self.tasks.list() if entry['output']['kind'] == 'embedding' and entry['scope'] == ours['scope']), None)
+        return self.run((task or self.tasks.create(ours))['id'])
+
+    def askRebuild(self):
+        """Main's first step on Rebuild: what would be lost, for its native question, and a one-use nonce that goes no
+        further than main. The yes holds for this vault and this index, as it stands now, and nothing else."""
+        self._free()
+        nonce = secrets.token_hex(32)
+        ask_rebuild(self.place.vault_id, self._digest(nonce))
+        covered = search_coverage(self.store, self._watch)
+        items, vectors = held_places()
+        return {'nonce': nonce, 'needed': not places_status()['compatible'], 'items': items, 'vectors': vectors, 'time': time_range({kind: line['items'] for kind, line in covered['kinds'].items()}, ledger.measures('multiwell/embedding')), 'cost': REBUILD_COST}
+
+    def rebuildIndex(self, nonce=None):
+        """The person's yes, carried by main: this vault's search vectors go, nothing else does, and the next run makes
+        them again. Never beside a worker. The window has no way to this: it reaches main's question instead."""
+        self._free()
+        if not isinstance(nonce, str) or not rebuild_places(self.place.vault_id, self._digest(nonce)):
+            raise TaskError(REBUILD_CHANGED)
+        return search_coverage(self.store)
 
     def models(self, kind=None):
         """What can read this kind of file, for this vault."""
@@ -816,7 +950,10 @@ VERBS = {'list': (), 'get': ('taskId',), 'create': ('spec',), 'edit': ('taskId',
          'sample': ('taskId', 'candidates'), 'status': ('runId',), 'pause': ('runId',), 'stop': ('runId',),
          'failures': ('runId', 'offset'), 'sampleResults': ('runId',), 'coverage': (), 'reask': ('taskId', 'path'),
          'timeRange': ('taskId', 'scope', 'model'), 'tick': ('idleSeconds',), 'models': ('kind',),
-         'askRun': ('taskId',), 'askSample': ('taskId', 'candidates'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',)}
+         'askRun': ('taskId',), 'askSample': ('taskId', 'candidates'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',),
+         'searchPlan': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',)}
+# These walk the vault's folders and write nothing, so they do not hold the control lock (browse_api).
+READ_ONLY_VERBS = frozenset({'searchPlan', 'searchCoverage'})
 
 
 def handle(manager, place, verb, args):

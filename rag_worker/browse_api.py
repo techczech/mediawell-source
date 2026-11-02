@@ -10,6 +10,8 @@ Without a well-formed capability every grant is refused; all other routes keep w
 as long as this engine and both folders' grants; they are not remembered.
 Previews are cached in this engine's memory only; engine start touches no cache files.
 """
+import base64
+from contextlib import nullcontext
 import hmac
 import os
 import re
@@ -20,7 +22,7 @@ from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, model_validator
 
 from .browse_workspaces import WorkspaceOperations, RememberRequest, ViewRequest
 from .storage import DATA
@@ -28,7 +30,7 @@ from .browse_associations import TextAssociations
 from .browse_locations import BrowseError, LocationRegistry, PAGE_DEFAULT, PAGE_MAX
 from .browse_sources import BrowseSources, READ_MAX_BYTES
 from .document_derived import Conversions
-from .vault_index import indexes
+from .vault_index import VaultNotOpen, indexes
 
 CONTROL_HEADER = 'x-mediawell-browse-control'
 _capability = os.environ.pop('SESSION_SEARCH_BROWSE_CONTROL', '')
@@ -190,9 +192,82 @@ async def task(request: Request):
     if any(folder.id is None for folder in body.folders):
         raise HTTPException(422, 'Invalid request. Check the selected values and retry.')
     from .desktop_api import manager, safe_control
-    from .task_runner import Place, handle
+    from .task_runner import READ_ONLY_VERBS, Place, handle
     place = Place(body.vaultId, body.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in body.folders), body.epoch)
+    if body.verb in READ_ONLY_VERBS:
+        return await run_in_threadpool(_unlocked, lambda: handle(manager, place, body.verb, body.args))
     return await run_in_threadpool(safe_control, lambda: handle(manager, place, body.verb, body.args))
+
+
+class FindVault(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    vaultId: StrictStr = Field(pattern=ID)
+    epoch: int = Field(ge=0)
+    record: TaskFolder
+    folders: list[TaskFolder] = Field(min_length=1, max_length=64)
+
+
+class FindRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    query: StrictStr | None = Field(default=None, min_length=1, max_length=2000)
+    picture: StrictStr | None = Field(default=None, min_length=1, max_length=6_000_000)      # base64 JPEG or PNG
+    vaults: list[FindVault] = Field(min_length=1, max_length=256)
+    kinds: list[Literal['text', 'pdf', 'document', 'image', 'audio', 'video']] | None = Field(default=None, min_length=1, max_length=6)
+    limit: int = Field(default=8, ge=1, le=50)
+
+    @model_validator(mode='after')
+    def one_query(self):
+        if bool((self.query or '').strip()) == bool(self.picture):
+            raise ValueError('one query')
+        return self
+
+
+# One query across vaults. It comes through main because only main knows what is reachable now: there is
+# no route to places that does not carry that, and it holds no lock, since a query can wait on a model.
+@control.post('/find')
+async def find(request: Request):
+    _authorised(request)
+    body = await _body(request, FindRequest, MAX_TASK_BYTES)
+    if any(folder.id is None for vault in body.vaults for folder in vault.folders):
+        raise HTTPException(422, 'Invalid request. Check the selected values and retry.')
+    picture = None
+    if body.picture:
+        try:
+            picture = base64.b64decode(body.picture, validate=True)
+            from .embeddings import prepared_inputs
+            prepared_inputs([{'image': picture}])
+        except Exception:
+            raise HTTPException(422, 'This picture could not be read.') from None
+    from .api import _inference_slots
+    from .desktop_config import inference_activity
+    from .storage import DESKTOP
+    from .task_runner import Place, find_places
+    places = [Place(vault.vaultId, vault.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in vault.folders), vault.epoch) for vault in body.vaults]
+
+    def search():
+        if not _inference_slots.acquire(blocking=False):
+            raise HTTPException(429, 'Local inference is busy. Try again shortly.')
+        try:
+            with inference_activity() if DESKTOP else nullcontext():
+                return find_places(places, (body.query or '').strip() or None, picture, kinds=body.kinds, limit=body.limit)
+        except VaultNotOpen as error:
+            raise HTTPException(409, str(error)) from None
+        finally:
+            _inference_slots.release()
+    return await run_in_threadpool(_unlocked, search)
+
+
+def _unlocked(operation):
+    """`safe_control`'s answers, without its lock: for reading a large vault, which leaves nothing running."""
+    from .desktop_config import DesktopError
+    try:
+        return operation()
+    except HTTPException:
+        raise
+    except DesktopError as error:
+        raise HTTPException(409, str(error)) from None
+    except Exception:
+        raise HTTPException(503, 'Archive operation could not complete. Check free space and restart the app, then retry.') from None
 
 
 class ModelOffersRequest(BaseModel):

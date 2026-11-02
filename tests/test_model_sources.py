@@ -25,7 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_task_runner import Base, ONE, ROOT, VAULT, write  # noqa: E402
 from rag_worker.task_runner import vault_store  # noqa: E402
 from rag_worker.vault_record import RecordStore  # noqa: E402
-from rag_worker import task_models, task_runner as runner, task_sources  # noqa: E402
+from rag_worker import task_input, task_models, task_runner as runner, task_sources  # noqa: E402
 from rag_worker.task_models import THIS_MAC, UNKNOWN, ModelInfo, ModelRef, ModelRefused, ModelRequest, NeedsConfirmation, call_model, check_model_use, ModelUse  # noqa: E402
 from rag_worker.task_store import TaskError  # noqa: E402
 
@@ -313,13 +313,13 @@ class ConfirmationTests(Sources):
         def stop_after_two():
             looked.append(1)
             return len(looked) > 2
-        with vault_store(self.place()) as store, mock.patch('rag_worker.task_runner.item_content', side_effect=lambda *a, **k: b'x') as read:
+        with vault_store(self.place()) as store, mock.patch('rag_worker.task_runner.item_parts', side_effect=lambda *a, **k: task_input.ItemParts(b'x')) as read:
             runner.prepare_send(store, run, stop_after_two, lambda **_: None)
         self.assertEqual(read.call_count, 2)
         self.assertEqual(self.verb('status', runId=run)['state'], 'paused')
         answer = self.verb('askRun', taskId=task['id'])
         self.assertTrue(answer['preparing'])
-        with vault_store(self.place()) as store, mock.patch('rag_worker.task_runner.item_content', side_effect=AssertionError('read past the deadline')):
+        with vault_store(self.place()) as store, mock.patch('rag_worker.task_runner.item_parts', side_effect=AssertionError('read past the deadline')):
             runner.prepare_send(store, answer['runId'], lambda: False, lambda **_: None, seconds=-1)
         status = self.verb('status', runId=answer['runId'])
         self.assertEqual((status['state'], status['reason']), ('paused', runner.PREPARE_LATE))
@@ -329,7 +329,7 @@ class ConfirmationTests(Sources):
         def stop_on_the_last_look():
             looked.append(1)
             return len(looked) > 5
-        with vault_store(self.place()) as store, mock.patch('rag_worker.task_runner.item_content', side_effect=lambda *a, **k: b'x'):
+        with vault_store(self.place()) as store, mock.patch('rag_worker.task_runner.item_parts', side_effect=lambda *a, **k: task_input.ItemParts(b'x')):
             runner.prepare_send(store, answer['runId'], stop_on_the_last_look, lambda **_: None)
         self.assertEqual(self.verb('status', runId=answer['runId'])['state'], 'paused', 'late work asks nothing')
         self.assertEqual(self.provider.connections, 0)
@@ -425,9 +425,9 @@ class ConfirmationTests(Sources):
         write(self.one, 'b.txt')
         self.open_vault()
         self.confirm(self.asked(self.task()))
-        real = runner.item_content
+        real = task_input.item_content
         changed = lambda store, identity, keep=False: b'other words' if identity.path.endswith('a.txt') else real(store, identity, keep=keep)
-        with mock.patch('rag_worker.task_runner.item_content', changed):
+        with mock.patch('rag_worker.task_input.item_content', changed):
             status = self.work()
         self.assertEqual((status['state'], len(self.sends())), ('finished', 1))
         self.assertNotIn(b'other words', b''.join(str(row).encode() for row in self.provider.requests))
@@ -520,6 +520,58 @@ class ConfirmationTests(Sources):
         self.assertEqual(len(self.model.seen), 5)
         self.assertEqual(self.records(), [])
         self.assertTrue(self.prepared(self.verb('askSample', taskId=task['id']))['asks'], 'every try asks')
+
+
+class PagesAndFramesTests(Sources):
+    """A PDF's pages and a video's frames go the same way as any item: counted, proved, and spent once."""
+
+    def test_a_pdf_with_a_scanned_page_is_counted_as_one_item_and_goes_as_words_and_a_picture(self):
+        from test_vault_search import pdf_with_scan
+        write(self.one, 'mixed.pdf', pdf_with_scan())
+        self.open_vault()
+        asked = self.asked(self.task())
+        self.assertEqual((asked['items'], asked['sends'][0]['kinds']), (1, ['pdf']))
+        self.confirm(asked)
+        status = self.work()
+        self.assertEqual((status['state'], status['sent'], len(self.sends())), ('finished', 1, 1))
+        parts = json.loads(self.sends()[0]['body'])['messages'][0]['content']
+        self.assertIn('[Page 2: a scanned page, given as picture 1.]', parts[0]['text'])
+        self.assertTrue(parts[1]['image_url']['url'].startswith('data:image/jpeg;base64,'))
+        self.assertNotIn(b'%PDF', base64.b64decode(parts[1]['image_url']['url'].split(',', 1)[1]))
+
+    def test_pages_that_come_out_differently_from_what_was_counted_are_not_sent(self):
+        from test_vault_search import pdf_with_scan
+        write(self.one, 'mixed.pdf', pdf_with_scan())
+        self.open_vault()
+        self.confirm(self.asked(self.task()))
+        real = task_input._pdf_parts
+
+        def other(store, identity, pictures):
+            made = real(store, identity, pictures)
+            return task_input.ItemParts(made.words, (task_models.Picture(b'another picture'),))
+        with mock.patch('rag_worker.task_input._pdf_parts', other):
+            status = self.work()
+        self.assertEqual((status['failed'], status['sent'], len(self.sends())), (1, 0, 0))
+        self.assertEqual(self.verb('failures', runId=status['runId'])['failures'][0]['reason'], runner.TEXT_CHANGED)
+
+    def test_a_damaged_pdf_is_left_out_of_the_question_with_its_reason(self):
+        from test_vault_search import text_pdf
+        write(self.one, 'bad.pdf', b'%PDF-1.4\n' + os.urandom(600))
+        write(self.one, 'good.pdf', text_pdf('a page of perfectly good words'))
+        self.open_vault()
+        asked = self.asked(self.task())
+        self.assertEqual(asked['items'], 1)
+        self.assertEqual(asked['leftOut'], [{'reason': task_input.UNREADABLE, 'items': 1}])
+
+    def test_every_service_shape_takes_several_pictures(self):
+        pictures = [('image/jpeg', 'b25l'), ('image/jpeg', 'dHdv')]
+        self.assertEqual(len(task_sources._chat('m', 'w', pictures)['messages'][0]['content']), 3)
+        self.assertEqual([part['type'] for part in task_sources._anthropic('m', 'w', pictures)['messages'][0]['content']], ['image', 'image', 'text'])
+        self.assertEqual(len(task_sources._google('m', 'w', pictures)['contents'][0]['parts']), 3)
+
+    def test_a_text_model_in_lm_studio_reads_pdfs_and_not_video(self):
+        self.assertIn('pdf', task_models.READS_ALONE)
+        self.assertNotIn('video', task_models.READS_ALONE)
 
 
 class KeyTests(Sources):
@@ -969,13 +1021,13 @@ with TestClient(app, base_url='http://127.0.0.1:8765') as client:
 RELEASE_PLANT = WORKER_PLANT + '''
 import time
 from rag_worker import task_runner
-real = task_runner.item_content
-def slowly(store, identity, keep=False):
+real = task_runner.item_parts
+def slowly(store, identity, **kwargs):
     with open(os.path.join(os.environ['TEST_BASE'], 'read.txt'), 'a') as stream:
         stream.write('x')
     time.sleep(.05)
-    return real(store, identity, keep=keep)
-task_runner.item_content = slowly
+    return real(store, identity, **kwargs)
+task_runner.item_parts = slowly
 '''
 
 

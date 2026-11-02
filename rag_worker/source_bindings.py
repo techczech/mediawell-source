@@ -43,6 +43,27 @@ def open_bound(binding):
         root.close()
 
 
+def bound_location(binding):
+    """Where a binding points, as a path: for telling which folder a source is in, never for opening it."""
+    value = binding[1]
+    return '/'.join([value['root'].rstrip('/'), *value['names']])
+
+
+def still_bound(binding):
+    """Whether a bound source is still the revision it was bound at, without reading all of it."""
+    _digest, value = binding
+    root = None
+    try:
+        root = RootBinding(value['root'], bytes.fromhex(value['key']), value['device'], value['inode'])
+        with root.open_item(tuple(value['names']), value['revision'], tuple(tuple(x) for x in value['ancestors'])):
+            return True
+    except (SourceRefused, OSError):
+        return False
+    finally:
+        if root is not None:
+            root.close()
+
+
 def refuse_path_processing(recording):
     """An unqualified path-only decoder must fail closed for checked registrations."""
     binding = binding_for(recording['id']) if 'id' in recording.keys() else binding_for(path=recording['path'])

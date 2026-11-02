@@ -177,6 +177,68 @@ test('the question is main\'s, in the engine\'s own numbers, and only Run in it 
   assert.equal(JSON.stringify(options).includes(ASKED.nonce), false);
 });
 
+test('a rebuild is main\'s question: the window cannot answer it, and No changes nothing', async () => {
+  const { createTaskAuthority, rebuildQuestion } = await tasks();
+  const asked = { nonce: 'f'.repeat(64), needed: false, items: 3, vectors: 40, time: { measured: false }, cost: 'Search vectors are not kept in the record.' };
+  for (const [response, sent] of [[0, ['askRebuild']], [1, ['askRebuild', 'rebuildIndex']]]) {
+    const calls = [];
+    const runtime = { state: { status: 'ready' }, async browseControl(_operation, body) { calls.push(body); return Response.json(body.verb === 'askRebuild' ? asked : { total: {} }); } };
+    let shown;
+    const dialog = { showMessageBox: async (_window, options) => { shown = options; return { response }; } };
+    await createTaskAuthority({ runtime, vaults: { workPlace: async () => PLACE, vaultName: async () => 'Radio', opened: () => [] }, dialog }).rebuildIndex(VAULT);
+    assert.deepEqual(calls.map(call => call.verb), sent);
+    assert.equal(JSON.stringify(shown).includes(asked.nonce), false);
+    assert.deepEqual([shown.buttons, shown.defaultId, shown.cancelId], [['Keep the index', 'Rebuild'], 0, 0]);
+    if (response) assert.equal(calls[1].args.nonce, asked.nonce);
+  }
+  const words = rebuildQuestion({ ...asked, vaultName: 'Radio' });
+  assert.ok(words.message.includes('Radio') && words.detail.includes('healthy') && words.detail.includes('40 search vectors for 3 items'));
+  assert.ok(rebuildQuestion({ ...asked, vaultName: 'R', needed: true }).detail.includes('different model'));
+  await assert.rejects(createTaskAuthority({ runtime: {}, vaults: {} }).rebuildIndex(VAULT), /not changed/);
+  const preload = await fs.readFile(path.join(__dirname, '../archive-preload.cjs'), 'utf8');
+  assert.equal(preload.includes('askRebuild'), false, 'the window has no way to the nonce');
+});
+
+test('nothing is scheduled in a vault with a rebuild question open, and a tick under way goes first', async () => {
+  const { createTaskAuthority } = await tasks();
+  const calls = [];
+  let finishTick, authority;
+  const runtime = { state: { status: 'ready' }, async browseControl(_operation, body) {
+    calls.push(body.verb);
+    if (calls.length === 1) await new Promise(resolve => { finishTick = resolve; });
+    return Response.json(body.verb === 'askRebuild' ? { nonce: 'n', items: 0, vectors: 0, cost: '' } : { started: null });
+  } };
+  const dialog = { showMessageBox: async () => { await authority.tick(); assert.deepEqual(calls, ['tick', 'askRebuild'], 'no tick while the question is open'); return { response: 0 }; } };
+  authority = createTaskAuthority({ runtime, vaults: { workPlace: async () => PLACE, vaultName: async () => 'Radio', opened: () => [VAULT] }, dialog });
+  const under = authority.tick();
+  await new Promise(resolve => setTimeout(resolve, 5));
+  const rebuilding = authority.rebuildIndex(VAULT);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  assert.deepEqual(calls, ['tick'], 'the question waits for the tick');
+  finishTick();
+  await Promise.all([under, rebuilding]);
+  await authority.tick();
+  assert.deepEqual(calls, ['tick', 'askRebuild', 'tick']);
+});
+
+test('a search names what main can reach, and a vault released while it ran gives nothing', async () => {
+  const { createTaskAuthority } = await tasks();
+  const OTHER = 'b'.repeat(32);
+  let body, released = false;
+  const runtime = { state: { status: 'ready' }, async browseControl(operation, sent) {
+    assert.equal(operation, 'find');
+    body = sent;
+    released = true;
+    return Response.json({ hits: [{ vault_id: VAULT, text: 'gone' }, { vault_id: OTHER, text: 'kept' }], vaults: [{ vault_id: VAULT, searched: true }, { vault_id: OTHER, searched: true }] });
+  } };
+  const vaults = { workPlace: async id => (id === 'c'.repeat(32) ? null : { ...PLACE, epoch: 4 }), stillHeld: (id, epoch) => epoch === 4 && !(released && id === VAULT), opened: () => [] };
+  const found = await createTaskAuthority({ runtime, vaults }).find([VAULT, OTHER, 'c'.repeat(32)], { query: 'x', path: '/etc' });
+  assert.deepEqual(found.hits.map(hit => hit.text), ['kept']);
+  assert.deepEqual(found.vaults.map(line => line.searched), [false, true, false]);
+  assert.deepEqual(body.vaults.map(vault => vault.vaultId), [VAULT, OTHER]);
+  assert.equal(body.path, undefined, 'only a search\'s own fields go on');
+});
+
 test('while a worker prepares the window has its answer, and the question comes up when it knows', async () => {
   const { createTaskAuthority } = await tasks();
   const calls = [];
@@ -260,4 +322,6 @@ test('the words in the question agree when one item, several kinds or two compan
   const both = sendQuestion({ taskName: 'T', items: 10, leftOut: [], sends: [{ company: 'OpenAI', model: 'a', items: 5, kinds: ['text'] }, { company: 'Anthropic', model: 'b', items: 5, kinds: ['text'] }] });
   assert.equal(both.message, 'Send 10 text files to OpenAI and Anthropic?');
   assert.ok(both.detail.includes('OpenAI, a: 5 text files') && both.detail.includes('Anthropic, b: 5 text files'));
+  const made = sendQuestion({ taskName: 'T', items: 2, leftOut: [], sends: [{ company: 'Google', model: 'm', items: 2, kinds: ['pdf', 'video'] }] }).detail;
+  assert.ok(made.includes('PDFs as their text and pictures of scanned pages and video as frames sampled from it') && !made.includes('the whole files'), 'a PDF or a video does not leave as its file');
 });

@@ -122,15 +122,21 @@ def local_encode(inputs, query=False, batch_size=8):
         return normalise(values)
 
 
+def encode_here(inputs, query=False, batch_size=8):
+    """On this Mac, whatever Settings say: what a vault's task or search embeds goes nowhere else."""
+    import numpy as np
+    vectors = np.asarray(local_encode(inputs, query, batch_size), dtype=np.float32)
+    if vectors.shape != (len(inputs), 768) or not np.isfinite(vectors).all():
+        raise DesktopError('Local model returned incompatible embedding dimensions. Reinstall the pinned model and retry.')
+    from .embeddings import normalise
+    return normalise(vectors)
+
+
 def encode(inputs, query=False, batch_size=8):
     import numpy as np
     value = destination("embedding")
     if value["provider"] == "local":
-        vectors = np.asarray(local_encode(inputs, query, batch_size), dtype=np.float32)
-        if vectors.shape != (len(inputs), 768) or not np.isfinite(vectors).all():
-            raise DesktopError('Local model returned incompatible embedding dimensions. Reinstall the pinned model and retry.')
-        from .embeddings import normalise
-        return normalise(vectors)
+        return encode_here(inputs, query, batch_size)
     results = []
     with remote_client(value) as client:
         expected = compatible(client, ["embedding"])

@@ -52,7 +52,7 @@ import threading
 
 from .browse_documents import CONVERT_FORMATS, DERIVE_FORMATS, HEAD_BYTES, document_format
 from .browse_locations import BrowseError, REFUSALS, refusal
-from .document_tools import INPUT_MAX, MAX_SHEETS, TEXT_MAX, check_source, digest_file, find_tools, libreoffice_turn, make, missing_for, tool_versions, workspace
+from .document_tools import INPUT_MAX, MAX_SHEETS, PDF_MAX, TEXT_MAX, check_source, digest_file, find_tools, libreoffice_turn, make, missing_for, tool_versions, workspace
 from .source_handles import SourceRefused
 from .storage import DATA
 from .vault_record import ConflictError, RecordError, RecordStore, TooLarge, _fsync
@@ -283,9 +283,10 @@ def _entries(manifest, shelf, key):
             for number, sheet in enumerate(sheets, 1)]
 
 
-def item_text(store, identity, fmt, keep=False, tools=None, lock=None, deadline=None):
+def item_text(store, identity, fmt, keep=False, tools=None, lock=None, deadline=None, record=True):
     """A job worker's text of an item, proven to be of the bytes fingerprinted. Stopping the worker stops the tool
-    (document_tools' guard). Raises MissingTool or SourceRefused."""
+    (document_tools' guard). Raises MissingTool or SourceRefused. `record` off keeps a conversion on the shelf and
+    puts nothing in the record: embedding's output is vectors, not entries."""
     name = identity.path.rsplit('/', 1)[-1]
     suffix = os.path.splitext(name)[1].lower()
     tools, versions = tool_versions(tools or find_tools())
@@ -305,7 +306,7 @@ def item_text(store, identity, fmt, keep=False, tools=None, lock=None, deadline=
                 if not (text or '').strip():
                     raise SourceRefused('document-unreadable')
                 return text
-        if keep:
+        if keep and record:
             try:
                 keep_in_record(store, identity, manifest, shelf, key)
             except (OSError, RecordError):
@@ -316,6 +317,30 @@ def item_text(store, identity, fmt, keep=False, tools=None, lock=None, deadline=
     finally:
         if shelf is not None:
             shelf.close()
+
+
+def slides_pdf(store, identity, target_fd, tools=None):
+    """The PDF a finished conversion holds for these slides, copied into an open file. False if there is none
+    on the shelf. Read as untrusted, as all of a shelf is: only ever parsed in the sandbox (pdf_pages)."""
+    tools, _versions = tool_versions(tools or find_tools())
+    key = f'{identity.fingerprint}-{tools.signature}'
+    try:
+        shelf = Shelf(store.derived_folder())
+    except FileNotFoundError:
+        return False
+    with shelf:
+        manifest = shelf.manifest(key, identity.fingerprint)
+        if manifest is None or not manifest['pdf']:
+            return False
+        offset = 0
+        while True:
+            data, size = shelf.read(key, _PDF_NAME, offset, 1024 * 1024)
+            if size > PDF_MAX:
+                raise SourceRefused('too-large')
+            if not data:
+                return offset > 0
+            os.write(target_fd, data)
+            offset += len(data)
 
 
 def _convert_item(store, identity, fmt, suffix, tools, versions, shelf, key, lock, deadline):

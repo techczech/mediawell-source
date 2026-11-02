@@ -492,9 +492,9 @@ class RunnerTests(Base):
             def call(self, ref, request):
                 return ModelResult(payload=[0.0] * 768)
         task_models.register_source('fake', Embedder())
-        with mock.patch.dict(runner.WORK, {'vectors': Vectors()}), mock.patch.dict(runner.OUTPUTS, {'embedding': 'vectors'}), \
-                mock.patch.dict('rag_worker.task_store.OUTPUTS', {'embedding': 'vectors'}):
-            task = self.task(output={'kind': 'embedding'})
+        with mock.patch.dict(runner.WORK, {'vectors': Vectors()}), mock.patch.dict(runner.OUTPUTS, {'vector': 'vectors'}), \
+                mock.patch.dict('rag_worker.task_store.OUTPUTS', {'vector': 'vectors'}):
+            task = self.task(output={'kind': 'vector'})
             self.verb('run', taskId=task['id'])
             status = self.work()
         self.assertEqual((status['done'], len(next(iter(stored.values())))), (1, 768))

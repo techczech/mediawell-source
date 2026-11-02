@@ -12,8 +12,8 @@ LM Studio counts as this Mac because of its address alone, a loopback address wr
 What it reports says what models it has and nothing about where they run.
 
 The request shapes are the providers' stable, documented ones, kept thin. Nothing here adds a kind
-of input: PDF pages and frames are ticket 33's, so these sources read what `task_input` gives as
-text and as pictures, and a kind they do not declare fails for that item alone.
+of input: these sources read what `task_input` gives as text and as pictures, a PDF's or a video's
+several pictures like one, and a kind they do not declare fails for that item alone.
 """
 import base64
 from dataclasses import dataclass
@@ -28,13 +28,12 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from .task_models import (LEAVES, THIS_MAC, ItemFailed, ModelInfo, ModelRef, ModelRefused, ModelResult, ModelUnavailable, check_picture, item_prompt,
-                          register_source, vault_access)
+from .task_models import (LEAVES, READS_ALONE, READS_PICTURES, THIS_MAC, ItemFailed, ModelInfo, ModelRef, ModelRefused, ModelResult, ModelUnavailable, check_picture,
+                          item_pictures, item_prompt, register_source, vault_access)
 
 LM_STUDIO_ORIGIN = 'http://127.0.0.1:1234'
 BASES = {'openai': 'https://api.openai.com', 'openrouter': 'https://openrouter.ai',
          'anthropic': 'https://api.anthropic.com', 'google': 'https://generativelanguage.googleapis.com'}
-READS = frozenset({'text', 'document', 'image'})
 PICTURES = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif'}
 MAX_ANSWER_BYTES = 8 * 1024 * 1024
 MAX_LISTED = 1000
@@ -119,16 +118,18 @@ def _fetch(base, method, path, headers, payload, seconds, end, trace):
         return status, None
 
 
-def _picture(request):
-    data = request.read()
-    check_picture(len(data))
-    return PICTURES[request.suffix], base64.b64encode(data).decode()
+def _pictures(request):
+    """What goes with the words, as (type, base64), each within the size one picture may be."""
+    found = []
+    for picture in item_pictures(request):
+        check_picture(len(picture.data))
+        found.append((PICTURES[picture.suffix], base64.b64encode(picture.data).decode()))
+    return found
 
 
-def _chat(model, words, picture):
+def _chat(model, words, pictures):
     parts = [{'type': 'text', 'text': words}]
-    if picture:
-        parts.append({'type': 'image_url', 'image_url': {'url': f'data:{picture[0]};base64,{picture[1]}'}})
+    parts += [{'type': 'image_url', 'image_url': {'url': f'data:{mime};base64,{data}'}} for mime, data in pictures]
     return {'model': model, 'messages': [{'role': 'user', 'content': parts}], 'stream': False}
 
 
@@ -137,10 +138,9 @@ def _chat_answer(body):
     return choice['message']['content'], choice.get('finish_reason') == 'length'
 
 
-def _anthropic(model, words, picture):
-    parts = [{'type': 'text', 'text': words}]
-    if picture:
-        parts.insert(0, {'type': 'image', 'source': {'type': 'base64', 'media_type': picture[0], 'data': picture[1]}})
+def _anthropic(model, words, pictures):
+    parts = [{'type': 'image', 'source': {'type': 'base64', 'media_type': mime, 'data': data}} for mime, data in pictures]
+    parts.append({'type': 'text', 'text': words})
     return {'model': model, 'max_tokens': MAX_ANSWER_TOKENS, 'messages': [{'role': 'user', 'content': parts}]}
 
 
@@ -149,10 +149,9 @@ def _anthropic_answer(body):
     return text, body.get('stop_reason') == 'max_tokens'
 
 
-def _google(model, words, picture):
+def _google(model, words, pictures):
     parts = [{'text': words}]
-    if picture:
-        parts.append({'inline_data': {'mime_type': picture[0], 'data': picture[1]}})
+    parts += [{'inline_data': {'mime_type': mime, 'data': data}} for mime, data in pictures]
     return {'contents': [{'role': 'user', 'parts': parts}]}
 
 
@@ -178,7 +177,7 @@ class Service:
     company: str
     send_path: Callable         # model id -> path
     headers: Callable           # key -> headers
-    ask: Callable               # (model, words, picture) -> body
+    ask: Callable               # (model, words, pictures) -> body
     answer: Callable            # body -> (text, cut off?)
     list_path: str
     ids: Callable               # body -> model ids
@@ -216,7 +215,7 @@ class ExternalSource:
     def info(self, ref):
         if not MODEL_ID.fullmatch(ref.id):
             raise ModelRefused('This model is not one MultiWell can use.')
-        return ModelInfo(ref.id, READS, LEAVES, self.service.company, frozenset(PICTURES))
+        return ModelInfo(ref.id, READS_PICTURES, LEAVES, self.service.company, frozenset(PICTURES))
 
     def ready(self, ref):
         if self.name not in vault_access(None).services:
@@ -241,7 +240,7 @@ class ExternalSource:
         if request.permit is None:
             raise ModelRefused('This item may not be sent.')
         words, wants_picture = item_prompt(request)
-        body = self.service.ask(ref.id, words, _picture(request) if wants_picture else None)
+        body = self.service.ask(ref.id, words, _pictures(request) if wants_picture else [])
         key = request.permit()      # the last step: nothing after this can fail for a local reason
         company = self.service.company
         try:
@@ -285,11 +284,11 @@ class LMStudioSource:
             origin = loopback_origin(LM_STUDIO_ORIGIN)
             status, body = _exchange(origin, 'GET', '/api/v0/models', seconds=3)
             if status == 200:
-                return {row['id']: READS if row.get('type') == 'vlm' else READS - {'image'} for row in body['data']
+                return {row['id']: READS_PICTURES if row.get('type') == 'vlm' else READS_ALONE for row in body['data']
                         if isinstance(row['id'], str) and row.get('type') != 'embeddings' and row.get('state', 'loaded') == 'loaded'}
             status, body = _exchange(origin, 'GET', '/v1/models', seconds=3)
             if status == 200:
-                return {row['id']: READS - {'image'} for row in body['data'] if isinstance(row['id'], str) and 'embed' not in row['id'].lower()}
+                return {row['id']: READS_ALONE for row in body['data'] if isinstance(row['id'], str) and 'embed' not in row['id'].lower()}
         except (ModelRefused, _NoAnswer, KeyError, TypeError, AttributeError):
             pass
         return None
@@ -302,7 +301,7 @@ class LMStudioSource:
 
     def info(self, ref):
         loopback_origin(LM_STUDIO_ORIGIN)
-        reads = (self._listed() or {}).get(ref.id, READS - {'image'})
+        reads = (self._listed() or {}).get(ref.id, READS_ALONE)
         return ModelInfo(ref.id, reads, THIS_MAC, pictures=frozenset(PICTURES))
 
     def ready(self, ref):
@@ -319,7 +318,7 @@ class LMStudioSource:
 
     def call(self, ref, request):
         words, wants_picture = item_prompt(request)
-        body = _chat(ref.id, words, _picture(request) if wants_picture else None)
+        body = _chat(ref.id, words, _pictures(request) if wants_picture else [])
         try:
             status, answer = _exchange(loopback_origin(LM_STUDIO_ORIGIN), 'POST', '/v1/chat/completions', payload=body)
         except _NoAnswer:

@@ -1163,6 +1163,21 @@ class RecordStore:
         with self._original(check_rel(rel)) as (_fd, st):
             return st.st_size
 
+    def seen(self, rel: str) -> tuple[int, float]:
+        """(size, modified time) as `originals` would list them, without reading the file."""
+        with self._original(check_rel(rel)) as (_fd, st):
+            return st.st_size, st.st_mtime
+
+    @contextmanager
+    def opened(self, rel: str):
+        """An original of a supported kind as a read-only descriptor, for a bounded tool that takes one:
+        (descriptor, stat), closed when the block ends."""
+        parts = check_rel(rel)
+        if kind_for(parts[-1]) is None:
+            raise UnsupportedKind(f'not a supported item kind: {parts[-1]}')
+        with self._original(parts) as found:
+            yield found
+
     def _original_exists(self, rel: str) -> bool:
         try:
             root_fd, inside = self._source(check_rel(rel))
