@@ -119,3 +119,6 @@
 :root[data-theme=dark] .vs-note.bad,:root[data-theme=dark] .nv-rec.bad,:root[data-theme=dark] .nv-in.bad{background:#3a2222;color:#f2b8b0}
 :root[data-theme=dark] .vs-ico.warn,:root[data-theme=dark] .vf-ico.warn{background:#4a3a1c;color:#f0c98a}
 @media (max-width:760px){.vs-cards{grid-template-columns:1fr}}
+
+/* Vault chrome shares the single content toolbar; persistent facts live below. */
+.fo-bar:has(.vf-places){gap:10px;flex-wrap:nowrap;overflow:visible}.vf-folders{position:relative;font-size:13px;flex:none}.vf-folders summary{cursor:pointer;white-space:nowrap}.vf-folderpop{position:absolute;top:28px;left:0;z-index:20;min-width:220px;max-height:320px;overflow:auto;padding:8px;background:var(--surface);border:1px solid var(--line);border-radius:6px;box-shadow:0 6px 20px #0002}.vf-folderpop button{display:block;width:100%;text-align:left;padding:7px}.aw-status .vf-record{padding:0;border:0;background:transparent;font-size:11px;max-width:390px}.aw-status .vf-record .vf-path{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.aw-status-l{min-width:0}.aw-status .vf-record~.banner{max-width:400px}.vf-places{flex:none}

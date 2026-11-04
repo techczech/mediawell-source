@@ -1,0 +1,18 @@
+import {useEffect,useState} from 'react';
+import type {DesktopModelRow,Shelf,Service} from './tasks-api';
+import {shelfBridge,gigabytes} from './tasks-api';
+import {KeyDialog} from './model-shelf';
+import type {DesktopState} from './archive-desktop-api';
+declare global {interface Window {mediawellModels:{action(action:'list'|'download'|'cancel'|'remove',id?:string):Promise<DesktopState>}}}
+export function ModelsSettingsPage() {
+  const [models,setModels]=useState<DesktopModelRow[]>([]),[shelf,setShelf]=useState<Shelf|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false),[confirm,setConfirm]=useState<string|null>(null),[adding,setAdding]=useState<Service|null>(null);
+  const load=async()=>{const [state,offers]=await Promise.all([window.mediawellModels.action('list'),shelfBridge()!.list()]);setModels(state.models as DesktopModelRow[]);setShelf(offers);};
+  useEffect(()=>{let alive=true;const read=()=>{if(alive)void load().catch(e=>{if(alive)setError(String(e));});};read();const timer=setInterval(read,3000);return()=>{alive=false;clearInterval(timer);};},[]);
+  const act=async(work:()=>Promise<unknown>)=>{if(busy)return;setBusy(true);setError('');try{await work();await load();}catch(e){setError(String(e));}finally{setBusy(false);}};
+  return <section className="mediawell-connection"><h2>Models</h2><p>Models saved on this Mac are reused. Package readiness is checked when work runs; saved model files alone do not prove a usable runtime.</p>{error&&<p role="alert">{error}</p>}
+    {models.map(model=><article className="mw-model-setting" key={model.id}><div><b>{model.name}</b><small>{gigabytes(model.size_bytes)} · {model.status === 'ready' ? 'Files saved on this Mac' : model.status}{model.packages_ready === false ? ` · ${model.package_detail || 'Processing packages still needed'}` : ''}</small></div>{confirm===model.id ? <><p>Remove the shared cached model? Other tools may need to download it again. Records stay in place.</p><button disabled={busy} onClick={()=>void act(async()=>{await window.mediawellModels.action('remove',model.id);setConfirm(null);})}>Remove model</button><button onClick={()=>setConfirm(null)}>Keep model</button></> : model.status==='ready' ? <button disabled={busy} onClick={()=>setConfirm(model.id)}>Remove…</button> : model.status==='downloading' ? <><span>{gigabytes(model.downloaded_bytes??0)} downloaded</span><button disabled={busy} onClick={()=>void act(()=>window.mediawellModels.action('cancel',model.id))}>Cancel download</button></> : <button disabled={busy} onClick={()=>void act(()=>window.mediawellModels.action('download',model.id))}>Get · {gigabytes(model.size_bytes)}</button>}</article>)}
+    <h3>LM Studio</h3><p>{shelf?.states.lmstudio==='running' ? 'Models reported by LM Studio on this Mac.' : 'Start the LM Studio server to use its models.'}</p>{shelf?.models.filter(m=>m.source==='lmstudio').map(m=><p key={m.id}><b>{m.name}</b> · {m.issue ?? 'Available locally'}</p>)}
+    <h3>External services</h3><p>Local only is on by default for each vault. Adding a key does not authorise sending items; each external run asks separately.</p>{shelf?.services.map(service=><article className="mw-model-setting" key={service.id}><b>{service.company}</b><span>{service.key?'Key saved in macOS Keychain':'No key saved'}</span>{service.key?<button disabled={busy} onClick={()=>void act(async()=>{const answer=await shelfBridge()!.removeKey(service.id);if(!answer.ok)throw Error(answer.error??'Key could not be removed.');})}>Remove key</button>:<button disabled={busy} onClick={()=>setAdding(service)}>Add key…</button>}</article>)}
+    {adding&&<KeyDialog service={adding} onClose={()=>setAdding(null)} onSaved={()=>{setAdding(null);void act(load);}}/>}
+  </section>;
+}

@@ -551,3 +551,29 @@ test('every launch specification starts Python with -B and no bytecode writes', 
     assert.equal(spec.env.PYTHONPYCACHEPREFIX, '/dev/null');
   }
 });
+
+
+test('routine startup reuses the staged engine and reports file verification without a setup flow', async t => {
+  const dir = await scratch(t, 'startup-');
+  const { resources, python } = await resourcesFixture(dir);
+  const support = path.join(dir, 'support');
+  await fs.mkdir(support, { mode: 0o700 });
+  const staged = await stagedFixture(support, python);
+  const environments = new RuntimeEnvironments({ resources, support });
+  await environments.writeRecord({ active: { kind: 'staged', id: staged.id }, previous: null, pending: null });
+  for (let launch = 0; launch < 2; launch++) {
+    const { runtime, calls } = fakeRuntime({ resources, support });
+    const states = [];
+    runtime.on('state', state => states.push(state));
+    try {
+      await runtime.initialise();
+      assert.equal(runtime.selection.id, staged.id);
+      assert.equal(calls.length, 0);
+      assert.ok(states.some(s => s.phase === 'files' && s.progress === 1));
+      assert.ok(states.every(s => !/Checking this Mac|Download/.test(s.message)));
+      await runtime.start();
+      assert.equal(runtime.state.status, 'ready');
+      assert.equal(calls.length, 1);
+    } finally { await runtime.close(); }
+  }
+});

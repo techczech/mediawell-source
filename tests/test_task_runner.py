@@ -1142,5 +1142,96 @@ class RouteTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+class ProcessTriageTests(Base):
+    def prepared(self, **changes):
+        write(self.one, 'review.txt', 'Synthetic review source')
+        task = self.verb('create', spec=spec(**changes))
+        self.verb('run', taskId=task['id'])
+        self.work()
+        path = f'{ONE}/review.txt'
+        proposal = self.verb('reviewItems', taskId=task['id'])['items'][0]['proposals'][0]
+        proposal['review_revision'] = self.store().load(path)._base
+        return task, path, proposal
+
+    def test_review_edit_accept_preserves_attribution_and_person_content(self):
+        task, path, proposal = self.prepared()
+        store = self.store()
+        record = store.load(path)
+        record.set_tags(['personal category'])
+        record.set_notes('A human note')
+        store.save(record)
+        proposal['review_revision'] = self.store().load(path)._base
+        self.verb('decideProposal', taskId=task['id'], path=path, proposalId=proposal['id'], revision=proposal['review_revision'], action='edit', text='Corrected candidate')
+        self.assertEqual(self.verb('reviewItems', taskId=task['id'])['items'][0]['proposals'][0]['edited_text'], 'Corrected candidate')
+        proposal['review_revision'] = self.store().load(path)._base
+        self.verb('decideProposal', taskId=task['id'], path=path, proposalId=proposal['id'], revision=proposal['review_revision'], action='accept')
+        record = self.store().load(path)
+        entry = record.machine_entry('description')['active']
+        self.assertEqual(entry['text'], 'Corrected candidate')
+        self.assertEqual(entry['model'], proposal['model'])
+        self.assertEqual(entry['instruction_version'], proposal['instruction_version'])
+        self.assertTrue(entry['edited_by_person'])
+        self.assertEqual(record.tags, ['personal category'])
+        self.assertEqual(record.notes, 'A human note')
+        archive = self.verb('archiveItems')
+        self.assertEqual(archive['items'][0]['description'], 'Corrected candidate')
+        self.assertEqual(self.verb('archiveItems', tag='missing')['items'], [])
+        self.assertEqual(self.verb('archiveItems', tag='personal category')['items'][0]['path'], path)
+        self.assertEqual(self.verb('reviewItems', taskId=task['id'])['items'], [])
+
+    def test_wrong_task_changed_original_and_duplicate_decision_refused(self):
+        task, path, proposal = self.prepared()
+        other = self.verb('create', spec=spec(name='Unrelated task'))
+        self.assertEqual(self.verb('reviewItems', taskId=other['id'])['items'], [])
+        with self.assertRaises(TaskError):
+            self.verb('decideProposal', taskId=other['id'], path=path, proposalId=proposal['id'], revision=proposal['review_revision'], action='accept')
+        write(self.one, 'review.txt', 'Changed synthetic source')
+        with self.assertRaises(TaskError):
+            self.verb('decideProposal', taskId=task['id'], path=path, proposalId=proposal['id'], revision=proposal['review_revision'], action='accept')
+        self.assertIsNone(self.store().load(path).machine_entry('description'))
+
+    def test_rejection_keeps_record_and_refuses_replay(self):
+        task, path, proposal = self.prepared()
+        self.verb('decideProposal', taskId=task['id'], path=path, proposalId=proposal['id'], revision=proposal['review_revision'], action='reject')
+        self.assertEqual(self.store().load(path).proposals[0]['state'], 'rejected')
+        with self.assertRaises(TaskError):
+            self.verb('decideProposal', taskId=task['id'], path=path, proposalId=proposal['id'], revision=proposal['review_revision'], action='accept')
+
+    def test_invalid_scope_and_review_values_refused(self):
+        with self.assertRaises(TaskError):
+            self.verb('create', spec=spec(scope={'type':'selection','paths':['../outside.txt']}))
+        task, path, proposal = self.prepared()
+        for text in ('', 'x' * 32001):
+            with self.assertRaises(TaskError):
+                self.verb('decideProposal', taskId=task['id'], path=path, proposalId=proposal['id'], revision=proposal['review_revision'], action='edit', text=text)
+        with self.assertRaises(TaskError):
+            self.verb('reviewItems', taskId=task['id'], offset=-1)
+
+    def test_unseen_concurrent_edit_cannot_be_accepted(self):
+        task, path, proposal = self.prepared()
+        store = self.store()
+        record = store.load(path)
+        record.edit_proposal(proposal['id'], 'A concurrent unseen edit')
+        store.save(record)
+        with self.assertRaises(TaskError):
+            self.verb('decideProposal', taskId=task['id'], path=path, proposalId=proposal['id'], revision=proposal['review_revision'], action='accept')
+        self.assertIsNone(self.store().load(path).machine_entry('description'))
+
+    def test_scope_runs_only_selected_sources_and_sample_comparison_stays_outside_record(self):
+        write(self.one, 'chosen.txt', 'chosen')
+        write(self.two, 'outside.txt', 'outside')
+        task = self.verb('create', spec=spec(scope={'type':'selection','paths':[f'{ONE}/chosen.txt']}))
+        self.verb('sample', taskId=task['id'], candidates=[{'model':FAKE,'instruction':'First'}, {'model':FAKE,'instruction':'Second'}])
+        self.work()
+        run_id = self.manager.started[-1]['run_id']
+        sample = self.verb('sampleResults', runId=run_id)
+        self.assertEqual([row['candidate'] for row in sample['items']], [0,1])
+        self.assertTrue(all(row['path']==f'{ONE}/chosen.txt' for row in sample['items']))
+        self.assertIsNone(self.store().load(f'{ONE}/chosen.txt'))
+        self.verb('run', taskId=task['id'])
+        self.work()
+        self.assertIsNotNone(self.store().load(f'{ONE}/chosen.txt'))
+        self.assertIsNone(self.store().load(f'{TWO}/outside.txt'))
+
 if __name__ == '__main__':
     unittest.main()

@@ -50,3 +50,11 @@ test('the first rendered page describes opening the included engine', () => {
   assert.match(html, /id="prepare-runtime"[^>]*hidden[^>]*disabled/);
   assert.match(html, /included basic engine/);
 });
+
+
+test('routine opening has visible progress before IPC returns and no Mac setup wording', () => {
+  const html = fs.readFileSync(path.join(__dirname, '../archive-bootstrap.html'), 'utf8');
+  assert.doesNotMatch(html, /Checking this Mac|Python and the media tools|Choose optional local processing/);
+  assert.match(html, /<progress id="progress"[^>]*aria-label="Opening library engine"/);
+  assert.doesNotMatch(html.match(/<progress[^>]*>/)[0], /hidden/);
+});

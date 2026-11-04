@@ -90,6 +90,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   });
   let context = { selected: false, available: [] };
   const sendCommand = id => {
+    if (id === 'desktop-models') { host.openSettingsWindow('models'); return; }
     if (id === 'settings') { host.openSettingsWindow(); return; }
     if (id === 'export-settings') { void host.exportSettings(); return; }
     if (id === 'import-settings') { host.startImport(); return; }
@@ -108,7 +109,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     app, appName: 'MultiWell', store, schema: (await import('../shared/mediawell-shell.mjs')).schema,
     registry, menus, slots: privateSlots(slots, () => host?.slotsChanged(), id => { const current = values(store.view()); return id === 'ollama_token' ? { url: current.ollama_url, model: current.ollama_model, digest: current.ollama_digest } : current.remote_url; }, () => inferenceChangeProblem(support)),
     openMain: () => { if (!hidden) { mainWindow.show(); mainWindow.focus(); } }, sendCommand,
-    menuContext: () => context, appInfo: { cli: 'mediawell', icon: 'layers' }, extraSections: ['connection'],
+    menuContext: () => context, appInfo: { cli: 'mediawell', icon: 'layers' }, extraSections: ['connection', 'models'],
     window: { url: settingsURL, preload: path.join(path.dirname(settingsPage), 'mediawell-settings-preload.cjs'), showOnReady: !hidden, title: 'MultiWell Settings' },
   });
   mainWindow.webContents.on('did-start-loading', () => { context = { selected: false, available: [] }; host.rebuildMenu(); });
@@ -132,7 +133,13 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   handles.push(...installBrowseIpc({ ipcMain, validateMain, authority: browse }));
   handles.push(...installVaultIpc({ ipcMain, validateMain, authority: vaults }));
   handles.push(...installTaskIpc({ ipcMain, validateMain, authority: tasks }));
-  handles.push(...installModelIpc({ ipcMain, validateMain, keys: modelKeys, shelf: async () => ({ services: await modelKeys.list(), ...await engineJson(await runtime.browseControl('model-offers', {})) }) }));
+  const validateModels = event => { if (!host.isSettingsWindowSender(event)) validateMain(event); };
+  handle('mediawell:settings-models', event => { if (!host.isSettingsWindowSender(event)) throw new Error('Open Models in Settings.'); }, async (action, id, ...args) => {
+    noArgs(args);
+    if (!['list', 'download', 'cancel', 'remove'].includes(action) || action !== 'list' && !['transcription', 'embedding', 'generation'].includes(id) || action === 'list' && id !== undefined) throw new TypeError('Invalid model action.');
+    return engineJson(await runtime.request(action === 'list' ? '/api/desktop/state' : `/api/desktop/models/${action}`, action === 'list' ? {} : { method: 'POST', body: { id } }));
+  });
+  handles.push(...installModelIpc({ ipcMain, validateMain: validateModels, keys: modelKeys, shelf: async () => ({ services: await modelKeys.list(), ...await engineJson(await runtime.browseControl('model-offers', {})) }) }));
   handle('mediawell:save-research', validateMain, (id, ...args) => {
     noArgs(args); return leased(() => saveResearch({ runtime, dialog: electron.dialog, window: mainWindow, resultId: id }));
   });
@@ -200,7 +207,9 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   // Bootstrap has no React command dispatcher. Settings must still open before
   // the managed Python runtime is installed, including on recovery screens.
   mainWindow.webContents.on('before-input-event', (event, input) => {
-    if (input.type === 'keyDown' && !mainWindow.webContents.getURL().startsWith('http') && registry.commandForChord(registry.bindingsOf(store.view().keys), nativeChord(input)) === 'settings') { event.preventDefault(); host.openSettingsWindow(); }
+    if (input.type !== 'keyDown' || mainWindow.webContents.getURL().startsWith('http')) return;
+    const chord = nativeChord(input);
+    if (chord && registry.commandForChord(registry.bindingsOf(store.view().keys), chord) === 'settings') { event.preventDefault(); host.openSettingsWindow(); }
   });
   return { store, host, broker, slots, snapshot, sendCommand, teaching, leased, runtimeSetup, vaults, contentAccess: () => ({ ...contentAccess }),
     close: async (step = () => {}) => {

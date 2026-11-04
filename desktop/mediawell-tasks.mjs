@@ -20,6 +20,8 @@ const ONE_QUESTION = 'Answer the question about the other run first.';
 const KINDS = { text: 'text files', document: 'documents', image: 'pictures', pdf: 'PDFs', audio: 'audio', video: 'video' };
 const ALL_KINDS = Object.keys(KINDS);
 const VERBS = {
+  archiveItems: ['offset', 'tag'],
+  reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
   list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId'], sample: ['taskId', 'candidates'],
   status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset'], sampleResults: ['runId'], coverage: [], reask: ['taskId', 'path'],
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchCoverage: [], makeSearchable: [],
@@ -74,7 +76,12 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
   async function call(id, verb, args) {
     const place = await vaults.workPlace(id);
     if (!place) throw new BrowseRefused(AWAY);
-    return engineJson(await runtime.browseControl('task', { vaultId: id, verb, args, ...place }));
+    const epoch = place.epoch;
+    const result = await engineJson(await runtime.browseControl('task', { vaultId: id, verb, args, ...place }));
+    // Record content must still belong to this captured grant after reply AND body decoding.
+    // Mutations retain their existing committed-result semantics.
+    if (['archiveItems', 'reviewItems'].includes(verb) && !vaults.stillHeld(id, epoch)) throw new BrowseRefused(AWAY);
+    return result;
   }
 
   // Failures here are not anyone's to read: the next tick looks again, and a run says its own state.

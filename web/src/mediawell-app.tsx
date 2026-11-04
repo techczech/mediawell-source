@@ -289,11 +289,6 @@ function earlierLinks(app: MediaWellController,from: 'start'|'folder'): EarlierL
     { id: 'get-started',label: 'Get started',run: () => app.setPanel('get-started') },
   ];
 }
-/** The Models place of the open vault. Its reads and changes live in `useModelWork`, one per vault shown. */
-function ModelsPlace(props: Omit<React.ComponentProps<typeof ModelsScreen>, 'work'>) {
-  const work=useModelWork(props.session.current!.view.vaultId);
-  return <ModelsScreen {...props} work={work} />;
-}
 type Place='files'|'models'|'shelf'|'find';
 export default function MediaWellApp() {
   const app=useMediaWell();
@@ -328,6 +323,10 @@ export default function MediaWellApp() {
   const [shelfFocus,setShelfFocus]=useState<string|null>(null);
   const [findQuery,setFindQuery]=useState('');
   const openedId=session.current?.view.vaultId;
+  // Keep task progress alive while moving among vault screens.
+  const vaultWork=useModelWork(openedId ?? '');
+  const queuedTask=vaultWork.tasks.find(task=>task.lastRun?.state==='queued');
+  const vaultProgress=<>{queuedTask && <button type="button" className="fo-textbtn" onClick={()=>setPlace('models')}>{queuedTask.name}: queued</button>}{vaultWork.searched && <span>{vaultWork.searched.total.embedded} of {vaultWork.searched.total.items} searchable by meaning</span>}{vaultWork.view?.running && <button type="button" className="fo-textbtn" onClick={()=>setPlace('models')}>{vaultWork.view.running.task.name}: {vaultWork.view.running.run.done} of {vaultWork.view.running.of}</button>}</>;
   /** Where the next vault opens: Models, right after New vault saved starter tasks. */
   const openOn=useRef<Place|null>(null);
   useEffect(() => { setPlace(openOn.current??'files'); openOn.current=null; },[openedId]);
@@ -358,7 +357,7 @@ export default function MediaWellApp() {
       catch { failed.push(starter.name); }
     }
     if(failed.length)
-      session.say(`MultiWell could not save ${failed.join(', ')}. Choose it again in Models.`);
+      session.say(`MultiWell could not save ${failed.join(', ')}. Choose it again in Process and triage.`);
   };
   const toVaults=() => { session.leave(); setCreating(false); app.setAtStart(true); };
   /** Opening a vault leaves the example first, as opening a folder did. */
@@ -446,9 +445,18 @@ export default function MediaWellApp() {
     </div>;
   if(app.view==='folder'&&app.panel!=='get-started'&&session.current&&place!=='files') {
     const here={ ...shell,findInput: app.queryInput };
-    const processing=() => { setPlace('files'); app.setup.openPanel(); };
+    const selectedProcessing=() => {const captured=[...app.browse.selection];setPlace('files');app.browse.registration.close();void app.browse.task.open(captured);};
+    const processing=() => {
+      const captured=session.current!.view.folders.flatMap(folder=>folder.location ? app.browse.state.collections[folder.location.locationId]?.items ?? [] : []).filter(item=>item.kind==='audio'||item.kind==='video');
+      setPlace('files');app.browse.registration.close();void app.browse.task.open(captured);
+    };
     return <div className="mw-app mw-view-folder">
-      {place==='models'&&<ModelsPlace
+      {place==='models'&&<ModelsScreen
+        work={vaultWork}
+        selectedCount={app.browse.selection.length}
+        onSelected={selectedProcessing}
+        status={vaultProgress}
+        onExplore={() => { setFindQuery(''); setPlace('find'); }}
         key={session.current.view.vaultId}
         session={session}
         shell={here}
@@ -465,6 +473,7 @@ export default function MediaWellApp() {
         browse={app.browse}
         shell={here}
         initial={findQuery}
+        status={vaultProgress}
         onBack={() => setPlace('files')}
         onOpenHere={showItem}
         onOpenElsewhere={(id,hit) => { pendingHit.current={ vaultId: id,hit,until: Date.now()+30000 };
@@ -483,6 +492,7 @@ export default function MediaWellApp() {
         onVaults={toVaults}
         onNew={() => setCreating(true)}
         onSwitch={id => void session.enter(id)}
+        status={vaultProgress}
         onModels={() => setPlace('models')}
         onFind={query => { setFindQuery(query); setPlace('find'); }}
         onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }}

@@ -159,7 +159,10 @@ class ArchiveRuntime extends EventEmitter {
     // The package environment the engine starts with (mediawell-runtime-environments.cjs):
     // the bundled basic engine, an activated staged environment or an earlier full one.
     // Null only for resources without a bundled basic engine (the earlier full-install path).
-    this.environments = new RuntimeEnvironments({ resources: this.resources, support: this.support });
+    this.environments = new RuntimeEnvironments({ resources: this.resources, support: this.support, onProgress: ({ checked, total }) => {
+      if (!this.closed && this.state?.status === 'checking') this.update('checking', 'files',
+        `Checking installed engine files (${checked.toLocaleString('en-GB')} of ${total.toLocaleString('en-GB')}).`, null, total ? checked / total : null);
+    } });
     this.selection = null;
     this.spec = null;
     this.recovering = false;
@@ -179,7 +182,7 @@ class ArchiveRuntime extends EventEmitter {
     // Renderer request admission; the epoch changes with each project switch.
     this.epoch = 0;
     this.gate = new EngineGate(this);
-    this.state = { status: 'checking', phase: 'checking', progress: null, message: 'Checking this Mac.', error: null, version };
+    this.state = { status: 'checking', phase: 'checking', progress: null, message: 'Opening the library engine.', error: null, version };
   }
 
   status() { return { ...this.state }; }
@@ -190,6 +193,8 @@ class ArchiveRuntime extends EventEmitter {
   }
 
   async initialise() {
+    if (this.closed) return this.status();
+    this.update('checking', 'resources', 'Checking the included engine and media tools.');
     // MLX publishes macOS 14/15/26 alternatives; uv chooses the host-compatible wheel.
     if (process.platform !== 'darwin' || process.arch !== 'arm64' || Number(os.release().split('.')[0]) < 23) {
       this.update('error', 'unsupported', 'This runtime requires Apple Silicon and macOS 14 or later.', 'Update macOS before preparing MultiWell. No packages were downloaded.');
@@ -218,7 +223,10 @@ class ArchiveRuntime extends EventEmitter {
       for (const dir of ['data', 'models', 'runtime', 'cache']) await fs.mkdir(path.join(this.support, dir), { recursive: true, mode: 0o700 });
       // The bundled basic engine, an activated staged environment or a compatible earlier
       // full environment starts without any download. Nothing is installed here.
+      if (this.closed) return this.status();
+      this.update('checking', 'files', 'Checking installed engine files. Existing packages and models are kept.');
       const { selection } = await this.environments.select({ requirements: lock, runtimeManifest });
+      if (this.closed) return this.status();
       this.selection = selection;
       this.spec = null;
       if (selection) {
@@ -233,7 +241,7 @@ class ArchiveRuntime extends EventEmitter {
         this.update('needs-install', 'setup', 'Download the verified runtime packages to prepare this Mac.');
       }
     } catch {
-      this.update('error', 'resources', 'The bundled runtime is incomplete.', 'Re-download MultiWell and try again.');
+      if (!this.closed) this.update('error', 'resources', 'The bundled runtime is incomplete.', 'Re-download MultiWell and try again.');
     }
     return this.status();
   }
@@ -322,14 +330,17 @@ class ArchiveRuntime extends EventEmitter {
   async start() {
     if (this.closed || this.state.status === 'ready') return;
     await this.stopEngine();
-    this.update('starting', 'engine', 'Starting your private archive engine.');
+    if (this.closed) return;
+    this.update('starting', 'engine', 'Opening the library engine. Waiting for its private connection.');
     const selection = this.selection;
     // Without a selection (the earlier full-install path) the engine runs in its virtualenv.
     let spec;
     try { spec = selection ? await this.environments.launchSpec(selection) : { executable: this.venvPython, prefix: ['-B'], env: {}, pathEntries: [path.join(this.environment, 'bin')] }; }
     catch { if (!this.closed) this.update('error', 'engine', 'The archive engine could not start.', 'Choose Retry. Your recordings and index are preserved.'); return; }
+    if (this.closed) return;
     this.spec = spec;
     const port = await freePort();
+    if (this.closed) return;
     this.origin = `http://127.0.0.1:${port}`;
     this.token = randomBytes(32).toString('hex');
     const browseControl = randomBytes(32).toString('hex');
@@ -355,7 +366,7 @@ class ArchiveRuntime extends EventEmitter {
       try {
         const response = await this.request('/api/desktop/state', { timeout: 2500 });
         const state = await response.json();
-        if (response.ok && state.version === this.version) {
+        if (!this.closed && this.engine === child && response.ok && state.version === this.version) {
           this.update('ready', 'ready', 'Your archive is ready.', null, 1);
           return;
         }

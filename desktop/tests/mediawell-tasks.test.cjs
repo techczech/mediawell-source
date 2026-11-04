@@ -70,3 +70,52 @@ test('the window has every verb but the tick, each checked as the main frame', a
   assert.deepEqual(seen, ['event']);
   assert.throws(() => handlers.get('mediawell:task-run')('event', 'a', 'task', 'more'), /Invalid task request/);
 });
+
+
+test('review decisions carry the shown revision and fail before engine access for an untrusted frame', async () => {
+  const {createTaskAuthority, installTaskIpc}=await tasks();
+  const {calls,runtime,vaults}=fixture();
+  const authority=createTaskAuthority({runtime,vaults});
+  await authority.decideProposal('a','task','folder/picture.jpg','proposal','accept','shown-revision');
+  assert.deepEqual(calls[0][1].args,{taskId:'task',path:'folder/picture.jpg',proposalId:'proposal',action:'accept',revision:'shown-revision'});
+  const handlers=new Map();
+  installTaskIpc({ipcMain:{handle:(name,fn)=>handlers.set(name,fn)},validateMain:()=>{throw Error('Untrusted frame');},authority});
+  assert.throws(()=>handlers.get('mediawell:task-decideProposal')({},'a','task','folder/picture.jpg','proposal','accept','shown-revision'),/Untrusted frame/);
+  assert.equal(calls.length,1);
+});
+
+for (const verb of ['archiveItems', 'reviewItems']) {
+  for (const during of ['reply', 'decode']) {
+    test(`${verb} refuses revocation during ${during}`, async () => {
+      const { createTaskAuthority } = await tasks();
+      let held = true, release;
+      const gate = new Promise(resolve => { release = resolve; });
+      const runtime = { async browseControl() {
+        if (during === 'reply') await gate;
+        return new Response(new ReadableStream({ async start(controller) {
+          if (during === 'decode') await gate;
+          controller.enqueue(new TextEncoder().encode('{"items":[{"path":"synthetic/private.txt"}]}'));
+          controller.close();
+        } }));
+      } };
+      const vaults = { workPlace: async () => ({ ...PLACE, epoch: 7 }), stillHeld: (id, epoch) => id === 'a' && epoch === 7 && held };
+      const authority = createTaskAuthority({runtime, vaults});
+      const pending = verb === 'archiveItems' ? authority[verb]('a') : authority[verb]('a', 'task');
+      await new Promise(resolve => setImmediate(resolve));
+      held = false; release();
+      await assert.rejects(pending, /vault|folder|access/i);
+    });
+  }
+}
+
+test('record reads carry typed cursor and mutations keep their existing completion semantics', async () => {
+  const { createTaskAuthority } = await tasks();
+  const {calls, runtime, vaults} = fixture();
+  vaults.stillHeld = () => true;
+  const authority = createTaskAuthority({runtime, vaults});
+  const cursor = {record: 0, proposal: 20, path: 'synthetic/a.txt', revision: 'a'.repeat(64)};
+  await authority.reviewItems('a', 'task', cursor);
+  assert.deepEqual(calls[0][1].args, {taskId:'task', offset:cursor});
+  vaults.stillHeld = () => false;
+  assert.deepEqual(await authority.decideProposal('a','task','synthetic/a.txt','p','reject','revision'), {ok:true});
+});

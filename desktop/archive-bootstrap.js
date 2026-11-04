@@ -15,7 +15,7 @@ async function refresh() {
     statusText.textContent = state.message;
     errorText.textContent = state.error || '';
     errorText.hidden = !state.error;
-    const active = ['checking', 'installing', 'starting'].includes(state.status);
+    const active = ['checking', 'installed', 'installing', 'starting'].includes(state.status);
     const missing = state.status === 'needs-install';
     prepare.disabled = !missing || busy;
     prepare.hidden = !missing;
@@ -23,7 +23,9 @@ async function refresh() {
       ? 'Prepare the missing runtime' : 'Starting the library engine';
     document.getElementById('runtime-detail').textContent = missing || state.status === 'installing'
       ? 'The included engine could not be used. Downloading the fallback runtime needs an internet connection and additional disk space.'
-      : 'The included basic engine opens your library without a package download.';
+      : state.status === 'starting'
+        ? 'The engine opens on each launch. Your library appears once its private connection is ready.'
+        : 'Checking the installed engine files. Previously prepared packages and models are reused.';
     retry.hidden = state.status !== 'error';
     retry.disabled = busy;
     progress.hidden = !active;

@@ -8,7 +8,7 @@ import { AppWindow } from './app-window';
 import type { FolderShell } from './folder-screen';
 import { desktopApi } from './archive-desktop-api';
 import { vaultRefusal } from './vault-api';
-import { CANDIDATES, OWN_MODELS, gigabytes, shelfBridge, type Ability, type DesktopModelRow, type OwnModel, type Shelf, type Service } from './tasks-api';
+import { OWN_MODELS, gigabytes, shelfBridge, type Ability, type DesktopModelRow, type OwnModel, type Shelf, type Service } from './tasks-api';
 import './folder-screen.css';
 import './vault-screens.css';
 import './models-screens.css';
@@ -81,7 +81,7 @@ function OwnRow({ info, row, focus, shelf, onProcessing }: { info: OwnModel; row
     action = <><span className="mx-pill warn">Download failed</span><button type="button" className="vs-btn sm pri" disabled={working} onClick={() => void shelf.get(info.id)}>Try again</button></>;
   } else if (ready && !runs) {
     sub = `${info.sub} The files are here but the parts that run it are missing${row?.package_detail ? `: ${row.package_detail}` : '.'}`;
-    action = <><span className="mx-pill warn">Cannot run yet</span><button type="button" className="vs-btn sm" onClick={onProcessing}>Prepare this Mac</button></>;
+    action = <><span className="mx-pill warn">Model files saved</span><button type="button" className="vs-btn sm" onClick={onProcessing}>Check processing setup</button></>;
   } else if (ready) {
     action = <><span className="mx-pill ok">Installed</span><button type="button" className="vs-btn sm danger" disabled={working} onClick={() => setConfirming(true)}>Remove</button></>;
   } else {
@@ -99,7 +99,7 @@ function Head() {
   return <div className="mx-mr hd" role="row"><div role="columnheader">Model</div>{KIND_COLUMNS.map(([key, label]) => <div className="c" role="columnheader" key={key}>{label}</div>)}<div role="columnheader">Size</div><div role="columnheader">Runs</div><div role="columnheader" /></div>;
 }
 
-function KeyDialog({ service, onClose, onSaved }: { service: Service; onClose: () => void; onSaved: () => void }) {
+export function KeyDialog({ service, onClose, onSaved }: { service: Service; onClose: () => void; onSaved: () => void }) {
   const bridge = shelfBridge();
   const [key, setKey] = useState('');
   const [problem, setProblem] = useState('');
@@ -163,20 +163,10 @@ export function ShelfScreen({ shell, focusId, onBack, onProcessing }: { shell: F
       {getting.map(({ info }) => <div className="mx-ban run" data-part="downloadnote" role="status" key={info.id}><span>Getting {info.label}. It carries on while you work, and resumes if you stop it.</span></div>)}
       <div className="mx-wrap tight">
         {[shelf.readError, shelf.error].filter(Boolean).map(text => <div className="mx-note warn" role="alert" key={text}><TriangleAlert size={16} aria-hidden="true" /><span>{text}</span></div>)}
-        <div className="mx-legend" data-part="legend">
-          <span><span className="mx-ok" /> can do it now</span><span><span className="mx-pl" /> can do it once MultiWell can open that kind of file</span><span><span className="mx-no" /> cannot</span>
-          <span>The first two groups run on this Mac and send nothing. A model in External services sends what it works on to that company.</span>
-        </div>
         <div className="mx-mt" role="table" aria-label="Models">
           <Head />
           <div className="mx-grp" data-part="grpmw"><span>In MultiWell</span><span>Models MultiWell has checked. MultiWell gets and removes these.</span></div>
           {mine.map(({ info, row: found }) => <OwnRow key={info.id} info={info} row={found} focus={focusId === info.id} shelf={shelf} onProcessing={onProcessing} />)}
-          <div className="mx-grp" data-part="candidates"><span>Candidates, not in MultiWell yet.</span><span>Shown so you can see what may come.</span></div>
-          {CANDIDATES.map(candidate => <div className="mx-mr cand" role="row" key={candidate.name}>
-            <div role="cell"><b>{candidate.name}</b><span className="mx-sub">{candidate.sub}</span></div>
-            {KIND_COLUMNS.map(([key]) => <div className="c" role="cell" key={key}>{mark(candidate.kinds[key])}</div>)}
-            <div role="cell">to check</div><div role="cell">This Mac</div><div className="ac" role="cell"><span className="mx-pill cand">Candidate, not available yet</span></div>
-          </div>)}
           <div className="mx-grp" data-part="space"><span>On this Mac: {gigabytes(onMac)} in MultiWell's own models.</span><span>LM Studio keeps its own.</span></div>
           <div className="mx-grp" data-part="grplm"><span>In LM Studio on this Mac</span><span>MultiWell lists what LM Studio reports. You get and remove these in LM Studio.</span></div>
           {shelf.shelfError && <div className="mx-note warn" role="alert"><TriangleAlert size={16} aria-hidden="true" /><span>{shelf.shelfError}</span></div>}

@@ -391,3 +391,24 @@ test('the Settings window shows the redesigned sections and keeps every stored k
   // "Choose inference on this Mac" resets one section: every inference key must be in it.
   assert.deepEqual(inferenceKeys.filter(k => schema.def(k).section !== 'inference'), []);
 });
+
+// Execute the actual bootstrap input callback with the real shared chord resolver.
+test('bootstrap ignores keys without a command chord while Settings still opens', async () => {
+  const {registry}=await shell();
+  const {chordFromEvent}=await import('@app-patterns/commands');
+  const source=await fs.readFile(path.join(root,'desktop/mediawell-shell.mjs'),'utf8');
+  const start=source.indexOf("  mainWindow.webContents.on('before-input-event'");
+  const end=source.indexOf('  return { store, host, broker',start);
+  assert.ok(start>=0 && end>start);
+  let callback,opened=0,prevented=0,url='file:///bootstrap.html';
+  const mainWindow={webContents:{getURL:()=>url,on:(_name,fn)=>{callback=fn;}}};
+  const store={view:()=>({keys:{}})},host={openSettingsWindow:()=>{opened++;}};
+  const nativeChord=input=>chordFromEvent({code:input.code,metaKey:input.meta,ctrlKey:input.control,altKey:input.alt,shiftKey:input.shift});
+  new Function('mainWindow','registry','store','host','nativeChord',source.slice(start,end))(mainWindow,registry,store,host,nativeChord);
+  const event={preventDefault:()=>{prevented++;}};
+  for(const code of ['KeyA','ShiftLeft','ControlLeft','Escape'])assert.doesNotThrow(()=>callback(event,{type:'keyDown',code}));
+  assert.equal(opened,0);assert.equal(prevented,0);
+  callback(event,{type:'keyDown',code:'Comma',meta:true});assert.equal(opened,1);assert.equal(prevented,1);
+  url='http://127.0.0.1:9000';callback(event,{type:'keyDown',code:'Comma',meta:true});
+  assert.equal(opened,1);
+});

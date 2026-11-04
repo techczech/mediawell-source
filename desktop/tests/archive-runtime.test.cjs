@@ -349,3 +349,21 @@ test('real owned processes: a leader and descendant that ignore SIGTERM are kill
   assert.deepEqual(await members(), []);
 });
 const delayMs = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+
+test('closing while the launch specification is pending does not spawn an engine', async t => {
+  const { runtime, calls } = await fixture(t);
+  await runtime.initialise();
+  runtime.selection = { kind: 'bundled-base' };
+  let release, entered;
+  const pending = new Promise(resolve => { release = resolve; });
+  const waiting = new Promise(resolve => { entered = resolve; });
+  runtime.environments.launchSpec = async () => { entered(); await pending; return { executable: runtime.python, prefix: [], env: {}, pathEntries: [] }; };
+  const starting = runtime.start();
+  await waiting;
+  await runtime.close();
+  release();
+  await assert.doesNotReject(starting);
+  assert.equal(calls.length, 0);
+  assert.notEqual(runtime.state.status, 'ready');
+});

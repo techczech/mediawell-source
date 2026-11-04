@@ -3,7 +3,7 @@
 // The search is `tasks.find`: main names the vaults that are reachable now and looks again before anything is
 // returned, so a vault that is not open comes back "not searched" with its reason, never silently left out.
 // File names are matched here against the folders already listed, and need no index.
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { FileText, Film, Image as ImageIcon, Plus, Check } from 'lucide-react';
 import { AppWindow } from './app-window';
 import type { FolderShell } from './folder-screen';
@@ -15,6 +15,7 @@ import { taskBridge, type EmbedCover, type FindAnswer, type FindHit, type FindVa
 import './folder-screen.css';
 import './vault-screens.css';
 import './models-screens.css';
+import './process-triage.css';
 
 export type Filter = 'all' | 'picture' | 'recording' | 'document';
 const FILTERS: [Filter, string, Kind[] | undefined][] = [['all', 'All', undefined], ['picture', 'Pictures', ['image']], ['recording', 'Recordings', ['audio', 'video']], ['document', 'Documents', ['document', 'pdf', 'text']]];
@@ -43,7 +44,23 @@ function Marked({ text, terms }: { text: string; terms: string[] }) {
 
 const KindIcon = ({ kind }: { kind: string }) => kind === 'image' ? <ImageIcon size={16} aria-hidden="true" /> : kind === 'audio' || kind === 'video' ? <Film size={16} aria-hidden="true" /> : <FileText size={16} aria-hidden="true" />;
 
-export function FindScreen({ session, browse, shell, initial, onBack, onOpenHere, onOpenElsewhere, onMakeSearchable }: {
+function ArchiveOrganisation({vault,browse,view,onOpen}: {vault:string; browse:BrowseController; view:VaultView; onOpen:(item:CollectionItem,hit:FindHit|null)=>void}) {
+  const bridge=taskBridge();
+  const [page,setPage]=useState<{items:{path:string;kind:string;tags:string[];tagsLimited?:boolean;description:string}[];categories:string[];categoriesLimited?:boolean;nextOffset:number|null;unreadable:number}|null>(null);
+  const [tag,setTag]=useState(''),[offset,setOffset]=useState(0),[layout,setLayout]=useState('gallery'),[error,setError]=useState('');
+  const [previous,setPrevious]=useState<number[]>([]);
+  useEffect(()=>{let alive=true;setPage(null);setError('');if(bridge?.archiveItems) void bridge.archiveItems(vault,offset,tag || undefined).then(value=>{if(alive)setPage(value);}).catch(e=>{if(alive)setError(String(e));});return()=>{alive=false;};},[vault,tag,offset]);
+  return <section className="pt-archive" aria-label="Explore accepted records"><div className="pt-actions"><h2>Explore processed data</h2><label>Category <select value={tag} onChange={e=>{setTag(e.target.value);setOffset(0);setPrevious([]);}}><option value="">All categories</option>{[...new Set([...(tag?[tag]:[]),...(page?.categories ?? [])])].map(t=><option key={t}>{t}</option>)}</select></label><label>View <select value={layout} onChange={e=>setLayout(e.target.value)}><option value="gallery">Gallery</option><option value="list">Archive list</option></select></label></div>
+    <p>Accepted descriptions and category tags from this vault's records. Open an item to see its original. Playlists and saved custom galleries are not available yet.</p>
+    {!bridge?.archiveItems && <p>Archive records cannot be read by this version of the engine.</p>}{error && <p role="alert">{error}</p>}{page?.unreadable ? <p role="alert">{page.unreadable} unreadable records were left out.</p>:null}
+    {page && <p>Categories shown come from this page of records.{page.categoriesLimited ? ' Some category names are omitted from this page.' : ''}</p>}
+    {page && !page.items.length && <p>{page.nextOffset != null ? 'No matching accepted records in this batch. Continue to the next records.' : 'No matching accepted records in this batch.'}</p>}
+    <div className={layout==='gallery'?'pt-archive-grid':'pt-archive-list'}>{page?.items.map(row=>{const item=locate(browse,view as never,row.path);return <article key={row.path}>{item?.previewUrl && <img src={item.previewUrl} alt=""/>}<b>{item?.name ?? row.path}</b><small>{row.kind} · {row.tags.join(', ') || (row.tagsLimited ? 'Categories omitted' : 'No categories')}{row.tagsLimited ? ' · additional categories omitted' : ''}</small><p>{row.description || 'No accepted description.'}</p>{item ? <button className="vs-btn" onClick={()=>onOpen(item,null)}>Open original</button> : <span>Original not listed or unavailable</span>}</article>;})}</div>
+    <div className="pt-actions">{previous.length>0 && <button onClick={()=>{setOffset(previous[previous.length-1]);setPrevious(previous.slice(0,-1));}}>Previous records</button>}{page?.nextOffset != null && <button onClick={()=>{setPrevious([...previous,offset]);setOffset(page.nextOffset!);}}>Next records</button>}</div>
+  </section>;
+}
+
+export function FindScreen({ session, browse, shell, initial, onBack, onOpenHere, onOpenElsewhere, onMakeSearchable, status }: {
   session: VaultSession; browse: BrowseController; shell: FolderShell; initial: string;
   onBack: () => void;
   /** Opens a result of the open vault: the folder screen shows it, a moment or page given. */
@@ -51,10 +68,12 @@ export function FindScreen({ session, browse, shell, initial, onBack, onOpenHere
   /** Opens a result of another vault: that vault is opened first. */
   onOpenElsewhere: (vaultId: string, hit: FindHit) => void;
   onMakeSearchable: () => void;
+  status?: ReactNode;
 }) {
   const current = session.current!.view;
   const bridge = taskBridge();
   const all = useMemo(() => (session.vaults ?? []).some(vault => vault.vaultId === current.vaultId) ? session.vaults! : [current as VaultView, ...(session.vaults ?? [])], [session.vaults, current]);
+  const [searchMode,setSearchMode] = useState<'meaning'|'names'>('meaning');
   const [query, setQuery] = useState(initial);
   const [asked, setAsked] = useState('');
   const [scope, setScope] = useState<string[]>([current.vaultId]);
@@ -72,7 +91,9 @@ export function FindScreen({ session, browse, shell, initial, onBack, onOpenHere
 
   const search = async (text: string, vaults: string[], which: Filter) => {
     const words = text.trim();
-    if (!bridge || !words) return;
+    if (!words) return;
+    if(searchMode === 'names') {++turn.current;setBusy(false);setAsked(words);setAnswer(null);setCovers({});setError('');return;}
+    if (!bridge) return;
     const mine = ++turn.current;
     setBusy(true); setError(''); setAsked(words);
     try {
@@ -92,8 +113,8 @@ export function FindScreen({ session, browse, shell, initial, onBack, onOpenHere
   const names = useMemo(() => {
     if (!asked || !scope.includes(current.vaultId)) return [] as CollectionItem[];
     const lower = asked.toLowerCase();
-    return current.folders.flatMap(folder => { const key = (folder as { location?: { locationId: string } | null }).location?.locationId; return key ? browse.state.collections[key]?.items ?? [] : []; }).filter(item => item.name.toLowerCase().includes(lower));
-  }, [asked, scope, current, browse.state.collections]);
+    return current.folders.flatMap(folder => { const key = (folder as { location?: { locationId: string } | null }).location?.locationId; return key ? browse.state.collections[key]?.items ?? [] : []; }).filter(item => item.name.toLowerCase().includes(lower) && (!FILTERS.find(entry=>entry[0]===filter)![2] || FILTERS.find(entry=>entry[0]===filter)![2]!.includes(item.kind as Kind)));
+  }, [asked, scope, current, browse.state.collections, filter]);
 
   const lines = answer?.vaults ?? [];
   // What was searched is counted under the filter the search ran with: a kind the filter left out is not counted.
@@ -121,30 +142,28 @@ export function FindScreen({ session, browse, shell, initial, onBack, onOpenHere
 
   return <AppWindow
     back={{ label: `Back to ${current.name}`, onBack }}
-    location={<h1 ref={shell.heading} tabIndex={-1} className="fo-name vf-h1">Find</h1>}
+    location={<h1 ref={shell.heading} tabIndex={-1} className="fo-name vf-h1">Explore</h1>}
     find={{ value: query, onChange: value => setQuery(value), label: 'Find', placeholder: mode === 'this' ? 'Find in this vault' : mode === 'all' ? 'Find across all vaults' : 'Find in the chosen vaults', inputRef: shell.findInput, onSubmit: () => void search(query, scope, filter) }}
     bindings={shell.bindings} onPalette={shell.onPalette} onCheat={shell.onCheat} onSettings={shell.onSettings}
-    status={busy ? <span role="status">Searching…</span> : null}>
+    status={<>{status}{busy ? <span role="status">Searching…</span> : <span>{searchMode === 'meaning' ? 'Semantic search · processed content' : 'Text search · file names only, this vault'}</span>}</>}>
     <div className="mx-stage">
-      <div className="mx-find">
+      <div className="mx-find pt-find">
+        <div className="pt-find-toolbar">
+        <select aria-label="Search method" value={searchMode} onChange={e=>{++turn.current;setBusy(false);setSearchMode(e.target.value as 'meaning'|'names');setAnswer(null);setAsked('');if(e.target.value==='names')setScope([current.vaultId]);}}><option value="meaning">Semantic · processed content</option><option value="names">Text · file names only</option></select>
         <div className="mx-chips" role="group" aria-label="Where to search" data-part="scope">
           <div className="fo-seg">
             <button type="button" aria-pressed={mode === 'this'} onClick={() => choose([current.vaultId])}>This vault</button>
-            <button type="button" aria-pressed={mode === 'all'} onClick={() => choose(all.map(vault => vault.vaultId))}>All vaults</button>
+            <button type="button" aria-pressed={mode === 'all'} disabled={searchMode==='names'} onClick={() => choose(all.map(vault => vault.vaultId))}>All vaults</button>
           </div>
-          {all.map(vault => {
-            const line = lines.find(entry => entry.vault_id === vault.vaultId);
-            const items = line ? searchedOf(line) : null;
-            return <button key={vault.vaultId} type="button" className="chip" aria-pressed={scope.includes(vault.vaultId)} onClick={() => toggle(vault.vaultId)}>
-              <span>{vault.name}</span>{line && (line.searched && items ? <small>{items.toLocaleString('en-GB')}</small> : <small>not searched</small>)}
-            </button>;
-          })}
+          <details><summary>Choose vaults ▾</summary><div className="pt-vaults">{all.map(vault=><label key={vault.vaultId}><input type="checkbox" disabled={searchMode==='names'} checked={scope.includes(vault.vaultId)} onChange={()=>toggle(vault.vaultId)}/>{vault.name}</label>)}</div></details>
         </div>
         <div className="fo-seg" role="group" aria-label="Show" data-part="filters">
           {FILTERS.map(([id, label]) => <button key={id} type="button" aria-pressed={filter === id} onClick={() => { setFilter(id); rerun(scope, id); }}>{label}</button>)}
         </div>
+        </div>
         {error && <div className="mw-banner warning" role="alert"><span>{error}</span><button type="button" onClick={() => setError('')}>Dismiss</button></div>}
-        {!asked && !busy && <p className="mx-sum" role="status">Type what you are looking for and press Enter. Words are matched by meaning inside what has been made searchable, and by name in every file.</p>}
+        {!asked && <ArchiveOrganisation vault={current.vaultId} view={current} browse={browse} onOpen={onOpenHere}/>}
+        {!asked && !busy && <p className="mx-sum" role="status">Choose semantic search over processed content, or text matching in file names. Text inside records and transcripts is not searched literally by this screen. Scope is the vaults and file kinds chosen above.</p>}
         {answer && <div data-part="summary" role="status">
           <p className="mx-sum">{summary}{dropped > 0 && ` ${plural(dropped, 'result')} left out because the file changed or moved since it was searched.`}</p>
           {partial.map(({ line, left }) => <p className="mx-sum warn" key={line.vault_id} data-part="partial">{nameOf(line.vault_id)}: {count(left)} {left === 1 ? 'is' : 'are'} not searchable yet.</p>)}

@@ -1,184 +1,121 @@
-// The Models place of a vault (contracts: modelwork). What is known per kind of file, the starter tasks, this
-// vault's tasks with Run, Pause and Stop, the running, waiting and review banners, and the Local only setting.
-// It reads everything from `useModelWork` and draws it; it decides nothing about what a number means.
-// The questions that matter are main's own native dialogs, so none is drawn here: Run on a task that sends items
-// off this Mac, and turning Local only off. A control no contract draws is not here: see the report.
-import { FileText, Image as ImageIcon, Mic, Pause, Play, ShieldCheck, Square, TriangleAlert, Check, X, Download, Cpu } from 'lucide-react';
-import type { ReactNode } from 'react';
+// Process and triage reuses vault task authority and record proposal operations.
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { AppWindow } from './app-window';
 import type { FolderShell } from './folder-screen';
 import type { VaultSession } from './vault-session';
 import { PlaceSwitch, Switcher } from './vault-frame';
 import type { ModelWork } from './models-session';
-import { downloadWords, noun, starterCount, timeWords, type Card, type Starter, type TaskLine } from './tasks-api';
+import { taskBridge, starterCount, timeWords, type Starter, type TaskRow, type TaskSpec, type ReviewItem, type ReviewPage, type ReviewOffset, type TaskBridge } from './tasks-api';
 import './folder-screen.css';
 import './vault-screens.css';
 import './models-screens.css';
+import './process-triage.css';
 
-const ICONS = { mic: Mic, image: ImageIcon, file: FileText } as const;
-const count = (value: number) => value.toLocaleString('en-GB');
+type Choice = {task?: TaskRow; spec: TaskSpec};
+const specOf = (task: TaskRow): TaskSpec => ({name:task.name,instruction:task.instruction,model:{...task.model},output:{...task.output} as TaskSpec['output'],scope:structuredClone(task.scope),review:task.review,schedule:task.schedule});
+const newSpec = (): TaskSpec => ({name: 'New task', instruction: '', model: {source: 'multiwell', id: 'generation'}, output: {kind: 'description'}, scope: {type: 'vault'}, review: true, schedule: 'manual'});
 
-function Meter({ done, of }: { done: number; of: number }) {
-  return <span className="mx-meter" aria-hidden="true"><i style={{ width: `${of ? Math.min(100, (done / of) * 100) : 0}%` }} /></span>;
-}
-
-function KindCard({ card, work, onStarter, onShelf }: { card: Card; work: ModelWork; onStarter: (starter: Starter) => void; onShelf: (modelId?: string) => void }) {
-  const Icon = ICONS[card.icon];
-  const starter = card.next?.starter ? work.starters.find(entry => entry.id === card.next!.starter) : null;
-  return <section className="mx-kind" data-part={`kind${card.id}`} aria-label={card.title}>
-    <div className="mx-h"><span className="mx-ico"><Icon size={17} aria-hidden="true" /></span><div><b>{card.title}</b><br /><span className="mx-n">{card.about}</span></div></div>
-    {card.meters.map(meter => <div className="mx-m" key={meter.label}>
-      <span>{meter.label}</span><Meter done={meter.done} of={meter.of} /><span className="mx-v">{count(meter.done)} of {count(meter.of)}{meter.unit ? ` ${meter.unit}` : ''}</span>
-    </div>)}
-    {card.next && <div className="mx-nx">
-      {card.next.shelf ? <button type="button" className="vs-btn sm pri" onClick={() => onShelf('generation')}>{card.next.label}</button>
-        : starter ? <button type="button" className="vs-btn sm pri" disabled={!!work.busy} onClick={() => onStarter(starter)}>{card.next.label}</button> : null}
-    </div>}
-  </section>;
-}
-
-function StarterCard({ starter, work, existing, onUse, onShelf, cover }: { starter: Starter; work: ModelWork; existing: boolean; onUse: (starter: Starter) => void; onShelf: (modelId?: string) => void; cover: ModelWork['cover'] }) {
-  return <div className={`mx-sc${starter.unavailable ? ' na' : ''}`} data-part={starter.id === 'faces' ? 'starterfaces' : 'starter'}>
-    <b>{starter.name}</b>
-    <span>{starter.says}</span>
-    <span className="mx-k">{starterCount(starter, cover)}</span>
-    <span className="mx-k">{starter.unavailable ?? `${starter.model}, runs on this Mac`}</span>
-    {starter.unavailable ? <button type="button" className="vs-btn sm" onClick={() => onShelf()}>See models</button>
-      : existing ? <span className="mx-k">Already in this vault's tasks.</span>
-        : <button type="button" className="vs-btn sm pri" disabled={!!work.busy} onClick={() => onUse(starter)}>Use this task</button>}
-  </div>;
-}
-
-/** Making the vault searchable, said from the engine's own plan: what is done, what is not, what it needs first. */
-function SearchPanel({ work, onShelf }: { work: ModelWork; onShelf: (modelId?: string) => void }) {
-  const { plan, planError } = work;
-  if (!plan) return planError ? <div className="mx-search"><b>Find things in this vault</b><span className="mx-warn" role="alert">{planError}</span></div> : null;
-  const total = plan.coverage.total;
-  const left = Object.values(plan.toDo).reduce((sum, value) => sum + (value ?? 0), 0);
-  const missing = plan.model.status !== 'ready';
-  return <section className="mx-search" data-part="searchplan" aria-label="Find things in this vault">
-    <div className="mx-h"><span className="mx-ico"><Cpu size={17} aria-hidden="true" /></span><div><b>Find things in this vault</b><br />
-      <span className="mx-n">{total.items === 0 ? 'Nothing in this vault to search yet.' : `${count(total.embedded)} of ${noun(total.items, 'item')} can be found by meaning${left ? `. ${count(left)} not yet.` : '.'}`}</span></div></div>
-    {plan.rebuild.needed && <p className="mx-warn" role="status">{`This vault's search index was made by a different model, so it cannot be searched until it is rebuilt. Nothing is mixed in the meantime.`}</p>}
-    {missing && <p className="mx-warn" role="status">{plan.model.name} is not on this Mac yet. {plan.model.status === 'downloading' ? 'It is still downloading.' : `Getting it downloads ${(plan.model.downloadBytes / 1e9).toFixed(1)} GB once.`}</p>}
-    {!missing && left > 0 && !plan.rebuild.needed && <p className="mx-k">Runs on this Mac. Nothing leaves it. Time: {timeWords(plan.time)}.</p>}
-    {plan.blocked && !missing && !plan.rebuild.needed && <p className="mx-warn" role="status">{plan.blocked}</p>}
-    <div className="mx-nx">
-      {missing ? <button type="button" className="vs-btn sm pri" onClick={() => onShelf('embedding')}>Get this model</button>
-        : left > 0 && !plan.blocked ? <button type="button" className="vs-btn sm pri" disabled={!!work.busy} onClick={() => void work.makeSearchable()}>Make this vault searchable</button> : null}
+function Proposal({item, proposal, busy, decide}: {item: ReviewItem; proposal: ReviewItem['proposals'][number]; busy: boolean; decide: (action: 'accept'|'edit'|'reject', text?: string) => void}) {
+  const [text, setText] = useState(proposal.edited_text ?? proposal.text);
+  const accepted = item.entries[proposal.field]?.active;
+  return <article className="pt-proposal">
+    <h3>{item.path}</h3>
+    <div className="pt-compare">
+      <section><b>In the record</b><small>{accepted ? `${accepted.model}${accepted.provider ? ` · ${accepted.provider}` : ' · local'}` : 'No accepted description for this field'}</small><p>{accepted?.text ?? 'Nothing accepted yet.'}</p></section>
+      <section><b>Candidate · {proposal.field}</b><small>{proposal.model} · {proposal.provider ?? 'local'} · {proposal.generated_at}<br/>Instruction version: {proposal.instruction_version}</small><textarea aria-label={`Edit candidate for ${item.path}`} value={text} onChange={e => setText(e.target.value)} maxLength={32000}/></section>
     </div>
-  </section>;
+    <div className="pt-actions"><button disabled={busy || text !== (proposal.edited_text ?? proposal.text)} onClick={() => decide('accept')}>Accept into record</button><button disabled={busy || !text.trim() || text === (proposal.edited_text ?? proposal.text)} onClick={() => decide('edit', text)}>Save edit for review</button><button disabled={busy} onClick={() => decide('reject')}>Reject</button></div>
+  </article>;
 }
 
-function RowButtons({ line, work, onShelf }: { line: TaskLine; work: ModelWork; onShelf: (modelId?: string) => void }) {
-  const run = line.task.lastRun;
-  if (line.state === 'running' && run) return <button type="button" className="vs-btn sm" disabled={!!work.busy} onClick={() => void work.pause(run.runId)}>Pause</button>;
-  if (line.state === 'waiting' && line.task.model.source === 'multiwell' && line.waitingFor) return <button type="button" className="vs-btn sm pri" onClick={() => onShelf(line.task.model.id)}>Get this model</button>;
-  return <button type="button" className="vs-btn sm pri" disabled={!!work.busy} onClick={() => void work.run(line.task)}>Run</button>;
+function TaskPanel({vault, choice, work, close}: {vault: string; choice: Choice; work: ModelWork; close: () => void}) {
+  const bridge = taskBridge()!;
+  const [spec, setSpec] = useState(choice.spec), [saved, setSaved] = useState(choice.task);
+  const [savedSpec,setSavedSpec] = useState<TaskSpec|undefined>(choice.task ? choice.spec : undefined);
+  const [busy, setBusy] = useState(false), [error, setError] = useState('');
+  const [page, setPage] = useState<ReviewPage|null>(null), [offset, setOffset] = useState<ReviewOffset>(0);
+  const [previous, setPrevious] = useState<ReviewOffset[]>([]);
+  const [sample, setSample] = useState<Awaited<ReturnType<TaskBridge['sampleResults']>>|null>(null);
+  const [sampleId, setSampleId] = useState<string|null>(null), [alternative, setAlternative] = useState('');
+  const alive = useRef(true), locked = useRef(false);
+  useEffect(() => {alive.current = true;return () => {alive.current = false;};}, []);
+  const act = async (fn: () => Promise<void>) => {
+    if (locked.current) return;
+    locked.current = true; setBusy(true); setError('');
+    try {await fn();} catch (e) {if(alive.current) setError(e instanceof Error ? e.message : 'The task could not be changed.');}
+    finally {locked.current = false; if(alive.current) {setBusy(false); void work.reload();}}
+  };
+  const read = async (at: ReviewOffset = offset) => {if(saved && bridge.reviewItems) {const value = await bridge.reviewItems(vault, saved.id, at); if(alive.current) setPage(value);}};
+  const refresh = async () => {setPrevious([]); if(offset !== 0) {setOffset(0);setPage(null);} else await read(0);};
+  useEffect(() => {void act(() => read());}, [saved?.id, offset]);
+  useEffect(() => {
+    if(!sampleId || sample?.runId === sampleId && ['finished','stopped','refused'].includes(sample.state)) return;
+    let current = true;
+    const load = async () => {try {const value = await bridge.sampleResults(vault, sampleId); if(current) setSample(value);} catch(e) {if(current) setError(String(e));}};
+    void load(); const timer = setInterval(() => void load(), 3000);
+    return () => {current = false; clearInterval(timer);};
+  }, [sampleId, vault, sample?.state]);
+  const dirty = !saved || JSON.stringify(spec) !== JSON.stringify(savedSpec);
+  const scopeKinds = spec.scope.type === 'kind' ? (spec.scope as {kinds:string[]}).kinds : spec.scope.type === 'vault' ? Object.keys(work.cover.kinds) : null;
+  const scopeCount = scopeKinds ? scopeKinds.reduce((sum,kind)=>sum+(work.cover.kinds[kind as keyof typeof work.cover.kinds]?.items ?? 0),0) : null;
+  const persist = async () => {
+    const value = saved ? dirty ? await bridge.edit(vault, saved.id, spec) : saved : await bridge.create(vault, spec);
+    if(alive.current) {setSaved(value);setSavedSpec(spec);} return value;
+  };
+  const candidates = alternative.trim() ? [{model: spec.model, instruction: spec.instruction}, {model: spec.model, instruction: alternative}] : undefined;
+  return <aside className="pt-panel" aria-label="Configure and review task">
+    <div className="pt-actions"><h2>{spec.name}</h2><button onClick={close}>Close</button></div>
+    <label>Name<input value={spec.name} onChange={e => setSpec({...spec,name:e.target.value})}/></label>
+    <label>Instructions<textarea value={spec.instruction} onChange={e => setSpec({...spec,instruction:e.target.value})}/></label>
+    <label>Works on<select value={spec.scope.type === 'kind' ? String((spec.scope as {kinds:string[]}).kinds[0]) : spec.scope.type === 'vault' ? 'vault' : 'captured'} onChange={e => setSpec({...spec,scope:e.target.value === 'vault' ? {type:'vault'} : {type:'kind', kinds:[e.target.value as never]}})}><option value="vault">Every item in this vault</option>{!['vault','kind'].includes(spec.scope.type) && <option value="captured" disabled>Saved {spec.scope.type} scope</option>}{[['image','Pictures'],['pdf','PDFs'],['text','Text files'],['document','Documents'],['audio','Audio'],['video','Video']].map(([id,name]) => <option key={id} value={id}>{name}</option>)}</select></label>
+    <label>Model<select value={`${spec.model.source}:${spec.model.id}`} onChange={e => {const [source,...id] = e.target.value.split(':');setSpec({...spec,model:{source,id:id.join(':')}});}}><option value="multiwell:generation">Qwen2.5-VL 3B · this Mac</option>{work.offered.filter(m => !(m.source === 'multiwell' && ['generation','embedding','transcription'].includes(m.id))).map(m => <option key={`${m.source}:${m.id}`} value={`${m.source}:${m.id}`}>{m.name} · {m.runs === 'this-mac' ? 'this Mac' : m.provider ?? m.runs}{m.issue ? ` · ${m.issue}` : ''}</option>)}</select></label>
+    {!saved && <label>Produces<select value={spec.output.kind} onChange={e => setSpec({...spec,output:{kind:e.target.value as 'description'|'tags'}})}><option value="description">Description</option><option value="tags">Category tags</option></select></label>}
+    <p>{work.loaded && scopeCount !== null ? `${scopeCount} items in scope. ` : 'Scope count not available. '}{spec.scope.type === 'vault' ? 'Scope: this vault, all connected folders.' : `Scope: ${JSON.stringify(spec.scope)} in this vault.`} Time has not been measured. Missing packages or models can refuse the run. External runs still require the native transfer confirmation.</p>
+    <label><input type="checkbox" checked={spec.review} onChange={e => setSpec({...spec,review:e.target.checked})}/> Review results before they enter the record</label>
+    <label>Alternative instructions for side-by-side sample<textarea value={alternative} onChange={e => setAlternative(e.target.value)} placeholder="Optional: compare a second instruction using the same model"/></label>
+    <div className="pt-actions"><button disabled={busy || !spec.instruction.trim() || !spec.name.trim()} onClick={() => void act(async () => {await persist();})}>Save task</button><button disabled={busy || !spec.instruction.trim()} onClick={() => void act(async () => {const task = await persist(); if(!alive.current)return; setSample(null); const run = await bridge.sample(vault,task.id,candidates); if(alive.current && run.runId) setSampleId(run.runId);})}>Try sample</button><button disabled={busy || !spec.instruction.trim()} onClick={() => void act(async () => {const task = await persist(); if(!alive.current)return; await work.run(task);})}>Run on scope</button></div>
+    {dirty && <small>Saving or running uses the configuration shown above. Saving alone runs nothing.</small>}
+    {error && <p role="alert">{error}</p>}
+    {sample && <section><h3>Sample comparison · {sample.state}</h3><p>Samples stay outside the record. {sample.done} complete, {sample.failed} failed.</p>{[...new Set(sample.items.map(i => i.path))].map(path => <article key={path}><b>{path}</b><div className="pt-compare">{sample.candidates.map((candidate,column) => {const item = sample.items.find(i => i.path === path && i.candidate === column);return <section key={column}><b>{candidate.model.source} · {candidate.model.id}</b><small>{candidate.instruction}</small><p>{item?.result?.text ?? item?.reason ?? item?.state ?? 'Waiting'}</p></section>;})}</div></article>)}{!['finished','stopped','refused'].includes(sample.state) && <button onClick={() => void act(async () => {await bridge.stop(vault,sample.runId);})}>Stop sample</button>}</section>}
+    <section aria-label="Review candidates"><div className="pt-actions"><h3>Review candidates</h3><button disabled={busy || !saved} onClick={() => void act(refresh)}>Refresh</button></div>
+      {!bridge.reviewItems && <p>Record review is unavailable in this engine.</p>}
+      {page?.unreadable ? <p role="alert">{page.unreadable} records could not be read.</p> : null}
+      {page?.items.length === 0 && !page.blocked?.length && page.nextOffset == null && <p>No pending candidates for this task.</p>}
+      {page?.blocked?.map(item => <article key={`${item.path}:${item.proposalId}`}><b>{item.path}</b><p role="alert">{item.reason}</p><button disabled={busy} onClick={() => void act(async () => {if(!bridge.decideProposal) throw new Error('Record decisions are unavailable.');await bridge.decideProposal(vault,saved!.id,item.path,item.proposalId,'reject',item.revision);await refresh();})}>Reject without accepting</button></article>)}
+      {page?.items.map(item => item.proposals.map(proposal => <Proposal key={`${item.path}:${proposal.id}:${proposal.edited_text ?? ''}`} item={item} proposal={proposal} busy={busy} decide={(action,text) => void act(async () => {if(!bridge.decideProposal) throw new Error('Record decisions are unavailable.');await bridge.decideProposal(vault,saved!.id,item.path,proposal.id,action,item.revision,text);await refresh();})}/>))}
+      <div className="pt-actions">{previous.length > 0 && <button disabled={busy} onClick={() => {setPage(null);setOffset(previous[previous.length-1]);setPrevious(previous.slice(0,-1));}}>Previous</button>}{page?.nextOffset != null && <button disabled={busy} onClick={() => {setPage(null);setPrevious([...previous,offset]);setOffset(page.nextOffset!);}}>Next</button>}</div>
+    </section>
+  </aside>;
 }
 
-function TaskTable({ work, onShelf }: { work: ModelWork; onShelf: (modelId?: string) => void }) {
-  const lines = work.view!.lines;
-  if (!lines.length) return null;
-  return <>
-    <div className="mx-sh" data-part="tasks"><span>This vault's tasks</span><span className="mx-sp" /><span className="mx-mut">A task is an instruction you wrote, saved with its model and when it runs.</span></div>
-    <div className="mx-tbl" role="table" aria-label="This vault's tasks">
-      <div className="mx-tr hd" role="row"><div role="columnheader">Task</div><div role="columnheader">Works on</div><div role="columnheader">Model</div><div role="columnheader">Runs</div><div role="columnheader">Last run and what it made</div><div role="columnheader" /></div>
-      {lines.map(line => <div className="mx-tr" role="row" key={line.task.id}>
-        <div role="cell"><b>{line.task.name}</b><span className="mx-sub">{line.task.instruction.length > 90 ? `${line.task.instruction.slice(0, 90)}…` : line.task.instruction}</span>{!line.task.review && <span className="mx-pill ok">No review needed</span>}</div>
-        <div role="cell">{line.works}</div>
-        <div role="cell" className="mx-mod">{line.modelName}{line.leaves && <span className="mx-pill warn">{line.leaves}</span>}</div>
-        <div role="cell">{line.runs}</div>
-        <div role="cell">{line.state === 'running' && line.progress ? <>Running now: {count(line.progress.done)} of {count(line.progress.of)}<Meter done={line.progress.done} of={line.progress.of} /></>
-          : line.state === 'waiting' && line.waitingFor ? <span className="mx-warnt">Waiting for {line.waitingFor}.</span>
-            : line.state === 'paused' ? <>Paused. {line.last}</>
-              : line.state === 'review' ? <>{line.last} <b>{count(line.waitingCount)} waiting for review</b>.</> : line.last}</div>
-        <div role="cell" className="mx-acts"><RowButtons line={line} work={work} onShelf={onShelf} /></div>
-      </div>)}
-    </div>
-  </>;
-}
-
-function Banners({ work, onShelf }: { work: ModelWork; onShelf: (modelId?: string) => void }) {
-  const view = work.view!;
-  return <>
-    {view.running && <div className="mx-ban run" data-part="runbanner" role="status">
-      <Play size={15} aria-hidden="true" />
-      <span><b>Running:</b> {view.running.task.name}, {count(view.running.run.done)} of {noun(view.running.of, 'item')}. You can keep browsing.</span>
-      <Meter done={view.running.run.done} of={view.running.of} /><span className="mx-sp" />
-      <button type="button" className="vs-btn sm" disabled={!!work.busy} onClick={() => void work.pause(view.running!.run.runId)}><Pause size={13} aria-hidden="true" />Pause</button>
-      <button type="button" className="vs-btn sm" disabled={!!work.busy} onClick={() => void work.stop(view.running!.run.runId)}><Square size={13} aria-hidden="true" />Stop</button>
-    </div>}
-    {view.waiting && <div className="mx-ban warn" data-part="waitbanner" role="status">
-      <TriangleAlert size={15} aria-hidden="true" />
-      <span><b>{noun(view.waiting.tasks, 'task')} {view.waiting.tasks === 1 ? 'is' : 'are'} waiting for a model that is not on this Mac:</b> {view.waiting.names.join(', ')} ({downloadWords(view.waiting.model)}).</span><span className="mx-sp" />
-      <button type="button" className="vs-btn sm pri" onClick={() => onShelf(view.waiting!.model?.id)}><Download size={13} aria-hidden="true" />Get this model</button>
-    </div>}
-    {view.review && <div className="mx-ban rev" data-part="reviewbanner" role="status">
-      <Check size={15} aria-hidden="true" />
-      <span><b>{view.review.task.name} has finished.</b> {noun(view.review.results, 'result')} {view.review.results === 1 ? 'is' : 'are'} waiting for you. Nothing has entered the record yet.</span>
-    </div>}
-  </>;
-}
-
-function LocalOnly({ on, busy, onToggle }: { on: boolean; busy: boolean; onToggle: () => void }) {
-  return <div className={`mx-note${on ? '' : ' warn'}`} data-part="localonly">
-    {on ? <ShieldCheck size={16} aria-hidden="true" /> : <TriangleAlert size={16} aria-hidden="true" />}
-    <span>{on ? <><b>Local only is on for this vault.</b> Nothing from it leaves this Mac, and only models on this Mac are used. This is the default.</>
-      : <><b>Local only is off for this vault.</b> Tasks here can use an external service you have added a key for. Each run asks first and says what will leave this Mac.</>}</span>
-    <span className="mx-sp" />
-    <button type="button" role="checkbox" aria-checked={on} className={`mx-opt${on ? ' on' : ''}`} data-part="localtoggle" disabled={busy} onClick={onToggle}>
-      <span className="mx-bx">{on && <Check size={12} strokeWidth={3.5} aria-hidden="true" />}</span><span>Local only</span>
-    </button>
-  </div>;
-}
-
-export function ModelsScreen({ session, shell, work, itemsLine, onVaults, onNew, onSwitch, onFiles, onShelf, onProcessing }: {
-  session: VaultSession; shell: FolderShell; work: ModelWork; itemsLine: string | null;
-  onVaults: () => void; onNew: () => void; onSwitch: (id: string) => void; onFiles: () => void; onShelf: (modelId?: string) => void;
-  /** Transcription is not yet a task of the engine: this opens the processing that does it today. */
-  onProcessing: () => void;
+export function ModelsScreen({session,shell,work,itemsLine,onVaults,onNew,onSwitch,onFiles,onShelf,onProcessing,onExplore,onSelected,selectedCount,status}: {
+  session: VaultSession; shell: FolderShell; work: ModelWork; itemsLine: string|null;
+  onVaults:()=>void; onNew:()=>void; onSwitch:(id:string)=>void; onFiles:()=>void; onShelf:(id?:string)=>void; onProcessing:()=>void; onExplore?:()=>void; onSelected?:()=>void; selectedCount?:number; status?:ReactNode;
 }) {
-  const open = session.current!.view;
-  const view = work.view;
-  const localOnly = open.localOnly;
-  const use = (starter: Starter) => { if (starter.viaProcessing) onProcessing(); else void work.useStarter(starter); };
-  const existing = (starter: Starter) => work.tasks.some(task => task.name === starter.name);
-  let body: ReactNode;
-  if (!work.available) body = <div className="mx-note warn" role="alert"><TriangleAlert size={16} aria-hidden="true" /><span>Model work is not available in this window.</span></div>;
-  else if (!view) body = work.readError || work.error ? <div className="mx-note warn" role="alert"><TriangleAlert size={16} aria-hidden="true" /><span>{work.readError || work.error}</span></div> : <p className="mx-mut" role="status">Counting what is in this vault…</p>;
-  else body = <>
-    <Banners work={work} onShelf={onShelf} />
-    <div className="mx-wrap">
-      <LocalOnly on={localOnly} busy={!!session.opening} onToggle={() => void session.setLocalOnly(!localOnly)} />
-      {[work.readError, work.error].filter(Boolean).map(text => <div className="mx-note warn" role="alert" key={text}><TriangleAlert size={16} aria-hidden="true" /><span>{text}</span></div>)}
-      {work.note && <div className="mx-note" role="status"><span>{work.note}</span></div>}
-      <div className="mx-sh" data-part="known"><span>What is known about this archive</span></div>
-      <div className="mx-kinds">{view.cards.map(card => <KindCard key={card.id} card={card} work={work} onStarter={use} onShelf={onShelf} />)}</div>
-      <SearchPanel work={work} onShelf={onShelf} />
-      {view.empty && <>
-        <div className="mx-sh" data-part="starters"><span>Starter tasks. Pick one to fill in a task, then run it when you are ready.</span></div>
-        <div className="mx-start">{work.starters.map(starter => <StarterCard key={starter.id} starter={starter} work={work} cover={work.cover} existing={existing(starter)} onUse={use} onShelf={() => onShelf()} />)}</div>
-      </>}
-      <TaskTable work={work} onShelf={onShelf} />
-    </div>
-  </>;
-  return <AppWindow
-    back={{ label: 'Your vaults', onBack: onVaults }}
-    location={<><h1 ref={shell.heading} tabIndex={-1} className="fo-name vf-h1"><Switcher name={open.name} session={session} onVaults={onVaults} onNew={onNew} onSwitch={onSwitch} /></h1>{itemsLine && <span className="fo-count">, {itemsLine}</span>}</>}
-    find={null}
-    bindings={shell.bindings} onPalette={shell.onPalette} onCheat={shell.onCheat} onSettings={shell.onSettings}
-    status={work.busy ? <span role="status">Working…</span> : null}>
-    <div className="mx-stage">
-      <div className="mx-fbar">
-        <PlaceSwitch place="models" onFiles={onFiles} onModels={() => {}} />
-        <span className="mx-mut">What MultiWell and its models have done with this archive</span>
-        <span className="mx-sp" />
-        <button type="button" className="vs-btn" data-part="shelf" onClick={() => onShelf()}><Cpu size={14} aria-hidden="true" /><span>Model shelf</span></button>
-      </div>
-      {session.error && <div className="mw-banner warning" role="alert"><span>{session.error}</span><button type="button" onClick={session.clearError}>Dismiss</button></div>}
-      {session.notes.map(item => <div key={item.id} className="mw-banner" role="status"><span>{item.text}</span><button type="button" aria-label="Dismiss note" onClick={() => session.dismiss(item.id)}><X size={12} aria-hidden="true" /></button></div>)}
-      {body}
-    </div>
+  const vault = session.current!.view;
+  const [choice,setChoice] = useState<Choice|null>(null), [search,setSearch] = useState(false);
+  const starterTasks = new Map<string, TaskRow>();
+  const starterTaskIds = new Set<string>();
+  for (const starter of work.starters.filter(s => s.id !== 'faces')) {
+    const task = work.tasks.find(t => t.name === starter.name && !starterTaskIds.has(t.id));
+    if (task) {starterTasks.set(starter.id, task); starterTaskIds.add(task.id);}
+  }
+  const select = (starter: Starter) => {if(starter.viaProcessing) {onProcessing();return;} if(!starter.spec)return;const task=starterTasks.get(starter.id);setChoice(task ? {task,spec: specOf(task)} : {spec:structuredClone(starter.spec)});setSearch(false);};
+  const row = (name:string,model:string,scope:string,detail:string,open:()=>void,identity=name) => <button type="button" className="pt-row" disabled={!work.available || !work.loaded} key={identity} onClick={open}><span><b>{name}</b><small>{model}</small></span><span>{scope}</span><span>{detail}</span><span>Configure / review</span></button>;
+  return <AppWindow back={{label:'Your vaults',onBack:onVaults}} location={<><h1 ref={shell.heading} tabIndex={-1} className="fo-name vf-h1"><Switcher name={vault.name} session={session} onVaults={onVaults} onNew={onNew} onSwitch={onSwitch}/></h1><span className="fo-count">{itemsLine}</span></>} find={null} bindings={shell.bindings} onPalette={shell.onPalette} onCheat={shell.onCheat} onSettings={shell.onSettings} status={status ?? (work.busy ? 'Working…' : 'Process and triage')}>
+    <div className="pt-stage"><div className="mx-fbar"><PlaceSwitch place="models" onFiles={onFiles} onModels={()=>{}} onExplore={onExplore}/><span className="mx-sp"/><label><input type="checkbox" checked={vault.localOnly} disabled={!!session.opening} onChange={()=>void session.setLocalOnly(!vault.localOnly)}/> Local only</label><button className="vs-btn" onClick={()=>void window.archiveDesktop?.openSettings?.('models')}>Models in Settings…</button></div>
+    <div className="pt-body"><main className="pt-list"><h2>Process and triage</h2>
+      {[work.error,work.readError,session.error].filter(Boolean).map(message=><p role="alert" key={message}>{message}</p>)}{work.note && <p role="status">{work.note}</p>}
+      {!work.available && <p role="alert">Task work is unavailable in this window.</p>}
+      {!work.loaded && <p role="status">Reading this vault's task coverage…</p>}
+      {work.starters.filter(s=>['transcribe','describe','scans'].includes(s.id)).map(starter=> {const task=starterTasks.get(starter.id);const line=work.view?.lines.find(l=>l.task.id===task?.id);return row(line?.task.name ?? starter.name,line?.modelName ?? starter.model,line?.works ?? (work.loaded?starterCount(starter,work.cover):'Counting scope…'),line ? `${line.last}${line.waitingCount ? ` ${line.waitingCount} awaiting review` : ''}` : 'Not run yet',()=>select(starter),`starter:${starter.id}`);})}
+      {row('Make searchable by meaning',work.plan?.model.name ?? 'EmbeddingGemma 2',work.plan ? `${work.plan.coverage.total.embedded} of ${work.plan.coverage.total.items} searchable` : 'Coverage unknown',work.plan?.blocked ?? 'Configure before running',()=>{setSearch(true);setChoice(null);})}
+      {work.view?.lines.filter(line=>!starterTaskIds.has(line.task.id)).map(line=>row(line.task.name,line.modelName,line.works,`${line.last} ${line.waitingCount ? `${line.waitingCount} awaiting review` : ''}`,()=>{setSearch(false);setChoice({task:line.task,spec:specOf(line.task)});},`task:${line.task.id}`))}
+      <div className="pt-actions">{onSelected && !!selectedCount && <button className="vs-btn" onClick={onSelected}>Process {selectedCount} selected sources…</button>}<button className="vs-btn" disabled={!work.available} onClick={()=>{setSearch(false);setChoice({spec:newSpec()});}}>New task…</button>{work.starters.filter(s=>s.id==='topics').map(s=><button className="vs-btn" key={s.id} onClick={()=>select(s)}>Organise with category tags…</button>)}</div>
+      {work.view?.lines.filter(line=>line.state==='running'||line.state==='paused').map(line=><div className="pt-actions" key={line.task.id}><b>{line.task.name}: {line.progress ? `${line.progress.done} of ${line.progress.of}` : 'Paused'}</b><button disabled={!!work.busy} onClick={()=>void (line.state==='running'?work.pause(line.task.lastRun!.runId):work.run(line.task))}>{line.state==='running'?'Pause':'Resume'}</button><button disabled={!!work.busy} onClick={()=>void work.stop(line.task.lastRun!.runId)}>Stop</button></div>)}
+    </main>
+    {choice && <TaskPanel key={choice.task?.id ?? choice.spec.name} vault={vault.vaultId} choice={choice} work={work} close={()=>setChoice(null)}/>}
+    {search && <aside className="pt-panel"><div className="pt-actions"><h2>Make searchable by meaning</h2><button onClick={()=>setSearch(false)}>Close</button></div>{work.plan ? <><p>Scope: every supported item in all connected folders of this vault. {work.plan.coverage.total.embedded} of {work.plan.coverage.total.items} searchable.</p><p>{work.plan.model.name} · runs on this Mac. Nothing leaves it.</p><p>Time: {timeWords(work.plan.time)}.</p><p>{work.plan.model.status === 'ready' ? 'Model files are on this Mac.' : `Model download: ${(work.plan.model.downloadBytes/1e9).toFixed(1)} GB. Not ready yet.`}</p>{work.plan.blocked && <p role="alert">{work.plan.blocked}</p>}<button className="vs-btn" disabled={!!work.busy || !!work.plan.blocked || work.plan.model.status !== 'ready'} onClick={()=>void work.makeSearchable()}>Run on this vault</button></> : <p role="status">{work.planError || 'Reading the search plan…'}</p>}</aside>}
+    </div></div>
   </AppWindow>;
 }

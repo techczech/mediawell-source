@@ -179,18 +179,20 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
     onSettings={shell.onSettings}
     status={<>
       {vault?.status}
-      {opened && summary?.phase !== "empty" && <span className="fo-stat"><Info size={14} aria-hidden="true" /><span>Only file names can be searched so far.</span></span>}
+      {!vault && opened && summary?.phase !== "empty" && <span className="fo-stat"><Info size={14} aria-hidden="true" /><span>Only file names can be searched so far.</span></span>}
       {folder?.key.startsWith('saved:') && <span className="fo-note">Saved references · cached previews</span>}
       {selection.length > 1 && <span className="fo-note">{count(selection.length)} selected{hiddenLabel}</span>}
       {status}
     </>}>
     <div className="fo">
       {vault?.above}
-      {folder && summary && (opened || summary.counts.media > 0) && <div className={`fo-bar${summary.phase === 'empty' ? ' fo-dim' : ''}`} role="group" aria-label="Show" data-part="filters">
+      {(vault || folder && summary && (opened || summary.counts.media > 0)) && <div className={`fo-bar${summary?.phase === 'empty' ? ' fo-dim' : ''}`} role="group" aria-label="Show" data-part="filters">
+        {vault?.toolbar}
+        {vault && selection.length > 0 && <button type="button" className="fo-btn" onClick={() => {browse.registration.close();void browse.task.open(selection);}}>Process selection…</button>}
         <div className="fo-seg">
           {FILTERS.map(({ id, label, Icon }) => {
-            const group = id === 'media' ? null : summary.counts[id];
-            return <button key={id} type="button" aria-pressed={state.kind === id} disabled={summary.phase === 'empty'} onClick={() => browse.setKind(id)}>
+            const group = id === 'media' ? null : summary?.counts[id] ?? null;
+            return <button key={id} type="button" aria-pressed={state.kind === id} disabled={!summary || summary.phase === 'empty'} onClick={() => browse.setKind(id)}>
               {Icon && <Icon size={14} aria-hidden="true" />}<span>{label}</span>{group !== null && <small>{count(group)}</small>}
             </button>;
           })}

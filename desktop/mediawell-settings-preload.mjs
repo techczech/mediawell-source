@@ -4,6 +4,14 @@ import { chordFromEvent } from '@app-patterns/commands';
 exposeSettingsBridge();
 contextBridge.exposeInMainWorld('mediawellConnection', Object.freeze({ test: () => ipcRenderer.invoke('mediawell:test-inference') }));
 
+// Settings receives model management only; vault tasks and run consent stay in main.
+contextBridge.exposeInMainWorld('mediawellModels', Object.freeze({ action: (action, id) => ipcRenderer.invoke('mediawell:settings-models', action, id) }));
+contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({modelShelf: Object.freeze({
+  list: () => ipcRenderer.invoke('mediawell:model-shelf'),
+  addKey: (service, key) => ipcRenderer.invoke('mediawell:model-addKey', service, key),
+  removeKey: service => ipcRenderer.invoke('mediawell:model-removeKey', service),
+})}));
+
 // Bubble after React: the shared recorder prevents/stops the key at its root.
 // Keep dispatch in this event turn, without exposing another renderer capability.
 window.addEventListener('keydown', event => {

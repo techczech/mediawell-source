@@ -140,28 +140,56 @@ async function hashFile(filename) {
 // may instead differ from its raw hash only in its code signature: such a file is read
 // and checked whenever its length differs, and in full whenever `full`.
 // Returns null when intact, otherwise a short problem code.
-async function verifyTree(root, files, { full = false, ignore = () => false, native = false } = {}) {
+async function verifyTree(root, files, { full = false, ignore = () => false, native = false, onProgress = () => {} } = {}) {
   const seen = new Set();
-  const walk = async rel => {
-    for (const entry of await fs.readdir(path.join(root, rel), { withFileTypes: true })) {
-      const child = rel ? `${rel}/${entry.name}` : entry.name;
-      if (ignore(child)) continue;
-      if (entry.isSymbolicLink()) throw Object.assign(new Error(), { problem: 'link' });
-      if (entry.isDirectory()) { await walk(child); continue; }
-      if (!entry.isFile()) throw Object.assign(new Error(), { problem: 'special' });
-      const expected = Object.hasOwn(files, child) ? files[child] : null;
-      if (!expected) throw Object.assign(new Error(), { problem: BYTECODE(child) ? 'bytecode' : 'extra' });
-      seen.add(child);
-      const stat = await fs.lstat(path.join(root, child));
-      if (native && expected.native) {
-        if ((full || stat.size !== expected.bytes) && !await nativeIntact(path.join(root, child), expected)) throw Object.assign(new Error(), { problem: 'changed' });
-        continue;
-      }
+  const total = Object.keys(files).length;
+  let checked = 0, reportedAt = 0;
+  const report = () => {
+    const now = Date.now();
+    if (checked === 0 || checked === total || now - reportedAt >= 100) {
+      reportedAt = now;
+      onProgress({ checked, total });
+    }
+  };
+  const checkFile = async child => {
+    const expected = Object.hasOwn(files, child) ? files[child] : null;
+    if (!expected) throw Object.assign(new Error(), { problem: BYTECODE(child) ? 'bytecode' : 'extra' });
+    seen.add(child);
+    const stat = await fs.lstat(path.join(root, child));
+    if (native && expected.native) {
+      if ((full || stat.size !== expected.bytes) && !await nativeIntact(path.join(root, child), expected)) throw Object.assign(new Error(), { problem: 'changed' });
+    } else {
       if (stat.size !== expected.bytes) throw Object.assign(new Error(), { problem: 'changed' });
       if (full && (await hashFile(path.join(root, child))).sha256 !== expected.sha256) throw Object.assign(new Error(), { problem: 'changed' });
     }
+    checked++;
+    report();
+  };
+  // Only file checks overlap, at most four at once. Directory descent stays serial,
+  // so nested folders cannot multiply the I/O bound. Drain every batch on refusal.
+  const walk = async rel => {
+    let pending = [];
+    const drain = async () => {
+      const results = await Promise.allSettled(pending);
+      pending = [];
+      const failed = results.find(result => result.status === 'rejected');
+      if (failed) throw failed.reason;
+    };
+    try {
+      for (const entry of await fs.readdir(path.join(root, rel), { withFileTypes: true })) {
+        const child = rel ? `${rel}/${entry.name}` : entry.name;
+        if (ignore(child)) continue;
+        if (entry.isDirectory()) { await drain(); await walk(child); continue; }
+        if (entry.isSymbolicLink()) { await drain(); throw Object.assign(new Error(), { problem: 'link' }); }
+        if (!entry.isFile()) { await drain(); throw Object.assign(new Error(), { problem: 'special' }); }
+        pending.push(checkFile(child));
+        if (pending.length === 4) await drain();
+      }
+      await drain();
+    } finally { await Promise.allSettled(pending); }
   };
   try {
+    report();
     await walk('');
     for (const rel of Object.keys(files)) if (!seen.has(rel)) return 'missing';
     return null;
@@ -260,11 +288,12 @@ async function ownedChain(base, parts, uid = process.getuid()) {
 }
 
 class RuntimeEnvironments {
-  constructor({ resources, support, uid = process.getuid(), spawnProcess = spawn }) {
+  constructor({ resources, support, uid = process.getuid(), spawnProcess = spawn, onProgress = () => {} }) {
     this.resources = path.resolve(resources);
     this.support = path.resolve(support);
     this.uid = uid;
     this.spawnProcess = spawnProcess;
+    this.onProgress = onProgress;
     // The runtime folder this instance writes through (see the header); null until seen.
     this.rootIdent = null;
     this.root = path.join(this.support, 'runtime');
@@ -299,7 +328,7 @@ class RuntimeEnvironments {
     const python = await pythonIdentity(this.resources).catch(() => null);
     if (!python || !validBaseManifest(manifest)) return { kind: 'bundled-base', problem: 'manifest' };
     if (['version', 'build', 'archive_sha256'].some(key => manifest.python?.[key] !== python[key])) return { kind: 'bundled-base', problem: 'python' };
-    const problem = await verifyTree(root, manifest.files, { full, ignore: rel => rel === 'manifest-base-engine.json', native: true });
+    const problem = await verifyTree(root, manifest.files, { full, ignore: rel => rel === 'manifest-base-engine.json', native: true, onProgress: this.onProgress });
     const identity = environmentIdentity({ target: manifest.target, python, artifacts: manifest.artifacts });
     return { kind: 'bundled-base', id: 'bundled-base', identity, groups: ['base'], boot: path.join(root, 'boot'), root, regularBytes: manifest.regular_bytes ?? null, problem };
   }
@@ -325,7 +354,7 @@ class RuntimeEnvironments {
     const catalog = await this.currentCatalog();
     if (!catalog) return { kind: 'staged', id, problem: 'catalogue' };
     if (requiredIdentity(catalog, python, receipt.groups) !== identity) return { kind: 'staged', id, problem: 'outdated' };
-    let problem = await verifyTree(path.join(root, 'environment'), receipt.files, { full });
+    let problem = await verifyTree(path.join(root, 'environment'), receipt.files, { full, onProgress: this.onProgress });
     let repaired = 0;
     if (problem === 'bytecode' && repair) {
       const removed = await this.removeCaches(id, receipt.files);

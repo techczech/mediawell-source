@@ -19,6 +19,7 @@ export type VaultFrame = {
   onFind?: (query: string) => void;
   /** Between the window bar and the filters: the record bar and the folder chips. */
   above: ReactNode;
+  toolbar?: ReactNode;
   notices: ReactNode;
   status: ReactNode;
   /** The grid's empty states in a vault: nothing to offer except what the vault itself can do. */
@@ -74,10 +75,11 @@ export function Switcher({ name, session, onVaults, onNew, onSwitch }: { name: s
 }
 
 /** Files and Models: two places of one vault, equal, one click apart. The vault's name stays in the window location in both. */
-export function PlaceSwitch({ place, onFiles, onModels }: { place: 'files' | 'models'; onFiles: () => void; onModels: () => void }) {
+export function PlaceSwitch({ place, onFiles, onModels, onExplore }: { place: 'files' | 'models'; onFiles: () => void; onModels: () => void; onExplore?: () => void }) {
   return <div className="fo-seg vf-places" role="group" aria-label="Places in this vault" data-part="views">
     <button type="button" aria-pressed={place === 'files'} aria-label={place === 'files' ? 'Files' : 'Files, opens the vault'} onClick={place === 'files' ? undefined : onFiles}>Files</button>
-    <button type="button" aria-pressed={place === 'models'} onClick={place === 'models' ? undefined : onModels}>Models</button>
+    <button type="button" aria-pressed={place === 'models'} onClick={place === 'models' ? undefined : onModels}>Process and triage</button>
+    {onExplore && <button type="button" onClick={onExplore}>Explore</button>}
   </div>;
 }
 
@@ -202,23 +204,15 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
     tools: <VaultMenu session={session} onRename={() => dialogs.set('rename')} onRemove={() => dialogs.set('remove')} />,
     findLabel: 'Find in this vault',
     onFind,
-    above: <>
-      <RecordBar session={session} />
-      {onModels && <div className="vf-placebar"><PlaceSwitch place="files" onFiles={() => {}} onModels={onModels} /></div>}
-      {open.view.folders.length > 0 && <div className="vf-chips" role="group" aria-label="Folders" data-part="folders">
-        <button type="button" className="chip" aria-pressed={!group?.focus} onClick={() => browse.focusGroup(null)}>
-          <span>All</span>{everything && everything.phase !== 'looking' && (everything.counts.media > 0 || everything.phase === 'done') && <small>{everything.counts.media.toLocaleString('en-GB')}</small>}
-        </button>
-        {open.view.folders.map(folder => {
-          if (folder.state === 'away' || !folder.location) return <span key={folder.folderId} className="chip warn" title={awayWords(folder.name, folder.state === 'away' ? folder : { ...folder, reason: 'no-access' })}>
-            <HardDrive size={13} aria-hidden="true" /><span>{folder.name}</span><small>{folder.state === 'away' ? ({ 'not-connected': 'not connected', 'try-again': 'try again', moved: 'moved', replaced: 'changed', 'no-access': 'not available' } as const)[folder.reason] : 'not available'}</small>
-          </span>;
-          const key = folder.location.locationId, own = counts(key);
-          return <button key={folder.folderId} type="button" className="chip" aria-pressed={group?.focus === key} onClick={() => browse.focusGroup(key)}>
-            <span>{folder.name}</span>{own && own.phase !== 'looking' && <small>{own.counts.media.toLocaleString('en-GB')}</small>}
-          </button>;
-        })}
-      </div>}
+    above: null,
+    toolbar: <>
+      {onModels && <PlaceSwitch place="files" onFiles={() => {}} onModels={onModels} onExplore={onFind ? () => onFind('') : undefined} />}
+      <details className="vf-folders"><summary>{focused?.name ?? 'All folders'}{away.length ? `, ${away.length} away` : ''} ▾</summary><div className="vf-folderpop">
+        <button type="button" onClick={() => browse.focusGroup(null)}>All folders {everything?.counts.media ?? ''}</button>
+        {open.view.folders.map(folder => <div key={folder.folderId}>
+          {folder.state === 'available' && folder.location ? <button type="button" onClick={() => browse.focusGroup(folder.location!.locationId)}>{folder.name} · {counts(folder.location.locationId)?.counts.media ?? 'Counting…'}</button> : <span>{folder.name} · away</span>}
+        </div>)}
+      </div></details>
     </>,
     notices: <>
       {session.error && <div className="mw-banner warning" role="alert"><span>{session.error}</span><button type="button" onClick={session.clearError}>Dismiss</button></div>}
@@ -226,7 +220,7 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
       {away.map(folder => <FolderNote key={folder.folderId} folder={folder} session={session} />)}
       <Dialogs session={session} which={dialogs.which} close={() => dialogs.set(null)} onRemoved={onVaults} />
     </>,
-    status: open.searchable ? null : <span className="fo-note">This vault's search could not be opened. File names can still be searched.</span>,
+    status: <><RecordBar session={session} />{open.searchable ? null : <span className="fo-note">This vault's search could not be opened. File names can still be searched.</span>}</>,
     empty: away.length === open.view.folders.length ? 'Every folder in this vault is away, so there is nothing to show yet.' : 'No pictures, recordings or documents here.',
   };
 }

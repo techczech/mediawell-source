@@ -58,6 +58,11 @@ function world(name: string): World {
     w.tasks = [task('Transcribe speech', ['audio', 'video'], { source: 'multiwell', id: 'transcription' }, { schedule: 'arrival', review: false, lastRun: run('finished', 212, 128) }),
       task('Describe pictures', ['image'], GEN), task('Find rent arrears in papers', ['document', 'pdf'], GEN, { schedule: 'idle' })];
   }
+  if (name === 'work-row-identity') {
+    w.tasks = [task('Describe pictures', ['pdf'], {source:'lmstudio',id:'qwen-vl-7b'}, {id:'pdf-description',instruction:'Read PDF pages'}),
+      task('Describe pictures', ['image'], {source:'lmstudio',id:'gemma-12b'}, {id:'picture-description',instruction:'Describe pictures separately'})];
+    w.cover.kinds.image!.waitingBy = {'picture-description': 3};
+  }
   if (name === 'work-running') w.tasks[0].lastRun = run('running', 47, 81);
   if (name === 'work-waiting') { w.models[2] = own('generation', 'Grounded answers', 3.1, 'absent'); }
   if (name === 'work-review') {
@@ -89,6 +94,12 @@ window.archiveDesktop = {
     list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async () => structuredClone(W.plan), searchCoverage: async (vault: string) => structuredClone(FIND_COVER[vault] ?? W.emb),
     models: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm } }),
     create: async (_vault: string, spec: TaskSpec) => { calls.push(`create:${spec.name}`); const row = task(spec.name, (spec.scope as { kinds: string[] }).kinds, spec.model); W.tasks.push(row); return row; },
+    edit: async (_vault: string, id: string, changes: Partial<TaskSpec>) => { if(Object.keys(changes).some(key=>!['name','instruction','model','output','scope','review','schedule'].includes(key)))throw Error('Unexpected edit field');calls.push(`edit:${id}`); const row=W.tasks.find(t=>t.id===id)!;Object.assign(row,changes);return row; },
+    sample: async (_vault:string,id:string,candidates?:unknown[]) => {calls.push(`sample:${id}:${candidates?.length ?? 1}`);return {...run('finished',2,0),runId:'sample-one'};},
+    sampleResults: async () => ({...run('finished',2,0),runId:'sample-one',candidates:[{model:{source:'multiwell',id:'generation'},instruction:'First instructions'},{model:{source:'multiwell',id:'generation'},instruction:'Second instructions'}],items:[{path:'synthetic/picture.jpg',candidate:0,state:'done',reason:null,result:{text:'First candidate description'}},{path:'synthetic/picture.jpg',candidate:1,state:'done',reason:null,result:{text:'Second candidate description'}}]}),
+    reviewItems: async (_vault:string,id:string) => ({items:calls.includes(`decision:${id}:accept`) ? [] : [{path:'synthetic/picture.jpg',fingerprint:'synthetic-fingerprint',revision:'synthetic-revision',entries:{description:{active:{text:'Accepted earlier description',model:'Earlier local model'}}},proposals:[{id:'proposal-one',field:'description',text:'Proposed new description',model:'Synthetic model',instruction_version:'instruction-v2',generated_at:'2026-11-04',task:id}]}],nextOffset:null,unreadable:0}),
+    decideProposal: async (_vault:string,id:string,_path:string,_proposal:string,action:string) => {calls.push(`decision:${id}:${action}`);return {saved:true};},
+    archiveItems: async () => ({items:[],categories:[],nextOffset:null,unreadable:0}),
     run: async (_vault: string, id: string) => { calls.push(`run:${id}`); return { cancelled: true as const }; },
     pause: async (_vault: string, id: string) => { calls.push(`pause:${id}`); return run('paused', 47, 81); }, stop: async (_vault: string, id: string) => { calls.push(`stop:${id}`); return run('stopped', 47, 81); },
     status: async () => run('running', 1, 1), makeSearchable: async () => { calls.push('makeSearchable'); return { state: 'queued' }; }, find: async () => FOUND,
@@ -167,47 +178,55 @@ const check = (ok: boolean, what: string) => { if (!ok) failures.push(what); };
 const setValue = (el: HTMLInputElement, value: string) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value); el.dispatchEvent(new Event('input', { bubbles: true })); };
 
 async function checks() {
-  const scene = async (name: string, ready: string) => { calls.length = 0; draw(name); check(await until(() => text().includes(ready)), `${name}: never showed "${ready}"`); };
-  // Models
-  await scene('work-fresh', 'Starter tasks');
-  check(buttons('Use this task').length === 4, 'fresh: four starters can be used');
-  check(buttons('See models').length === 1 && /Needs a face model that MultiWell does not have yet/.test(text()), 'fresh: Find faces is unavailable and says why');
-  check(/Words readable\s*0 of 450/.test(text()) && /0 of 340/.test(text()) && /340 recordings: 220 audio, 120 video/.test(text()), 'fresh: counts read 0 of 340 and name the kinds');
-  check(!/This vault's tasks/.test(text()), 'fresh: no task table');
-  check(/Local only is on for this vault/.test(text()), 'fresh: Local only is on by default');
-  check(/Find things in this vault/.test(text()) && /Runs on this Mac/.test(text()) && /not measured on this Mac yet/.test(text()), 'fresh: search plan says where it runs and promises no time');
-  await click('Use this task', 1);                       // Describe pictures
-  check(calls.includes('create:Describe pictures'), 'starter creates its task and nothing runs');
-  check(!calls.some(c => c.startsWith('run:')), 'starter does not run the task');
-  await scene('work-fresh', 'Starter tasks');
-  await click('Use this task', 0);
-  check(calls.includes('processing') && !calls.some(c => c.startsWith('create:Transcribe')), 'Transcribe speech goes to processing, not to a task the engine cannot run');
-  await click('Model shelf'); check(calls.includes('shelf:'), 'Model shelf button opens the shelf');
-  await scene('work-usual', "This vault's tasks");
-  check(!/Starter tasks/.test(text()), 'usual: starters are gone once something is done');
-  check(/Words readable\s*120 of 450/.test(text()), 'usual: Words readable counts items with words in the index, not scanned pages');
-  check(/No review needed/.test(text()) && /212 results made, 128 still to do/.test(text()), 'usual: Transcribe speech row says what it made');
-  await click('Run', 1); check(calls.some(c => c.startsWith('run:describe-pictures')), 'Run calls the run verb');
-  check(await until(() => /Nothing was sent, and the task did not run/.test(text())), 'a cancelled run says nothing was sent');
-  check(!buttons('Edit').length && !buttons('New task').length, 'no Edit or New task control (ticket 30)');
-  await scene('work-running', 'Running:');
-  check(/47 of 128 items/.test(text()) && buttons('Pause').length === 2 && buttons('Stop').length === 1, 'running: banner with Pause and Stop, row with Pause');
-  await click('Stop'); check(calls.includes('stop:run1'), 'Stop calls stop');
-  await scene('work-waiting', 'waiting for a model');
-  check(/2 tasks are waiting for a model that is not on this Mac/.test(text()) && /Grounded answers|Qwen2\.5-VL 3B/.test(text()) && /3\.1 GB to get/.test(text()), 'waiting: names the model and its real size');
-  check(buttons('Get this model').length >= 3 && /Get this model first/.test(text()), 'waiting: offers to get it, and the cards say so');
-  await click('Get this model', 0); check(calls.includes('shelf:generation'), 'Get this model opens the shelf on that model');
-  await scene('work-review', 'has finished');
-  check(/Find rent arrears in papers has finished\. 450 results are waiting for you\. Nothing has entered the record yet\./.test(text()), 'review: banner');
-  check((text().match(/waiting for review/g) ?? []).length === 1, 'review: only the task that made the results says they wait');
-  await scene('work-localoff', 'Local only is off');
-  check(/Leaves this Mac: OpenAI/.test(text()) && /It asks before it sends anything/.test(text()), 'localoff: external task says Leaves this Mac and asks first');
-  await click('Local only'); check(calls.includes('setLocalOnly:true'), 'ticking Local only is one call');
-  await scene('work-usual', 'Local only is on'); await click('Local only'); check(calls.includes('setLocalOnly:false'), 'unticking asks main, which asks the person');
+  const scene = async (name: string, ready: string) => { calls.length = 0; draw(name); check(await until(() => text().includes(ready)), `${name}: never showed "${ready}"`); if(name.startsWith('work-')) check(await until(()=>!!document.querySelector('.pt-row:not(:disabled)')),`${name}: task coverage did not load`); };
+  // Process and triage: real task configuration and review, no implicit run.
+  await scene('work-fresh', 'Process and triage');
+  check(document.querySelectorAll('.pt-row').length === 4, 'one worklist contains the four starter outcomes');
+  check(!document.querySelector('.mx-ban'), 'no stacked running, waiting or review banners');
+  check(!!document.querySelector('input[type=checkbox]:checked'), 'vault remains local only');
+  (document.querySelectorAll<HTMLButtonElement>('.pt-row')[1]).click(); await delay(100);
+  check(text().includes('Configure and review task') || !!document.querySelector('[aria-label="Configure and review task"]'), 'starter opens task panel');
+  check(!calls.some(c=>c.startsWith('create:')||c.startsWith('run:')), 'opening configuration creates and runs nothing');
+  check(text().includes('610 items in scope'), 'configured picture task uses real coverage count');
+  await click('Save task');
+  check(calls.includes('create:Describe pictures') && !calls.some(c=>c.startsWith('run:')), 'Save persists task without running it');
+  check(await until(()=>text().includes('Accepted earlier description') && text().includes('Proposed new description')), 'accepted record and candidate appear side by side');
+  check(text().includes('Synthetic model') && text().includes('instruction-v2'), 'candidate retains model and instruction attribution');
+  await click('Accept into record');
+  check(calls.includes('decision:describe-pictures:accept'), 'review calls the scoped proposal decision');
+  const alternative=document.querySelectorAll<HTMLTextAreaElement>('.pt-panel>label textarea')[1];
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!.call(alternative,'Compare another description');alternative.dispatchEvent(new Event('input',{bubbles:true}));await delay(60);
+  await click('Try sample');
+  check(await until(()=>text().includes('First candidate description') && text().includes('Second candidate description')), 'sample results are compared side by side');
+  check(calls.includes('sample:describe-pictures:2'), 'comparison submits both explicit instruction candidates');
+  await click('Run on scope');
+  check(calls.includes('run:describe-pictures'), 'explicit Run uses saved task scope');
+  check(await until(()=>text().includes('Nothing was sent, and the task did not run.')), 'native run refusal is visible');
+  await scene('work-usual', 'Process and triage');
+  (document.querySelectorAll<HTMLButtonElement>('.pt-row')[1]).click();await delay(100);
+  const instructions=document.querySelector<HTMLTextAreaElement>('.pt-panel>label textarea')!;
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!.call(instructions,'Changed instructions');instructions.dispatchEvent(new Event('input',{bubbles:true}));await delay(60);
+  await click('Save task');check(calls.includes('edit:describe-pictures'), 'existing task edits use only editable spec fields');
+  await scene('work-row-identity', 'Process and triage');
+  let sameNameRows=[...document.querySelectorAll<HTMLButtonElement>('.pt-row')].filter(row=>row.querySelector('b')?.textContent==='Describe pictures');
+  check(sameNameRows.length===2,'same-name saved tasks both remain accessible');
+  check(!!sameNameRows[0]?.textContent?.includes('Qwen2.5-VL 7B') && !!sameNameRows[0]?.textContent?.includes('260'),'saved starter row uses edited model and PDF scope count');
+  check(!!sameNameRows[1]?.textContent?.includes('Gemma 3 12B') && !!sameNameRows[1]?.textContent?.includes('3 awaiting review'),'second same-name task retains its own model and review queue');
+  sameNameRows[0]?.click();await delay(100);
+  check(document.querySelector<HTMLTextAreaElement>('.pt-panel>label textarea')?.value==='Read PDF pages','starter opens its bound saved task');
+  await click('Close');
+  sameNameRows=[...document.querySelectorAll<HTMLButtonElement>('.pt-row')].filter(row=>row.querySelector('b')?.textContent==='Describe pictures');
+  sameNameRows[1]?.click();await delay(100);
+  check(document.querySelector<HTMLTextAreaElement>('.pt-panel>label textarea')?.value==='Describe pictures separately','duplicate-name row opens its distinct saved task');
+  await click('Accept into record');
+  check(calls.includes('decision:picture-description:accept') && !calls.includes('decision:pdf-description:accept'),'same-name task review preserves exact task authority');
+  await scene('work-running', 'Process and triage');
+  check(await until(()=>buttons('Pause').length>0 && buttons('Stop').length>0), 'running row has pause and stop');
+  await click('Stop');check(calls.includes('stop:run1'), 'Stop calls captured run');
   // Shelf
   await scene('shelf-usual', 'External services');
   check(buttons('Remove').length === 3 && /7\.1 GB in MultiWell's own models/.test(text()), 'shelf: three installed, 7.1 GB');
-  check(/Candidate, not available yet/.test(text()) && buttons('Get').length === 0, 'shelf: candidates carry no button');
+  check(!/Candidate, not available yet/.test(text()) && !document.querySelector('[data-part=legend]'), 'model management contains no candidate backlog or legend');
   check(/Loaded in LM Studio/.test(text()) && /Qwen2\.5-VL 7B/.test(text()), 'shelf: LM Studio models listed');
   check(buttons('Add key…').length === 4 && /No key added/.test(text()), 'shelf: four services, no key');
   await click('Remove', 1);
@@ -225,8 +244,8 @@ async function checks() {
   await scene('shelf-downloading', 'carries on while you work');
   check(/1\.0 GB of 2\.5 GB/.test(text()) && buttons('Cancel').length === 1, 'shelf downloading: progress and Cancel');
   await scene('shelf-packages', 'cannot run');
-  check(buttons('Prepare this Mac').length === 1 && /mlx_vlm/.test(text()), 'shelf packages: says which parts and offers Prepare this Mac');
-  await click('Prepare this Mac'); check(calls.includes('processing'), 'Prepare this Mac opens processing');
+  check(buttons('Check processing setup').length === 1 && /mlx_vlm/.test(text()), 'shelf packages: says which parts and offers Prepare this Mac');
+  await click('Check processing setup'); check(calls.includes('processing'), 'Prepare this Mac opens processing');
   await scene('shelf-failed', 'Download failed');
   check(buttons('Try again').length === 1 && /Check the network and free space/.test(text()), 'shelf failed: Try again');
   await scene('shelf-lmoff', 'LM Studio is not running');

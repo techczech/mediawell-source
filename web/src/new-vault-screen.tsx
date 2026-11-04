@@ -165,10 +165,10 @@ export function NewVaultScreen({ shell, existing, onBack, onCreated }: {
                   <span className="mx-bx">{on && <Check size={12} strokeWidth={3.5} aria-hidden="true" />}</span><span className="nv-optt"><span>{starter.name}</span><small>{note}</small></span>
                 </button>;
               })}
-              <p className="vs-line nv-line" data-part="firstsummary"><span>{skipping || !chosenStarters.length ? 'Nothing will run. Choose tasks later from Models.'
+              <p className="vs-line nv-line" data-part="firstsummary"><span>{skipping || !chosenStarters.length ? 'Nothing will run. Choose tasks later from Process and triage.'
                 : `Runs on this Mac.${toGet && toGet.length ? ` Downloads ${gigabytes(toGet.reduce((sum, row) => sum + row.size_bytes, 0))} once.` : ''} How long it takes is not measured on this Mac yet. You can use the vault meanwhile.`}</span></p>
               <button type="button" role="checkbox" aria-checked={skipping} className={`mx-opt${skipping ? ' on' : ''}`} data-part="skipfirst" onClick={() => setSkipping(value => !value)}>
-                <span className="mx-bx">{skipping && <Check size={12} strokeWidth={3.5} aria-hidden="true" />}</span><span>{skipping ? 'Skipping. Choose later in Models' : 'Skip this step'}</span></button>
+                <span className="mx-bx">{skipping && <Check size={12} strokeWidth={3.5} aria-hidden="true" />}</span><span>{skipping ? 'Skipping. Choose later in Process and triage' : 'Skip this step'}</span></button>
             </div>}
           </div>
         </div>

@@ -174,7 +174,7 @@ const scenes: Record<string, () => Promise<void>> = {
   'newvault-empty': () => fillNewVault('empty'), 'newvault-ready': () => fillNewVault('ready'), 'newvault-changed': () => fillNewVault('changed'),
   'newvault-inside': () => fillNewVault('inside'), 'newvault-taken': () => fillNewVault('taken'),
   'vault-all': () => intoVault('Lecture archive'),
-  'vault-one': async () => { await intoVault('Lecture archive'); await click('.vf-chips .chip', 'Lectures 2025', false); await delay(100); },
+  'vault-one': async () => { await intoVault('Lecture archive'); await click('.vf-folderpop button', 'Lectures 2025', false); await delay(100); },
   'vault-missing': async () => { specs[0].folders[2].away = 'not-connected'; await intoVault('Lecture archive'); },
   'vault-recordaway': async () => { specs[0].record = { ...specs[0].record, path: '/Volumes/example/private-path Disk/Lecture archive record', disk: 'Archive Disk', away: 'not-connected' }; await intoVault('Lecture archive'); },
   'vault-busy': async () => { faults.busyGrant = true; await intoVault('Lecture archive'); },
@@ -255,24 +255,24 @@ async function checks() {
 
   await section('vault home: chips, counts, record', async () => {
     await intoVault('Lecture archive');
-    await until(() => all('.vf-chips .chip').length === 4, 'four chips');
-    check(text('.vf-chips').includes('All'), 'All chip');
+    await until(() => all('.vf-folderpop button').length === 4, 'four chips');
+    check(text('.vf-folderpop').includes('All'), 'All chip');
     check(text('.aw-loc').startsWith('Lecture archive') && /, 32 items/.test(text('.aw-loc')), 'location is the vault name and its real item count');
     check(text('.vf-record').includes('Record folder') && text('.vf-record').includes('~/Documents/Teaching/Lecture archive record'), 'the record folder is named with its place');
     check(!text('.vf-record').includes('up to date'), 'no claim the record is up to date without data');
     check(!byText('button', 'Browse by tag') && !byText('button', 'Works'), 'no tag or works controls without data');
-    check(!!byText('.vf-places button', 'Files') && !!byText('.vf-places button', 'Models') && q('.vf-places button[aria-pressed=true]')?.textContent === 'Files', 'Files and Models are two equal places, Files chosen');
-    await click('.vf-places button', 'Models');
-    await until(() => byText('.fo-seg button', 'Models') && text('.mx-stage').includes('Model shelf'), 'the Models place opens beside Files');
+    check(!!byText('.vf-places button', 'Files') && !!byText('.vf-places button', 'Process and triage') && q('.vf-places button[aria-pressed=true]')?.textContent === 'Files', 'Files and Models are two equal places, Files chosen');
+    await click('.vf-places button', 'Process and triage');
+    await until(() => byText('.fo-seg button', 'Process and triage') && text('.pt-stage').includes('Process and triage'), 'the Models place opens beside Files');
     check(text('.aw-loc').startsWith('Lecture archive') && text('.aw-back') === 'Your vaults', 'Models keeps the vault name and Back to Your vaults');
     await click('.vf-places button', 'Files');
-    await until(() => all('.vf-chips .chip').length === 4, 'Files brings the vault back with its chips');
+    await until(() => all('.vf-folderpop button').length === 4, 'Files brings the vault back with its chips');
     check(q('.aw-find input')?.getAttribute('aria-label') === 'Find in this vault', 'one search box: Find in this vault');
     const before = all('.mw-tile').length;
-    await click('.vf-chips .chip', 'Lectures 2025', false);
+    await click('.vf-folderpop button', 'Lectures 2025', false);
     await delay(100);
     check(all('.mw-tile').length < before && text('.aw-loc').includes('Lectures 2025'), 'a folder chip narrows the grid and the location');
-    await click('.vf-chips .chip', 'All', false);
+    await click('.vf-folderpop button', 'All', false);
     check(all('.mw-tile').length === before, 'All shows the whole vault again');
   });
 
@@ -336,8 +336,8 @@ async function checks() {
     check(first.includes('Needs a face model that MultiWell does not have yet') && (byText('[data-part=firsttasks] button', 'Find faces', false) as HTMLButtonElement).disabled, 'Find faces is shown as unavailable and says why');
     check(first.includes('Runs on this Mac.') && first.includes('not measured on this Mac yet'), 'the summary promises no time it has not measured');
     await click('[data-part=skipfirst]', 'Skip this step');
-    check(text('[data-part=firsttasks]').includes('Skipping. Choose later in Models') && text('[data-part=firstsummary]').includes('Nothing will run.') && !(byText('.nv-acts button', 'Create vault') as HTMLButtonElement).disabled, 'skipping says nothing will run and loses nothing else');
-    await click('[data-part=skipfirst]', 'Skipping. Choose later in Models');
+    check(text('[data-part=firsttasks]').includes('Skipping. Choose later in Process and triage') && text('[data-part=firstsummary]').includes('Nothing will run.') && !(byText('.nv-acts button', 'Create vault') as HTMLButtonElement).disabled, 'skipping says nothing will run and loses nothing else');
+    await click('[data-part=skipfirst]', 'Skipping. Choose later in Process and triage');
     // removing the first folder re-suggests from the next
     (q('[aria-label="Remove Interviews from the list"]') as HTMLElement).click();
     await delay(600);
@@ -387,7 +387,7 @@ async function checks() {
     nextFolderChoice = [issue('More', '~/More', null)];
     await click('.fo-pop [role=menuitem]', 'Add a folder…');
     await until(() => calls.includes('addFolders:1'), 'added');
-    await until(() => q('.vf-chips') && all('.vf-chips .chip').length === 4, 'the new folder is a chip');
+    await until(() => q('.vf-chips') && all('.vf-folderpop button').length === 4, 'the new folder is a chip');
     (q('[aria-label="Folder menu"]') as HTMLElement).click();
     await click('.fo-pop [role=menuitem]', 'Rename vault…');
     const input = await until(() => q('.vf-dialog input') as HTMLInputElement, 'rename dialog');

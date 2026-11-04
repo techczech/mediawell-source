@@ -3,3 +3,5 @@ body { background: #f8f7f3; }
 .bsw-root { --bsw-accent: #294f43; }
 .mediawell-connection { padding: 28px; max-width: 620px; line-height: 1.55; }
 .mediawell-connection button { border: 1px solid #294f43; border-radius: 6px; background: #294f43; color: white; padding: 9px 16px; }
+
+.mw-model-setting{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 0;border-bottom:1px solid var(--line)}.mw-model-setting>div{flex:1;min-width:200px}.mw-model-setting small{display:block}.mw-model-setting button{padding:6px 10px}

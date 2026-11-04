@@ -62,6 +62,31 @@ BUSY = 'Another task is running. Run this one when it has finished.'
 PREPARE_LATE = 'Finding out what this run would send took too long, so nothing was sent.'
 PREPARE_SECONDS = 1800
 
+# Conservative JSON-byte budgets (ASCII escaping is larger than the UTF-8 wire).
+# Leave headroom beneath the bridge's 4 MiB hard ceiling, including page metadata.
+RECORD_PAGE_BYTES = 512 * 1024
+REVIEW_CANDIDATE_BYTES = 480 * 1024
+RECORD_SCAN_PAGE = 128
+REVIEW_TOO_LARGE = ('This candidate or its accepted comparison is too large to review here. '
+                    'Reject it without accepting, or shorten it in the canonical record and refresh. '
+                    'Nothing was truncated or accepted.')
+
+
+def _json_bytes(value):
+    return len(json.dumps(value).encode('utf-8'))
+
+
+def _review_item(record, path, proposal):
+    # Only current accepted text for this candidate's field. No history or unrelated fields.
+    active = record.machine_entry(proposal['field'])
+    entries = {proposal['field']: {'active': {key: value for key, value in active['active'].items()
+                                           if key in ('text', 'model', 'provider')}}} if active else {}
+    return {'path': path, 'fingerprint': record.meta['fingerprint'], 'revision': record._base,
+            'proposals': [{key: value for key, value in proposal.items() if key in
+                           ('id', 'field', 'text', 'edited_text', 'model', 'provider', 'instruction_version', 'generated_at', 'task')}],
+            'entries': entries}
+
+
 
 class _Revoked(Exception):
     """The job was told to stop: nothing more is written, whatever the model just returned."""
@@ -829,6 +854,151 @@ class TaskRuns:
             raise TaskError('This run is not a sample.')
         return {**self._view(run), 'candidates': run['plan']['candidates'], 'items': ledger.items(runId)}
 
+    def archiveItems(self, offset=0, tag=None):
+        """Bounded accepted-record previews. Canonical tags and records remain intact."""
+        if type(offset) is not int or offset < 0 or tag is not None and (not isinstance(tag, str) or len(tag) > 200):
+            raise TaskError('Choose a page and category.')
+        items, categories, unreadable, used = [], set(), 0, 16384 + 128 * 1204
+        limited = False
+        next_offset = None
+        for index, row in enumerate(self.store.rebuild()):
+            if index < offset:
+                continue
+            self._watch()
+            if index - offset >= RECORD_SCAN_PAGE or len(items) >= 40:
+                next_offset = index
+                break
+            if not hasattr(row, 'path'):
+                unreadable += 1
+                continue
+            all_tags = dict.fromkeys([*row.tags, *row.machine_tags])
+            tags = []
+            tags_limited = False
+            for value in all_tags:
+                if len(value) > 200:
+                    tags_limited = limited = True
+                    continue
+                if len(categories) < 128 or value in categories:
+                    categories.add(value)
+                else:
+                    limited = True
+                if len(tags) < 64:
+                    tags.append(value)
+                else:
+                    tags_limited = True
+            if tag and tag not in all_tags:
+                continue
+            item = {'path': row.path, 'kind': row.kind, 'tags': tags, 'tagsLimited': tags_limited,
+                    'description': row.machine.get('description', '')[:2000]}
+            size = _json_bytes(item)
+            if used + size > RECORD_PAGE_BYTES:
+                next_offset = index
+                break
+            items.append(item)
+            used += size
+        return {'items': items, 'categories': sorted(categories), 'categoriesLimited': limited,
+                'nextOffset': next_offset, 'unreadable': unreadable}
+
+    def reviewItems(self, taskId, offset=0):
+        """At most 20 candidates/512 KiB; an explicit cursor also advances within a record.
+
+        Cursor revision/path pin the intra-record position. A changed record requires refresh,
+        rather than silently skipping a newly pending candidate after a decision or external edit.
+        """
+        self.tasks.get(taskId)
+        cursor = offset if isinstance(offset, dict) else None
+        if cursor is not None:
+            if (set(cursor) != {'record', 'proposal', 'path', 'revision'}
+                    or any(type(cursor[k]) is not int or cursor[k] < 0 for k in ('record', 'proposal'))
+                    or not isinstance(cursor['path'], str) or len(cursor['path']) > 4096
+                    or not isinstance(cursor['revision'], str) or len(cursor['revision']) != 64):
+                raise TaskError('Choose a page of results. Refresh the results.')
+            start, proposal_start = cursor['record'], cursor['proposal']
+        elif type(offset) is int and offset >= 0:
+            start, proposal_start = offset, 0
+        else:
+            raise TaskError('Choose a page of results.')
+        items, blocked, unreadable, used, count = [], [], 0, 16384, 0
+        next_offset = None
+        found_cursor = cursor is None
+        for index, row in enumerate(self.store.rebuild()):
+            if index < start:
+                continue
+            self._watch()
+            if index - start >= RECORD_SCAN_PAGE or count >= 20:
+                next_offset = index
+                break
+            if not hasattr(row, 'path'):
+                if index == start and cursor:
+                    raise TaskError('The record changed. Refresh the results.')
+                unreadable += 1
+                continue
+            try:
+                record = self.store.load(row.path)
+            except (RecordError, OSError):
+                record = None
+            if index == start and cursor:
+                if record is None or row.path != cursor['path'] or record._base != cursor['revision']:
+                    raise TaskError('The record changed. Refresh the results.')
+                found_cursor = True
+            if record is None:
+                unreadable += 1
+                continue
+            proposals = [p for p in record.pending_proposals() if record._task_of(p) == taskId]
+            begin = proposal_start if index == start else 0
+            for position in range(begin, len(proposals)):
+                proposal = proposals[position]
+                here = {'record': index, 'proposal': position, 'path': row.path, 'revision': record._base}
+                if count >= 20:
+                    return {'items': items, 'blocked': blocked, 'nextOffset': here, 'unreadable': unreadable}
+                item = _review_item(record, row.path, proposal)
+                size = _json_bytes(item)
+                if size > REVIEW_CANDIDATE_BYTES:
+                    refusal = {'path': row.path, 'proposalId': proposal['id'], 'revision': record._base, 'reason': REVIEW_TOO_LARGE}
+                    size = _json_bytes(refusal)
+                    target, value = blocked, refusal
+                else:
+                    target, value = items, item
+                if used + size > RECORD_PAGE_BYTES:
+                    return {'items': items, 'blocked': blocked, 'nextOffset': here, 'unreadable': unreadable}
+                target.append(value)
+                used += size
+                count += 1
+        if not found_cursor:
+            raise TaskError('The record changed. Refresh the results.')
+        return {'items': items, 'blocked': blocked, 'nextOffset': next_offset, 'unreadable': unreadable}
+
+    def decideProposal(self, taskId, path, proposalId, action, revision, text=None):
+        """Use existing optimistic record writes; bind the decision to task, source and proposal."""
+        self.tasks.get(taskId)
+        if action not in ('accept', 'edit', 'reject') or not isinstance(path, str) or not isinstance(proposalId, str):
+            raise TaskError('Choose a proposal and a review action.')
+        if action == 'edit' and (not isinstance(text, str) or not text.strip() or len(text) > 32000):
+            raise TaskError('Edited text must contain 1 to 32,000 characters.')
+        record = self.store.load(path)
+        if record is not None and (not isinstance(revision, str) or record._base != revision):
+            raise TaskError('The record changed since it was shown. Refresh before deciding.')
+        proposal = next((p for p in record.pending_proposals() if p['id'] == proposalId and record._task_of(p) == taskId), None) if record else None
+        if proposal is None:
+            raise TaskError('This proposal changed or was already reviewed. Refresh the results.')
+        if action != 'reject' and _json_bytes(_review_item(record, path, proposal)) > REVIEW_CANDIDATE_BYTES:
+            raise TaskError(REVIEW_TOO_LARGE)
+        identity = self.store.identify(path)
+        if identity.fingerprint != record.meta['fingerprint'] or proposal['input_digest'] != identity.fingerprint:
+            raise TaskError('The original changed. This proposal cannot be accepted or edited.')
+        if action == 'edit':
+            record.edit_proposal(proposalId, text)
+        elif action == 'accept':
+            record.accept_proposal(proposalId)
+        else:
+            record.reject_proposal(proposalId)
+        def still_current():
+            self._watch()
+            if self.store.identify(path).fingerprint != identity.fingerprint:
+                raise TaskError('The original changed during review. Refresh the results.')
+        self.store.save(record, still_current)
+        return {'saved': True}
+
     def coverage(self):
         return coverage(self.store)
 
@@ -946,7 +1116,7 @@ class TaskRuns:
         return {'started': None}
 
 
-VERBS = {'list': (), 'get': ('taskId',), 'create': ('spec',), 'edit': ('taskId', 'changes'), 'run': ('taskId',),
+VERBS = {'archiveItems': ('offset', 'tag'), 'reviewItems': ('taskId', 'offset'), 'decideProposal': ('taskId', 'path', 'proposalId', 'action', 'revision', 'text'), 'list': (), 'get': ('taskId',), 'create': ('spec',), 'edit': ('taskId', 'changes'), 'run': ('taskId',),
          'sample': ('taskId', 'candidates'), 'status': ('runId',), 'pause': ('runId',), 'stop': ('runId',),
          'failures': ('runId', 'offset'), 'sampleResults': ('runId',), 'coverage': (), 'reask': ('taskId', 'path'),
          'timeRange': ('taskId', 'scope', 'model'), 'tick': ('idleSeconds',), 'models': ('kind',),

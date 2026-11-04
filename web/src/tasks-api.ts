@@ -37,6 +37,12 @@ export type RunAnswer = Partial<RunView> & { cancelled?: true; preparing?: true 
 
 export type TaskBridge = {
   list(vault: string): Promise<TaskRow[]>;
+  edit(vault: string, task: string, changes: Partial<TaskSpec>): Promise<TaskRow>;
+  sample(vault: string, task: string, candidates?: {model: TaskSpec['model']; instruction: string}[]): Promise<RunAnswer>;
+  sampleResults(vault: string, run: string): Promise<RunView & {candidates: {model: TaskSpec['model']; instruction: string}[]; items: {path: string; candidate: number; state: string; reason: string | null; result: {text?: string} | null}[]}>;
+  archiveItems?(vault: string, offset?: number, tag?: string): Promise<{items: {path: string; kind: string; tags: string[]; tagsLimited?: boolean; description: string}[]; categories: string[]; categoriesLimited?: boolean; nextOffset: number | null; unreadable: number}>;
+  reviewItems?(vault: string, task: string, offset?: ReviewOffset): Promise<ReviewPage>;
+  decideProposal?(vault: string, task: string, path: string, proposal: string, action: 'accept' | 'edit' | 'reject', revision: string, text?: string): Promise<{saved: boolean}>;
   create(vault: string, spec: TaskSpec): Promise<TaskRow>;
   run(vault: string, task: string): Promise<RunAnswer>;
   status(vault: string, run: string): Promise<RunView>;
@@ -144,6 +150,7 @@ const lastWords = (run: RunView | null, task: TaskRow, external: boolean) => {
   if (!run) return external ? 'Not run yet. It asks before it sends anything.' : 'Not run yet.';
   const when = run.finishedAt ? new Date(run.finishedAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : '';
   const made = `${noun(run.done, 'result')} made`;
+  if (run.state === 'queued') return `Queued.${run.reason ? ` ${run.reason}` : ''}`;
   if (run.state === 'finished') return `${when ? `${when}. ` : ''}${made}${run.remaining ? `, ${run.remaining} still to do` : ''}${run.failed ? `, ${run.failed} could not be done` : ''}.`;
   if (run.state === 'stopped' || run.state === 'refused') return `${when ? `${when}. ` : ''}Stopped: ${made}, ${run.remaining} still to do.${run.reason ? ` ${run.reason}` : ''}`;
   return `${made}, ${run.remaining} still to do.`;
@@ -206,3 +213,10 @@ export function starterCount(starter: Starter, cover: Coverage): string {
 }
 /** Download words for a model of MultiWell's own that is not on this Mac yet: the engine's real size, no time promised. */
 export const downloadWords = (row: DesktopModelRow | null) => row ? `${gigabytes(row.size_bytes)} to get` : 'its size is not known yet';
+
+export type ReviewItem = {path: string; fingerprint: string; revision: string; proposals: {id: string; field: string; text: string; edited_text?: string; model: string; provider?: string; instruction_version: string; generated_at: string; task?: string}[]; entries: Record<string, {active: {text: string; model: string; provider?: string}}>};
+/** Record position plus an exact revision while paging inside that record. Numeric offsets
+ * remain supported at record boundaries. Changes require a refresh from the first page. */
+export type ReviewCursor = {record: number; proposal: number; path: string; revision: string};
+export type ReviewOffset = number | ReviewCursor;
+export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; unreadable: number; blocked?: {path: string; proposalId: string; revision: string; reason: string}[]};
