@@ -41,7 +41,7 @@ from .embedding_space import SEARCH_MODEL, places_status, space_for
 from .ingestion import chunk_cues
 from .media_sources import MAX_IMAGE_BYTES, image_jpeg
 from .pdf_pages import blank
-from .storage import database, index_root
+from .storage import current_vault, database, index_root
 from .task_input import (DEFAULT_FRAME_SECONDS, NOT_PLAYABLE, UNREADABLE, _bytes_of, _checked_head, frame_times, item_content, open_pdf, open_video, slide_pages)
 from .task_models import ItemFailed, ModelRef, ModelRefused, model_info
 from .task_scope import listed, readable, time_range
@@ -395,16 +395,25 @@ def plan(store, *, busy=False, watch=None):
     measures = ledger.measures(ModelRef(**SEARCH_MODEL).key)
     with database() as db:
         vectors = db.execute('SELECT count(*) n FROM index_places').fetchone()['n']
-    return {'items': len(entries), 'toDo': outstanding, 'coverage': covered, 'blocked': _blocked(state, covered, busy),
+    activity = busy() if callable(busy) else busy
+    return {'items': len(entries), 'toDo': outstanding, 'coverage': covered, 'blocked': _blocked(state, covered, activity), 'blocker': activity or None,
             'model': {'name': state['name'], 'status': state.get('status'), 'sizeBytes': state['size_bytes'], 'downloadBytes': 0 if on_mac else state['size_bytes']},
             'time': time_range(outstanding, measures) | {'basis': TIME_BASIS}, 'runs': 'this-mac', 'leaves': False,
             'rebuild': {'needed': not covered['compatible'], 'vectors': vectors, 'cost': REBUILD_COST}}
 
 
+def readiness(busy=False):
+    """Current admission gates without walking sources or reading their contents."""
+    from .desktop_models import model_state
+    state = model_state('embedding')
+    return {'blocked': _blocked(state, {'compatible': places_status()['compatible']}, busy), 'blocker': busy or None,
+            'model': {'name': state['name'], 'status': state.get('status'), 'sizeBytes': state['size_bytes'],
+                      'downloadBytes': 0 if state.get('status') == 'ready' else state['size_bytes']}}
+
+
 def blocked(busy=False):
     """The same answer for Start, without listing the folders: it holds the control lock."""
-    from .desktop_models import model_state
-    return _blocked(model_state('embedding'), {'compatible': places_status()['compatible']}, busy)
+    return readiness(busy)['blocked']
 
 
 def _blocked(state, covered, busy):
@@ -417,5 +426,17 @@ def _blocked(state, covered, busy):
     if state.get('status') != 'ready':
         return f"Download {state['name']} first."
     if busy:
-        return 'Another task is running. Start this one when it has finished.'
+        if not isinstance(busy, dict):
+            return 'Another task is running. Start this one when it has finished.'
+        operation = busy.get('operation')
+        if operation == 'task':
+            where = 'another vault' if busy.get('vaultId') and busy['vaultId'] != current_vault() else 'this vault' if busy.get('vaultId') else 'an unidentified vault'
+            identity = f" (run {busy['runId'][:8]})" if busy.get('runId') else ''
+            work = f'A task in {where}{identity}'
+        else:
+            work = {'import': 'An import', 'process': 'Library processing', 'download': 'A model download'}.get(operation, 'An unidentified engine job')
+        if busy.get('state') in {'idle', 'paused', 'error'} and operation != 'download':
+            return f'{work} is finishing or recovering. Waiting for its owned worker to stop; availability is checked automatically.'
+        progress = f" ({busy['completed']} of {busy['queued']} items)" if busy.get('queued') else ''
+        return f'{work} is running{progress}. Availability is checked automatically.'
     return None

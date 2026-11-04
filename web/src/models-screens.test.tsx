@@ -91,7 +91,7 @@ let removeFails = false;
 window.archiveDesktop = {
   version: 'synthetic-renderer',
   tasks: {
-    list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async () => structuredClone(W.plan), searchCoverage: async (vault: string) => structuredClone(FIND_COVER[vault] ?? W.emb),
+    list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async () => structuredClone(W.plan), searchReadiness: async () => structuredClone(W.plan), searchCoverage: async (vault: string) => structuredClone(FIND_COVER[vault] ?? W.emb),
     models: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm } }),
     create: async (_vault: string, spec: TaskSpec) => { calls.push(`create:${spec.name}`); const row = task(spec.name, (spec.scope as { kinds: string[] }).kinds, spec.model); W.tasks.push(row); return row; },
     edit: async (_vault: string, id: string, changes: Partial<TaskSpec>) => { if(Object.keys(changes).some(key=>!['name','instruction','model','output','scope','review','schedule'].includes(key)))throw Error('Unexpected edit field');calls.push(`edit:${id}`); const row=W.tasks.find(t=>t.id===id)!;Object.assign(row,changes);return row; },

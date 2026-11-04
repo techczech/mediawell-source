@@ -33,7 +33,7 @@ import time
 
 from .desktop_config import DesktopError
 from .index_places import held as held_places
-from .task_embedding import REBUILD_COST, EmbedWork, coverage as search_coverage, plan as search_plan, blocked as search_blocked, still_reachable, task_spec as search_task
+from .task_embedding import REBUILD_COST, EmbedWork, coverage as search_coverage, plan as search_plan, blocked as search_blocked, readiness as search_readiness, still_reachable, task_spec as search_task
 from .embedding_space import ask_rebuild, makes_vectors, places_status, rebuild_places
 from .task_input import DEFAULT_FRAME_SECONDS, check_size, item_parts
 from .task_models import (CANNOT_READ, LEAVES, NOT_CONFIRMED, ItemFailed, ModelRef, ModelRefused, ModelRequest, ModelUnavailable, NeedsConfirmation, call_model,
@@ -1010,7 +1010,13 @@ class TaskRuns:
 
     def searchPlan(self):
         """Download, time and place for the whole vault, or why it cannot start."""
-        return search_plan(self.store, busy=self.manager.busy(), watch=self._watch)
+        return search_plan(self.store, busy=self.manager.activity, watch=self._watch)
+
+    def searchReadiness(self):
+        self._watch()
+        value = search_readiness(self.manager.activity())
+        self._watch()
+        return value
 
     def searchCoverage(self):
         return search_coverage(self.store, self._watch)
@@ -1018,7 +1024,7 @@ class TaskRuns:
     def makeSearchable(self):
         """The whole vault, in one action. The plan is the run's rows in the ledger, so it survives
         anything, and Run carries on from where it got to. Nothing here lists a folder."""
-        reason = search_blocked(self.manager.busy())
+        reason = search_blocked(self.manager.activity())
         if reason:
             raise TaskError(reason)
         ours = search_task()
@@ -1121,9 +1127,9 @@ VERBS = {'archiveItems': ('offset', 'tag'), 'reviewItems': ('taskId', 'offset'),
          'failures': ('runId', 'offset'), 'sampleResults': ('runId',), 'coverage': (), 'reask': ('taskId', 'path'),
          'timeRange': ('taskId', 'scope', 'model'), 'tick': ('idleSeconds',), 'models': ('kind',),
          'askRun': ('taskId',), 'askSample': ('taskId', 'candidates'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',),
-         'searchPlan': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',)}
-# These walk the vault's folders and write nothing, so they do not hold the control lock (browse_api).
-READ_ONLY_VERBS = frozenset({'searchPlan', 'searchCoverage'})
+         'searchPlan': (), 'searchReadiness': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',)}
+# These reads do not admit work. Folder walks and readiness hold no control lock (browse_api).
+READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage'})
 
 
 def handle(manager, place, verb, args):

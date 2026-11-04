@@ -22,7 +22,12 @@ export type TaskRow = Omit<TaskSpec, 'output' | 'model'> & {
 export type KindCover = { items: number; recorded: number; fields: Record<string, number>; waiting: number; /** Proposals awaiting review, by the task that made them. */ waitingBy?: Record<string, number> };
 export type Coverage = { kinds: Partial<Record<Kind, KindCover>>; unreadable_records: number };
 export type EmbedCover = { kinds: Partial<Record<Kind, { items: number; embedded: number; changed: number; waiting: number; places: number; words: number }>>; total: { items: number; embedded: number; changed: number; waiting: number; places: number; words: number }; removed: number; compatible: boolean };
-export type SearchPlan = {
+export type SearchReadiness = {
+  blocked: string | null;
+  blocker?: { operation: string; model?: string | null; runId?: string | null; vaultId?: string | null; state: string; phase: string; completed: number; queued: number } | null;
+  model: { name: string; status: string; sizeBytes: number; downloadBytes: number };
+};
+export type SearchPlan = SearchReadiness & {
   items: number; toDo: Partial<Record<Kind, number>>; coverage: EmbedCover; blocked: string | null;
   model: { name: string; status: string; sizeBytes: number; downloadBytes: number };
   time: { measured: boolean; items: number; low_seconds?: number; high_seconds?: number }; runs: 'this-mac'; leaves: false;
@@ -50,6 +55,7 @@ export type TaskBridge = {
   stop(vault: string, run: string): Promise<RunView>;
   coverage(vault: string): Promise<Coverage>;
   searchPlan(vault: string): Promise<SearchPlan>;
+  searchReadiness(vault: string): Promise<SearchReadiness>;
   searchCoverage(vault: string): Promise<EmbedCover>;
   makeSearchable(vault: string): Promise<RunAnswer>;
   models(vault: string, kind?: string): Promise<Offers>;

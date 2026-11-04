@@ -14,7 +14,7 @@ function fixture({ started = {}, places = {}, opened = ['a', 'b'] } = {}) {
     if (body.verb === 'tick') return Response.json({ started: started[body.vaultId] ?? null });
     return Response.json({ ok: true });
   } };
-  const vaults = { workPlace: async id => (id in places ? places[id] : PLACE), opened: () => opened };
+  const vaults = { workPlace: async id => (id in places ? places[id] : PLACE), opened: () => opened, stillHeld: () => true };
   return { calls, runtime, vaults };
 }
 
@@ -84,7 +84,7 @@ test('review decisions carry the shown revision and fail before engine access fo
   assert.equal(calls.length,1);
 });
 
-for (const verb of ['archiveItems', 'reviewItems']) {
+for (const verb of ['archiveItems', 'reviewItems', 'searchReadiness']) {
   for (const during of ['reply', 'decode']) {
     test(`${verb} refuses revocation during ${during}`, async () => {
       const { createTaskAuthority } = await tasks();
@@ -100,7 +100,7 @@ for (const verb of ['archiveItems', 'reviewItems']) {
       } };
       const vaults = { workPlace: async () => ({ ...PLACE, epoch: 7 }), stillHeld: (id, epoch) => id === 'a' && epoch === 7 && held };
       const authority = createTaskAuthority({runtime, vaults});
-      const pending = verb === 'archiveItems' ? authority[verb]('a') : authority[verb]('a', 'task');
+      const pending = verb !== 'reviewItems' ? authority[verb]('a') : authority[verb]('a', 'task');
       await new Promise(resolve => setImmediate(resolve));
       held = false; release();
       await assert.rejects(pending, /vault|folder|access/i);
@@ -118,4 +118,17 @@ test('record reads carry typed cursor and mutations keep their existing completi
   assert.deepEqual(calls[0][1].args, {taskId:'task', offset:cursor});
   vaults.stillHeld = () => false;
   assert.deepEqual(await authority.decideProposal('a','task','synthetic/a.txt','p','reject','revision'), {ok:true});
+});
+
+test('search readiness carries only the checked vault and accepts no arguments', async () => {
+  const { createTaskAuthority, installTaskIpc } = await tasks();
+  const { calls, runtime, vaults } = fixture();
+  const authority = createTaskAuthority({ runtime, vaults });
+  const handlers = new Map();
+  installTaskIpc({ ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) }, validateMain: event => { assert.equal(event, 'trusted'); }, authority });
+  await handlers.get('mediawell:task-searchReadiness')('trusted', 'a');
+  assert.deepEqual(calls[0], ['task', { vaultId: 'a', verb: 'searchReadiness', args: {}, ...PLACE }]);
+  assert.throws(() => handlers.get('mediawell:task-searchReadiness')('untrusted', 'a'));
+  assert.throws(() => handlers.get('mediawell:task-searchReadiness')('trusted', 'a', { path: '/untrusted' }), /Invalid task request/);
+  assert.equal(calls.length, 1);
 });

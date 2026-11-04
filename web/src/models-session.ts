@@ -25,38 +25,58 @@ export function useModelWork(vaultId: string) {
   const [busy, setBusy] = useState<string | null>(null);
   const alive = useRef(true);
   const loadId = useRef(0);
+  const fullLoads = useRef(0);
   const actionLock = useRef(false);
   const currentVault = useRef(vaultId); currentVault.current = vaultId;
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
-  /** `full` also asks for the search coverage and plan, which list the folders; a poll only asks for the task states. */
+  /** Full reads list the folders; polls read only task states and current admission gates. */
   const load = useCallback(async (full = true) => {
     if (!bridge || !vaultId) return;
     const turn = ++loadId.current;
+    if (full) fullLoads.current++;
     const [list, covered, state, offers, searchedNow, planned] = await Promise.allSettled([
-      bridge.list(vaultId), bridge.coverage(vaultId), desktopApi.state(), full ? bridge.models(vaultId) : Promise.resolve(null),
-      full ? bridge.searchCoverage(vaultId) : Promise.resolve(null), full ? bridge.searchPlan(vaultId) : Promise.resolve(null)]);
+      bridge.list(vaultId), full ? bridge.coverage(vaultId) : Promise.resolve(null), full ? desktopApi.state() : Promise.resolve(null), full ? bridge.models(vaultId) : Promise.resolve(null),
+      full ? bridge.searchCoverage(vaultId) : Promise.resolve(null), full ? bridge.searchPlan(vaultId) : bridge.searchReadiness(vaultId)]);
+    if (full) fullLoads.current--;
     if (!alive.current || currentVault.current !== vaultId || turn !== loadId.current) return;
-    if (list.status === 'fulfilled' && covered.status === 'fulfilled') { setTasks(list.value); setCover(covered.value); setReadError(''); }
+    if (list.status === 'fulfilled' && covered.status === 'fulfilled') { setTasks(list.value); if (covered.value) setCover(covered.value); setReadError(''); }
     else setReadError(vaultRefusal(list.status === 'rejected' ? list.reason : covered.status === 'rejected' ? covered.reason : null, 'MultiWell could not read the model work of this vault.'));
-    if (state.status === 'fulfilled') setModels(state.value.models as DesktopModelRow[]);
+    if (state.status === 'fulfilled' && state.value) setModels(state.value.models as DesktopModelRow[]);
     if (offers.status === 'fulfilled' && offers.value) setOffered(offers.value.models);
     if (searchedNow.status === 'fulfilled' && searchedNow.value) setSearched(searchedNow.value);
-    if (planned.status === 'fulfilled' && planned.value) { setPlan(planned.value); setPlanError(''); }
-    else if (planned.status === 'rejected') setPlanError(vaultRefusal(planned.reason, 'MultiWell could not work out what making this vault searchable would take.'));
+    if (planned.status === 'fulfilled' && planned.value) { setPlan(previous => full ? planned.value as SearchPlan : previous ? { ...previous, ...planned.value } : null); setPlanError(''); }
+    else if (planned.status === 'rejected') {
+      const message = vaultRefusal(planned.reason, 'MultiWell could not check search readiness. It will check again automatically.');
+      setPlanError(message);
+      setPlan(previous => previous ? { ...previous, blocked: message, blocker: null } : null);
+    }
   }, [bridge, vaultId]);
 
-  useEffect(() => { setCover(null); setTasks([]); setSearched(null); setPlan(null); setNote(''); setError(''); setReadError(''); setOffered([]); setBusy(null); actionLock.current=false; void load(true); }, [load]);
+  useEffect(() => { setCover(null); setTasks([]); setSearched(null); setPlan(null); setPlanError(''); setNote(''); setError(''); setReadError(''); setOffered([]); setBusy(null); actionLock.current=false; void load(true); }, [load]);
 
   const view: WorkView | null = cover ? workView({ cover: cover ?? EMPTY, searched, tasks, models, offered }) : null;
   const running = tasks.some(task => task.lastRun && [...ACTIVE, 'queued'].includes(task.lastRun.state));
   const wasRunning = useRef(false);
   useEffect(() => {const finished = wasRunning.current && !running;wasRunning.current=running;if(finished)void load(true);},[running,load]);
   useEffect(() => {
-    if (!running) return;
-    const timer = setInterval(() => { void load(false); }, POLL_MS);
+    if (!running && !plan?.blocked && !planError) return;
+    let pending = false;
+    const timer = setInterval(() => {
+      if (pending || fullLoads.current) return;
+      pending = true;
+      void load(!plan).finally(() => { pending = false; });
+    }, POLL_MS);
     return () => clearInterval(timer);
-  }, [running, load]);
+  }, [running, !!plan?.blocked, !!planError, load]);
+
+  useEffect(() => {
+    const focus = () => { if (!fullLoads.current) void load(!plan); };
+    const visible = () => { if (document.visibilityState === 'visible') focus(); };
+    window.addEventListener('focus', focus);
+    document.addEventListener('visibilitychange', visible);
+    return () => { window.removeEventListener('focus', focus); document.removeEventListener('visibilitychange', visible); };
+  }, [load, !!plan]);
 
   /** One change at a time; its failure is said in the page's own words. */
   const act = useCallback(async (label: string, work: () => Promise<unknown>, after = true) => {

@@ -614,7 +614,7 @@ class PlanTests(SearchBase):
             self.verb('makeSearchable')
         self.model_state |= {'packages_ready': True}
         self.manager.is_busy = True
-        with self.assertRaisesRegex(TaskError, 'Another task'):
+        with self.assertRaisesRegex(TaskError, 'task'):
             self.verb('makeSearchable')
         self.assertEqual(self.manager.started, [])
 

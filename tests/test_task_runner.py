@@ -66,6 +66,9 @@ class FakeManager:
     def job(self):
         return {'task_run_id': self.started[-1]['run_id'] if self.is_busy else None}
 
+    def activity(self):
+        return {'operation': 'task'} if self.is_busy else None
+
     def start(self, operation, payload):
         assert operation == 'task'
         self.started.append(payload)

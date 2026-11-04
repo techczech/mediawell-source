@@ -94,6 +94,18 @@ class JobManager:
         self.reap()
         return self.process is not None
 
+    def activity(self):
+        """A bounded snapshot of the owned live worker, never a persisted busy flag."""
+        with self.lock:
+            self.reap()
+            if self.process is None:
+                return None
+            job = IDLE | read_json(DATA / JOB, {}) if self.operation != 'download' else IDLE
+            return {'operation': self.operation or 'unknown', 'model': self.model if self.operation == 'download' else None,
+                    'runId': job.get('task_run_id'), 'vaultId': job.get('task_vault_id'),
+                    'state': job['state'], 'phase': job.get('phase', ''),
+                    'completed': job.get('completed', 0), 'queued': job.get('queued', 0)}
+
     def start(self, operation, payload=None):
         with self.lock:
             self.require_open()
