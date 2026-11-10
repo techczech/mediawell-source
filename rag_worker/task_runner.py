@@ -605,7 +605,8 @@ class TaskRuns:
         longer matches its task ends here, so nothing is written to an old plan. A run that would
         send and has no confirmation waits for a person; a schedule cannot give one."""
         run = ledger.run(run_id)
-        if not plan_matches(run, self._task_of(run)):
+        task = self._task_of(run)
+        if not plan_matches(run, task):
             ledger.drop_send(run_id)
             ledger.set_state(run_id, 'stopped', TASK_CHANGED)
             return
@@ -628,7 +629,7 @@ class TaskRuns:
         ledger.set_send_state(run_id, 'granted', 'live')
         place = self.place
         try:
-            self.manager.start('task', {'run_id': run_id, 'place': dict(
+            self.manager.start('task', {'run_id': run_id, 'task_name': task['name'], 'place': dict(
                 vault_id=place.vault_id, record=place.record, folders=list(place.folders), epoch=place.epoch)})
         except DesktopError as error:
             ledger.set_send_state(run_id, 'live', 'granted')
@@ -656,9 +657,9 @@ class TaskRuns:
         and it holds nothing here. One job runs at a time, so a busy engine says so."""
         ledger.drop_send(run_id)
         ledger.set_state(run_id, 'preparing')
-        place = self.place
+        place, task = self.place, self._task_of(ledger.run(run_id))
         try:
-            self.manager.start('task', {'run_id': run_id, 'prepare': True, 'place': dict(
+            self.manager.start('task', {'run_id': run_id, 'prepare': True, 'task_name': task['name'] if task else None, 'place': dict(
                 vault_id=place.vault_id, record=place.record, folders=list(place.folders), epoch=place.epoch)})
         except DesktopError as error:
             ledger.set_state(run_id, 'paused', str(error))
@@ -1037,8 +1038,9 @@ class TaskRuns:
 
     def makeSearchable(self):
         """The whole vault, in one action. The plan is the run's rows in the ledger, so it survives
-        anything, and Run carries on from where it got to. Nothing here lists a folder."""
-        reason = search_blocked(self.manager.activity())
+        anything, and Run carries on from where it got to. Nothing here lists a folder. When the only thing in the
+        way is a job holding the worker, the run is queued behind it (`_launch`), and `tick` starts it later."""
+        reason = search_blocked(None)
         if reason:
             raise TaskError(reason)
         ours = search_task()

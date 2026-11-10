@@ -479,6 +479,7 @@ export default function MediaWellApp() {
         onVaults={toVaults}
         onNew={() => setCreating(true)}
         onSwitch={id => void session.enter(id)}
+        onOpenProcess={id => { openOn.current='models'; void session.enter(id).then(done => { if(!done) openOn.current=null; }); }}
         onFiles={() => setPlace('files')}
         onShelf={id => { setShelfFocus(id??null); setPlace('shelf'); }}
         onProcessing={processing} />}

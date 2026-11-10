@@ -7,6 +7,7 @@
 //     file:///tmp/mwfixture/src/models-screens.test.html#check      (add --screenshot=<png> for a scene)
 // Scenes: work-fresh work-usual work-running work-waiting work-review work-localoff
 //         process-attention process-mixed process-review process-fresh   (contract `process`, its four states)
+//         blocker-active blocker-none blocker-unknown blocker-queued blocker-closed   (contract `blocker`; closed: its vault is not open)
 //         shelf-usual shelf-fresh shelf-downloading shelf-confirm shelf-packages shelf-failed shelf-lmoff shelf-keyadded shelf-addkey shelf-keyfailed
 //         find-this find-all find-some find-none
 import { createRef, useState } from 'react';
@@ -30,7 +31,7 @@ const GB = 1e9;
 
 // ---- the fake world, rebuilt for each scene ----
 const calls: string[] = [];
-type World = { models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
+type World = { readFails?: boolean; pauseRefusal?: string; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
 const kinds = (a: number, v: number, i: number, p: number, d: number): Coverage['kinds'] => ({
   audio: { items: a, recorded: 0, fields: {}, waiting: 0 }, video: { items: v, recorded: 0, fields: {}, waiting: 0 }, image: { items: i, recorded: 0, fields: {}, waiting: 0 },
@@ -79,7 +80,7 @@ function world(name: string): World {
     w.tasks.push(task('Summarise papers', ['document', 'pdf'], { source: 'openai', id: 'gpt-5-mini' }, { review: true }));
   }
   // Process and triage, the four states of the drawing. Counts are the walkthrough's reference numbers, synthetic here.
-  if (name.startsWith('process-')) {
+  if (name.startsWith('process-') || name.startsWith('blocker-')) {
     const embed = (items: number, embedded = 0) => ({ items, embedded, changed: 0, waiting: items - embedded, places: embedded, words: 0 });
     const mixed = name === 'process-mixed';
     w.cover = { kinds: mixed ? kinds(5, 0, 1480, 2181, 795) : kinds(0, 0, 65, 0, 5), unreadable_records: 0 };
@@ -91,6 +92,17 @@ function world(name: string): World {
     if (name === 'process-review') {
       w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('stopped', 12, 53) })];
       w.cover.kinds.image!.waiting = 12; w.cover.kinds.image!.waitingBy = { 'describe-pictures': 12 };
+    }
+    // Blocked work (contract `blocker`): the walkthrough's synthetic job, Read scanned text in Research archive, 18 of 120.
+    if (name.startsWith('blocker-')) {
+      const at = new Date(); at.setHours(10, 42, 0, 0);
+      const job = { operation: 'task', vaultId: hex(4), vaultName: 'Research archive', taskName: 'Read scanned text', updatedAt: at.toISOString(), state: 'processing', phase: 'task', completed: 18, queued: 120 };
+      const busy = name !== 'blocker-none';
+      w.plan = { ...w.plan, blocked: busy ? 'Read scanned text in another vault is running (18 of 120 items). Availability is checked automatically.' : null, blocker: busy ? job : null, queueable: busy };
+      w.readFails = name === 'blocker-unknown';
+      if (name === 'blocker-closed') w.pauseRefusal = 'Open Research archive to pause its work.';
+      if (name === 'blocker-queued') w.tasks = [task('Make searchable', ['image', 'document'], { source: 'multiwell', id: 'embedding' }, { id: 'make-searchable', scope: { type: 'vault' }, review: false,
+        output: { kind: 'embedding', field: 'embedding' }, lastRun: run('queued', 0, 70, { runId: 'run-search', reason: 'Another task is running. This one starts next.' }) })];
     }
     return w;
   }
@@ -109,7 +121,8 @@ let removeFails = false;
 window.archiveDesktop = {
   version: 'synthetic-renderer',
   tasks: {
-    list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async () => structuredClone(W.plan), searchReadiness: async () => structuredClone(W.plan), searchCoverage: async (vault: string) => structuredClone(FIND_COVER[vault] ?? W.emb),
+    list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async () => { if (W.readFails) throw new Error('engine did not answer'); return structuredClone(W.plan); }, searchReadiness: async () => { if (W.readFails) throw new Error('engine did not answer'); return structuredClone(W.plan); },
+    pauseBlocking: async () => { calls.push('pauseBlocking'); if (W.pauseRefusal) throw new Error(`Error invoking remote method 'mediawell:task-pauseBlocking': BrowseRefused: ${W.pauseRefusal}`); return { paused: true, vaultName: 'Research archive', state: 'running' }; }, searchCoverage: async (vault: string) => structuredClone(FIND_COVER[vault] ?? W.emb),
     models: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm } }),
     create: async (_vault: string, spec: TaskSpec) => { calls.push(`create:${spec.name}`); const row = task(spec.name, (spec.scope as { kinds: string[] }).kinds, spec.model); W.tasks.push(row); return row; },
     edit: async (_vault: string, id: string, changes: Partial<TaskSpec>) => { if(Object.keys(changes).some(key=>!['name','instruction','model','output','scope','review','schedule'].includes(key)))throw Error('Unexpected edit field');calls.push(`edit:${id}`); const row=W.tasks.find(t=>t.id===id)!;Object.assign(row,changes);return row; },
@@ -168,17 +181,17 @@ function found(name: string): FindAnswer {
 }
 
 // ---- drawing ----
-function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: () => void }) {
+function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: () => void; initial?: ProcessView }) {
   const work = useModelWork(here.vaultId);
-  const [view, setView] = useState<ProcessView>(WORKLIST);
+  const [view, setView] = useState<ProcessView>(props.initial ?? WORKLIST);
   const session = sessionOf();
   return <ModelsScreen session={session} shell={shellOf()} work={work} view={view} onView={next => { calls.push(`view:${next.at}`); setView(next); }} itemsLine={`${W.emb.total.items.toLocaleString('en-GB')} items`}
-    status={<VaultStatus session={session} work={work} onWork={setView} />} onVaults={() => {}} onNew={() => {}} onSwitch={() => {}} onFiles={() => { calls.push('files'); }} onShelf={props.onShelf} onProcessing={props.onProcessing} />;
+    status={<VaultStatus session={session} work={work} onWork={setView} />} onVaults={() => {}} onNew={() => {}} onSwitch={() => {}} onOpenProcess={id => { calls.push(`openProcess:${id}`); }} onFiles={() => { calls.push('files'); }} onShelf={props.onShelf} onProcessing={props.onProcessing} />;
 }
 let root: ReturnType<typeof createRoot> | null = null;
 function draw(scene: string) {
   W = world(scene);
-  here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') ? 'My pics' : 'Housing histories');
+  here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('blocker-') ? 'My pics' : 'Housing histories');
   FOUND = found(scene);
   FIND_COVER = !scene.startsWith('find-') ? {} : { [hex(1)]: cover([1240, 806], [100, 10]), [hex(2)]: cover([212, 212]), [hex(3)]: cover([8312, 0]) };
   if (scene === 'find-all') FIND_COVER[hex(2)] = cover([300, 212]);
@@ -186,7 +199,7 @@ function draw(scene: string) {
   document.getElementById('root')!.innerHTML = '';
   root = createRoot(document.getElementById('root')!);
   const wrap = (child: React.ReactNode) => root!.render(<div className="mw-app mw-view-folder" style={{ height: '100vh' }}>{child}</div>);
-  if (scene.startsWith('work-') || scene.startsWith('process-')) wrap(<ModelsHarness onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
+  if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-')) wrap(<ModelsHarness initial={scene.startsWith('blocker-') ? { at: 'blocker' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
   else if (scene.startsWith('shelf-')) wrap(<ShelfScreen shell={shellOf()} focusId={null} onBack={() => { calls.push('back'); }} onProcessing={() => { calls.push('processing'); }} />);
   else wrap(<FindScreen session={sessionOf()} browse={browseOf()} shell={shellOf()} initial={scene === 'find-this' ? 'interview' : 'attention and memory'} onBack={() => {}} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}:${h?.place.start ?? h?.place.page ?? ''}`); }}
     onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${id.slice(-1)}:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
@@ -291,6 +304,44 @@ async function checks() {
   check(!calls.some(c => c.startsWith('create:') || c.startsWith('run:') || c.startsWith('sample:')), 'fresh: opening the suggestion creates and runs nothing');
   await click('Back to worklist'); await act('searchable', 'Check and run');
   check(await until(() => text().includes('Run on this vault') && text().includes('0 of 70 searchable')) && !calls.includes('makeSearchable'), 'fresh: Check and run opens the search plan without running');
+  // Blocked work names the job holding the worker, with safe next actions (contract `blocker`, ticket 06).
+  const blockerState = () => document.querySelector('[data-blocker-state]')?.getAttribute('data-blocker-state');
+  const enabled = (label: string) => buttons(label).some(b => !b.disabled);
+  const twoBars = (name: string) => check(document.querySelectorAll('.aw-bar').length === 1 && document.querySelectorAll('.mx-fbar').length === 1 && !document.querySelector('.mx-ban,.mw-banner'), `${name}: two top bars, no banner`);
+  await scene('blocker-active', 'Current worker status');
+  check(await until(() => blockerState() === 'active'), 'blocker active: the view reads the job');
+  check(text().includes('Make searchable is waiting') && text().includes('My pics · 70 items') && text().includes('This task has not started.'), 'blocker active: the blocked task is named apart from the job');
+  check(text().includes('Read scanned text') && text().includes('Research archive · this Mac') && text().includes('18 of 120 complete') && text().includes('Last update: 10:42.'), 'blocker active: task, vault, progress and last update');
+  check(!!document.querySelector('progress[value="18"][max="120"]'), 'blocker active: progress is drawn from the counts');
+  check(enabled('Show job') && enabled('Pause job') && enabled('Queue this work') && enabled('Refresh status'), 'blocker active: Show job, Pause job and Queue this work are offered');
+  check(!/run-|\/made-up|\.pdf|\.jpg/.test(text()), 'blocker active: no run id, path or item name of another vault');
+  twoBars('blocker active');
+  await click('Pause job');
+  check(calls.includes('pauseBlocking') && await until(() => text().includes('Asked the job in Research archive to pause after the item it is on.')), 'blocker active: Pause job asks main to pause the job it reads');
+  await click('Queue this work');
+  check(calls.includes('makeSearchable'), 'blocker active: Queue this work queues Make searchable');
+  await click('Show job');
+  check(calls.includes(`openProcess:${hex(4)}`), "blocker active: Show job opens the other vault's Process");
+  await click('Back to this task');
+  check(calls.includes('view:searchable') && await until(() => buttons('Show which job').length === 1) && buttons('Run on this vault').every(b => b.disabled), 'searchable blocked: Run stays off and Show which job leads to the blocker');
+  await click('Show which job');
+  check(calls.includes('view:blocker') && await until(() => blockerState() === 'active'), 'searchable blocked: Show which job opens the blocker view');
+  await scene('blocker-closed', 'Current worker status');
+  await until(() => blockerState() === 'active'); await click('Pause job');
+  check(await until(() => text().includes('Open Research archive to pause its work.')) && !text().includes('Asked the job'), 'blocker closed: a pause of a vault that is not open is refused in words');
+  await scene('blocker-none', 'Current worker status');
+  check(await until(() => blockerState() === 'none') && text().includes('No active job found') && enabled('Review and retry'), 'blocker none: no worker, Review and retry');
+  check(!buttons('Pause job').length && !buttons('Queue this work').length && !buttons('Show job').length, 'blocker none: nothing to pause or queue behind');
+  await click('Review and retry'); check(calls.includes('view:searchable') && enabled('Run on this vault'), 'blocker none: Review and retry returns to the task');
+  await scene('blocker-unknown', 'Current worker status');
+  check(await until(() => blockerState() === 'unknown') && text().includes('Cannot confirm the worker') && text().includes('Last update unavailable.'), 'blocker unknown: says the worker cannot be confirmed');
+  check(!buttons('Pause job').length && !buttons('Queue this work').length && !buttons('Show job').length && !buttons('Review and retry').length && enabled('Refresh status'), 'blocker unknown: Refresh only; nothing can start');
+  await click('Refresh status'); check(!calls.includes('makeSearchable') && !calls.includes('pauseBlocking'), 'blocker unknown: refreshing starts nothing');
+  await scene('blocker-queued', 'Current worker status');
+  check(await until(() => blockerState() === 'queued') && text().includes('Make searchable is queued') && text().includes('Queued, not running.'), 'blocker queued: the task says it is queued, not running');
+  check(text().includes('Make searchable in My pics waits behind Read scanned text; not running.') && text().includes('18 of 120 complete'), 'blocker queued: names the job it waits behind');
+  check(!buttons('Queue this work').length && enabled('Pause job'), 'blocker queued: no second queue; the job can still be paused');
+  check(await until(() => status().includes('Make searchable · queued')), 'blocker queued: the bottom status says queued');
   // Shelf
   await scene('shelf-usual', 'External services');
   check(buttons('Remove').length === 3 && /7\.1 GB in MultiWell's own models/.test(text()), 'shelf: three installed, 7.1 GB');
