@@ -20,6 +20,7 @@ from dataclasses import dataclass, replace
 import json
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 from typing import Callable, Protocol
@@ -49,9 +50,15 @@ PAGED_KINDS = ('pdf', 'video')          # given as words and pictures made from 
 PICTURE_NOTE = 'The pictures come in the order listed. When you use one, name its page or time.'
 # The picture files MultiWell's own answering model takes: the ones the Pillow in its generation
 # environment decodes, which is all mlx_vlm's loader uses. Checked on 2026-11-10 with one synthetic
-# picture per suffix against that environment's Pillow 13.0.0: .heic does not decode (no HEIF
-# plugin), so it is refused as CANNOT_READ before any model call, and each of these does.
+# picture per suffix against that environment's Pillow 13.0.0: each of these decodes. .heic does not
+# (no HEIF plugin), so HEIC and HEIF pictures (iPhone photos) are turned into a private JPEG copy by
+# macOS's own `sips` first (`as_jpeg`). Where there is no `sips` they are refused as CANNOT_READ
+# before any model call.
 LOCAL_PICTURES = frozenset({'.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp'})
+CONVERTED_PICTURES = frozenset({'.heic', '.heif'})
+SIPS = '/usr/bin/sips'
+SIPS_SECONDS = 60
+CANNOT_CONVERT = 'This picture could not be converted into a form the model can read.'
 
 
 class ItemFailed(Exception):
@@ -310,6 +317,50 @@ def item_pictures(request):
     return request.pictures() if request.kind in PAGED_KINDS else (Picture(request.read(), request.suffix),)
 
 
+def converts_pictures():
+    """Whether HEIC and HEIF pictures can be turned into JPEGs on this Mac."""
+    return os.path.isfile(SIPS) and os.access(SIPS, os.X_OK)
+
+
+def local_pictures():
+    return LOCAL_PICTURES | CONVERTED_PICTURES if converts_pictures() else LOCAL_PICTURES
+
+
+def as_jpeg(source, target):
+    """A JPEG copy of the picture at `source`, written to `target`, by macOS's `sips`. `source` is
+    only read. Anything that goes wrong is CANNOT_CONVERT, never what `sips` said."""
+    if not converts_pictures():
+        raise ItemFailed(CANNOT_READ)
+    try:
+        done = subprocess.run([SIPS, '-s', 'format', 'jpeg', str(source), '--out', str(target)],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=SIPS_SECONDS, check=False)
+        with open(target, 'rb') as stream:
+            made = done.returncode == 0 and stream.read(2) == b'\xff\xd8'
+    except (OSError, subprocess.SubprocessError):
+        made = False
+    if not made:
+        raise ItemFailed(CANNOT_CONVERT)
+    return target
+
+
+def picture_as_jpeg(data, suffix):
+    """`as_jpeg` for bytes: the converted JPEG's bytes, made in a private folder that is then removed."""
+    from .storage import DATA
+    folder = tempfile.mkdtemp(prefix='.convert-', dir=DATA)
+    try:
+        source = os.path.join(folder, f'picture{suffix}')
+        with open(source, 'wb') as stream:
+            stream.write(data)
+        with open(as_jpeg(source, os.path.join(folder, 'picture.jpg')), 'rb') as stream:
+            made = stream.read(MAX_READ_BYTES + 1)
+        if len(made) > MAX_READ_BYTES:
+            raise ItemFailed(CANNOT_CONVERT)
+        return made
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 class MultiWellSource:
     """MultiWell's own models. It calls `local_generate` and the embedding space's own encoder, never
     `generate` or `encode`: those follow Settings to another computer, so a task could leave this Mac
@@ -323,7 +374,7 @@ class MultiWellSource:
             return ModelInfo(CATALOGUE['embedding']['repo'], READS_PICTURES | {'audio'}, THIS_MAC, space=space_for(ref.key).id)
         if ref.id != 'generation':
             raise ModelRefused('This model is not one MultiWell can use for tasks.')
-        return ModelInfo(CATALOGUE['generation']['repo'], READS_PICTURES, THIS_MAC, pictures=LOCAL_PICTURES)
+        return ModelInfo(CATALOGUE['generation']['repo'], READS_PICTURES, THIS_MAC, pictures=local_pictures())
 
     def listing(self, vault_id):
         return [ModelRef('multiwell', 'generation')]
@@ -352,14 +403,18 @@ class MultiWellSource:
         if not picture:
             return self._result(local_generate(prompt, []))
         # The model loads pictures by path, so it gets private copies of the bytes that were
-        # checked, not a path in the person's folder.
+        # checked, not a path in the person's folder. A HEIC or HEIF copy is turned into a JPEG
+        # beside it, and the model sees only that; the record keeps the item's own path and fingerprint.
         folder = tempfile.mkdtemp(prefix='.task-', dir=DATA)
         try:
             images = []
             for number, item in enumerate(item_pictures(request)):
-                images.append(f'{folder}/item-{number}{item.suffix}')
-                with open(images[-1], 'wb') as stream:
+                path = f'{folder}/item-{number}{item.suffix}'
+                with open(path, 'wb') as stream:
                     stream.write(item.data)
+                if item.suffix in CONVERTED_PICTURES:
+                    path = as_jpeg(path, f'{folder}/item-{number}.jpg')
+                images.append(path)
             return self._result(local_generate(prompt, images))
         finally:
             shutil.rmtree(folder, ignore_errors=True)

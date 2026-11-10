@@ -34,7 +34,7 @@ from rag_worker.task_models import THIS_MAC, ModelInfo, ModelResult  # noqa: E40
 from rag_worker.task_runner import find_places, run_items, vault_store  # noqa: E402
 from rag_worker.task_store import TaskError  # noqa: E402
 from rag_worker.vault_index import VaultNotOpen, indexes  # noqa: E402
-from test_task_runner import FAKE, ONE, ROOT, TWO, VAULT, Base, write  # noqa: E402
+from test_task_runner import FAKE, HAS_SIPS, ONE, ROOT, TWO, VAULT, Base, heic, write  # noqa: E402
 
 OTHER_VAULT = 'b' * 32
 FFMPEG = shutil.which('ffmpeg') or ''
@@ -170,6 +170,17 @@ class EveryKindTests(SearchBase):
         self.assertEqual(self.places(f'{ONE}/notes.txt')[0]['passage'], 1)
         record = self.record / ONE
         self.assertFalse(record.exists(), 'vectors are not record entries')
+
+    @unittest.skipUnless(HAS_SIPS, 'needs macOS sips')
+    def test_a_heic_picture_is_embedded_through_a_jpeg_copy(self):
+        original = write(self.one, 'photo.heic', heic())
+        before = original.read_bytes()
+        with mock.patch('rag_worker.storage.DATA', self.base_path):
+            _task, view = self.searchable()
+        self.assertEqual((view['state'], view['failed']), ('finished', 0))
+        self.assertEqual([row['view'] for row in self.places(f'{ONE}/photo.heic')], ['picture'])
+        self.assertEqual(original.read_bytes(), before)
+        self.assertEqual([p.name for p in self.base_path.glob('.convert-*')], [], 'the private copy is removed')
 
     def test_a_text_place_is_in_the_form_the_space_says(self):
         write(self.one, 'a/notes.txt', 'plain words')

@@ -89,6 +89,20 @@ def write(folder, rel, data=None, age=600):
     return path
 
 
+def heic(png=None):
+    """A real HEIC picture, made by macOS's sips from a tiny PNG in a temporary folder."""
+    from PIL import Image
+    with tempfile.TemporaryDirectory() as folder:
+        Image.new('RGB', (16, 12), 'navy').save(f'{folder}/a.png')
+        subprocess.run(['/usr/bin/sips', '-s', 'format', 'heic', f'{folder}/a.png', '--out', f'{folder}/a.heic'], check=True, capture_output=True)
+        data = Path(f'{folder}/a.heic').read_bytes()
+    assert data[4:12] == b'ftypheic', 'sips made a HEIC'
+    return data
+
+
+HAS_SIPS = os.path.isfile(task_models.SIPS)
+
+
 def spec(**changes):
     return {'name': 'Describe', 'instruction': 'Describe it', 'model': FAKE, 'output': {'kind': 'description'},
             'scope': {'type': 'vault'}} | changes
@@ -490,6 +504,9 @@ class RunnerTests(Base):
         write(self.one, 'a.heic', b'not a picture')
         write(self.one, 'b.png', b'a picture')
         answered = self.own_model()
+        sips = mock.patch.object(task_models, 'SIPS', str(self.base_path / 'no-sips'))    # a Mac without sips
+        sips.start()
+        self.addCleanup(sips.stop)
         task = self.task(model={'source': 'multiwell', 'id': 'generation'})
         self.verb('run', taskId=task['id'])
         status = self.work()
@@ -497,6 +514,42 @@ class RunnerTests(Base):
         self.assertEqual(self.verb('failures', runId=status['runId'])['failures'],
                          [{'path': f'{ONE}/a.heic', 'reason': task_models.CANNOT_READ}])
         self.assertEqual(answered.call_count, 1)    # the .png only
+
+    @unittest.skipUnless(HAS_SIPS, 'needs macOS sips')
+    def test_a_heic_picture_reaches_the_local_model_as_a_private_jpeg_and_the_original_is_untouched(self):
+        original = write(self.one, 'photo.heic', heic())
+        before = (original.read_bytes(), os.stat(original).st_mtime_ns)
+        answered = self.own_model()
+        seen = []
+
+        def generate(prompt, images):
+            seen.extend((path, Path(path).read_bytes()[:2]) for path in images)
+            return {'text': 'A navy picture.', 'truncated': False}
+        answered.side_effect = generate
+        task = self.task(model={'source': 'multiwell', 'id': 'generation'})
+        self.verb('run', taskId=task['id'])
+        status = self.work()
+        self.assertEqual((status['state'], status['done'], status['failed']), ('finished', 1, 0))
+        [(path, head)] = seen
+        self.assertEqual((Path(path).suffix, head), ('.jpg', b'\xff\xd8'))
+        self.assertTrue(Path(path).is_relative_to(self.base_path) and not Path(path).is_relative_to(self.one))
+        self.assertFalse(Path(path).parent.exists(), 'the private copies are removed')
+        self.assertEqual((original.read_bytes(), os.stat(original).st_mtime_ns), before)
+        self.assertEqual(sorted(p.name for p in self.one.iterdir()), ['photo.heic'])
+        entries = json.dumps(self.verb('failures', runId=status['runId'])) + json.dumps(status)
+        self.assertNotIn('.jpg', entries)
+
+    @unittest.skipUnless(HAS_SIPS, 'needs macOS sips')
+    def test_a_heic_that_cannot_be_converted_fails_with_the_fixed_sentence(self):
+        write(self.one, 'broken.heic', b'not a picture at all')
+        answered = self.own_model()
+        task = self.task(model={'source': 'multiwell', 'id': 'generation'})
+        self.verb('run', taskId=task['id'])
+        status = self.work()
+        self.assertEqual((status['state'], status['failed']), ('finished', 1))
+        self.assertEqual(self.verb('failures', runId=status['runId'])['failures'],
+                         [{'path': f'{ONE}/broken.heic', 'reason': task_models.CANNOT_CONVERT}])
+        self.assertEqual(answered.call_count, 0)
 
     def test_an_unrecognised_error_gives_its_category_and_never_its_message(self):
         class Strange(Exception):

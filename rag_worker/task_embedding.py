@@ -43,7 +43,7 @@ from .media_sources import MAX_IMAGE_BYTES, image_jpeg
 from .pdf_pages import blank
 from .storage import current_vault, database, index_root
 from .task_input import (DEFAULT_FRAME_SECONDS, NOT_PLAYABLE, UNREADABLE, _bytes_of, _checked_head, frame_times, item_content, open_pdf, open_video, slide_pages)
-from .task_models import ItemFailed, ModelRef, ModelRefused, model_info
+from .task_models import CONVERTED_PICTURES, ItemFailed, ModelRef, ModelRefused, converts_pictures, model_info, picture_as_jpeg
 from .task_scope import listed, readable, time_range
 from .vault_record import RecordError, RebuildProblem, digest_of
 
@@ -203,6 +203,9 @@ def _spoken(identity, transcript):
 def _image(store, identity):
     def load():
         data = _bytes_of(store, identity, MAX_IMAGE_BYTES)
+        suffix = os.path.splitext(identity.path)[1].lower()
+        if suffix in CONVERTED_PICTURES and converts_pictures():
+            data = picture_as_jpeg(data, suffix)     # Pillow here has no HEIF decoder; sips does
         try:
             return image_jpeg(data, max_edge=1536)     # as ingestion: the same still for the same space
         except Exception:  # noqa: BLE001 - whatever a picture file does to its decoder, it fails alone
