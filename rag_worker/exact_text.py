@@ -7,12 +7,18 @@ made places finishes, and at query time when the signature stored with it no lon
 item's record rows are replaced alone after a person's decision on it (`replace_record`). On
 any disagreement the record wins: a record result is shown only if the record still says it (`record_says`).
 
-A query is a person's words, never a full-text expression. Each word becomes one double-quoted phrase with
-any inner quote doubled, so no operator, prefix star, column filter or bracket reaches the engine: they are
-words to be found or nothing at all. Every word must be there (implicit AND), so nothing typed widens a search.
+A query is a person's words, never a full-text expression. Control characters and unpaired surrogates are
+separators, as they are to the tokenizer. Each word becomes one double-quoted phrase with any inner quote doubled,
+so no operator, prefix star, column filter or bracket reaches the engine: they are words to be found or nothing
+at all. Every word must be there (implicit AND), so nothing typed widens a search, and a query with more than
+`MAX_TERMS` words is refused rather than shortened.
 
 Where the words are inside a result is worked out here, over at most `WINDOW` characters of its text, with the
-same folding the table uses (case and diacritics), so a hit carries its own offsets.
+same folding the table uses (case and diacritics), so a hit carries its own offsets. Offsets are in UTF-16 code
+units, as the window's JavaScript strings count them.
+
+A result is returned only while what it was found in still stands (task_runner._words_reachable): a record's text
+while the record says it about the original as it is now, a transcript's place while the transcript says it.
 """
 import hashlib
 import json
@@ -28,9 +34,11 @@ SIGNATURE_KEY = 'exact-text-signature'
 WINDOW = 240                        # characters of a result's text returned around its first match
 MAX_TERMS = 32
 UNAVAILABLE = 'Exact-word search is unavailable in this engine.'
+TOO_MANY = f'Use at most {MAX_TERMS} words for an exact-word search.'
 NO_WORDS = 'There are no words in this query to look for.'
 SPOKEN = ('place', 'passage')       # rows with a place in the item; every other source is in the record
 TOKEN = re.compile(r'[^\W_]+')      # what unicode61 keeps as a token: letters and numbers
+UNSAYABLE = re.compile(r'[\x00-\x1f\x7f-\x9f\ud800-\udfff]')   # control characters and unpaired surrogates: never in a phrase
 
 
 def available(db):
@@ -57,11 +65,8 @@ def texts_of(tags, notes, machine):
     return found
 
 
-def record_says(store, hit):
-    """Whether the item's record, read now, still holds the text a record result was found in."""
-    record = store.load(hit['path'])
-    if record is None:
-        return False
+def record_says(record, hit):
+    """Whether an item's record, as read now, still holds the text a record result was found in."""
     row = record.row('')
     return (hit['match']['source'], hit['_text']) in texts_of(row.tags, row.notes, row.machine)
 
@@ -144,29 +149,31 @@ def is_current(db):
     return _stored(db) == signature(db)
 
 
-def replace_record(db, path, row, current):
+def replace_record(db, path, row):
     """One item's record rows, in the caller's transaction, after its `record_items` row changed. `row` is its
-    IndexRow, or None if it has no record now. The stored signature moves on only if the table was `current`
-    before: otherwise something else changed too, and the next search rebuilds the whole table."""
+    IndexRow, or None if it has no record now. Then `mark_current`, if the table was current before."""
     db.execute(f"DELETE FROM exact_text WHERE path=? AND source NOT IN ({','.join('?' for _ in SPOKEN)})", (path, *SPOKEN))
     if row is not None:
         db.executemany('INSERT INTO exact_text(path,kind,source,anchor,text) VALUES(?,?,?,?,?)',
                        [(path, row.kind, source, '', text) for source, text in texts_of(row.tags, row.notes, row.machine)])
-    if current:
-        db.execute('INSERT OR REPLACE INTO metadata VALUES(?,?)', (SIGNATURE_KEY, signature(db)))
+
+
+def mark_current(db):
+    """The table now matches its sources. Only for a caller that knows it did before its own change."""
+    db.execute('INSERT OR REPLACE INTO metadata VALUES(?,?)', (SIGNATURE_KEY, signature(db)))
 
 
 # -- a query
 
 def terms_of(query):
     """The words of a query, as typed, without repeats: each is looked for as one phrase. A word with no letter or
-    number in it (`*`, `:`, `(`) is nothing to look for and is left out."""
-    words = [word for word in (query or '').split() if TOKEN.search(_fold(word)[0])]
-    return list(dict.fromkeys(words))[:MAX_TERMS]
+    number in it (`*`, `:`, `(`) is nothing to look for and is left out. All of them: a caller refuses too many."""
+    words = [word for word in UNSAYABLE.sub(' ', query or '').split() if TOKEN.search(_fold(word)[0])]
+    return list(dict.fromkeys(words))
 
 
 def quoted(term):
-    return '"' + term.replace('"', '""') + '"'
+    return '"' + UNSAYABLE.sub(' ', term).replace('"', '""') + '"'
 
 
 def expression(terms):
@@ -204,11 +211,18 @@ def spans(text, terms):
     return kept
 
 
+def _utf16(text, spans_):
+    """[[start, end]] in code points as UTF-16 code units: a character outside the Basic Multilingual Plane is two."""
+    def at(index):
+        return index + sum(1 for char in text[:index] if ord(char) > 0xFFFF)
+    return [[at(start), at(end)] for start, end in spans_]
+
+
 def window(text, terms, size=WINDOW):
-    """(at most `size` characters of `text` around its first match, [[start, end]] of matches inside that)."""
+    """(at most `size` characters of `text` around its first match, [[start, end]] of matches inside that, in UTF-16)."""
     found = spans(text, terms)
     if len(text) <= size:
-        return text, [list(span) for span in found]
+        return text, _utf16(text, found)
     first, last = (found[0] if found else (0, 0))
     start = max(0, min(first - size // 3, len(text) - size))
     if start > 0:       # begin at a word, if that keeps the first match
@@ -218,7 +232,8 @@ def window(text, terms, size=WINDOW):
     if end < len(text):
         space = text.rfind(' ', last, end)
         end = space if space > last else end
-    return text[start:end], [[a - start, b - start] for a, b in found if a >= start and b <= end]
+    shown = text[start:end]
+    return shown, _utf16(shown, [(a - start, b - start) for a, b in found if a >= start and b <= end])
 
 
 def search(db, terms, kinds, limit, folders):
@@ -236,11 +251,12 @@ def search(db, terms, kinds, limit, folders):
         text, offsets = window(row['text'], terms)
         common = {'view': 'text', 'text': text, 'score': round(-row['rank'], 5), 'match': {'source': row['source'], 'offsets': offsets}}
         if row['source'] == 'place':
-            place = db.execute('''SELECT p.*,i.size,i.mtime FROM index_places p JOIN index_items i ON i.space=p.space AND i.path=p.path AND i.signature=p.signature
+            place = db.execute('''SELECT p.*,i.size,i.mtime,i.fingerprint item_fingerprint FROM index_places p JOIN index_items i ON i.space=p.space AND i.path=p.path AND i.signature=p.signature
                                   WHERE p.path=? AND p.place=? AND p.view='text' LIMIT 1''', (row['path'], row['anchor'])).fetchone()
             if place is not None:
                 hits.append(common | {'id': f"{row['path']}#{row['anchor']}", 'path': row['path'], 'name': row['path'].rsplit('/', 1)[-1], 'kind': row['kind'],
-                                      'place': _place_of(place), '_seen': (place['size'], place['mtime'])})
+                                      'place': _place_of(place), '_seen': (place['size'], place['mtime']),
+                                      '_text': row['text'], '_fingerprint': place['item_fingerprint']})
         elif row['source'] == 'passage':
             passage = db.execute(f'''SELECT p.*,r.title,r.transcript_source,r.size_bytes,{SOURCE_FIELDS} FROM passages p
                                      JOIN recordings r ON r.id=p.recording_id WHERE p.id=?''', (row['anchor'],)).fetchone()

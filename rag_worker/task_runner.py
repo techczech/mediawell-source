@@ -32,9 +32,9 @@ import secrets
 import time
 
 from .desktop_config import DesktopError
-from .exact_text import SPOKEN, record_says
+from .exact_text import record_says
 from .index_places import held as held_places
-from .task_embedding import REBUILD_COST, EmbedWork, coverage as search_coverage, plan as search_plan, blocked as search_blocked, readiness as search_readiness, still_reachable, task_spec as search_task
+from .task_embedding import REBUILD_COST, EmbedWork, coverage as search_coverage, plan as search_plan, blocked as search_blocked, readiness as search_readiness, same_original, still_reachable, still_said, task_spec as search_task
 from .embedding_space import ask_rebuild, makes_vectors, places_status, rebuild_places
 from .task_input import DEFAULT_FRAME_SECONDS, check_size, item_parts
 from .task_models import (CANNOT_READ, LEAVES, NOT_CONFIRMED, ItemFailed, ModelRef, ModelRefused, ModelRequest, ModelUnavailable, NeedsConfirmation, call_model,
@@ -170,20 +170,29 @@ def find_places(places, query=None, picture=None, *, kinds=None, limit=8):
 
 
 def find_words(places, query, *, kinds=None, limit=8):
-    """Exact words, with the same grant as `find_places`. A record result also needs the record, read now, to say it."""
-    return _guarded(places, _words_reachable, lambda guards: indexes.find_words(guards, query, kinds=kinds, limit=limit))
+    """Exact words, with the same grant as `find_places`. Each vault's records are brought up to date first, and a
+    result goes back only while what it was found in still stands (`_words_reachable`)."""
+    return _guarded(places, _words_reachable, lambda guards: indexes.find_words(guards, query, kinds=kinds, limit=limit), prepare=indexes.sync_records)
 
 
 def _words_reachable(store, hit, paths):
-    if hit['match']['source'] in SPOKEN:
-        return still_reachable(store, hit, paths)
+    """A catalogue's passage as `find` holds it. A place also while its transcript still says it. A record's text
+    while its record says it about the original as it is now: a replaced original is not what the record describes."""
+    source = hit['match']['source']
     try:
-        return hit['path'].split('/')[0] in store.folders and readable(hit['path']) and bool(store.seen(hit['path'])) and record_says(store, hit)
+        if source == 'passage':
+            return still_reachable(store, hit, paths)
+        if source == 'place':
+            return still_reachable(store, hit, paths) and still_said(store, hit)
+        if not (hit['path'].split('/')[0] in store.folders and readable(hit['path'])):
+            return False
+        record = store.load(hit['path'])
+        return record is not None and record_says(record, hit) and same_original(store, hit['path'], record.meta['fingerprint'])
     except (OSError, RecordError):
         return False
 
 
-def _guarded(places, reachable, search):
+def _guarded(places, reachable, search, prepare=None):
     stores, away = {}, []
     guards = []
     try:
@@ -193,6 +202,8 @@ def _guarded(places, reachable, search):
             except (DesktopError, RecordError, OSError):
                 away.append({'vault_id': place.vault_id, 'searched': False, 'message': 'The folders of this vault are not available.'})
                 continue
+            if prepare is not None:
+                prepare(place.vault_id, store)
             paths = tuple(folder['path'] for folder in place.folders)
             guards.append(SearchGuard(place.vault_id, tuple(folder['id'] for folder in place.folders),
                                       lambda hit, store=store, paths=paths: reachable(store, hit, paths),

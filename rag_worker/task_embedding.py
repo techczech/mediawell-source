@@ -45,7 +45,7 @@ from .storage import current_vault, database, index_root
 from .task_input import (DEFAULT_FRAME_SECONDS, NOT_PLAYABLE, UNREADABLE, _bytes_of, _checked_head, frame_times, item_content, open_pdf, open_video, slide_pages)
 from .task_models import ItemFailed, ModelRef, ModelRefused, model_info
 from .task_scope import listed, readable, time_range
-from .vault_record import RecordError, RebuildProblem, digest_of
+from .vault_record import ItemIdentity, RecordError, RebuildProblem, digest_of
 
 BATCH = 16
 PASSAGE_CHARS = 1200        # about two minutes of speech: small enough that a place is a place
@@ -91,6 +91,42 @@ def still_reachable(store, hit, folders):
     except OSError:
         return False
     return stat.S_ISREG(info.st_mode) and (size is None or info.st_size == size)
+
+
+VERIFIED_LIMIT = 4096
+_verified = {}      # (vault, path, size, mtime) -> the fingerprint those bytes were hashed to, in this engine
+
+
+def same_original(store, path, fingerprint):
+    """Whether the original at `path` is still the bytes a record was made from (`fingerprint`). The bytes are
+    hashed only when nothing vouches for them already: this index's embedding of the same bytes with the same size
+    and date, or an earlier look in this engine. Like `still_reachable`, an edit that keeps both size and date is
+    found by the next run and not by this."""
+    seen = tuple(store.seen(path))
+    key = (current_vault(), path, *seen)
+    if _verified.get(key) == fingerprint:
+        return True
+    row = places.item(space_for().id, path)
+    same = (row is not None and row['fingerprint'] == fingerprint and (row['size'], row['mtime']) == seen) or store.identify(path).fingerprint == fingerprint
+    if same:
+        while len(_verified) >= VERIFIED_LIMIT:
+            _verified.pop(next(iter(_verified)))
+        _verified[key] = fingerprint
+    return same
+
+
+def still_said(store, hit):
+    """Whether a recording's text place still has the words of its transcript as it is now: a transcript replaced
+    in the record or in this index stops answering at once, before any run makes its places again. Other places
+    are made from the original's own bytes, which `still_reachable` holds them to."""
+    if hit['kind'] not in ('audio', 'video'):
+        return True
+    found = transcript_of(store, ItemIdentity(hit['_fingerprint'], hit['path'], hit['kind'], 0))
+    if found is None:
+        return False
+    _digest, chunks, words = found
+    said = {chunk['text'] for chunk in chunks if chunk['text']} if chunks is not None else set(passages_of(words))
+    return hit['_text'] in said
 
 
 def task_spec():

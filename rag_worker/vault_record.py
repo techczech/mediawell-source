@@ -1324,7 +1324,39 @@ class RecordStore:
         finally:
             os.close(root_fd)
 
-    def _scan(self, fd: int, prefix: tuple[str, ...]) -> Iterator[IndexRow | RebuildProblem]:
+    def record_file(self, rel: str) -> str:
+        """Where an item's record is, relative to the store root, as `IndexRow.record` says it."""
+        return '/'.join(self._record_parts(rel))
+
+    def record_stats(self) -> dict[str, tuple[int, int, int]]:
+        """{record path: (size, modified ns, inode)} of every record file `rebuild` would read, without reading one.
+        A saved record is a new file, so a change to it changes this. Unreadable folders are left out, as `rebuild` does."""
+        root_fd = self._root_fd()
+        try:
+            return {item[0]: item[1] for item in self._scan(root_fd, (), stats=True) if not isinstance(item, RebuildProblem)}
+        finally:
+            os.close(root_fd)
+
+    def record_stat(self, record: str) -> tuple[int, int, int] | None:
+        """`record_stats` for one record path, or None if there is no such file."""
+        parts = tuple(record.split('/'))
+        if any(part in ('', '.', '..') for part in parts):
+            return None
+        try:
+            fd, rest = self._root_fd(), parts
+            try:
+                for name in rest[:-1]:
+                    sub = _open_dir(name, fd, False)
+                    os.close(fd)
+                    fd = sub
+                st = os.stat(rest[-1], dir_fd=fd, follow_symlinks=False)
+            finally:
+                os.close(fd)
+        except (OSError, ContainmentError):
+            return None
+        return (st.st_size, st.st_mtime_ns, st.st_ino) if stat.S_ISREG(st.st_mode) else None
+
+    def _scan(self, fd: int, prefix: tuple[str, ...], stats: bool = False) -> Iterator[IndexRow | RebuildProblem]:
         try:
             with os.scandir(fd) as it:
                 children = sorted(it, key=lambda e: e.name)
@@ -1342,7 +1374,7 @@ class RecordStore:
                 if entry.is_dir(follow_symlinks=False):
                     sub = _open_dir(name, fd, False)
                     try:
-                        yield from self._scan(sub, prefix + (name,))
+                        yield from self._scan(sub, prefix + (name,), stats)
                     finally:
                         os.close(sub)
                     continue
@@ -1352,6 +1384,15 @@ class RecordStore:
             if not name.endswith('.md') or kind_for(name[:-3]) is None:
                 continue  # not a record name: ordinary files, originals, and .sql never become records
             parts = prefix + (name,)
+            if stats:
+                try:
+                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except OSError as exc:
+                    yield RebuildProblem(where, f'cannot read: {exc.strerror}')
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    yield where, (st.st_size, st.st_mtime_ns, st.st_ino)
+                continue
             try:
                 raw = _read_at(fd, name)
                 if raw is None:
