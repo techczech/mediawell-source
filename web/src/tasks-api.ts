@@ -361,7 +361,9 @@ export function starterCount(starter: Starter, cover: Coverage): string {
 /** Download words for a model of MultiWell's own that is not on this Mac yet: the engine's real size, no time promised. */
 export const downloadWords = (row: DesktopModelRow | null) => row ? `${gigabytes(row.size_bytes)} to get` : 'its size is not known yet';
 
-export type ReviewItem = {path: string; fingerprint: string; revision: string; proposals: {id: string; field: string; text: string; edited_text?: string; model: string; provider?: string; instruction_version: string; generated_at: string; task?: string}[]; entries: Record<string, {active: {text: string; model: string; provider?: string}}>};
+export type ReviewItem = {path: string; fingerprint: string; revision: string; proposals: {id: string; field: string; text: string; edited_text?: string; model: string; provider?: string; instruction_version: string; generated_at: string; task?: string}[]; entries: Record<string, {active: {text: string; model: string; provider?: string}}>;
+  /** The person's own note on this item, read only: at most 2,000 characters, `notesLimited` when it is longer. */
+  notes?: string; notesLimited?: boolean};
 /** Record position plus an exact revision while paging inside that record. Numeric offsets
  * remain supported at record boundaries. Changes require a refresh from the first page. */
 export type ReviewCursor = {record: number; proposal: number; path: string; revision: string};
