@@ -29,6 +29,7 @@ import time
 
 from .browse_documents import DERIVE_SUFFIXES, document_format, has_sql_name
 from .source_handles import RootBinding, SourceRefused, absolute_parts, valid_name
+from .task_models import CONVERTED_PICTURES, converts_pictures
 
 ID = re.compile(r'^[0-9a-f]{32}$')
 REVISION = re.compile(r'^[0-9a-f]{64}$')
@@ -66,6 +67,8 @@ def kind_of(name):
     if has_sql_name(name):
         return 'unsupported'
     suffix = os.path.splitext(name)[1].lower()
+    if suffix in CONVERTED_PICTURES:    # iPhone photos: pictures where sips can make a JPEG of them
+        return 'image' if converts_pictures() else 'unsupported'
     if document_format(name) == 'html':
         return 'document'
     for kind, suffixes in (('image', IMAGE), ('audio', AUDIO), ('video', VIDEO), ('text', TEXT), ('document', DOCUMENT)):

@@ -58,6 +58,7 @@ LOCAL_PICTURES = frozenset({'.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.
 CONVERTED_PICTURES = frozenset({'.heic', '.heif'})
 SIPS = '/usr/bin/sips'
 SIPS_SECONDS = 60
+CONVERTED_SIDE = 4096   # a 48-megapixel iPhone photo becomes at most 4096 px a side (about 12.6 MP), inside every picture limit
 CANNOT_CONVERT = 'This picture could not be converted into a form the model can read.'
 
 
@@ -326,13 +327,25 @@ def local_pictures():
     return LOCAL_PICTURES | CONVERTED_PICTURES if converts_pictures() else LOCAL_PICTURES
 
 
+def _shrink(source):
+    """sips arguments that bring a picture larger than CONVERTED_SIDE down to it; nothing for a
+    smaller one, since sips would also enlarge it. An unreadable size converts at full size."""
+    try:
+        said = subprocess.run([SIPS, '-g', 'pixelWidth', '-g', 'pixelHeight', str(source)], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=SIPS_SECONDS, check=False).stdout
+        side = max(int(line.split(':')[1]) for line in said.splitlines() if line.strip().startswith('pixel'))
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return []
+    return ['--resampleHeightWidthMax', str(CONVERTED_SIDE)] if side > CONVERTED_SIDE else []
+
+
 def as_jpeg(source, target):
     """A JPEG copy of the picture at `source`, written to `target`, by macOS's `sips`. `source` is
     only read. Anything that goes wrong is CANNOT_CONVERT, never what `sips` said."""
     if not converts_pictures():
         raise ItemFailed(CANNOT_READ)
     try:
-        done = subprocess.run([SIPS, '-s', 'format', 'jpeg', str(source), '--out', str(target)],
+        done = subprocess.run([SIPS, '-s', 'format', 'jpeg', *_shrink(source), str(source), '--out', str(target)],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               timeout=SIPS_SECONDS, check=False)
         with open(target, 'rb') as stream:

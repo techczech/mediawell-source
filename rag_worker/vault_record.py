@@ -82,6 +82,7 @@ from typing import Iterator
 import yaml  # PyYAML, declared in pyproject.toml; safe_load only, and anchors/aliases are refused
 
 from .browse_documents import DERIVE_SUFFIXES, document_format
+from .task_models import converts_pictures
 
 SCHEMA_VERSION = 1
 VAULT_DIR = '_multiwell'           # vault-level files live in <root>/_multiwell/
@@ -146,7 +147,10 @@ def kind_for(name: str) -> str | None:
     segments = name.lower().split('.')
     if 'sql' in segments[1:]:
         return None
-    kind = _EXT_TO_KIND.get(os.path.splitext(name)[1].lower())
+    suffix = os.path.splitext(name)[1].lower()
+    if suffix == '.heif':   # .heic is listed always, so that without sips it is refused plainly (task_models)
+        return 'image' if converts_pictures() else None
+    kind = _EXT_TO_KIND.get(suffix)
     return 'document' if kind is None and document_format(name) == 'html' else kind
 
 
