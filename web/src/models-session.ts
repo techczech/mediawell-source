@@ -55,7 +55,7 @@ export function useModelWork(vaultId: string) {
 
   useEffect(() => { setCover(null); setTasks([]); setSearched(null); setPlan(null); setPlanError(''); setNote(''); setError(''); setReadError(''); setOffered([]); setBusy(null); actionLock.current=false; void load(true); }, [load]);
 
-  const view: WorkView | null = cover ? workView({ cover: cover ?? EMPTY, searched, tasks, models, offered }) : null;
+  const view: WorkView | null = cover ? workView({ cover: cover ?? EMPTY, searched, tasks, models, offered, plan }) : null;
   const running = tasks.some(task => task.lastRun && [...ACTIVE, 'queued'].includes(task.lastRun.state));
   const wasRunning = useRef(false);
   useEffect(() => {const finished = wasRunning.current && !running;wasRunning.current=running;if(finished)void load(true);},[running,load]);

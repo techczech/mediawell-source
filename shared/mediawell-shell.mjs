@@ -12,6 +12,10 @@ const definitions = [
   ['inspector', 'Show or hide source player', 'View', '⌘P'],
   ['rebind-command', 'Rebind highlighted command', 'View', '⌘⇧,'],
   ...[['view-folder', 'Show folder', 'View'], ['view-browse', 'Show Browse view', 'View'], ['view-library', 'Show Library view', 'View'], ['view-research', 'Show Research Desk view', 'View'], ['view-media', 'Show Media view', 'View'], ['get-started', 'Get started', 'Help'], ['how-it-works', 'How this app works', 'Help'], ['return-to-work', 'Return to library work', 'Help'], ['hide-get-started', 'Hide Get started button', 'Help'], ['show-get-started', 'Show Get started button again', 'Help'], ['example-open', 'Open example', 'Help'], ['example-remove', 'Remove example', 'Help']].map(([id, label, group]) => [id, label, group, '']),
+  // The three places of an open vault. Keyless by default; each can be given a shortcut by rebinding.
+  ['place-files', 'Show Files', 'View', ''],
+  ['place-process', 'Show Process and triage', 'View', ''],
+  ['place-explore', 'Show Explore', 'View', ''],
   ['browse-register', 'Add selected to library…', 'Sources', ''],
   ['browse-remember', 'Remember workspace', 'Sources', ''],
   ['browse-save-view', 'Save workspace view', 'Sources', ''],

@@ -19,6 +19,7 @@ import { VaultScreen } from './vault-screen';
 import { useVaultSession } from './vault-session';
 import { UNCONFIRMED } from './vault-api';
 import { ModelsScreen } from './models-screen';
+import { VaultStatus, WORKLIST, type ProcessView } from './process-worklist';
 import { ShelfScreen } from './model-shelf';
 import { FindScreen, locate } from './find-screen';
 import { useModelWork } from './models-session';
@@ -308,13 +309,6 @@ export default function MediaWellApp() {
   }
   const removeExample=() => { void teaching.change({ action: 'remove' }).then(done => { if(done)
       app.setAtStart(true); }); };
-  const commands=[...app.commands.map(command => command.id==='browse-open'&&exampleOpen? { ...command,run: () => { const gate=leaveExample();
-        if(gate===true)
-          command.run();
-        else
-          void gate.then(done => { if(done)
-            command.run(); }); } }:command),...teaching.commands];
-  const overlays=<Overlays app={app} commands={commands} />;
   useRememberOpenedFolders(app.browse);
   const session=useVaultSession(app.browse);
   const [creating,setCreating]=useState(false);
@@ -325,11 +319,30 @@ export default function MediaWellApp() {
   const openedId=session.current?.view.vaultId;
   // Keep task progress alive while moving among vault screens.
   const vaultWork=useModelWork(openedId ?? '');
+  // Where Process and triage is: its worklist or one of its views. Opening the place shows the worklist; other places open a view directly.
+  const [processView,setProcessView]=useState<ProcessView>(WORKLIST);
+  const openProcess=(view: ProcessView=WORKLIST) => { setProcessView(view); setPlace('models'); };
   const queuedTask=vaultWork.tasks.find(task=>task.lastRun?.state==='queued');
-  const vaultProgress=<>{queuedTask && <button type="button" className="fo-textbtn" onClick={()=>setPlace('models')}>{queuedTask.name}: queued</button>}{vaultWork.searched && <span>{vaultWork.searched.total.embedded} of {vaultWork.searched.total.items} searchable by meaning</span>}{vaultWork.view?.running && <button type="button" className="fo-textbtn" onClick={()=>setPlace('models')}>{vaultWork.view.running.task.name}: {vaultWork.view.running.run.done} of {vaultWork.view.running.of}</button>}</>;
+  // Files keeps its own record bar (ticket 03); Process and Explore show the drawn status line.
+  const vaultProgress=<>{queuedTask && <button type="button" className="fo-textbtn" onClick={()=>openProcess({ at: 'running',taskId: queuedTask.id,runId: queuedTask.lastRun!.runId })}>{queuedTask.name}: queued</button>}{vaultWork.searched && <span>{vaultWork.searched.total.embedded} of {vaultWork.searched.total.items} searchable by meaning</span>}{vaultWork.view?.running && <button type="button" className="fo-textbtn" onClick={()=>openProcess({ at: 'running',taskId: vaultWork.view!.running!.task.id,runId: vaultWork.view!.running!.run.runId })}>{vaultWork.view.running.task.name}: {vaultWork.view.running.run.done} of {vaultWork.view.running.of}</button>}</>;
+  const vaultStatus=<VaultStatus session={session} work={vaultWork} onWork={openProcess} />;
   /** Where the next vault opens: Models, right after New vault saved starter tasks. */
   const openOn=useRef<Place|null>(null);
-  useEffect(() => { setPlace(openOn.current??'files'); openOn.current=null; },[openedId]);
+  useEffect(() => { setPlace(openOn.current??'files'); setProcessView(WORKLIST); openOn.current=null; },[openedId]);
+  const inVault=app.view==='folder'&&!app.atStart&&!creating&&app.panel!=='get-started'&&!!session.current;
+  /** The three places of an open vault, as commands (View menu and palette), keyless by default. */
+  const placeCommands: Command[]=inVault? [
+    { id: 'place-files',label: 'Show Files',shortcut: '',run: () => setPlace('files') },
+    { id: 'place-process',label: 'Show Process and triage',shortcut: '',run: () => openProcess() },
+    { id: 'place-explore',label: 'Show Explore',shortcut: '',run: () => { setFindQuery(''); setPlace('find'); } },
+  ]:[];
+  const commands=[...app.commands.map(command => command.id==='browse-open'&&exampleOpen? { ...command,run: () => { const gate=leaveExample();
+        if(gate===true)
+          command.run();
+        else
+          void gate.then(done => { if(done)
+            command.run(); }); } }:command),...teaching.commands,...placeCommands];
+  const overlays=<Overlays app={app} commands={commands} />;
   /** A result of a vault that was not open: waits for that vault's folders to be listed, then opens it at its moment or page. */
   const pendingHit=useRef<{ vaultId: string; hit: FindHit; until: number }|null>(null);
   const showItem=(item: CollectionItem,hit: FindHit|null) => {
@@ -453,9 +466,11 @@ export default function MediaWellApp() {
     return <div className="mw-app mw-view-folder">
       {place==='models'&&<ModelsScreen
         work={vaultWork}
+        view={processView}
+        onView={setProcessView}
         selectedCount={app.browse.selection.length}
         onSelected={selectedProcessing}
-        status={vaultProgress}
+        status={vaultStatus}
         onExplore={() => { setFindQuery(''); setPlace('find'); }}
         key={session.current.view.vaultId}
         session={session}
@@ -473,13 +488,13 @@ export default function MediaWellApp() {
         browse={app.browse}
         shell={here}
         initial={findQuery}
-        status={vaultProgress}
+        status={vaultStatus}
         onBack={() => setPlace('files')}
         onOpenHere={showItem}
         onOpenElsewhere={(id,hit) => { pendingHit.current={ vaultId: id,hit,until: Date.now()+30000 };
           void session.enter(id).then(done => { if(!done)
             pendingHit.current=null; }); }}
-        onMakeSearchable={() => setPlace('models')} />}
+        onMakeSearchable={() => openProcess({ at: 'searchable' })} />}
       {overlays}
     </div>;
   }
@@ -493,7 +508,7 @@ export default function MediaWellApp() {
         onNew={() => setCreating(true)}
         onSwitch={id => void session.enter(id)}
         status={vaultProgress}
-        onModels={() => setPlace('models')}
+        onModels={() => openProcess()}
         onFind={query => { setFindQuery(query); setPlace('find'); }}
         onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }}
         banners={banners}

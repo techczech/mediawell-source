@@ -5,7 +5,8 @@ import type { FolderShell } from './folder-screen';
 import type { VaultSession } from './vault-session';
 import { PlaceSwitch, Switcher } from './vault-frame';
 import type { ModelWork } from './models-session';
-import { taskBridge, starterCount, timeWords, type Starter, type TaskRow, type TaskSpec, type ReviewItem, type ReviewPage, type ReviewOffset, type TaskBridge } from './tasks-api';
+import { taskBridge, timeWords, type TaskRow, type TaskSpec, type ReviewItem, type ReviewPage, type ReviewOffset, type TaskBridge } from './tasks-api';
+import { FailuresView, surfaceOf, Worklist, WORKLIST, type ProcessCalls, type ProcessView } from './process-worklist';
 import './folder-screen.css';
 import './vault-screens.css';
 import './models-screens.css';
@@ -63,8 +64,8 @@ function TaskPanel({vault, choice, work, close}: {vault: string; choice: Choice;
     if(alive.current) {setSaved(value);setSavedSpec(spec);} return value;
   };
   const candidates = alternative.trim() ? [{model: spec.model, instruction: spec.instruction}, {model: spec.model, instruction: alternative}] : undefined;
-  return <aside className="pt-panel" aria-label="Configure and review task">
-    <div className="pt-actions"><h2>{spec.name}</h2><button onClick={close}>Close</button></div>
+  return <section className="pt-panel" aria-label="Configure and review task">
+    <div className="pt-actions"><h2>{spec.name}</h2><button onClick={close}>Back to worklist</button></div>
     <label>Name<input value={spec.name} onChange={e => setSpec({...spec,name:e.target.value})}/></label>
     <label>Instructions<textarea value={spec.instruction} onChange={e => setSpec({...spec,instruction:e.target.value})}/></label>
     <label>Works on<select value={spec.scope.type === 'kind' ? String((spec.scope as {kinds:string[]}).kinds[0]) : spec.scope.type === 'vault' ? 'vault' : 'captured'} onChange={e => setSpec({...spec,scope:e.target.value === 'vault' ? {type:'vault'} : {type:'kind', kinds:[e.target.value as never]}})}><option value="vault">Every item in this vault</option>{!['vault','kind'].includes(spec.scope.type) && <option value="captured" disabled>Saved {spec.scope.type} scope</option>}{[['image','Pictures'],['pdf','PDFs'],['text','Text files'],['document','Documents'],['audio','Audio'],['video','Video']].map(([id,name]) => <option key={id} value={id}>{name}</option>)}</select></label>
@@ -85,37 +86,46 @@ function TaskPanel({vault, choice, work, close}: {vault: string; choice: Choice;
       {page?.items.map(item => item.proposals.map(proposal => <Proposal key={`${item.path}:${proposal.id}:${proposal.edited_text ?? ''}`} item={item} proposal={proposal} busy={busy} decide={(action,text) => void act(async () => {if(!bridge.decideProposal) throw new Error('Record decisions are unavailable.');await bridge.decideProposal(vault,saved!.id,item.path,proposal.id,action,item.revision,text);await refresh();})}/>))}
       <div className="pt-actions">{previous.length > 0 && <button disabled={busy} onClick={() => {setPage(null);setOffset(previous[previous.length-1]);setPrevious(previous.slice(0,-1));}}>Previous</button>}{page?.nextOffset != null && <button disabled={busy} onClick={() => {setPage(null);setPrevious([...previous,offset]);setOffset(page.nextOffset!);}}>Next</button>}</div>
     </section>
-  </aside>;
+  </section>;
 }
 
-export function ModelsScreen({session,shell,work,itemsLine,onVaults,onNew,onSwitch,onFiles,onShelf,onProcessing,onExplore,onSelected,selectedCount,status}: {
+/** The task view: a saved task, a starter's draft, or a new task. Keyed by the route, so a draft keeps its panel
+ * (and its sample) when saving it makes it a saved task. */
+function choiceOf(view: ProcessView, work: ModelWork): Choice | null {
+  const id = view.taskId ?? (view.starter ? work.view?.bound[view.starter] : undefined);
+  const task = id ? work.tasks.find(entry => entry.id === id) : undefined;
+  if (task) return {task, spec: specOf(task)};
+  if (view.taskId) return null;
+  const starter = view.starter ? work.starters.find(entry => entry.id === view.starter) : undefined;
+  return starter?.spec ? {spec: structuredClone(starter.spec)} : {spec: newSpec()};
+}
+
+export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,onNew,onSwitch,onFiles,onProcessing,onExplore,onSelected,selectedCount,status}: {
   session: VaultSession; shell: FolderShell; work: ModelWork; itemsLine: string|null;
-  onVaults:()=>void; onNew:()=>void; onSwitch:(id:string)=>void; onFiles:()=>void; onShelf:(id?:string)=>void; onProcessing:()=>void; onExplore?:()=>void; onSelected?:()=>void; selectedCount?:number; status?:ReactNode;
+  /** Where this place is: the worklist or one of its views (`ProcessView`). The app holds it, so other places can open a view. */
+  view: ProcessView; onView: (view: ProcessView) => void;
+  onVaults:()=>void; onNew:()=>void; onSwitch:(id:string)=>void; onFiles:()=>void; onShelf?:(id?:string)=>void; onProcessing:()=>void; onExplore?:()=>void; onSelected?:()=>void; selectedCount?:number; status?:ReactNode;
 }) {
   const vault = session.current!.view;
-  const [choice,setChoice] = useState<Choice|null>(null), [search,setSearch] = useState(false);
-  const starterTasks = new Map<string, TaskRow>();
-  const starterTaskIds = new Set<string>();
-  for (const starter of work.starters.filter(s => s.id !== 'faces')) {
-    const task = work.tasks.find(t => t.name === starter.name && !starterTaskIds.has(t.id));
-    if (task) {starterTasks.set(starter.id, task); starterTaskIds.add(task.id);}
-  }
-  const select = (starter: Starter) => {if(starter.viaProcessing) {onProcessing();return;} if(!starter.spec)return;const task=starterTasks.get(starter.id);setChoice(task ? {task,spec: specOf(task)} : {spec:structuredClone(starter.spec)});setSearch(false);};
-  const row = (name:string,model:string,scope:string,detail:string,open:()=>void,identity=name) => <button type="button" className="pt-row" disabled={!work.available || !work.loaded} key={identity} onClick={open}><span><b>{name}</b><small>{model}</small></span><span>{scope}</span><span>{detail}</span><span>Configure / review</span></button>;
+  const back = () => onView(WORKLIST);
+  const surface = surfaceOf(view);
+  const calls: ProcessCalls = {
+    run: id => {const task = work.tasks.find(entry => entry.id === id); if(task) void work.run(task);},
+    pause: id => void work.pause(id), stop: id => void work.stop(id), files: onFiles, processing: onProcessing,
+  };
+  const choice = surface === 'task' ? choiceOf(view, work) : null;
+  const routeKey = view.taskId ? `task:${view.taskId}` : view.starter ? `starter:${view.starter}` : 'new';
   return <AppWindow back={{label:'Your vaults',onBack:onVaults}} location={<><h1 ref={shell.heading} tabIndex={-1} className="fo-name vf-h1"><Switcher name={vault.name} session={session} onVaults={onVaults} onNew={onNew} onSwitch={onSwitch}/></h1><span className="fo-count">{itemsLine}</span></>} find={null} bindings={shell.bindings} onPalette={shell.onPalette} onCheat={shell.onCheat} onSettings={shell.onSettings} status={status ?? (work.busy ? 'Working…' : 'Process and triage')}>
-    <div className="pt-stage"><div className="mx-fbar"><PlaceSwitch place="models" onFiles={onFiles} onModels={()=>{}} onExplore={onExplore}/><span className="mx-sp"/><label><input type="checkbox" checked={vault.localOnly} disabled={!!session.opening} onChange={()=>void session.setLocalOnly(!vault.localOnly)}/> Local only</label><button className="vs-btn" onClick={()=>void window.archiveDesktop?.openSettings?.('models')}>Models in Settings…</button></div>
-    <div className="pt-body"><main className="pt-list"><h2>Process and triage</h2>
-      {[work.error,work.readError,session.error].filter(Boolean).map(message=><p role="alert" key={message}>{message}</p>)}{work.note && <p role="status">{work.note}</p>}
-      {!work.available && <p role="alert">Task work is unavailable in this window.</p>}
-      {!work.loaded && <p role="status">Reading this vault's task coverage…</p>}
-      {work.starters.filter(s=>['transcribe','describe','scans'].includes(s.id)).map(starter=> {const task=starterTasks.get(starter.id);const line=work.view?.lines.find(l=>l.task.id===task?.id);return row(line?.task.name ?? starter.name,line?.modelName ?? starter.model,line?.works ?? (work.loaded?starterCount(starter,work.cover):'Counting scope…'),line ? `${line.last}${line.waitingCount ? ` ${line.waitingCount} awaiting review` : ''}` : 'Not run yet',()=>select(starter),`starter:${starter.id}`);})}
-      {row('Make searchable by meaning',work.plan?.model.name ?? 'EmbeddingGemma 2',work.plan ? `${work.plan.coverage.total.embedded} of ${work.plan.coverage.total.items} searchable` : 'Coverage unknown',work.plan?.blocked ?? 'Configure before running',()=>{setSearch(true);setChoice(null);})}
-      {work.view?.lines.filter(line=>!starterTaskIds.has(line.task.id)).map(line=>row(line.task.name,line.modelName,line.works,`${line.last} ${line.waitingCount ? `${line.waitingCount} awaiting review` : ''}`,()=>{setSearch(false);setChoice({task:line.task,spec:specOf(line.task)});},`task:${line.task.id}`))}
-      <div className="pt-actions">{onSelected && !!selectedCount && <button className="vs-btn" onClick={onSelected}>Process {selectedCount} selected sources…</button>}<button className="vs-btn" disabled={!work.available} onClick={()=>{setSearch(false);setChoice({spec:newSpec()});}}>New task…</button>{work.starters.filter(s=>s.id==='topics').map(s=><button className="vs-btn" key={s.id} onClick={()=>select(s)}>Organise with category tags…</button>)}</div>
-      {work.view?.lines.filter(line=>line.state==='running'||line.state==='paused').map(line=><div className="pt-actions" key={line.task.id}><b>{line.task.name}: {line.progress ? `${line.progress.done} of ${line.progress.of}` : 'Paused'}</b><button disabled={!!work.busy} onClick={()=>void (line.state==='running'?work.pause(line.task.lastRun!.runId):work.run(line.task))}>{line.state==='running'?'Pause':'Resume'}</button><button disabled={!!work.busy} onClick={()=>void work.stop(line.task.lastRun!.runId)}>Stop</button></div>)}
-    </main>
-    {choice && <TaskPanel key={choice.task?.id ?? choice.spec.name} vault={vault.vaultId} choice={choice} work={work} close={()=>setChoice(null)}/>}
-    {search && <aside className="pt-panel"><div className="pt-actions"><h2>Make searchable by meaning</h2><button onClick={()=>setSearch(false)}>Close</button></div>{work.plan ? <><p>Scope: every supported item in all connected folders of this vault. {work.plan.coverage.total.embedded} of {work.plan.coverage.total.items} searchable.</p><p>{work.plan.model.name} · runs on this Mac. Nothing leaves it.</p><p>Time: {timeWords(work.plan.time)}.</p><p>{work.plan.model.status === 'ready' ? 'Model files are on this Mac.' : `Model download: ${(work.plan.model.downloadBytes/1e9).toFixed(1)} GB. Not ready yet.`}</p>{work.plan.blocked && <p role="alert">{work.plan.blocked}</p>}<button className="vs-btn" disabled={!!work.busy || !!work.plan.blocked || work.plan.model.status !== 'ready'} onClick={()=>void work.makeSearchable()}>Run on this vault</button></> : <p role="status">{work.planError || 'Reading the search plan…'}</p>}</aside>}
+    <div className="pt-stage"><div className="mx-fbar"><PlaceSwitch place="models" onFiles={onFiles} onModels={back} onExplore={onExplore}/><span className="mx-sp"/><label><input type="checkbox" checked={vault.localOnly} disabled={!!session.opening} onChange={()=>void session.setLocalOnly(!vault.localOnly)}/> Local only</label><button className="vs-btn" onClick={()=>void window.archiveDesktop?.openSettings?.('models')}>Models in Settings…</button></div>
+    <div className="pt-body">
+      {[work.error,work.readError,session.error].filter(Boolean).map(message=><p className="pt-say" role="alert" key={message}>{message}</p>)}{work.note && <p className="pt-say" role="status">{work.note}</p>}
+      {surface === 'worklist' && <Worklist vault={vault.vaultId} work={work} go={onView} calls={calls} extra={<>
+        {onSelected && !!selectedCount && <button className="vs-btn" onClick={onSelected}>Process {selectedCount} selected sources…</button>}
+        <button className="vs-btn" disabled={!work.available} onClick={()=>onView({at:'task', taskId: work.view?.bound.topics, starter: work.view?.bound.topics ? undefined : 'topics'})}>Organise with category tags…</button>
+      </>}/>}
+      {surface === 'task' && <div className="pt-view">{choice ? <TaskPanel key={routeKey} vault={vault.vaultId} choice={choice} work={work} close={back}/> : <div className="pt-actions"><p role="status">{work.loaded ? 'This task is no longer in this vault.' : 'Reading this task…'}</p><button onClick={back}>Back to worklist</button></div>}</div>}
+      {surface === 'failures' && <FailuresView key={view.runId} vault={vault.vaultId} work={work} view={view} back={back}/>}
+      {surface === 'searchable' && <div className="pt-view"><section className="pt-panel" aria-label="Make searchable by meaning"><div className="pt-actions"><h2>Make searchable by meaning</h2><button onClick={back}>Back to worklist</button></div>{work.plan ? <><p>Scope: every supported item in all connected folders of this vault. {work.plan.coverage.total.embedded} of {work.plan.coverage.total.items} searchable.</p><p>{work.plan.model.name} · runs on this Mac. Nothing leaves it.</p><p>Time: {timeWords(work.plan.time)}.</p><p>{work.plan.model.status === 'ready' ? 'Model files are on this Mac.' : `Model download: ${(work.plan.model.downloadBytes/1e9).toFixed(1)} GB. Not ready yet.`}</p>{work.plan.blocked && <p role="alert">{work.plan.blocked}</p>}<button className="vs-btn" disabled={!!work.busy || !!work.plan.blocked || work.plan.model.status !== 'ready'} onClick={()=>void work.makeSearchable()}>Run on this vault</button></> : <p role="status">{work.planError || 'Reading the search plan…'}</p>}</section></div>}
     </div></div>
   </AppWindow>;
 }

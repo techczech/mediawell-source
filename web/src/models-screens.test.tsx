@@ -6,17 +6,19 @@
 //   chrome-headless-shell --no-sandbox --allow-file-access-from-files --virtual-time-budget=60000 --dump-dom \
 //     file:///tmp/mwfixture/src/models-screens.test.html#check      (add --screenshot=<png> for a scene)
 // Scenes: work-fresh work-usual work-running work-waiting work-review work-localoff
+//         process-attention process-mixed process-review process-fresh   (contract `process`, its four states)
 //         shelf-usual shelf-fresh shelf-downloading shelf-confirm shelf-packages shelf-failed shelf-lmoff shelf-keyadded shelf-addkey shelf-keyfailed
 //         find-this find-all find-some find-none
-import { createRef } from 'react';
+import { createRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ModelsScreen } from './models-screen';
 import { ShelfScreen } from './model-shelf';
 import { FindScreen, locate } from './find-screen';
 import { useModelWork } from './models-session';
+import { VaultStatus, WORKLIST, type ProcessView } from './process-worklist';
 import type { VaultSession } from './vault-session';
 import type { BrowseController } from './mediawell-browse-controller';
-import type { Coverage, DesktopModelRow, EmbedCover, FindAnswer, FindHit, OfferedModel, SearchPlan, Service, TaskRow, TaskSpec } from './tasks-api';
+import { GENERIC_REASON, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type OfferedModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
 import './session-styles.css';
 import './archive-desktop.css';
 import './mediawell-views.css';
@@ -76,6 +78,22 @@ function world(name: string): World {
     w.offered.push({ source: 'openai', id: 'gpt-5-mini', name: 'GPT-5 mini', reads: ['text', 'document', 'pdf'], runs: 'leaves', provider: 'OpenAI', issue: null });
     w.tasks.push(task('Summarise papers', ['document', 'pdf'], { source: 'openai', id: 'gpt-5-mini' }, { review: true }));
   }
+  // Process and triage, the four states of the drawing. Counts are the walkthrough's reference numbers, synthetic here.
+  if (name.startsWith('process-')) {
+    const embed = (items: number, embedded = 0) => ({ items, embedded, changed: 0, waiting: items - embedded, places: embedded, words: 0 });
+    const mixed = name === 'process-mixed';
+    w.cover = { kinds: mixed ? kinds(5, 0, 1480, 2181, 795) : kinds(0, 0, 65, 0, 5), unreadable_records: 0 };
+    w.emb = mixed ? { kinds: { audio: embed(5), image: embed(1480), pdf: embed(2181), document: embed(795) }, total: embed(4461), removed: 0, compatible: true }
+      : { kinds: { image: embed(65), document: embed(5) }, total: embed(70), removed: 0, compatible: true };
+    w.plan = { ...w.plan, items: w.emb.total.items, coverage: w.emb, model: { ...w.plan.model, name: 'EmbeddingGemma 2' },
+      blocked: name === 'process-attention' || mixed ? 'Another job is using the worker. MultiWell will check again.' : null };
+    if (name === 'process-attention') w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('finished', 0, 0, { failed: 65, total: 65 }) })];
+    if (name === 'process-review') {
+      w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('stopped', 12, 53) })];
+      w.cover.kinds.image!.waiting = 12; w.cover.kinds.image!.waitingBy = { 'describe-pictures': 12 };
+    }
+    return w;
+  }
   if (name === 'shelf-fresh') w.models = [own('transcription', 'Speech transcription', 2.5, 'absent'), own('embedding', 'Recording search', 1.5, 'absent'), own('generation', 'Grounded answers', 3.1, 'absent')];
   if (name === 'shelf-downloading') w.models[0] = own('transcription', 'Speech transcription', 2.5, 'downloading', { downloaded_bytes: 1 * GB });
   if (name === 'shelf-packages') w.models[2] = own('generation', 'Grounded answers', 3.1, 'ready', { packages_ready: false, package_detail: 'local_generation (mlx_vlm, mlx)' });
@@ -102,6 +120,8 @@ window.archiveDesktop = {
     archiveItems: async () => ({items:[],categories:[],nextOffset:null,unreadable:0}),
     run: async (_vault: string, id: string) => { calls.push(`run:${id}`); return { cancelled: true as const }; },
     pause: async (_vault: string, id: string) => { calls.push(`pause:${id}`); return run('paused', 47, 81); }, stop: async (_vault: string, id: string) => { calls.push(`stop:${id}`); return run('stopped', 47, 81); },
+    failures: async (_vault: string, id: string, offset = 0) => { calls.push(`failures:${id}:${offset}`); const failed = W.tasks.find(t => t.lastRun?.runId === id)?.lastRun?.failed ?? 0;
+      return { failures: Array.from({ length: Math.max(0, Math.min(200, failed - offset)) }, (_, n) => ({ path: `${hex(10)}/Picture-${offset + n + 1}.jpg`, reason: GENERIC_REASON })) }; },
     status: async () => run('running', 1, 1), makeSearchable: async () => { calls.push('makeSearchable'); return { state: 'queued' }; }, find: async () => FOUND,
   },
   modelShelf: {
@@ -123,7 +143,7 @@ window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
 // ---- fake session and browse ----
 const vaultView = (id: number, name: string, localOnly = true) => ({ vaultId: hex(id), name, createdAt: '2026-10-01', lastOpenedAt: null, localOnly, record: { name: `${name} record`, displayPath: '~/r', disk: null, state: 'available' as const },
   folders: [{ folderId: hex(id * 10), name: 'Interviews', displayPath: '~/Interviews', disk: null, state: 'available' as const, location: { locationId: hex(id * 10 + 1) } }] });
-const here = vaultView(1, 'Housing histories');
+let here = vaultView(1, 'Housing histories');
 const others = [vaultView(2, 'AI talks 2026'), vaultView(3, 'Family photos')];
 const sessionOf = (): VaultSession => { const state = { local: W.localOnly };
   return { available: true, vaults: [here, ...others], listError: '', reload: async () => null, current: { view: { ...here, localOnly: state.local }, searchable: true }, opening: null, error: '', clearError() {}, notes: [], say() {}, dismiss() {},
@@ -150,11 +170,15 @@ function found(name: string): FindAnswer {
 // ---- drawing ----
 function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: () => void }) {
   const work = useModelWork(here.vaultId);
-  return <ModelsScreen session={sessionOf()} shell={shellOf()} work={work} itemsLine="1,400 items" onVaults={() => {}} onNew={() => {}} onSwitch={() => {}} onFiles={() => { calls.push('files'); }} onShelf={props.onShelf} onProcessing={props.onProcessing} />;
+  const [view, setView] = useState<ProcessView>(WORKLIST);
+  const session = sessionOf();
+  return <ModelsScreen session={session} shell={shellOf()} work={work} view={view} onView={next => { calls.push(`view:${next.at}`); setView(next); }} itemsLine={`${W.emb.total.items.toLocaleString('en-GB')} items`}
+    status={<VaultStatus session={session} work={work} onWork={setView} />} onVaults={() => {}} onNew={() => {}} onSwitch={() => {}} onFiles={() => { calls.push('files'); }} onShelf={props.onShelf} onProcessing={props.onProcessing} />;
 }
 let root: ReturnType<typeof createRoot> | null = null;
 function draw(scene: string) {
   W = world(scene);
+  here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') ? 'My pics' : 'Housing histories');
   FOUND = found(scene);
   FIND_COVER = !scene.startsWith('find-') ? {} : { [hex(1)]: cover([1240, 806], [100, 10]), [hex(2)]: cover([212, 212]), [hex(3)]: cover([8312, 0]) };
   if (scene === 'find-all') FIND_COVER[hex(2)] = cover([300, 212]);
@@ -162,7 +186,7 @@ function draw(scene: string) {
   document.getElementById('root')!.innerHTML = '';
   root = createRoot(document.getElementById('root')!);
   const wrap = (child: React.ReactNode) => root!.render(<div className="mw-app mw-view-folder" style={{ height: '100vh' }}>{child}</div>);
-  if (scene.startsWith('work-')) wrap(<ModelsHarness onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
+  if (scene.startsWith('work-') || scene.startsWith('process-')) wrap(<ModelsHarness onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
   else if (scene.startsWith('shelf-')) wrap(<ShelfScreen shell={shellOf()} focusId={null} onBack={() => { calls.push('back'); }} onProcessing={() => { calls.push('processing'); }} />);
   else wrap(<FindScreen session={sessionOf()} browse={browseOf()} shell={shellOf()} initial={scene === 'find-this' ? 'interview' : 'attention and memory'} onBack={() => {}} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}:${h?.place.start ?? h?.place.page ?? ''}`); }}
     onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${id.slice(-1)}:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
@@ -178,13 +202,17 @@ const check = (ok: boolean, what: string) => { if (!ok) failures.push(what); };
 const setValue = (el: HTMLInputElement, value: string) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value); el.dispatchEvent(new Event('input', { bubbles: true })); };
 
 async function checks() {
-  const scene = async (name: string, ready: string) => { calls.length = 0; draw(name); check(await until(() => text().includes(ready)), `${name}: never showed "${ready}"`); if(name.startsWith('work-')) check(await until(()=>!!document.querySelector('.pt-row:not(:disabled)')),`${name}: task coverage did not load`); };
+  const scene = async (name: string, ready: string) => { calls.length = 0; draw(name); check(await until(() => text().includes(ready)), `${name}: never showed "${ready}"`); if(name.startsWith('work-') || name.startsWith('process-')) check(await until(()=>!!document.querySelector('.pt-row button:not(:disabled)')),`${name}: task coverage did not load`); };
+  const row = (id: string) => document.querySelector<HTMLElement>(`[data-outcome="${id}"]`);
+  const rowText = (id: string) => (row(id)?.textContent ?? '').replace(/\s+/g, ' ');
+  const act = async (id: string, label: string) => { const b = [...(row(id)?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(entry => entry.textContent === label); if (!b) throw new Error(`no ${label} on ${id}`); b.click(); await delay(100); };
+  const status = () => (document.querySelector('.aw-status-l')?.textContent ?? '').replace(/\s+/g, ' ');
   // Process and triage: real task configuration and review, no implicit run.
   await scene('work-fresh', 'Process and triage');
   check(document.querySelectorAll('.pt-row').length === 4, 'one worklist contains the four starter outcomes');
   check(!document.querySelector('.mx-ban'), 'no stacked running, waiting or review banners');
   check(!!document.querySelector('input[type=checkbox]:checked'), 'vault remains local only');
-  (document.querySelectorAll<HTMLButtonElement>('.pt-row')[1]).click(); await delay(100);
+  await act('starter:describe', 'Try a sample');
   check(text().includes('Configure and review task') || !!document.querySelector('[aria-label="Configure and review task"]'), 'starter opens task panel');
   check(!calls.some(c=>c.startsWith('create:')||c.startsWith('run:')), 'opening configuration creates and runs nothing');
   check(text().includes('610 items in scope'), 'configured picture task uses real coverage count');
@@ -203,26 +231,66 @@ async function checks() {
   check(calls.includes('run:describe-pictures'), 'explicit Run uses saved task scope');
   check(await until(()=>text().includes('Nothing was sent, and the task did not run.')), 'native run refusal is visible');
   await scene('work-usual', 'Process and triage');
-  (document.querySelectorAll<HTMLButtonElement>('.pt-row')[1]).click();await delay(100);
+  await act('starter:describe', 'Try a sample');
   const instructions=document.querySelector<HTMLTextAreaElement>('.pt-panel>label textarea')!;
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!.call(instructions,'Changed instructions');instructions.dispatchEvent(new Event('input',{bubbles:true}));await delay(60);
   await click('Save task');check(calls.includes('edit:describe-pictures'), 'existing task edits use only editable spec fields');
   await scene('work-row-identity', 'Process and triage');
-  let sameNameRows=[...document.querySelectorAll<HTMLButtonElement>('.pt-row')].filter(row=>row.querySelector('b')?.textContent==='Describe pictures');
+  let sameNameRows=[...document.querySelectorAll<HTMLElement>('.pt-row')].filter(row=>row.querySelector('.pt-name')?.textContent==='Describe pictures');
   check(sameNameRows.length===2,'same-name saved tasks both remain accessible');
   check(!!sameNameRows[0]?.textContent?.includes('Qwen2.5-VL 7B') && !!sameNameRows[0]?.textContent?.includes('260'),'saved starter row uses edited model and PDF scope count');
-  check(!!sameNameRows[1]?.textContent?.includes('Gemma 3 12B') && !!sameNameRows[1]?.textContent?.includes('3 awaiting review'),'second same-name task retains its own model and review queue');
-  sameNameRows[0]?.click();await delay(100);
+  check(!!sameNameRows[1]?.textContent?.includes('Gemma 3 12B') && !!sameNameRows[1]?.textContent?.includes('3 proposals awaiting review'),'second same-name task retains its own model and review queue');
+  sameNameRows[0]?.querySelector<HTMLButtonElement>('.pt-name')?.click();await delay(100);
   check(document.querySelector<HTMLTextAreaElement>('.pt-panel>label textarea')?.value==='Read PDF pages','starter opens its bound saved task');
-  await click('Close');
-  sameNameRows=[...document.querySelectorAll<HTMLButtonElement>('.pt-row')].filter(row=>row.querySelector('b')?.textContent==='Describe pictures');
-  sameNameRows[1]?.click();await delay(100);
+  await click('Back to worklist');
+  sameNameRows=[...document.querySelectorAll<HTMLElement>('.pt-row')].filter(row=>row.querySelector('.pt-name')?.textContent==='Describe pictures');
+  sameNameRows[1]?.querySelector<HTMLButtonElement>('.pt-name')?.click();await delay(100);
   check(document.querySelector<HTMLTextAreaElement>('.pt-panel>label textarea')?.value==='Describe pictures separately','duplicate-name row opens its distinct saved task');
   await click('Accept into record');
   check(calls.includes('decision:picture-description:accept') && !calls.includes('decision:pdf-description:accept'),'same-name task review preserves exact task authority');
   await scene('work-running', 'Process and triage');
   check(await until(()=>buttons('Pause').length>0 && buttons('Stop').length>0), 'running row has pause and stop');
   await click('Stop');check(calls.includes('stop:run1'), 'Stop calls captured run');
+  // Process and triage opens on a worklist: what was done, what failed, what can run next (contract `process`).
+  const noPanelWords = (name: string) => { check(!/Configure \/ review/.test(text()), `${name}: no "Configure / review" text remains`); check(!document.querySelector('.pt-panel'), `${name}: the worklist is drawn without opening a panel`); };
+  await scene('process-attention', 'Work on this archive');
+  noPanelWords('attention');
+  check(/^Describe pictures/.test(rowText('starter:describe')) && rowText('starter:describe').includes('Qwen2.5-VL 3B · on this Mac') && rowText('starter:describe').includes('65 pictures') && rowText('starter:describe').includes('0 accepted · 65 failed'), 'attention: the row names the outcome, then the model, scope and counts');
+  check(rowText('searchable').includes('70 items') && rowText('searchable').includes('0 searchable · blocked') && !!buttons('Show blocker').length, 'attention: the search row says it is blocked');
+  check(rowText('starter:transcribe').includes('No recordings in this scope') && rowText('starter:transcribe').includes('Choose files'), 'attention: speech says where recordings come from');
+  check([...document.querySelectorAll('.pt-row')].map(r => r.getAttribute('data-outcome')).join() === 'starter:describe,searchable,starter:transcribe', 'attention: outcomes in the drawn order, no row for PDFs the vault has none of');
+  check(await until(() => /Previous run of Describe pictures: 65 pictures failed, 0 results\. Cause not reported\./.test(text())), 'attention: the pane lists the failed run and says the cause was not reported');
+  check(/Make searchable by meaning cannot start\. Another job is using the worker/.test(text()), 'attention: the pane lists the blocked search plan');
+  check(text().includes('Describe what is in the pictures.') && buttons('Try a picture task').length === 1, 'attention: the next useful step is named');
+  check(status() === 'My pics · 0 of 70 searchable by meaning · Records: My pics record', `attention: bottom status reads vault, coverage and record (${status()})`);
+  check(document.querySelectorAll('.aw-bar').length === 1 && document.querySelectorAll('.mx-fbar').length === 1 && !document.querySelector('.mx-ban,.mw-banner'), 'attention: two top bars, no banner');
+  await act('starter:describe', 'See 65 failures');
+  check(await until(() => text().includes('Failed items · Describe pictures') && document.querySelectorAll('.pt-failures li').length === 65), '"See 65 failures" switches to the list of failed items');
+  check(text().includes('65 items could not be done in the last run. Cause not reported.') && text().includes(GENERIC_REASON), 'failures: says how many and the reason the engine gave');
+  check(calls.includes('view:failures') && calls.includes('failures:run1:0') && !calls.some(c => c.startsWith('run:') || c.startsWith('create:')), 'failures: opening the list reads it and changes nothing');
+  await click('Back to worklist');
+  check(!!row('starter:describe') && !document.querySelector('.pt-failures'), 'Back to worklist returns to the worklist');
+  await scene('process-mixed', 'Work on this archive');
+  noPanelWords('mixed');
+  check(rowText('starter:describe').includes('1,480 pictures') && rowText('starter:scans').includes('2,181 PDFs') && rowText('searchable').includes('4,461 items') && rowText('starter:transcribe').includes('5 recordings'), 'mixed: the 4,461-item archive keeps readable, formatted counts');
+  check(rowText('starter:describe').includes('Not run yet') && !!row('starter:describe')?.querySelector('button.vs-btn') && rowText('starter:transcribe').includes('Choose scope') && rowText('searchable').includes('Show blocker'), 'mixed: every row has its direct action');
+  check(status().startsWith('Research archive · 0 of 4,461 searchable by meaning · Records: Research archive record'), 'mixed: bottom status uses formatted counts');
+  await scene('process-review', 'Work on this archive');
+  noPanelWords('review');
+  check(rowText('starter:describe').includes('12 proposals awaiting review · 53 remaining') && !!buttons('Review 12 proposals').length, 'review: proposals and remaining work are counted, Review is direct');
+  check(text().includes('12 proposed descriptions are ready.'), 'review: the worklist says proposals are ready');
+  await act('starter:describe', 'Review 12 proposals');
+  check(calls.includes('view:triage') && await until(() => text().includes('Proposed new description')), 'review: Review opens the task review (triage falls back to the task view)');
+  await scene('process-fresh', 'Work on this archive');
+  noPanelWords('fresh');
+  check(rowText('starter:describe').includes('65 pictures') && rowText('starter:describe').includes('Not run yet') && !!buttons('Try a sample').length, 'fresh: the outcome and its scope are visible, with Try a sample');
+  check(!document.querySelector('[data-attention]') && text().includes('Describe what is in the pictures.'), 'fresh: no attention notices, one suggested first task');
+  check(rowText('searchable').includes('0 searchable · 70 to do') && rowText('searchable').includes('Check and run'), 'fresh: search row offers Check and run');
+  await click('Try a picture task');
+  check(await until(() => !!document.querySelector('[aria-label="Configure and review task"]') && text().includes('65 items in scope')), 'fresh: the suggested task opens its task view with the real scope');
+  check(!calls.some(c => c.startsWith('create:') || c.startsWith('run:') || c.startsWith('sample:')), 'fresh: opening the suggestion creates and runs nothing');
+  await click('Back to worklist'); await act('searchable', 'Check and run');
+  check(await until(() => text().includes('Run on this vault') && text().includes('0 of 70 searchable')) && !calls.includes('makeSearchable'), 'fresh: Check and run opens the search plan without running');
   // Shelf
   await scene('shelf-usual', 'External services');
   check(buttons('Remove').length === 3 && /7\.1 GB in MultiWell's own models/.test(text()), 'shelf: three installed, 7.1 GB');
