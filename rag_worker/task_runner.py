@@ -29,6 +29,7 @@ import hashlib
 import json
 import os
 import secrets
+import sys
 import time
 
 from .desktop_config import DesktopError
@@ -61,6 +62,15 @@ TEXT_CHANGED = 'The text of this file came out differently from the text you con
 BUSY = 'Another task is running. Run this one when it has finished.'
 PREPARE_LATE = 'Finding out what this run would send took too long, so nothing was sent.'
 PREPARE_SECONDS = 1800
+UNKNOWN_FAILURE = 'This item could not be done, for a reason MultiWell does not recognise. Run the task again for it.'
+FAILURE_CATEGORIES = (  # in order: the first class an error is an instance of gives its sentence
+    (MemoryError, 'This Mac ran out of memory on this item. Close other apps, then run the task again for it.'),
+    (TimeoutError, 'This item took too long, so it was stopped. Run the task again for it.'),
+    (PermissionError, 'MultiWell was not allowed to read this file.'),
+    (OSError, 'This file could not be read. Check that it opens on this Mac.'),
+    ((ValueError, TypeError), 'The model could not take this item. The file may be damaged, or in a form the model does not read.'),
+    (RuntimeError, 'The model stopped with an error on this item. Run the task again for it.'),
+)
 
 # Conservative JSON-byte budgets (ASCII escaping is larger than the UTF-8 wire).
 # Leave headroom beneath the bridge's 4 MiB hard ceiling, including page metadata.
@@ -334,7 +344,11 @@ def _reason(error):
         return "This item's record cannot be read, so it was left as it is."
     if isinstance(error, RecordError):
         return "This item's record could not be written."
-    return 'This item could not be done. Check the file and try again.'
+    # Anything else was not written for the person, so its message stays out of what is shown: it
+    # can carry a path or a piece of the item. The kind of error picks one fixed sentence, and only
+    # its class name is logged.
+    print(f'task item failed: {type(error).__name__}', file=sys.stderr)
+    return next((text for kind, text in FAILURE_CATEGORIES if isinstance(error, kind)), UNKNOWN_FAILURE)
 
 
 def _frames_of(candidate):
