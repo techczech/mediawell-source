@@ -16,6 +16,10 @@ const definitions = [
   ['place-files', 'Show Files', 'View', ''],
   ['place-process', 'Show Process and triage', 'View', ''],
   ['place-explore', 'Show Explore', 'View', ''],
+  // Triage: the current proposal of the review queue. Keyless by default; each can be given a shortcut by rebinding.
+  ['triage-accept', 'Accept this proposal', 'Sources', ''],
+  ['triage-reject', 'Reject this proposal', 'Sources', ''],
+  ['triage-next', 'Show next proposal', 'Sources', '', { noMenu: true, noMenuReason: 'Movement within the triage queue: in the palette and rebindable, not the menu bar.' }],
   ['browse-register', 'Add selected to library…', 'Sources', ''],
   ['browse-remember', 'Remember workspace', 'Sources', ''],
   ['browse-save-view', 'Save workspace view', 'Sources', ''],
@@ -74,9 +78,9 @@ const definitions = [
     [`desktop-licence-${id}`, `Review ${id} model licence`, 'Models', ''],
   ]),
 ];
-export const registry = defineRegistry(definitions.map(([id, label, group, key]) => ({
+export const registry = defineRegistry(definitions.map(([id, label, group, key, extra]) => ({
   id, label, group, key, icon: 'command', typing: true,
-  ...(key ? { fixed: true } : {}),
+  ...(key ? { fixed: true } : {}), ...extra,
   available: ctx => {
     if (['play', 'inspect', 'copy', 'context'].includes(id) && !ctx?.selected) return 'Choose a source passage first.';
     if (ctx?.disabled?.[id]) return ctx.disabled[id];

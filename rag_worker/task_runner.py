@@ -94,7 +94,19 @@ def _review_item(record, path, proposal):
     return {'path': path, 'fingerprint': record.meta['fingerprint'], 'revision': record._base,
             'proposals': [{key: value for key, value in proposal.items() if key in
                            ('id', 'field', 'text', 'edited_text', 'model', 'provider', 'instruction_version', 'generated_at', 'task')}],
-            'entries': entries}
+            'entries': entries, **_person_notes(record)}
+
+
+NOTES_SHOWN = 2000
+
+
+def _person_notes(record):
+    # The person's own note, read only, beside the machine fields it must stay distinct from.
+    notes = record.notes if isinstance(record.notes, str) else ''
+    shown = {'notes': notes[:NOTES_SHOWN]}
+    if len(notes) > NOTES_SHOWN:
+        shown['notesLimited'] = True
+    return shown
 
 
 

@@ -7,6 +7,7 @@
 //     file:///tmp/mwfixture/src/models-screens.test.html#check      (add --screenshot=<png> for a scene)
 // Scenes: work-fresh work-usual work-running work-waiting work-review work-localoff
 //         process-attention process-mixed process-review process-fresh   (contract `process`, its four states)
+//         triage-pending triage-conflict triage-decided triage-empty      (contract `triage`, its four states)
 //         shelf-usual shelf-fresh shelf-downloading shelf-confirm shelf-packages shelf-failed shelf-lmoff shelf-keyadded shelf-addkey shelf-keyfailed
 //         find-this find-all find-some find-none
 import { createRef, useState } from 'react';
@@ -18,7 +19,8 @@ import { useModelWork } from './models-session';
 import { VaultStatus, WORKLIST, type ProcessView } from './process-worklist';
 import type { VaultSession } from './vault-session';
 import type { BrowseController } from './mediawell-browse-controller';
-import { GENERIC_REASON, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type OfferedModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
+import type { Command } from './session-types';
+import { GENERIC_REASON, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type OfferedModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
 import './session-styles.css';
 import './archive-desktop.css';
 import './mediawell-views.css';
@@ -30,7 +32,7 @@ const GB = 1e9;
 
 // ---- the fake world, rebuilt for each scene ----
 const calls: string[] = [];
-type World = { models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
+type World = { queue?: ReviewItem[]; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
 const kinds = (a: number, v: number, i: number, p: number, d: number): Coverage['kinds'] => ({
   audio: { items: a, recorded: 0, fields: {}, waiting: 0 }, video: { items: v, recorded: 0, fields: {}, waiting: 0 }, image: { items: i, recorded: 0, fields: {}, waiting: 0 },
@@ -94,6 +96,26 @@ function world(name: string): World {
     }
     return w;
   }
+  // Triage: one task's queue of picture descriptions. Names, notes and texts are synthetic.
+  if (name.startsWith('triage-')) {
+    w.cover = { kinds: kinds(0, 0, 65, 0, 5), unreadable_records: 0 };
+    w.emb = { kinds: { image: { items: 65, embedded: 0, changed: 0, waiting: 65, places: 0, words: 0 } }, total: { items: 70, embedded: 0, changed: 0, waiting: 70, places: 0, words: 0 }, removed: 0, compatible: true };
+    w.plan = { ...w.plan, items: 70, coverage: w.emb };
+    w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('finished', 12, 0) }), task('List topics', ['document'], GEN, { output: { kind: 'tags', field: 'tags' }, lastRun: run('finished', 3, 0, { runId: 'run2' }) })];
+    const empty = name === 'triage-empty';
+    w.cover.kinds.image!.waiting = empty ? 0 : 12; w.cover.kinds.image!.waitingBy = { 'describe-pictures': empty ? 0 : 12 };
+    w.cover.kinds.document!.waiting = 3; w.cover.kinds.document!.waitingBy = { 'list-topics': 3 };
+    const proposal = (n: number, text: string) => ({ id: `proposal-${n}`, field: 'description', text, model: 'Qwen2.5-VL 3B', instruction_version: 'observation-first v2', generated_at: '2026-11-04T10:00:00Z', task: 'describe-pictures' });
+    const entry = (n: number, file: string, text: string, over: Partial<ReviewItem> = {}): ReviewItem => ({ path: `${hex(10)}/${file}`, fingerprint: `fingerprint-${n}`, revision: `revision-${n}`, entries: {}, notes: '', proposals: [proposal(n, text)], ...over });
+    w.queue = empty ? [] : [
+      entry(1, 'Canal-01.jpg', 'A footbridge crosses a canal. Its location is uncertain.', { notes: 'Check bridge location against the map.' }),
+      entry(2, 'Street-02.jpg', 'A terraced street in the rain, with two parked bicycles.', { entries: { description: { active: { text: 'A street with terraced houses.', model: 'Qwen2.5-VL 3B' } } } }),
+      entry(3, 'Market-03.jpg', 'An outdoor market with striped awnings.'),
+      entry(4, 'Harbour-04.jpg', 'Boats moored in a small harbour at low tide.')];
+    w.refuse = [`${hex(10)}/Harbour-04.jpg`];
+    w.changeAfterRead = name === 'triage-conflict';
+    return w;
+  }
   if (name === 'shelf-fresh') w.models = [own('transcription', 'Speech transcription', 2.5, 'absent'), own('embedding', 'Recording search', 1.5, 'absent'), own('generation', 'Grounded answers', 3.1, 'absent')];
   if (name === 'shelf-downloading') w.models[0] = own('transcription', 'Speech transcription', 2.5, 'downloading', { downloaded_bytes: 1 * GB });
   if (name === 'shelf-packages') w.models[2] = own('generation', 'Grounded answers', 3.1, 'ready', { packages_ready: false, package_detail: 'local_generation (mlx_vlm, mlx)' });
@@ -115,8 +137,21 @@ window.archiveDesktop = {
     edit: async (_vault: string, id: string, changes: Partial<TaskSpec>) => { if(Object.keys(changes).some(key=>!['name','instruction','model','output','scope','review','schedule'].includes(key)))throw Error('Unexpected edit field');calls.push(`edit:${id}`); const row=W.tasks.find(t=>t.id===id)!;Object.assign(row,changes);return row; },
     sample: async (_vault:string,id:string,candidates?:unknown[]) => {calls.push(`sample:${id}:${candidates?.length ?? 1}`);return {...run('finished',2,0),runId:'sample-one'};},
     sampleResults: async () => ({...run('finished',2,0),runId:'sample-one',candidates:[{model:{source:'multiwell',id:'generation'},instruction:'First instructions'},{model:{source:'multiwell',id:'generation'},instruction:'Second instructions'}],items:[{path:'synthetic/picture.jpg',candidate:0,state:'done',reason:null,result:{text:'First candidate description'}},{path:'synthetic/picture.jpg',candidate:1,state:'done',reason:null,result:{text:'Second candidate description'}}]}),
-    reviewItems: async (_vault:string,id:string) => ({items:calls.includes(`decision:${id}:accept`) ? [] : [{path:'synthetic/picture.jpg',fingerprint:'synthetic-fingerprint',revision:'synthetic-revision',entries:{description:{active:{text:'Accepted earlier description',model:'Earlier local model'}}},proposals:[{id:'proposal-one',field:'description',text:'Proposed new description',model:'Synthetic model',instruction_version:'instruction-v2',generated_at:'2026-11-04',task:id}]}],nextOffset:null,unreadable:0}),
-    decideProposal: async (_vault:string,id:string,_path:string,_proposal:string,action:string) => {calls.push(`decision:${id}:${action}`);return {saved:true};},
+    reviewItems: async (_vault:string,id:string) => W.queue ? (() => { calls.push(`review:${id}`); const items = id === 'describe-pictures' ? structuredClone(W.queue!) : [];
+      // Someone else changes the first record after it was read: the next decision on it is refused.
+      if (W.changeAfterRead && W.queue!.length) { W.changeAfterRead = false; W.queue![0].revision += '-changed'; W.queue![0].notes = 'Check bridge location against the map. The 1930 photograph shows it too.'; }
+      return { items, nextOffset: null, unreadable: 0 }; })() : ({items:calls.includes(`decision:${id}:accept`) ? [] : [{path:'synthetic/picture.jpg',fingerprint:'synthetic-fingerprint',revision:'synthetic-revision',entries:{description:{active:{text:'Accepted earlier description',model:'Earlier local model'}}},proposals:[{id:'proposal-one',field:'description',text:'Proposed new description',model:'Synthetic model',instruction_version:'instruction-v2',generated_at:'2026-11-04',task:id}]}],nextOffset:null,unreadable:0}),
+    decideProposal: async (_vault:string,id:string,path:string,proposal:string,action:string,revision:string,text?:string) => {
+      if (!W.queue) { calls.push(`decision:${id}:${action}`); return {saved:true}; }
+      calls.push(`decision:${id}:${path.split('/').pop()}:${action}:${revision}`); await delay(30);
+      const at = W.queue.findIndex(item => item.path === path && item.proposals.some(p => p.id === proposal));
+      const refused = (why: string) => new Error(`Error invoking remote method 'mediawell:task-decideProposal': BrowseRefused: ${why}`);
+      if (at < 0) throw refused('This proposal changed or was already reviewed. Refresh the results.');
+      if (W.queue[at].revision !== revision) throw refused('The record changed since it was shown. Refresh before deciding.');
+      if (W.refuse?.includes(path)) throw refused('The original changed. This proposal cannot be accepted or edited.');
+      if (action === 'edit') { W.queue[at].proposals[0].edited_text = text; W.queue[at].revision += '-edited'; }
+      else { W.queue.splice(at, 1); W.cover.kinds.image!.waitingBy!['describe-pictures']--; }
+      return {saved:true}; },
     archiveItems: async () => ({items:[],categories:[],nextOffset:null,unreadable:0}),
     run: async (_vault: string, id: string) => { calls.push(`run:${id}`); return { cancelled: true as const }; },
     pause: async (_vault: string, id: string) => { calls.push(`pause:${id}`); return run('paused', 47, 81); }, stop: async (_vault: string, id: string) => { calls.push(`stop:${id}`); return run('stopped', 47, 81); },
@@ -168,17 +203,21 @@ function found(name: string): FindAnswer {
 }
 
 // ---- drawing ----
-function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: () => void }) {
+let offered: Command[] = [];
+const PICTURE = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 125"><rect width="240" height="125" fill="#dbe8dd"/><path d="M0 65L40 40 85 60 130 25 240 56V125H0" fill="#90afa3"/><path d="M38 92Q120 30 205 90" fill="none" stroke="#59645c" stroke-width="12"/></svg>')}`;
+function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: () => void; start?: ProcessView }) {
   const work = useModelWork(here.vaultId);
-  const [view, setView] = useState<ProcessView>(WORKLIST);
+  const [view, setView] = useState<ProcessView>(props.start ?? WORKLIST);
   const session = sessionOf();
   return <ModelsScreen session={session} shell={shellOf()} work={work} view={view} onView={next => { calls.push(`view:${next.at}`); setView(next); }} itemsLine={`${W.emb.total.items.toLocaleString('en-GB')} items`}
-    status={<VaultStatus session={session} work={work} onWork={setView} />} onVaults={() => {}} onNew={() => {}} onSwitch={() => {}} onFiles={() => { calls.push('files'); }} onShelf={props.onShelf} onProcessing={props.onProcessing} />;
+    status={<VaultStatus session={session} work={work} onWork={setView} />} onVaults={() => {}} onNew={() => {}} onSwitch={() => {}} onFiles={() => { calls.push('files'); }} onShelf={props.onShelf} onProcessing={props.onProcessing}
+    onCommands={list => { offered = list; }} original={path => { const name = path.split('/').pop()!; return { name, previewUrl: PICTURE, open: () => { calls.push(`open:${name}`); } }; }} onExplore={() => { calls.push('explore'); }} />;
 }
 let root: ReturnType<typeof createRoot> | null = null;
 function draw(scene: string) {
   W = world(scene);
-  here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') ? 'My pics' : 'Housing histories');
+  here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('triage-') ? 'My pics' : 'Housing histories');
+  offered = [];
   FOUND = found(scene);
   FIND_COVER = !scene.startsWith('find-') ? {} : { [hex(1)]: cover([1240, 806], [100, 10]), [hex(2)]: cover([212, 212]), [hex(3)]: cover([8312, 0]) };
   if (scene === 'find-all') FIND_COVER[hex(2)] = cover([300, 212]);
@@ -186,7 +225,8 @@ function draw(scene: string) {
   document.getElementById('root')!.innerHTML = '';
   root = createRoot(document.getElementById('root')!);
   const wrap = (child: React.ReactNode) => root!.render(<div className="mw-app mw-view-folder" style={{ height: '100vh' }}>{child}</div>);
-  if (scene.startsWith('work-') || scene.startsWith('process-')) wrap(<ModelsHarness onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
+  if (scene.startsWith('triage-')) wrap(<ModelsHarness start={{ at: 'triage', taskId: 'describe-pictures' }} onShelf={() => {}} onProcessing={() => {}} />);
+  else if (scene.startsWith('work-') || scene.startsWith('process-')) wrap(<ModelsHarness onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
   else if (scene.startsWith('shelf-')) wrap(<ShelfScreen shell={shellOf()} focusId={null} onBack={() => { calls.push('back'); }} onProcessing={() => { calls.push('processing'); }} />);
   else wrap(<FindScreen session={sessionOf()} browse={browseOf()} shell={shellOf()} initial={scene === 'find-this' ? 'interview' : 'attention and memory'} onBack={() => {}} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}:${h?.place.start ?? h?.place.page ?? ''}`); }}
     onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${id.slice(-1)}:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
@@ -280,7 +320,7 @@ async function checks() {
   check(rowText('starter:describe').includes('12 proposals awaiting review · 53 remaining') && !!buttons('Review 12 proposals').length, 'review: proposals and remaining work are counted, Review is direct');
   check(text().includes('12 proposed descriptions are ready.'), 'review: the worklist says proposals are ready');
   await act('starter:describe', 'Review 12 proposals');
-  check(calls.includes('view:triage') && await until(() => text().includes('Proposed new description')), 'review: Review opens the task review (triage falls back to the task view)');
+  check(calls.includes('view:triage') && await until(() => !!document.querySelector('.tq') && text().includes('Proposed new description')), 'review: Review opens the triage queue of that task');
   await scene('process-fresh', 'Work on this archive');
   noPanelWords('fresh');
   check(rowText('starter:describe').includes('65 pictures') && rowText('starter:describe').includes('Not run yet') && !!buttons('Try a sample').length, 'fresh: the outcome and its scope are visible, with Try a sample');
@@ -291,6 +331,69 @@ async function checks() {
   check(!calls.some(c => c.startsWith('create:') || c.startsWith('run:') || c.startsWith('sample:')), 'fresh: opening the suggestion creates and runs nothing');
   await click('Back to worklist'); await act('searchable', 'Check and run');
   check(await until(() => text().includes('Run on this vault') && text().includes('0 of 70 searchable')) && !calls.includes('makeSearchable'), 'fresh: Check and run opens the search plan without running');
+  // Triage — keep, edit or reject (contract `triage`).
+  const entry = (file: string) => [...document.querySelectorAll<HTMLLIElement>('.tq-list li')].find(li => li.textContent?.includes(file));
+  const tick = async (file: string) => { entry(file)!.querySelector<HTMLInputElement>('input[type=checkbox]')!.click(); await delay(60); };
+  const pick = async (file: string) => { entry(file)!.querySelector<HTMLButtonElement>('.tq-pick')!.click(); await delay(60); };
+  const tag = (file: string) => entry(file)?.querySelector('.tq-tag')?.textContent ?? '';
+  const bulkLine = () => document.querySelector('[data-bulk-count]')?.textContent ?? '';
+  const decisions = () => calls.filter(c => c.startsWith('decision:'));
+  const typeInto = async (value: string) => { const box = document.querySelector<HTMLTextAreaElement>('.tq-proposal textarea')!; Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(box, value); box.dispatchEvent(new Event('input', { bubbles: true })); await delay(60); };
+  const enabled = (label: string) => buttons(label).length > 0 && !buttons(label)[0].disabled;
+  await scene('triage-pending', 'Does this belong in the record?');
+  check(await until(() => !!entry('Market-03.jpg')), 'triage: the queue lists the proposals');
+  check(text().includes('12 to review') && text().includes('Describe pictures · 12 waiting') && text().includes('List topics · 3 waiting'), 'triage: a task switcher with waiting counts');
+  check(document.querySelector('.tq-source')?.textContent?.includes('Canal-01.jpg') === true && enabled('Open original'), 'triage: the current item shows its source and Open original');
+  check(/^Accepted description/.test(document.querySelector('.tq-accepted')?.textContent ?? '') && document.querySelector('.tq-note')?.textContent?.includes('Check bridge location against the map.') === true
+    && /Qwen2\.5-VL 3B · on this Mac · instruction version observation-first v2 · 4 November 2026/.test(document.querySelector('.tq-proposal small')?.textContent ?? ''), 'triage: accepted field, the note and the proposal with model, instruction version and date stay apart');
+  check(!document.querySelector('.tq-note textarea,.tq-note input'), 'triage: the person note is read only');
+  check(bulkLine().startsWith('0 proposals selected') && !enabled('Accept checked (0)') && !enabled('Reject checked (0)'), 'triage: zero checked disables both bulk actions');
+  await tick('Canal-01.jpg'); await tick('Street-02.jpg');
+  check(bulkLine().startsWith('2 proposals selected') && enabled('Accept checked (2)') && enabled('Reject checked (2)'), 'triage: the bulk count follows the checks');
+  await pick('Street-02.jpg'); await typeInto('A terraced street in the rain.');
+  check(bulkLine().startsWith('1 proposal selected') && /1 checked proposal is left out/.test(bulkLine()) && enabled('Accept checked (1)'), 'triage: an unsaved edit leaves its proposal out of the checked scope');
+  check(!enabled('Accept this proposal') && enabled('Save edit for review'), 'triage: Accept waits until the edit is saved');
+  await click('Save edit for review');
+  check(await until(() => tag('Street-02.jpg') === 'Edited' && text().includes('Edit saved. It stays waiting until you accept it.')), 'triage: a saved edit stays pending');
+  check(decisions().join() === 'decision:describe-pictures:Street-02.jpg:edit:revision-2' && enabled('Accept this proposal') && enabled('Reject this proposal'), 'triage: the edit is one decision and the item can still be decided');
+  check(document.querySelector<HTMLTextAreaElement>('.tq-proposal textarea')?.value === 'A terraced street in the rain.' && text().includes('Edited by you. Not in the record until you accept it.'), 'triage: the edited text is shown as still a proposal');
+  await click('Accept this proposal');
+  check(await until(() => tag('Street-02.jpg') === 'Accepted') && decisions()[1] === 'decision:describe-pictures:Street-02.jpg:accept:revision-2-edited', 'triage: the edited proposal is accepted at the revision shown after the edit');
+  check(text().includes('Decision saved: accepted into this item\'s record. Only this proposal changed; 3 proposals still waiting on this page.'), 'triage: decided says this item only, not that the queue is done');
+  check(tag('Canal-01.jpg') === '' && tag('Market-03.jpg') === '' && decisions().length === 2, 'triage: a decision updates only its item');
+  check(bulkLine().startsWith('1 proposal selected'), 'triage: the other check survives a decision');
+  await click('Next proposal');
+  check(entry('Market-03.jpg')?.classList.contains('on') === true && enabled('Accept this proposal'), 'triage: Next proposal moves to the next waiting item');
+  // Commands: Accept, Reject and Next are offered while they can act, and do what the buttons do.
+  check(['triage-accept', 'triage-reject', 'triage-next'].every(id => offered.some(c => c.id === id)), 'triage: Accept, Reject and Next are offered as commands');
+  offered.find(c => c.id === 'triage-next')!.run(); await delay(80);
+  offered.find(c => c.id === 'triage-next')!.run(); await delay(80);
+  check(entry('Canal-01.jpg')?.classList.contains('on') === true, 'triage: the Next command moves on, past the decided item, from the top');
+  offered.find(c => c.id === 'triage-reject')!.run();
+  check(await until(() => tag('Canal-01.jpg') === 'Rejected') && decisions()[2] === 'decision:describe-pictures:Canal-01.jpg:reject:revision-1' && tag('Market-03.jpg') === '', 'triage: the Reject command rejects the current proposal only');
+  check(bulkLine().startsWith('0 proposals selected'), 'triage: a decided proposal leaves the checked scope');
+  // Bulk: one call per checked proposal with its own shown revision; one refusal leaves the others saved.
+  await scene('triage-pending', 'Does this belong in the record?'); await until(() => !!entry('Harbour-04.jpg'));
+  await tick('Canal-01.jpg'); await tick('Market-03.jpg'); await tick('Harbour-04.jpg');
+  await click('Accept checked (3)');
+  check(await until(() => text().includes('Accepted 2 of 3 checked proposals. 1 proposal was not saved; each says why.')), 'triage: bulk reports the outcome of each');
+  check(decisions().join() === 'decision:describe-pictures:Canal-01.jpg:accept:revision-1,decision:describe-pictures:Market-03.jpg:accept:revision-3,decision:describe-pictures:Harbour-04.jpg:accept:revision-4', 'triage: bulk is the existing decision per checked proposal, in order, with each shown revision');
+  check(tag('Canal-01.jpg') === 'Accepted' && tag('Market-03.jpg') === 'Accepted' && tag('Harbour-04.jpg') === 'Not saved' && tag('Street-02.jpg') === '', 'triage: the refusal affects only its own item, and the unchecked item is untouched');
+  await pick('Harbour-04.jpg');
+  check(text().includes('Not saved: The original changed. This proposal cannot be accepted or edited.') && bulkLine().startsWith('1 proposal selected'), 'triage: the refused item says why and stays checked');
+  // Conflict: a record changed since it was shown blocks decisions on that item until it is reloaded.
+  await scene('triage-conflict', 'Does this belong in the record?'); await until(() => !!entry('Canal-01.jpg'));
+  await tick('Canal-01.jpg'); await click('Accept this proposal');
+  check(await until(() => text().includes('The record changed since it was shown.')) && tag('Canal-01.jpg') === 'Record changed', 'triage conflict: the refusal is shown on the item');
+  check(!buttons('Accept this proposal').length && !buttons('Reject this proposal').length && document.querySelector<HTMLTextAreaElement>('.tq-proposal textarea')?.disabled === true, 'triage conflict: decisions on the item are disabled');
+  check(bulkLine().startsWith('0 proposals selected') && entry('Canal-01.jpg')!.querySelector<HTMLInputElement>('input')!.disabled && !offered.some(c => c.id === 'triage-accept' || c.id === 'triage-reject'), 'triage conflict: the item leaves the checked scope and its commands are withdrawn');
+  await click('Reload latest record');
+  check(await until(() => !text().includes('The record changed since it was shown.') && text().includes('The 1930 photograph shows it too.')), 'triage conflict: Reload latest record shows the newer record');
+  await click('Accept this proposal');
+  check(await until(() => tag('Canal-01.jpg') === 'Accepted') && decisions().join() === 'decision:describe-pictures:Canal-01.jpg:accept:revision-1,decision:describe-pictures:Canal-01.jpg:accept:revision-1-changed', 'triage conflict: after reload the decision uses the newer revision');
+  await scene('triage-empty', 'No proposals waiting for this task.');
+  check(text().includes('Review is complete for this task.') && enabled('Organise accepted records') && !buttons('Accept checked (0)').length && text().includes('List topics · 3 waiting'), 'triage empty: says review is complete and keeps organisation and other tasks');
+  await click('Organise accepted records'); check(calls.includes('explore'), 'triage empty: Organise accepted records opens Explore');
   // Shelf
   await scene('shelf-usual', 'External services');
   check(buttons('Remove').length === 3 && /7\.1 GB in MultiWell's own models/.test(text()), 'shelf: three installed, 7.1 GB');
@@ -367,4 +470,10 @@ async function checks() {
 
 const scene = location.hash.slice(1);
 if (!scene || scene === 'check') void checks().catch(error => { document.getElementById('result')!.textContent = `FAIL\n${String(error)}\n${failures.join('\n')}`; });
-else draw(scene);
+else {
+  draw(scene);
+  // A screenshot of a triage state that follows a press: conflict and decided press Accept; pending checks one item.
+  const box = () => document.querySelector<HTMLInputElement>('.tq-list input[type=checkbox]');
+  if (scene === 'triage-conflict' || scene === 'triage-decided') void until(() => !!box()).then(() => { box()!.click(); return delay(60); }).then(() => buttons('Accept this proposal')[0]?.click());
+  if (scene === 'triage-pending') void until(() => !!box()).then(() => box()!.click());
+}
