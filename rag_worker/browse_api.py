@@ -214,11 +214,14 @@ class FindRequest(BaseModel):
     vaults: list[FindVault] = Field(min_length=1, max_length=256)
     kinds: list[Literal['text', 'pdf', 'document', 'image', 'audio', 'video']] | None = Field(default=None, min_length=1, max_length=6)
     limit: int = Field(default=8, ge=1, le=50)
+    method: Literal['meaning', 'words'] = 'meaning'     # words: exact words in records and transcripts; no model
 
     @model_validator(mode='after')
     def one_query(self):
         if bool((self.query or '').strip()) == bool(self.picture):
             raise ValueError('one query')
+        if self.method == 'words' and self.picture:
+            raise ValueError('words are found by words')
         return self
 
 
@@ -241,8 +244,16 @@ async def find(request: Request):
     from .api import _inference_slots
     from .desktop_config import inference_activity
     from .storage import DESKTOP
-    from .task_runner import Place, find_places
+    from .task_runner import Place, find_places, find_words
     places = [Place(vault.vaultId, vault.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in vault.folders), vault.epoch) for vault in body.vaults]
+
+    def words():
+        try:
+            return find_words(places, body.query.strip(), kinds=body.kinds, limit=body.limit)
+        except VaultNotOpen as error:
+            raise HTTPException(409, str(error)) from None
+    if body.method == 'words':     # nothing to embed, so no inference slot is taken
+        return await run_in_threadpool(_unlocked, words)
 
     def search():
         if not _inference_slots.acquire(blocking=False):

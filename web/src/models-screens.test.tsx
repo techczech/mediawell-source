@@ -7,7 +7,7 @@
 //     file:///tmp/mwfixture/src/models-screens.test.html#check      (add --screenshot=<png> for a scene)
 // Scenes: work-fresh work-usual work-running work-waiting work-review work-localoff
 //         shelf-usual shelf-fresh shelf-downloading shelf-confirm shelf-packages shelf-failed shelf-lmoff shelf-keyadded shelf-addkey shelf-keyfailed
-//         find-this find-all find-some find-none
+//         find-this find-all find-some find-none find-words find-words-none
 import { createRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ModelsScreen } from './models-screen';
@@ -16,7 +16,7 @@ import { FindScreen, locate } from './find-screen';
 import { useModelWork } from './models-session';
 import type { VaultSession } from './vault-session';
 import type { BrowseController } from './mediawell-browse-controller';
-import type { Coverage, DesktopModelRow, EmbedCover, FindAnswer, FindHit, OfferedModel, SearchPlan, Service, TaskRow, TaskSpec } from './tasks-api';
+import type { Coverage, DesktopModelRow, EmbedCover, FindAnswer, FindHit, FindRequest, OfferedModel, SearchPlan, Service, TaskRow, TaskSpec } from './tasks-api';
 import './session-styles.css';
 import './archive-desktop.css';
 import './mediawell-views.css';
@@ -102,7 +102,7 @@ window.archiveDesktop = {
     archiveItems: async () => ({items:[],categories:[],nextOffset:null,unreadable:0}),
     run: async (_vault: string, id: string) => { calls.push(`run:${id}`); return { cancelled: true as const }; },
     pause: async (_vault: string, id: string) => { calls.push(`pause:${id}`); return run('paused', 47, 81); }, stop: async (_vault: string, id: string) => { calls.push(`stop:${id}`); return run('stopped', 47, 81); },
-    status: async () => run('running', 1, 1), makeSearchable: async () => { calls.push('makeSearchable'); return { state: 'queued' }; }, find: async () => FOUND,
+    status: async () => run('running', 1, 1), makeSearchable: async () => { calls.push('makeSearchable'); return { state: 'queued' }; }, find: async (_vaults: string[], request: FindRequest) => { if (request.method !== 'words') return FOUND; calls.push('find:words'); return WORDS; },
   },
   modelShelf: {
     list: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm }, services: structuredClone(W.services) }),
@@ -136,6 +136,7 @@ const shellOf = () => ({ bindings: { palette: '⌘⇧P', cheat: '⌘/' }, onPale
 
 const hit = (id: string, name: string, vault: number, over: Record<string, unknown> = {}): FindHit => ({ id, vault_id: hex(vault), path: `${hex(10)}/${name}`, name, kind: 'audio' as const, text: 'we talked about attention and memory in the lecture', place: { start: 1122, end: 1180 }, score: 0.02, similarity: 0.5, ...over } as FindHit);
 let FOUND: FindAnswer = { hits: [], vaults: [] };
+let WORDS: FindAnswer = { hits: [], vaults: [], method: 'words' };
 let FIND_COVER: Record<string, EmbedCover> = {};
 const cover = (audio: [number, number], image: [number, number] = [0, 0]): EmbedCover => ({ kinds: { audio: { items: audio[0], embedded: audio[1], changed: 0, waiting: audio[0] - audio[1], places: 0, words: 0 }, image: { items: image[0], embedded: image[1], changed: 0, waiting: image[0] - image[1], places: 0, words: 0 } },
   total: { items: 0, embedded: 0, changed: 0, waiting: 0, places: 0, words: 0 }, removed: 0, compatible: true });
@@ -147,6 +148,14 @@ function found(name: string): FindAnswer {
   return { hits: [hit('a#1', 'Interview 12.mp3', 1), hit('a#2', 'Interview 7.mp3', 1, { place: { start: 134 } })], vaults: [line(1, 806, { dropped: 1 })] };
 }
 
+function words(name: string): FindAnswer {
+  const cover = { vault_id: hex(1), searched: true, words: { records: 12, fields: { 'record:description': 10, note: 3, tag: 0 }, places: 340, passages: 0 } };
+  const hits = name === 'find-words-none' ? [] : [
+    hit('p#record:description', 'Canal-01.jpg', 1, { kind: 'image', place: {}, text: 'A footbridge crosses a canal.', match: { source: 'record:description', offsets: [[2, 12]] } }),
+    hit('i#at-750', 'Interview 12.mp3', 1, { place: { start: 750, end: 755 }, text: 'We walked over the Footbridge.', match: { source: 'place', offsets: [[19, 29]] } })];
+  return { hits, vaults: [cover], method: 'words', terms: ['footbridge'] };
+}
+
 // ---- drawing ----
 function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: () => void }) {
   const work = useModelWork(here.vaultId);
@@ -156,6 +165,7 @@ let root: ReturnType<typeof createRoot> | null = null;
 function draw(scene: string) {
   W = world(scene);
   FOUND = found(scene);
+  WORDS = words(scene);
   FIND_COVER = !scene.startsWith('find-') ? {} : { [hex(1)]: cover([1240, 806], [100, 10]), [hex(2)]: cover([212, 212]), [hex(3)]: cover([8312, 0]) };
   if (scene === 'find-all') FIND_COVER[hex(2)] = cover([300, 212]);
   root?.unmount();
@@ -294,6 +304,25 @@ async function checks() {
   check(/Family photos is not searched/.test(text()) && buttons('Make Family photos searchable…').length === 0, 'find some: no Make-searchable offer for a vault that is not this one');
   await scene('find-none', 'Nothing found');
   check(/does not show it is not there/.test(text()), 'find none: does not claim absence');
+  for (const name of ['find-words', 'find-words-none']) {
+    await scene(name, 'Searched');
+    const method = document.querySelector<HTMLSelectElement>('select[aria-label="Search method"]')!;
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(method, 'words'); method.dispatchEvent(new Event('change', { bubbles: true })); await delay(60);
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="Find"]')!;
+    setValue(input, 'footbridge'); await delay(20);
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); await delay(120);
+    check(calls.includes('find:words'), `${name}: Exact words asks the engine for words`);
+    check(await until(() => /Exact words searched in descriptions and notes of 12 records and 340 passages of text and transcripts, in Housing histories\./.test(text())), `${name}: the summary names the fields and counts searched`);
+  }
+  check(/No exact match in descriptions and notes of 12 records and 340 passages/.test(text()) && /does not show the words are not there/.test(text()) && !/Nothing found/.test(text()), 'find words none: does not claim absence');
+  await scene('find-words', 'Searched');
+  const method = document.querySelector<HTMLSelectElement>('select[aria-label="Search method"]')!;
+  Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(method, 'words'); method.dispatchEvent(new Event('change', { bubbles: true })); await delay(60);
+  const input = document.querySelector<HTMLInputElement>('input[aria-label="Find"]')!;
+  setValue(input, 'footbridge'); input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  check(await until(() => document.querySelectorAll('.mx-hit mark').length === 2), 'find words: results arrive with their marks');
+  check([...document.querySelectorAll('.mx-hit mark')].map(mark => mark.textContent).join('|') === 'footbridge|Footbridge', 'find words: the engine\'s offsets mark the words');
+  check(/Canal-01\.jpg in description/.test(text()) && /Interview 12\.mp3 at 12:30/.test(text()), 'find words: each result names its field or moment');
   document.getElementById('result')!.textContent = failures.length ? `FAIL\n${failures.join('\n')}` : 'PASS';
 }
 

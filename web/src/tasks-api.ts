@@ -66,16 +66,23 @@ export type ShelfBridge = {
   addKey(service: string, key: string): Promise<{ ok: true } | { ok: false; error: string }>;
   removeKey(service: string): Promise<{ ok: boolean; error?: string }>;
 };
-export type FindRequest = { query?: string; picture?: string; kinds?: Kind[]; limit?: number };
+/** meaning: by meaning, with the search model. words: exact words in records and transcripts, with no model. */
+export type FindMethod = 'meaning' | 'words';
+export type FindRequest = { query?: string; picture?: string; kinds?: Kind[]; limit?: number; method?: FindMethod };
 export type FindHit = {
   id: string; vault_id: string; path: string | null; name: string; kind: Kind; text: string | null;
-  place: { start?: number; end?: number; page?: number; slide?: number; [key: string]: unknown }; score: number; similarity: number;
+  place: { start?: number; end?: number; page?: number; slide?: number; [key: string]: unknown }; score: number; similarity?: number;
+  /** Exact words only: where the words were (`record:<field>`, `note`, `tag`, `place`, `passage`) and their [start, end] in `text`. */
+  match?: { source: string; offsets: [number, number][] };
 };
+/** What exact words looked in, in one vault: records with words, how many records hold each source, and passages. */
+export type WordCover = { records: number; fields: Record<string, number>; places: number; passages: number };
 export type FindVault = {
   vault_id: string; searched: boolean; rebuild?: boolean; message?: string; dropped?: number;
   kinds?: Partial<Record<Kind, { items: number; places: number }>>;
+  words?: WordCover; unavailable?: boolean; stale?: boolean;
 };
-export type FindAnswer = { hits: FindHit[]; vaults: FindVault[] };
+export type FindAnswer = { hits: FindHit[]; vaults: FindVault[]; method?: FindMethod; terms?: string[] };
 
 export const taskBridge = () => (typeof window === 'undefined' ? undefined : window.archiveDesktop?.tasks);
 export const shelfBridge = () => (typeof window === 'undefined' ? undefined : window.archiveDesktop?.modelShelf);

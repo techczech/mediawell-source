@@ -339,7 +339,7 @@ class EmbedWork:
         return {'places': stored, 'seconds': whole if tried and (sample or tried == stored) else None}     # part of an item measures nothing
 
     def finish(self, store, run):
-        """Items that have left the vault leave the index."""
+        """Items that have left the vault leave the index, and exact words are made again from what it holds now."""
         keep, spared = [], []
         for entry in store.originals():
             if isinstance(entry, RebuildProblem):
@@ -347,6 +347,9 @@ class EmbedWork:
             elif readable(entry.path):
                 keep.append(entry.path)
         places.retire(self._space_of(run).id, keep, spared)
+        from .exact_text import refresh_exact_text
+        with database() as db:
+            refresh_exact_text(db)
 
     @staticmethod
     def _space_of(run):
