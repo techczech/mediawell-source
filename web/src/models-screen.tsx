@@ -12,7 +12,7 @@ import { BlockerView } from './process-blocker';
 import { RecoveryView, RunningView, type ChangedFilesAsk } from './process-running';
 import { SearchableView } from './process-searchable';
 import { TriageView, type Original } from './process-triage-queue';
-import { Receipts } from './process-receipt';
+import { CompleteView, LastWorkLine, useReceipts, useReturnLanding } from './process-receipt';
 import type { Command } from './session-types';
 import './folder-screen.css';
 import './vault-screens.css';
@@ -40,6 +40,8 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
   const vault = session.current!.view;
   const back = () => onView(WORKLIST);
   const surface = surfaceOf(view);
+  const receipts = useReceipts(vault.vaultId, work, surface === 'worklist' || surface === 'complete');
+  useReturnLanding(vault.vaultId, view, receipts, onView);
   const calls: ProcessCalls = {
     run: id => {const task = work.tasks.find(entry => entry.id === id); if(task) void work.run(task);},
     pause: id => void work.pause(id), stop: id => void work.stop(id), files: onFiles, processing: onProcessing,
@@ -48,8 +50,8 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
     <div className="pt-stage"><div className="mx-fbar"><PlaceSwitch place="models" onFiles={onFiles} onModels={back} onExplore={onExplore}/><span className="mx-sp"/><label><input type="checkbox" checked={vault.localOnly} disabled={!!session.opening} onChange={()=>void session.setLocalOnly(!vault.localOnly)}/> Local only</label><button className="vs-btn" onClick={()=>void window.archiveDesktop?.openSettings?.('models')}>Models in Settings…</button></div>
     <div className="pt-body">
       {[work.error,work.readError,session.error].filter(Boolean).map(message=><p className="pt-say" role="alert" key={message}>{message}</p>)}{work.note && <p className="pt-say" role="status">{work.note}</p>}
-      {surface === 'worklist' && <Receipts vault={vault.vaultId} vaultName={vault.name} work={work} go={onView} calls={calls} onOpenGallery={onOpenGallery}/>}
-      {surface === 'worklist' && <Worklist vault={vault.vaultId} work={work} go={onView} calls={calls} extra={<>
+      {surface === 'complete' && <CompleteView vault={vault.vaultId} vaultName={vault.name} receipts={receipts} work={work} go={onView} back={back} calls={calls} onOpenGallery={onOpenGallery}/>}
+      {surface === 'worklist' && <Worklist vault={vault.vaultId} work={work} go={onView} calls={calls} lead={<LastWorkLine receipts={receipts} go={onView}/>} extra={<>
         {onSelected && !!selectedCount && <button className="vs-btn" onClick={onSelected}>Process {selectedCount} selected sources…</button>}
         <button className="vs-btn" disabled={!work.available} onClick={()=>onView({at:'task', taskId: work.view?.bound.topics, starter: work.view?.bound.topics ? undefined : 'topics'})}>Organise with category tags…</button>
       </>}/>}

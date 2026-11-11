@@ -1,36 +1,75 @@
-// Returning later (contract `complete`, states reopen, saved and done; ticket 17): at the top of Process and triage, a
-// receipt for each task's latest work, read from the engine's `receipt` (what is accepted, awaiting review, failed and
-// remaining, counted once per item so the numbers add up), and the direct ways back into the work: Review, Resume
-// remaining, Reopen saved gallery and Browse originals. There is no "since last visit": it is always the latest work.
+// Returning later (contract `complete`, states reopen, saved and done; ticket 17): the Process view "Return later —
+// done and remaining", a receipt for each task's latest work read from the engine's `receipt` (what is accepted,
+// awaiting review, failed and remaining, counted once per item so the numbers add up), beside the direct ways back
+// into the work: Review, Resume remaining, Reopen saved gallery and Browse originals. The worklist carries one line
+// that leads here. There is no "since last visit": it is always the latest work. The first time Process is shown for
+// a vault in this app session, it opens here when a task that ran has work waiting or remaining.
 // The words come from `receiptCard` (tasks-api.ts); this file reads, orders and draws them.
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ModelWork } from './models-session';
 import { useOrganisations } from './organise-state';
 import { viewOf, type ProcessCalls, type ProcessView } from './process-worklist';
-import { receiptCard, taskBridge, type ProcessAction, type Receipt, type ReceiptCard, type TaskRow } from './tasks-api';
+import { count, receiptCard, taskBridge, type ProcessAction, type Receipt, type ReceiptCard, type TaskRow } from './tasks-api';
 import { vaultRefusal } from './vault-api';
 import './process-receipt.css';
 
+export const COMPLETE: ProcessView = { at: 'complete' };
 /** Tasks whose results go into the record. Make searchable has its own coverage check, so it has no receipt here. */
 const recorded = (tasks: TaskRow[]) => tasks.filter(task => task.output.kind !== 'embedding');
 /** Latest work first; tasks that never ran after those that did, in their saved order. */
 const latestFirst = (tasks: TaskRow[]) => [...tasks].sort((a, b) => (b.lastRun?.createdAt ?? '').localeCompare(a.lastRun?.createdAt ?? ''));
 
-/** Each recorded task's receipt, read again when a run starts, changes state or ends, and on every full read of the
- *  vault's work (focus, a finished run). Not on every progress poll: a receipt walks the scope and reads the record. */
-function useReceipts(vault: string, work: ModelWork) {
+export type Receipts = { available: boolean; tasks: TaskRow[]; read: Record<string, Receipt | string>; settled: boolean };
+/** Each recorded task's receipt, read only while `wanted` (the worklist or this view is showing), again when a run
+ *  starts, changes state or ends, and on every full read of the vault's work (focus, a finished run). Not on every
+ *  progress poll: a receipt walks the scope and reads the record. `settled` once every task has an answer. */
+export function useReceipts(vault: string, work: ModelWork, wanted: boolean): Receipts {
   const bridge = taskBridge();
   const tasks = useMemo(() => latestFirst(recorded(work.tasks)), [work.tasks]);
   const [read, setRead] = useState<Record<string, Receipt | string>>({});
   const key = tasks.map(task => `${task.id}:${task.version}:${task.lastRun?.runId ?? ''}:${task.lastRun?.state ?? ''}`).join(',');
   const turn = useRef(0);
   useEffect(() => {
-    if (!bridge?.receipt || !work.loaded) return;
+    if (!bridge?.receipt || !work.loaded || !wanted) return;
     const mine = ++turn.current;
     void Promise.all(tasks.map(async task => [task.id, await bridge.receipt!(vault, task.id).catch(failure => vaultRefusal(failure, 'MultiWell could not read what this task left.'))] as const))
       .then(found => { if (mine === turn.current) setRead(Object.fromEntries(found)); });
-  }, [vault, key, work.cover, work.loaded]); // eslint-disable-line react-hooks/exhaustive-deps
-  return { available: !!bridge?.receipt, tasks, read };
+  }, [vault, key, work.cover, work.loaded, wanted]); // eslint-disable-line react-hooks/exhaustive-deps
+  return { available: !!bridge?.receipt, tasks, read, settled: work.loaded && tasks.every(task => read[task.id] !== undefined) };
+}
+
+const receiptOf = (receipts: Receipts, task: TaskRow) => { const found = receipts.read[task.id]; return found && typeof found !== 'string' ? found : null; };
+/** The latest task that ran, with its receipt: what the worklist line names. */
+function lastWork(receipts: Receipts) {
+  for (const task of receipts.tasks) { const found = receiptOf(receipts, task); if (found?.everRan) return { task, receipt: found }; }
+  return null;
+}
+/** Whether returning to this vault should open on the summary: a task that ran has work waiting or remaining. */
+export const worthReturning = (receipts: Receipts) => receipts.tasks.some(task => { const found = receiptOf(receipts, task); return !!found?.everRan && (found.awaiting > 0 || found.remaining > 0); });
+
+/** Vaults whose Process place was shown in this app session. Only the first showing may open on the summary. */
+const shown = new Set<string>();
+/** For fixtures: start a new app session, in which these vaults' Process was already shown. */
+export const resetShownVaults = (already: string[] = []) => { shown.clear(); already.forEach(id => shown.add(id)); };
+/** The first time Process is shown for this vault in the session, and it opened on the worklist, it moves to the
+ *  summary once the receipts are read and one is worth returning to. Anything the person opens meanwhile wins. */
+export function useReturnLanding(vault: string, view: ProcessView, receipts: Receipts, onView: (view: ProcessView) => void) {
+  const first = useRef<boolean | null>(null);
+  if (first.current === null) { first.current = !shown.has(vault) && view.at === 'worklist'; shown.add(vault); }
+  useEffect(() => {
+    if (!first.current) return;
+    if (view.at !== 'worklist') { first.current = false; return; }
+    if (!receipts.available || !receipts.settled) return;
+    first.current = false;
+    if (worthReturning(receipts)) onView(COMPLETE);
+  }, [view.at, receipts.settled, receipts.read]); // eslint-disable-line react-hooks/exhaustive-deps
+}
+
+/** The worklist's one line about the latest work, leading to the summary. */
+export function LastWorkLine({ receipts, go }: { receipts: Receipts; go: (view: ProcessView) => void }) {
+  const last = lastWork(receipts);
+  if (!last) return null;
+  return <p className="pt-last" data-last-work={last.task.id}>Last work: {last.task.name} · {count(last.receipt.awaiting)} awaiting review · {count(last.receipt.remaining)} remaining · <button type="button" className="fo-textbtn" onClick={() => go(COMPLETE)}>See summary</button></p>;
 }
 
 function CardActions({ actions, work, go, calls }: { actions: ProcessAction[]; work: ModelWork; go: (view: ProcessView) => void; calls: ProcessCalls }) {
@@ -53,30 +92,35 @@ function Card({ card, work, go, calls }: { card: ReceiptCard; work: ModelWork; g
   </article>;
 }
 
-export function Receipts({ vault, vaultName, work, go, calls, onOpenGallery }: {
-  vault: string; vaultName: string; work: ModelWork; go: (view: ProcessView) => void; calls: ProcessCalls;
+/** The view `complete`: the receipts in the main column, "Pick up where you left off" beside them. */
+export function CompleteView({ vault, vaultName, receipts, work, go, back, calls, onOpenGallery }: {
+  vault: string; vaultName: string; receipts: Receipts; work: ModelWork; go: (view: ProcessView) => void; back: () => void; calls: ProcessCalls;
   /** Reopen a saved gallery in Explore, by its id (ticket 14's reopen). */
   onOpenGallery?: (id: string) => void;
 }) {
-  const { available, tasks, read } = useReceipts(vault, work);
   const organised = useOrganisations(vault);
   const gallery = [...organised.galleries].sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0] ?? null;
-  if (!available || !tasks.length) return null;
-  return <section className="pt-receipts" aria-label="Returning later" data-receipts>
-    <div className="pt-rc-main">
-      <h3>Last work on {vaultName}</h3>
-      <div className="pt-rc-cards">{tasks.map(task => {
-        const found = read[task.id];
-        if (found === undefined) return <article key={task.id} className="pt-rc" data-task={task.id}><h4>{task.name}</h4><p role="status">Reading what this task left…</p></article>;
-        if (typeof found === 'string') return <article key={task.id} className="pt-rc" data-task={task.id} data-receipt="unread"><h4>{task.name}</h4><p>{found}</p></article>;
-        return <Card key={task.id} card={receiptCard(task, found)} work={work} go={go} calls={calls} />;
-      })}</div>
+  return <section className="pt-complete" aria-label="Return later — done and remaining" data-receipts>
+    <div className="pt-complete-head"><div><small>MultiWell / Return later — done and remaining</small><h2>Return later — done and remaining</h2></div>
+      <button type="button" className="vs-btn" onClick={back}>Back to worklist</button></div>
+    <div className="pt-receipts">
+      <div className="pt-rc-main">
+        <h3>Last work on {vaultName}</h3>
+        {!receipts.available && <p>What was done cannot be read by this version of the engine.</p>}
+        {receipts.available && !receipts.tasks.length && <p>No task has been saved in this vault yet.</p>}
+        <div className="pt-rc-cards">{receipts.tasks.map(task => {
+          const found = receipts.read[task.id];
+          if (found === undefined) return <article key={task.id} className="pt-rc" data-task={task.id}><h4>{task.name}</h4><p role="status">Reading what this task left…</p></article>;
+          if (typeof found === 'string') return <article key={task.id} className="pt-rc" data-task={task.id} data-receipt="unread"><h4>{task.name}</h4><p>{found}</p></article>;
+          return <Card key={task.id} card={receiptCard(task, found)} work={work} go={go} calls={calls} />;
+        })}</div>
+      </div>
+      <aside className="pt-rc-side" aria-label="Pick up where you left off">
+        <h3>Pick up where you left off</h3>
+        {gallery && onOpenGallery && <p><button type="button" className="vs-btn" data-reopen-gallery={gallery.id} onClick={() => onOpenGallery(gallery.id)}>Reopen saved gallery</button><small>{gallery.name}</small></p>}
+        <p><button type="button" className="vs-btn" onClick={calls.files}>Browse originals</button></p>
+        <p className="pt-rc-note">Files, Process and triage and Explore are connected, repeatable activities.</p>
+      </aside>
     </div>
-    <aside className="pt-rc-side" aria-label="Pick up where you left off">
-      <h3>Pick up where you left off</h3>
-      {gallery && onOpenGallery && <p><button type="button" className="vs-btn" data-reopen-gallery={gallery.id} onClick={() => onOpenGallery(gallery.id)}>Reopen saved gallery</button><small>{gallery.name}</small></p>}
-      <p><button type="button" className="vs-btn" onClick={calls.files}>Browse originals</button></p>
-      <p className="pt-rc-note">Files, Process and triage and Explore are connected, repeatable activities.</p>
-    </aside>
   </section>;
 }

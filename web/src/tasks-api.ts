@@ -336,11 +336,28 @@ function taskOutcome(line: TaskLine, cover: Coverage, open: ProcessAction | null
   }
   return { id: `task:${task.id}`, name: task.name, model, scope, status, counts, open: taskOpen, actions };
 }
+/** Whether a saved task does a starter's work: the starter's output (a named field by its name) over exactly its
+ *  kinds of file (`kinds`), or over files a person chose one by one (`chosen`: Change scope in the task view).
+ *  Model, instruction, name, schedule and review may all have been changed by the person. */
+export function doesStarter(starter: Starter, task: TaskRow, how: 'kinds' | 'chosen' = 'kinds'): boolean {
+  const spec = starter.spec;
+  if (!spec || task.output.kind !== spec.output.kind) return false;
+  if (spec.output.kind === 'field' && (task.output.name ?? '').toLowerCase() !== (spec.output.name ?? '').toLowerCase()) return false;
+  if (how === 'chosen') return task.scope.type === 'selection' || task.scope.type === 'item';
+  const kinds = task.scope.type === 'kind' ? (task.scope as { kinds: Kind[] }).kinds : null;
+  const wanted = (spec.scope as { kinds: Kind[] }).kinds;
+  return !!kinds && kinds.length === wanted.length && wanted.every(kind => kinds.includes(kind));
+}
 /** The worklist, the attention pane and the next useful step, from the same lines the rest of the view uses. */
 function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, own: (id: string) => DesktopModelRow | null): Pick<WorkView, 'outcomes' | 'attention' | 'next' | 'ready' | 'bound'> {
   const bound: WorkView['bound'] = {}, taken = new Set<string>();
+  // A starter stands for the saved task that does its work: the same output over the same kinds of file. A person may
+  // rename it, so the name only settles which of several such tasks it is, and binds an older task that fits no starter.
+  const free = (entry: TaskLine) => !taken.has(entry.task.id);
+  const named = (entries: TaskLine[], starter: Starter) => entries.find(entry => entry.task.name === starter.name) ?? entries[0];
   for (const starter of STARTERS.filter(entry => entry.id !== 'faces')) {
-    const line = lines.find(entry => entry.task.name === starter.name && !taken.has(entry.task.id));
+    const fit = (how: 'kinds' | 'chosen') => lines.filter(entry => free(entry) && doesStarter(starter, entry.task, how));
+    const line = named(fit('kinds'), starter) ?? named(fit('chosen'), starter) ?? lines.find(entry => free(entry) && entry.task.name === starter.name);
     if (line) { bound[starter.id] = line.task.id; taken.add(line.task.id); }
   }
   const lineOf = (id: Starter['id']) => lines.find(entry => entry.task.id === bound[id]) ?? null;

@@ -483,14 +483,16 @@ async function checks() {
   await scene('work-row-identity', 'Process and triage');
   let sameNameRows=[...document.querySelectorAll<HTMLElement>('.pt-row')].filter(row=>row.querySelector('.pt-name')?.textContent==='Describe pictures');
   check(sameNameRows.length===2,'same-name saved tasks both remain accessible');
-  check(!!sameNameRows[0]?.textContent?.includes('Qwen2.5-VL 7B') && !!sameNameRows[0]?.textContent?.includes('260'),'saved starter row uses edited model and PDF scope count');
-  check(!!sameNameRows[1]?.textContent?.includes('Gemma 3 12B') && !!sameNameRows[1]?.textContent?.includes('3 proposals awaiting review'),'second same-name task retains its own model and review queue');
-  sameNameRows[0]?.querySelector<HTMLButtonElement>('.pt-name')?.click();await delay(100);
-  check(document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')?.value==='Read PDF pages','starter opens its bound saved task');
+  // The picture starter is the task that describes pictures (ticket 17 follow-up: bound by its work, not its name); the
+  // same-name task that describes PDFs keeps its own row after it.
+  check(!!sameNameRows[0]?.textContent?.includes('Gemma 3 12B') && !!sameNameRows[0]?.textContent?.includes('3 proposals awaiting review'),'the picture starter row is the task that describes pictures, with its own model and review queue');
+  check(!!sameNameRows[1]?.textContent?.includes('Qwen2.5-VL 7B') && !!sameNameRows[1]?.textContent?.includes('260'),'the same-name PDF task keeps its edited model and PDF scope count');
+  sameNameRows[1]?.querySelector<HTMLButtonElement>('.pt-name')?.click();await delay(100);
+  check(document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')?.value==='Read PDF pages','duplicate-name row opens its distinct saved task');
   await click('Back to worklist');
   sameNameRows=[...document.querySelectorAll<HTMLElement>('.pt-row')].filter(row=>row.querySelector('.pt-name')?.textContent==='Describe pictures');
-  sameNameRows[1]?.querySelector<HTMLButtonElement>('.pt-name')?.click();await delay(100);
-  check(document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')?.value==='Describe pictures separately','duplicate-name row opens its distinct saved task');
+  sameNameRows[0]?.querySelector<HTMLButtonElement>('.pt-name')?.click();await delay(100);
+  check(document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')?.value==='Describe pictures separately','starter opens its bound saved task');
   await click('Review proposals'); await until(()=>buttons('Accept this proposal').length>0); await click('Accept this proposal');
   check(await until(()=>calls.includes('decision:picture-description:accept')) && !calls.includes('decision:pdf-description:accept'),'same-name task review preserves exact task authority');
   await scene('work-running', 'Process and triage');

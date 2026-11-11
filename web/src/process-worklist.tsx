@@ -29,7 +29,7 @@ export type ProcessView = {
 export type PausedJob = { name: string; vaultName: string; completed: number; queued: number; paused: boolean };
 export const WORKLIST: ProcessView = { at: 'worklist' };
 /** The surface each view is drawn on today. */
-export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'compare' | 'searchable' | 'blocker' | 'failures' | 'triage' | 'running' | 'recovery' {
+export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'compare' | 'searchable' | 'blocker' | 'failures' | 'triage' | 'running' | 'recovery' | 'complete' {
   switch (view.at) {
     case 'triage': return 'triage';                                 // the whole review queue (process-triage-queue.tsx)
     case 'task': return 'task';
@@ -39,7 +39,8 @@ export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'compare' | 
     case 'failures': return view.runId ? 'failures' : 'worklist';
     case 'running': return view.runId || view.taskId ? 'running' : 'worklist';      // process-running.tsx
     case 'recovery': return view.runId || view.job ? 'recovery' : 'worklist';
-    default: return 'worklist';                                     // complete: the worklist rows say it
+    case 'complete': return 'complete';                             // returning later (process-receipt.tsx)
+    default: return 'worklist';
   }
 }
 
@@ -97,7 +98,9 @@ function useCauses(vault: string, runs: { runId: string; failed: number }[]) {
   return causes;
 }
 
-export function Worklist({ vault, work, go, calls, extra }: { vault: string; work: ModelWork; go: (view: ProcessView) => void; calls: ProcessCalls; extra?: ReactNode }) {
+export function Worklist({ vault, work, go, calls, extra, lead }: { vault: string; work: ModelWork; go: (view: ProcessView) => void; calls: ProcessCalls; extra?: ReactNode;
+  /** A line above the rows: the latest work, leading to Return later (process-receipt.tsx). */
+  lead?: ReactNode }) {
   const view = work.view;
   const failedRuns = (view?.attention ?? []).filter(item => item.kind === 'failed').map(item => ({ runId: item.action.runId!, failed: item.failed }));
   const causes = useCauses(vault, failedRuns);
@@ -105,6 +108,7 @@ export function Worklist({ vault, work, go, calls, extra }: { vault: string; wor
     <section className="pt-list" aria-label="Work on this archive">
       <h2>Process and triage — choose an outcome</h2>
       <h3>Work on this archive</h3>
+      {lead}
       {!work.available && <p role="alert">Task work is unavailable in this window.</p>}
       {!view ? <p role="status">Reading this vault's task coverage…</p>
         : view.outcomes.map(outcome => <Row key={outcome.id} outcome={outcome} work={work} go={go} calls={calls} />)}

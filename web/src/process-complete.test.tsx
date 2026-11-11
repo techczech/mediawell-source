@@ -4,13 +4,14 @@
 //   #<scene>          draws one state and stops, for a screenshot
 // Build: in web/, `MW_FIXTURE_OUT=<dir> npx vite build --config vite.fixture.config.ts`, then open
 //   file://<dir>/src/process-complete.test.html#check in chrome-headless-shell with --allow-file-access-from-files.
-// Scenes: complete-reopen complete-saved complete-done
+// Scenes: complete-reopen complete-saved complete-done worklist-line (the reopen world, Process shown before this session)
 // Names and counts are the walkthrough's synthetic My pics example: 12 complete = 3 accepted + 9 pending; 53 remain.
 import { createRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ModelsScreen } from './models-screen';
 import { useModelWork } from './models-session';
 import { VaultStatus, WORKLIST, type ProcessView } from './process-worklist';
+import { COMPLETE, resetShownVaults } from './process-receipt';
 import type { VaultSession } from './vault-session';
 import type { Coverage, EmbedCover, Organisation, Receipt, RunView, SearchPlan, TaskRow } from './tasks-api';
 import './session-styles.css';
@@ -78,9 +79,9 @@ const sessionOf = (): VaultSession => ({ available: true, vaults: [here()], list
   rename: async () => true, removeVault: async () => true, setLocalOnly: async () => true }) as unknown as VaultSession;
 const shellOf = () => ({ bindings: { palette: '⌘⇧P', cheat: '⌘/' }, onPalette() {}, onCheat() {}, onSettings() {}, heading: createRef<HTMLHeadingElement>(), findInput: createRef<HTMLInputElement>() });
 
-function Harness() {
+function Harness({ start }: { start: ProcessView }) {
   const work = useModelWork(hex(1));
-  const [view, setView] = useState<ProcessView>(WORKLIST);
+  const [view, setView] = useState<ProcessView>(start);
   const session = sessionOf();
   const go = (next: ProcessView) => { calls.push(`view:${next.at}${next.taskId ? `:${next.taskId}` : ''}`); setView(next); };
   return <ModelsScreen session={session} shell={shellOf()} work={work} view={view} onView={go} itemsLine="70 items"
@@ -88,12 +89,14 @@ function Harness() {
     onFiles={() => { calls.push('files'); }} onShelf={() => {}} onProcessing={() => {}} onExplore={() => { calls.push('explore'); }} onOpenGallery={id => { calls.push(`gallery:${id}`); }} />;
 }
 let root: ReturnType<typeof createRoot> | null = null;
-function draw(scene: string) {
-  W = world(scene);
+/** `again`: Process was already shown for this vault in this session. `start`: the view the place opens on. */
+function draw(scene: string, { again = scene === 'worklist-line', start = scene === 'complete-saved' ? COMPLETE : WORKLIST }: { again?: boolean; start?: ProcessView } = {}) {
+  W = world(scene === 'worklist-line' ? 'complete-reopen' : scene);
+  resetShownVaults(again ? [hex(1)] : []);
   root?.unmount();
   document.getElementById('root')!.innerHTML = '';
   root = createRoot(document.getElementById('root')!);
-  root.render(<div className="mw-app mw-view-folder" style={{ height: '100vh' }}><Harness /></div>);
+  root.render(<div className="mw-app mw-view-folder" style={{ height: '100vh' }}><Harness start={start} /></div>);
 }
 
 // ---- checks ----
@@ -122,9 +125,12 @@ const twoBars = (name: string) => check(document.querySelectorAll('.aw-bar').len
   && !document.querySelector('[data-receipts] [role=alert]') && !!document.querySelector('.pt-body > [data-receipts]'), `${name}: two top bars, the receipts are part of the page, no banner`);
 
 async function checks() {
-  const scene = async (name: string, ready: () => boolean, what: string) => { calls.length = 0; draw(name); check(await until(ready), `${name}: ${what}`); };
+  const scene = async (name: string, ready: () => boolean, what: string, options?: Parameters<typeof draw>[1]) => { calls.length = 0; draw(name, options); check(await until(ready), `${name}: ${what}`); };
+  const lastLine = () => (document.querySelector('[data-last-work]')?.textContent ?? '').replace(/\s+/g, ' ');
   // Reopened partial run: 12 complete = 3 accepted + 9 pending; 53 remain; no failures.
-  await scene('complete-reopen', () => !!card('reopen'), 'the receipt is read and drawn');
+  // The first showing of Process in the session opens on the summary: a task that ran has work waiting and remaining.
+  await scene('complete-reopen', () => !!card('reopen'), 'the first showing lands on Return later');
+  check(calls.includes('view:complete') && text().includes('Return later — done and remaining') && enabled('Back to worklist') && !document.querySelector('.pt-work'), 'reopen: its own view, not a block above the worklist');
   const reopen = card('reopen')!;
   check(text().includes('Last work on My pics') && (reopen.textContent ?? '').includes('Describe places and visible writing'), 'reopen: names the vault and the task');
   const n = addsUp('reopen', reopen);
@@ -132,10 +138,21 @@ async function checks() {
   check((reopen.textContent ?? '').includes('paused · latest acknowledged results'), 'reopen: the latest run and its state');
   check(enabled('Review 9 proposals') && enabled('Resume remaining 53') && enabled('Reopen saved gallery') && enabled('Browse originals'), 'reopen: the four direct actions');
   check(document.querySelector('[data-reopen-gallery]')?.getAttribute('data-reopen-gallery') === 'g-water' && text().includes('Waterways'), 'reopen: the last saved gallery is the one reopened');
-  check(!!document.querySelector('.pt-work .pt-list'), 'reopen: the worklist stays below the receipts');
   twoBars('reopen');
   await click('Review 9 proposals');
   check(calls.includes('view:triage:describe-pictures'), `reopen: Review opens triage of this task (${calls.join(' ')})`);
+  await scene('complete-reopen', () => !!card('reopen'), 'drawn again');
+  await click('Back to worklist');
+  check(await until(() => lastLine() === 'Last work: Describe places and visible writing · 9 awaiting review · 53 remaining · See summary'), `worklist: one line names the latest work (${lastLine()})`);
+  check(!document.querySelector('.pt-work [role=alert], .pt-work .banner') && !!document.querySelector('.pt-list [data-last-work]'), 'worklist: the line is part of the list, not a banner');
+  const starterRows = [...document.querySelectorAll('.pt-row')].map(row => (row.textContent ?? '').replace(/\s+/g, ' ')).filter(row => /Describe/.test(row));
+  check(starterRows.length === 1 && starterRows[0].startsWith('Describe places and visible writing') && !starterRows[0].includes('Not run yet'), `worklist: the renamed task is the picture starter's row (${starterRows.join(' | ')})`);
+  await click('See summary');
+  check(!!card('reopen') && calls.filter(c => c === 'view:complete').length === 2, 'worklist: See summary opens Return later (after the landing)');
+  // Later showings in the session open on the worklist.
+  await scene('worklist-line', () => !!lastLine(), 'the second showing stays on the worklist', { again: true });
+  await delay(300);
+  check(!calls.includes('view:complete') && !!document.querySelector('.pt-work') && !card('reopen'), 'second showing: the worklist, with its line');
   await scene('complete-reopen', () => !!card('reopen'), 'drawn again');
   await click('Resume remaining 53');
   check(calls.includes('run:describe-pictures'), 'reopen: Resume remaining uses the task\'s run');
@@ -152,8 +169,16 @@ async function checks() {
   twoBars('saved');
   await click('Review and start task');
   check(calls.includes('view:task:describe-pictures'), 'saved: Review and start task opens the task');
+  await scene('complete-saved', () => !!document.querySelector('.pt-work .pt-row'), 'saved only, opened plainly', { start: WORKLIST });
+  await delay(300);
+  check(!calls.includes('view:complete') && !document.querySelector('[data-last-work]'), 'saved: a task that never ran neither lands on the summary nor has a last-work line');
   // All reviewed: the record holds all 65; search coverage is a separate check.
-  await scene('complete-done', () => !!card('done'), 'the reviewed task is drawn');
+  // Nothing waiting or remaining: the first showing stays on the worklist; its line leads to the summary.
+  await scene('complete-done', () => lastLine() === 'Last work: Describe places and visible writing · 0 awaiting review · 0 remaining · See summary', 'the first showing with nothing left stays on the worklist');
+  await delay(300);
+  check(!calls.includes('view:complete') && !card('done'), 'done: no landing on the summary');
+  await click('See summary');
+  check(await until(() => !!card('done')), 'done: See summary shows the reviewed task');
   const done = card('done')!;
   const d = addsUp('done', done);
   check(d.accepted === 65 && d.remaining === 0 && d.awaiting === 0, `done: all 65 accepted (${JSON.stringify(d.rows)})`);

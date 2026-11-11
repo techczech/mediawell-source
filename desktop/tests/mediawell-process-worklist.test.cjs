@@ -68,3 +68,23 @@ test('the cause stays unknown unless the engine gave one', () => {
   const mixed = [...generic.slice(0, 3), { path: 'a.heic', reason: 'MultiWell cannot read this kind of picture.' }];
   assert.equal(causeWords(mixed, 4), 'Reasons given: MultiWell cannot read this kind of picture (1); cause not reported (3).');
 });
+
+test('a renamed starter task replaces its starter row and shows its new name; one that does other work does not', () => {
+  const renamed = { ...describe(run({ state: 'stopped', done: 12, remaining: 53 })), name: 'Describe places and visible writing' };
+  const cover = { image: line(65, { waiting: 9, waitingBy: { 'describe-pictures': 9 } }), document: line(5) };
+  const v = view([renamed], cover, plan(70));
+  assert.equal(v.bound.describe, 'describe-pictures');
+  const rows = v.outcomes.filter(row => row.name === 'Describe places and visible writing' || row.name === 'Describe pictures');
+  assert.deepEqual(rows.map(row => [row.id, row.name, row.status]), [['starter:describe', 'Describe places and visible writing', '9 proposals awaiting review · 53 remaining']]);
+  // Descriptions of PDFs are not the picture starter: it keeps its own row, and the starter offers a sample.
+  const pdfs = { ...describe(null), id: 'describe-pdfs', name: 'Describe pictures', scope: { type: 'kind', kinds: ['pdf'] } };
+  const w = view([pdfs, { ...renamed, lastRun: null }], { image: line(65), pdf: line(4), document: line(5) }, plan(74));
+  assert.equal(w.bound.describe, 'describe-pictures', 'the task that does the work wins over one that only has the name');
+  assert.ok(w.outcomes.some(row => row.id === 'task:describe-pdfs' && row.name === 'Describe pictures'));
+  // A named field is matched by its name, whatever the task is called.
+  const scans = { ...describe(null), id: 'scans', name: 'Typed out pages', scope: { type: 'kind', kinds: ['pdf'] }, output: { kind: 'field', name: 'Scanned text', field: 'scanned-text' } };
+  assert.equal(view([scans], { pdf: line(4) }, plan(4)).outcomes.find(row => row.id === 'starter:scans').name, 'Typed out pages');
+  // Change scope makes a selection: the task still stands for its starter when no task covers the whole kind.
+  const chosen = { ...renamed, scope: { type: 'selection', paths: ['a/Canal-01.jpg'] } };
+  assert.equal(view([chosen], pics, plan(70)).bound.describe, 'describe-pictures');
+});
