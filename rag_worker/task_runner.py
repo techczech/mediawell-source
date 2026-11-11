@@ -167,26 +167,35 @@ class _NotChecked(Exception):
     """An original that cannot be compared within the limits: it is not said to be changed or unchanged."""
 
 
-def _bounded_fingerprint(store, path, limit):
-    """SHA-256 of an original read on the descriptor it was opened by, and the bytes read. More than `limit` bytes, or
-    a file that changes while it is read, is _NotChecked. OSError and RecordError are the original's absence."""
+def _clock():
+    """The run summary's clock: monotonic time, one place to read it."""
+    return time.monotonic()
+
+
+def _bounded_fingerprint(store, path, limit, deadline=None):
+    """SHA-256 of an original read on the descriptor it was opened by, and the bytes read. More than `limit` bytes, a
+    file that changes while it is read, or a `deadline` (on `_clock`) passed between chunks or after the last read, is
+    _NotChecked. OSError and RecordError are the original's absence. Without a deadline, time does not limit it."""
+    late = (lambda: False) if deadline is None else (lambda: _clock() > deadline)
     with store.opened(path) as (fd, seen):
         if seen.st_size > limit:
             raise _NotChecked
         digest, total = hashlib.sha256(), 0
         while chunk := os.read(fd, min(HASH_CHUNK, limit - total + 1)):
             total += len(chunk)
-            if total > limit:
+            if total > limit or late():
                 raise _NotChecked
             digest.update(chunk)
+        if late():
+            raise _NotChecked
         after = os.fstat(fd)
         if total != seen.st_size or (after.st_size, after.st_mtime_ns) != (seen.st_size, seen.st_mtime_ns):
             raise _NotChecked
     return digest.hexdigest(), total
 
 
-# Run summaries being made now, by vault, run and the folders they were asked with. A second summary of the same run
-# waits for the first and shares its answer, so overlapping polls do not each read the originals again.
+# Comparisons of a run's originals being made now, by vault, run and the folders they were asked with. A second summary
+# of the same run waits for the first comparison and shares it, so overlapping polls do not each read the originals.
 _summary_lock = threading.Lock()
 _summary_flights = {}
 
@@ -1031,7 +1040,7 @@ class TaskRuns:
             return None
         return {None: 'person', INTERRUPTED: 'interrupted', REVOKED: 'access', SEND_CANCELLED: 'send-cancelled'}.get(run['reason'])
 
-    def _changed_proposals(self, run, clock=time.monotonic):
+    def _changed_proposals(self, run):
         """The vault paths of originals whose proposals from this run's task no longer match them, so cannot be accepted. Only a run with
         at most CHANGES_CHECKED results is checked, each original read at most FINGERPRINT_LIMIT bytes on its own
         descriptor, and the whole check within SUMMARY_BYTES and SUMMARY_SECONDS: past any of these it is None (not
@@ -1040,7 +1049,7 @@ class TaskRuns:
         paths = ledger.done_paths(run['id'], CHANGES_CHECKED + 1)
         if len(paths) > CHANGES_CHECKED:
             return None
-        changed, spent, end = [], 0, clock() + SUMMARY_SECONDS
+        changed, spent, end = [], 0, _clock() + SUMMARY_SECONDS
         for path in paths:
             self._watch()
             if path.split('/')[0] not in self.store.folders:
@@ -1052,10 +1061,10 @@ class TaskRuns:
             waiting = [p for p in record.pending_proposals() if record._task_of(p) == run['task_id']] if record else []
             if not waiting:
                 continue
-            if clock() > end:
+            if _clock() > end:
                 return None
             try:
-                now, read = _bounded_fingerprint(self.store, path, min(FINGERPRINT_LIMIT, SUMMARY_BYTES - spent))
+                now, read = _bounded_fingerprint(self.store, path, min(FINGERPRINT_LIMIT, SUMMARY_BYTES - spent), end)
                 spent += read
             except _NotChecked:
                 return None
@@ -1069,17 +1078,15 @@ class TaskRuns:
         """What a stopped-short run kept and what is left: why it is paused, how many waiting items are in a folder that
         is not connected now, how many originals changed under their proposals, and whether the run still matches its
         saved task (`compatible`, the test Run uses): a run that does not cannot be resumed, only replaced. Summaries of
-        the same run asked at the same time share one reading."""
+        the same run asked at the same time share one comparison of the originals, the only costly part; each caller
+        then reads the run's state, counts and why it stopped afresh, so a caller never gets another's older run."""
         run = self._own_run(runId)
         key = (self.place.vault_id, run['id'], self.place.epoch, tuple(sorted(self.store.folders)))
-        return _coalesced(key, lambda: self._summary(run))
-
-    def _summary(self, run):
+        changed = _coalesced(key, lambda: self._changed_proposals(run))
         run = ledger.run(run['id']) or run
         tally = ledger.counts(run['id'])
         folders = set(self.store.folders)
         disconnected = sum(n for folder, n in ledger.pending_folders(run['id']).items() if folder not in folders)
-        changed = self._changed_proposals(run)
         return {'kept': tally['done'], 'pending': tally['pending'], 'failed': tally['failed'], 'pausedBy': self._paused_by(run),
                 'disconnected': disconnected, 'changedProposals': None if changed is None else len(changed), 'changedPaths': changed,
                 'compatible': plan_matches(run, self._task_of(run))}

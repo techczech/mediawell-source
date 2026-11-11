@@ -1719,6 +1719,50 @@ class RunSummaryTests(Base):
         self.assertEqual(answers[0], answers[1])
         self.assertEqual(len(reads), 3, 'three originals, read once between the two summaries')
 
+    def test_a_summary_sharing_the_comparison_reads_its_own_run_state(self):
+        """Review follow-up 2: the caller that joins a summary under way gets the run as it is now, not the leader's."""
+        import threading
+        task, run_id = self.started(3)
+        self.work()
+        self.ledger(ledger.set_state, run_id, 'running')     # no job behind it: read as interrupted
+        real, reads, started, gate = runner._bounded_fingerprint, [], threading.Event(), threading.Event()
+
+        def slow(*args, **kwargs):
+            reads.append(1)
+            started.set()
+            gate.wait(2)
+            return real(*args, **kwargs)
+        answers = {}
+        with mock.patch.object(runner, '_bounded_fingerprint', slow):
+            first = threading.Thread(target=lambda: answers.__setitem__('first', self.summary(run_id)))
+            first.start()
+            started.wait(2)
+            self.ledger(ledger.set_state, run_id, 'finished')
+            second = threading.Thread(target=lambda: answers.__setitem__('second', self.summary(run_id)))
+            second.start()
+            time.sleep(.3)
+            gate.set()
+            first.join(10)
+            second.join(10)
+        # Both read the run after the shared comparison, when it had finished; before the fix the second got the
+        # first's snapshot, taken while it still said running (interrupted).
+        self.assertIsNone(answers['second']['pausedBy'], 'the second caller reads the run after it finished')
+        self.assertIsNone(answers['first']['pausedBy'], 'so does the first: the run is read after the comparison')
+        self.assertEqual(len(reads), 3, 'the originals are still compared once')
+
+    def test_the_summary_deadline_holds_inside_one_original(self):
+        """Review follow-up 3: the time budget is checked between chunks of an original, not only before it."""
+        for n in range(3):
+            write(self.one, f'{n}.txt', 'x' * 40)
+        task = self.verb('create', spec=spec())
+        run_id = self.verb('run', taskId=task['id'])['runId']
+        self.work()
+        ticks = iter(range(0, 10 ** 6))
+        with mock.patch.object(runner, 'HASH_CHUNK', 1), mock.patch.object(runner, 'SUMMARY_SECONDS', 8), mock.patch.object(runner, '_clock', lambda: next(ticks) * .5):
+            seen = self.summary(run_id)
+        self.assertEqual((seen['changedProposals'], seen['changedPaths']), (None, None))
+        self.assertEqual(self.summary(run_id)['changedProposals'], 0, 'without the deadline it is checked')
+
     def test_run_items_page_through_the_plan_and_refuse_other_runs(self):
         task, run_id = self.started(3)
         self.model.fail = {b'1.txt'}

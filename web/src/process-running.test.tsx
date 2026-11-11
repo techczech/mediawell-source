@@ -6,7 +6,7 @@
 //   file://<dir>/src/process-running.test.html#check in chrome-headless-shell with --allow-file-access-from-files and
 //   --window-size=1440,900 (the work line is checked to fit Show job at that width).
 // Scenes: running-active running-queued running-done running-blocking running-search
-//         recovery-paused recovery-interrupted recovery-changed recovery-away recovery-blocking recovery-unchecked blocker-pause recovery-changed-unnamed
+//         recovery-paused recovery-interrupted recovery-changed recovery-away recovery-blocking recovery-unchecked blocker-pause recovery-changed-unnamed recovery-task-edited
 //         recovery-incompatible recovery-summary-fails recovery-stale running-interrupt-later   (review fixes, 6239381)
 // The interval checks need --virtual-time-budget=120000.
 // Names, counts and files are the walkthrough's synthetic My pics example.
@@ -255,6 +255,12 @@ async function checks() {
   check(await until(() => runningState() === 'interrupted', 20000), 'interrupt later: the running view rereads the summary and says interrupted');
   await delay(13000);
   check(maxInFlight <= 1, `interrupt later: summaries never overlap (${maxInFlight} at once)`);
+  // Follow-up 1: a paused run whose task is edited elsewhere is read again; Resume does not stay offered.
+  await scene('recovery-task-edited', () => recoveryState() === 'paused' && enabled('Resume unchanged work'), 'paused, resumable');
+  W.tasks[0] = { ...W.tasks[0], version: 2, instruction: 'Describe this picture differently.' };
+  W.summary = { ...W.summary!, compatible: false };
+  window.dispatchEvent(new Event('focus'));     // the task list is read again, as after an edit in the task view
+  check(await until(() => recoveryState() === 'incompatible', 6000) && !buttons('Resume unchanged work').length, `task edited: the summary is read again and Resume is withdrawn (${recoveryState()})`);
   await scene('blocker-pause', () => enabled('Pause job'), 'the blocker offers Pause job');
   await click('Pause job');
   check(calls.includes('pauseBlocking') && await until(() => enabled('See what is kept')), 'blocker: after the pause, the way to what is kept stays though the worker is free');

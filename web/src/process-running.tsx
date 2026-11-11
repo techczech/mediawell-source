@@ -56,6 +56,10 @@ export function recoveryState(input: { view: ProcessView; run: RunView | null; s
 }
 
 const SUMMARY_EVERY_MS = 5000;
+/** What of the saved task decides whether a run still matches it (the engine's plan_matches): its version, which moves
+ * with the instruction, model and output, and its scope and review setting, which have no version. A summary is read
+ * again when any of these changes in the task list, so a task edited after its run paused withdraws Resume. */
+export const taskRevision = (line: TaskLine | null) => line ? JSON.stringify([line.task.version, line.task.scope, line.task.review]) : '';
 /** The run's summary and one page of its items, read again whenever its numbers move, and the summary every 5 s while
  * the ledger says the run is going (its worker may have gone without the numbers moving). One summary is asked at a
  * time. A summary holds only for the run and state it was asked about: while a newer one is pending, or when the last
@@ -144,7 +148,7 @@ type Props = { vault: string; vaultName: string; work: ModelWork; view: ProcessV
 export function RunningView({ vault, vaultName, work, view, go, back, calls, onOpenVault }: Props) {
   const { line, run } = lineOf(work, view);
   const runId = run?.runId;   // asked only once the task list has the run, so each summary is of a known run
-  const reads = useRunReads(vault, runId, `${run?.state}:${run?.done}:${run?.failed}:${run?.remaining}`, true, !!run && ACTIVE.includes(run.state));
+  const reads = useRunReads(vault, runId, `${run?.state}:${run?.done}:${run?.failed}:${run?.remaining}:${taskRevision(line)}`, true, !!run && ACTIVE.includes(run.state));
   const phase = runPhase(run, reads.summary, work.loaded);
   const acting = !!work.busy;
   const blocker = work.planError ? null : work.plan?.blocker ?? null;
@@ -235,7 +239,7 @@ export function RecoveryView({ vault, vaultName, work, view, go, back, calls, fo
 }) {
   const { line, run } = lineOf(work, view);
   const runId = view.job ? undefined : run?.runId;
-  const reads = useRunReads(vault, runId, `${run?.state}:${run?.done}:${run?.remaining}`, false, !!run && ACTIVE.includes(run.state));
+  const reads = useRunReads(vault, runId, `${run?.state}:${run?.done}:${run?.remaining}:${taskRevision(line)}`, false, !!run && ACTIVE.includes(run.state));
   const away = folders.filter(folder => folder.state === 'away');
   const state = recoveryState({ view, run, summary: reads.summary, summaryError: reads.summaryError, away: away.length, loaded: work.loaded });
   const s = reads.summary;
