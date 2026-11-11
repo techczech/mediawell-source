@@ -8,11 +8,14 @@
 // Scenes: work-fresh work-usual work-running work-waiting work-review work-localoff
 //         process-attention process-mixed process-review process-fresh   (contract `process`, its four states)
 //         triage-pending triage-conflict triage-decided triage-empty      (contract `triage`, its four states)
+//         task-ready task-needs task-saved (task-packages)                   (contract `task`, its three states)
+//         models-available models-missing models-lmoff                     (contract `models`: Settings · Models)
 //         shelf-usual shelf-fresh shelf-downloading shelf-confirm shelf-packages shelf-failed shelf-lmoff shelf-keyadded shelf-addkey shelf-keyfailed
 //         find-this find-all find-some find-none
 import { createRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ModelsScreen } from './models-screen';
+import { ModelsSettingsPage } from './models-settings-page';
 import { ShelfScreen } from './model-shelf';
 import { FindScreen, locate } from './find-screen';
 import { useModelWork } from './models-session';
@@ -81,7 +84,7 @@ function world(name: string): World {
     w.tasks.push(task('Summarise papers', ['document', 'pdf'], { source: 'openai', id: 'gpt-5-mini' }, { review: true }));
   }
   // Process and triage, the four states of the drawing. Counts are the walkthrough's reference numbers, synthetic here.
-  if (name.startsWith('process-')) {
+  if (name.startsWith('process-') || name.startsWith('task-')) {
     const embed = (items: number, embedded = 0) => ({ items, embedded, changed: 0, waiting: items - embedded, places: embedded, words: 0 });
     const mixed = name === 'process-mixed';
     w.cover = { kinds: mixed ? kinds(5, 0, 1480, 2181, 795) : kinds(0, 0, 65, 0, 5), unreadable_records: 0 };
@@ -89,6 +92,8 @@ function world(name: string): World {
       : { kinds: { image: embed(65), document: embed(5) }, total: embed(70), removed: 0, compatible: true };
     w.plan = { ...w.plan, items: w.emb.total.items, coverage: w.emb, model: { ...w.plan.model, name: 'EmbeddingGemma 2' },
       blocked: name === 'process-attention' || mixed ? 'Another job is using the worker. MultiWell will check again.' : null };
+    if (name === 'task-needs') w.models[2] = own('generation', 'Grounded answers', 3.1, 'absent');
+    if (name === 'task-packages') w.models[2] = own('generation', 'Grounded answers', 3.1, 'ready', { packages_ready: false, package_detail: 'local_generation (mlx_vlm, mlx)' });
     if (name === 'process-attention') w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('finished', 0, 0, { failed: 65, total: 65 }) })];
     if (name === 'process-review') {
       w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('stopped', 12, 53) })];
@@ -116,6 +121,9 @@ function world(name: string): World {
     w.changeAfterRead = name === 'triage-conflict';
     return w;
   }
+  if (name.startsWith('models-')) w.offered.push({ source: 'lmstudio', id: 'mistral-small', name: 'Mistral Small 3', reads: ['text', 'document', 'pdf'], runs: 'this-mac', provider: null, issue: null });
+  if (name === 'models-missing') { w.models[2] = own('generation', 'Grounded answers', 3.1, 'absent'); w.models[1] = own('embedding', 'Recording search', 1.5, 'ready', { packages_ready: false, package_detail: 'local_search (sentence-transformers)' }); w.offered[2].issue = 'LM Studio could not load Mistral Small 3.'; }
+  if (name === 'models-lmoff') { w.lm = 'not-running'; w.offered = []; }
   if (name === 'shelf-fresh') w.models = [own('transcription', 'Speech transcription', 2.5, 'absent'), own('embedding', 'Recording search', 1.5, 'absent'), own('generation', 'Grounded answers', 3.1, 'absent')];
   if (name === 'shelf-downloading') w.models[0] = own('transcription', 'Speech transcription', 2.5, 'downloading', { downloaded_bytes: 1 * GB });
   if (name === 'shelf-packages') w.models[2] = own('generation', 'Grounded answers', 3.1, 'ready', { packages_ready: false, package_detail: 'local_generation (mlx_vlm, mlx)' });
@@ -130,6 +138,7 @@ let removeFails = false;
 
 window.archiveDesktop = {
   version: 'synthetic-renderer',
+  openSettings: async (section?: string) => { calls.push(`settings:${section ?? ''}`); return true; },
   tasks: {
     list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async () => structuredClone(W.plan), searchReadiness: async () => structuredClone(W.plan), searchCoverage: async (vault: string) => structuredClone(FIND_COVER[vault] ?? W.emb),
     models: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm } }),
@@ -165,6 +174,8 @@ window.archiveDesktop = {
     removeKey: async (service: string) => { calls.push(`removeKey:${service}`); W.services.find(entry => entry.id === service)!.key = false; return { ok: true }; },
   },
 } as unknown as typeof window.archiveDesktop;
+
+window.mediawellModels = { action: async (action: string, id?: string) => { if (action !== 'list') calls.push(`${action}:${id}`); return { version: 's', models: structuredClone(W.models) } as never; } };
 
 window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
   const path = String(input).replace(/^\/api\//, '');
@@ -216,7 +227,7 @@ function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: ()
 let root: ReturnType<typeof createRoot> | null = null;
 function draw(scene: string) {
   W = world(scene);
-  here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('triage-') ? 'My pics' : 'Housing histories');
+  here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('triage-') || scene.startsWith('task-') ? 'My pics' : 'Housing histories');
   offered = [];
   FOUND = found(scene);
   FIND_COVER = !scene.startsWith('find-') ? {} : { [hex(1)]: cover([1240, 806], [100, 10]), [hex(2)]: cover([212, 212]), [hex(3)]: cover([8312, 0]) };
@@ -226,6 +237,8 @@ function draw(scene: string) {
   root = createRoot(document.getElementById('root')!);
   const wrap = (child: React.ReactNode) => root!.render(<div className="mw-app mw-view-folder" style={{ height: '100vh' }}>{child}</div>);
   if (scene.startsWith('triage-')) wrap(<ModelsHarness start={{ at: 'triage', taskId: 'describe-pictures' }} onShelf={() => {}} onProcessing={() => {}} />);
+  else if (scene.startsWith('task-')) wrap(<ModelsHarness start={{ at: 'task', starter: 'describe' }} onShelf={() => {}} onProcessing={() => {}} />);
+  else if (scene.startsWith('models-')) wrap(<ModelsSettingsPage />);
   else if (scene.startsWith('work-') || scene.startsWith('process-')) wrap(<ModelsHarness onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
   else if (scene.startsWith('shelf-')) wrap(<ShelfScreen shell={shellOf()} focusId={null} onBack={() => { calls.push('back'); }} onProcessing={() => { calls.push('processing'); }} />);
   else wrap(<FindScreen session={sessionOf()} browse={browseOf()} shell={shellOf()} initial={scene === 'find-this' ? 'interview' : 'attention and memory'} onBack={() => {}} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}:${h?.place.start ?? h?.place.page ?? ''}`); }}
@@ -253,41 +266,42 @@ async function checks() {
   check(!document.querySelector('.mx-ban'), 'no stacked running, waiting or review banners');
   check(!!document.querySelector('input[type=checkbox]:checked'), 'vault remains local only');
   await act('starter:describe', 'Try a sample');
-  check(text().includes('Configure and review task') || !!document.querySelector('[aria-label="Configure and review task"]'), 'starter opens task panel');
-  check(!calls.some(c=>c.startsWith('create:')||c.startsWith('run:')), 'opening configuration creates and runs nothing');
-  check(text().includes('610 items in scope'), 'configured picture task uses real coverage count');
-  await click('Save task');
-  check(calls.includes('create:Describe pictures') && !calls.some(c=>c.startsWith('run:')), 'Save persists task without running it');
-  check(await until(()=>text().includes('Accepted earlier description') && text().includes('Proposed new description')), 'accepted record and candidate appear side by side');
-  check(text().includes('Synthetic model') && text().includes('instruction-v2'), 'candidate retains model and instruction attribution');
-  await click('Accept into record');
-  check(calls.includes('decision:describe-pictures:accept'), 'review calls the scoped proposal decision');
-  const alternative=document.querySelectorAll<HTMLTextAreaElement>('.pt-panel>label textarea')[1];
+  check(!!document.querySelector('[aria-label="Define the work"]'), 'starter opens the task view');
+  check(!calls.some(c=>c.startsWith('create:')||c.startsWith('run:')||c.startsWith('sample:')), 'opening configuration creates and runs nothing');
+  check(text().includes('610 pictures in Housing histories'), 'configured picture task uses real coverage count');
+  const alternative=document.querySelector<HTMLTextAreaElement>('textarea[name=alternative]')!;
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!.call(alternative,'Compare another description');alternative.dispatchEvent(new Event('input',{bubbles:true}));await delay(60);
-  await click('Try sample');
+  await click('Save for later');
+  check(calls.includes('create:Describe pictures') && !calls.some(c=>c.startsWith('run:')||c.startsWith('sample:')), 'Save persists task without running it');
+  await click('Try on 5 pictures');
   check(await until(()=>text().includes('First candidate description') && text().includes('Second candidate description')), 'sample results are compared side by side');
   check(calls.includes('sample:describe-pictures:2'), 'comparison submits both explicit instruction candidates');
-  await click('Run on scope');
+  await click('Run on reviewed pictures');
   check(calls.includes('run:describe-pictures'), 'explicit Run uses saved task scope');
   check(await until(()=>text().includes('Nothing was sent, and the task did not run.')), 'native run refusal is visible');
+  await click('Review proposals');
+  check(calls.includes('view:triage') && await until(()=>text().includes('Accepted earlier description') && text().includes('Proposed new description')), 'accepted record and candidate appear side by side in triage');
+  check(text().includes('Synthetic model') && text().includes('instruction-v2'), 'candidate retains model and instruction attribution');
+  await click('Accept this proposal');
+  check(await until(()=>calls.includes('decision:describe-pictures:accept')), 'review calls the scoped proposal decision');
   await scene('work-usual', 'Process and triage');
   await act('starter:describe', 'Try a sample');
-  const instructions=document.querySelector<HTMLTextAreaElement>('.pt-panel>label textarea')!;
+  const instructions=document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')!;
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!.call(instructions,'Changed instructions');instructions.dispatchEvent(new Event('input',{bubbles:true}));await delay(60);
-  await click('Save task');check(calls.includes('edit:describe-pictures'), 'existing task edits use only editable spec fields');
+  await click('Save for later');check(calls.includes('edit:describe-pictures'), 'existing task edits use only editable spec fields');
   await scene('work-row-identity', 'Process and triage');
   let sameNameRows=[...document.querySelectorAll<HTMLElement>('.pt-row')].filter(row=>row.querySelector('.pt-name')?.textContent==='Describe pictures');
   check(sameNameRows.length===2,'same-name saved tasks both remain accessible');
   check(!!sameNameRows[0]?.textContent?.includes('Qwen2.5-VL 7B') && !!sameNameRows[0]?.textContent?.includes('260'),'saved starter row uses edited model and PDF scope count');
   check(!!sameNameRows[1]?.textContent?.includes('Gemma 3 12B') && !!sameNameRows[1]?.textContent?.includes('3 proposals awaiting review'),'second same-name task retains its own model and review queue');
   sameNameRows[0]?.querySelector<HTMLButtonElement>('.pt-name')?.click();await delay(100);
-  check(document.querySelector<HTMLTextAreaElement>('.pt-panel>label textarea')?.value==='Read PDF pages','starter opens its bound saved task');
+  check(document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')?.value==='Read PDF pages','starter opens its bound saved task');
   await click('Back to worklist');
   sameNameRows=[...document.querySelectorAll<HTMLElement>('.pt-row')].filter(row=>row.querySelector('.pt-name')?.textContent==='Describe pictures');
   sameNameRows[1]?.querySelector<HTMLButtonElement>('.pt-name')?.click();await delay(100);
-  check(document.querySelector<HTMLTextAreaElement>('.pt-panel>label textarea')?.value==='Describe pictures separately','duplicate-name row opens its distinct saved task');
-  await click('Accept into record');
-  check(calls.includes('decision:picture-description:accept') && !calls.includes('decision:pdf-description:accept'),'same-name task review preserves exact task authority');
+  check(document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')?.value==='Describe pictures separately','duplicate-name row opens its distinct saved task');
+  await click('Review proposals'); await until(()=>buttons('Accept this proposal').length>0); await click('Accept this proposal');
+  check(await until(()=>calls.includes('decision:picture-description:accept')) && !calls.includes('decision:pdf-description:accept'),'same-name task review preserves exact task authority');
   await scene('work-running', 'Process and triage');
   check(await until(()=>buttons('Pause').length>0 && buttons('Stop').length>0), 'running row has pause and stop');
   await click('Stop');check(calls.includes('stop:run1'), 'Stop calls captured run');
@@ -327,10 +341,56 @@ async function checks() {
   check(!document.querySelector('[data-attention]') && text().includes('Describe what is in the pictures.'), 'fresh: no attention notices, one suggested first task');
   check(rowText('searchable').includes('0 searchable · 70 to do') && rowText('searchable').includes('Check and run'), 'fresh: search row offers Check and run');
   await click('Try a picture task');
-  check(await until(() => !!document.querySelector('[aria-label="Configure and review task"]') && text().includes('65 items in scope')), 'fresh: the suggested task opens its task view with the real scope');
+  check(await until(() => !!document.querySelector('[aria-label="Define the work"]') && text().includes('65 pictures in My pics')), 'fresh: the suggested task opens its task view with the real scope');
   check(!calls.some(c => c.startsWith('create:') || c.startsWith('run:') || c.startsWith('sample:')), 'fresh: opening the suggestion creates and runs nothing');
   await click('Back to worklist'); await act('searchable', 'Check and run');
   check(await until(() => text().includes('Run on this vault') && text().includes('0 of 70 searchable')) && !calls.includes('makeSearchable'), 'fresh: Check and run opens the search plan without running');
+  // Define the work — say what you need (contract `task`: ready, needs, saved).
+  const on = (label: string) => buttons(label).some(b => !b.disabled);
+  const aside = () => (document.querySelector('[aria-label="What this needs"]')?.textContent ?? '').replace(/\s+/g, ' ');
+  const changes = (c: string) => /^(create|edit|run|sample|download|cancel|remove):/.test(c);
+  await scene('task-ready', 'Define the work');
+  check(await until(() => text().includes('65 pictures in My pics')), 'task ready: the scope names the eligible pictures of this vault');
+  check(text().includes('70 captured originals; only supported pictures are eligible for this task.'), 'task ready: eligibility is counted from coverage');
+  check(document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')?.value.startsWith('Describe this picture') === true && !!document.querySelector('input[name=name]'), 'task ready: name and instruction are editable, filled from the starter');
+  check(!!document.querySelector('.pt-task-main select') && document.querySelector<HTMLInputElement>('.pt-check input')?.checked === true, 'task ready: output kind and review setting are in the main column');
+  check(on('Try on 5 pictures') && on('Run on reviewed pictures') && on('Save for later') && on('Change scope'), 'task ready: Try on 5, Run on reviewed pictures, Save for later and Change scope');
+  check(aside().includes('Qwen2.5-VL 3B') && aside().includes('Available on this Mac') && aside().includes('Nothing leaves this Mac'), 'task ready: model, inputs and this Mac are secondary facts');
+  check(!document.querySelector('[data-requirement]') && !buttons('Review requirement').length && !/set ?up|download|prepar|GB\b/i.test(aside()), 'task ready: a ready model shows no setup step');
+  check(!calls.some(changes), 'task ready: opening the task changes and runs nothing');
+  await click('Change scope'); check(!!document.querySelector('.pt-task-scope select'), 'task ready: Change scope offers the scope');
+  await scene('task-needs', 'Define the work');
+  check(await until(() => aside().includes('Qwen2.5-VL 3B is not on this Mac yet.')), 'task needs: names the concrete requirement');
+  check(!on('Try on 5 pictures') && !on('Run on reviewed pictures') && on('Save for later'), 'task needs: sample and run wait for the requirement; saving does not');
+  check(!/\d[\d.,]*\s?(GB|MB|KB|bytes)\b|\b(minutes?|hours?|seconds?)\b/i.test(aside()) && aside().includes('Download size is not known here.'), 'task needs: no download size or time is invented');
+  await click('Review requirement');
+  check(calls.filter(c => c.startsWith('settings:')).join() === 'settings:models' && !calls.some(changes), 'task needs: Review requirement opens Settings models and changes nothing');
+  await scene('task-packages', 'Define the work');
+  check(await until(() => aside().includes('Qwen2.5-VL 3B is on this Mac, but the processing packages that run it are not ready: local_generation (mlx_vlm, mlx).')), 'task needs: model files and runnable processing are told apart');
+  await scene('task-saved', 'Define the work');
+  check(await until(() => on('Save for later')), 'task saved: Save is offered');
+  await click('Save for later');
+  check(await until(() => text().includes('Saved. Nothing has run.')), 'task saved: says it saved and nothing has run');
+  check(calls.includes('create:Describe pictures') && !calls.some(c => /^(run|sample):/.test(c)), 'task saved: Save makes no run or sample call');
+  check(on('Run on reviewed pictures') && on('Review proposals'), 'task saved: Run stays a separate choice; proposals go to triage');
+  await click('Back to worklist');
+  check(await until(() => rowText('starter:describe').includes('Not run yet')), 'task saved: the worklist says the task has not run');
+  // Settings · Models (contract `models`: available, missing, lmoff).
+  const groups = () => [...document.querySelectorAll('.mw-model-purpose')].map(group => group.getAttribute('data-purpose')).join();
+  const group = (id: string) => [...document.querySelectorAll(`[data-purpose=${id}] .mw-model-setting`)].map(row => (row.textContent ?? '').replace(/\s+/g, ' '));
+  await scene('models-available', 'Pictures, scanned pages and text');
+  check(await until(() => groups() === 'pictures,text,search,speech'), `settings models: grouped by purpose (${groups()})`);
+  check(group('pictures')[0]?.startsWith('Qwen2.5-VL 3B') && group('pictures').every(row => /Available/.test(row)) && group('pictures').some(row => row.includes('Qwen2.5-VL 7B') && row.includes('LM Studio')), 'available: built-in and LM Studio picture models are available');
+  check(group('search')[0]?.includes('EmbeddingGemma 2') && group('speech')[0]?.includes('Parakeet') && group('text')[0]?.includes('Mistral Small 3'), 'available: search, speech and text models in their own purpose');
+  check(buttons('Remove…').length === 3 && !buttons('Get · 3.1 GB').length && !/total|GB in/i.test(text()) && !text().includes('LM Studio not running'), 'available: nothing to get, no totals, no LM Studio note');
+  await scene('models-missing', 'Pictures, scanned pages and text');
+  check(await until(() => group('pictures').length === 3) && group('pictures')[2].startsWith('Qwen2.5-VL 3B') && group('pictures')[2].includes('Not on this Mac yet'), 'missing: available models first, the missing one says so');
+  check(buttons('Get · 3.1 GB').length === 1 && !/total|GB in/i.test(text()), 'missing: Get uses the engine\'s size, no totals');
+  check(group('search')[0]?.includes('Model files are on this Mac; the processing packages that run it are not ready: local_search (sentence-transformers)'), 'missing: model files and runnable processing are told apart');
+  check(group('text')[0]?.includes('LM Studio could not load Mistral Small 3.'), 'missing: an LM Studio model says the reason LM Studio gave');
+  await scene('models-lmoff', 'Pictures, scanned pages and text');
+  check(await until(() => text().includes('LM Studio not running: built-in models remain available.')), 'lmoff: says LM Studio is not running and built-in models remain');
+  check(groups() === 'pictures,search,speech' && [...group('pictures'), ...group('search'), ...group('speech')].every(row => row.includes('Available on this Mac')), 'lmoff: the built-in models are still available');
   // Triage — keep, edit or reject (contract `triage`).
   const entry = (file: string) => [...document.querySelectorAll<HTMLLIElement>('.tq-list li')].find(li => li.textContent?.includes(file));
   const tick = async (file: string) => { entry(file)!.querySelector<HTMLInputElement>('input[type=checkbox]')!.click(); await delay(60); };
@@ -476,4 +536,5 @@ else {
   const box = () => document.querySelector<HTMLInputElement>('.tq-list input[type=checkbox]');
   if (scene === 'triage-conflict' || scene === 'triage-decided') void until(() => !!box()).then(() => { box()!.click(); return delay(60); }).then(() => buttons('Accept this proposal')[0]?.click());
   if (scene === 'triage-pending') void until(() => !!box()).then(() => box()!.click());
+  if (scene === 'task-saved') void until(() => buttons('Save for later').some(b => !b.disabled)).then(() => buttons('Save for later')[0].click());
 }

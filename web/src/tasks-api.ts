@@ -105,7 +105,7 @@ export const CANDIDATES = [
   { name: 'Face finder', sub: 'InsightFace buffalo_l. Licence not yet checked.', kinds: { audio: 'no', video: 'no', image: 'yes', pdf: 'no', text: 'no' } as OwnModel['kinds'] },
 ];
 export type DesktopModelRow = { id: string; name: string; size_bytes: number; status: string; packages_ready?: boolean; package_detail?: string; error?: string; downloaded_bytes?: number; licence?: string };
-const MW_NAMES: Record<string, string> = { generation: 'Qwen2.5-VL 3B', transcription: 'Parakeet TDT 0.6B v3', embedding: 'EmbeddingGemma 2' };
+export const MW_NAMES: Record<string, string> = { generation: 'Qwen2.5-VL 3B', transcription: 'Parakeet TDT 0.6B v3', embedding: 'EmbeddingGemma 2' };
 
 // ---- starter tasks ----
 export type Starter = {
@@ -239,11 +239,11 @@ export function workView(input: { cover: Coverage; searched: EmbedCover | null; 
 /** The catch-all reason of rag_worker/task_runner._reason: the engine did not say why. */
 export const GENERIC_REASON = 'This item could not be done. Check the file and try again.';
 export type FailedItem = { path: string; reason: string | null };
-const ALL_KINDS: Kind[] = ['text', 'document', 'image', 'pdf', 'audio', 'video'];
+export const ALL_KINDS: Kind[] = ['text', 'document', 'image', 'pdf', 'audio', 'video'];
 const UNITS: Record<Kind, [string, string]> = { image: ['picture', 'pictures'], pdf: ['PDF', 'PDFs'], audio: ['recording', 'recordings'], video: ['recording', 'recordings'], text: ['text file', 'text files'], document: ['document', 'documents'] };
 /** What a set of kinds is called: one word when they share one, otherwise items. */
-const unitOf = (kinds: Kind[]): [string, string] => new Set(kinds.map(kind => UNITS[kind][1])).size === 1 ? UNITS[kinds[0]] : ['item', 'items'];
-const kindsOfScope = (scope: TaskScope): Kind[] | null => scope.type === 'vault' ? ALL_KINDS : scope.type === 'kind' ? (scope as { kinds: Kind[] }).kinds : null;
+export const unitOf = (kinds: Kind[]): [string, string] => new Set(kinds.map(kind => UNITS[kind][1])).size === 1 ? UNITS[kinds[0]] : ['item', 'items'];
+export const kindsOfScope = (scope: TaskScope): Kind[] | null => scope.type === 'vault' ? ALL_KINDS : scope.type === 'kind' ? (scope as { kinds: Kind[] }).kinds : null;
 const MADE: Record<string, string> = { description: 'descriptions', tags: 'tag proposals', field: 'results', match: 'matches', transcript: 'transcripts' };
 /** The row of a saved task: its counts in words and the one or two actions its state allows. */
 function taskOutcome(line: TaskLine, cover: Coverage, open: ProcessAction | null = null): Outcome {

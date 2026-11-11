@@ -1,0 +1,6 @@
+/* Settings · Models (drawings/models.html): models by purpose, usable ones first. */
+.mw-models-page{max-width:720px;padding:28px}
+.mw-model-setting{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 0;border-bottom:1px solid var(--line)}.mw-model-setting>div{flex:1;min-width:200px}.mw-model-setting small{display:block}.mw-model-setting button{padding:6px 10px}
+.mw-model-purpose{margin:18px 0 6px}.mw-model-purpose h3{margin:0 0 2px;font-size:15px}.mw-model-purpose>p{margin:0 0 4px;color:#5d6660;font-size:13px}
+.mw-model-setting[data-usable=false] small{color:#7a5a2a}
+.mw-model-note{background:#fbf3df;border-left:3px solid #b39149;padding:8px 12px;font-size:13.5px}
