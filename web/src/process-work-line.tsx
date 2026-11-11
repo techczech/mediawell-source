@@ -5,6 +5,7 @@
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
 import { count, type Blocker, type TaskRow } from './tasks-api';
+import './process-running.css';
 
 const OPERATION: Record<string, string> = { task: 'A task', import: 'Adding files to the library', process: 'Library processing', download: 'A model download' };
 /** The job's own name: its task's, or the model it downloads; otherwise what kind of work it is. */
@@ -52,9 +53,13 @@ export function workEntries({ vaultId, work, onWork, onOpenVault }: { vaultId: s
   return entries;
 }
 
+/** The line in the bottom status. When it does not fit, words give way and actions do not: each entry's text ends in
+ * an ellipsis (its full words in its tooltip), and an action such as Show job keeps its whole width (process-running.css). */
 export function WorkLine(props: { vaultId: string; vaultName: string; work: ModelWork; onWork: (view: ProcessView) => void; onOpenVault?: (vaultId: string) => void }) {
   const entries = workEntries(props);
-  return <>{entries.map(entry => <span key={entry.id} data-work={entry.id.split(':')[0]}> · {entry.action
-    ? <>{entry.text}{entry.open && <> · <button type="button" className="fo-textbtn" onClick={entry.open}>{entry.action}</button></>}</>
-    : entry.open ? <button type="button" className="fo-textbtn" onClick={entry.open}>{entry.text}</button> : entry.text}</span>)}</>;
+  return <>{entries.map(entry => <span key={entry.id} className={`pt-work-entry${entry.action ? ' acts' : ''}`} data-work={entry.id.split(':')[0]}>
+    <span className="pt-work-sep" aria-hidden="true">&nbsp;·&nbsp;</span>
+    {!entry.action && entry.open ? <button type="button" className="fo-textbtn pt-work-name" title={entry.text} onClick={entry.open}>{entry.text}</button> : <span className="pt-work-name" title={entry.text}>{entry.text}</span>}
+    {entry.action && entry.open && <><span className="pt-work-sep" aria-hidden="true">&nbsp;·&nbsp;</span><button type="button" className="fo-textbtn pt-work-act" onClick={entry.open}>{entry.action}</button></>}
+  </span>)}</>;
 }

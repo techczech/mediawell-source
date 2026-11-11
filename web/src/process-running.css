@@ -20,3 +20,12 @@
 .pt-running dl{display:grid;grid-template-columns:max-content 1fr;gap:3px 10px;margin:6px 0}
 .pt-running dd{margin:0;overflow-wrap:anywhere}
 :root[data-theme=dark] .pt-items li[data-item=failed] b{color:#f0a98a}
+/* The work line in the bottom status (process-work-line.tsx): the vault's own status gives way first, then each entry's
+   words, which end in an ellipsis; an action such as Show job never shrinks, so it stays in view at any width. */
+.pt-status{display:flex;align-items:center;min-width:0;max-width:100%}
+.pt-status-base{flex:0 100 auto;min-width:2em;overflow:hidden;text-overflow:ellipsis}
+.pt-work-entry{display:flex;align-items:center;min-width:0;flex:0 1 auto;white-space:nowrap}
+.pt-work-sep{flex:none}
+.pt-work-name{flex:0 1 auto;min-width:1.5em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mw-app .pt-work-name.fo-textbtn,.mw-app .pt-work-act.fo-textbtn{margin-left:0;padding:0}
+.pt-work-act{flex:none}

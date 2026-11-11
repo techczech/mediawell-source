@@ -199,7 +199,15 @@ async function checks() {
   check(text().includes('Queued, not running') && text().includes('Make searchable · My pics · 70 items') && text().includes('Waits for Read scanned text in Research archive.'), 'queued: says not running and names the job it waits behind');
   check(!text().includes('0 of 70 complete'), 'queued: no progress that suggests it is running');
   check(status().includes('Make searchable · queued, not running · behind Read scanned text · Research archive · 18 of 120 complete · Show job'), `queued: the work line says queued, not running (${status()})`);
-  check(buttons('Show job').length === 1 && (document.querySelector<HTMLElement>('[data-work=elsewhere] button')?.getBoundingClientRect().right ?? 9999) <= (document.querySelector('.pt-status')?.getBoundingClientRect().right ?? 0), "queued: the work line names another vault's job, with Show job in view");
+  // The bottom status keeps Show job in view at any window width: the rest of the line gives way first.
+  const showJobInView = () => { const act = document.querySelector<HTMLElement>('[data-work=elsewhere] .pt-work-act')?.getBoundingClientRect(), bar = document.querySelector('.pt-status')?.getBoundingClientRect();
+    return !!act && !!bar && act.width > 20 && act.left >= bar.left && act.right <= bar.right + .5; };
+  check(buttons('Show job').length === 1 && showJobInView(), "queued: the work line names another vault's job, with Show job in view");
+  for (const width of [1000, 760, 560]) {
+    document.getElementById('root')!.style.width = `${width}px`; await delay(60);
+    check(showJobInView(), `queued: Show job stays in view at ${width} px`);
+  }
+  document.getElementById('root')!.style.width = '';
   await click('Show blocking job');
   check(calls.includes('openProcess:4'), "queued: Show blocking job opens the other vault's Process");
   await click('Show job');

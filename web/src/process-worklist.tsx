@@ -166,7 +166,7 @@ export function VaultStatus({ session, work, onWork, onOpenVault }: { session: V
   if (!vault) return null;
   const total = work.searched?.total;
   return <span className="pt-status">
-    {vault.name} · {total ? `${count(total.embedded)} of ${count(total.items)} searchable by meaning` : 'search coverage not read yet'} · Records: {vault.record.name}{vault.record.state === 'away' ? ' (not connected)' : ''}
+    <span className="pt-status-base">{vault.name} · {total ? `${count(total.embedded)} of ${count(total.items)} searchable by meaning` : 'search coverage not read yet'} · Records: {vault.record.name}{vault.record.state === 'away' ? ' (not connected)' : ''}</span>
     <WorkLine vaultId={vault.vaultId} vaultName={vault.name} work={work} onWork={onWork} onOpenVault={onOpenVault} />
   </span>;
 }
