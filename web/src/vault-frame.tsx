@@ -226,7 +226,7 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
       <h1 ref={heading} tabIndex={-1} className="fo-name vf-h1">
         <Switcher name={open.view.name} session={session} onVaults={onVaults} onNew={onNew} onSwitch={onSwitch} />
       </h1>
-      {(focused || shown) && <span className="fo-count">{focused ? `, ${focused.name}` : ''}{shown ? `, ${shown}` : ''}</span>}
+      {(focused || shown) && <span className="fo-count">{[focused?.name, shown].filter(Boolean).join(' · ')}</span>}
     </>,
     tools: <VaultMenu session={session} onRename={() => dialogs.set('rename')} onRemove={() => dialogs.set('remove')} />,
     findLabel: 'Find in this vault',

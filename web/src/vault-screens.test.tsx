@@ -288,7 +288,7 @@ async function checks() {
     await until(() => text('.vf-note').includes('Photos is on Photo Disk, which is not connected.'), 'the folder note');
     check(text('.vf-note').includes('Its items are not shown.'), 'the note says what is left out');
     check(!!byText('.vf-note button', 'choose where it moved…'), 'the way to put it right is offered');
-    check(!!q('.chip.warn') && text('.chip.warn').includes('not connected'), 'the chip says not connected');
+    check(!!byText('.vf-folderpop span', 'Photos · away'), 'the folder list marks the folder away');
     check(!q('.fo-primary'), 'no stray Choose another folder button inside a vault');
   });
 
@@ -304,8 +304,8 @@ async function checks() {
   await section('vault home: chips, counts, record', async () => {
     await intoVault('Lecture archive');
     await until(() => all('.vf-folderpop button').length === 4, 'four chips');
-    check(text('.vf-folderpop').includes('All'), 'All chip');
-    check(text('.aw-loc').startsWith('Lecture archive') && /, 32 items/.test(text('.aw-loc')), 'location is the vault name and its real item count');
+    check(!!byText('.vf-folderpop button', 'All folders', false), 'All chip');
+    check(text('.aw-loc').startsWith('Lecture archive') && /\b32 items$/.test(text('.aw-loc')), 'location is the vault name and its real item count');
     check(text('.vf-record').includes('Record folder') && text('.vf-record').includes('~/Documents/Teaching/Lecture archive record'), 'the record folder is named with its place');
     check(!text('.vf-record').includes('up to date'), 'no claim the record is up to date without data');
     check(!byText('button', 'Browse by tag') && !byText('button', 'Works'), 'no tag or works controls without data');
@@ -435,7 +435,7 @@ async function checks() {
     nextFolderChoice = [issue('More', '~/More', null)];
     await click('.fo-pop [role=menuitem]', 'Add a folder…');
     await until(() => calls.includes('addFolders:1'), 'added');
-    await until(() => q('.vf-chips') && all('.vf-folderpop button').length === 4, 'the new folder is a chip');
+    await until(() => all('.vf-folderpop button').length === 4, 'the new folder is a chip');
     (q('[aria-label="Folder menu"]') as HTMLElement).click();
     await click('.fo-pop [role=menuitem]', 'Rename vault…');
     const input = await until(() => q('.vf-dialog input') as HTMLInputElement, 'rename dialog');
