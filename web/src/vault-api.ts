@@ -48,6 +48,15 @@ export const plural = (value: number, one: string, many = `${one}s`) => `${count
 export const foldersLine = (vault: Pick2<VaultView, 'folders'>) => plural(vault.folders.length, 'folder');
 type Pick2<T, K extends keyof T> = { [P in K]: T[P] };
 
+/** An item's path in its vault, as records and the index name it: the folder's id, then where it is inside that folder.
+ *  Null for an item of no folder of this vault (the imported library, or a folder that is not listed now). */
+export function vaultPath(view: { folders: ({ folderId: string } & { location?: { locationId: string } | null })[] }, item: { locationId: string | null; folder: string; name: string }): string | null {
+  const folder = item.locationId ? view.folders.find(entry => entry.location?.locationId === item.locationId) : undefined;
+  return folder ? pathIn(folder.folderId, item) : null;
+}
+/** The same rule for an item already known to be in the folder `folderId`. */
+export const pathIn = (folderId: string, item: { folder: string; name: string }) => `${folderId}/${item.folder ? `${item.folder}/` : ''}${item.name}`;
+
 /** Stored use, as the cards say it: today, yesterday, N days ago, N weeks ago. */
 export function usedWords(stamp: string | null, now = new Date()): string {
   if (!stamp) return 'Not opened yet';

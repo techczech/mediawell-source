@@ -95,7 +95,7 @@ KIND_EXTENSIONS = {
     'text': {'.txt', '.md', '.markdown', '.vtt', '.srt'},
     'pdf': {'.pdf'},
     'document': {'.doc', '.docx', '.rtf', '.odt', *DERIVE_SUFFIXES},   # and every name the reader takes for HTML (kind_for)
-    'image': {'.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.heic'},
+    'image': {'.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.heic', '.heif'},   # HEIC/HEIF become JPEGs at processing time, or are refused (task_models)
     'audio': {'.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg', '.aiff'},
     'video': {'.mp4', '.mov', '.m4v', '.mkv', '.avi', '.webm'},
 }
@@ -1171,6 +1171,12 @@ class RecordStore:
         with self._original(check_rel(rel)) as (_fd, st):
             return st.st_size, st.st_mtime
 
+    def file_key(self, rel: str) -> tuple[int, int, int, int, int]:
+        """(size, modified ns, inode, device, changed ns) of an original: what any replacement of it, even one that
+        keeps its size and modified time, changes. Nothing is read."""
+        with self._original(check_rel(rel)) as (_fd, st):
+            return st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev, st.st_ctime_ns
+
     @contextmanager
     def opened(self, rel: str):
         """An original of a supported kind as a read-only descriptor, for a bounded tool that takes one:
@@ -1324,7 +1330,46 @@ class RecordStore:
         finally:
             os.close(root_fd)
 
-    def _scan(self, fd: int, prefix: tuple[str, ...]) -> Iterator[IndexRow | RebuildProblem]:
+    def record_file(self, rel: str) -> str:
+        """Where an item's record is, relative to the store root, as `IndexRow.record` says it."""
+        return '/'.join(self._record_parts(rel))
+
+    def record_stats(self) -> tuple[dict[str, tuple[int, int, int]], tuple[str, ...]]:
+        """({record path: (size, modified ns, inode)} of every record file `rebuild` would read, without reading one,
+        the folders and files that could not be looked at). A saved record is a new file, so a change to it changes
+        this. What could not be looked at says nothing about the records in it: a caller keeps what it knew of them."""
+        root_fd = self._root_fd()
+        try:
+            found, unseen = {}, []
+            for item in self._scan(root_fd, (), stats=True):
+                if isinstance(item, RebuildProblem):
+                    unseen.append(item.record)
+                else:
+                    found[item[0]] = item[1]
+            return found, tuple(unseen)
+        finally:
+            os.close(root_fd)
+
+    def record_stat(self, record: str) -> tuple[int, int, int] | None:
+        """`record_stats` for one record path: None if there is no such record file, OSError if it cannot be looked at."""
+        parts = tuple(record.split('/'))
+        if any(part in ('', '.', '..') for part in parts):
+            return None
+        try:
+            fd = self._root_fd()
+            try:
+                for name in parts[:-1]:
+                    sub = _open_dir(name, fd, False)
+                    os.close(fd)
+                    fd = sub
+                st = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+            finally:
+                os.close(fd)
+        except (FileNotFoundError, NotADirectoryError, ContainmentError):
+            return None
+        return (st.st_size, st.st_mtime_ns, st.st_ino) if stat.S_ISREG(st.st_mode) else None
+
+    def _scan(self, fd: int, prefix: tuple[str, ...], stats: bool = False) -> Iterator[IndexRow | RebuildProblem]:
         try:
             with os.scandir(fd) as it:
                 children = sorted(it, key=lambda e: e.name)
@@ -1342,7 +1387,7 @@ class RecordStore:
                 if entry.is_dir(follow_symlinks=False):
                     sub = _open_dir(name, fd, False)
                     try:
-                        yield from self._scan(sub, prefix + (name,))
+                        yield from self._scan(sub, prefix + (name,), stats)
                     finally:
                         os.close(sub)
                     continue
@@ -1352,6 +1397,15 @@ class RecordStore:
             if not name.endswith('.md') or kind_for(name[:-3]) is None:
                 continue  # not a record name: ordinary files, originals, and .sql never become records
             parts = prefix + (name,)
+            if stats:
+                try:
+                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except OSError as exc:
+                    yield RebuildProblem(where, f'cannot read: {exc.strerror}')
+                    continue
+                if stat.S_ISREG(st.st_mode):
+                    yield where, (st.st_size, st.st_mtime_ns, st.st_ino)
+                continue
             try:
                 raw = _read_at(fd, name)
                 if raw is None:

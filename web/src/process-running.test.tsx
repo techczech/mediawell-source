@@ -7,6 +7,8 @@
 //   --window-size=1440,900 (the work line is checked to fit Show job at that width).
 // Scenes: running-active running-queued running-done running-blocking running-search
 //         recovery-paused recovery-interrupted recovery-changed recovery-away recovery-blocking recovery-unchecked blocker-pause
+//         recovery-incompatible recovery-summary-fails recovery-stale running-interrupt-later   (review fixes, 6239381)
+// The interval checks need --virtual-time-budget=120000.
 // Names, counts and files are the walkthrough's synthetic My pics example.
 import { createRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -24,7 +26,9 @@ const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const hex = (n: number) => n.toString(16).padStart(32, '0');
 const calls: string[] = [];
 
-type World = { tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; items: RunItem[]; summary: RunSummary | null; away: boolean };
+type World = { tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; items: RunItem[]; summary: RunSummary | null; away: boolean;
+  /** Review fixes: what the next summaries do after the first one (`hang`: never answer; `slow`: answer after 6 s). */
+  later?: { summary?: RunSummary; run?: TaskRow['lastRun']; reply?: 'hang' | 'slow' } };
 const run = (state: string, done: number, remaining: number, over: Record<string, unknown> = {}) => ({ runId: 'run-pics', taskId: 'describe-pictures', mode: 'run' as const, state, reason: null, review: true,
   total: done + remaining, done, skipped: 0, failed: 0, remaining, sent: null, createdAt: '2026-11-11', finishedAt: null, ...over });
 const task = (name: string, id: string, over: Partial<TaskRow> = {}): TaskRow => ({ id, name, instruction: 'Describe this picture.', scope: { type: 'kind', kinds: ['image'] } as TaskRow['scope'], schedule: 'manual', review: true,
@@ -40,8 +44,9 @@ function world(name: string): World {
     time: { measured: false, items: 70 }, runs: 'this-mac', leaves: false, rebuild: { needed: false, vectors: 0, cost: '' } };
   const items: RunItem[] = FILES.map((file, n) => ({ path: `${hex(10)}/${file}`, state: n < 2 ? 'done' : 'pending', reason: null }));
   const w: World = { tasks: [task('Describe pictures', 'describe-pictures', { lastRun: run('running', 12, 53) })], cover, emb, plan, items, summary: null, away: false };
-  const summary = (over: Partial<RunSummary>): RunSummary => ({ kept: 12, pending: 53, failed: 0, pausedBy: null, disconnected: 0, changedProposals: 0, ...over });
+  const summary = (over: Partial<RunSummary>): RunSummary => ({ kept: 12, pending: 53, failed: 0, pausedBy: null, disconnected: 0, changedProposals: 0, compatible: true, ...over });
   if (name === 'running-active') w.summary = summary({});
+  if (name === 'running-interrupt-later') { w.summary = summary({}); w.later = { summary: summary({ pausedBy: 'interrupted' }), reply: 'slow' }; }
   if (name === 'running-queued' || name === 'running-blocking' || name === 'blocker-pause') {
     const search = task('Make searchable', 'make-searchable', { scope: { type: 'vault' }, review: false, model: { source: 'multiwell', id: 'embedding' }, output: { kind: 'embedding', field: 'embedding' },
       lastRun: run('queued', 0, 70, { runId: 'run-search', taskId: 'make-searchable', review: false, reason: 'Another task is running. This one starts next.' }) });
@@ -64,14 +69,18 @@ function world(name: string): World {
   if (name.startsWith('recovery-')) {
     w.tasks[0].lastRun = run(name === 'recovery-interrupted' ? 'running' : 'paused', 12, 53, name === 'recovery-interrupted' ? {} : {});
     w.summary = summary({ pausedBy: name === 'recovery-interrupted' ? 'interrupted' : 'person' });
-    if (name === 'recovery-changed') w.summary.changedProposals = 2;
-    if (name === 'recovery-unchecked') w.summary.changedProposals = null;
-    if (name === 'recovery-away') { w.summary.disconnected = 53; w.away = true; }
+    if (name === 'recovery-changed') w.summary!.changedProposals = 2;
+    if (name === 'recovery-unchecked') w.summary!.changedProposals = null;
+    if (name === 'recovery-incompatible') w.summary!.compatible = false;
+    if (name === 'recovery-summary-fails') w.summary = null;
+    if (name === 'recovery-stale') { w.tasks[0].lastRun = run('running', 12, 53); w.summary!.pausedBy = 'interrupted'; w.later = { run: run('finished', 65, 0, { finishedAt: '2026-11-11T11:00:00Z' }), reply: 'hang' }; }
+    if (name === 'recovery-away') { w.summary!.disconnected = 53; w.away = true; }
     if (name === 'recovery-blocking') { w.tasks = []; w.summary = null; }
   }
   return w;
 }
 let W = world('running-active');
+let summariesAsked = 0, inFlight = 0, maxInFlight = 0, movedOn = false;
 
 window.archiveDesktop = {
   version: 'synthetic-renderer',
@@ -80,7 +89,18 @@ window.archiveDesktop = {
     searchPlan: async () => structuredClone(W.plan), searchReadiness: async () => structuredClone(W.plan), searchCoverage: async () => structuredClone(W.emb),
     models: async () => ({ models: [], states: { lmstudio: 'not-running' } }),
     runItems: async (_vault: string, id: string, offset = 0) => { calls.push(`runItems:${id}:${offset}`); return { items: structuredClone(W.items.slice(offset, offset + 200)) }; },
-    runSummary: async (_vault: string, id: string) => { calls.push(`runSummary:${id}`); if (!W.summary) throw new Error('This run no longer exists.'); return structuredClone(W.summary); },
+    runSummary: async (_vault: string, id: string) => {
+      calls.push(`runSummary:${id}`);
+      if (!W.summary) throw new Error('This run no longer exists.');
+      const answer = structuredClone(W.summary), later = W.later;
+      // Answers are as drawn for the first second after the first ask; then the world moves on, without the run's
+      // numbers moving, and later summaries hang or are slow.
+      if (later && !summariesAsked++) setTimeout(() => { if (W.later !== later) return; movedOn = true; if (later.summary) W.summary = later.summary; if (later.run) W.tasks[0].lastRun = later.run; }, 1000);
+      if (!later || !movedOn) return answer;
+      if (later.reply === 'hang') return new Promise<RunSummary>(() => {});
+      inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+      try { if (later?.reply === 'slow') await delay(6000); return answer; } finally { inFlight--; }
+    },
     pause: async (_vault: string, id: string) => { calls.push(`pause:${id}`); W.tasks[0].lastRun = run('paused', 12, 53); W.summary = { ...W.summary!, pausedBy: 'person' }; return W.tasks[0].lastRun; },
     run: async (_vault: string, id: string) => { calls.push(`run:${id}`); W.tasks[0].lastRun = run('running', 12, 53); return W.tasks[0].lastRun; },
     stop: async (_vault: string, id: string) => { calls.push(`stop:${id}`); return run('stopped', 12, 53); },
@@ -109,6 +129,7 @@ const START: Record<string, ProcessView> = {
   'running-active': { at: 'running', taskId: 'describe-pictures', runId: 'run-pics' }, 'running-done': { at: 'running', taskId: 'describe-pictures', runId: 'run-pics' },
   'running-queued': { at: 'running', taskId: 'make-searchable', runId: 'run-search' }, 'running-search': { at: 'running', taskId: 'make-searchable', runId: 'run-search' },
   'running-blocking': { at: 'running', taskId: 'describe-pictures', runId: 'run-pics' }, 'blocker-pause': { at: 'blocker' },
+  'running-interrupt-later': { at: 'running', taskId: 'describe-pictures', runId: 'run-pics' },
   'recovery-blocking': { at: 'recovery', job: { name: 'Read scanned text', vaultName: 'Research archive', completed: 18, queued: 120, paused: true } },
 };
 function Harness({ start }: { start: ProcessView }) {
@@ -123,6 +144,7 @@ function Harness({ start }: { start: ProcessView }) {
 let root: ReturnType<typeof createRoot> | null = null;
 function draw(scene: string) {
   W = world(scene);
+  summariesAsked = 0; inFlight = 0; maxInFlight = 0; movedOn = false;
   root?.unmount();
   document.getElementById('root')!.innerHTML = '';
   root = createRoot(document.getElementById('root')!);
@@ -206,6 +228,21 @@ async function checks() {
   check(calls.includes('enter:1') && await until(() => recoveryState() === 'paused') && enabled('Resume unchanged work'), 'away: reconnect returns to a reviewable continuation');
   await scene('recovery-unchecked', () => recoveryState() === 'paused', 'unchecked state');
   check(text().includes('Changed originals: not checked.'), 'unchecked: more results than are checked says not checked');
+  // Review fixes (6239381). P1: a run that no longer matches its saved task is never resumed.
+  await scene('recovery-incompatible', () => recoveryState() === 'incompatible', 'a changed task is its own state');
+  check(text().includes('The task changed since this run — review before running.') && !buttons('Resume unchanged work').length && enabled('Review the task'), 'incompatible: no Resume; the task is reviewed first');
+  await click('Review the task');
+  check(calls.includes('view:task') && !calls.some(c => c.startsWith('run:')), 'incompatible: Review the task opens the task view and runs nothing');
+  // P2: no current summary, no Resume.
+  await scene('recovery-summary-fails', () => recoveryState() === 'unknown', 'a failed summary is unknown');
+  check(!enabled('Resume unchanged work') && text().includes('MultiWell could not read what this run kept.'), 'summary fails: Resume is not offered');
+  await scene('recovery-stale', () => recoveryState() === 'interrupted', 'first summary says interrupted');
+  check(await until(() => recoveryState() !== 'interrupted', 6000) && !enabled('Resume unchanged work'), `stale: a finished run is not shown with its old interrupted summary (${recoveryState()})`);
+  // P2: an interruption after the first summary is found while the ledger says active, one summary at a time.
+  await scene('running-interrupt-later', () => runningState() === 'active', 'starts as running');
+  check(await until(() => runningState() === 'interrupted', 20000), 'interrupt later: the running view rereads the summary and says interrupted');
+  await delay(13000);
+  check(maxInFlight <= 1, `interrupt later: summaries never overlap (${maxInFlight} at once)`);
   await scene('blocker-pause', () => enabled('Pause job'), 'the blocker offers Pause job');
   await click('Pause job');
   check(calls.includes('pauseBlocking') && await until(() => enabled('See what is kept')), 'blocker: after the pause, the way to what is kept stays though the worker is free');

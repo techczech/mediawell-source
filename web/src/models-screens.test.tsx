@@ -10,11 +10,17 @@
 //         blocker-active blocker-none blocker-unknown blocker-queued blocker-closed   (contract `blocker`; closed: its vault is not open)
 //         blocker-order-1 blocker-order-2 blocker-order-3   (a part-vault embedding task beside the whole-vault one, in each order)
 //         triage-pending triage-conflict triage-decided triage-empty      (contract `triage`, its four states)
+//         task-ready task-needs task-saved (task-packages)                   (contract `task`, its three states)
+//         compare-instructions compare-models compare-failed (compare-draft)  (contract `compare`, its three states; draft: B in the task)
+//         models-available models-missing models-lmoff                     (contract `models`: Settings · Models)
 //         shelf-usual shelf-fresh shelf-downloading shelf-confirm shelf-packages shelf-failed shelf-lmoff shelf-keyadded shelf-addkey shelf-keyfailed
-//         find-this find-all find-some find-none
+//         find-this find-all find-some find-none find-words find-words-none
+//         searchable-meaning searchable-text searchable-blocked searchable-setup searchable-localoff searchable-remote   (contract `searchable`)
+//         explore-meaning explore-words explore-names explore-none                                                    (contract `explore`)
 import { createRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ModelsScreen } from './models-screen';
+import { ModelsSettingsPage } from './models-settings-page';
 import { ShelfScreen } from './model-shelf';
 import { FindScreen, locate } from './find-screen';
 import { useModelWork } from './models-session';
@@ -22,7 +28,7 @@ import { VaultStatus, WORKLIST, type ProcessView } from './process-worklist';
 import type { VaultSession } from './vault-session';
 import type { BrowseController } from './mediawell-browse-controller';
 import type { Command } from './session-types';
-import { GENERIC_REASON, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type OfferedModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
+import { GENERIC_REASON, type TaskBridge, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type FindRequest, type OfferedModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
 import './session-styles.css';
 import './archive-desktop.css';
 import './mediawell-views.css';
@@ -34,7 +40,10 @@ const GB = 1e9;
 
 // ---- the fake world, rebuilt for each scene ----
 const calls: string[] = [];
-type World = { readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
+/** What `sample` was asked to try and what `edit` was asked to change, in order. */
+const sampled: unknown[][] = [], edits: { id: string; changes: Partial<TaskSpec> }[] = [];
+type SampleAnswer = Awaited<ReturnType<TaskBridge['sampleResults']>>;
+type World = { sample?: SampleAnswer; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
 const kinds = (a: number, v: number, i: number, p: number, d: number): Coverage['kinds'] => ({
   audio: { items: a, recorded: 0, fields: {}, waiting: 0 }, video: { items: v, recorded: 0, fields: {}, waiting: 0 }, image: { items: i, recorded: 0, fields: {}, waiting: 0 },
@@ -82,8 +91,9 @@ function world(name: string): World {
     w.offered.push({ source: 'openai', id: 'gpt-5-mini', name: 'GPT-5 mini', reads: ['text', 'document', 'pdf'], runs: 'leaves', provider: 'OpenAI', issue: null });
     w.tasks.push(task('Summarise papers', ['document', 'pdf'], { source: 'openai', id: 'gpt-5-mini' }, { review: true }));
   }
+  if (name.startsWith('searchable-') || name.startsWith('explore-')) return searchWorld(w, name);
   // Process and triage, the four states of the drawing. Counts are the walkthrough's reference numbers, synthetic here.
-  if (name.startsWith('process-') || name.startsWith('blocker-')) {
+  if (name.startsWith('process-') || name.startsWith('task-') || name.startsWith('blocker-') || name.startsWith('compare-')) {
     const embed = (items: number, embedded = 0) => ({ items, embedded, changed: 0, waiting: items - embedded, places: embedded, words: 0 });
     const mixed = name === 'process-mixed';
     w.cover = { kinds: mixed ? kinds(5, 0, 1480, 2181, 795) : kinds(0, 0, 65, 0, 5), unreadable_records: 0 };
@@ -91,6 +101,21 @@ function world(name: string): World {
       : { kinds: { image: embed(65), document: embed(5) }, total: embed(70), removed: 0, compatible: true };
     w.plan = { ...w.plan, items: w.emb.total.items, coverage: w.emb, model: { ...w.plan.model, name: 'EmbeddingGemma 2' },
       blocked: name === 'process-attention' || mixed ? 'Another job is using the worker. MultiWell will check again.' : null };
+    if (name === 'task-needs') w.models[2] = own('generation', 'Grounded answers', 3.1, 'absent');
+    if (name === 'task-packages') w.models[2] = own('generation', 'Grounded answers', 3.1, 'ready', { packages_ready: false, package_detail: 'local_generation (mlx_vlm, mlx)' });
+    // Sample comparison: one saved picture task and the sample run it was tried with. Pictures and texts are synthetic.
+    if (name.startsWith('compare-')) {
+      const models = name === 'compare-models', failed = name === 'compare-failed';
+      const second = models || failed ? { source: 'lmstudio', id: 'qwen-vl-7b' } : GEN;
+      w.tasks = [task('Describe pictures', ['image'], GEN, { instruction: 'Describe visible objects and mark uncertainty.' })];
+      if (name === 'compare-instructions') w.offered = [];
+      const candidates = [{ model: GEN, instruction: 'Describe visible objects and mark uncertainty.' }, { model: second, instruction: models ? 'Describe visible objects and mark uncertainty.' : 'Include legible writing; never infer names.' }];
+      const pictures = [['Canal-01.jpg', 'A footbridge crosses a canal. Writing is too small to read.', 'A footbridge beside trees. No writing can be read with confidence.'],
+        ['Street-02.jpg', 'A terraced street with two parked bicycles.', 'A terraced street. A shop sign reads “Bakery”.'], ['Letter-03.jpg', 'A handwritten letter on one page.', 'A letter dated 3 May; the signature is not legible.']];
+      const items = pictures.flatMap(([file, a, b], seq) => [{ seq, path: `${hex(10)}/${file}`, kind: 'image', candidate: 0, state: 'done', reason: null, result: { text: a } },
+        failed ? { seq, path: `${hex(10)}/${file}`, kind: 'image', candidate: 1, state: 'failed', reason: 'LM Studio could not load Qwen2.5-VL 7B.', result: null } : { seq, path: `${hex(10)}/${file}`, kind: 'image', candidate: 1, state: 'done', reason: null, result: { text: b } }]);
+      w.sample = { ...run('finished', failed ? 3 : 6, 0, { failed: failed ? 3 : 0, total: 6, mode: 'sample', taskId: 'describe-pictures' }), runId: 'sample-one', candidates, items };
+    }
     if (name === 'process-attention') w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('finished', 0, 0, { failed: 65, total: 65 }) })];
     if (name === 'process-review') {
       w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('stopped', 12, 53) })];
@@ -134,6 +159,9 @@ function world(name: string): World {
     w.changeAfterRead = name === 'triage-conflict';
     return w;
   }
+  if (name.startsWith('models-')) w.offered.push({ source: 'lmstudio', id: 'mistral-small', name: 'Mistral Small 3', reads: ['text', 'document', 'pdf'], runs: 'this-mac', provider: null, issue: null });
+  if (name === 'models-missing') { w.models[2] = own('generation', 'Grounded answers', 3.1, 'absent'); w.models[1] = own('embedding', 'Recording search', 1.5, 'ready', { packages_ready: false, package_detail: 'local_search (sentence-transformers)' }); w.offered[2].issue = 'LM Studio could not load Mistral Small 3.'; }
+  if (name === 'models-lmoff') { w.lm = 'not-running'; w.offered = []; }
   if (name === 'shelf-fresh') w.models = [own('transcription', 'Speech transcription', 2.5, 'absent'), own('embedding', 'Recording search', 1.5, 'absent'), own('generation', 'Grounded answers', 3.1, 'absent')];
   if (name === 'shelf-downloading') w.models[0] = own('transcription', 'Speech transcription', 2.5, 'downloading', { downloaded_bytes: 1 * GB });
   if (name === 'shelf-packages') w.models[2] = own('generation', 'Grounded answers', 3.1, 'ready', { packages_ready: false, package_detail: 'local_generation (mlx_vlm, mlx)' });
@@ -151,14 +179,18 @@ let removeFails = false;
 
 window.archiveDesktop = {
   version: 'synthetic-renderer',
+  openSettings: async (section?: string) => { calls.push(`settings:${section ?? ''}`); return true; },
   tasks: {
     list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async () => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(); }, searchReadiness: async () => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(); },
     pauseBlocking: async () => { calls.push('pauseBlocking'); if (W.pauseRefusal) throw new Error(`Error invoking remote method 'mediawell:task-pauseBlocking': BrowseRefused: ${W.pauseRefusal}`); return { paused: true, vaultName: 'Research archive', state: 'running' }; }, searchCoverage: async (vault: string) => structuredClone(FIND_COVER[vault] ?? W.emb),
     models: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm } }),
     create: async (_vault: string, spec: TaskSpec) => { calls.push(`create:${spec.name}`); const row = task(spec.name, (spec.scope as { kinds: string[] }).kinds, spec.model); W.tasks.push(row); return row; },
-    edit: async (_vault: string, id: string, changes: Partial<TaskSpec>) => { if(Object.keys(changes).some(key=>!['name','instruction','model','output','scope','review','schedule'].includes(key)))throw Error('Unexpected edit field');calls.push(`edit:${id}`); const row=W.tasks.find(t=>t.id===id)!;Object.assign(row,changes);return row; },
-    sample: async (_vault:string,id:string,candidates?:unknown[]) => {calls.push(`sample:${id}:${candidates?.length ?? 1}`);return {...run('finished',2,0),runId:'sample-one'};},
-    sampleResults: async () => ({...run('finished',2,0),runId:'sample-one',candidates:[{model:{source:'multiwell',id:'generation'},instruction:'First instructions'},{model:{source:'multiwell',id:'generation'},instruction:'Second instructions'}],items:[{path:'synthetic/picture.jpg',candidate:0,state:'done',reason:null,result:{text:'First candidate description'}},{path:'synthetic/picture.jpg',candidate:1,state:'done',reason:null,result:{text:'Second candidate description'}}]}),
+    edit: async (_vault: string, id: string, changes: Partial<TaskSpec>) => { if(Object.keys(changes).some(key=>!['name','instruction','model','output','scope','review','schedule'].includes(key)))throw Error('Unexpected edit field');calls.push(`edit:${id}`); edits.push({ id, changes: structuredClone(changes) }); const row=W.tasks.find(t=>t.id===id)!;Object.assign(row,changes);return row; },
+    sample: async (_vault:string,id:string,candidates?:unknown[]) => {calls.push(`sample:${id}:${candidates?.length ?? 1}`);sampled.push(structuredClone(candidates ?? []));
+      // The engine keeps the same sample items across tries: a new try answers with the candidates it was given.
+      if (W.sample && candidates) W.sample = { ...W.sample, candidates: structuredClone(candidates) as SampleAnswer['candidates'], items: W.sample.items.filter(item => item.candidate < candidates.length).map(item => ({ ...item, state: 'done', reason: null, result: item.result ?? { text: 'A new candidate description.' } })) };
+      return {...run('finished',2,0),runId:'sample-one'};},
+    sampleResults: async () => W.sample ? structuredClone(W.sample) : ({...run('finished',2,0),runId:'sample-one',candidates:[{model:{source:'multiwell',id:'generation'},instruction:'First instructions'},{model:{source:'multiwell',id:'generation'},instruction:'Second instructions'}],items:[{path:'synthetic/picture.jpg',candidate:0,state:'done',reason:null,result:{text:'First candidate description'}},{path:'synthetic/picture.jpg',candidate:1,state:'done',reason:null,result:{text:'Second candidate description'}}]}),
     reviewItems: async (_vault:string,id:string) => W.queue ? (() => { calls.push(`review:${id}`); const items = id === 'describe-pictures' ? structuredClone(W.queue!) : [];
       // Someone else changes the first record after it was read: the next decision on it is refused.
       if (W.changeAfterRead && W.queue!.length) { W.changeAfterRead = false; W.queue![0].revision += '-changed'; W.queue![0].notes = 'Check bridge location against the map. The 1930 photograph shows it too.'; }
@@ -179,7 +211,7 @@ window.archiveDesktop = {
     pause: async (_vault: string, id: string) => { calls.push(`pause:${id}`); return run('paused', 47, 81); }, stop: async (_vault: string, id: string) => { calls.push(`stop:${id}`); return run('stopped', 47, 81); },
     failures: async (_vault: string, id: string, offset = 0) => { calls.push(`failures:${id}:${offset}`); const failed = W.tasks.find(t => t.lastRun?.runId === id)?.lastRun?.failed ?? 0;
       return { failures: Array.from({ length: Math.max(0, Math.min(200, failed - offset)) }, (_, n) => ({ path: `${hex(10)}/Picture-${offset + n + 1}.jpg`, reason: GENERIC_REASON })) }; },
-    status: async () => run('running', 1, 1), makeSearchable: async () => { calls.push('makeSearchable'); return { state: 'queued' }; }, find: async () => FOUND,
+    status: async () => run('running', 1, 1), makeSearchable: async () => { calls.push('makeSearchable'); return { state: 'queued' }; }, find: async (vaults: string[], request: FindRequest) => { if (EXPLORE) { calls.push(`find:${request.method ?? 'meaning'}:${(request.kinds ?? []).join('+')}:${vaults.length}`); return EXPLORE(vaults, request); } if (request.method !== 'words') return FOUND; calls.push('find:words'); return WORDS; },
   },
   modelShelf: {
     list: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm }, services: structuredClone(W.services) }),
@@ -187,6 +219,8 @@ window.archiveDesktop = {
     removeKey: async (service: string) => { calls.push(`removeKey:${service}`); W.services.find(entry => entry.id === service)!.key = false; return { ok: true }; },
   },
 } as unknown as typeof window.archiveDesktop;
+
+window.mediawellModels = { action: async (action: string, id?: string) => { if (action !== 'list') calls.push(`${action}:${id}`); return { version: 's', models: structuredClone(W.models) } as never; } };
 
 window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
   const path = String(input).replace(/^\/api\//, '');
@@ -213,6 +247,7 @@ const shellOf = () => ({ bindings: { palette: '⌘⇧P', cheat: '⌘/' }, onPale
 
 const hit = (id: string, name: string, vault: number, over: Record<string, unknown> = {}): FindHit => ({ id, vault_id: hex(vault), path: `${hex(10)}/${name}`, name, kind: 'audio' as const, text: 'we talked about attention and memory in the lecture', place: { start: 1122, end: 1180 }, score: 0.02, similarity: 0.5, ...over } as FindHit);
 let FOUND: FindAnswer = { hits: [], vaults: [] };
+let WORDS: FindAnswer = { hits: [], vaults: [], method: 'words' };
 let FIND_COVER: Record<string, EmbedCover> = {};
 const cover = (audio: [number, number], image: [number, number] = [0, 0]): EmbedCover => ({ kinds: { audio: { items: audio[0], embedded: audio[1], changed: 0, waiting: audio[0] - audio[1], places: 0, words: 0 }, image: { items: image[0], embedded: image[1], changed: 0, waiting: image[0] - image[1], places: 0, words: 0 } },
   total: { items: 0, embedded: 0, changed: 0, waiting: 0, places: 0, words: 0 }, removed: 0, compatible: true });
@@ -224,6 +259,14 @@ function found(name: string): FindAnswer {
   return { hits: [hit('a#1', 'Interview 12.mp3', 1), hit('a#2', 'Interview 7.mp3', 1, { place: { start: 134 } })], vaults: [line(1, 806, { dropped: 1 })] };
 }
 
+function words(name: string): FindAnswer {
+  const cover = { vault_id: hex(1), searched: true, words: { records: 12, fields: { 'record:description': 10, note: 3, tag: 0 }, places: 340, passages: 0 } };
+  const hits = name === 'find-words-none' ? [] : [
+    hit('p#record:description', 'Canal-01.jpg', 1, { kind: 'image', place: {}, text: 'A footbridge crosses a canal.', match: { source: 'record:description', offsets: [[2, 12]] } }),
+    hit('i#at-750', 'Interview 12.mp3', 1, { place: { start: 750, end: 755 }, text: 'We walked over the Footbridge.', match: { source: 'place', offsets: [[19, 29]] } })];
+  return { hits, vaults: [cover], method: 'words', terms: ['footbridge'] };
+}
+
 // ---- drawing ----
 let offered: Command[] = [];
 const PICTURE = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 125"><rect width="240" height="125" fill="#dbe8dd"/><path d="M0 65L40 40 85 60 130 25 240 56V125H0" fill="#90afa3"/><path d="M38 92Q120 30 205 90" fill="none" stroke="#59645c" stroke-width="12"/></svg>')}`;
@@ -233,24 +276,37 @@ function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: ()
   const session = sessionOf();
   return <ModelsScreen session={session} shell={shellOf()} work={work} view={view} onView={next => { calls.push(`view:${next.at}`); setView(next); }} itemsLine={`${W.emb.total.items.toLocaleString('en-GB')} items`}
     status={<VaultStatus session={session} work={work} onWork={setView} />} onVaults={() => {}} onNew={() => {}} onSwitch={() => {}} onOpenProcess={id => { calls.push(`openProcess:${id}`); }} onFiles={() => { calls.push('files'); }} onShelf={props.onShelf} onProcessing={props.onProcessing}
-    onCommands={list => { offered = list; }} original={path => { const name = path.split('/').pop()!; return { name, previewUrl: PICTURE, open: () => { calls.push(`open:${name}`); } }; }} onExplore={() => { calls.push('explore'); }} />;
+    onCommands={list => { offered = list; }} original={path => { const name = path.split('/').pop()!; return { name, previewUrl: PICTURE, open: () => { calls.push(`open:${name}`); } }; }} onExplore={() => { calls.push('explore'); }} onExploreWords={() => { calls.push('explore:words'); }} />;
+}
+/** Explore as the third place of the vault: the same window location, place switch and vault status as the others. */
+function ExploreHarness(props: Omit<Parameters<typeof FindScreen>[0], 'session' | 'status' | 'itemsLine' | 'onVaults' | 'onNew' | 'onSwitch' | 'onFiles' | 'onModels'>) {
+  const work = useModelWork(here.vaultId);
+  const session = sessionOf();
+  return <FindScreen {...props} session={session} status={<VaultStatus session={session} work={work} onWork={() => {}} />} itemsLine={`${W.emb.total.items.toLocaleString('en-GB')} items`}
+    onVaults={() => { calls.push('vaults'); }} onNew={() => {}} onSwitch={() => {}} onFiles={() => { calls.push('files'); }} onModels={() => { calls.push('models'); }} />;
 }
 let root: ReturnType<typeof createRoot> | null = null;
 function draw(scene: string) {
   W = world(scene);
-  here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('triage-') || scene.startsWith('blocker-') ? 'My pics' : 'Housing histories');
+  here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('triage-') || scene.startsWith('task-') || scene.startsWith('blocker-') || scene.startsWith('compare-') || scene.startsWith('searchable-') || scene.startsWith('explore-') ? 'My pics' : 'Housing histories');
   offered = [];
   FOUND = found(scene);
-  FIND_COVER = !scene.startsWith('find-') ? {} : { [hex(1)]: cover([1240, 806], [100, 10]), [hex(2)]: cover([212, 212]), [hex(3)]: cover([8312, 0]) };
+  WORDS = words(scene);
+  EXPLORE = scene.startsWith('explore-') ? exploreFind(scene) : null;
+  FIND_COVER = scene.startsWith('explore-') ? { [hex(1)]: EXPLORE_COVER } : !scene.startsWith('find-') ? {} : { [hex(1)]: cover([1240, 806], [100, 10]), [hex(2)]: cover([212, 212]), [hex(3)]: cover([8312, 0]) };
   if (scene === 'find-all') FIND_COVER[hex(2)] = cover([300, 212]);
   root?.unmount();
   document.getElementById('root')!.innerHTML = '';
   root = createRoot(document.getElementById('root')!);
   const wrap = (child: React.ReactNode) => root!.render(<div className="mw-app mw-view-folder" style={{ height: '100vh' }}>{child}</div>);
   if (scene.startsWith('triage-')) wrap(<ModelsHarness start={{ at: 'triage', taskId: 'describe-pictures' }} onShelf={() => {}} onProcessing={() => {}} />);
-  else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
+  else if (scene.startsWith('models-')) wrap(<ModelsSettingsPage />);
+  else if (scene.startsWith('searchable-')) wrap(<ModelsHarness start={{ at: 'searchable' }} onShelf={() => {}} onProcessing={() => {}} />);
+  else if (scene.startsWith('explore-')) wrap(<ExploreHarness browse={exploreBrowse()} shell={shellOf()} initial={scene === 'explore-names' ? 'canal' : scene === 'explore-none' ? 'zeppelin' : 'bridge'}
+    initialMethod={scene === 'explore-words' ? 'words' : scene === 'explore-names' ? 'names' : 'meaning'} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}`); }} onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
+  else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-') || scene.startsWith('compare-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : scene.startsWith('compare-') ? { at: 'compare', taskId: 'describe-pictures', runId: 'sample-one' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
   else if (scene.startsWith('shelf-')) wrap(<ShelfScreen shell={shellOf()} focusId={null} onBack={() => { calls.push('back'); }} onProcessing={() => { calls.push('processing'); }} />);
-  else wrap(<FindScreen session={sessionOf()} browse={browseOf()} shell={shellOf()} initial={scene === 'find-this' ? 'interview' : 'attention and memory'} onBack={() => {}} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}:${h?.place.start ?? h?.place.page ?? ''}`); }}
+  else wrap(<ExploreHarness browse={browseOf()} shell={shellOf()} initial={scene === 'find-this' ? 'interview' : 'attention and memory'} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}:${h?.place.start ?? h?.place.page ?? ''}`); }}
     onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${id.slice(-1)}:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
 }
 
@@ -261,10 +317,12 @@ const click = async (label: string, nth = 0) => { const b = buttons(label)[nth];
 const until = async (test: () => boolean, ms = 3000) => { const end = Date.now() + ms; while (Date.now() < end) { if (test()) return true; await delay(40); } return test(); };
 const failures: string[] = [];
 const check = (ok: boolean, what: string) => { if (!ok) failures.push(what); };
+/** The media filter of Explore, as a person changes it. */
+const media = async (value: string) => { const el = document.querySelector<HTMLSelectElement>('select[aria-label="Media"]')!; Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(el, value); el.dispatchEvent(new Event('change', { bubbles: true })); await delay(80); };
 const setValue = (el: HTMLInputElement, value: string) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value); el.dispatchEvent(new Event('input', { bubbles: true })); };
 
 async function checks() {
-  const scene = async (name: string, ready: string) => { calls.length = 0; draw(name); check(await until(() => text().includes(ready)), `${name}: never showed "${ready}"`); if(name.startsWith('work-') || name.startsWith('process-')) check(await until(()=>!!document.querySelector('.pt-row button:not(:disabled)')),`${name}: task coverage did not load`); };
+  const scene = async (name: string, ready: string) => { calls.length = 0; sampled.length = 0; edits.length = 0; draw(name); check(await until(() => text().includes(ready)), `${name}: never showed "${ready}"`); if(name.startsWith('work-') || name.startsWith('process-')) check(await until(()=>!!document.querySelector('.pt-row button:not(:disabled)')),`${name}: task coverage did not load`); };
   const row = (id: string) => document.querySelector<HTMLElement>(`[data-outcome="${id}"]`);
   const rowText = (id: string) => (row(id)?.textContent ?? '').replace(/\s+/g, ' ');
   const act = async (id: string, label: string) => { const b = [...(row(id)?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(entry => entry.textContent === label); if (!b) throw new Error(`no ${label} on ${id}`); b.click(); await delay(100); };
@@ -275,41 +333,49 @@ async function checks() {
   check(!document.querySelector('.mx-ban'), 'no stacked running, waiting or review banners');
   check(!!document.querySelector('input[type=checkbox]:checked'), 'vault remains local only');
   await act('starter:describe', 'Try a sample');
-  check(text().includes('Configure and review task') || !!document.querySelector('[aria-label="Configure and review task"]'), 'starter opens task panel');
-  check(!calls.some(c=>c.startsWith('create:')||c.startsWith('run:')), 'opening configuration creates and runs nothing');
-  check(text().includes('610 items in scope'), 'configured picture task uses real coverage count');
-  await click('Save task');
-  check(calls.includes('create:Describe pictures') && !calls.some(c=>c.startsWith('run:')), 'Save persists task without running it');
-  check(await until(()=>text().includes('Accepted earlier description') && text().includes('Proposed new description')), 'accepted record and candidate appear side by side');
-  check(text().includes('Synthetic model') && text().includes('instruction-v2'), 'candidate retains model and instruction attribution');
-  await click('Accept into record');
-  check(calls.includes('decision:describe-pictures:accept'), 'review calls the scoped proposal decision');
-  const alternative=document.querySelectorAll<HTMLTextAreaElement>('.pt-panel>label textarea')[1];
+  check(!!document.querySelector('[aria-label="Sample comparison"]'), 'Try a sample opens the sample comparison');
+  check(!calls.some(c=>c.startsWith('create:')||c.startsWith('run:')||c.startsWith('sample:')), 'opening the comparison creates and runs nothing');
+  await click('Review full run');
+  check(!!document.querySelector('[aria-label="Define the work"]'), 'Review full run opens the starter task view');
+  check(!calls.some(c=>c.startsWith('create:')||c.startsWith('run:')||c.startsWith('sample:')), 'opening configuration creates and runs nothing');
+  check(text().includes('610 pictures in Housing histories'), 'configured picture task uses real coverage count');
+  const alternative=document.querySelector<HTMLTextAreaElement>('textarea[name=alternative]')!;
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!.call(alternative,'Compare another description');alternative.dispatchEvent(new Event('input',{bubbles:true}));await delay(60);
-  await click('Try sample');
+  await click('Save for later');
+  check(calls.includes('create:Describe pictures') && !calls.some(c=>c.startsWith('run:')||c.startsWith('sample:')), 'Save persists task without running it');
+  await click('Try on 5 pictures');
   check(await until(()=>text().includes('First candidate description') && text().includes('Second candidate description')), 'sample results are compared side by side');
   check(calls.includes('sample:describe-pictures:2'), 'comparison submits both explicit instruction candidates');
-  await click('Run on scope');
+  await click('Compare side by side');
+  check(calls.includes('view:compare') && await until(()=>!!document.querySelector('[aria-label="Sample comparison"]') && text().includes('First candidate description') && text().includes('Second candidate description')), 'the sample results open in the side-by-side comparison');
+  check(document.querySelector<HTMLTextAreaElement>('textarea[name=instruction-B]')?.value === 'Second instructions', 'the comparison columns take the candidates that were tried');
+  await click('Review full run');
+  await click('Run on reviewed pictures');
   check(calls.includes('run:describe-pictures'), 'explicit Run uses saved task scope');
   check(await until(()=>text().includes('Nothing was sent, and the task did not run.')), 'native run refusal is visible');
+  await click('Review proposals');
+  check(calls.includes('view:triage') && await until(()=>text().includes('Accepted earlier description') && text().includes('Proposed new description')), 'accepted record and candidate appear side by side in triage');
+  check(text().includes('Synthetic model') && text().includes('instruction-v2'), 'candidate retains model and instruction attribution');
+  await click('Accept this proposal');
+  check(await until(()=>calls.includes('decision:describe-pictures:accept')), 'review calls the scoped proposal decision');
   await scene('work-usual', 'Process and triage');
-  await act('starter:describe', 'Try a sample');
-  const instructions=document.querySelector<HTMLTextAreaElement>('.pt-panel>label textarea')!;
+  row('starter:describe')!.querySelector<HTMLButtonElement>('.pt-name')!.click(); await delay(100);
+  const instructions=document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')!;
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!.call(instructions,'Changed instructions');instructions.dispatchEvent(new Event('input',{bubbles:true}));await delay(60);
-  await click('Save task');check(calls.includes('edit:describe-pictures'), 'existing task edits use only editable spec fields');
+  await click('Save for later');check(calls.includes('edit:describe-pictures'), 'existing task edits use only editable spec fields');
   await scene('work-row-identity', 'Process and triage');
   let sameNameRows=[...document.querySelectorAll<HTMLElement>('.pt-row')].filter(row=>row.querySelector('.pt-name')?.textContent==='Describe pictures');
   check(sameNameRows.length===2,'same-name saved tasks both remain accessible');
   check(!!sameNameRows[0]?.textContent?.includes('Qwen2.5-VL 7B') && !!sameNameRows[0]?.textContent?.includes('260'),'saved starter row uses edited model and PDF scope count');
   check(!!sameNameRows[1]?.textContent?.includes('Gemma 3 12B') && !!sameNameRows[1]?.textContent?.includes('3 proposals awaiting review'),'second same-name task retains its own model and review queue');
   sameNameRows[0]?.querySelector<HTMLButtonElement>('.pt-name')?.click();await delay(100);
-  check(document.querySelector<HTMLTextAreaElement>('.pt-panel>label textarea')?.value==='Read PDF pages','starter opens its bound saved task');
+  check(document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')?.value==='Read PDF pages','starter opens its bound saved task');
   await click('Back to worklist');
   sameNameRows=[...document.querySelectorAll<HTMLElement>('.pt-row')].filter(row=>row.querySelector('.pt-name')?.textContent==='Describe pictures');
   sameNameRows[1]?.querySelector<HTMLButtonElement>('.pt-name')?.click();await delay(100);
-  check(document.querySelector<HTMLTextAreaElement>('.pt-panel>label textarea')?.value==='Describe pictures separately','duplicate-name row opens its distinct saved task');
-  await click('Accept into record');
-  check(calls.includes('decision:picture-description:accept') && !calls.includes('decision:pdf-description:accept'),'same-name task review preserves exact task authority');
+  check(document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')?.value==='Describe pictures separately','duplicate-name row opens its distinct saved task');
+  await click('Review proposals'); await until(()=>buttons('Accept this proposal').length>0); await click('Accept this proposal');
+  check(await until(()=>calls.includes('decision:picture-description:accept')) && !calls.includes('decision:pdf-description:accept'),'same-name task review preserves exact task authority');
   await scene('work-running', 'Process and triage');
   check(await until(()=>buttons('Pause').length>0 && buttons('Stop').length>0), 'running row has pause and stop');
   await click('Stop');check(calls.includes('stop:run1'), 'Stop calls captured run');
@@ -349,10 +415,60 @@ async function checks() {
   check(!document.querySelector('[data-attention]') && text().includes('Describe what is in the pictures.'), 'fresh: no attention notices, one suggested first task');
   check(rowText('searchable').includes('0 searchable · 70 to do') && rowText('searchable').includes('Check and run'), 'fresh: search row offers Check and run');
   await click('Try a picture task');
-  check(await until(() => !!document.querySelector('[aria-label="Configure and review task"]') && text().includes('65 items in scope')), 'fresh: the suggested task opens its task view with the real scope');
+  check(await until(() => !!document.querySelector('[aria-label="Sample comparison"]') && text().includes('65 pictures in My pics')), 'fresh: the suggested task opens its sample comparison with the real scope');
   check(!calls.some(c => c.startsWith('create:') || c.startsWith('run:') || c.startsWith('sample:')), 'fresh: opening the suggestion creates and runs nothing');
-  await click('Back to worklist'); await act('searchable', 'Check and run');
-  check(await until(() => text().includes('Run on this vault') && text().includes('0 of 70 searchable')) && !calls.includes('makeSearchable'), 'fresh: Check and run opens the search plan without running');
+  await click('Try on 5 pictures');
+  check(await until(() => calls.some(c => c.startsWith('sample:'))) && calls.filter(c => c.startsWith('create:') || c.startsWith('sample:')).join() === 'create:Describe pictures,sample:describe-pictures:1', 'fresh: trying an unsaved starter saves it first, then tries one candidate');
+  check(!calls.some(c => c.startsWith('run:') || c.startsWith('edit:')), 'fresh: trying a sample runs nothing on the vault');
+  await scene('process-fresh', 'Work on this archive');
+  await act('searchable', 'Check and run');
+  check(await until(() => text().includes('Run reviewed work') && text().includes('Current coverage: 0 of 70 items.')) && !calls.includes('makeSearchable'), 'fresh: Check and run opens the search plan without running');
+  // Define the work — say what you need (contract `task`: ready, needs, saved).
+  const on = (label: string) => buttons(label).some(b => !b.disabled);
+  const aside = () => (document.querySelector('[aria-label="What this needs"]')?.textContent ?? '').replace(/\s+/g, ' ');
+  const changes = (c: string) => /^(create|edit|run|sample|download|cancel|remove):/.test(c);
+  await scene('task-ready', 'Define the work');
+  check(await until(() => text().includes('65 pictures in My pics')), 'task ready: the scope names the eligible pictures of this vault');
+  check(text().includes('70 captured originals; only supported pictures are eligible for this task.'), 'task ready: eligibility is counted from coverage');
+  check(document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')?.value.startsWith('Describe this picture') === true && !!document.querySelector('input[name=name]'), 'task ready: name and instruction are editable, filled from the starter');
+  check(!!document.querySelector('.pt-task-main select') && document.querySelector<HTMLInputElement>('.pt-check input')?.checked === true, 'task ready: output kind and review setting are in the main column');
+  check(on('Try on 5 pictures') && on('Run on reviewed pictures') && on('Save for later') && on('Change scope'), 'task ready: Try on 5, Run on reviewed pictures, Save for later and Change scope');
+  check(aside().includes('Qwen2.5-VL 3B') && aside().includes('Available on this Mac') && aside().includes('Nothing leaves this Mac'), 'task ready: model, inputs and this Mac are secondary facts');
+  check(!document.querySelector('[data-requirement]') && !buttons('Review requirement').length && !/set ?up|download|prepar|GB\b/i.test(aside()), 'task ready: a ready model shows no setup step');
+  check(!calls.some(changes), 'task ready: opening the task changes and runs nothing');
+  await click('Change scope'); check(!!document.querySelector('.pt-task-scope select'), 'task ready: Change scope offers the scope');
+  await scene('task-needs', 'Define the work');
+  check(await until(() => aside().includes('Qwen2.5-VL 3B is not on this Mac yet.')), 'task needs: names the concrete requirement');
+  check(!on('Try on 5 pictures') && !on('Run on reviewed pictures') && on('Save for later'), 'task needs: sample and run wait for the requirement; saving does not');
+  check(!/\d[\d.,]*\s?(GB|MB|KB|bytes)\b|\b(minutes?|hours?|seconds?)\b/i.test(aside()) && aside().includes('Download size is not known here.'), 'task needs: no download size or time is invented');
+  await click('Review requirement');
+  check(calls.filter(c => c.startsWith('settings:')).join() === 'settings:models' && !calls.some(changes), 'task needs: Review requirement opens Settings models and changes nothing');
+  await scene('task-packages', 'Define the work');
+  check(await until(() => aside().includes('Qwen2.5-VL 3B is on this Mac, but the processing packages that run it are not ready: local_generation (mlx_vlm, mlx).')), 'task needs: model files and runnable processing are told apart');
+  await scene('task-saved', 'Define the work');
+  check(await until(() => on('Save for later')), 'task saved: Save is offered');
+  await click('Save for later');
+  check(await until(() => text().includes('Saved. Nothing has run.')), 'task saved: says it saved and nothing has run');
+  check(calls.includes('create:Describe pictures') && !calls.some(c => /^(run|sample):/.test(c)), 'task saved: Save makes no run or sample call');
+  check(on('Run on reviewed pictures') && on('Review proposals'), 'task saved: Run stays a separate choice; proposals go to triage');
+  await click('Back to worklist');
+  check(await until(() => rowText('starter:describe').includes('Not run yet')), 'task saved: the worklist says the task has not run');
+  // Settings · Models (contract `models`: available, missing, lmoff).
+  const groups = () => [...document.querySelectorAll('.mw-model-purpose')].map(group => group.getAttribute('data-purpose')).join();
+  const group = (id: string) => [...document.querySelectorAll(`[data-purpose=${id}] .mw-model-setting`)].map(row => (row.textContent ?? '').replace(/\s+/g, ' '));
+  await scene('models-available', 'Pictures, scanned pages and text');
+  check(await until(() => groups() === 'pictures,text,search,speech'), `settings models: grouped by purpose (${groups()})`);
+  check(group('pictures')[0]?.startsWith('Qwen2.5-VL 3B') && group('pictures').every(row => /Available/.test(row)) && group('pictures').some(row => row.includes('Qwen2.5-VL 7B') && row.includes('LM Studio')), 'available: built-in and LM Studio picture models are available');
+  check(group('search')[0]?.includes('EmbeddingGemma 2') && group('speech')[0]?.includes('Parakeet') && group('text')[0]?.includes('Mistral Small 3'), 'available: search, speech and text models in their own purpose');
+  check(buttons('Remove…').length === 3 && !buttons('Get · 3.1 GB').length && !/total|GB in/i.test(text()) && !text().includes('LM Studio not running'), 'available: nothing to get, no totals, no LM Studio note');
+  await scene('models-missing', 'Pictures, scanned pages and text');
+  check(await until(() => group('pictures').length === 3) && group('pictures')[2].startsWith('Qwen2.5-VL 3B') && group('pictures')[2].includes('Not on this Mac yet'), 'missing: available models first, the missing one says so');
+  check(buttons('Get · 3.1 GB').length === 1 && !/total|GB in/i.test(text()), 'missing: Get uses the engine\'s size, no totals');
+  check(group('search')[0]?.includes('Model files are on this Mac; the processing packages that run it are not ready: local_search (sentence-transformers)'), 'missing: model files and runnable processing are told apart');
+  check(group('text')[0]?.includes('LM Studio could not load Mistral Small 3.'), 'missing: an LM Studio model says the reason LM Studio gave');
+  await scene('models-lmoff', 'Pictures, scanned pages and text');
+  check(await until(() => text().includes('LM Studio not running: built-in models remain available.')), 'lmoff: says LM Studio is not running and built-in models remain');
+  check(groups() === 'pictures,search,speech' && [...group('pictures'), ...group('search'), ...group('speech')].every(row => row.includes('Available on this Mac')), 'lmoff: the built-in models are still available');
   // Blocked work names the job holding the worker, with safe next actions (contract `blocker`, ticket 06).
   const blockerState = () => document.querySelector('[data-blocker-state]')?.getAttribute('data-blocker-state');
   const anyEnabled = (label: string) => buttons(label).some(b => !b.disabled);
@@ -372,7 +488,7 @@ async function checks() {
   await click('Show job');
   check(calls.includes(`openProcess:${hex(4)}`), "blocker active: Show job opens the other vault's Process");
   await click('Back to this task');
-  check(calls.includes('view:searchable') && await until(() => buttons('Show which job').length === 1) && buttons('Run on this vault').every(b => b.disabled), 'searchable blocked: Run stays off and Show which job leads to the blocker');
+  check(calls.includes('view:searchable') && await until(() => buttons('Show which job').length === 1) && buttons('Run reviewed work').every(b => b.disabled), 'searchable blocked: Run stays off and Show which job leads to the blocker');
   await click('Show which job');
   check(calls.includes('view:blocker') && await until(() => blockerState() === 'active'), 'searchable blocked: Show which job opens the blocker view');
   await scene('blocker-closed', 'Current worker status');
@@ -381,7 +497,7 @@ async function checks() {
   await scene('blocker-none', 'Current worker status');
   check(await until(() => blockerState() === 'none') && text().includes('No active job found') && anyEnabled('Review and retry'), 'blocker none: no worker, Review and retry');
   check(!buttons('Pause job').length && !buttons('Queue this work').length && !buttons('Show job').length, 'blocker none: nothing to pause or queue behind');
-  await click('Review and retry'); check(calls.includes('view:searchable') && anyEnabled('Run on this vault'), 'blocker none: Review and retry returns to the task');
+  await click('Review and retry'); check(calls.includes('view:searchable') && anyEnabled('Run reviewed work'), 'blocker none: Review and retry returns to the task');
   await scene('blocker-unknown', 'Current worker status');
   check(await until(() => blockerState() === 'unknown') && text().includes('Cannot confirm the worker') && text().includes('Last update unavailable.'), 'blocker unknown: says the worker cannot be confirmed');
   check(!buttons('Pause job').length && !buttons('Queue this work').length && !buttons('Show job').length && !buttons('Review and retry').length && anyEnabled('Refresh status'), 'blocker unknown: Refresh only; nothing can start');
@@ -397,6 +513,55 @@ async function checks() {
     check(await until(() => blockerState() === expected), `${order}: the state follows the whole-vault task (${expected}, saw ${blockerState()})`);
     check(expected === 'active' ? anyEnabled('Queue this work') && text().includes('Make searchable is waiting') : !buttons('Queue this work').length && text().includes('Make searchable is queued'), `${order}: Queue is offered only when Make searchable itself is not queued`);
   }
+  // Sample comparison — choose before running (contract `compare`: instructions, models, failed).
+  const column = (letter: string) => document.querySelector<HTMLElement>(`.pc-col[data-column="${letter}"]`);
+  const colText = (letter: string) => (column(letter)?.textContent ?? '').replace(/\s+/g, ' ');
+  const chooser = (letter: string) => buttons(`Choose ${letter}`)[0];
+  const sampleRef = () => document.querySelector('[data-sample-ref]')?.textContent ?? '';
+  const pickSample = async (file: string) => { const select = document.querySelector<HTMLSelectElement>('select[data-sample]')!; const option = [...select.options].find(o => o.textContent === file)!;
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(select, option.value); select.dispatchEvent(new Event('change', { bubbles: true })); await delay(60); };
+  const typeIn = async (name: string, value: string) => { const box = document.querySelector<HTMLTextAreaElement>(`textarea[name="${name}"]`)!; Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(box, value); box.dispatchEvent(new Event('input', { bubbles: true })); await delay(60); };
+  const noWrites = () => !calls.some(c => /^(create|edit|run|decision):/.test(c));
+  await scene('compare-instructions', 'Sample comparison — choose before running');
+  check(await until(() => colText('A').includes('A footbridge crosses a canal.') && colText('B').includes('A footbridge beside trees.')), 'compare instructions: both candidates show their output for the same original');
+  check(sampleRef() === 'Canal-01.jpg · original picture' && !!document.querySelector('.pc-source img'), 'compare instructions: the source preview and reference name the original');
+  check(colText('A').includes('Qwen2.5-VL 3B · this Mac') && colText('B').includes('Qwen2.5-VL 3B · this Mac') && document.querySelector<HTMLTextAreaElement>('textarea[name=instruction-B]')?.value === 'Include legible writing; never infer names.', 'compare instructions: the same model with its own instruction in each column');
+  check(!!column('B')?.querySelector('[data-no-second]') && colText('B').includes('No second local model is available'), 'compare instructions: with no LM Studio model the second column says so');
+  check(buttons('Use chosen candidate')[0]?.disabled === true && text().includes('No candidate chosen. Samples stay outside the record.'), 'compare instructions: nothing is chosen until the person chooses');
+  await pickSample('Street-02.jpg');
+  check(sampleRef() === 'Street-02.jpg · original picture' && colText('A').includes('two parked bicycles') && colText('B').includes('Bakery') && !colText('A').includes('canal') && !colText('B').includes('beside trees'), 'compare instructions: changing the sample updates both columns and the source reference');
+  await click('Open full original');
+  check(calls.includes('open:Street-02.jpg'), 'compare instructions: Open full original opens the selected original');
+  await click('Choose B');
+  check(chooser('B')?.getAttribute('aria-pressed') === 'true' && column('B')!.classList.contains('on') && buttons('Use chosen candidate')[0]?.disabled === false && text().includes('Selected candidate B.'), 'compare instructions: choosing B enables Use chosen candidate');
+  await click('Use chosen candidate');
+  check(calls.includes('view:task') && await until(() => !!document.querySelector('[aria-label="Define the work"]')), 'compare instructions: Use chosen candidate opens the task draft');
+  check(document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')?.value === 'Include legible writing; never infer names.' && /Candidate B .*not saved/.test(document.querySelector('[data-draft]')?.textContent ?? ''), 'compare instructions: the draft holds B, marked not saved');
+  check(noWrites() && !edits.length, 'compare instructions: Use chosen makes no edit call');
+  await click('Save for later');
+  check(await until(() => edits.length === 1) && edits[0].id === 'describe-pictures' && edits[0].changes.instruction === 'Include legible writing; never infer names.' && JSON.stringify(edits[0].changes.model) === JSON.stringify(GEN), 'compare instructions: Save makes one edit with the chosen instruction and model');
+  check(await until(() => text().includes('Saved. Nothing has run.')) && calls.filter(c => c.startsWith('edit:')).length === 1 && !calls.some(c => c.startsWith('run:') || c.startsWith('sample:')), 'compare instructions: saving runs nothing');
+  await scene('compare-models', 'Sample comparison — choose before running');
+  check(await until(() => colText('B').includes('A footbridge beside trees.')), 'compare models: both candidates show');
+  check(colText('A').includes('Qwen2.5-VL 3B · this Mac') && colText('B').includes('Qwen2.5-VL 7B · this Mac') && document.querySelector<HTMLSelectElement>('select[name=model-B]')?.value === 'lmstudio:qwen-vl-7b' && !column('B')?.querySelector('[data-no-second]'), 'compare models: the second column has its own LM Studio model');
+  await typeIn('instruction-B', 'Include legible writing.');
+  check(colText('B').includes('Changed since this sample was tried.') && chooser('B')?.disabled === true, 'compare models: a changed candidate cannot be chosen until it is tried');
+  await click('Try again on the same sample');
+  check(await until(() => sampled.length === 1) && JSON.stringify(sampled[0]) === JSON.stringify([{ model: GEN, instruction: 'Describe visible objects and mark uncertainty.' }, { model: { source: 'lmstudio', id: 'qwen-vl-7b' }, instruction: 'Include legible writing.' }]), 'compare models: trying sends both candidates, each with its own model and instruction');
+  check(await until(() => chooser('B')?.disabled === false) && noWrites(), 'compare models: the tried candidate can be chosen; nothing was written');
+  await click('Choose B'); await click('Use chosen candidate');
+  check(await until(() => !!document.querySelector('[aria-label="Define the work"]')) && document.querySelector<HTMLSelectElement>('.pt-task-needs select')?.value === 'lmstudio:qwen-vl-7b' && document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')?.value === 'Include legible writing.', 'compare models: the draft takes the chosen model and instruction');
+  check(!edits.length, 'compare models: Use chosen makes no edit call');
+  await click('Save for later');
+  check(await until(() => edits.length === 1) && JSON.stringify(edits[0].changes.model) === JSON.stringify({ source: 'lmstudio', id: 'qwen-vl-7b' }) && edits[0].changes.instruction === 'Include legible writing.', 'compare models: Save makes one edit with the chosen model');
+  await scene('compare-failed', 'Sample comparison — choose before running');
+  check(await until(() => colText('A').includes('A footbridge crosses a canal.') && colText('B').includes('Candidate failed on this original: LM Studio could not load Qwen2.5-VL 7B.')), 'compare failed: the successful output stays visible beside the failure and its reason');
+  check(chooser('B')?.disabled === true && chooser('A')?.disabled === false && colText('B').includes('Failed on 3 of 3 sample pictures; it cannot be chosen.'), 'compare failed: the failed candidate cannot be chosen');
+  chooser('B')?.click(); await delay(60);
+  check(buttons('Use chosen candidate')[0]?.disabled === true && text().includes('No candidate chosen.'), 'compare failed: pressing the failed candidate chooses nothing');
+  await pickSample('Letter-03.jpg');
+  check(sampleRef() === 'Letter-03.jpg · original picture' && colText('A').includes('A handwritten letter') && colText('B').includes('Candidate failed'), 'compare failed: changing the sample updates both columns');
+  check(noWrites(), 'compare failed: nothing was written');
   // Triage — keep, edit or reject (contract `triage`).
   const entry = (file: string) => [...document.querySelectorAll<HTMLLIElement>('.tq-list li')].find(li => li.textContent?.includes(file));
   const tick = async (file: string) => { entry(file)!.querySelector<HTMLInputElement>('input[type=checkbox]')!.click(); await delay(60); };
@@ -505,24 +670,26 @@ async function checks() {
   // Find
   await scene('find-this', 'Searched');
   check(/Searched 816 items of 1,340 in Housing histories\./.test(text()) && /Housing histories: 524 items are not searchable yet\./.test(text()), 'find this: says what was searched and what was not');
-  await click('Pictures');
+  await media('picture');
   check(await until(() => /Searched 10 pictures of 100 in Housing histories\./.test(text())), 'find this: under Pictures, counts only the pictures searched');
   check(/90 pictures are not searchable yet/.test(text()) && !/816|1,340|524/.test(text()), 'find this: under Pictures, nothing of other kinds is counted');
-  await click('All');
+  await media('all');
   check(!document.querySelector('[data-part=vaulttag]'), 'find this: no vault names on results');
   check(/left out because the file changed or moved/.test(text()), 'find this: says results were dropped');
   check(/at 18:42/.test(text()) && /at 02:14/.test(text()), 'find this: results name their moment');
-  document.querySelectorAll<HTMLButtonElement>('.mx-hit .open')[0].click(); await delay(40);
+  document.querySelectorAll<HTMLButtonElement>('.mx-hit [data-anchor]')[0].click(); await delay(40);
   check(calls.includes('openHere:Interview 12.mp3:1122'), 'find this: opens at the exact moment');
   await click('Add to selection'); check(calls.some(c => c.startsWith('select:')), 'find this: adds to a selection');
-  check(/2 files in Housing histories have “interview” in the name/.test(text()), 'find this: files with the words in their name are listed without any index');
+  check(!/in the name/.test(text()), 'find this: by meaning does not mix in file names');
+  await click('File names');
+  check(await until(() => /2 files in Housing histories have “interview” in the name/.test(text())), 'find this: files with the words in their name are listed without any index');
   await scene('find-all', 'Searched');
   await click('All vaults');
   check(/Searched 1,028 items in 2 vaults\./.test(text()), 'find all: counts add up across searched vaults');
   check(/AI talks 2026: 88 items are not searchable yet\./.test(text()) && /Housing histories: 524 items are not searchable yet\./.test(text()), 'find all: each vault says what was not searched');
   check(document.querySelectorAll('[data-part=vaulttag]').length >= 2 && /AI talks 2026/.test(text()), 'find all: results name their vault');
   check(/Family photos is not searched: This vault is not open/.test(text()), 'find all: names the vault that was not searched and why');
-  document.querySelectorAll<HTMLButtonElement>('.mx-hit .open')[1].click(); await delay(40);
+  document.querySelectorAll<HTMLButtonElement>('.mx-hit [data-anchor]')[1].click(); await delay(40);
   check(calls.some(c => c.startsWith('openElsewhere:2')), 'find all: a result of another vault opens that vault');
   const elsewhere = locate(browseOf(), others[0] as never, `${hex(20)}/Notes.pdf`);
   check(elsewhere?.name === 'Notes.pdf', 'a result of another open vault resolves by folder id');
@@ -531,7 +698,174 @@ async function checks() {
   check(/Family photos is not searched/.test(text()) && buttons('Make Family photos searchable…').length === 0, 'find some: no Make-searchable offer for a vault that is not this one');
   await scene('find-none', 'Nothing found');
   check(/does not show it is not there/.test(text()), 'find none: does not claim absence');
+  for (const name of ['find-words', 'find-words-none']) {
+    await scene(name, 'Searched');
+    await click('Exact words');
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="Find"]')!;
+    setValue(input, 'footbridge'); await delay(20);
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); await delay(120);
+    check(calls.includes('find:words'), `${name}: Exact words asks the engine for words`);
+    check(await until(() => /Exact words searched in descriptions and notes of 12 records and 340 passages of text and transcripts, in Housing histories\./.test(text())), `${name}: the summary names the fields and counts searched`);
+  }
+  check(/No exact match in descriptions and notes of 12 records and 340 passages/.test(text()) && /does not show the words are not there/.test(text()) && !/Nothing found/.test(text()), 'find words none: does not claim absence');
+  await scene('find-words', 'Searched');
+  await click('Exact words');
+  const input = document.querySelector<HTMLInputElement>('input[aria-label="Find"]')!;
+  setValue(input, 'footbridge'); input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  check(await until(() => document.querySelectorAll('.mx-hit mark').length === 2), 'find words: results arrive with their marks');
+  check([...document.querySelectorAll('.mx-hit mark')].map(mark => mark.textContent).join('|') === 'footbridge|Footbridge', 'find words: the engine\'s offsets mark the words');
+  check(/Canal-01\.jpg in description/.test(text()) && /Interview 12\.mp3 at 12:30/.test(text()), 'find words: each result names its field or moment');
+  await searchChecks(scene);
   document.getElementById('result')!.textContent = failures.length ? `FAIL\n${failures.join('\n')}` : 'PASS';
+}
+
+// ---- Make searchable and Explore (ticket 12: contracts `searchable` and `explore`) ----
+// My pics: 70 items, 65 pictures without a description, nothing searchable by meaning yet (the walkthrough's synthetic counts).
+function searchWorld(w: World, name: string): World {
+  w.cover = { kinds: kinds(0, 0, 65, 0, 5), unreadable_records: 0 };
+  const embed = (items: number, embedded = 0, words = 0) => ({ items, embedded, changed: 0, waiting: items - embedded, places: embedded, words });
+  w.emb = { kinds: { image: embed(65), document: embed(5) }, total: embed(70), removed: 0, compatible: true };
+  w.plan = { ...w.plan, items: 70, toDo: { image: 65, document: 5 }, coverage: w.emb, blocked: null, blocker: null, queueable: false, model: { ...w.plan.model, name: 'EmbeddingGemma 2' } };
+  if (name === 'searchable-text') {
+    w.cover.kinds.image!.fields = { description: 5 }; w.cover.kinds.document!.fields = { description: 2, transcript: 1 };
+    w.emb = { kinds: { image: embed(65), document: embed(5, 3, 3) }, total: embed(70, 3, 3), removed: 0, compatible: true }; w.plan.coverage = w.emb;
+  }
+  if (name === 'searchable-blocked') {
+    const at = new Date(); at.setHours(10, 42, 0, 0);
+    w.plan.blocker = { operation: 'task', vaultId: hex(4), vaultName: 'Research archive', taskName: 'Read scanned text', updatedAt: at.toISOString(), state: 'processing', phase: 'task', completed: 18, queued: 120 };
+    w.plan.blocked = 'Read scanned text in another vault is running (18 of 120 items). Availability is checked automatically.'; w.plan.queueable = true;
+  }
+  if (name === 'searchable-setup') {
+    w.models[1] = own('embedding', 'EmbeddingGemma 2', 1.5, 'absent');
+    w.plan.model = { ...w.plan.model, status: 'absent' }; w.plan.blocked = 'Download EmbeddingGemma 2 first.';
+    w.tasks = [task('Make searchable', ['image'], { source: 'multiwell', id: 'embedding' }, { id: 'make-searchable', scope: { type: 'vault' }, review: false, output: { kind: 'embedding', field: 'embedding' } })];
+  }
+  if (name === 'searchable-localoff') w.localOnly = false;
+  if (name === 'searchable-remote') { w.localOnly = false; w.plan = { ...w.plan, runs: 'another-computer' as never, leaves: true as never }; }
+  return w;
+}
+// Explore over My pics: four results the drawing names, one of each anchor; what each kind has made searchable.
+const EXPLORE_COVER: EmbedCover = { kinds: {
+  image: { items: 40, embedded: 8, changed: 0, waiting: 32, places: 8, words: 0 }, pdf: { items: 12, embedded: 1, changed: 0, waiting: 11, places: 4, words: 1 },
+  document: { items: 8, embedded: 1, changed: 0, waiting: 7, places: 2, words: 1 }, audio: { items: 10, embedded: 2, changed: 0, waiting: 8, places: 6, words: 2 } },
+  total: { items: 70, embedded: 12, changed: 0, waiting: 58, places: 20, words: 4 }, removed: 0, compatible: true };
+const EXPLORE_HITS: FindHit[] = [
+  hit('c#1', 'Canal-01.jpg', 1, { kind: 'image', place: {}, text: 'A footbridge crosses a canal.', match: { source: 'record:description', offsets: [[6, 12]] } }),
+  hit('n#4', 'Notes.pdf', 1, { kind: 'pdf', place: { page: 4 }, text: 'The bridge was rebuilt beside the old crossing.', match: { source: 'place', offsets: [[4, 10]] } }),
+  hit('w#2', 'Workshop.pptx', 1, { kind: 'document', place: { slide: 2 }, text: 'Bridges and crossings' }),
+  hit('i#760', 'Interview-01.wav', 1, { kind: 'audio', place: { start: 760, end: 770 }, text: 'We walked over the bridge.', match: { source: 'place', offsets: [[19, 25]] } })];
+let EXPLORE: ((vaults: string[], request: FindRequest) => FindAnswer) | null = null;
+function exploreFind(name: string) {
+  return (vaults: string[], request: FindRequest): FindAnswer => {
+    const wanted = (kind: string) => !request.kinds || request.kinds.includes(kind as never);
+    const words = request.method === 'words';
+    const none = name === 'explore-none' || request.query === 'zeppelin';
+    // Exact words find the literal word only: "Bridges" on the slide is not "bridge".
+    const hits = none ? [] : EXPLORE_HITS.filter(entry => wanted(entry.kind) && (!words || entry.match)).map(entry => words ? entry : { ...entry, match: undefined });   // meaning hits carry no match
+    const kindsHeld = Object.fromEntries(Object.entries(EXPLORE_COVER.kinds).filter(([kind]) => wanted(kind)).map(([kind, line]) => [kind, { items: line!.embedded, places: line!.places }]));
+    const pictures = wanted('image'), papers = wanted('pdf') || wanted('document'), spoken = wanted('audio');
+    const cover = { records: (pictures ? 8 : 0) + (papers ? 1 : 0), fields: { 'record:description': (pictures ? 8 : 0) + (papers ? 1 : 0), note: pictures ? 2 : 0 }, places: (papers ? 6 : 0) + (spoken ? 6 : 0), passages: 0 };
+    return { hits, method: words ? 'words' : 'meaning', vaults: vaults.map(id => id === hex(1) ? { vault_id: id, searched: true, ...(words ? { words: cover } : { kinds: kindsHeld }) }
+      : { vault_id: id, searched: false, message: 'This vault is not open, or its record folder is not connected.' }) };
+  };
+}
+const exploreBrowse = (): BrowseController => ({ state: { collections: { [hex(11)]: { items: [item('Canal-01.jpg', 'image'), item('Canal-02.jpg', 'image'), item('Street-02.jpg', 'image'), item('Notes.pdf', 'pdf'), item('Workshop.pptx', 'document'), item('Interview-01.wav', 'audio')] } }, selectedIds: [] as string[] },
+  group: { key: 'g', focus: null }, toggle: (id: string) => { calls.push(`select:${id}`); } }) as unknown as BrowseController;
+
+async function searchChecks(scene: (name: string, ready: string) => Promise<void>) {
+  const review = (part: string) => (document.querySelector(`[data-review="${part}"]`)?.textContent ?? '').trim();
+  const coverage = () => (document.querySelector('.mx-ex-side [data-part=coverage]')?.textContent ?? '').replace(/\s+/g, ' ');
+  const rows = () => [...document.querySelectorAll('.mx-ex-main .mx-hit')];
+  const anchors = () => [...document.querySelectorAll<HTMLButtonElement>('.mx-hit [data-anchor]')].map(b => b.textContent);
+  const countLine = () => document.querySelector('[data-part=count]')?.textContent ?? '';
+  const enabled = (label: string) => buttons(label).some(b => !b.disabled);
+  const status = () => (document.querySelector('.aw-status-l')?.textContent ?? '').replace(/\s+/g, ' ').trim();
+
+  // Make searchable — by meaning (contract `searchable:meaning`).
+  await scene('searchable-meaning', 'Run review');
+  check(await until(() => text().includes('Current coverage: 0 of 70 items.')), 'searchable meaning: the meaning card says its coverage from the engine');
+  check(/Uses extracted documents, accepted picture descriptions and recording transcripts/.test(text()) && /Literal text inside readable records and transcripts/.test(text()), 'searchable: both cards say what they read');
+  check(review('scope') === 'My pics · 70 items to check; 65 pictures need usable descriptions', `searchable meaning: scope names the missing descriptions (${review('scope')})`);
+  check(review('model') === 'EmbeddingGemma 2 · on this Mac' && /^Not measured on this Mac yet/.test(review('time')) && review('leaves') === 'No', 'searchable meaning: model on this Mac, time not promised, nothing leaves');
+  check(await until(() => enabled('Run reviewed work')) && !buttons('Show which job').length && !buttons('Review requirement').length, 'searchable meaning: Run is offered and no gate shows');
+  await click('Run reviewed work');
+  check(calls.includes('makeSearchable'), 'searchable meaning: Run reviewed work starts Make searchable');
+  // Exact words (contract `searchable:text`).
+  await scene('searchable-text', 'Run review');
+  await click('Exact words');
+  check(await until(() => text().includes('Record text: descriptions in 7 records and transcripts in 1 record. Notes and tags: not counted until you search.')), 'searchable text: record fields are counted from the record');
+  check(text().includes('Text inside items: 3 of 70 items have words in the search index.'), 'searchable text: words inside items come from the engine\'s words count');
+  check(review('model') === 'None: exact words need no model' && review('leaves') === 'No' && !buttons('Run reviewed work').length, 'searchable text: no model, nothing to run, nothing leaves');
+  check(review('scope') === 'My pics · 70 items to check; 60 pictures need usable descriptions', 'searchable text: the scope counts the pictures still without descriptions');
+  await click('Explore exact words');
+  check(calls.includes('explore:words'), 'searchable text: Explore exact words opens Explore on exact words');
+  // Blocked: a job claims the worker (contract `searchable:blocked`).
+  await scene('searchable-blocked', 'Run review');
+  check(await until(() => buttons('Show which job').length === 1) && /A job claims the worker/.test(text()) && buttons('Run reviewed work').every(b => b.disabled), 'searchable blocked: Run stays off; the gate names a job');
+  await click('Show which job');
+  check(calls.includes('view:blocker'), 'searchable blocked: Show which job opens the blocker view');
+  // Setup: the search model is missing (contract `searchable:setup`).
+  await scene('searchable-setup', 'Run review');
+  check(await until(() => buttons('Review requirement').length === 1) && /Required processing is unavailable\. Download EmbeddingGemma 2 first\./.test(text()), 'searchable setup: the requirement is named in the engine\'s words');
+  check(!buttons('Show which job').length && buttons('Run reviewed work').every(b => b.disabled) && review('model') === 'EmbeddingGemma 2 · not on this Mac yet', 'searchable setup: no job is claimed and nothing can run');
+  await click('Review requirement');
+  check(calls.includes('view:task') && await until(() => !!document.querySelector('[aria-label="Define the work"]')), 'searchable setup: Review requirement opens the task view of Make searchable');
+  // Content leaves this Mac: No only when it is true.
+  await scene('searchable-localoff', 'Run review');
+  check(await until(() => review('leaves') === 'No'), 'searchable: with Local only off, a model on this Mac still sends nothing');
+  await scene('searchable-remote', 'Run review');
+  check(await until(() => review('model').includes('another-computer')) && review('leaves') !== 'No' && /Not confirmed/.test(review('leaves')), 'searchable: when the work may leave this Mac, No is not claimed');
+
+  // Explore — by meaning (contract `explore:semantic`).
+  await scene('explore-meaning', 'Searched');
+  check(document.querySelector('[data-part=method] button[aria-pressed=true]')?.textContent === 'By meaning' && buttons('Exact words').length === 1 && buttons('File names').length === 1, 'explore meaning: the three methods, By meaning chosen');
+  check(coverage().includes('By meaning · My pics · all media') && coverage().includes('Searched 12 items of 70 in My pics.') && coverage().includes('My pics: 58 items are not searchable yet.'), `explore meaning: coverage names method, vault, media and counts (${coverage()})`);
+  check(rows().length === 4 && countLine() === '4 results.', 'explore meaning: four rows and their count');
+  check(anchors().join('|') === 'Open picture|Open page 4|Open slide 2|Open at 12:40', `explore meaning: each result has its explicit anchor (${anchors().join('|')})`);
+  await media('picture');
+  check(await until(() => rows().length === 1) && countLine() === '1 result.' && calls.includes(`find:meaning:image:1`), 'explore meaning: Pictures changes the rows and the count');
+  check(coverage().includes('By meaning · My pics · pictures') && coverage().includes('Searched 8 pictures of 40 in My pics.') && rows().length > 0, 'explore meaning: coverage stays beside the results, counted for pictures');
+  await click('Open picture');
+  check(calls.includes('openHere:Canal-01.jpg'), 'explore meaning: Open picture opens the picture');
+  await media('document');
+  check(await until(() => rows().length === 2) && anchors().join('|') === 'Open page 4|Open slide 2' && coverage().includes('Searched 2 documents of 20 in My pics.'), 'explore meaning: Documents and slides shows pages and slides');
+  await click('Open slide 2');
+  check(calls.includes('openHere:Workshop.pptx'), 'explore meaning: Open slide 2 opens the presentation');
+  await media('recording');
+  check(await until(() => anchors().join('|') === 'Open at 12:40') && countLine() === '1 result.', 'explore meaning: Recordings shows the moment');
+  await click('Process missing coverage');
+  check(calls.includes('makeSearchable?'), 'explore meaning: Process missing coverage opens Make searchable');
+  check([...document.querySelectorAll('[data-part=views] button')].map(b => `${b.textContent}:${b.getAttribute('aria-pressed')}`).join() === 'Files:false,Process and triage:false,Explore:true', 'explore: the toolbar is the vault\'s three places, Explore pressed');
+  check(await until(() => status() === 'My pics · 12 of 70 searchable by meaning · Records: My pics record'), `explore: the bottom status is the vault status (${status()})`);
+  check(!!document.querySelector('.mx-ex-side input[aria-label="Find"]') && !document.querySelector('.aw-find'), 'explore: the search box is in the content, beside method and scope');
+  await click('Process and triage'); check(calls.includes('models'), 'explore: Process and triage is one click away');
+  // Exact words (contract `explore:text`).
+  await scene('explore-words', 'Exact words searched');
+  check(calls.includes('find:words::1') && document.querySelector('[data-part=method] button[aria-pressed=true]')?.textContent === 'Exact words', 'explore words: opens on Exact words and asks the engine for words');
+  check(coverage().includes('Exact words · My pics · all media') && coverage().includes('Exact words searched in descriptions and notes of 9 records and 12 passages of text and transcripts, in My pics.'), `explore words: coverage names fields and counts (${coverage()})`);
+  check(rows().length === 3 && countLine() === '3 results.' && anchors().join('|') === 'Open picture|Open page 4|Open at 12:40', 'explore words: literal matches with their anchors');
+  await media('picture');
+  check(await until(() => rows().length === 1) && coverage().includes('Exact words searched in descriptions and notes of 8 records, in My pics.') && countLine() === '1 result.', 'explore words: Pictures changes rows, count and coverage');
+  // File names (contract `explore:names`).
+  await scene('explore-names', 'File names of');
+  check(coverage().includes('File names · My pics · all media') && coverage().includes('File names of 6 items in My pics checked. No text inside records was searched.'), `explore names: coverage says only names were checked (${coverage()})`);
+  check(rows().length === 2 && anchors().join('|') === 'Open picture|Open picture' && /2 files in My pics have “canal” in the name/.test(text()), 'explore names: matching names with their anchors');
+  check(buttons('All vaults').every(b => b.disabled) && !calls.some(c => c.startsWith('find:')), 'explore names: this vault only, with no engine search');
+  await media('recording');
+  check(await until(() => !!document.querySelector('[data-part=none]')) && rows().length === 0 && coverage().includes('File names of 1 recording in My pics checked.'), 'explore names: Recordings leaves no rows and keeps coverage');
+  await click('Broaden and search again');
+  check(await until(() => rows().length === 2) && document.querySelector<HTMLSelectElement>('select[aria-label="Media"]')!.value === 'all', 'explore names: Broaden returns to all media');
+  // No results (contract `explore:none`).
+  await scene('explore-none', 'No result within this scope');
+  check(/Check coverage before concluding absence/.test(text()) && /Nothing found in the 12 items searched\. That does not show it is not there\./.test(text()), 'explore none: says so without claiming absence');
+  check(coverage().includes('By meaning · My pics · all media') && coverage().includes('Searched 12 items of 70 in My pics.'), 'explore none: scope and coverage stay');
+  check(enabled('Broaden and search again') && enabled('Process missing coverage'), 'explore none: offers Broaden and Process missing coverage');
+  await click('Broaden and search again');
+  check(await until(() => calls.includes('find:meaning::3')) && /all 3 vaults/.test(coverage()) && /is not searched: This vault is not open/.test(coverage()), 'explore none: Broaden searches every vault and says which were not searched');
+  await click('Exact words');
+  check(await until(() => /No exact match in descriptions and notes of 9 records/.test(text())) && !!document.querySelector('[data-part=none]') && coverage().includes('Exact words · all 3 vaults · all media'), 'explore none: Exact words keeps the scope and says what it searched');
+  await click('Process missing coverage');
+  check(calls.includes('makeSearchable?'), 'explore none: Process missing coverage opens Make searchable');
 }
 
 const scene = location.hash.slice(1);
@@ -542,4 +876,8 @@ else {
   const box = () => document.querySelector<HTMLInputElement>('.tq-list input[type=checkbox]');
   if (scene === 'triage-conflict' || scene === 'triage-decided') void until(() => !!box()).then(() => { box()!.click(); return delay(60); }).then(() => buttons('Accept this proposal')[0]?.click());
   if (scene === 'triage-pending') void until(() => !!box()).then(() => box()!.click());
+  // Sample comparison: models shows B chosen; draft is B promoted into the task view, not saved.
+  if (scene === 'compare-models' || scene === 'compare-draft') void until(() => buttons('Choose B').some(b => !b.disabled)).then(() => { buttons('Choose B')[0].click(); return delay(60); })
+    .then(() => { if (scene === 'compare-draft') buttons('Use chosen candidate')[0]?.click(); });
+  if (scene === 'task-saved') void until(() => buttons('Save for later').some(b => !b.disabled)).then(() => buttons('Save for later')[0].click());
 }

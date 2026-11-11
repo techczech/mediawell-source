@@ -8,8 +8,8 @@ import type { VaultSession } from './vault-session';
 import { causeWords, count, noun, taskBridge, type FailedItem, type Outcome, type ProcessAction } from './tasks-api';
 import { WorkLine } from './process-work-line';
 
-/** Where the Process place is. Views other than worklist, task, searchable, failures and triage are filled by later
- * tickets; until then `surfaceOf` sends them to the existing surface that does their work. */
+/** Where the Process place is. Views other than worklist, task, compare, searchable, failures and triage are filled
+ * by later tickets; until then `surfaceOf` sends them to the existing surface that does their work. */
 export type ProcessView = {
   at: 'worklist' | 'task' | 'searchable' | 'blocker' | 'running' | 'recovery' | 'failures' | 'compare' | 'triage' | 'complete';
   taskId?: string; runId?: string;
@@ -18,14 +18,18 @@ export type ProcessView = {
   /** Recovery after pausing the job that held the worker (state `blocking`): that job as it was when its pause was
    * asked for. It may be another vault's, so it is named and counted, never read again from here. */
   job?: PausedJob;
+  /** The candidate chosen in the sample comparison: the task view opens with this model and instruction in its
+   * draft, not saved. Only Save there changes the task. */
+  draft?: { model: { source: string; id: string }; instruction: string; label: string };
 };
 export type PausedJob = { name: string; vaultName: string; completed: number; queued: number; paused: boolean };
 export const WORKLIST: ProcessView = { at: 'worklist' };
 /** The surface each view is drawn on today. */
-export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'searchable' | 'blocker' | 'failures' | 'triage' | 'running' | 'recovery' {
+export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'compare' | 'searchable' | 'blocker' | 'failures' | 'triage' | 'running' | 'recovery' {
   switch (view.at) {
     case 'triage': return 'triage';                                 // the whole review queue (process-triage-queue.tsx)
-    case 'task': case 'compare': return 'task';                     // side-by-side samples live in the task panel
+    case 'task': return 'task';
+    case 'compare': return 'compare';                               // sample comparison (process-compare.tsx)
     case 'searchable': return 'searchable';
     case 'blocker': return 'blocker';                                 // process-blocker.tsx
     case 'failures': return view.runId ? 'failures' : 'worklist';
@@ -39,7 +43,8 @@ export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'searchable'
 export type ProcessCalls = { run: (taskId: string) => void; pause: (runId: string) => void; stop: (runId: string) => void; files: () => void; processing: () => void };
 export function viewOf(action: ProcessAction): ProcessView | null {
   switch (action.do) {
-    case 'task': case 'sample': return { at: 'task', taskId: action.taskId, starter: action.taskId ? undefined : action.starter };
+    case 'task': return { at: 'task', taskId: action.taskId, starter: action.taskId ? undefined : action.starter };
+    case 'sample': return { at: 'compare', taskId: action.taskId, starter: action.taskId ? undefined : action.starter };
     case 'review': return { at: 'triage', taskId: action.taskId };
     case 'failures': return { at: 'failures', taskId: action.taskId, runId: action.runId };
     case 'searchable': return { at: 'searchable' };

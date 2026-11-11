@@ -68,7 +68,9 @@ class JobManager:
 
     def recover(self):
         from .desktop_import import cleanup_extractions
+        from .task_models import sweep_private_copies
         cleanup_extractions()
+        sweep_private_copies(DATA, earlier_versions=True)     # this engine holds the lease, so no worker of any engine runs
         value = self.job()
         if value["state"] in {"importing", "processing", "pausing"}:
             private_json(DATA / JOB, value | {"state": "paused", "error": "Work was interrupted. Resume processing or select import sources again."})
@@ -99,6 +101,9 @@ class JobManager:
                 self.process.stdin.close()
             self.process = None
             self.operation = None
+            # The supervisor exits only once the whole worker group has stopped, so a killed worker's copies can go.
+            from .task_models import sweep_private_copies
+            sweep_private_copies(DATA)
 
     def busy(self):
         self.reap()

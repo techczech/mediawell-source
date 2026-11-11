@@ -62,9 +62,9 @@ export function usePreview(queue: PreviewQueue, id: string, url: string | null) 
 /** What a click on a card asks for: Command toggles, Shift extends a range, a plain click selects. */
 export type CardClick = { id: string; toggle: boolean; extend: boolean };
 
-function Card({ item, queue, selected, active, tab, rootUnavailable, length, onClick, onOpen }: {
+function Card({ item, queue, selected, active, tab, rootUnavailable, length, caption, onClick, onOpen }: {
   item: CollectionItem; queue: PreviewQueue; selected: boolean; active: boolean; tab: boolean; rootUnavailable: boolean; length: boolean;
-  onClick: (click: CardClick) => void; onOpen: (id: string) => void;
+  caption: string | null; onClick: (click: CardClick) => void; onOpen: (id: string) => void;
 }) {
   const preview = usePreview(queue, item.id, item.previewUrl);
   // A picture the browser cannot decode or is not allowed to show falls back to the placeholder, never the broken-image glyph.
@@ -86,7 +86,7 @@ function Card({ item, queue, selected, active, tab, rootUnavailable, length, onC
       {length && (item.kind === 'audio' || item.kind === 'video') && item.duration !== null && <span className="mw-tile-length">{stamp(item.duration)}</span>}
     </span>
     <strong>{item.name}</strong>
-    <small>{itemMeta(item)}{item.status && item.status !== 'indexed' ? ` · ${item.status}` : ''}</small>
+    <small>{caption ?? <>{itemMeta(item)}{item.status && item.status !== 'indexed' ? ` · ${item.status}` : ''}</>}</small>
   </button>;
 }
 
@@ -98,10 +98,14 @@ export type GridPosition = {
   report: (anchorId: string | null, offset: number) => void;
 };
 
-export function SourceGrid({ items, selectedIds, activeId, queue, onClick, onMove, onOpen, onClear, label, rootUnavailable = false, position, lengthBadge = false }: {
+export function SourceGrid({ items, selectedIds, activeId, queue, onClick, onMove, onOpen, onClear, label, rootUnavailable = false, position, lengthBadge = false, caption, onShown }: {
   items: CollectionItem[]; selectedIds: readonly string[]; activeId: string | null; queue: PreviewQueue;
   onClick: (click: CardClick) => void; onMove: (id: string, extend: boolean) => void; onOpen: (id: string) => void; onClear: () => void;
   label: string; rootUnavailable?: boolean; position?: GridPosition; lengthBadge?: boolean;
+  /** A caption in place of the tile's own line (a vault's record state), or null to keep it. */
+  caption?: (item: CollectionItem) => string | null;
+  /** The tiles mounted now, each time that changes: what a caption needs read. */
+  onShown?: (items: CollectionItem[]) => void;
 }) {
   const scroller = useRef<HTMLDivElement>(null);
   const [box, setBox] = useState({ width: 900, height: 600, measured: false });
@@ -121,6 +125,8 @@ export function SourceGrid({ items, selectedIds, activeId, queue, onClick, onMov
   const geometry: Geometry = { columns, rowHeight: ROW, gap: CARD.gap };
   const range = windowRange(items.length, geometry, top, box.height);
   const mounted = items.slice(range.start, range.end);
+  const mountedIds = mounted.map(item => item.id).join(' ');
+  useEffect(() => { onShown?.(mounted); }, [mountedIds, onShown]); // eslint-disable-line react-hooks/exhaustive-deps
   const selected = new Set(selectedIds);
   const activeIndex = activeId ? items.findIndex(item => item.id === activeId) : -1;
 
@@ -186,7 +192,7 @@ export function SourceGrid({ items, selectedIds, activeId, queue, onClick, onMov
     <div className="mw-gallery-spacer" style={{ height: range.totalHeight, paddingTop: range.padTop }}>
       <div className="mw-gallery-grid" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, gap: CARD.gap }} data-mounted={mounted.length}>
         {mounted.map(item => <Card key={item.id} item={item} queue={queue} selected={selected.has(item.id)} active={item.id === activeId} tab={item.id === tabId}
-          rootUnavailable={rootUnavailable} length={lengthBadge} onClick={onClick} onOpen={onOpen} />)}
+          rootUnavailable={rootUnavailable} length={lengthBadge} caption={caption?.(item) ?? null} onClick={onClick} onOpen={onOpen} />)}
       </div>
     </div>
   </div>;

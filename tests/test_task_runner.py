@@ -4,10 +4,12 @@ Most tests call the runner's own loop. `test_through_job_manager` starts the rea
 JobManager, with the fake model planted by a temporary `sitecustomize`, since nothing in the app
 may offer a way to name one.
 """
+from contextlib import contextmanager
 import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -87,6 +89,20 @@ def write(folder, rel, data=None, age=600):
     when = time.time() - age
     os.utime(path, (when, when))
     return path
+
+
+def heic(png=None):
+    """A real HEIC picture, made by macOS's sips from a tiny PNG in a temporary folder."""
+    from PIL import Image
+    with tempfile.TemporaryDirectory() as folder:
+        Image.new('RGB', (16, 12), 'navy').save(f'{folder}/a.png')
+        subprocess.run(['/usr/bin/sips', '-s', 'format', 'heic', f'{folder}/a.png', '--out', f'{folder}/a.heic'], check=True, capture_output=True)
+        data = Path(f'{folder}/a.heic').read_bytes()
+    assert data[4:12] == b'ftypheic', 'sips made a HEIC'
+    return data
+
+
+HAS_SIPS = os.path.isfile(task_models.SIPS)
 
 
 def spec(**changes):
@@ -424,6 +440,27 @@ class RunnerTests(Base):
         self.assertEqual(self.store().rebuild_all(), ([], []))
         self.assertEqual(self.verb('coverage')['kinds']['text'], {'items': 9, 'recorded': 0, 'fields': {}, 'waiting': 0, 'waitingBy': {}})
 
+    def test_two_models_each_answer_their_own_column_of_the_same_sample(self):
+        for n in range(3):
+            write(self.one, f'{n}.txt', f'item {n}')
+        second = FakeModel()
+        second.fail.add(b'item 1')
+        task_models.register_source('other', second)
+        self.addCleanup(task_models._sources.pop, 'other', None)
+        task = self.task()
+        started = self.verb('sample', taskId=task['id'], candidates=[
+            {'model': FAKE, 'instruction': 'Same words'}, {'model': {'source': 'other', 'id': 'second'}, 'instruction': 'Same words'}])
+        self.work()
+        shown = self.verb('sampleResults', runId=started['runId'])
+        self.assertEqual([entry['model'] for entry in shown['candidates']], [FAKE, {'source': 'other', 'id': 'second'}])
+        self.assertEqual((len(self.model.seen), len(second.seen)), (3, 3))
+        by = {(row['path'].split('/')[-1], row['candidate']): row for row in shown['items']}
+        self.assertEqual([by[(f'{n}.txt', 0)]['state'] for n in range(3)], ['done'] * 3)
+        self.assertEqual([by[(f'{n}.txt', 1)]['state'] for n in range(3)], ['done', 'failed', 'done'])
+        self.assertIn('could not read', by[('1.txt', 1)]['reason'])
+        self.assertEqual((shown['done'], shown['failed']), (5, 1))
+        self.assertEqual(self.records(), [])
+
     def test_time_range_comes_from_what_was_measured(self):
         for n in range(6):
             write(self.one, f'{n}.txt')
@@ -489,14 +526,56 @@ class RunnerTests(Base):
     def test_a_picture_the_local_model_cannot_decode_is_cannot_read_before_any_call(self):
         write(self.one, 'a.heic', b'not a picture')
         write(self.one, 'b.png', b'a picture')
+        write(self.one, 'c.heif', b'not a picture either')   # a HEIF stays an item without sips, refused plainly
+        answered = self.own_model()
+        sips = mock.patch.object(task_models, 'SIPS', str(self.base_path / 'no-sips'))    # a Mac without sips
+        sips.start()
+        self.addCleanup(sips.stop)
+        task = self.task(model={'source': 'multiwell', 'id': 'generation'})
+        self.verb('run', taskId=task['id'])
+        status = self.work()
+        self.assertEqual((status['state'], status['done'], status['failed']), ('finished', 1, 2))
+        self.assertEqual(sorted(self.verb('failures', runId=status['runId'])['failures'], key=lambda row: row['path']),
+                         [{'path': f'{ONE}/a.heic', 'reason': task_models.CANNOT_READ},
+                          {'path': f'{ONE}/c.heif', 'reason': task_models.CANNOT_READ}])
+        self.assertEqual(answered.call_count, 1)    # the .png only
+        self.assertEqual(vault_record.kind_for('c.heif'), 'image', 'what an item is does not depend on sips')
+
+    @unittest.skipUnless(HAS_SIPS, 'needs macOS sips')
+    def test_a_heic_picture_reaches_the_local_model_as_a_private_jpeg_and_the_original_is_untouched(self):
+        original = write(self.one, 'photo.heic', heic())
+        before = (original.read_bytes(), os.stat(original).st_mtime_ns)
+        answered = self.own_model()
+        seen = []
+
+        def generate(prompt, images):
+            seen.extend((path, Path(path).read_bytes()[:2]) for path in images)
+            return {'text': 'A navy picture.', 'truncated': False}
+        answered.side_effect = generate
+        task = self.task(model={'source': 'multiwell', 'id': 'generation'})
+        self.verb('run', taskId=task['id'])
+        status = self.work()
+        self.assertEqual((status['state'], status['done'], status['failed']), ('finished', 1, 0))
+        [(path, head)] = seen
+        self.assertEqual((Path(path).suffix, head), ('.jpg', b'\xff\xd8'))
+        self.assertTrue(Path(path).is_relative_to(self.base_path) and not Path(path).is_relative_to(self.one))
+        self.assertFalse(Path(path).parent.exists(), 'the private copies are removed')
+        self.assertEqual((original.read_bytes(), os.stat(original).st_mtime_ns), before)
+        self.assertEqual(sorted(p.name for p in self.one.iterdir()), ['photo.heic'])
+        entries = json.dumps(self.verb('failures', runId=status['runId'])) + json.dumps(status)
+        self.assertNotIn('.jpg', entries)
+
+    @unittest.skipUnless(HAS_SIPS, 'needs macOS sips')
+    def test_a_heic_that_cannot_be_converted_fails_with_the_fixed_sentence(self):
+        write(self.one, 'broken.heic', b'not a picture at all')
         answered = self.own_model()
         task = self.task(model={'source': 'multiwell', 'id': 'generation'})
         self.verb('run', taskId=task['id'])
         status = self.work()
-        self.assertEqual((status['state'], status['done'], status['failed']), ('finished', 1, 1))
+        self.assertEqual((status['state'], status['failed']), ('finished', 1))
         self.assertEqual(self.verb('failures', runId=status['runId'])['failures'],
-                         [{'path': f'{ONE}/a.heic', 'reason': task_models.CANNOT_READ}])
-        self.assertEqual(answered.call_count, 1)    # the .png only
+                         [{'path': f'{ONE}/broken.heic', 'reason': task_models.CANNOT_CONVERT}])
+        self.assertEqual(answered.call_count, 0)
 
     def test_an_unrecognised_error_gives_its_category_and_never_its_message(self):
         class Strange(Exception):
@@ -583,6 +662,195 @@ class RunnerTests(Base):
         self.one.mkdir()
         with self.assertRaises(DesktopError):
             handle(self.manager, place, 'list', {})
+
+
+@unittest.skipUnless(HAS_SIPS, 'needs macOS sips')
+class ConversionBoundsTests(unittest.TestCase):
+    """What sips is asked to decode, and what its JPEG must be before anything uses it. A stand-in
+    `sips` answers the size question as told and converts with the real one, or hands back a given file."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name).resolve()
+        self.source = self.base / 'item-0.heic'
+        self.source.write_bytes(heic())
+        self.target = self.base / 'item-0.jpg'
+        patch = mock.patch('rag_worker.storage.DATA', self.base)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def fake_sips(self, probe, code=0, hand_back=None):
+        script, said = self.base / 'sips', self.base / 'said.txt'
+        said.write_text(probe)
+        convert = f'cp {hand_back} "$last"' if hand_back else 'exec /usr/bin/sips "$@"'
+        script.write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            if [ "$1" = "-g" ]; then cat {said}; exit {code}; fi
+            for last; do :; done
+            {convert}
+            """))
+        script.chmod(0o700)
+        patch = mock.patch.object(task_models, 'SIPS', str(script))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def refused(self, reason):
+        with self.assertRaises(ItemFailed) as caught:
+            task_models.as_jpeg(self.source, self.target)
+        self.assertEqual(str(caught.exception), reason)
+
+    def test_a_picture_declaring_too_many_pixels_is_never_converted(self):
+        for width, height in ((12000, 9000), (16385, 8)):     # 108 megapixels; one side past 16384
+            self.fake_sips(f'{self.source}\n  pixelWidth: {width}\n  pixelHeight: {height}\n')
+            self.refused(task_models.TOO_LARGE_TO_CONVERT)
+        self.fake_sips(f'{self.source}\n  pixelWidth: 8064\n  pixelHeight: 6048\n')   # a 48-megapixel iPhone photo
+        task_models.as_jpeg(self.source, self.target)
+
+    def test_a_size_field_given_twice_is_refused_even_when_one_reads_well(self):
+        for probe in ('  pixelWidth: 16\n  pixelWidth: lots\n  pixelHeight: 12\n',
+                      '  pixelWidth: 16\n  pixelHeight: 12\n  pixelHeight: -3\n',
+                      '  pixelWidth: 16\n  pixelHeight: 12\n  pixelWidth:16\n'):
+            self.fake_sips(probe)
+            self.refused(task_models.CANNOT_CONVERT)
+
+    def test_a_size_that_cannot_be_read_or_a_jpeg_out_of_bounds_is_refused(self):
+        from PIL import Image
+        for probe, code in (('pixelWidth: 16\n  pixelHeight: 12\n', 1), ('  pixelWidth: <nil>\n', 0), ('', 0),
+                            ('  pixelWidth: 16\n  pixelHeight: 0\n', 0)):
+            self.fake_sips(probe, code)
+            self.refused(task_models.CANNOT_CONVERT)
+        wide = self.base / 'wide.jpg'
+        Image.new('RGB', (5000, 4), 'navy').save(wide)
+        self.fake_sips('  pixelWidth: 16\n  pixelHeight: 12\n', hand_back=wide)
+        self.refused(task_models.CANNOT_CONVERT)
+        with self.assertRaises(ItemFailed):
+            task_models.picture_as_jpeg(self.source.read_bytes(), '.heic')
+        (self.base / 'not.jpg').write_bytes(b'\xff\xd8 but nothing a decoder takes')
+        self.fake_sips('  pixelWidth: 16\n  pixelHeight: 12\n', hand_back=self.base / 'not.jpg')
+        self.refused(task_models.CANNOT_CONVERT)
+
+
+class PrivateCopySweepTests(unittest.TestCase):
+    def folders(self):
+        """(data, outside, a dead process's number), each folder removed afterwards."""
+        made = []
+        for _ in range(2):
+            folder = tempfile.TemporaryDirectory()
+            self.addCleanup(folder.cleanup)
+            made.append(Path(folder.name).resolve())
+        ended = subprocess.Popen(['/usr/bin/true'])
+        ended.wait()
+        return made[0], made[1], ended.pid
+
+    def test_a_data_folder_that_is_a_symlink_is_not_swept(self):
+        data, outside, dead = self.folders()
+        eligible = outside / f'.task-{dead}-abcdefgh'
+        eligible.mkdir()
+        (eligible / 'keep').write_text('x')
+        link = data / 'linked-data'
+        link.symlink_to(outside)
+        self.assertFalse(task_models.sweep_private_copies(link))
+        self.assertEqual((eligible / 'keep').read_text(), 'x')
+        (data / 'file-data').write_text('not a folder')
+        self.assertFalse(task_models.sweep_private_copies(data / 'file-data'))
+
+    def test_a_folder_above_data_swapped_before_the_open_leaves_the_outside_alone(self):
+        import shutil as _shutil
+        from rag_worker import task_models
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(_shutil.rmtree, root, True)
+        app, outside = root / 'app', root / 'outside'
+        (app / 'data').mkdir(parents=True)
+        victim = outside / 'data' / '.task-999999999-abcdefgh'
+        victim.mkdir(parents=True)
+        (victim / 'keep').write_text('keep')
+        real_open = os.open
+        def swap_then_open(path, *args, **kwargs):
+            if str(path) == str(app / 'data'):
+                app.rename(root / 'app-moved')
+                app.symlink_to(outside, target_is_directory=True)
+            return real_open(path, *args, **kwargs)
+        with mock.patch.object(task_models.os, 'open', swap_then_open):
+            swept = task_models.sweep_private_copies(str(app / 'data'))
+        self.assertFalse(swept)
+        self.assertTrue((victim / 'keep').exists())
+
+    def test_a_data_folder_swapped_for_a_symlink_after_listing_leaves_the_outside_alone(self):
+        base, outside, dead = self.folders()
+        data, moved = base / 'data', base / 'moved'
+        data.mkdir()
+        name = f'.task-{dead}-abcdefgh'
+        (data / name).mkdir()
+        (data / name / 'item-0.heic').write_bytes(b'x')
+        (outside / name).mkdir()
+        (outside / name / 'keep').write_text('x')
+        real = os.scandir
+
+        def listed_then_swapped(where):
+            if moved.exists():          # rmtree's own listings, after the sweep's
+                return real(where)
+            with real(where) as listing:
+                entries = list(listing)
+            data.rename(moved)          # between the listing and the removal, DATA becomes a symlink outside
+            data.symlink_to(outside)
+            return iter(entries)
+        with mock.patch('os.scandir', listed_then_swapped):
+            task_models.sweep_private_copies(data)
+        self.assertEqual((outside / name / 'keep').read_text(), 'x')
+        self.assertFalse((moved / name).exists(), 'the folder that was listed is the one removed')
+
+    def test_a_name_with_a_trailing_newline_is_not_ours(self):
+        data, _outside, dead = self.folders()
+        for name in (f'.task-{dead}-abcdefgh\n', '.convert-abcdefgh\n'):
+            (data / name).mkdir()
+        task_models.sweep_private_copies(data, earlier_versions=True)
+        self.assertEqual(sorted(path.name for path in data.iterdir()), sorted([f'.task-{dead}-abcdefgh\n', '.convert-abcdefgh\n']))
+
+    def test_copies_left_by_a_killed_worker_are_swept_and_nothing_else(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        data = Path(folder.name).resolve()
+        ended = subprocess.Popen(['/usr/bin/true'])
+        ended.wait()
+        dead, alive = ended.pid, os.getpid()
+        outside = data.parent / f'{data.name}-outside'
+        outside.mkdir()
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        (outside / 'keep').write_text('x')
+        made = {name: data / name for name in (f'.task-{dead}-abcd_123', f'.convert-{dead}-zz9_zz9z', f'.task-{alive}-abcdefgh',
+                                               f'.convert-{alive}-abcdefgh', '.task-abcdefgh', '.convert-notours', 'task-1-abcdefgh')}
+        for path in made.values():
+            path.mkdir()
+            (path / 'item-0.heic').write_bytes(b'x')
+        (data / f'.task-{dead}-linkedxx').symlink_to(outside)
+        task_models.sweep_private_copies(data)
+        left = sorted(path.name for path in data.iterdir())
+        self.assertEqual(left, sorted([f'.task-{alive}-abcdefgh', f'.convert-{alive}-abcdefgh', '.task-abcdefgh',
+                                       '.convert-notours', 'task-1-abcdefgh', f'.task-{dead}-linkedxx']))
+        task_models.sweep_private_copies(data, earlier_versions=True)   # at engine start, before any worker
+        self.assertNotIn('.task-abcdefgh', [path.name for path in data.iterdir()])
+        self.assertEqual((outside / 'keep').read_text(), 'x')
+
+    def test_private_copies_carry_their_owner_and_the_engine_sweeps_at_start_and_after_a_stop(self):
+        from rag_worker import desktop_jobs
+        with tempfile.TemporaryDirectory() as folder, mock.patch('rag_worker.storage.DATA', Path(folder)):
+            seen = []
+            real = task_models.as_jpeg
+            with mock.patch.object(task_models, 'as_jpeg', lambda source, target: seen.append(Path(source).parent.name) or real(source, target)):
+                with self.assertRaises(ItemFailed):
+                    task_models.picture_as_jpeg(b'not a picture', '.heic')
+            self.assertRegex(seen[0], rf'^\.convert-{os.getpid()}-')
+        manager = desktop_jobs.JobManager.__new__(desktop_jobs.JobManager)
+        manager.lock, manager.operation = __import__('threading').RLock(), 'task'
+        manager.process = mock.Mock(stdin=None, **{'poll.return_value': 0})
+        with mock.patch.object(task_models, 'sweep_private_copies') as sweep, \
+             mock.patch.object(desktop_jobs, 'read_json', return_value={}), mock.patch('rag_worker.desktop_import.cleanup_extractions'):
+            manager.reap()
+            sweep.assert_called_once_with(desktop_jobs.DATA)
+            manager.job = lambda: {'state': 'idle'}
+            manager.recover()
+            sweep.assert_called_with(desktop_jobs.DATA, earlier_versions=True)
 
 
 class CheckTests(Base):
@@ -1199,6 +1467,13 @@ class RouteTests(unittest.TestCase):
                 body['verb'] = 'nonsense'
                 assert client.post('/api/browse-control/task', json=body, headers=allowed).status_code == 409
                 assert client.post('/api/browse-control/task', json=dict(body, folders=[where(folder)]), headers=allowed).status_code == 422
+                # A record read carries the stored folder ids and may have no folder here; nothing else may.
+                read = dict(body, verb='itemRecord', args=dict(path='2' * 32 + '/away.jpg'), folders=[], members=['1' * 32, '2' * 32])
+                away = client.post('/api/browse-control/task', json=read, headers=allowed)
+                assert away.status_code == 200 and away.json()['original'] == 'away', away.text
+                assert client.post('/api/browse-control/task', json=dict(read, members=None), headers=allowed).status_code == 422
+                assert client.post('/api/browse-control/task', json=dict(body, verb='list', args={}, folders=[]), headers=allowed).status_code == 422
+                assert client.post('/api/browse-control/task', json=dict(body, verb='list', args={}, members=['1' * 32]), headers=allowed).status_code == 422
             print('passed')
         ''')
         with tempfile.TemporaryDirectory() as directory:
@@ -1343,7 +1618,7 @@ class RunSummaryTests(Base):
         task, run_id = self.started()
         calls = iter([False, False, True])
         self.work(cancelled=lambda: next(calls, True))
-        self.assertEqual(self.summary(run_id), {'kept': 2, 'pending': 2, 'failed': 0, 'pausedBy': 'person', 'disconnected': 0, 'changedProposals': 0})
+        self.assertEqual(self.summary(run_id), {'kept': 2, 'pending': 2, 'failed': 0, 'pausedBy': 'person', 'disconnected': 0, 'changedProposals': 0, 'compatible': True})
 
         other, crashed = self.started(2, self.two, name='Crashes')
         def crash(row, *args, **kwargs):
@@ -1387,6 +1662,50 @@ class RunSummaryTests(Base):
         with mock.patch.object(runner, 'CHANGES_CHECKED', 2):
             self.assertIsNone(self.summary(run_id)['changedProposals'], 'beyond the bound it is not checked')
 
+    def test_a_run_that_no_longer_matches_its_task_says_so(self):
+        """Review P1: Resume must not quietly become a fresh run under a changed task."""
+        task, run_id = self.started()
+        calls = iter([False, True])
+        self.work(cancelled=lambda: next(calls, True))
+        self.assertTrue(self.summary(run_id)['compatible'])
+        self.verb('edit', taskId=task['id'], changes={'instruction': 'Describe it differently'})
+        self.assertFalse(self.summary(run_id)['compatible'])
+        self.assertEqual(self.ledger(ledger.run, run_id)['state'], 'paused', 'the summary stops nothing')
+
+    def test_the_change_check_is_bounded_by_size_and_a_whole_summary_budget(self):
+        """Review P2: an original past the fingerprint limit, or a summary past its byte budget, is not checked."""
+        task, run_id = self.started(3)
+        self.work()
+        with mock.patch.object(runner, 'FINGERPRINT_LIMIT', 3):
+            self.assertIsNone(self.summary(run_id)['changedProposals'], 'an original larger than the limit is not read whole')
+        with mock.patch.object(runner, 'SUMMARY_BYTES', 10):
+            self.assertIsNone(self.summary(run_id)['changedProposals'], 'the summary stops reading at its budget')
+        self.assertEqual(self.summary(run_id)['changedProposals'], 0)
+
+    def test_summaries_of_the_same_run_at_the_same_time_read_the_originals_once(self):
+        """Review P2: overlapping summaries share one reading instead of stacking in the thread pool."""
+        import threading
+        task, run_id = self.started(3)
+        self.work()
+        real, reads, gate = runner._bounded_fingerprint, [], threading.Event()
+
+        def slow(*args, **kwargs):
+            reads.append(1)
+            gate.wait(2)
+            return real(*args, **kwargs)
+        answers = []
+        with mock.patch.object(runner, '_bounded_fingerprint', slow):
+            threads = [threading.Thread(target=lambda: answers.append(self.summary(run_id))) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            time.sleep(.3)
+            gate.set()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(len(answers), 2)
+        self.assertEqual(answers[0], answers[1])
+        self.assertEqual(len(reads), 3, 'three originals, read once between the two summaries')
+
     def test_run_items_page_through_the_plan_and_refuse_other_runs(self):
         task, run_id = self.started(3)
         self.model.fail = {b'1.txt'}
@@ -1396,7 +1715,7 @@ class RunSummaryTests(Base):
         self.assertEqual(items[1]['reason'], 'The model could not read this one.')
         self.assertEqual(set(items[0]), {'path', 'state', 'reason'})
         self.assertEqual(len(self.verb('runItems', runId=run_id, offset=2)['items']), 1)
-        for bad in (-1, '0', 1.5):
+        for bad in (-1, '0', 1.5, 2 ** 63, 10 ** 30):    # Review P3: past signed 64 bits is refused before SQL
             with self.assertRaises(TaskError):
                 self.verb('runItems', runId=run_id, offset=bad)
         foreign = self.ledger(ledger.new_run, task['id'], 'run', self.ledger(ledger.run, run_id)['plan'] | {'vault_id': 'b' * 32}, 'paused')
@@ -1408,6 +1727,144 @@ class RunSummaryTests(Base):
             with self.assertRaises(TaskError):
                 self.verb(verb, runId=run_id, vaultId='b' * 32)
             self.assertIn(verb, runner.READ_ONLY_VERBS)
+
+
+class FilesRecordTests(Base):
+    """What Files reads of a record: itemRecord and recordStates, read only, bounded and fenced to the folders."""
+
+    def verb(self, verb, here=(ONE, TWO), **args):
+        """A record read as main sends it: the folders that are here, and the ids of every stored folder."""
+        place = self.place()
+        return handle(self.manager, Place(place.vault_id, place.record, tuple(f for f in place.folders if f['id'] in here), place.epoch, (ONE, TWO)), verb, args)
+
+    def recorded(self, rel='Canal-01.jpg', data='synthetic picture bytes'):
+        write(self.one, rel, data)
+        path = f'{ONE}/{rel}'
+        store = self.store()
+        record = store.create(store.identify(path))
+        digest = record.meta['fingerprint']
+        record.add_machine_revision('description', 'A footbridge crosses a canal.', model='fake-reader', instruction_version='describe.1',
+                                    input_digest=digest, generated_at='2026-11-10T09:00:00Z')
+        record.add_machine_revision('tags', 'bridge, canal', model='fake-reader', instruction_version='tags.1', input_digest=digest)
+        record.propose('scanned-text', 'NO ENTRY', model='fake-reader', instruction_version='scans.1', input_digest=digest, task='scans')
+        record.set_tags(['my walk'])
+        record.set_notes('Taken on the towpath.')
+        store.save(record)
+        return path
+
+    def test_accepted_entries_and_proposals_stay_separate(self):
+        path = self.recorded()
+        seen = self.verb('itemRecord', path=path)
+        self.assertEqual([entry['field'] for entry in seen['accepted']], ['description', 'tags'])
+        self.assertEqual(seen['accepted'][0], {'field': 'description', 'text': 'A footbridge crosses a canal.', 'model': 'fake-reader', 'provider': None,
+                                               'instructionVersion': 'describe.1', 'generatedAt': '2026-11-10T09:00:00Z'})
+        self.assertNotIn('NO ENTRY', json.dumps(seen['accepted']))
+        self.assertEqual(seen['pending'], 1)
+        self.assertEqual((seen['kind'], seen['original'], seen['checked'], seen['shortened']), ('image', 'available', True, False))
+        self.assertEqual(seen['revision'], self.store().load(path)._base)
+        self.assertEqual(self.verb('recordStates', paths=[path, f'{ONE}/none.jpg']), {path: {'fields': ['description', 'tags'], 'pending': 1}, f'{ONE}/none.jpg': {'fields': [], 'pending': 0}})
+
+    def test_person_tags_and_notes_stay_apart_from_machine_tags(self):
+        seen = self.verb('itemRecord', path=self.recorded())
+        self.assertEqual(seen['tags'], {'person': ['my walk'], 'machine': ['bridge', 'canal']})
+        self.assertEqual(seen['notes'], 'Taken on the towpath.')
+
+    def test_an_item_without_a_record_says_so(self):
+        write(self.one, 'Street-02.jpg', 'street')
+        seen = self.verb('itemRecord', path=f'{ONE}/Street-02.jpg')
+        self.assertEqual((seen['accepted'], seen['pending'], seen['revision'], seen['original']), ([], 0, None, 'available'))
+        self.assertEqual(seen['tags'], {'person': [], 'machine': []})
+
+    def test_text_is_capped_and_says_so(self):
+        path = self.recorded()
+        store = self.store()
+        record = store.load(path)
+        record.set_notes('n' * 5000)
+        store.save(record)
+        seen = self.verb('itemRecord', path=path)
+        self.assertEqual(len(seen['notes']), runner.ITEM_TEXT)
+        self.assertTrue(seen['shortened'])
+
+    def test_a_path_outside_the_folders_is_refused(self):
+        path = self.recorded()
+        for outside in ('../one/Canal-01.jpg', f'{"3" * 32}/Canal-01.jpg', f'/{ONE}/Canal-01.jpg', '_multiwell/tasks.md', ONE, f'{ONE}/../{TWO}/x.jpg', None, 7, 'x' * 5000):
+            with self.assertRaises(TaskError, msg=outside):
+                self.verb('itemRecord', path=outside)
+            with self.assertRaises(TaskError, msg=outside):
+                self.verb('recordStates', paths=[path, outside])
+        with self.assertRaises(TaskError):
+            self.verb('itemRecord')
+        with self.assertRaises(TaskError):
+            self.verb('recordStates', paths=[path] * 121)
+        with self.assertRaises(TaskError):
+            self.verb('recordStates', paths=path)
+        with self.assertRaises(TaskError):
+            self.verb('itemRecord', path=path, extra=1)
+
+    def test_a_missing_or_changed_original_still_returns_its_record(self):
+        path = self.recorded()
+        write(self.one, 'Canal-01.jpg', 'other bytes')
+        self.assertEqual(self.verb('itemRecord', path=path)['original'], 'changed')
+        (self.one / 'Canal-01.jpg').unlink()
+        seen = self.verb('itemRecord', path=path)
+        self.assertEqual(seen['original'], 'missing')
+        self.assertEqual(seen['accepted'][0]['text'], 'A footbridge crosses a canal.')
+        self.assertEqual(self.verb('recordStates', paths=[path])[path]['fields'], ['description', 'tags'])
+
+    def test_a_record_stays_readable_when_its_folder_is_away(self):
+        path = self.recorded()
+        before = self.tree()
+        for here in ((TWO,), ()):     # one folder away, then every folder away
+            seen = self.verb('itemRecord', here=here, path=path)
+            self.assertEqual((seen['original'], seen['checked']), ('away', False))
+            self.assertEqual(seen['accepted'][0]['text'], 'A footbridge crosses a canal.')
+            self.assertEqual(self.verb('recordStates', here=here, paths=[path])[path], {'fields': ['description', 'tags'], 'pending': 1})
+        self.assertEqual(self.tree(), before)
+        with self.assertRaises(TaskError):
+            self.verb('itemRecord', here=(), path=f'{"3" * 32}/Canal-01.jpg')
+
+    def test_only_record_reads_take_the_stored_folders(self):
+        place = self.place()
+        with self.assertRaises(TaskError):
+            handle(self.manager, place, 'itemRecord', {'path': f'{ONE}/Canal-01.jpg'})
+        with self.assertRaises(TaskError):
+            handle(self.manager, Place(place.vault_id, place.record, place.folders, place.epoch, (ONE, TWO)), 'list', {})
+        with self.assertRaises(TaskError):   # a folder here that main did not name as stored
+            handle(self.manager, Place(place.vault_id, place.record, place.folders, place.epoch, (ONE,)), 'itemRecord', {'path': f'{ONE}/Canal-01.jpg'})
+
+    def test_the_comparison_reads_at_most_the_budget_and_says_when_it_did_not_check(self):
+        path = self.recorded(data='x' * 64)
+        with mock.patch.object(runner, 'FINGERPRINT_LIMIT', 16):
+            self.assertEqual([self.verb('itemRecord', path=path)[key] for key in ('original', 'checked')], ['available', False])
+        real = RecordStore.opened
+        reads, opened = [], []
+
+        @contextmanager
+        def growing(store, rel):
+            with real(store, rel) as found:
+                opened.append(found[0])
+                with open(self.one / 'Canal-01.jpg', 'ab') as grow:    # grows after it was opened and measured
+                    grow.write(b'y' * 4096)
+                yield found
+        original_read = os.read
+        def counted(fd, size):
+            data = original_read(fd, size)
+            if fd in opened:
+                reads.append(len(data))
+            return data
+        with mock.patch.object(runner, 'FINGERPRINT_LIMIT', 1024), mock.patch.object(RecordStore, 'opened', growing), mock.patch.object(runner.os, 'read', counted):
+            seen = self.verb('itemRecord', path=path)
+        self.assertEqual((seen['original'], seen['checked']), ('available', False), 'a file that grows is not called changed')
+        self.assertTrue(opened and reads, 'the original was read on the descriptor that was opened')
+        self.assertLessEqual(sum(reads), 1025, 'the read stops at the budget')
+
+    def test_reads_take_no_control_lock_and_write_nothing(self):
+        self.assertLessEqual({'itemRecord', 'recordStates'}, runner.READ_ONLY_VERBS)
+        path = self.recorded()
+        before = {str(p): p.read_bytes() for p in self.record.rglob('*') if p.is_file()}
+        self.verb('itemRecord', path=path)
+        self.verb('recordStates', paths=[path])
+        self.assertEqual({str(p): p.read_bytes() for p in self.record.rglob('*') if p.is_file()}, before)
 
 if __name__ == '__main__':
     unittest.main()

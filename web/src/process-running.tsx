@@ -4,7 +4,7 @@
 // stopped short kept and what is left, and offers only the next actions its state makes safe.
 // The run's own numbers come from the task list the session polls; `runItems` and `runSummary` are bounded reads of
 // the run's ledger in this vault. Resume is the existing Run, which carries on a resumable run from where it got to.
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessCalls, ProcessView } from './process-worklist';
 import { jobName, showJob } from './process-work-line';
@@ -33,16 +33,20 @@ export function runPhase(run: RunView | null, summary: RunSummary | null, loaded
   return 'done';
 }
 
-export type RecoveryState = 'loading' | 'missing' | 'blocking' | 'away' | 'changed' | 'interrupted' | 'paused' | 'pausing' | 'other';
+export type RecoveryState = 'loading' | 'missing' | 'blocking' | 'away' | 'unknown' | 'incompatible' | 'changed' | 'interrupted' | 'paused' | 'pausing' | 'other';
 /** Which drawn state of `recovery` this is, most pressing first: a folder that is not connected must come back before
- * anything resumes; changed originals need review; then why the run stopped. A summary that could not be read while a
- * folder is away is the away state, since the engine cannot reach the vault's folders to say more. */
+ * anything resumes; without a current summary nothing is known, so nothing resumes; a run that no longer matches its
+ * saved task is reviewed, never resumed; changed originals need review; then why the run stopped. A summary that could
+ * not be read while a folder is away is the away state, since the engine cannot reach the vault's folders to say more.
+ * `summary` must be the one read for this run in its present state (`useRunReads`), or null while that is pending. */
 export function recoveryState(input: { view: ProcessView; run: RunView | null; summary: RunSummary | null; summaryError: string; away: number; loaded: boolean }): RecoveryState {
   const { view, run, summary, summaryError, away, loaded } = input;
   if (view.job) return 'blocking';
   if (!run) return loaded ? 'missing' : 'loading';
   if (summary ? summary.disconnected > 0 : summaryError && away > 0) return 'away';
-  if (!summary) return summaryError ? (run.state === 'paused' ? 'paused' : 'other') : 'loading';
+  if (!summary) return 'unknown';
+  const stopped = ['paused', 'queued', 'waiting'].includes(run.state) || summary.pausedBy === 'interrupted';
+  if (stopped && summary.compatible !== true) return 'incompatible';
   if (summary.changedProposals) return 'changed';
   if (summary.pausedBy === 'interrupted') return 'interrupted';
   if (run.state === 'paused') return 'paused';
@@ -50,22 +54,41 @@ export function recoveryState(input: { view: ProcessView; run: RunView | null; s
   return 'other';
 }
 
-/** The run's summary and one page of its items, read again whenever its numbers move. */
-function useRunReads(vault: string, runId: string | undefined, moved: string, items: boolean) {
-  const [summary, setSummary] = useState<RunSummary | null>(null), [summaryError, setSummaryError] = useState('');
+const SUMMARY_EVERY_MS = 5000;
+/** The run's summary and one page of its items, read again whenever its numbers move, and the summary every 5 s while
+ * the ledger says the run is going (its worker may have gone without the numbers moving). One summary is asked at a
+ * time. A summary holds only for the run and state it was asked about: while a newer one is pending, or when the last
+ * read failed, there is no summary, so nothing that depends on one (Resume) is offered. */
+function useRunReads(vault: string, runId: string | undefined, moved: string, items: boolean, going: boolean) {
+  const [held, setHeld] = useState<{ key: string; value: RunSummary | null; error: string } | null>(null);
   const [page, setPage] = useState<RunItem[] | null>(null), [itemsError, setItemsError] = useState('');
   const [offset, setOffset] = useState(0), [again, setAgain] = useState(0);
-  const alive = useRef(true);
+  const alive = useRef(true), flight = useRef(false), wanted = useRef(false);
+  const key = `${vault}|${runId}|${moved}`;
+  const keyRef = useRef(key); keyRef.current = key;
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  useEffect(() => {
+  const ask = useCallback(() => {
     const bridge = taskBridge();
     if (!runId) return;
-    if (!bridge?.runSummary) { setSummaryError('The run summary is unavailable in this window.'); return; }
-    let current = true;
-    void bridge.runSummary(vault, runId).then(value => { if (current && alive.current) { setSummary(value); setSummaryError(''); } })
-      .catch(() => { if (current && alive.current) { setSummary(null); setSummaryError('MultiWell could not read what this run kept.'); } });
-    return () => { current = false; };
-  }, [vault, runId, moved, again]);
+    if (!bridge?.runSummary) { setHeld({ key: keyRef.current, value: null, error: 'The run summary is unavailable in this window.' }); return; }
+    if (flight.current) { wanted.current = true; return; }
+    flight.current = true; wanted.current = false;
+    const asked = keyRef.current;
+    void bridge.runSummary(vault, runId).then(value => ({ value, error: '' }), () => ({ value: null, error: 'MultiWell could not read what this run kept.' }))
+      .then(answer => {
+        flight.current = false;
+        if (!alive.current) return;
+        setHeld({ key: asked, ...answer });
+        if (wanted.current || keyRef.current !== asked) askRef.current();
+      });
+  }, [vault, runId]);
+  const askRef = useRef(ask); askRef.current = ask;
+  useEffect(() => { ask(); }, [key, again, ask]);
+  useEffect(() => {
+    if (!going) return;
+    const timer = setInterval(() => askRef.current(), SUMMARY_EVERY_MS);
+    return () => clearInterval(timer);
+  }, [going]);
   useEffect(() => {
     const bridge = taskBridge();
     if (!items || !runId) return;
@@ -75,7 +98,15 @@ function useRunReads(vault: string, runId: string | undefined, moved: string, it
       .catch(() => { if (current && alive.current) setItemsError('MultiWell could not read the items of this run.'); });
     return () => { current = false; };
   }, [vault, runId, moved, offset, items, again]);
-  return { summary, summaryError, page, itemsError, offset, setOffset, reread: () => setAgain(n => n + 1) };
+  const current = held && held.key === key ? held : null;
+  return { summary: current?.value ?? null, summaryError: current?.error ?? '', page, itemsError, offset, setOffset, reread: () => setAgain(n => n + 1) };
+}
+
+/** Where "Review changed files" goes: the seam for ticket 04. Today it opens the task view, where the scope is set;
+ * when ScopeReview lands, point this at it with the run's changed paths. */
+export function changedFilesView(taskId: string, runId: string | undefined): ProcessView {
+  void runId;
+  return { at: 'task', taskId };
 }
 
 /** What a row of the run says. Done is a result made, never an accepted one. */
@@ -110,8 +141,8 @@ type Props = { vault: string; vaultName: string; work: ModelWork; view: ProcessV
 
 export function RunningView({ vault, vaultName, work, view, go, back, calls, onOpenVault }: Props) {
   const { line, run } = lineOf(work, view);
-  const runId = run?.runId ?? view.runId;
-  const reads = useRunReads(vault, runId, `${run?.state}:${run?.done}:${run?.failed}:${run?.remaining}`, true);
+  const runId = run?.runId;   // asked only once the task list has the run, so each summary is of a known run
+  const reads = useRunReads(vault, runId, `${run?.state}:${run?.done}:${run?.failed}:${run?.remaining}`, true, !!run && ACTIVE.includes(run.state));
   const phase = runPhase(run, reads.summary, work.loaded);
   const acting = !!work.busy;
   const blocker = work.planError ? null : work.plan?.blocker ?? null;
@@ -199,8 +230,8 @@ export function RecoveryView({ vault, vaultName, work, view, go, back, calls, fo
   onRecheck: () => Promise<unknown>;
 }) {
   const { line, run } = lineOf(work, view);
-  const runId = view.job ? undefined : run?.runId ?? view.runId;
-  const reads = useRunReads(vault, runId, `${run?.state}:${run?.done}:${run?.remaining}`, false);
+  const runId = view.job ? undefined : run?.runId;
+  const reads = useRunReads(vault, runId, `${run?.state}:${run?.done}:${run?.remaining}`, false, !!run && ACTIVE.includes(run.state));
   const away = folders.filter(folder => folder.state === 'away');
   const state = recoveryState({ view, run, summary: reads.summary, summaryError: reads.summaryError, away: away.length, loaded: work.loaded });
   const s = reads.summary;
@@ -225,6 +256,7 @@ export function RecoveryView({ vault, vaultName, work, view, go, back, calls, fo
           <p className="pt-big">{keptWords(line, kept)} kept</p>
           <p>{noun(pending, 'item')} {pending === 1 ? 'remains' : 'remain'} in {line.task.name}{failed ? `, and ${noun(failed, 'item')} could not be done` : ''}. Human notes, accepted records and pending proposals remain distinct.</p>
           {line.task.review && line.task.output.kind !== 'embedding' && <p className="pt-accept">Kept is not accepted: each proposal still waits for your review.</p>}
+          {state === 'incompatible' && <p className="pt-notice warn" data-task-changed>The task changed since this run — review before running.</p>}
           {s?.pausedBy && <p>{PAUSED_WORDS[s.pausedBy]}</p>}
           {!s?.pausedBy && run.reason && <p>{run.reason}</p>}
           {s && s.changedProposals !== null && s.changedProposals > 0 && <p className="pt-notice warn" data-changed>{noun(s.changedProposals, 'original')} changed. {s.changedProposals === 1 ? 'Its previous proposal cannot' : 'Their previous proposals cannot'} be accepted.</p>}
@@ -245,9 +277,17 @@ export function RecoveryView({ vault, vaultName, work, view, go, back, calls, fo
           <p>{state === 'interrupted' ? `Resume checks the remaining ${count(pending)} against their originals before reading them; the ${count(kept)} kept are not redone.` : `Recheck the originals before resuming the remaining ${count(pending)}; the ${count(kept)} kept are not redone.`}</p>
           <button type="button" className="vs-btn pri" disabled={acting || !work.available} onClick={resume}>Resume unchanged work</button>
         </div>}
+        {state === 'unknown' && <div data-unknown>
+          <p>{reads.summaryError ? 'Resume waits until MultiWell can confirm what this run kept.' : 'Checking what this run kept before anything can resume…'}</p>
+          <button type="button" className="vs-btn" onClick={reads.reread}>Check again</button>
+        </div>}
+        {state === 'incompatible' && line && <div data-incompatible>
+          <p>Resuming would not carry on this run: the saved task now asks for something else, so Run would start a new one.</p>
+          <button type="button" className="vs-btn pri" onClick={() => go({ at: 'task', taskId: line.task.id })}>Review the task</button>
+        </div>}
         {state === 'changed' && line && <div>
           <p>Review the changed files before resuming. Opens this task, where its scope is set.</p>
-          <button type="button" className="vs-btn pri" onClick={() => go({ at: 'task', taskId: line.task.id })}>Review changed files</button>
+          <button type="button" className="vs-btn pri" onClick={() => go(changedFilesView(line.task.id, run?.runId))}>Review changed files</button>
         </div>}
         {state === 'away' && <div>
           <p>Reconnect the folder, then recheck before resuming.</p>
