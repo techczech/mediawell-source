@@ -48,7 +48,25 @@ def _db():
             db.execute(statement)
         if not any(column['name'] == 'content_digest' for column in db.execute('PRAGMA table_info(task_send_items)')):
             db.execute('ALTER TABLE task_send_items ADD COLUMN content_digest TEXT')
+        if not any(column['name'] == 'attempt' for column in db.execute('PRAGMA table_info(task_run_items)')):
+            _add_attempts(db)
+        db.execute('CREATE INDEX IF NOT EXISTS task_run_item_attempt ON task_run_items(attempt)')
         yield db
+
+
+# The order items were attempted in: `attempt` rises each time an item becomes done, skipped or failed; pending has
+# none. An index from before it was kept is given one from run order (the run's rowid, then the item's place in it),
+# below every attempt made since, so the order it had is kept and every later attempt comes after.
+ATTEMPT_OF_BACKFILL = '(SELECT r.rowid FROM task_runs r WHERE r.id = task_run_items.run_id) * 4294967296 + seq'
+NEXT_ATTEMPT = '(SELECT coalesce(max(attempt), 0) + 1 FROM task_run_items)'
+
+
+def _add_attempts(db):
+    db.execute('BEGIN IMMEDIATE')
+    if not any(column['name'] == 'attempt' for column in db.execute('PRAGMA table_info(task_run_items)')):
+        db.execute('ALTER TABLE task_run_items ADD COLUMN attempt INTEGER')
+        db.execute(f"UPDATE task_run_items SET attempt = {ATTEMPT_OF_BACKFILL} WHERE state != 'pending'")
+    db.execute('COMMIT')
 
 
 def _run(row):
@@ -203,8 +221,8 @@ def pending(run_id):
 
 def finish_item(row, state, reason=None, result=None):
     with _db() as db:
-        db.execute('UPDATE task_run_items SET state=?,reason=?,result=? WHERE run_id=? AND seq=? AND candidate=?',
-                   (state, reason, None if result is None else json.dumps(result), row['run_id'], row['seq'], row['candidate']))
+        db.execute(f"UPDATE task_run_items SET state=?,reason=?,result=?,attempt=CASE WHEN ? = 'pending' THEN NULL ELSE {NEXT_ATTEMPT} END WHERE run_id=? AND seq=? AND candidate=?",
+                   (state, reason, None if result is None else json.dumps(result), state, row['run_id'], row['seq'], row['candidate']))
 
 
 def counts(run_id):
@@ -238,10 +256,11 @@ def failure_reasons(run_id):
             (run_id,))]
 
 
-# Each item's latest attempt in a task's runs at one instruction version: done, skipped (the record had it) or failed.
-# A pending row is no attempt. Runs are ordered by when they were made; one run holds an item once.
+# Each item's latest attempt in a task's runs at one instruction version: done, skipped (the record had it) or failed,
+# by the order attempts were made (`attempt`), not by which run is newer: an older run resumed later decides.
+# A pending row is no attempt.
 _LATEST = """WITH attempts AS (
-    SELECT i.path, i.kind, i.reason, i.state, ROW_NUMBER() OVER (PARTITION BY i.path ORDER BY r.rowid DESC) AS n
+    SELECT i.path, i.kind, i.reason, i.state, ROW_NUMBER() OVER (PARTITION BY i.path ORDER BY i.attempt DESC, r.rowid DESC) AS n
     FROM task_run_items i JOIN task_runs r ON r.id = i.run_id
     WHERE r.task_id=? AND r.mode='run' AND json_extract(r.plan, '$.label')=? AND i.state IN ('done','skipped','failed'))
   SELECT path, kind, reason FROM attempts WHERE n=1 AND state='failed'"""

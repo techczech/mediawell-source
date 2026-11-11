@@ -46,7 +46,7 @@ const calls: string[] = [];
 /** What `sample` was asked to try and what `edit` was asked to change, in order. */
 const sampled: unknown[][] = [], edits: { id: string; changes: Partial<TaskSpec> }[] = [];
 type SampleAnswer = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-type World = { failed?: FailedItem[]; sample?: SampleAnswer; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
+type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; sample?: SampleAnswer; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
 const kinds = (a: number, v: number, i: number, p: number, d: number): Coverage['kinds'] => ({
   audio: { items: a, recorded: 0, fields: {}, waiting: 0 }, video: { items: v, recorded: 0, fields: {}, waiting: 0 }, image: { items: i, recorded: 0, fields: {}, waiting: 0 },
@@ -179,6 +179,8 @@ function world(name: string): World {
   return w;
 }
 let W = world('work-fresh');
+/** Outstanding-failure replies held back by `deferFailures`, oldest first: the test answers them in any order. */
+const HELD: { resolve: () => void; reject: (error: Error) => void }[] = [];
 /** The changed-source reason of task_runner.CHANGED: a hypothetical response in the walkthrough, synthetic here. */
 const CHANGED_REASON = 'This file has changed since its record was made. Nothing was written.';
 /** A run's failed items as the engine gives them: from the world, or 65 with the catch-all reason. */
@@ -279,6 +281,7 @@ window.archiveDesktop = {
       return [...counted].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count); },
     // The task's outstanding failures: in this fixture, those of its last run.
     outstandingFailures: async (_vault: string, id: string, offset = 0, reason?: ReasonFilter) => { calls.push(`outstanding:${id}:${offset}${reason === undefined ? '' : `:${JSON.stringify(reason)}`}`);
+      if (W.deferFailures) await new Promise<void>((resolve, reject) => { HELD.push({ resolve, reject }); });
       return { failures: failedOf(W.tasks.find(t => t.id === id)?.lastRun?.runId ?? '').filter(item => reason === undefined || matches(item.reason, reason)).slice(offset, offset + 200) }; },
     outstandingReasons: async (_vault: string, id: string) => { calls.push(`outstandingReasons:${id}`); const counted = new Map<string | null, number>();
       for (const item of failedOf(W.tasks.find(t => t.id === id)?.lastRun?.runId ?? '')) counted.set(item.reason, (counted.get(item.reason) ?? 0) + 1);
@@ -508,6 +511,27 @@ async function checks() {
   check(await until(() => failureRows().length === 65) && calls.includes('failures:run1:0') && calls.includes('failureReasons:run1') && !calls.some(c => c.startsWith('outstanding')), 'run: a view named by its run reads that run\'s failures');
   await tickFailed('Canal-01.jpg'); reviewButton().click(); await delay(60);
   check(calls.includes('retry:describe-pictures:run1:Canal-01.jpg'), 'run: its retry names the run');
+  // Review finding (Sol, P2): a superseded reason's reply, answered last, never replaces the rows or errors of the current one.
+  await scene('failures-reported', 'failed and are not done yet');
+  await until(() => chips().length === 3 && failureRows().length === 65);
+  W.deferFailures = true; HELD.length = 0;
+  await chip(CHANGED_REASON.replace(/\.$/, ''));
+  await chip('Cause not reported');
+  const [older, newer] = HELD;
+  check(!!older && !!newer && HELD.length === 2, `superseded: both requests are held (${HELD.length})`);
+  newer?.resolve(); await delay(80);
+  check(await until(() => failureRows().length === 60) && failureRows().every(row => row.includes('Cause not reported.')), 'superseded: the current reason\'s rows are shown');
+  older?.resolve(); await delay(80);
+  check(failureRows().length === 60 && failureRows().every(row => row.includes('Cause not reported.')), `superseded: the older reply, answered last, is dropped (${failureRows().length} rows)`);
+  HELD.length = 0;
+  await chip('All failures');
+  await chip(CHANGED_REASON.replace(/\.$/, ''));
+  const [failed, current] = HELD;
+  current?.resolve(); await delay(80);
+  check(await until(() => failureRows().length === 5), 'superseded: the changed-source rows are shown');
+  failed?.reject(new Error('engine did not answer')); await delay(80);
+  check(!document.querySelector('[data-failures] [role=alert]') && failureRows().length === 5, 'superseded: an older request\'s error is dropped');
+  W.deferFailures = false;
   await scene('process-mixed', 'Work on this archive');
   noPanelWords('mixed');
   check(rowText('starter:describe').includes('1,480 pictures') && rowText('starter:scans').includes('2,181 PDFs') && rowText('searchable').includes('4,461 items') && rowText('starter:transcribe').includes('5 recordings'), 'mixed: the 4,461-item archive keeps readable, formatted counts');

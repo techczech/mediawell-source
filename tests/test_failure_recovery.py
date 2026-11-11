@@ -3,6 +3,7 @@
 Made-up items in temporary folders and the fake model of test_task_runner; the external-model case uses the fake
 servers of test_model_sources. Run with PYTHONPATH=.:tests.
 """
+import json
 from pathlib import Path
 import sys
 import unittest
@@ -199,6 +200,42 @@ class OutstandingTests(Failed, Base):
         self.verb('run', taskId=task['id'])
         self.work()
         self.assertEqual((self.outstanding(task), self.counted(task)), ([], 0), 'a later run of the whole scope did them')
+
+    def test_the_latest_attempt_is_the_one_made_last_not_the_newest_run(self):
+        # Review finding (Sol, P2): an older run resumed after a newer retry decides, because it attempted x last.
+        task, first = self.failed_run(names=('a', 'x'), failing=('x',))
+        whole = self.verb('run', taskId=task['id'])['runId']
+        checks = iter([False, True])         # a is looked at, then the run is paused before x
+        self.work(whole, cancelled=lambda: next(checks, True))
+        self.assertEqual(ledger.run(whole)['state'], 'paused')
+        self.model.fail = {b'x.txt'}
+        retry = self.verb('retryItems', taskId=task['id'], runId=None, paths=[f'{ONE}/x.txt'])['runId']
+        self.assertEqual(self.work(retry)['failed'], 1)
+        self.assertEqual(self.outstanding(task), ['x.txt'])
+        self.model.fail = set()
+        self.verb('run', taskId=task['id'], runId=whole)
+        self.assertEqual(self.work(whole)['done'], 1, 'the older run, resumed, did x')
+        self.assertEqual((self.outstanding(task), self.counted(task)), ([], 0), 'x was done after it failed')
+        with self.assertRaisesRegex(TaskError, 'latest attempt by this task failed'):
+            self.verb('retryItems', taskId=task['id'], runId=None, paths=[f'{ONE}/x.txt'])
+
+    def test_a_ledger_from_before_attempt_order_opens_and_keeps_run_order(self):
+        from rag_worker.storage import database
+        indexes.open(OTHER_VAULT)
+        self.addCleanup(indexes.close, OTHER_VAULT)
+        plan = json.dumps({'vault_id': OTHER_VAULT, 'label': 't.1'})
+        with indexes.using(OTHER_VAULT), database() as db:     # the tables as an earlier MultiWell made them
+            db.execute('CREATE TABLE task_runs (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, mode TEXT NOT NULL, state TEXT NOT NULL, reason TEXT, plan TEXT NOT NULL, planned INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, finished_at TEXT)')
+            db.execute("CREATE TABLE task_run_items (run_id TEXT NOT NULL REFERENCES task_runs(id), seq INTEGER NOT NULL, candidate INTEGER NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', reason TEXT, result TEXT, PRIMARY KEY (run_id, seq, candidate))")
+            for run_id, state in (('old', 'failed'), ('new', 'done')):
+                db.execute("INSERT INTO task_runs VALUES(?, 't', 'run', 'finished', NULL, ?, 1, '2026-11-01', NULL)", (run_id, plan))
+                db.execute("INSERT INTO task_run_items VALUES(?, 0, 0, 'f/x.txt', 'text', ?, NULL, NULL)", (run_id, state))
+            db.execute("INSERT INTO task_runs VALUES('later', 't', 'run', 'finished', NULL, ?, 1, '2026-11-02', NULL)", (plan,))
+            db.execute("INSERT INTO task_run_items VALUES('later', 0, 0, 'f/y.txt', 'text', 'failed', 'Gone.', NULL)")
+        with indexes.using(OTHER_VAULT):
+            self.assertEqual([row['path'] for row in ledger.outstanding_failures('t', 't.1', 10, 0)], ['f/y.txt'], 'backfilled in run order')
+            ledger.finish_item({'run_id': 'old', 'seq': 0, 'candidate': 0}, 'failed', 'Again.')
+            self.assertEqual(sorted(row['path'] for row in ledger.outstanding_failures('t', 't.1', 10, 0)), ['f/x.txt', 'f/y.txt'], 'a new attempt comes after every old one')
 
     def test_an_older_instruction_version_does_not_count(self):
         task, run_id = self.failed_run()

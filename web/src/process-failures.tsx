@@ -4,7 +4,7 @@
 // row has its name, its reason and Open original. A reason the engine did not give stays unknown: it reads "Cause not
 // reported". Checking rows counts what is shown and checked; only those go on to Choose files for review, and only
 // what is confirmed there is retried. A change of reason or page clears the checks, so nothing hidden is retried.
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
 import type { Original } from './process-triage-queue';
@@ -51,14 +51,16 @@ export function FailuresView({ vault, work, view, back, original, onRetry }: {
   const [offset, setOffset] = useState(0);
   const [page, setPage] = useState<FailedItem[] | null>(null), [error, setError] = useState('');
   const [checked, setChecked] = useState<Set<string>>(new Set());
-  const alive = useRef(true);
-  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  // Each read answers only while it is the current one: a reply or error of a superseded reason, page, run or vault,
+  // or of an unmounted view, is dropped (`current` is this effect run's own).
   useEffect(() => {
+    let current = true;
     const bridge = taskBridge();
     const asked = runId ? bridge?.failureReasons?.(vault, runId) : view.taskId ? bridge?.outstandingReasons?.(vault, view.taskId) : undefined;
     if (!asked) { setGroups([]); return; }
-    void asked.then(rows => { if (alive.current) setGroups(reasonGroups(rows)); })
-      .catch(() => { if (alive.current) setGroups([]); });
+    void asked.then(rows => { if (current) setGroups(reasonGroups(rows)); })
+      .catch(() => { if (current) setGroups([]); });
+    return () => { current = false; };
   }, [vault, runId, view.taskId]);
   const group = groups?.find(entry => entry.key === chosen) ?? null;
   useEffect(() => {
@@ -68,8 +70,10 @@ export function FailuresView({ vault, work, view, back, original, onRetry }: {
     const read = runId ? bridge?.failures && ((at: number) => filter === undefined ? bridge.failures(vault, runId, at) : bridge.failures(vault, runId, at, filter))
       : view.taskId && bridge?.outstandingFailures ? (at: number) => filter === undefined ? bridge.outstandingFailures!(vault, view.taskId!, at) : bridge.outstandingFailures!(vault, view.taskId!, at, filter) : null;
     if (!read) { setError('The failure list is unavailable in this window.'); return; }
-    void read(offset).then(answer => { if (alive.current) setPage(answer.failures); })
-      .catch(() => { if (alive.current) setError(`MultiWell could not read the failed items ${runId ? 'of this run' : 'of this task'}.`); });
+    let current = true;
+    void read(offset).then(answer => { if (current) setPage(answer.failures); })
+      .catch(() => { if (current) setError(`MultiWell could not read the failed items ${runId ? 'of this run' : 'of this task'}.`); });
+    return () => { current = false; };
   }, [vault, runId, view.taskId, offset, group?.key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const total = groups?.length ? groups.reduce((sum, entry) => sum + entry.count, 0) : lastFailed;
