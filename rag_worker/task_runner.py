@@ -49,7 +49,7 @@ from .task_scope import coverage, listed, new_items, pick_sample, readable, reso
 from .task_store import OUTPUTS, TaskError, TaskStore, clean_candidate, clean_scope
 from .organisation_store import Organisation
 from .vault_index import SearchGuard, VaultNotOpen, indexes
-from .vault_record import KIND_EXTENSIONS, MAX_TAG_CHARS, ConflictError, ContainmentError, CorruptRecord, FutureSchema, Original, RecordError, RecordStore, UnsupportedKind, check_rel, kind_for
+from .vault_record import KIND_EXTENSIONS, MAX_TAG_CHARS, ConflictError, ContainmentError, CorruptRecord, FutureSchema, IndexRow, Original, RecordError, RecordStore, UnsupportedKind, check_rel, kind_for
 
 IDLE_AFTER_SECONDS = 300
 MAX_CANDIDATES = 4
@@ -1255,6 +1255,48 @@ class TaskRuns:
     def coverage(self):
         return coverage(self.store)
 
+    def receipt(self, taskId=None):
+        """What a task's latest work left, for a person coming back: read only and outside the control lock, so it
+        settles no run and writes nothing. Each item the task's scope covers now is counted once, in the first of:
+
+          awaiting   a proposal from this task waits for review (pending or edited)
+          accepted   the record holds an active entry this task made (accepted from review, or written directly)
+          rejected   a person rejected this task's result and has not asked again
+          failed     the latest run failed it
+          remaining  none of these: still to process
+
+        so `completed = accepted + awaiting + rejected` and `scope = completed + failed + remaining` always hold.
+        A result is this task's by its instruction version `<task id>.<n>`, so every version of the task counts.
+        `failed` is the latest run's failures that are in the scope now and not completed since, so it can be less
+        than that run's own count. `everRan` is whether a full run was ever started or the record holds a result of
+        this task. A sample never writes to the record, so a task only tried on a sample (`sampleOnly`) has not run."""
+        task = self.tasks.get(taskId)
+        if OUTPUTS[task['output']['kind']] != 'record':
+            raise TaskError('Make searchable says what it covered in its own check.')
+        self._watch()
+        within = {entry.path for entry in resolve(self.store, task['scope'])}
+        self._watch()
+        mine = lambda pairs: any(task_id == task['id'] and number for task_id, number in pairs)  # noqa: E731
+        state = {}
+        for row in self.store.rebuild():
+            self._watch()
+            if isinstance(row, IndexRow) and row.path in within:
+                state[row.path] = ('awaiting' if mine(row.pending_tasks) else 'accepted' if mine(row.accepted_by)
+                                   else 'rejected' if mine(row.rejected_by) else None)
+        runs = ledger.runs(task['id'], mode='run')
+        latest = runs[-1] if runs else None
+        failed_total = ledger.counts(latest['id'])['failed'] if latest else 0
+        failed = {row['path'] for row in ledger.failures(latest['id'], failed_total, 0)} if failed_total else set()
+        tally = dict.fromkeys(('awaiting', 'accepted', 'rejected', 'failed', 'remaining'), 0)
+        for path in within:
+            tally[state.get(path) or ('failed' if path in failed else 'remaining')] += 1
+        completed = tally['accepted'] + tally['awaiting'] + tally['rejected']
+        self._watch()
+        return {'taskId': task['id'], 'review': task['review'], 'scope': len(within), 'latestRun': self._view(latest) if latest else None,
+                'completed': completed, 'accepted': tally['accepted'], 'awaiting': tally['awaiting'], 'rejected': tally['rejected'],
+                'remaining': tally['remaining'], 'failed': tally['failed'],
+                'sampleOnly': latest is None and bool(ledger.runs(task['id'], mode='sample')), 'everRan': latest is not None or completed > 0}
+
     # -- saved organisation (organisation_store.py): galleries, playlists and links, and a person's categories
     def _organisation(self):
         return Organisation(self.store, self.place.members, lambda path: indexes.refresh_record_item(self.place.vault_id, self.store, path))
@@ -1501,14 +1543,14 @@ class TaskRuns:
 
 VERBS = {'archiveItems': ('offset', 'tag', 'kinds'), 'reviewItems': ('taskId', 'offset'), 'decideProposal': ('taskId', 'path', 'proposalId', 'action', 'revision', 'text'), 'list': (), 'get': ('taskId',), 'create': ('spec',), 'edit': ('taskId', 'changes'), 'run': ('taskId',),
          'sample': ('taskId', 'candidates'), 'status': ('runId',), 'pause': ('runId',), 'stop': ('runId',),
-         'failures': ('runId', 'offset'), 'runItems': ('runId', 'offset'), 'runSummary': ('runId',), 'sampleResults': ('runId',), 'coverage': (), 'reask': ('taskId', 'path'),
+         'failures': ('runId', 'offset'), 'runItems': ('runId', 'offset'), 'runSummary': ('runId',), 'sampleResults': ('runId',), 'coverage': (), 'receipt': ('taskId',), 'reask': ('taskId', 'path'),
          'timeRange': ('taskId', 'scope', 'model'), 'tick': ('idleSeconds',), 'models': ('kind',),
          'askRun': ('taskId',), 'askSample': ('taskId', 'candidates'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',),
          'searchPlan': (), 'searchReadiness': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',),
          'itemRecord': ('path',), 'recordStates': ('paths',),
          'organisations': (), 'saveOrganisation': ('entry', 'revision'), 'removeOrganisation': ('id', 'revision'), 'setCategories': ('path', 'tags', 'revision')}
 # These reads do not admit work. Folder walks and readiness hold no control lock (browse_api).
-READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations'})
+READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations', 'receipt'})
 
 
 def handle(manager, place, verb, args):

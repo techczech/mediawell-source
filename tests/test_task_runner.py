@@ -267,8 +267,8 @@ class ScopeTests(Base):
         self.verb('run', taskId=other['id'])
         self.work()
         found = self.verb('coverage')['kinds']
-        self.assertEqual(found['text'], {'items': 2, 'recorded': 2, 'fields': {'description': 2}, 'waiting': 0, 'waitingBy': {}})
-        self.assertEqual({k: v for k, v in found['image'].items() if k != 'waitingBy'}, {'items': 1, 'recorded': 1, 'fields': {}, 'waiting': 1})
+        self.assertEqual(found['text'], {'items': 2, 'recorded': 2, 'fields': {'description': 2}, 'waiting': 0, 'waitingBy': {}, 'acceptedBy': {task['id']: 2}})
+        self.assertEqual({k: v for k, v in found['image'].items() if k != 'waitingBy'}, {'items': 1, 'recorded': 1, 'fields': {}, 'waiting': 1, 'acceptedBy': {}})
         self.assertEqual(sum(found['image']['waitingBy'].values()), 1)
         rows = self.store().rebuild_all()[0]
         self.assertEqual(sum(len(row.machine) for row in rows), 2)
@@ -438,7 +438,7 @@ class RunnerTests(Base):
         self.assertEqual(one, {row['path'] for row in shown['items']})
         self.assertEqual(self.records(), [])
         self.assertEqual(self.store().rebuild_all(), ([], []))
-        self.assertEqual(self.verb('coverage')['kinds']['text'], {'items': 9, 'recorded': 0, 'fields': {}, 'waiting': 0, 'waitingBy': {}})
+        self.assertEqual(self.verb('coverage')['kinds']['text'], {'items': 9, 'recorded': 0, 'fields': {}, 'waiting': 0, 'waitingBy': {}, 'acceptedBy': {}})
 
     def test_two_models_each_answer_their_own_column_of_the_same_sample(self):
         for n in range(3):
@@ -1784,6 +1784,115 @@ class RunSummaryTests(Base):
             with self.assertRaises(TaskError):
                 self.verb(verb, runId=run_id, vaultId='b' * 32)
             self.assertIn(verb, runner.READ_ONLY_VERBS)
+
+
+class ReceiptTests(Base):
+    """Returning later: what a task's latest work left. Each item of the scope is counted once, so the counts add up."""
+
+    def receipt(self, task):
+        return self.verb('receipt', taskId=task['id'])
+
+    def adds_up(self, seen):
+        self.assertEqual(seen['completed'], seen['accepted'] + seen['awaiting'] + seen['rejected'])
+        self.assertEqual(seen['scope'], seen['completed'] + seen['failed'] + seen['remaining'])
+
+    def decide(self, task, path, action):
+        proposal = next(p for p in self.store().load(path).pending_proposals() if p.get('task') == task['id'])
+        self.verb('decideProposal', taskId=task['id'], path=path, proposalId=proposal['id'], revision=self.store().load(path)._base, action=action)
+
+    def test_counts_add_up_with_accepted_rejected_waiting_failed_and_remaining(self):
+        for n in range(6):
+            write(self.one, f'{n}.txt')
+        write(self.one, 'bad.txt')
+        write(self.one, 'pic.png')                      # outside the scope: never counted
+        self.model.fail = {b'bad.txt'}
+        task = self.verb('create', spec=spec(scope={'type': 'kind', 'kinds': ['text']}))
+        run_id = self.verb('run', taskId=task['id'])['runId']
+        self.work()
+        for n, action in ((0, 'accept'), (1, 'accept'), (2, 'edit'), (3, 'reject')):
+            if action == 'edit':
+                proposal = next(p for p in self.store().load(f'{ONE}/2.txt').pending_proposals())
+                self.verb('decideProposal', taskId=task['id'], path=f'{ONE}/2.txt', proposalId=proposal['id'], revision=self.store().load(f'{ONE}/2.txt')._base, action='edit', text='Edited, still waiting')
+            else:
+                self.decide(task, f'{ONE}/{n}.txt', action)
+        write(self.one, 'late.txt')                     # arrived after the run: remaining
+        seen = self.receipt(task)
+        self.assertEqual({k: seen[k] for k in ('scope', 'completed', 'accepted', 'awaiting', 'rejected', 'failed', 'remaining', 'sampleOnly', 'everRan', 'review')},
+                         {'scope': 8, 'completed': 6, 'accepted': 2, 'awaiting': 3, 'rejected': 1, 'failed': 1, 'remaining': 1, 'sampleOnly': False, 'everRan': True, 'review': True})
+        self.adds_up(seen)
+        self.assertEqual((seen['latestRun']['runId'], seen['latestRun']['failed']), (run_id, 1))
+        # Asking again for a rejected item moves it back to remaining; an item accepted and asked again by a new
+        # version waits, and is counted once.
+        self.verb('reask', taskId=task['id'], path=f'{ONE}/3.txt')
+        self.verb('edit', taskId=task['id'], changes={'instruction': 'Describe it again'})
+        write(self.one, 'bad.txt', 'readable now')
+        self.model.fail = set()
+        self.verb('run', taskId=task['id'])
+        self.work()
+        seen = self.receipt(task)
+        self.adds_up(seen)
+        self.assertEqual((seen['scope'], seen['failed'], seen['rejected'], seen['remaining']), (8, 0, 0, 0))
+        self.assertEqual(seen['completed'], 8)
+
+    def test_a_task_written_without_review_counts_as_accepted(self):
+        for n in range(3):
+            write(self.one, f'{n}.txt')
+        task = self.verb('create', spec=spec(review=False))
+        self.verb('run', taskId=task['id'])
+        self.work()
+        seen = self.receipt(task)
+        self.assertEqual((seen['completed'], seen['accepted'], seen['awaiting'], seen['remaining'], seen['review']), (3, 3, 0, 0, False))
+        self.adds_up(seen)
+
+    def test_a_task_only_tried_on_a_sample_never_ran(self):
+        for n in range(7):
+            write(self.one, f'{n}.txt')
+        saved = self.verb('create', spec=spec(name='Saved only'))
+        seen = self.receipt(saved)
+        self.assertEqual((seen['everRan'], seen['sampleOnly'], seen['latestRun'], seen['completed'], seen['remaining']), (False, False, None, 0, 7))
+        task = self.verb('create', spec=spec())
+        self.verb('sample', taskId=task['id'])
+        self.work()
+        self.assertEqual(self.records(), [], 'a sample adds nothing to the record')
+        seen = self.receipt(task)
+        self.assertEqual((seen['everRan'], seen['sampleOnly'], seen['latestRun'], seen['completed'], seen['failed'], seen['remaining']), (False, True, None, 0, 0, 7))
+        self.adds_up(seen)
+
+    def test_accepted_by_is_derived_per_task_from_the_instruction_version(self):
+        write(self.one, 'a.txt')
+        write(self.one, 'b.txt')
+        first = self.verb('create', spec=spec(review=False))
+        second = self.verb('create', spec=spec(name='Topics', review=False, output={'kind': 'field', 'name': 'Topics'}, scope={'type': 'item', 'path': f'{ONE}/a.txt'}))
+        for task in (first, second):
+            self.verb('run', taskId=task['id'])
+            self.work()
+        rows = {row.path: row for row in self.store().rebuild_all()[0]}
+        self.assertEqual(rows[f'{ONE}/a.txt'].accepted_by, tuple(sorted({first['id']: 1, second['id']: 1}.items())))
+        self.assertEqual(rows[f'{ONE}/b.txt'].accepted_by, ((first['id'], 1),))
+        self.assertEqual(self.verb('coverage')['kinds']['text']['acceptedBy'], {first['id']: 2, second['id']: 1})
+        self.assertEqual(self.receipt(second)['accepted'], 1)
+        self.assertNotIn('accepted_by', (self.record / self.store().record_file(f'{ONE}/a.txt')).read_text(), 'derived: nothing new on disk')
+
+    def test_receipt_is_a_read_that_writes_and_settles_nothing_and_refuses_what_it_does_not_know(self):
+        for n in range(3):
+            write(self.one, f'{n}.txt')
+        task = self.verb('create', spec=spec())
+        run_id = self.verb('run', taskId=task['id'])['runId']
+        self.work(cancelled=iter([False, True]).__next__)
+        with vault_store(self.place()):
+            ledger.set_state(run_id, 'running')         # as if the worker vanished
+        before = {str(p): p.read_bytes() for p in self.record.rglob('*') if p.is_file()}
+        seen = self.receipt(task)
+        self.adds_up(seen)
+        self.assertEqual((seen['completed'], seen['awaiting'], seen['remaining']), (1, 1, 2))
+        self.assertEqual({str(p): p.read_bytes() for p in self.record.rglob('*') if p.is_file()}, before)
+        with vault_store(self.place()):
+            self.assertEqual(ledger.run(run_id)['state'], 'running', 'a read settles no run')
+        self.assertIn('receipt', runner.READ_ONLY_VERBS)
+        self.assertEqual(runner.VERBS['receipt'], ('taskId',))
+        for args in ({'taskId': 'missing'}, {}, {'taskId': task['id'], 'runId': run_id}, {'taskId': task['id'], 'vaultId': 'b' * 32}):
+            with self.assertRaises(TaskError):
+                handle(self.manager, self.place(), 'receipt', args)
 
 
 class FilesRecordTests(Base):

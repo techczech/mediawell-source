@@ -19,7 +19,8 @@ export type TaskRow = Omit<TaskSpec, 'output' | 'model'> & {
   id: string; created_at: string; version: number; model: { source: string; id: string }; output: { kind: string; field: string; name?: string };
   lastRun: RunView | null;
 };
-export type KindCover = { items: number; recorded: number; fields: Record<string, number>; waiting: number; /** Proposals awaiting review, by the task that made them. */ waitingBy?: Record<string, number> };
+export type KindCover = { items: number; recorded: number; fields: Record<string, number>; waiting: number; /** Proposals awaiting review, by the task that made them. */ waitingBy?: Record<string, number>;
+  /** Accepted entries in the record, by the task that made them (from the instruction version). Absent from older engines. */ acceptedBy?: Record<string, number> };
 export type Coverage = { kinds: Partial<Record<Kind, KindCover>>; unreadable_records: number };
 export type EmbedCover = { kinds: Partial<Record<Kind, { items: number; embedded: number; changed: number; waiting: number; places: number; words: number }>>; total: { items: number; embedded: number; changed: number; waiting: number; places: number; words: number }; removed: number; compatible: boolean };
 /** The job holding the worker, as main lets the window see it: `runId` only for this vault's own job; `vaultName`
@@ -66,6 +67,8 @@ export type TaskBridge = {
   /** One page of a run's items (200), in plan order, and what a stopped-short run kept and left (ticket 07). */
   runItems?(vault: string, run: string, offset?: number): Promise<{ items: RunItem[] }>;
   runSummary?(vault: string, run: string): Promise<RunSummary>;
+  /** What a task's latest work left, for returning later (ticket 17). Read only. */
+  receipt?(vault: string, task: string): Promise<Receipt>;
   pause(vault: string, run: string): Promise<RunView>;
   stop(vault: string, run: string): Promise<RunView>;
   coverage(vault: string): Promise<Coverage>;
@@ -438,3 +441,50 @@ export type ItemRecord = {
 };
 /** A tile's caption (`recordStates`, at most 120 paths a call): the accepted fields and waiting results. An item whose record could not be read is absent. */
 export type RecordState = { fields: string[]; pending: number };
+
+// ---- returning later (ticket 17) ----
+/** What a task's latest work left (`receipt`, rag_worker/task_runner.TaskRuns.receipt). Each item of the scope now is
+ *  counted once, so `completed = accepted + awaiting + rejected` and `scope = completed + failed + remaining`.
+ *  `failed` is the latest run's failures still in the scope and not completed since. `everRan` is false when no full
+ *  run was ever started and the record holds nothing of this task; `sampleOnly` when the only tries were samples. */
+export type Receipt = {
+  taskId: string; review: boolean; scope: number; latestRun: RunView | null;
+  completed: number; accepted: number; awaiting: number; rejected: number; remaining: number; failed: number;
+  sampleOnly: boolean; everRan: boolean;
+};
+/** One receipt card: `saved` (nothing ran), `done` (everything in the scope reviewed or written), otherwise `reopen`. */
+export type ReceiptCard = {
+  taskId: string; state: 'reopen' | 'saved' | 'done'; name: string; heading: string; says: string;
+  /** The counts as label and value, in the order they add up. Empty when nothing ran. */
+  rows: [string, string][];
+  actions: ProcessAction[];
+};
+const MADE_ONE: Record<string, string> = { description: 'description', tags: 'tag proposal', field: 'result', match: 'match', transcript: 'transcript' };
+const RUN_STATE_WORDS: Record<string, string> = { starting: 'running now', running: 'running now', preparing: 'getting ready', asking: 'waiting for your answer', queued: 'queued, not running',
+  paused: 'paused', waiting: 'waiting', finished: 'finished', stopped: 'stopped', refused: 'refused' };
+/** What a receipt says. Every number on the card is one of the receipt's own; nothing here counts. */
+export function receiptCard(task: TaskRow, receipt: Receipt): ReceiptCard {
+  const { scope, completed, accepted, awaiting, rejected, remaining, failed, latestRun: run } = receipt;
+  const kinds = kindsOfScope(task.scope), [one, many] = kinds ? unitOf(kinds) : ['item', 'items'];
+  const made = MADE[task.output.kind] ?? 'results';
+  const base = { taskId: task.id, name: task.name };
+  if (!receipt.everRan) return { ...base, state: 'saved', heading: 'Task saved for later',
+    says: receipt.sampleOnly ? 'Nothing ran. Trying a sample did not add anything to the record.' : 'Nothing ran. Nothing from this task is in the record.',
+    rows: [], actions: [{ do: 'task', label: 'Review and start task', taskId: task.id }] };
+  const going = !!run && [...ACTIVE, 'queued'].includes(run.state);
+  const rows: [string, string][] = [['Completed', `${count(completed)} of ${noun(scope, one, many)}`],
+    [receipt.review ? 'Accepted into records' : 'Written into records', count(accepted)],
+    ...(receipt.review ? [['Awaiting review', count(awaiting)] as [string, string]] : []),
+    ...(rejected ? [['Rejected', count(rejected)] as [string, string]] : []),
+    ['Remaining to process', count(remaining)], ['Failed in the last run', count(failed)]];
+  const when = run ? new Date(run.finishedAt ?? run.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : '';
+  const says = run ? `Last run ${when} · ${RUN_STATE_WORDS[run.state] ?? run.state} · latest acknowledged results` : 'Results are in the record; no run of this task is listed.';
+  if (!going && completed > 0 && completed === scope) return { ...base, state: 'done',
+    heading: `${noun(accepted, MADE_ONE[task.output.kind] ?? 'result', made)} ${receipt.review ? 'accepted' : 'in the record'}`,
+    says: `${says}. Model provenance is in readable records. Search coverage is checked separately.`, rows,
+    actions: [{ do: 'searchable', label: 'Check search coverage' }] };
+  const actions: ProcessAction[] = [];
+  if (awaiting) actions.push({ do: 'review', label: `Review ${noun(awaiting, 'proposal')}`, taskId: task.id });
+  if (remaining && !going) actions.push({ do: 'resume', label: `Resume remaining ${count(remaining)}`, taskId: task.id });
+  return { ...base, state: 'reopen', heading: task.name, says, rows, actions };
+}

@@ -12,13 +12,14 @@ import { BlockerView } from './process-blocker';
 import { RecoveryView, RunningView, type ChangedFilesAsk } from './process-running';
 import { SearchableView } from './process-searchable';
 import { TriageView, type Original } from './process-triage-queue';
+import { Receipts } from './process-receipt';
 import type { Command } from './session-types';
 import './folder-screen.css';
 import './vault-screens.css';
 import './models-screens.css';
 import './process-triage.css';
 
-export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,onNew,onSwitch,onFiles,onProcessing,onExplore,onExploreWords,onSelected,selectedCount,status,original,onCommands,onOpenProcess,onScope,onChooseFiles}: {
+export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,onNew,onSwitch,onFiles,onProcessing,onExplore,onExploreWords,onSelected,selectedCount,status,original,onCommands,onOpenProcess,onScope,onChooseFiles,onOpenGallery}: {
   session: VaultSession; shell: FolderShell; work: ModelWork; itemsLine: string|null;
   /** Where this place is: the worklist or one of its views (`ProcessView`). The app holds it, so other places can open a view. */
   view: ProcessView; onView: (view: ProcessView) => void;
@@ -33,6 +34,8 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
   onScope?:(view:ProcessView)=>void;
   /** Choose files over a run's changed originals (recovery, state `changed`). */
   onChooseFiles?:(ask:ChangedFilesAsk)=>void;
+  /** Reopen a saved gallery in Explore by its id, from the receipts at the top of the worklist (ticket 17). */
+  onOpenGallery?:(id:string)=>void;
 }) {
   const vault = session.current!.view;
   const back = () => onView(WORKLIST);
@@ -45,6 +48,7 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
     <div className="pt-stage"><div className="mx-fbar"><PlaceSwitch place="models" onFiles={onFiles} onModels={back} onExplore={onExplore}/><span className="mx-sp"/><label><input type="checkbox" checked={vault.localOnly} disabled={!!session.opening} onChange={()=>void session.setLocalOnly(!vault.localOnly)}/> Local only</label><button className="vs-btn" onClick={()=>void window.archiveDesktop?.openSettings?.('models')}>Models in Settings…</button></div>
     <div className="pt-body">
       {[work.error,work.readError,session.error].filter(Boolean).map(message=><p className="pt-say" role="alert" key={message}>{message}</p>)}{work.note && <p className="pt-say" role="status">{work.note}</p>}
+      {surface === 'worklist' && <Receipts vault={vault.vaultId} vaultName={vault.name} work={work} go={onView} calls={calls} onOpenGallery={onOpenGallery}/>}
       {surface === 'worklist' && <Worklist vault={vault.vaultId} work={work} go={onView} calls={calls} extra={<>
         {onSelected && !!selectedCount && <button className="vs-btn" onClick={onSelected}>Process {selectedCount} selected sources…</button>}
         <button className="vs-btn" disabled={!work.available} onClick={()=>onView({at:'task', taskId: work.view?.bound.topics, starter: work.view?.bound.topics ? undefined : 'topics'})}>Organise with category tags…</button>

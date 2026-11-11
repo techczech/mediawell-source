@@ -1,0 +1,18 @@
+/* Returning later, at the top of Process and triage (drawings/complete.html: .split, dl). Part of the page, not a bar. */
+.pt-receipts{display:grid;grid-template-columns:1.75fr 1fr;gap:24px;padding:18px 24px 4px;align-items:start;border-bottom:1px solid var(--line)}
+.pt-rc-main{min-width:0}
+.pt-receipts h3{font-size:16px;margin:0 0 10px}
+.pt-rc-cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px;margin-bottom:14px}
+.pt-rc{border:1px solid var(--line);border-radius:6px;padding:12px 14px;background:var(--surface);min-width:0}
+.pt-rc h4{font-size:15px;font-weight:650;margin:0 0 2px}
+.pt-rc .pt-rc-name{display:block;color:var(--muted);font-size:12px}
+.pt-rc p{font-size:13px;line-height:1.5;margin:6px 0 8px;color:var(--muted)}
+.pt-rc dl{display:grid;grid-template-columns:1fr auto;gap:4px 18px;margin:8px 0 10px;font-size:13.5px}
+.pt-rc dl>div{display:contents}
+.pt-rc dt{color:var(--muted)}
+.pt-rc dd{margin:0;font-weight:600;text-align:right;font-variant-numeric:tabular-nums}
+.pt-rc .pt-actions{display:flex;gap:6px;flex-wrap:wrap}
+.pt-rc-side{min-width:0;align-self:stretch;background:var(--soft);border-left:1px solid var(--line);padding:16px 17px;margin-bottom:14px}
+.pt-rc-side p{margin:0 0 10px;font-size:13px}
+.pt-rc-side small{display:block;margin-top:4px;color:var(--muted);font-size:12px}
+.pt-rc-side .pt-rc-note{color:var(--muted);line-height:1.5}

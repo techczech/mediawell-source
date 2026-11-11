@@ -29,7 +29,7 @@ const VERBS = {
   archiveItems: ['offset', 'tag', 'kinds'],
   reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
   list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId'], sample: ['taskId', 'candidates'],
-  status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], reask: ['taskId', 'path'],
+  status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], receipt: ['taskId'], reask: ['taskId', 'path'],
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
   itemRecord: ['path'], recordStates: ['paths'],
   organisations: [], saveOrganisation: ['entry', 'revision'], removeOrganisation: ['id', 'revision'], setCategories: ['path', 'tags', 'revision'],
@@ -39,7 +39,7 @@ const RECORD_READS = ['itemRecord', 'recordStates'];
 // goes: a gallery stays readable, and changeable, while one of the vault's folders is away.
 const RECORD_PLACE = [...RECORD_READS, 'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories'];
 // Record content read under the captured grant: checked again after the reply and its body are in.
-export const STILL_HELD = ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations'];
+export const STILL_HELD = ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations', 'receipt'];
 const FIND_FIELDS = ['query', 'picture', 'kinds', 'limit', 'method'];
 
 

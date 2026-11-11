@@ -104,11 +104,12 @@ def pick_sample(items, count=SAMPLE_SIZE):
 
 def coverage(store):
     """Per kind: how many items the folders hold, how many have a record, how many records hold
-    each field, and how many proposals are waiting, in all and by the task that asked. Counted from the record itself, never the index."""
+    each field, how many proposals are waiting, in all and by the task that asked, and how many accepted
+    entries each task made (`acceptedBy`). Counted from the record itself, never the index."""
     kinds = {}
 
     def line(kind):
-        return kinds.setdefault(kind, {'items': 0, 'recorded': 0, 'fields': {}, 'waiting': 0, 'waitingBy': {}})
+        return kinds.setdefault(kind, {'items': 0, 'recorded': 0, 'fields': {}, 'waiting': 0, 'waitingBy': {}, 'acceptedBy': {}})
     for entry in listed(store):
         line(entry.kind)['items'] += 1
     rows, problems = store.rebuild_all()
@@ -118,6 +119,8 @@ def coverage(store):
         counts['waiting'] += row.pending_proposals
         for task, number in row.pending_tasks:
             counts['waitingBy'][task] = counts['waitingBy'].get(task, 0) + number
+        for task, number in row.accepted_by:
+            counts['acceptedBy'][task] = counts['acceptedBy'].get(task, 0) + number
         for field in row.machine:
             counts['fields'][field] = counts['fields'].get(field, 0) + 1
     return {'kinds': kinds, 'unreadable_records': len(problems)}

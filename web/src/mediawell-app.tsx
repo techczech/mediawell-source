@@ -317,6 +317,9 @@ export default function MediaWellApp() {
   const [creating,setCreating]=useState(false);
   // Inside a vault: Files (the folder screen), Models, the Model shelf, or Find. Leaving or changing vault returns to Files.
   const [place,setPlace]=useState<Place>('files');
+  /** The saved gallery Explore reopens on arrival (Reopen saved gallery in Process and triage); forgotten on leaving Explore. */
+  const [findGallery,setFindGallery]=useState<string|null>(null);
+  useEffect(() => { if(place!=='find') setFindGallery(null); },[place]);
   const [shelfFocus,setShelfFocus]=useState<string|null>(null);
   const [findQuery,setFindQuery]=useState('');
   /** The method Explore opens with: Exact words from Make searchable, otherwise by meaning. */
@@ -498,6 +501,7 @@ export default function MediaWellApp() {
         status={vaultStatus}
         onExplore={() => { setFindQuery(''); setFindMethod('meaning'); setPlace('find'); }}
         onExploreWords={() => { setFindQuery(''); setFindMethod('words'); setPlace('find'); }}
+        onOpenGallery={id => { setFindQuery(''); setFindMethod('meaning'); setFindGallery(id); setPlace('find'); }}
         key={session.current.view.vaultId}
         session={session}
         shell={here}
@@ -521,6 +525,7 @@ export default function MediaWellApp() {
         shell={here}
         initial={findQuery}
         initialMethod={findMethod}
+        initialGallery={findGallery}
         status={vaultStatus}
         itemsLine={vaultItemsLine(app.browse)}
         onVaults={toVaults}

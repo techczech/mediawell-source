@@ -623,6 +623,9 @@ class IndexRow:
     record: str            # record path relative to the store root
     machine_tags: tuple[str, ...] = ()   # accepted from a model; provenance is on the entry, apart from `tags`
     pending_tasks: tuple = ()            # (task id, proposals awaiting review) for each task that asked; a proposal with no task is not counted
+    accepted_by: tuple = ()             # (task id, active machine entries) for each task that made one, from the entry's
+                                         # instruction version `<task id>.<n>`. Derived from the record; nothing new is stored
+    rejected_by: tuple = ()             # (task id, rejected proposals not asked again) for each task, the same way
 
 
 @dataclass(frozen=True)
@@ -906,6 +909,9 @@ class Record:
             machine={k: v['active'].get('text', '') for k, v in entries.items()},
             pending_proposals=len(self.pending_proposals()), record=record_path,
             pending_tasks=tuple(sorted(Counter(t for t in map(self._task_of, self.pending_proposals()) if t).items())),
+            accepted_by=tuple(sorted(Counter(t for t in (self._task_of(v['active']) for v in entries.values()) if t).items())),
+            rejected_by=tuple(sorted(Counter(t for t in (self._task_of(p) for p in self.proposals
+                                                       if p.get('state') == 'rejected' and not p.get('reasked_at')) if t).items())),
             machine_tags=tuple(dict.fromkeys(t for v in entries.values() for t in v['active'].get('tags', ()))))
 
 

@@ -74,7 +74,7 @@ function ArchiveOrganisation({vault,browse,view,onOpen}: {vault:string; browse:B
   </section>;
 }
 
-export function FindScreen({ session, browse, shell, initial, initialMethod = 'meaning', itemsLine = null, onVaults, onNew, onSwitch, onFiles, onModels, onOpenHere, onOpenElsewhere, onMakeSearchable, onReviewCategories, status }: {
+export function FindScreen({ session, browse, shell, initial, initialMethod = 'meaning', itemsLine = null, onVaults, onNew, onSwitch, onFiles, onModels, onOpenHere, onOpenElsewhere, onMakeSearchable, onReviewCategories, status, initialGallery = null }: {
   session: VaultSession; browse: BrowseController; shell: FolderShell; initial: string;
   /** The method Explore opens with: Make searchable's Explore exact words opens it on Exact words. */
   initialMethod?: SearchMethod;
@@ -90,6 +90,8 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
   /** Review suggested categories, from Organise: triage of the task that suggests them. */
   onReviewCategories?: (taskId: string) => void;
   status?: ReactNode;
+  /** A saved gallery to reopen on arrival, by its id: Reopen saved gallery from Process and triage (ticket 17). */
+  initialGallery?: string | null;
 }) {
   const current = session.current!.view;
   const bridge = taskBridge();
@@ -119,6 +121,13 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
     const which = filterFor(entry.filter?.kinds);
     if (which && which !== filter) { media(which); if (!asked) setRan(held => ({ ...held, filter: which })); }
   };
+  const wantedGallery = useRef(initialGallery);
+  useEffect(() => {
+    if (!wantedGallery.current || !organised.saved) return;
+    const entry = organised.galleries.find(saved => saved.id === wantedGallery.current);
+    wantedGallery.current = null;
+    if (entry) reopen(entry);
+  }, [organised.saved]); // eslint-disable-line react-hooks/exhaustive-deps
   const savedViews = organised.available ? <SavedViews organised={organised} onOpen={reopen} onOrganise={() => setOrganising({ start: null })} /> : null;
   const nameOf = (id: string) => all.find(vault => vault.vaultId === id)?.name ?? 'Another vault';
   const several = scope.length > 1;

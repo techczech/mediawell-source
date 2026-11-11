@@ -85,7 +85,7 @@ test('review decisions carry the shown revision and fail before engine access fo
   assert.equal(calls.length,1);
 });
 
-for (const verb of ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'runItems', 'runSummary']) {
+for (const verb of ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'receipt']) {
   for (const during of ['reply', 'decode']) {
     test(`${verb} refuses revocation during ${during}`, async () => {
       const { createTaskAuthority } = await tasks();
@@ -101,7 +101,7 @@ for (const verb of ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecor
       } };
       const vaults = { workPlace: async () => ({ ...PLACE, epoch: 7 }), recordPlace: async () => ({ ...PLACE, epoch: 7, members: MEMBERS }), stillHeld: (id, epoch) => id === 'a' && epoch === 7 && held };
       const authority = createTaskAuthority({runtime, vaults});
-      const values = { reviewItems: ['task'], itemRecord: ['1'.repeat(32) + '/Canal-01.jpg'], recordStates: [['1'.repeat(32) + '/Canal-01.jpg']], runItems: ['run'], runSummary: ['run'] }[verb] ?? [];
+      const values = { reviewItems: ['task'], itemRecord: ['1'.repeat(32) + '/Canal-01.jpg'], recordStates: [['1'.repeat(32) + '/Canal-01.jpg']], runItems: ['run'], runSummary: ['run'], receipt: ['task'] }[verb] ?? [];
       const pending = authority[verb]('a', ...values);
       await new Promise(resolve => setImmediate(resolve));
       held = false; release();
@@ -294,4 +294,20 @@ test('a run\'s items and summary are window verbs that carry only the run and a 
   assert.equal(calls.length, 2, 'a refused call reaches no engine');
   const preload = require('node:fs').readFileSync(require('node:path').join(__dirname, '../archive-preload.cjs'), 'utf8');
   assert.match(preload, /'runItems', 'runSummary'/);
+});
+
+test('a task\'s receipt is a window verb that carries only the task, is fenced to the grant, and refuses anything more', async () => {
+  const { createTaskAuthority, installTaskIpc, STILL_HELD } = await tasks();
+  const { calls, runtime, vaults } = fixture();
+  const authority = createTaskAuthority({ runtime, vaults });
+  const handlers = new Map();
+  const channels = installTaskIpc({ ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) }, validateMain: () => {}, authority });
+  assert.ok(channels.includes('mediawell:task-receipt') && STILL_HELD.includes('receipt'));
+  await handlers.get('mediawell:task-receipt')('trusted', 'a', 'task');
+  assert.deepEqual(calls.map(([operation, body]) => [operation, body.vaultId, body.verb, body.args, body.record, body.members]), [['task', 'a', 'receipt', { taskId: 'task' }, PLACE.record, undefined]]);
+  assert.throws(() => handlers.get('mediawell:task-receipt')('trusted', 'a', 'task', 'more'), /Invalid task request/);
+  assert.throws(() => handlers.get('mediawell:task-receipt')('trusted'), /Invalid task request/);
+  assert.equal(calls.length, 1, 'a refused call reaches no engine');
+  const preload = require('node:fs').readFileSync(require('node:path').join(__dirname, '../archive-preload.cjs'), 'utf8');
+  assert.match(preload, /'coverage', 'receipt', 'reask'/);
 });
