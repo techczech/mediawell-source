@@ -48,7 +48,31 @@ def _db():
             db.execute(statement)
         if not any(column['name'] == 'content_digest' for column in db.execute('PRAGMA table_info(task_send_items)')):
             db.execute('ALTER TABLE task_send_items ADD COLUMN content_digest TEXT')
+        if not any(column['name'] == 'attempt' for column in db.execute('PRAGMA table_info(task_run_items)')):
+            _add_attempts(db)
+        db.execute('CREATE INDEX IF NOT EXISTS task_run_item_attempt ON task_run_items(attempt)')
         yield db
+
+
+# The order items were attempted in: `attempt` rises each time an item becomes done, skipped or failed; pending has
+# none. An index from before it was kept numbers its finished items 1, 2, 3… in run order (the run's rowid, then the
+# item's place in it), so the order it had is kept, the numbers stay small, and every later attempt comes after.
+# The backfill is one statement over a per-vault ledger (items × runs rows; 300,000 rows take about 4 s here),
+# far inside the 30 s busy timeout, so it runs at open rather than as a separate coordinated step. Opening a
+# migrated ledger with an older version works (the column is nullable), but attempts that version finishes are not
+# numbered; downgrade-then-upgrade ordering is not supported.
+BACKFILL_ATTEMPTS = ('UPDATE task_run_items SET attempt = ordered.n FROM (SELECT i.rowid AS item, '
+                     'row_number() OVER (ORDER BY r.rowid, i.seq) AS n FROM task_run_items i JOIN task_runs r ON r.id = i.run_id '
+                     "WHERE i.state != 'pending') AS ordered WHERE task_run_items.rowid = ordered.item")
+NEXT_ATTEMPT = '(SELECT coalesce(max(attempt), 0) + 1 FROM task_run_items)'
+
+
+def _add_attempts(db):
+    db.execute('BEGIN IMMEDIATE')
+    if not any(column['name'] == 'attempt' for column in db.execute('PRAGMA table_info(task_run_items)')):
+        db.execute('ALTER TABLE task_run_items ADD COLUMN attempt INTEGER')
+        db.execute(BACKFILL_ATTEMPTS)
+    db.execute('COMMIT')
 
 
 def _run(row):
@@ -203,8 +227,8 @@ def pending(run_id):
 
 def finish_item(row, state, reason=None, result=None):
     with _db() as db:
-        db.execute('UPDATE task_run_items SET state=?,reason=?,result=? WHERE run_id=? AND seq=? AND candidate=?',
-                   (state, reason, None if result is None else json.dumps(result), row['run_id'], row['seq'], row['candidate']))
+        db.execute(f"UPDATE task_run_items SET state=?,reason=?,result=?,attempt=CASE WHEN ? = 'pending' THEN NULL ELSE {NEXT_ATTEMPT} END WHERE run_id=? AND seq=? AND candidate=?",
+                   (state, reason, None if result is None else json.dumps(result), state, row['run_id'], row['seq'], row['candidate']))
 
 
 def counts(run_id):
@@ -214,11 +238,66 @@ def counts(run_id):
     return {state: found.get(state, 0) for state in ('pending', 'done', 'skipped', 'failed')}
 
 
-def failures(run_id, limit, offset):
+def _reason_filter(reasons):
+    """SQL for a list of reasons, any of which may be None for a row that has none."""
+    given = [reason for reason in reasons if reason is not None]
+    parts = ([f"reason IN ({','.join('?' for _ in given)})"] if given else []) + (['reason IS NULL'] if None in reasons else [])
+    return f" AND ({' OR '.join(parts)})", given
+
+
+def failures(run_id, limit, offset, reasons=None):
+    """A page of a run's failed items, with their kind. `reasons`, when given, keeps only rows with one of them."""
+    where, values = _reason_filter(reasons) if reasons is not None else ('', [])
     with _db() as db:
         return [dict(row) for row in db.execute(
-            "SELECT path,reason FROM task_run_items WHERE run_id=? AND state='failed' ORDER BY seq,candidate LIMIT ? OFFSET ?",
-            (run_id, limit, offset))]
+            f"SELECT path,kind,reason FROM task_run_items WHERE run_id=? AND state='failed'{where} ORDER BY seq,candidate LIMIT ? OFFSET ?",
+            (run_id, *values, limit, offset))]
+
+
+def failure_reasons(run_id):
+    """Each reason a run's failed items gave, with how many gave it, most first."""
+    with _db() as db:
+        return [dict(row) for row in db.execute(
+            "SELECT reason,count(*) AS count FROM task_run_items WHERE run_id=? AND state='failed' GROUP BY reason ORDER BY count DESC, reason",
+            (run_id,))]
+
+
+# Each item's latest attempt in a task's runs at one instruction version: done, skipped (the record had it) or failed,
+# by the order attempts were made (`attempt`), not by which run is newer: an older run resumed later decides.
+# A pending row is no attempt.
+_LATEST = """WITH attempts AS (
+    SELECT i.path, i.kind, i.reason, i.state, ROW_NUMBER() OVER (PARTITION BY i.path ORDER BY i.attempt DESC, r.rowid DESC) AS n
+    FROM task_run_items i JOIN task_runs r ON r.id = i.run_id
+    WHERE r.task_id=? AND r.mode='run' AND json_extract(r.plan, '$.label')=? AND i.state IN ('done','skipped','failed'))
+  SELECT path, kind, reason FROM attempts WHERE n=1 AND state='failed'"""
+
+
+def outstanding_failures(task_id, label, limit, offset, reasons=None):
+    """A page of a task's outstanding failures: items whose latest attempt at this instruction version failed."""
+    where, values = _reason_filter(reasons) if reasons is not None else ('', [])
+    with _db() as db:
+        return [dict(row) for row in db.execute(f'{_LATEST}{where} ORDER BY path LIMIT ? OFFSET ?', (task_id, label, *values, limit, offset))]
+
+
+def outstanding_reasons(task_id, label):
+    with _db() as db:
+        return [dict(row) for row in db.execute(
+            f'SELECT reason, count(*) AS count FROM ({_LATEST}) GROUP BY reason ORDER BY count DESC, reason', (task_id, label))]
+
+
+def outstanding_among(task_id, label, paths):
+    """Which of these paths are outstanding failures of the task."""
+    with _db() as db:
+        return {row['path'] for row in db.execute(
+            f"{_LATEST} AND path IN ({','.join('?' for _ in paths)})", (task_id, label, *paths))}
+
+
+def failed_among(run_id, paths):
+    """Which of these paths failed in this run."""
+    with _db() as db:
+        return {row['path'] for row in db.execute(
+            f"SELECT DISTINCT path FROM task_run_items WHERE run_id=? AND state='failed' AND path IN ({','.join('?' for _ in paths)})",
+            (run_id, *paths))}
 
 
 def item_page(run_id, limit, offset):

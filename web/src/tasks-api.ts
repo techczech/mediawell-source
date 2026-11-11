@@ -18,6 +18,9 @@ export type RunView = {
 export type TaskRow = Omit<TaskSpec, 'output' | 'model'> & {
   id: string; created_at: string; version: number; model: { source: string; id: string }; output: { kind: string; field: string; name?: string };
   lastRun: RunView | null;
+  /** Items whose latest attempt by this task, at its current instruction version, failed: over every run, retries
+   * included. Absent from an engine that does not count them; then the last run's failures stand in. */
+  outstandingFailed?: number;
 };
 export type KindCover = { items: number; recorded: number; fields: Record<string, number>; waiting: number; /** Proposals awaiting review, by the task that made them. */ waitingBy?: Record<string, number> };
 export type Coverage = { kinds: Partial<Record<Kind, KindCover>>; unreadable_records: number };
@@ -59,10 +62,22 @@ export type TaskBridge = {
   reviewItems?(vault: string, task: string, offset?: ReviewOffset): Promise<ReviewPage>;
   decideProposal?(vault: string, task: string, path: string, proposal: string, action: 'accept' | 'edit' | 'reject', revision: string, text?: string): Promise<{saved: boolean}>;
   create(vault: string, spec: TaskSpec): Promise<TaskRow>;
-  run(vault: string, task: string): Promise<RunAnswer>;
+  /** Run the task's whole scope. With `run`, resume only that run of this task (a recovery view's Resume). */
+  run(vault: string, task: string, run?: string): Promise<RunAnswer>;
   status(vault: string, run: string): Promise<RunView>;
-  /** One page of a run's failed items, each with the reason the engine wrote for the person. */
-  failures(vault: string, run: string, offset?: number): Promise<{ failures: FailedItem[] }>;
+  /** One page of a run's failed items, each with its kind and the reason the engine wrote for the person. `reason` keeps
+   * only rows with that reason, or with any of a short list of them; null is the rows with no reason. */
+  failures(vault: string, run: string, offset?: number, reason?: ReasonFilter): Promise<{ failures: FailedItem[] }>;
+  /** Each reason a run's failed items gave, with how many gave it. Read only. */
+  failureReasons?(vault: string, run: string): Promise<FailureReason[]>;
+  /** The task's outstanding failures, a page at a time, and their reasons: items whose latest attempt by this task
+   * failed, whichever run made it. Read only. */
+  outstandingFailures?(vault: string, task: string, offset?: number, reason?: ReasonFilter): Promise<{ failures: FailedItem[] }>;
+  outstandingReasons?(vault: string, task: string): Promise<FailureReason[]>;
+  /** Run the task again on 1 to 512 failed items: of one of its runs, or with `run` null of its outstanding failures. A
+   * new run of exactly these. A model outside this Mac is asked about in main's own question first, so the answer can
+   * come back cancelled. */
+  retryItems?(vault: string, task: string, run: string | null, paths: string[]): Promise<RunAnswer>;
   /** One page of a run's items (200), in plan order, and what a stopped-short run kept and left (ticket 07). */
   runItems?(vault: string, run: string, offset?: number): Promise<{ items: RunItem[] }>;
   runSummary?(vault: string, run: string): Promise<RunSummary>;
@@ -183,7 +198,7 @@ export type TaskLine = {
   /** The last run's numbers and what the record holds, null before any run and with nothing waiting. */
   counts: Counts | null;
 };
-/** completed, failed and remaining are the last run's; review is proposals waiting for this task; accepted is what the record holds. */
+/** completed and remaining are the last run's; failed is the task's outstanding failures (`outstandingOf`); review is proposals waiting for this task; accepted is what the record holds. */
 export type Counts = { completed: number; review: number; failed: number; remaining: number; accepted: number };
 /** A direct action of the worklist. The screen maps `do` to a view or a call; it never chooses one itself. */
 export type ProcessAction = {
@@ -268,7 +283,7 @@ export function workView(input: { cover: Coverage; searched: EmbedCover | null; 
     if (active && run && !running) running = { task, run, of: run.total };
     if (state === 'review' && !review) review = { task, results: waitingCount };
     const accepted = kindSum(cover, kindsOf ?? ['text', 'document', 'image', 'pdf', 'audio', 'video'], field(task.output.field));
-    const counts = run || waitingCount ? { completed: run?.done ?? 0, review: waitingCount, failed: run?.failed ?? 0, remaining: run?.remaining ?? 0, accepted } : null;
+    const counts = run || waitingCount ? { completed: run?.done ?? 0, review: waitingCount, failed: outstandingOf(task), remaining: run?.remaining ?? 0, accepted } : null;
     return { task, works: worksOn(task, cover), modelName, leaves: external ? `Leaves this Mac: ${info!.provider}` : null, runs: SCHEDULE_WORDS[task.schedule] ?? task.schedule,
       last: lastWords(run, task, external), state, waitingFor: missing ?? (run?.state === 'waiting' ? run.reason : null), progress: active && run ? { done: run.done, of: run.total } : null, waitingCount, counts };
   });
@@ -280,9 +295,20 @@ export function workView(input: { cover: Coverage; searched: EmbedCover | null; 
 }
 
 // ---- the Process worklist ----
+/** A task's failures that still stand: its outstanding failures, or the last run's from an engine that does not count them. */
+export const outstandingOf = (task: TaskRow) => task.outstandingFailed ?? task.lastRun?.failed ?? 0;
+/** The failures view of a task: its outstanding failures; a run's own only from an engine that does not count them. */
+const failuresAction = (task: TaskRow, failed: number): ProcessAction => ({ do: 'failures', label: `See ${noun(failed, 'failure')}`, taskId: task.id,
+  ...(task.outstandingFailed === undefined && task.lastRun ? { runId: task.lastRun.runId } : {}) });
 /** The catch-all reason of rag_worker/task_runner._reason: the engine did not say why. */
 export const GENERIC_REASON = 'This item could not be done. Check the file and try again.';
-export type FailedItem = { path: string; reason: string | null };
+/** The catch-all of rag_worker/task_runner after ticket 01 (UNKNOWN_FAILURE): an error MultiWell does not recognise. */
+export const UNKNOWN_REASON = 'This item could not be done, for a reason MultiWell does not recognise. Run the task again for it.';
+/** Whether a reason says nothing about the cause: no reason, or one of the engine's catch-alls. Shown as "Cause not reported". */
+export const unreported = (reason: string | null | undefined) => !reason || reason === GENERIC_REASON || reason === UNKNOWN_REASON;
+export type FailedItem = { path: string; kind?: Kind; reason: string | null };
+export type FailureReason = { reason: string | null; count: number };
+export type ReasonFilter = string | null | (string | null)[];
 /** One item of a run as the ledger holds it: pending, done, skipped or failed, with the engine's reason. */
 export type RunItem = { path: string; state: 'pending' | 'done' | 'skipped' | 'failed' | string; reason: string | null };
 /** What a run kept and what is left. `pausedBy` is null when the run is not paused for one of these reasons;
@@ -326,7 +352,7 @@ function taskOutcome(line: TaskLine, cover: Coverage, open: ProcessAction | null
     status = parts.join(' · ');
     actions = items === 0 ? [{ do: 'files', label: 'Choose files' }]
       : counts?.review ? [{ do: 'review', label: `Review ${noun(counts.review, 'proposal')}`, taskId: task.id }]
-      : counts?.failed && run ? [{ do: 'failures', label: `See ${noun(counts.failed, 'failure')}`, taskId: task.id, runId: run.runId }]
+      : counts?.failed && run ? [failuresAction(task, counts.failed)]
       : !run ? [{ do: 'sample', label: 'Try a sample', taskId: task.id }]
       : counts?.remaining ? [{ do: 'run', label: 'Run', taskId: task.id }]
       : [{ do: 'task', label: 'Review task', taskId: task.id }];
@@ -371,12 +397,13 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
 
   const attention: Attention[] = [];
   for (const line of lines) {
-    const run = line.task.lastRun;
-    if (!run || !run.failed || ACTIVE.includes(run.state)) continue;
+    const run = line.task.lastRun, failed = outstandingOf(line.task);
+    if (!run || !failed || ACTIVE.includes(run.state)) continue;
     const kinds = kindsOfScope(line.task.scope), [one, many] = kinds ? unitOf(kinds) : ['item', 'items'];
-    attention.push({ id: `failed:${run.runId}`, kind: 'failed', failed: run.failed,
-      text: `Previous run of ${line.task.name}: ${noun(run.failed, one, many)} failed, ${noun(run.done, 'result')}.${run.reason ? ` ${run.reason}` : ''}`,
-      action: { do: 'failures', label: `See ${noun(run.failed, 'failure')}`, taskId: line.task.id, runId: run.runId } });
+    attention.push({ id: `failed:${line.task.id}`, kind: 'failed', failed,
+      text: run.failed === failed ? `Previous run of ${line.task.name}: ${noun(failed, one, many)} failed, ${noun(run.done, 'result')}.${run.reason ? ` ${run.reason}` : ''}`
+        : `${line.task.name}: ${noun(failed, one, many)} failed and ${failed === 1 ? 'has' : 'have'} not been done since.`,
+      action: failuresAction(line.task, failed) });
   }
   if (plan?.blocked) attention.push({ id: 'blocked:search', kind: 'blocked', failed: 0, text: `Make searchable by meaning cannot start. ${plan.blocked}`, action: { do: 'blocker', label: 'Show blocker' } });
 
@@ -399,7 +426,7 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
 export function causeWords(items: FailedItem[], failed: number): string {
   if (!items.length) return failed ? 'Cause not read yet.' : '';
   const given = new Map<string, number>();
-  for (const item of items) if (item.reason && item.reason !== GENERIC_REASON) given.set(item.reason, (given.get(item.reason) ?? 0) + 1);
+  for (const item of items) if (!unreported(item.reason)) given.set(item.reason!, (given.get(item.reason!) ?? 0) + 1);
   const partial = items.length < failed ? ` (from the first ${count(items.length)} of ${count(failed)})` : '';
   if (!given.size) return `Cause not reported${partial}.`;
   const unexplained = items.length - [...given.values()].reduce((sum, value) => sum + value, 0);

@@ -22,7 +22,9 @@ type Folders = { folders: { folderId: string; location?: { locationId: string } 
 /** What a scope review was asked for. `task`: a vault task, whose results go to the record as proposals. `catalogue`:
  * the existing catalogue route (transcription and image indexing), whose results stay in MultiWell's library.
  * `paths` are the vault paths of a saved selection scope, for Change scope; `items` are captured originals. */
-export type ScopeAsk = { purpose: 'task' | 'catalogue'; items: CollectionItem[]; paths?: string[]; from: 'files' | 'process' };
+export type ScopeAsk = { purpose: 'task' | 'catalogue'; items: CollectionItem[]; paths?: string[]; from: 'files' | 'process';
+  /** A retry of failed items of one run (ticket 05): confirming runs the task again on the ticked paths only. */
+  retry?: { taskId: string; runId: string | null } };
 
 /** One row of the review: a captured original, or a named path that is not listed now, with its reason. */
 export type ScopeEntry = { key: string; name: string; path: string | null; item: CollectionItem | null; reason: string | null };
@@ -80,6 +82,11 @@ export function consequenceWords(purpose: ScopeAsk['purpose'], n: number, record
   return `Uses ${n === 1 ? 'this original' : `these ${n} originals`} where ${n === 1 ? 'it is' : 'they are'}. Nothing is copied, renamed or changed. ${where} Confirming starts no model.`;
 }
 
+/** What confirming a retry does: only the ticked items run again. */
+export function retryWords(n: number): string {
+  return `Retries only ${n === 1 ? 'this one' : `these ${n}`}; other results are kept. ${n === 1 ? 'The original stays' : 'The originals stay'} where ${n === 1 ? 'it is' : 'they are'}; nothing is copied, renamed or changed. Confirming starts the retry. If the task's model is outside this Mac, you are asked before anything is sent.`;
+}
+
 /** The Choose files view. `onConfirm` receives the ticked rows: their vault paths for a task, their items for the catalogue. */
 export function ScopeReview({ session, browse, shell, ask, status, onConfirm, onCancel, onFiles, onProcess, onExplore, onVaults, onNew, onSwitch }: {
   session: VaultSession; browse: BrowseController; shell: FolderShell; ask: ScopeAsk; status?: ReactNode;
@@ -121,7 +128,7 @@ export function ScopeReview({ session, browse, shell, ask, status, onConfirm, on
         <div className="sr-head"><small>{vault.name} / Choose files</small><h2>Choose files — keep them in place</h2></div>
         <div className="pt-work">
           <section className="pt-list sr-list" aria-label="Originals to use" data-part="3">
-            <h3>Use these {plural(entries.length, 'original')}</h3>
+            <h3>{ask.retry ? 'Retry' : 'Use'} these {plural(entries.length, 'original')}</h3>
             <ul>{entries.map(entry => <li key={entry.key} data-scope-item={entry.key} className={changed.includes(entry.key) ? 'changed' : undefined}>
               <label><input type="checkbox" checked={ticked.has(entry.key) && usable(entry)} disabled={!usable(entry)} onChange={() => toggle(entry.key)} /> <span>{entry.name}</span></label>
               {(changed.includes(entry.key) || entry.reason) && <small>{changed.includes(entry.key) ? 'Changed since it was chosen. Refresh to use it as it is now.' : entry.reason}</small>}
@@ -130,14 +137,14 @@ export function ScopeReview({ session, browse, shell, ask, status, onConfirm, on
           </section>
           <section className="pt-next sr-what" aria-label="What happens" data-part="4">
             <h3>Keep files where they are</h3>
-            <p data-consequence>{n ? consequenceWords(ask.purpose, n, vault.record.name) : entries.length ? 'Tick at least one original to continue. Nothing has run.' : 'There are no originals to choose here. Nothing has run.'}</p>
+            <p data-consequence>{n ? ask.retry ? retryWords(n) : consequenceWords(ask.purpose, n, vault.record.name) : entries.length ? 'Tick at least one original to continue. Nothing has run.' : 'There are no originals to choose here. Nothing has run.'}</p>
             {changed.length > 0 && <div className="pt-notice warn" role="status" data-state="changed">
               <p>{changed.length === 1 ? `One original changed: ${changedNames[0]}.` : `${changed.length} originals changed: ${changedNames.join(', ')}.`} Refresh the selection and check it again before confirming.</p>
               <button type="button" className="vs-btn" onClick={refresh}>Refresh selection</button>
             </div>}
             {note && !changed.length && <div className="pt-notice" role="status">{note}</div>}
             <div className="pt-actions">
-              <button type="button" className="vs-btn pri" data-scope-confirm disabled={!n || changed.length > 0} onClick={confirm}>Use selected originals</button>
+              <button type="button" className="vs-btn pri" data-scope-confirm disabled={!n || changed.length > 0} onClick={confirm}>{ask.retry ? 'Retry selected originals' : 'Use selected originals'}</button>
               <button type="button" className="vs-btn" onClick={onCancel}>Cancel</button>
             </div>
             <details className="sr-details"><summary>Details</summary>

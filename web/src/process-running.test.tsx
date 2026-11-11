@@ -8,6 +8,7 @@
 // Scenes: running-active running-queued running-done running-blocking running-search
 //         recovery-paused recovery-interrupted recovery-changed recovery-away recovery-blocking recovery-unchecked blocker-pause recovery-changed-unnamed recovery-task-edited
 //         recovery-incompatible recovery-summary-fails recovery-stale running-interrupt-later   (review fixes, 6239381)
+//         recovery-retry   (ticket 05: a paused retry of two failed items resumes as itself)
 // The interval checks need --virtual-time-budget=120000.
 // Names, counts and files are the walkthrough's synthetic My pics example.
 import { createRef, useState } from 'react';
@@ -73,6 +74,7 @@ function world(name: string): World {
     w.summary = summary({ pausedBy: name === 'recovery-interrupted' ? 'interrupted' : 'person' });
     if (name === 'recovery-changed') { w.summary!.changedProposals = 2; w.summary!.changedPaths = [`${hex(10)}/Canal-01.jpg`, `${hex(10)}/Street-02.jpg`]; }
     if (name === 'recovery-changed-unnamed') { w.summary!.changedProposals = 2; w.summary!.changedPaths = null; }
+    if (name === 'recovery-retry') { w.tasks[0].lastRun = run('paused', 0, 2, { runId: 'run-retry' }); w.summary = summary({ kept: 0, pending: 2, pausedBy: 'person' }); w.items = w.items.slice(2, 4).map(item => ({ ...item, state: 'pending' })); }
     if (name === 'recovery-unchecked') { w.summary!.changedProposals = null; w.summary!.changedPaths = null; }
     if (name === 'recovery-incompatible') w.summary!.compatible = false;
     if (name === 'recovery-summary-fails') w.summary = null;
@@ -105,7 +107,7 @@ window.archiveDesktop = {
       try { if (later?.reply === 'slow') await delay(6000); return answer; } finally { inFlight--; }
     },
     pause: async (_vault: string, id: string) => { calls.push(`pause:${id}`); W.tasks[0].lastRun = run('paused', 12, 53); W.summary = { ...W.summary!, pausedBy: 'person' }; return W.tasks[0].lastRun; },
-    run: async (_vault: string, id: string) => { calls.push(`run:${id}`); W.tasks[0].lastRun = run('running', 12, 53); return W.tasks[0].lastRun; },
+    run: async (_vault: string, id: string, runId?: string) => { calls.push(runId === undefined ? `run:${id}` : `run:${id}:${runId}`); W.tasks[0].lastRun = runId === 'run-retry' ? run('running', 0, 2, { runId }) : run('running', 12, 53); return W.tasks[0].lastRun; },
     stop: async (_vault: string, id: string) => { calls.push(`stop:${id}`); return run('stopped', 12, 53); },
     failures: async () => ({ failures: [] }), reviewItems: async () => ({ items: [], nextOffset: null, unreadable: 0 }), archiveItems: async () => ({ items: [], categories: [], nextOffset: null, unreadable: 0 }),
     // The worker is free after the pause, so the next read has no blocker.
@@ -133,6 +135,7 @@ const START: Record<string, ProcessView> = {
   'running-queued': { at: 'running', taskId: 'make-searchable', runId: 'run-search' }, 'running-search': { at: 'running', taskId: 'make-searchable', runId: 'run-search' },
   'running-blocking': { at: 'running', taskId: 'describe-pictures', runId: 'run-pics' }, 'blocker-pause': { at: 'blocker' },
   'running-interrupt-later': { at: 'running', taskId: 'describe-pictures', runId: 'run-pics' },
+  'recovery-retry': { at: 'recovery', taskId: 'describe-pictures', runId: 'run-retry' },
   'recovery-blocking': { at: 'recovery', job: { name: 'Read scanned text', vaultName: 'Research archive', completed: 18, queued: 120, paused: true } },
 };
 function Harness({ start }: { start: ProcessView }) {
@@ -229,7 +232,11 @@ async function checks() {
   check(enabled('Resume unchanged work') && enabled('Keep paused and browse') && !buttons('Review changed files').length && !buttons('Reconnect and recheck').length, 'paused: resume or keep browsing');
   twoBars('recovery');
   await click('Resume unchanged work');
-  check(calls.includes('run:describe-pictures') && await until(() => runningState() === 'active'), 'paused: Resume uses the existing Run and returns to running');
+  check(calls.includes('run:describe-pictures:run-pics') && await until(() => runningState() === 'active'), 'paused: Resume carries on this run through the existing Run and returns to running');
+  // Ticket 05: a paused retry resumes as itself; Resume never asks for a run of the whole scope.
+  await scene('recovery-retry', () => recoveryState() === 'paused' && enabled('Resume unchanged work'), 'paused retry, resumable');
+  await click('Resume unchanged work');
+  check(calls.includes('run:describe-pictures:run-retry') && !calls.includes('run:describe-pictures') && await until(() => runningState() === 'active'), `retry: Resume names the retry run, not the task's whole scope (${calls.filter(c => c.startsWith('run:')).join(',')})`);
   await scene('recovery-interrupted', () => recoveryState() === 'interrupted', 'interrupted state');
   check(text().includes('Work was interrupted') && text().includes('Resume checks the remaining 53 against their originals before reading them; the 12 kept are not redone.') && enabled('Resume unchanged work'), 'interrupted: explains and resumes only the remaining work');
   await scene('recovery-changed', () => recoveryState() === 'changed', 'changed state');

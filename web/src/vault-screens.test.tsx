@@ -10,6 +10,7 @@
 //         files-raw, files-away, files-empty (Files with a fake `archiveDesktop.tasks`: record reads, captions, the way into work),
 //         source-picture, source-document, source-audio, source-away (an opened item beside its readable record; ticket 16),
 //         scope-selected, scope-changed (Choose files: five captured originals; one changed since they were chosen)
+//         scope-retry (Choose files for a retry of two failed pictures, from Failed items)
 //         playlist-add, organise-playlist, playlist-playing, playlist-changed, source-links (playlists and links; ticket 15)
 import { createRoot } from 'react-dom/client';
 import App from './session-app';
@@ -19,7 +20,7 @@ import { usedWords, vaultAwayLine, awayWords, vaultPath } from './vault-api';
 import type { ItemRecord, Organisation, OrganisationDraft, TaskBridge } from './tasks-api';
 import { forgetShared } from './playlists';
 import { newVaultHint } from './new-vault-screen';
-import { scopeEntries } from './files-scope-review';
+import { retryWords, scopeEntries } from './files-scope-review';
 import './session-styles.css';
 import './archive-desktop.css';
 
@@ -152,7 +153,7 @@ window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
 const PICS = 4, PICS_FOLDER = hex(PICS * 1000), PICS_KEY = hex(PICS * 10 + 500);
 const PICS_NAMES = ['Canal-01.jpg', 'Street-02.jpg', 'Interview-01.wav', 'Notes.pdf', 'Canal-02.jpg', 'Workshop.pptx'];
 const picsPath = (name: string) => `${PICS_FOLDER}/${name}`;
-const files = { away: new Set<string>(), running: false, items: PICS_NAMES.length, records: {} as Record<string, ItemRecord>, calls: [] as string[] };
+const files = { away: new Set<string>(), running: false, failed: false, items: PICS_NAMES.length, records: {} as Record<string, ItemRecord>, calls: [] as string[] };
 const bare = (path: string): ItemRecord => ({ path, kind: 'image', original: 'available', accepted: [], pending: 0, tags: { person: [], machine: [] }, notes: '', revision: null });
 const described = (path: string): ItemRecord => ({ ...bare(path), revision: 'f'.repeat(64), fingerprint: 'a'.repeat(64), pending: 1, pendingTasks: [{ taskId: 'describe-pictures', count: 1 }],
   accepted: [{ field: 'description', text: 'A footbridge crosses a canal. Writing is too small to read.', model: 'Qwen2.5-VL 3B', provider: null, instructionVersion: 'describe-pictures.1', generatedAt: '2026-11-10T09:00:00Z' },
@@ -162,9 +163,17 @@ const picsSpec = (items = PICS_NAMES.length): Spec => ({ id: PICS, name: 'My pic
 const runningTask = { id: 'describe-pictures', name: 'Describe pictures', instruction: 'Describe it.', scope: { type: 'kind', kinds: ['image'] }, schedule: 'manual', review: true, created_at: '2026-11-10', version: 1,
   model: { source: 'multiwell', id: 'generation' }, output: { kind: 'description', field: 'description' },
   lastRun: { runId: 'run1', taskId: 'describe-pictures', mode: 'run', state: 'running', reason: null, review: true, total: 65, done: 12, skipped: 0, failed: 0, remaining: 53, sent: null, createdAt: '2026-11-10', finishedAt: null } };
+// A finished run of the same task that failed on two pictures, one with a reason and one without (ticket 05).
+const failedTask = { ...runningTask, lastRun: { ...runningTask.lastRun, runId: 'run-failed', state: 'finished', total: 2, done: 0, failed: 2, remaining: 0, finishedAt: '2026-11-10T10:00:00Z' }, outstandingFailed: 2 };
+const FAILED = [{ path: picsPath('Canal-01.jpg'), kind: 'image', reason: 'The model could not read this one.' }, { path: picsPath('Street-02.jpg'), kind: 'image', reason: null }];
 const noSearch = () => ({ kinds: {}, total: { items: files.items, embedded: 0, changed: 0, waiting: files.items, places: 0, words: 0 }, removed: 0, compatible: true });
 const tasksFake = {
-  list: async () => files.running ? [runningTask] : [],
+  list: async () => files.running ? [runningTask] : files.failed ? [failedTask] : [],
+  failures: async (_vault: string, _run: string, offset = 0, reason?: string | null | (string | null)[]) => ({ failures: offset ? [] : FAILED.filter(row => reason === undefined || (Array.isArray(reason) ? reason : [reason]).includes(row.reason)) }),
+  failureReasons: async () => [{ reason: 'The model could not read this one.', count: 1 }, { reason: null, count: 1 }],
+  outstandingFailures: async (_vault: string, _task: string, offset = 0) => { files.calls.push('outstandingFailures'); return { failures: offset ? [] : FAILED }; },
+  outstandingReasons: async () => [{ reason: 'The model could not read this one.', count: 1 }, { reason: null, count: 1 }],
+  retryItems: async (_vault: string, task: string, run: string, paths: string[]) => { files.calls.push(`retryItems:${task}:${run}:${paths.map(path => path.split('/').pop()).join('+')}`); return { ...failedTask.lastRun, runId: 'run-retry', state: 'starting', total: paths.length, failed: 0 }; },
   coverage: async () => ({ kinds: { image: { items: 2, recorded: 0, fields: {}, waiting: 0 } }, unreadable_records: 0 }),
   models: async () => ({ models: [], states: {} }),
   searchCoverage: async () => noSearch(),
@@ -181,7 +190,7 @@ const tasksFake = {
   },
 } as unknown as TaskBridge;
 const withTasks = (on: boolean) => { const desk = window.archiveDesktop as unknown as { tasks?: TaskBridge }; if (on) desk.tasks = tasksFake; else delete desk.tasks; };
-const resetFiles = () => { files.away.clear(); files.running = false; files.items = PICS_NAMES.length; files.records = {}; files.calls.length = 0; Object.assign(org, { entries: [], revision: null, n: 0 }); org.saves.length = 0; forgetShared(); };
+const resetFiles = () => { files.away.clear(); files.running = false; files.failed = false; files.items = PICS_NAMES.length; files.records = {}; files.calls.length = 0; Object.assign(org, { entries: [], revision: null, n: 0 }); org.saves.length = 0; forgetShared(); };
 
 // ---- Playlists and links (ticket 15): the vault's saved organisation, answered as the engine answers it ----
 const org = { entries: [] as Organisation[], revision: null as string | null, n: 0, saves: [] as { entry: OrganisationDraft; revision: string | null }[] };
@@ -223,6 +232,17 @@ const intoScope = async () => {
   for (const name of SCOPE_NAMES) await pick(name);
   await click('.fr-actions button', 'Process selected files');
   await until(() => q('[data-scope]'), 'Choose files');
+};
+/** Failed items of My pics, both checked, then Review selected retry: Choose files for the retry. */
+const intoRetry = async () => {
+  files.failed = true;
+  await intoPics();
+  await click('.vf-places button', 'Process and triage');
+  (await until(() => { const b = byText('.pt-row button', 'See 2 failures') as HTMLButtonElement | undefined; return b && !b.disabled && b; }, 'See 2 failures')).click();
+  await until(() => all('[data-failure-row]').length === 2, 'the failed items');
+  for (const box of all('[data-failure-row] input')) { (box as HTMLInputElement).click(); await delay(30); }
+  await click('[data-retry-confirm]', 'Review selected retry');
+  await until(() => q('[data-scope]'), 'Choose files for the retry');
 };
 const scopeBox = (name: string) => all('[data-scope-item]').find(row => row.querySelector('label span')?.textContent === name);
 const scopeTick = async (name: string) => { (scopeBox(name)!.querySelector('input') as HTMLInputElement).click(); await delay(30); };
@@ -417,6 +437,7 @@ const scenes: Record<string, () => Promise<void>> = {
   },
   'source-links': async () => { plantSources(); seedPlaylist(); await intoPics(); await openTile('Canal-01.jpg'); await until(() => q('[data-part=organisation] [data-link]') && q('.ph-pic img'), 'the picture with what includes it'); },
   'scope-selected': () => intoScope(),
+  'scope-retry': () => intoRetry(),
   'scope-changed': async () => { await intoScope(); files.away.add(PICS_KEY); await until(() => q('[data-state=changed]'), 'the changed notice', 20000); },
 };
 
@@ -786,6 +807,24 @@ async function checks() {
     files.away.delete(PICS_KEY);
     await click('[data-scope] .vs-btn', 'Cancel');
     await until(() => q('.fr-inspector'), 'Cancel returns to Files');
+  });
+
+  await filesSection('scope: retry of failed items', async () => {
+    await intoRetry();
+    check(q('.vf-places button[aria-pressed=true]')?.textContent === 'Files', 'the retry is reviewed in Choose files, a view of Files');
+    same(all('[data-scope-item] label span').map(el => el.textContent), ['Canal-01.jpg', 'Street-02.jpg'], 'the review lists the two checked failed items by name');
+    same(text('[data-consequence]'), retryWords(2), 'the consequence of a retry');
+    check(text('[data-consequence]').startsWith('Retries only these 2; other results are kept.'), `the retry copy: ${text('[data-consequence]')}`);
+    const confirm = () => q('[data-scope-confirm]') as HTMLButtonElement;
+    same(confirm().textContent, 'Retry selected originals', 'the confirmation says it retries');
+    check(!files.calls.some(call => call.startsWith('retryItems')), 'nothing is retried before it is confirmed');
+    await scopeTick('Street-02.jpg');
+    check(text('[data-consequence]').startsWith('Retries only this one; other results are kept.'), 'unticking narrows the retry');
+    confirm().click();
+    await until(() => files.calls.some(call => call.startsWith('retryItems')), 'the retry');
+    same(files.calls.filter(call => call.startsWith('retryItems')), ['retryItems:describe-pictures:null:Canal-01.jpg'], 'only the confirmed item of the task\'s outstanding failures is retried');
+    check(files.calls.includes('outstandingFailures'), 'See 2 failures read the task\'s outstanding failures');
+    await until(() => q('.pt-row') && text().includes('retrying one item. Other results are kept.'), 'the worklist says the retry started');
   });
 
   await filesSection('scope: catalogue route', async () => {
