@@ -8,6 +8,7 @@ import type { ModelWork } from './models-session';
 import { taskBridge, timeWords, type TaskRow, type TaskSpec, type ReviewItem, type ReviewPage, type ReviewOffset, type TaskBridge } from './tasks-api';
 import { FailuresView, surfaceOf, Worklist, WORKLIST, type ProcessCalls, type ProcessView } from './process-worklist';
 import { BlockerView } from './process-blocker';
+import { RecoveryView, RunningView } from './process-running';
 import { TriageView, type Original } from './process-triage-queue';
 import type { Command } from './session-types';
 import './folder-screen.css';
@@ -131,6 +132,8 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
         <button className="vs-btn" disabled={!work.available} onClick={()=>onView({at:'task', taskId: work.view?.bound.topics, starter: work.view?.bound.topics ? undefined : 'topics'})}>Organise with category tags…</button>
       </>}/>}
       {surface === 'task' && <div className="pt-view">{choice ? <TaskPanel key={routeKey} vault={vault.vaultId} choice={choice} work={work} close={back}/> : <div className="pt-actions"><p role="status">{work.loaded ? 'This task is no longer in this vault.' : 'Reading this task…'}</p><button onClick={back}>Back to worklist</button></div>}</div>}
+      {surface === 'running' && <RunningView key={view.runId ?? view.taskId} vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} calls={calls} onOpenVault={onOpenProcess}/>}
+      {surface === 'recovery' && <RecoveryView key={view.runId ?? 'job'} vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} calls={calls} folders={vault.folders} onRecheck={()=>session.enter(vault.vaultId)}/>}
       {surface === 'blocker' && <BlockerView vault={vault.vaultId} vaultName={vault.name} work={work} go={onView} back={back} onOpenVault={onOpenProcess}/>}
       {surface === 'triage' && <TriageView vault={vault.vaultId} work={work} view={view} go={onView} back={back} original={original} onCommands={onCommands} onOrganise={onExplore}/>}
       {surface === 'failures' && <FailuresView key={view.runId} vault={vault.vaultId} work={work} view={view} back={back}/>}

@@ -221,6 +221,27 @@ def failures(run_id, limit, offset):
             (run_id, limit, offset))]
 
 
+def item_page(run_id, limit, offset):
+    with _db() as db:
+        return [dict(row) for row in db.execute(
+            'SELECT path,state,reason FROM task_run_items WHERE run_id=? ORDER BY seq,candidate LIMIT ? OFFSET ?', (run_id, limit, offset))]
+
+
+def pending_folders(run_id):
+    """Waiting items by the folder they are in: the first part of their path."""
+    with _db() as db:
+        return {row['folder']: row['n'] for row in db.execute(
+            "SELECT substr(path,1,instr(path,'/')-1) AS folder,count(*) n FROM task_run_items WHERE run_id=? AND state='pending' GROUP BY folder",
+            (run_id,))}
+
+
+def done_paths(run_id, limit):
+    """The distinct items this run made a result for, at most `limit` of them."""
+    with _db() as db:
+        return [row['path'] for row in db.execute(
+            "SELECT DISTINCT path FROM task_run_items WHERE run_id=? AND state='done' ORDER BY path LIMIT ?", (run_id, limit))]
+
+
 def items(run_id):
     with _db() as db:
         rows = db.execute('SELECT seq,candidate,path,kind,state,reason,result FROM task_run_items WHERE run_id=? ORDER BY seq,candidate', (run_id,)).fetchall()

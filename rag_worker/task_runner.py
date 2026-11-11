@@ -62,6 +62,9 @@ TEXT_CHANGED = 'The text of this file came out differently from the text you con
 BUSY = 'Another task is running. Run this one when it has finished.'
 PREPARE_LATE = 'Finding out what this run would send took too long, so nothing was sent.'
 PREPARE_SECONDS = 1800
+INTERRUPTED = 'Work was interrupted. Run the task to carry on.'
+SEND_CANCELLED = 'Cancelled. Nothing was sent.'
+CHANGES_CHECKED = 200      # records a run summary fingerprints again; beyond that, changed proposals are not checked
 UNKNOWN_FAILURE = 'This item could not be done, for a reason MultiWell does not recognise. Run the task again for it.'
 FAILURE_CATEGORIES = (  # in order: the first class an error is an instance of gives its sentence
     (MemoryError, 'This Mac ran out of memory on this item. Close other apps, then run the task again for it.'),
@@ -605,7 +608,7 @@ class TaskRuns:
     def _settled(self, run):
         """A run that says it is going, with no job behind it, was interrupted."""
         if run['state'] in ledger.ACTIVE and not self._holds(run['id']):
-            ledger.set_state(run['id'], 'paused', 'Work was interrupted. Run the task to carry on.')
+            ledger.set_state(run['id'], 'paused', INTERRUPTED)
             return ledger.run(run['id'])
         return run
 
@@ -765,7 +768,7 @@ class TaskRuns:
         if run['state'] == 'asking':
             tally = ledger.counts(run['id'])
             begun = tally['done'] + tally['skipped'] + tally['failed'] > 0
-            ledger.set_state(run['id'], 'paused' if begun else 'stopped', 'Cancelled. Nothing was sent.')
+            ledger.set_state(run['id'], 'paused' if begun else 'stopped', SEND_CANCELLED)
         return self.status(runId)
 
     # -- verbs
@@ -874,6 +877,65 @@ class TaskRuns:
         if type(offset) is not int or offset < 0:
             raise TaskError('Choose a page of the list.')
         return {'failures': ledger.failures(runId, PAGE, offset)}
+
+    # -- reads of one run, for the running and recovery views. They hold no control lock and write nothing: a run
+    # that says it is going with no job behind it is read as interrupted here, and `_settled` records that later.
+    def _own_run(self, run_id):
+        run = ledger.run(run_id) if isinstance(run_id, str) else None
+        if run is None or run['plan'].get('vault_id') != self.place.vault_id:
+            raise TaskError('This run no longer exists.')
+        return run
+
+    def runItems(self, runId, offset=0):
+        """One page of a run's items, in plan order: where each is, its state and the engine's reason."""
+        self._own_run(runId)
+        if type(offset) is not int or offset < 0:
+            raise TaskError('Choose a page of the list.')
+        return {'items': ledger.item_page(runId, PAGE, offset)}
+
+    def _paused_by(self, run):
+        if run['state'] in ledger.ACTIVE:
+            return None if self._holds(run['id']) else 'interrupted'
+        if run['state'] != 'paused':
+            return None
+        return {None: 'person', INTERRUPTED: 'interrupted', REVOKED: 'access', SEND_CANCELLED: 'send-cancelled'}.get(run['reason'])
+
+    def _changed_proposals(self, run):
+        """Originals whose proposals from this run's task no longer match them, so cannot be accepted. Only a run with
+        at most CHANGES_CHECKED results is checked; a larger one is None (not checked). A disconnected folder is not
+        read, and an original that cannot be read now counts as changed."""
+        paths = ledger.done_paths(run['id'], CHANGES_CHECKED + 1)
+        if len(paths) > CHANGES_CHECKED:
+            return None
+        changed = 0
+        for path in paths:
+            self._watch()
+            if path.split('/')[0] not in self.store.folders:
+                continue
+            try:
+                record = self.store.load(path)
+            except (RecordError, OSError):
+                continue
+            waiting = [p for p in record.pending_proposals() if record._task_of(p) == run['task_id']] if record else []
+            if not waiting:
+                continue
+            try:
+                now = self.store.identify(path).fingerprint
+            except (RecordError, OSError):
+                now = None
+            if now != record.meta['fingerprint'] or any(p.get('input_digest') != now for p in waiting):
+                changed += 1
+        return changed
+
+    def runSummary(self, runId):
+        """What a stopped-short run kept and what is left: why it is paused, how many waiting items are in a folder that
+        is not connected now, and how many originals changed under their proposals."""
+        run = self._own_run(runId)
+        tally = ledger.counts(run['id'])
+        folders = set(self.store.folders)
+        disconnected = sum(n for folder, n in ledger.pending_folders(run['id']).items() if folder not in folders)
+        return {'kept': tally['done'], 'pending': tally['pending'], 'failed': tally['failed'], 'pausedBy': self._paused_by(run),
+                'disconnected': disconnected, 'changedProposals': self._changed_proposals(run)}
 
     def sampleResults(self, runId):
         run = self._run_of(runId)
@@ -1161,12 +1223,12 @@ class TaskRuns:
 
 VERBS = {'archiveItems': ('offset', 'tag'), 'reviewItems': ('taskId', 'offset'), 'decideProposal': ('taskId', 'path', 'proposalId', 'action', 'revision', 'text'), 'list': (), 'get': ('taskId',), 'create': ('spec',), 'edit': ('taskId', 'changes'), 'run': ('taskId',),
          'sample': ('taskId', 'candidates'), 'status': ('runId',), 'pause': ('runId',), 'stop': ('runId',),
-         'failures': ('runId', 'offset'), 'sampleResults': ('runId',), 'coverage': (), 'reask': ('taskId', 'path'),
+         'failures': ('runId', 'offset'), 'runItems': ('runId', 'offset'), 'runSummary': ('runId',), 'sampleResults': ('runId',), 'coverage': (), 'reask': ('taskId', 'path'),
          'timeRange': ('taskId', 'scope', 'model'), 'tick': ('idleSeconds',), 'models': ('kind',),
          'askRun': ('taskId',), 'askSample': ('taskId', 'candidates'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',),
          'searchPlan': (), 'searchReadiness': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',)}
 # These reads do not admit work. Folder walks and readiness hold no control lock (browse_api).
-READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage'})
+READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage', 'runItems', 'runSummary'})
 
 
 def handle(manager, place, verb, args):

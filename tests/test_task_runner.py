@@ -1321,5 +1321,93 @@ class ProcessTriageTests(Base):
         self.assertIsNotNone(self.store().load(f'{ONE}/chosen.txt'))
         self.assertIsNone(self.store().load(f'{TWO}/outside.txt'))
 
+
+class RunSummaryTests(Base):
+    """The bounded reads behind the running and recovery views. They write nothing and hold no control lock."""
+
+    def started(self, count=4, folder=None, **changes):
+        for n in range(count):
+            write(folder or self.one, f'{n}.txt')
+        task = self.verb('create', spec=spec(**changes))
+        run_id = self.verb('run', taskId=task['id'])['runId']
+        return task, run_id
+
+    def ledger(self, read, *args):
+        with vault_store(self.place()):
+            return read(*args)
+
+    def summary(self, run_id, place=None):
+        return handle(self.manager, place or self.place(), 'runSummary', {'runId': run_id})
+
+    def test_a_person_pause_and_an_interruption_are_told_apart(self):
+        task, run_id = self.started()
+        calls = iter([False, False, True])
+        self.work(cancelled=lambda: next(calls, True))
+        self.assertEqual(self.summary(run_id), {'kept': 2, 'pending': 2, 'failed': 0, 'pausedBy': 'person', 'disconnected': 0, 'changedProposals': 0})
+
+        other, crashed = self.started(2, self.two, name='Crashes')
+        def crash(row, *args, **kwargs):
+            raise SystemExit('power cut')
+        with mock.patch.object(ledger, 'finish_item', crash), self.assertRaises(SystemExit):
+            self.work(crashed)
+        self.assertEqual(self.ledger(ledger.run, crashed)['state'], 'running')
+        self.assertEqual(self.summary(crashed)['pausedBy'], 'interrupted')
+        self.assertEqual(self.ledger(ledger.run, crashed)['state'], 'running', 'the summary is a read: it settles nothing')
+        self.verb('status', runId=crashed)
+        self.assertEqual(self.ledger(ledger.run, crashed)['reason'], runner.INTERRUPTED)
+        self.assertEqual(self.summary(crashed)['pausedBy'], 'interrupted')
+
+        self.ledger(ledger.set_state, crashed, 'paused', runner.REVOKED)
+        self.assertEqual(self.summary(crashed)['pausedBy'], 'access')
+        self.ledger(ledger.set_state, crashed, 'paused', runner.SEND_CANCELLED)
+        self.assertEqual(self.summary(crashed)['pausedBy'], 'send-cancelled')
+        self.ledger(ledger.set_state, crashed, 'finished')
+        self.assertIsNone(self.summary(crashed)['pausedBy'])
+
+    def test_waiting_items_in_a_folder_that_is_not_connected_are_counted(self):
+        for n in range(2):
+            write(self.one, f'{n}.txt')
+        for n in range(3):
+            write(self.two, f'{n}.txt')
+        task = self.verb('create', spec=spec())
+        run_id = self.verb('run', taskId=task['id'])['runId']
+        self.work(cancelled=lambda: True)
+        self.assertEqual(self.summary(run_id)['disconnected'], 0)
+        whole = self.place()
+        away = Place(VAULT, whole.record, whole.folders[:1])
+        self.assertEqual(self.summary(run_id, away)['disconnected'], 3)
+        self.assertEqual(self.summary(run_id, away)['pending'], 5)
+
+    def test_changed_originals_under_proposals_are_counted_within_the_bound(self):
+        task, run_id = self.started(3)
+        self.work()
+        self.assertEqual(self.summary(run_id)['changedProposals'], 0)
+        write(self.one, '1.txt', 'changed synthetic text')
+        self.assertEqual(self.summary(run_id)['changedProposals'], 1)
+        with mock.patch.object(runner, 'CHANGES_CHECKED', 2):
+            self.assertIsNone(self.summary(run_id)['changedProposals'], 'beyond the bound it is not checked')
+
+    def test_run_items_page_through_the_plan_and_refuse_other_runs(self):
+        task, run_id = self.started(3)
+        self.model.fail = {b'1.txt'}
+        self.work()
+        items = self.verb('runItems', runId=run_id)['items']
+        self.assertEqual([(row['path'], row['state']) for row in items], [(f'{ONE}/0.txt', 'done'), (f'{ONE}/1.txt', 'failed'), (f'{ONE}/2.txt', 'done')])
+        self.assertEqual(items[1]['reason'], 'The model could not read this one.')
+        self.assertEqual(set(items[0]), {'path', 'state', 'reason'})
+        self.assertEqual(len(self.verb('runItems', runId=run_id, offset=2)['items']), 1)
+        for bad in (-1, '0', 1.5):
+            with self.assertRaises(TaskError):
+                self.verb('runItems', runId=run_id, offset=bad)
+        foreign = self.ledger(ledger.new_run, task['id'], 'run', self.ledger(ledger.run, run_id)['plan'] | {'vault_id': 'b' * 32}, 'paused')
+        for verb in ('runItems', 'runSummary'):
+            with self.assertRaises(TaskError):
+                self.verb(verb, runId=foreign)
+            with self.assertRaises(TaskError):
+                self.verb(verb, runId='missing')
+            with self.assertRaises(TaskError):
+                self.verb(verb, runId=run_id, vaultId='b' * 32)
+            self.assertIn(verb, runner.READ_ONLY_VERBS)
+
 if __name__ == '__main__':
     unittest.main()

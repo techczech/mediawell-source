@@ -1,0 +1,60 @@
+// The global work line (contracts `running`, `files:working`; checks C4, C5): the work going on now, in the bottom
+// status of every place of a vault, so it stays in view while the person browses. This vault's running, queued and
+// paused runs come from its own task list; another vault's job comes only from the blocker main lets this window see
+// (task, vault name and counts, never its run). Each entry opens where that work is shown.
+import type { ModelWork } from './models-session';
+import type { ProcessView } from './process-worklist';
+import { count, type Blocker, type TaskRow } from './tasks-api';
+
+const OPERATION: Record<string, string> = { task: 'A task', import: 'Adding files to the library', process: 'Library processing', download: 'A model download' };
+/** The job's own name: its task's, or the model it downloads; otherwise what kind of work it is. */
+export const jobName = (blocker: Blocker) => blocker.taskName || (blocker.operation === 'download' && blocker.model ? `Downloading ${blocker.model}` : OPERATION[blocker.operation] ?? 'An unidentified job');
+
+/** Where Show job goes for the job holding the worker: this vault's run, another vault's Process, or Settings for a
+ * download. Null when there is nowhere it can be shown. */
+export function showJob(blocker: Blocker | null | undefined, vaultId: string, tasks: TaskRow[], go: (view: ProcessView) => void, onOpenVault?: (vaultId: string) => void): (() => void) | null {
+  if (!blocker) return null;
+  if (blocker.vaultId === vaultId) {
+    const task = tasks.find(entry => entry.lastRun?.runId === blocker.runId);
+    return blocker.runId || task ? () => go({ at: 'running', taskId: task?.id, runId: blocker.runId ?? undefined }) : null;
+  }
+  if (blocker.vaultId) return onOpenVault ? () => onOpenVault(blocker.vaultId!) : null;
+  if (blocker.operation === 'download') return () => void window.archiveDesktop?.openSettings?.('models');
+  return null;
+}
+
+export type WorkEntry = { id: string; text: string; open: (() => void) | null; action?: string };
+
+/** The entries of the line, in the order they are said: this vault's running run, its queued runs, another vault's job
+ * holding the worker, then the first paused run, whose results are kept. A failed worker read shows no other job. */
+export function workEntries({ vaultId, work, onWork, onOpenVault }: { vaultId: string; work: Pick<ModelWork, 'view' | 'tasks' | 'plan' | 'planError'>; onWork: (view: ProcessView) => void; onOpenVault?: (vaultId: string) => void }): WorkEntry[] {
+  const entries: WorkEntry[] = [];
+  const blocker = work.planError ? null : work.plan?.blocker ?? null;
+  const elsewhere = blocker && blocker.vaultId !== vaultId ? blocker : null;
+  const running = work.view?.running;
+  if (running) entries.push({ id: `running:${running.run.runId}`, text: `${running.task.name} · ${count(running.run.done)} of ${count(running.of)} complete`,
+    open: () => onWork({ at: 'running', taskId: running.task.id, runId: running.run.runId }) });
+  // Queued work waits behind the job holding the worker. Another vault's job follows as its own entry, so the line
+  // says "behind" once, there, and stays short enough for Show job to fit.
+  const queued = work.tasks.filter(entry => entry.lastRun?.state === 'queued');
+  for (const task of queued) {
+    const behind = blocker && !elsewhere && !running ? ` · behind ${jobName(blocker)}` : '';
+    entries.push({ id: `queued:${task.lastRun!.runId}`, text: `${task.name} · queued, not running${behind}`, open: () => onWork({ at: 'running', taskId: task.id, runId: task.lastRun!.runId }) });
+  }
+  if (elsewhere) {
+    const where = elsewhere.vaultId ? ` · ${elsewhere.vaultName ?? 'another vault'}` : '';
+    const progress = elsewhere.queued > 0 ? ` · ${count(elsewhere.completed)} of ${count(elsewhere.queued)} complete` : '';
+    entries.push({ id: 'elsewhere', text: `${queued.length ? 'behind ' : ''}${jobName(elsewhere)}${where}${progress}`, open: showJob(elsewhere, vaultId, work.tasks, onWork, onOpenVault), action: 'Show job' });
+  }
+  const paused = work.tasks.find(entry => entry.lastRun?.state === 'paused');
+  if (paused && !running) entries.push({ id: `paused:${paused.lastRun!.runId}`, text: `${paused.name} · paused · ${count(paused.lastRun!.done)} of ${count(paused.lastRun!.total)} kept`,
+    open: () => onWork({ at: 'recovery', taskId: paused.id, runId: paused.lastRun!.runId }) });
+  return entries;
+}
+
+export function WorkLine(props: { vaultId: string; vaultName: string; work: ModelWork; onWork: (view: ProcessView) => void; onOpenVault?: (vaultId: string) => void }) {
+  const entries = workEntries(props);
+  return <>{entries.map(entry => <span key={entry.id} data-work={entry.id.split(':')[0]}> · {entry.action
+    ? <>{entry.text}{entry.open && <> · <button type="button" className="fo-textbtn" onClick={entry.open}>{entry.action}</button></>}</>
+    : entry.open ? <button type="button" className="fo-textbtn" onClick={entry.open}>{entry.text}</button> : entry.text}</span>)}</>;
+}

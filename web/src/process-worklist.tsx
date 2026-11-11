@@ -6,6 +6,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { ModelWork } from './models-session';
 import type { VaultSession } from './vault-session';
 import { causeWords, count, noun, taskBridge, type FailedItem, type Outcome, type ProcessAction } from './tasks-api';
+import { WorkLine } from './process-work-line';
 
 /** Where the Process place is. Views other than worklist, task, searchable, failures and triage are filled by later
  * tickets; until then `surfaceOf` sends them to the existing surface that does their work. */
@@ -14,17 +15,23 @@ export type ProcessView = {
   taskId?: string; runId?: string;
   /** A starter that has no saved task yet: the task view opens its draft, and saving it creates the task. */
   starter?: 'transcribe' | 'describe' | 'scans' | 'topics' | 'faces';
+  /** Recovery after pausing the job that held the worker (state `blocking`): that job as it was when its pause was
+   * asked for. It may be another vault's, so it is named and counted, never read again from here. */
+  job?: PausedJob;
 };
+export type PausedJob = { name: string; vaultName: string; completed: number; queued: number; paused: boolean };
 export const WORKLIST: ProcessView = { at: 'worklist' };
 /** The surface each view is drawn on today. */
-export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'searchable' | 'blocker' | 'failures' | 'triage' {
+export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'searchable' | 'blocker' | 'failures' | 'triage' | 'running' | 'recovery' {
   switch (view.at) {
     case 'triage': return 'triage';                                 // the whole review queue (process-triage-queue.tsx)
     case 'task': case 'compare': return 'task';                     // side-by-side samples live in the task panel
     case 'searchable': return 'searchable';
     case 'blocker': return 'blocker';                                 // process-blocker.tsx
     case 'failures': return view.runId ? 'failures' : 'worklist';
-    default: return 'worklist';                                     // running, recovery, complete: the worklist rows say it
+    case 'running': return view.runId || view.taskId ? 'running' : 'worklist';      // process-running.tsx
+    case 'recovery': return view.runId || view.job ? 'recovery' : 'worklist';
+    default: return 'worklist';                                     // complete: the worklist rows say it
   }
 }
 
@@ -145,15 +152,12 @@ export function FailuresView({ vault, work, view, back }: { vault: string; work:
 }
 
 /** The bottom status of a vault's places: vault · search coverage · record folder · current work. */
-export function VaultStatus({ session, work, onWork }: { session: VaultSession; work: ModelWork; onWork: (view: ProcessView) => void }) {
+export function VaultStatus({ session, work, onWork, onOpenVault }: { session: VaultSession; work: ModelWork; onWork: (view: ProcessView) => void; onOpenVault?: (vaultId: string) => void }) {
   const vault = session.current?.view;
   if (!vault) return null;
   const total = work.searched?.total;
-  const running = work.view?.running;
-  const queued = work.tasks.find(task => task.lastRun?.state === 'queued');
   return <span className="pt-status">
     {vault.name} · {total ? `${count(total.embedded)} of ${count(total.items)} searchable by meaning` : 'search coverage not read yet'} · Records: {vault.record.name}{vault.record.state === 'away' ? ' (not connected)' : ''}
-    {running && <> · <button type="button" className="fo-textbtn" onClick={() => onWork({ at: 'running', taskId: running.task.id, runId: running.run.runId })}>{running.task.name} · {count(running.run.done)} of {count(running.of)} complete</button></>}
-    {queued && <> · <button type="button" className="fo-textbtn" onClick={() => onWork({ at: 'running', taskId: queued.id, runId: queued.lastRun!.runId })}>{queued.name} · queued</button></>}
+    <WorkLine vaultId={vault.vaultId} vaultName={vault.name} work={work} onWork={onWork} onOpenVault={onOpenVault} />
   </span>;
 }

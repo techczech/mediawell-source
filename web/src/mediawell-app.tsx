@@ -20,6 +20,7 @@ import { useVaultSession } from './vault-session';
 import { UNCONFIRMED } from './vault-api';
 import { ModelsScreen } from './models-screen';
 import { VaultStatus, WORKLIST, type ProcessView } from './process-worklist';
+import { WorkLine } from './process-work-line';
 import { ShelfScreen } from './model-shelf';
 import { FindScreen, locate } from './find-screen';
 import { useModelWork } from './models-session';
@@ -322,10 +323,11 @@ export default function MediaWellApp() {
   // Where Process and triage is: its worklist or one of its views. Opening the place shows the worklist; other places open a view directly.
   const [processView,setProcessView]=useState<ProcessView>(WORKLIST);
   const openProcess=(view: ProcessView=WORKLIST) => { setProcessView(view); setPlace('models'); };
-  const queuedTask=vaultWork.tasks.find(task=>task.lastRun?.state==='queued');
-  // Files keeps its own record bar (ticket 03); Process and Explore show the drawn status line.
-  const vaultProgress=<>{queuedTask && <button type="button" className="fo-textbtn" onClick={()=>openProcess({ at: 'running',taskId: queuedTask.id,runId: queuedTask.lastRun!.runId })}>{queuedTask.name}: queued</button>}{vaultWork.searched && <span>{vaultWork.searched.total.embedded} of {vaultWork.searched.total.items} searchable by meaning</span>}{vaultWork.view?.running && <button type="button" className="fo-textbtn" onClick={()=>openProcess({ at: 'running',taskId: vaultWork.view!.running!.task.id,runId: vaultWork.view!.running!.run.runId })}>{vaultWork.view.running.task.name}: {vaultWork.view.running.run.done} of {vaultWork.view.running.of}</button>}</>;
-  const vaultStatus=<VaultStatus session={session} work={vaultWork} onWork={openProcess} />;
+  // Another vault's Process, where the job holding the worker is shown (the global work line's Show job).
+  const openVaultProcess=(id: string) => { openOn.current='models'; void session.enter(id).then(done => { if(!done) openOn.current=null; }); };
+  // Files keeps its own record bar (ticket 03); Process and Explore show the drawn status line. Both carry the work line.
+  const vaultProgress=<>{vaultWork.searched && <span>{vaultWork.searched.total.embedded} of {vaultWork.searched.total.items} searchable by meaning</span>}{session.current && <WorkLine vaultId={session.current.view.vaultId} vaultName={session.current.view.name} work={vaultWork} onWork={openProcess} onOpenVault={openVaultProcess} />}</>;
+  const vaultStatus=<VaultStatus session={session} work={vaultWork} onWork={openProcess} onOpenVault={openVaultProcess} />;
   /** Where the next vault opens: Models, right after New vault saved starter tasks. */
   const openOn=useRef<Place|null>(null);
   useEffect(() => { setPlace(openOn.current??'files'); setProcessView(WORKLIST); openOn.current=null; },[openedId]);
