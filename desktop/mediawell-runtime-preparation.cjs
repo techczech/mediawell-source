@@ -99,6 +99,7 @@ function validStage(record, id) {
     && optional(record.process, p => isObject(p) && Number.isSafeInteger(p.pgid) && p.pgid > 1)
     && optional(record.install, i => isObject(i) && /^[a-f0-9]{16}$/.test(i.attempt) && isObject(i.dirs) && Object.keys(i.dirs).every(k => OUTPUT.includes(k)) && Object.values(i.dirs).every(isIdent))
     && optional(record.selectedTask, value => isObject(value) && optional(value.runtimeBinding, isHash) && /^[a-f0-9]{32}$/.test(value.operationId) && Array.isArray(value.catalogueIds) && value.catalogueIds.length > 0 && value.catalogueIds.length <= 512 && value.catalogueIds.every(id => typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(id)))
+    && optional(record.vaultTask, value => isObject(value) && optional(value.runtimeBinding, isHash) && /^[a-f0-9]{32}$/.test(value.vaultId) && typeof value.taskId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(value.taskId) && Number.isSafeInteger(value.version) && value.version > 0 && typeof value.label === 'string' && value.label.length > 0 && value.label.length <= 200 && strings(value.roles) && value.roles.length > 0)
     && optional(record.roles, strings) && optional(record.retained, strings) && optional(record.acknowledged, strings);
 }
 
@@ -706,7 +707,8 @@ function groupAlive(pgid) {
 function publicProgress(record) {
   const total = record.artifacts?.reduce((n, a) => n + a.downloadBytes, 0) ?? null;
   const done = record.artifacts?.filter(a => record.verified?.[a.sha256]).reduce((n, a) => n + a.downloadBytes, 0) ?? null;
-  return { ...(record.selectedTask ? {selectedTask:{operationId:record.selectedTask.operationId,catalogueIds:[...record.selectedTask.catalogueIds]}} : {}), job: record.id, state: record.state, phase: record.phase, code: record.code ?? null, reason: record.reason ?? null, groups: record.groups ?? [], planId: record.planId ?? null, identity: record.identity ?? null,
+  return { ...(record.selectedTask ? {selectedTask:{operationId:record.selectedTask.operationId,catalogueIds:[...record.selectedTask.catalogueIds]}} : {}),
+    ...(record.vaultTask ? { vaultTask: { vaultId: record.vaultTask.vaultId, taskId: record.vaultTask.taskId, version: record.vaultTask.version, label: record.vaultTask.label, roles: [...record.vaultTask.roles] } } : {}), job: record.id, state: record.state, phase: record.phase, code: record.code ?? null, reason: record.reason ?? null, groups: record.groups ?? [], planId: record.planId ?? null, identity: record.identity ?? null,
     packages: { total: record.artifacts?.length ?? 0, verified: record.artifacts?.filter(a => record.verified?.[a.sha256]).length ?? 0, bytes: total, verifiedBytes: done },
     components: (record.artifacts || []).map(a => ({ name: a.name, version: a.version, bytes: a.downloadBytes, state: record.verified?.[a.sha256] ? 'verified' : 'missing', source: record.verified?.[a.sha256]?.source ?? null })),
     measured: record.measured ?? null, installed: record.installed ?? null, health: record.health ? { ok: record.health.ok } : null, retained: record.retained ?? [], updatedAt: record.updatedAt ?? null };

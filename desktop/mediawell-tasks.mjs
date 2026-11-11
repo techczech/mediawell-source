@@ -29,14 +29,14 @@ const VERBS = {
   archiveItems: ['offset', 'tag'],
   reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
   list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId', 'runId'], sample: ['taskId', 'candidates'],
-  status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset', 'reason'], sampleResults: ['runId'], coverage: [], reask: ['taskId', 'path'],
+  status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset', 'reason'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], reask: ['taskId', 'path'],
   failureReasons: ['runId'], retryItems: ['taskId', 'runId', 'paths'], outstandingFailures: ['taskId', 'offset', 'reason'], outstandingReasons: ['taskId'],
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
   itemRecord: ['path'], recordStates: ['paths'],
 };
 const RECORD_READS = ['itemRecord', 'recordStates'];
 // Reads whose reply names items of the vault: fenced against a change of access while the engine answered.
-const CONTENT_READS = ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'failures', 'failureReasons', 'outstandingFailures', 'outstandingReasons'];
+const CONTENT_READS = ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'failures', 'failureReasons', 'outstandingFailures', 'outstandingReasons'];
 const MAX_RETRY = 512;
 const MAX_PATH = 4096;
 
@@ -146,6 +146,17 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     return { paused: true, vaultName, state: typeof view?.state === 'string' ? view.state : null };
   }
 
+  // The task a package preparation is bound to (mediawell-runtime-setup.mjs vaultTaskBinding), read here under this
+  // vault's grant like every task call, and checked to be still held after the reply. Only what the binding uses
+  // leaves; `held` says whether the grant it was read under still stands. Not a window verb: main calls it.
+  async function preparationTask(id, taskId, ...extra) {
+    if (extra.length || typeof taskId !== 'string') throw new TypeError('Invalid task request.');
+    const { result, epoch } = await send(id, 'get', { taskId });
+    stillAsking(id, epoch);
+    const model = result?.model && typeof result.model === 'object' ? { source: result.model.source, id: result.model.id } : null;
+    return { task: { id: result?.id, version: result?.version, label: result?.label, model }, held: () => vaults.stillHeld(id, epoch) };
+  }
+
   // Failures here are not anyone's to read: the next tick looks again, and a run says its own state.
   async function tick() {
     if (ticking || runtime.state?.status !== 'ready') return;
@@ -244,6 +255,7 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     searchReadiness: id => described(id, 'searchReadiness'),
     searchPlan: id => described(id, 'searchPlan'),
     pauseBlocking,
+    preparationTask,
     rebuildIndex,
     find,
     // With a run id, Resume of that run (a recovery view); without, Run of the task's whole scope.

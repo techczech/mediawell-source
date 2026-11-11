@@ -80,3 +80,5 @@
 .do-html th,.do-html td{border:1px solid #c3cfd4;padding:4px 8px;vertical-align:top;text-align:left}
 :root[data-theme=dark] .do-html th,:root[data-theme=dark] .do-html td{border-color:#3a4650}
 .do-html ul{list-style:disc}.do-html ol{list-style:decimal}
+/* Inside a vault the readable record is a column beside the page (source-record.css); away, the page area holds only the notice. */
+.do-mid .sr-away{margin-top:84px}

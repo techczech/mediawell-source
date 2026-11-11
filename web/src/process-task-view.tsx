@@ -4,10 +4,14 @@
 // A model already usable on this Mac is used as it is, with no setup step. A model that is not usable yet names the
 // concrete requirement and links to the existing Settings models action; it never states a download size or a time.
 // Saving creates or edits the task and nothing else: no sample and no run. Proposals are reviewed in triage.
+// When MultiWell's own model is on this Mac but the packages that run it are not, the task offers to prepare exactly
+// those packages for this saved task (task-preparation.tsx): the plan's exact bytes, an acknowledgement, then Use.
+// After that it offers Run and never runs on its own; a run that was waiting carries on through Run.
 import { useEffect, useRef, useState } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
 import { ALL_KINDS, MW_NAMES, kindsOfScope, noun, taskBridge, unitOf, type Coverage, type DesktopModelRow, type Kind, type OfferedModel, type TaskBridge, type TaskRow, type TaskSpec } from './tasks-api';
+import { TaskPreparation, preparationAvailable } from './task-preparation';
 import './process-task-view.css';
 
 /** rag_worker/task_scope.SAMPLE_SIZE: a sample is never more than this many items. */
@@ -138,6 +142,16 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
     if (alive.current) { setSaved(value); setSavedSpec(spec); } return value;
   };
   const need = requirementOf(spec.model, work.models, work.offered);
+  // Packages are what this view can prepare; model files keep their own licence and download in Settings.
+  const packagesNeeded = need.state === 'needs' && spec.model.source === 'multiwell' && work.models.find(entry => entry.id === spec.model.id)?.packages_ready === false;
+  const canPrepare = packagesNeeded && preparationAvailable();
+  const lastRun = saved ? work.tasks.find(entry => entry.id === saved.id)?.lastRun ?? null : null;
+  /** Saves the form as the task for a preparation review, under the same lock as every other change. Runs nothing. */
+  const saveForPreparation = async () => {
+    if (locked.current) throw new Error('Wait for the task to finish saving.');
+    locked.current = true; setBusy(true);
+    try { return await persist(); } finally { locked.current = false; if (alive.current) { setBusy(false); void work.reload(); } }
+  };
   const scope = eligibilityOf(spec, work.loaded ? work.cover : null, work.offered);
   const blocked = need.state === 'needs';
   const nothing = scope.eligible === 0;
@@ -198,8 +212,9 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
       {need.state === 'needs' && <div className="pt-notice warn" data-requirement>
         <p>{need.says}</p>
         <button type="button" className="vs-btn" onClick={() => void window.archiveDesktop?.openSettings?.('models')}>Review requirement</button>
-        <p>Download size is not known here. Nothing is downloaded or set up from this view.</p>
+        <p>{canPrepare ? 'Nothing is downloaded until you review the exact packages and agree.' : 'Download size is not known here. Nothing is downloaded or set up from this view.'}</p>
       </div>}
+      <TaskPreparation vault={vault} taskId={saved?.id ?? null} needed={canPrepare} changed={dirty} save={saveForPreparation} onActivated={() => void work.reload()} />
       <p>{need.state === 'ready' && need.where === 'leaves' ? `Items leave this Mac for ${need.provider ?? 'an external service'}; each run asks first.` : 'Nothing leaves this Mac.'} Accepted output keeps model, instruction and date.</p>
       <label>Model<select value={`${spec.model.source}:${spec.model.id}`} onChange={e => { const [source, ...id] = e.target.value.split(':'); setSpec({ ...spec, model: { source, id: id.join(':') } }); }}>
         <option value="multiwell:generation">{MW_NAMES.generation} · this Mac</option>
@@ -207,6 +222,7 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
         {work.offered.filter(m => !(m.source === 'multiwell' && ['generation', 'embedding', 'transcription'].includes(m.id))).map(m => <option key={`${m.source}:${m.id}`} value={`${m.source}:${m.id}`}>{m.name} · {m.runs === 'this-mac' ? 'this Mac' : m.provider ?? m.runs}{m.issue ? ` · ${m.issue}` : ''}</option>)}
       </select></label>
       <p>Duration has not been measured.</p>
+      {lastRun?.state === 'waiting' && <p data-waiting>{lastRun.reason ? `${lastRun.reason} ` : ''}This task’s run is waiting. Run carries on from where it got to.</p>}
       <button type="button" className="vs-btn pri" disabled={!ready || blocked || nothing || !!work.busy} onClick={() => void act(async () => { const task = await persist(); if (!alive.current) return; await work.run(task); })}>{runLabel}</button>
       {nothing && <p>No {scope.many} in this scope. Change the scope or choose files.</p>}
     </aside>

@@ -7,7 +7,8 @@
 import { useState } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
-import { count, noun, timeWords, type SearchPlan } from './tasks-api';
+import { count, noun, taskBridge, timeWords, type SearchPlan } from './tasks-api';
+import { SEARCH_TASK, TaskPreparation, preparationAvailable } from './task-preparation';
 import { missingWords, wordsHeld } from './search-coverage';
 import './search-coverage.css';
 
@@ -27,8 +28,9 @@ export function searchableGate(work: Pick<ModelWork, 'plan' | 'planError' | 'mod
 export const staysOnMac = (localOnly: boolean, plan: Pick<SearchPlan, 'runs' | 'leaves'> | null) => localOnly || (!!plan && plan.runs === 'this-mac' && plan.leaves === false);
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
 
-export function SearchableView({ vaultName, localOnly, work, go, back, onExplore }: {
-  vaultName: string; localOnly: boolean; work: ModelWork; go: (view: ProcessView) => void; back: () => void;
+export function SearchableView({ vault, vaultName, localOnly, work, go, back, onExplore }: {
+  /** The vault id: a preparation of Make searchable's packages is bound to this vault's own search task. */
+  vault: string; vaultName: string; localOnly: boolean; work: ModelWork; go: (view: ProcessView) => void; back: () => void;
   /** Explore, opened on Exact words. */
   onExplore?: () => void;
 }) {
@@ -42,6 +44,10 @@ export function SearchableView({ vaultName, localOnly, work, go, back, onExplore
   /** The whole-vault task Make searchable runs: its task view names what it needs and prepares it. */
   const searchTask = plan?.searchRun?.taskId ?? work.tasks.find(task => task.output.kind === 'embedding' && task.scope.type === 'vault')?.id;
   const review = () => searchTask ? go({ at: 'task', taskId: searchTask }) : void window.archiveDesktop?.openSettings?.('models');
+  // `searchable:setup`: the search model's packages are missing, so they are prepared for this vault's search task,
+  // which is saved first if it has never been (saving runs nothing). Model files stay with Settings → Models.
+  const packages = work.models.find(row => row.id === 'embedding')?.packages_ready === false && preparationAvailable();
+  const saveSearchTask = async () => { if (searchTask) return { id: searchTask }; const created = await taskBridge()!.create(vault, SEARCH_TASK); void work.reload(); return created; };
   const meaning = finding === 'meaning';
   const ready = plan?.model.status === 'ready';
   const leaves = meaning ? staysOnMac(localOnly, plan) : true;   // exact words are read by the engine on this Mac, with no model
@@ -83,7 +89,8 @@ export function SearchableView({ vaultName, localOnly, work, go, back, onExplore
         {meaning ? <>
           {gate.loading && <p role="status">Reading the search plan…</p>}
           {gate.claimed && <div className="pt-notice warn" data-gate="blocked"><p>A job claims the worker. {plan?.blocked ?? ''}</p><button type="button" className="vs-btn" onClick={() => go({ at: 'blocker' })}>Show which job</button></div>}
-          {gate.setup && <div className="pt-notice warn" data-gate="setup"><p>Required processing is unavailable. {plan?.blocked}</p><button type="button" className="vs-btn" onClick={review}>Review requirement</button></div>}
+          {gate.setup && <div className="pt-notice warn" data-gate="setup"><p>Required processing is unavailable. {plan?.blocked}</p><button type="button" className="vs-btn" onClick={review}>Review requirement</button>
+            <TaskPreparation vault={vault} taskId={searchTask ?? null} needed={packages} changed={false} save={saveSearchTask} onActivated={() => void work.reload()} /></div>}
           {gate.unknown && <div className="pt-notice warn" data-gate="unknown"><p role="alert">{work.planError}</p><button type="button" className="vs-btn" onClick={() => go({ at: 'blocker' })}>Check current worker status</button></div>}
           <div className="pt-actions">
             <button type="button" className="vs-btn pri" disabled={!plan || gate.unknown || !!plan.blocked || !ready || !!work.busy} onClick={() => void work.makeSearchable()}>Run reviewed work</button>

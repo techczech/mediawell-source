@@ -7,7 +7,8 @@
 // document-reader.ts and writes nothing anywhere. Presentations open as slides from a PDF the engine makes, and sheets,
 // old word processors and EPUB as its text: the engine does that work apart from the request, so this screen shows a
 // quiet Preparing note until it is done, and names a tool that is missing. The screen has no control for any of it. A password lives in this screen's form until it is handed to the
-// reader, once, and goes no further.
+// reader, once, and goes no further. Inside a vault the document's readable record sits beside the page (source-record.tsx);
+// a document whose folder is disconnected is not opened, the page area says so, and the page asked for is kept for when it is back.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
 import { ChevronLeft, ChevronRight, Eye, EyeOff, FileWarning, Images, ListPlus, Lock, TriangleAlert } from 'lucide-react';
 import type { BrowseController } from './mediawell-browse-controller';
@@ -17,6 +18,7 @@ import { refOf } from './mediawell-browse-text';
 import { DocumentRefused, isMadeFormat, isSlides, isTextFormat, openMadeText, openReader, openTextReader, preparedForm, type Reader, type TextReader } from './document-reader';
 import { documentFormat } from '../../shared/document-read.mjs';
 import { AppWindow } from './app-window';
+import { SourceAway, SourceRecord, type SourceEvidence } from './source-record';
 import './document-screen.css';
 
 export type DocumentShell = {
@@ -265,7 +267,7 @@ function TextNotes({ reader, cut, note }: { reader: TextReader; cut: boolean; no
   return notes.length ? <div className="do-note" data-part="notes" role="status">{notes.map(note => <span key={note}>{note}</span>)}</div> : null;
 }
 
-export function DocumentScreen({ browse, shell, documents, active, title, notices, status }: {
+export function DocumentScreen({ browse, shell, documents, active, title, notices, status, evidence }: {
   browse: BrowseController;
   shell: DocumentShell;
   /** The documents of the folder in the folder's own order. */
@@ -276,6 +278,8 @@ export function DocumentScreen({ browse, shell, documents, active, title, notice
   notices?: ReactNode;
   /** The screen's own note at the bottom left. */
   status?: ReactNode;
+  /** Inside a vault: the document's readable record, and whether its folder is away. */
+  evidence?: SourceEvidence | null;
 }) {
   const index = documents.findIndex(item => item.id === active.id);
   const back = () => browse.setMode('gallery');
@@ -283,11 +287,17 @@ export function DocumentScreen({ browse, shell, documents, active, title, notice
     back={{ label: `Back to ${title}`, onBack: back }}
     location={<span className="do-loc">{index >= 0 ? `Document ${count(index + 1)} of ${count(documents.length)}` : 'Document'}</span>}
     bindings={shell.bindings} onPalette={shell.onPalette} onCheat={shell.onCheat} onSettings={shell.onSettings} status={status}>
-    <Reading key={`${active.id}:${active.revision}`} item={active} browse={browse} notices={notices} onBack={back} />
+    {evidence?.away
+      ? <div className="do" role="group" aria-label="Document">{notices}<div className="do-body">
+          <section className="do-mid still" data-part="page"><SourceAway away={evidence.away} /></section>
+          <SourceRecord item={active} evidence={evidence} />
+        </div></div>
+      : <Reading key={`${active.id}:${active.revision}`} item={active} browse={browse} notices={notices} onBack={back}
+          aside={evidence ? <SourceRecord item={active} evidence={evidence} /> : null} />}
   </AppWindow>;
 }
 
-function Reading({ item, browse, notices, onBack }: { item: CollectionItem; browse: BrowseController; notices?: ReactNode; onBack: () => void }) {
+function Reading({ item, browse, notices, onBack, aside }: { item: CollectionItem; browse: BrowseController; notices?: ReactNode; onBack: () => void; aside?: ReactNode }) {
   const { reading, unlock, failed } = useReading(item, browse.recheck);
   const view = useRef<HTMLDivElement>(null);
   const asked = browse.leaf?.id === item.id ? browse.leaf : null;
@@ -349,6 +359,7 @@ function Reading({ item, browse, notices, onBack }: { item: CollectionItem; brow
           {reading.state === 'failed' && <div className="do-failed" role="alert"><FileWarning size={26} aria-hidden="true" /><b>{reading.message}</b></div>}
         </section>
       </>}
+      {aside}
     </div>
   </div>;
 }

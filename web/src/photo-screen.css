@@ -44,3 +44,7 @@
 .mw-app .ph-btn.pri{background:var(--green);border-color:var(--green);color:var(--surface);font-weight:600}
 .mw-app .ph-btn[aria-pressed=true]{background:var(--selected);border-color:var(--green);color:var(--green);font-weight:600}
 .mw-app .ph-btn:disabled{opacity:.45;cursor:default}
+/* Inside a vault the readable record is a column beside the stage (source-record.css). */
+.ph-row{flex:1;min-height:0;display:flex}
+.ph-row>.ph-stage{min-width:0}
+.ph-pic .sr-away{color:var(--text)}

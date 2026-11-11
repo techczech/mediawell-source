@@ -78,6 +78,9 @@ export type TaskBridge = {
    * new run of exactly these. A model outside this Mac is asked about in main's own question first, so the answer can
    * come back cancelled. */
   retryItems?(vault: string, task: string, run: string | null, paths: string[]): Promise<RunAnswer>;
+  /** One page of a run's items (200), in plan order, and what a stopped-short run kept and left (ticket 07). */
+  runItems?(vault: string, run: string, offset?: number): Promise<{ items: RunItem[] }>;
+  runSummary?(vault: string, run: string): Promise<RunSummary>;
   pause(vault: string, run: string): Promise<RunView>;
   stop(vault: string, run: string): Promise<RunView>;
   coverage(vault: string): Promise<Coverage>;
@@ -286,6 +289,16 @@ export const unreported = (reason: string | null | undefined) => !reason || reas
 export type FailedItem = { path: string; kind?: Kind; reason: string | null };
 export type FailureReason = { reason: string | null; count: number };
 export type ReasonFilter = string | null | (string | null)[];
+/** One item of a run as the ledger holds it: pending, done, skipped or failed, with the engine's reason. */
+export type RunItem = { path: string; state: 'pending' | 'done' | 'skipped' | 'failed' | string; reason: string | null };
+/** What a run kept and what is left. `pausedBy` is null when the run is not paused for one of these reasons;
+ * `disconnected` counts waiting items in a folder that is not connected now; `changedProposals` is null when the run
+ * made more results than the engine checks (shown as "not checked"). */
+export type RunSummary = { kept: number; pending: number; failed: number; pausedBy: 'person' | 'interrupted' | 'access' | 'send-cancelled' | null; disconnected: number; changedProposals: number | null;
+  /** The vault paths of the originals found changed (at most 200), or null when the check did not run or ran out of budget. */
+  changedPaths: string[] | null;
+  /** Whether the run still matches its saved task (the engine's own Run test). A run that does not is never resumed. */
+  compatible: boolean };
 export const ALL_KINDS: Kind[] = ['text', 'document', 'image', 'pdf', 'audio', 'video'];
 const UNITS: Record<Kind, [string, string]> = { image: ['picture', 'pictures'], pdf: ['PDF', 'PDFs'], audio: ['recording', 'recordings'], video: ['recording', 'recordings'], text: ['text file', 'text files'], document: ['document', 'documents'] };
 /** What a set of kinds is called: one word when they share one, otherwise items. */
@@ -424,6 +437,8 @@ export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; 
 export type AcceptedEntry = { field: string; text: string; model: string; provider: string | null; instructionVersion: string; generatedAt: string };
 export type ItemRecord = {
   path: string; kind: Kind; original: 'available' | 'missing' | 'changed' | 'away'; accepted: AcceptedEntry[]; pending: number;
+  /** The tasks the waiting results came from, most first. A result with no task is counted in `pending` only. Absent from older engines. */
+  pendingTasks?: { taskId: string; count: number }[];
   tags: { person: string[]; machine: string[] }; notes: string; revision: string | null; shortened?: boolean;
   /** False when the original was found but not compared with its record in full: too large, or it changed while read. */
   checked?: boolean;

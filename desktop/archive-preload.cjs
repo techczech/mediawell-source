@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
   runtimeSetup: Object.freeze({
     state: () => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'state' }),
     inspect: (roles, taskOperationId) => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'inspect', roles, ...(taskOperationId ? {taskOperationId} : {}) }),
+    inspectVaultTask: (vaultId, taskId) => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'inspect', vaultTask: { vaultId, taskId } }),
     recheck: plan => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'recheck', plan }),
     begin: (plan, review, acknowledge) => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'begin', plan, review, acknowledge }),
     pause: job => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'pause', job }),
@@ -42,7 +43,7 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
     close: locationId => ipcRenderer.invoke('mediawell:browse-close', locationId),
   }),
   // Tasks in a vault. Requests carry a vault id and the verb's own values, never where a file is.
-  tasks: Object.freeze(Object.fromEntries(['archiveItems', 'reviewItems', 'decideProposal', 'list', 'get', 'create', 'edit', 'run', 'sample', 'status', 'pause', 'stop', 'failures', 'failureReasons', 'retryItems', 'outstandingFailures', 'outstandingReasons', 'sampleResults', 'coverage', 'reask', 'timeRange', 'models', 'searchPlan', 'searchReadiness', 'searchCoverage', 'makeSearchable', 'itemRecord', 'recordStates', 'rebuildIndex', 'pauseBlocking', 'find']
+  tasks: Object.freeze(Object.fromEntries(['archiveItems', 'reviewItems', 'decideProposal', 'list', 'get', 'create', 'edit', 'run', 'sample', 'status', 'pause', 'stop', 'failures', 'failureReasons', 'retryItems', 'outstandingFailures', 'outstandingReasons', 'runItems', 'runSummary', 'sampleResults', 'coverage', 'reask', 'timeRange', 'models', 'searchPlan', 'searchReadiness', 'searchCoverage', 'makeSearchable', 'itemRecord', 'recordStates', 'rebuildIndex', 'pauseBlocking', 'find']
     .map(verb => [verb, (...args) => ipcRenderer.invoke(`mediawell:task-${verb}`, ...args)]))),
   // The Model shelf, shared by every vault. A key goes one way: nothing here ever returns one.
   modelShelf: Object.freeze({

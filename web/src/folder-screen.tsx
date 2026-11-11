@@ -155,19 +155,21 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
       {state.notice && <div className="mw-banner" role="status"><span>{state.notice}</span><button type="button" onClick={() => browse.dispatch({ type: 'dismiss-notice' })}>Dismiss</button></div>}
   </>;
 
+  // Inside a vault, each viewer shows the item's readable record beside its evidence.
+  const evidence = vault?.source && selected ? vault.source(selected) : null;
   const hiddenLabel = browse.hidden ? ` · ${selection.length === 1 ? 'outside filter' : `${count(browse.hidden)} outside filter`}` : '';
 
   // The link dialog is the Recording screen's "Add one you already have…"; it sits above the screen it was asked from.
   if (recording) return <>
     <RecordingScreen browse={browse} shell={shell} player={playback} recordings={shown.filter(item => isRecording(item.kind))} active={selected!} title={title}
-      rootUnavailable={rootUnavailable} notices={notices} status={status} />
+      rootUnavailable={rootUnavailable} notices={notices} status={status} evidence={evidence} />
     {browse.linking && selected && <LinkTextDialog target={selected} collections={state.order.map(key => state.collections[key])} onClose={browse.closeLink} onLinked={browse.text.refresh} />}
   </>;
 
   if (picture) return <PhotoScreen browse={browse} shell={shell} queue={queue} pictures={shown.filter(item => item.kind === 'image')} active={selected!} title={title} path={folder?.path ?? ''}
-    rootUnavailable={rootUnavailable} notices={notices} status={status} />;
+    rootUnavailable={rootUnavailable} notices={notices} status={status} evidence={evidence} />;
 
-  if (reading) return <DocumentScreen browse={browse} shell={shell} documents={shown.filter(item => item.kind === 'document' || isReadableDocument(item))} active={selected!} title={title} notices={notices} status={status} />;
+  if (reading) return <DocumentScreen browse={browse} shell={shell} documents={shown.filter(item => item.kind === 'document' || isReadableDocument(item))} active={selected!} title={title} notices={notices} status={status} evidence={evidence} />;
 
   return <AppWindow
     back={vault ? vault.back : onStart ? { label: 'Your vaults', onBack: onStart } : null}
