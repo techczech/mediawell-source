@@ -685,6 +685,13 @@ class ConversionBoundsTests(unittest.TestCase):
         self.fake_sips(f'{self.source}\n  pixelWidth: 8064\n  pixelHeight: 6048\n')   # a 48-megapixel iPhone photo
         task_models.as_jpeg(self.source, self.target)
 
+    def test_a_size_field_given_twice_is_refused_even_when_one_reads_well(self):
+        for probe in ('  pixelWidth: 16\n  pixelWidth: lots\n  pixelHeight: 12\n',
+                      '  pixelWidth: 16\n  pixelHeight: 12\n  pixelHeight: -3\n',
+                      '  pixelWidth: 16\n  pixelHeight: 12\n  pixelWidth:16\n'):
+            self.fake_sips(probe)
+            self.refused(task_models.CANNOT_CONVERT)
+
     def test_a_size_that_cannot_be_read_or_a_jpeg_out_of_bounds_is_refused(self):
         from PIL import Image
         for probe, code in (('pixelWidth: 16\n  pixelHeight: 12\n', 1), ('  pixelWidth: <nil>\n', 0), ('', 0),
@@ -703,6 +710,60 @@ class ConversionBoundsTests(unittest.TestCase):
 
 
 class PrivateCopySweepTests(unittest.TestCase):
+    def folders(self):
+        """(data, outside, a dead process's number), each folder removed afterwards."""
+        made = []
+        for _ in range(2):
+            folder = tempfile.TemporaryDirectory()
+            self.addCleanup(folder.cleanup)
+            made.append(Path(folder.name).resolve())
+        ended = subprocess.Popen(['/usr/bin/true'])
+        ended.wait()
+        return made[0], made[1], ended.pid
+
+    def test_a_data_folder_that_is_a_symlink_is_not_swept(self):
+        data, outside, dead = self.folders()
+        eligible = outside / f'.task-{dead}-abcdefgh'
+        eligible.mkdir()
+        (eligible / 'keep').write_text('x')
+        link = data / 'linked-data'
+        link.symlink_to(outside)
+        self.assertFalse(task_models.sweep_private_copies(link))
+        self.assertEqual((eligible / 'keep').read_text(), 'x')
+        (data / 'file-data').write_text('not a folder')
+        self.assertFalse(task_models.sweep_private_copies(data / 'file-data'))
+
+    def test_a_data_folder_swapped_for_a_symlink_after_listing_leaves_the_outside_alone(self):
+        base, outside, dead = self.folders()
+        data, moved = base / 'data', base / 'moved'
+        data.mkdir()
+        name = f'.task-{dead}-abcdefgh'
+        (data / name).mkdir()
+        (data / name / 'item-0.heic').write_bytes(b'x')
+        (outside / name).mkdir()
+        (outside / name / 'keep').write_text('x')
+        real = os.scandir
+
+        def listed_then_swapped(where):
+            if moved.exists():          # rmtree's own listings, after the sweep's
+                return real(where)
+            with real(where) as listing:
+                entries = list(listing)
+            data.rename(moved)          # between the listing and the removal, DATA becomes a symlink outside
+            data.symlink_to(outside)
+            return iter(entries)
+        with mock.patch('os.scandir', listed_then_swapped):
+            task_models.sweep_private_copies(data)
+        self.assertEqual((outside / name / 'keep').read_text(), 'x')
+        self.assertFalse((moved / name).exists(), 'the folder that was listed is the one removed')
+
+    def test_a_name_with_a_trailing_newline_is_not_ours(self):
+        data, _outside, dead = self.folders()
+        for name in (f'.task-{dead}-abcdefgh\n', '.convert-abcdefgh\n'):
+            (data / name).mkdir()
+        task_models.sweep_private_copies(data, earlier_versions=True)
+        self.assertEqual(sorted(path.name for path in data.iterdir()), sorted([f'.task-{dead}-abcdefgh\n', '.convert-abcdefgh\n']))
+
     def test_copies_left_by_a_killed_worker_are_swept_and_nothing_else(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

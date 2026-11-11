@@ -21,6 +21,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -69,8 +70,8 @@ CANNOT_CONVERT = 'This picture could not be converted into a form the model can 
 TOO_LARGE_TO_CONVERT = 'This picture is too large to convert into a form the model can read.'
 # The private folders the conversions and the local model's copies are made in, directly in DATA. The
 # owning process is in the name, so a sweep can tell a dead worker's leftovers from a live one's.
-PRIVATE_COPY = re.compile(r'^\.(?:task|convert)-([1-9][0-9]{0,9})-[a-z0-9_]{8}$')
-EARLIER_PRIVATE_COPY = re.compile(r'^\.(?:task|convert)-[a-z0-9_]{8}$')   # before the owner was named
+PRIVATE_COPY = re.compile(r'\.(?:task|convert)-([1-9][0-9]{0,9})-[a-z0-9_]{8}')          # whole names only (fullmatch)
+EARLIER_PRIVATE_COPY = re.compile(r'\.(?:task|convert)-[a-z0-9_]{8}')   # before the owner was named
 
 
 class ItemFailed(Exception):
@@ -353,27 +354,43 @@ def _alive(pid):
     return True
 
 
+def _swept(name, earlier_versions):
+    named = PRIVATE_COPY.fullmatch(name)
+    if named:
+        return not _alive(int(named.group(1)))
+    return earlier_versions and EARLIER_PRIVATE_COPY.fullmatch(name) is not None
+
+
 def sweep_private_copies(data, earlier_versions=False):
     """Removes the private folders a worker killed outright left behind: only folders directly in
     `data`, named as these are, whose owner is no longer running; never a symlink. Folders named
-    before the owner was are removed only when `earlier_versions` says no worker can be running."""
+    before the owner was are removed only when `earlier_versions` says no worker can be running.
+    `data` is held open as the one folder looked in and removed from, so a symlink put in its place,
+    before or during the sweep, leads nowhere. Returns whether it swept: never where `data` is not a
+    real folder or this Python cannot remove folders safely."""
+    if not shutil.rmtree.avoids_symlink_attacks:
+        return False
     try:
-        entries = list(os.scandir(data))
+        if not stat.S_ISDIR(os.lstat(data).st_mode):
+            return False
+        held = os.open(data, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
-        return
-    for entry in entries:
-        named = PRIVATE_COPY.match(entry.name)
-        if named:
-            if _alive(int(named.group(1))):
+        return False
+    try:
+        if not stat.S_ISDIR(os.fstat(held).st_mode):
+            return False
+        for entry in list(os.scandir(held)):
+            if not _swept(entry.name, earlier_versions):
                 continue
-        elif not (earlier_versions and EARLIER_PRIVATE_COPY.match(entry.name)):
-            continue
-        try:
-            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+            try:
+                if not stat.S_ISDIR(os.stat(entry.name, dir_fd=held, follow_symlinks=False).st_mode):
+                    continue
+                shutil.rmtree(entry.name, dir_fd=held)
+            except OSError:
                 continue
-        except OSError:
-            continue
-        shutil.rmtree(entry.path, ignore_errors=True)
+        return True
+    finally:
+        os.close(held)
 
 
 def _dimensions(source):
@@ -383,11 +400,17 @@ def _dimensions(source):
                               capture_output=True, text=True, timeout=PROBE_SECONDS, check=False)
     except (OSError, subprocess.SubprocessError, ValueError):
         raise ItemFailed(CANNOT_CONVERT) from None
-    widths = re.findall(r'^\s+pixelWidth: ([0-9]{1,9})$', said.stdout, re.MULTILINE)
-    heights = re.findall(r'^\s+pixelHeight: ([0-9]{1,9})$', said.stdout, re.MULTILINE)
-    if said.returncode != 0 or len(widths) != 1 or len(heights) != 1 or not int(widths[0]) or not int(heights[0]):
+    if said.returncode != 0:
         raise ItemFailed(CANNOT_CONVERT)
-    return int(widths[0]), int(heights[0])
+    lines = said.stdout.splitlines()
+    sides = []
+    for field in ('pixelWidth', 'pixelHeight'):
+        given = [line for line in lines if field in line]     # every mention counts: one, and well formed
+        value = re.fullmatch(rf'\s+{field}: ([1-9][0-9]{{0,8}})', given[0]) if len(given) == 1 else None
+        if value is None:
+            raise ItemFailed(CANNOT_CONVERT)
+        sides.append(int(value.group(1)))
+    return tuple(sides)
 
 
 def _checked_jpeg(target):
