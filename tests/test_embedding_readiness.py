@@ -130,3 +130,18 @@ class BlockerTests(SearchBase):
             self.assertEqual(self.verb('makeSearchable')['runId'], first['runId'])
             self.assertEqual(self.verb('tick', idleSeconds=0)['started'], None)
         self.assertEqual(len(self.manager.started), 1, 'never two runs at once')
+
+    def test_the_search_run_is_the_whole_vault_task_make_searchable_uses(self):
+        """Review finding 2: a queued embedding task over part of the vault is not Make searchable."""
+        part = self.verb('create', spec={**task_embedding.task_spec(), 'name': 'Search the texts', 'scope': {'type': 'kind', 'kinds': ['text']}})
+        with self.busy_elsewhere():
+            subset = self.verb('run', taskId=part['id'])
+            self.assertEqual(subset['state'], 'queued')
+            for verb in ('searchReadiness', 'searchPlan'):
+                self.assertIsNone(self.verb(verb)['searchRun'], f'{verb}: the subset run is not the vault search run')
+            whole = self.verb('makeSearchable')
+            self.assertNotEqual(whole['runId'], subset['runId'])
+            for verb in ('searchReadiness', 'searchPlan'):
+                seen = self.verb(verb)['searchRun']
+                self.assertEqual((seen['runId'], seen['state']), (whole['runId'], 'queued'), verb)
+                self.assertEqual(seen['taskId'], whole['taskId'])

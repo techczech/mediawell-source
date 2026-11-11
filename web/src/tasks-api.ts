@@ -33,6 +33,8 @@ export type SearchReadiness = {
   blocker?: Blocker | null;
   /** The only thing in the way is the job holding the worker, so Make searchable can be queued behind it. */
   queueable?: boolean;
+  /** The latest run of the whole-vault task Make searchable uses, as the engine identifies it; null before its first run. */
+  searchRun?: { taskId: string; runId: string; state: string } | null;
   model: { name: string; status: string; sizeBytes: number; downloadBytes: number };
 };
 export type SearchPlan = SearchReadiness & {

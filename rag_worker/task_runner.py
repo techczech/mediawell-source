@@ -1025,13 +1025,24 @@ class TaskRuns:
 
     def searchPlan(self):
         """Download, time and place for the whole vault, or why it cannot start."""
-        return search_plan(self.store, busy=self.manager.activity, watch=self._watch)
+        return search_plan(self.store, busy=self.manager.activity, watch=self._watch) | {'searchRun': self._search_run()}
 
     def searchReadiness(self):
         self._watch()
-        value = search_readiness(self.manager.activity())
+        value = search_readiness(self.manager.activity()) | {'searchRun': self._search_run()}
         self._watch()
         return value
+
+    def _search_task(self):
+        """The task behind Make searchable: the whole-vault embedding task, not one over part of the vault."""
+        ours = search_task()
+        return next((entry for entry in self.tasks.list() if entry['output']['kind'] == 'embedding' and entry['scope'] == ours['scope']), None)
+
+    def _search_run(self):
+        """Which run Make searchable is, and its state, so the window does not have to guess it from the task list."""
+        task = self._search_task()
+        runs = ledger.runs(task['id'], mode='run') if task else []
+        return {'taskId': task['id'], 'runId': runs[-1]['id'], 'state': runs[-1]['state']} if runs else None
 
     def searchCoverage(self):
         return search_coverage(self.store, self._watch)
@@ -1043,9 +1054,7 @@ class TaskRuns:
         reason = search_blocked(None)
         if reason:
             raise TaskError(reason)
-        ours = search_task()
-        task = next((entry for entry in self.tasks.list() if entry['output']['kind'] == 'embedding' and entry['scope'] == ours['scope']), None)
-        return self.run((task or self.tasks.create(ours))['id'])
+        return self.run((self._search_task() or self.tasks.create(search_task()))['id'])
 
     def askRebuild(self):
         """Main's first step on Rebuild: what would be lost, for its native question, and a one-use nonce that goes no

@@ -8,6 +8,7 @@
 // Scenes: work-fresh work-usual work-running work-waiting work-review work-localoff
 //         process-attention process-mixed process-review process-fresh   (contract `process`, its four states)
 //         blocker-active blocker-none blocker-unknown blocker-queued blocker-closed   (contract `blocker`; closed: its vault is not open)
+//         blocker-order-1 blocker-order-2 blocker-order-3   (a part-vault embedding task beside the whole-vault one, in each order)
 //         shelf-usual shelf-fresh shelf-downloading shelf-confirm shelf-packages shelf-failed shelf-lmoff shelf-keyadded shelf-addkey shelf-keyfailed
 //         find-this find-all find-some find-none
 import { createRef, useState } from 'react';
@@ -101,8 +102,13 @@ function world(name: string): World {
       w.plan = { ...w.plan, blocked: busy ? 'Read scanned text in another vault is running (18 of 120 items). Availability is checked automatically.' : null, blocker: busy ? job : null, queueable: busy };
       w.readFails = name === 'blocker-unknown';
       if (name === 'blocker-closed') w.pauseRefusal = 'Open Research archive to pause its work.';
-      if (name === 'blocker-queued') w.tasks = [task('Make searchable', ['image', 'document'], { source: 'multiwell', id: 'embedding' }, { id: 'make-searchable', scope: { type: 'vault' }, review: false,
-        output: { kind: 'embedding', field: 'embedding' }, lastRun: run('queued', 0, 70, { runId: 'run-search', reason: 'Another task is running. This one starts next.' }) })];
+      const embed = (whole: boolean, queued: boolean) => task(whole ? 'Make searchable' : 'Search the pictures', ['image'], { source: 'multiwell', id: 'embedding' }, { id: whole ? 'make-searchable' : 'search-pictures',
+        ...(whole ? { scope: { type: 'vault' } } : {}), review: false, output: { kind: 'embedding', field: 'embedding' },
+        lastRun: queued ? run('queued', 0, whole ? 70 : 65, { runId: whole ? 'run-search' : 'run-pictures', reason: 'Another task is running. This one starts next.' }) : null });
+      if (name === 'blocker-queued') w.tasks = [embed(true, true)];
+      if (name === 'blocker-order-1') w.tasks = [embed(false, true), embed(true, false)];
+      if (name === 'blocker-order-2') w.tasks = [embed(true, false), embed(false, true)];
+      if (name === 'blocker-order-3') w.tasks = [embed(false, false), embed(true, true)];
     }
     return w;
   }
@@ -116,12 +122,15 @@ function world(name: string): World {
   return w;
 }
 let W = world('work-fresh');
+/** As the engine answers: the plan, and the run of the whole-vault embedding task that Make searchable uses (task_runner._search_run). */
+const searchAnswer = () => { const whole = W.tasks.find(t => t.output.kind === 'embedding' && t.scope.type === 'vault');
+  return { ...structuredClone(W.plan), searchRun: whole?.lastRun ? { taskId: whole.id, runId: whole.lastRun.runId, state: whole.lastRun.state } : null }; };
 let removeFails = false;
 
 window.archiveDesktop = {
   version: 'synthetic-renderer',
   tasks: {
-    list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async () => { if (W.readFails) throw new Error('engine did not answer'); return structuredClone(W.plan); }, searchReadiness: async () => { if (W.readFails) throw new Error('engine did not answer'); return structuredClone(W.plan); },
+    list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async () => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(); }, searchReadiness: async () => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(); },
     pauseBlocking: async () => { calls.push('pauseBlocking'); if (W.pauseRefusal) throw new Error(`Error invoking remote method 'mediawell:task-pauseBlocking': BrowseRefused: ${W.pauseRefusal}`); return { paused: true, vaultName: 'Research archive', state: 'running' }; }, searchCoverage: async (vault: string) => structuredClone(FIND_COVER[vault] ?? W.emb),
     models: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm } }),
     create: async (_vault: string, spec: TaskSpec) => { calls.push(`create:${spec.name}`); const row = task(spec.name, (spec.scope as { kinds: string[] }).kinds, spec.model); W.tasks.push(row); return row; },
@@ -342,6 +351,12 @@ async function checks() {
   check(text().includes('Make searchable in My pics waits behind Read scanned text; not running.') && text().includes('18 of 120 complete'), 'blocker queued: names the job it waits behind');
   check(!buttons('Queue this work').length && enabled('Pause job'), 'blocker queued: no second queue; the job can still be paused');
   check(await until(() => status().includes('Make searchable · queued')), 'blocker queued: the bottom status says queued');
+  // Review finding 2: only the whole-vault task is Make searchable; a queued part-vault embedding task is not, in either order.
+  for (const [order, expected] of [['blocker-order-1', 'active'], ['blocker-order-2', 'active'], ['blocker-order-3', 'queued']] as const) {
+    await scene(order, 'Current worker status');
+    check(await until(() => blockerState() === expected), `${order}: the state follows the whole-vault task (${expected}, saw ${blockerState()})`);
+    check(expected === 'active' ? enabled('Queue this work') && text().includes('Make searchable is waiting') : !buttons('Queue this work').length && text().includes('Make searchable is queued'), `${order}: Queue is offered only when Make searchable itself is not queued`);
+  }
   // Shelf
   await scene('shelf-usual', 'External services');
   check(buttons('Remove').length === 3 && /7\.1 GB in MultiWell's own models/.test(text()), 'shelf: three installed, 7.1 GB');

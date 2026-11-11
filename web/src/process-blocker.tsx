@@ -4,15 +4,15 @@
 // name, its counts and when its worker last wrote. Nothing here guesses a cause or a time that was not reported.
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
-import { count, noun, type Blocker, type RunView } from './tasks-api';
+import { count, noun, type Blocker, type SearchReadiness } from './tasks-api';
 import './process-blocker.css';
 
 export type BlockerState = 'loading' | 'unknown' | 'queued' | 'active' | 'none';
 
-/** Which of the drawn states this is. A failed read is unknown, whatever an earlier read said. */
-export function blockerState(work: Pick<ModelWork, 'plan' | 'planError' | 'tasks'>): { state: BlockerState; blocker: Blocker | null; queued: RunView | null } {
-  const search = work.tasks.find(task => task.output.kind === 'embedding');
-  const queued = search?.lastRun?.state === 'queued' ? search.lastRun : null;
+/** Which of the drawn states this is. A failed read is unknown, whatever an earlier read said. Whether Make searchable
+ * is queued comes from the engine's own `searchRun` (the whole-vault task), never from other embedding tasks. */
+export function blockerState(work: Pick<ModelWork, 'plan' | 'planError'>): { state: BlockerState; blocker: Blocker | null; queued: SearchReadiness['searchRun'] } {
+  const queued = work.plan?.searchRun?.state === 'queued' ? work.plan.searchRun : null;
   if (work.planError) return { state: 'unknown', blocker: null, queued };
   if (!work.plan) return { state: 'loading', blocker: null, queued };
   const blocker = work.plan.blocker ?? null;

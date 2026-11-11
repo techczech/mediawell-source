@@ -207,3 +207,34 @@ test('pauseBlocking refuses a closed vault, extra arguments, and work that is no
   await assert.rejects(createTaskAuthority(away).pauseBlocking('a'), /not open/);
   assert.deepEqual(away.calls, []);
 });
+
+// Review finding 1: the asking vault's grant is checked again after main's own name lookup, before anything returns
+// or is paused. The name lookup is held open while the asking vault is closed.
+function revokedDuringName() {
+  const fix = blocked();
+  let held = true, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  fix.vaults.workPlace = async id => ({ ...PLACE, epoch: id === 'a' ? 7 : 9 });
+  fix.vaults.stillHeld = (id, epoch) => (id !== 'a' || held) && epoch === (id === 'a' ? 7 : 9);
+  fix.vaults.vaultName = async id => { await gate; return id === 'b' ? 'Research archive' : 'My pics'; };
+  return { ...fix, revoke() { held = false; release(); } };
+}
+for (const verb of ['searchReadiness', 'searchPlan']) {
+  test(`${verb} refuses when the asking vault closes during the vault-name lookup`, async () => {
+    const { createTaskAuthority } = await tasks();
+    const fix = revokedDuringName();
+    const pending = createTaskAuthority(fix)[verb]('a');
+    await new Promise(resolve => setTimeout(resolve, 5));
+    fix.revoke();
+    await assert.rejects(pending, /not open/);
+  });
+}
+test('pauseBlocking sends no pause when the asking vault closes during the vault-name lookup', async () => {
+  const { createTaskAuthority } = await tasks();
+  const fix = revokedDuringName();
+  const pending = createTaskAuthority(fix).pauseBlocking('a');
+  await new Promise(resolve => setTimeout(resolve, 5));
+  fix.revoke();
+  await assert.rejects(pending, /not open/);
+  assert.deepEqual(fix.calls.map(([, body]) => body.verb), ['searchReadiness'], 'nothing reached the blocking vault');
+});

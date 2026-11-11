@@ -79,27 +79,37 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
   // Vaults with a rebuild question open. Nothing is scheduled there until it is answered.
   const rebuilding = new Set();
 
-  async function call(id, verb, args) {
+  // The reply and the grant it was asked under. `before` is the last check before the engine is asked: nothing is
+  // awaited between it and the request.
+  async function send(id, verb, args, before = null) {
     const place = await vaults.workPlace(id);
     if (!place) throw new BrowseRefused(AWAY);
+    before?.();
     const epoch = place.epoch;
     const result = await engineJson(await runtime.browseControl('task', { vaultId: id, verb, args, ...place }));
     // Record content must still belong to this captured grant after reply AND body decoding.
     // Mutations retain their existing committed-result semantics.
     if (['archiveItems', 'reviewItems', 'searchReadiness'].includes(verb) && !vaults.stillHeld(id, epoch)) throw new BrowseRefused(AWAY);
-    return result;
+    return { result, epoch };
   }
+  const call = async (id, verb, args) => (await send(id, verb, args)).result;
+  const stillAsking = (id, epoch) => { if (!vaults.stillHeld(id, epoch)) throw new BrowseRefused(AWAY); };
 
   const nameOf = id => Promise.resolve().then(() => vaults.vaultName(id)).then(name => typeof name === 'string' && name ? name : UNNAMED_VAULT, () => UNNAMED_VAULT);
 
-  // The blocker as the window sees it: the allowed fields, and the vault's name from main's own store.
-  async function described(id, result) {
+  // The blocker as the window sees it: the allowed fields, and the vault's name from main's own store. The asking
+  // vault's grant is checked again after the name lookup, as the last step before the reply reaches the window.
+  async function described(id, verb) {
+    const { result, epoch } = await send(id, verb, {});
     const blocker = result?.blocker;
-    if (!blocker || typeof blocker !== 'object') return result;
-    const shown = Object.fromEntries(BLOCKER_FIELDS.filter(name => blocker[name] !== undefined).map(name => [name, blocker[name]]));
-    if (blocker.vaultId === id && blocker.runId) shown.runId = blocker.runId;
-    if (blocker.vaultId) shown.vaultName = await nameOf(blocker.vaultId);
-    return { ...result, blocker: shown };
+    let shown = blocker;
+    if (blocker && typeof blocker === 'object') {
+      shown = Object.fromEntries(BLOCKER_FIELDS.filter(name => blocker[name] !== undefined).map(name => [name, blocker[name]]));
+      if (blocker.vaultId === id && blocker.runId) shown.runId = blocker.runId;
+      if (blocker.vaultId) shown.vaultName = await nameOf(blocker.vaultId);
+    }
+    stillAsking(id, epoch);
+    return blocker === undefined ? result : { ...result, blocker: shown };
   }
 
   // Pause the job that holds the worker. The window names only its own vault: main reads the blocker itself, and
@@ -107,12 +117,14 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
   // open has no grant here, so its work is not touched.
   async function pauseBlocking(id, ...extra) {
     if (extra.length) throw new TypeError('Invalid task request.');
-    const { blocker } = await call(id, 'searchReadiness', {}) ?? {};
+    const { result, epoch } = await send(id, 'searchReadiness', {});
+    const { blocker } = result ?? {};
     if (!blocker) throw new BrowseRefused(NOTHING_TO_PAUSE);
     if (blocker.operation !== 'task' || typeof blocker.vaultId !== 'string' || typeof blocker.runId !== 'string') throw new BrowseRefused(NOT_A_VAULT_TASK);
     const vaultName = await nameOf(blocker.vaultId);
     if (!await Promise.resolve().then(() => vaults.workPlace(blocker.vaultId)).catch(() => null)) throw new BrowseRefused(`Open ${vaultName} to pause its work.`);
-    const view = await call(blocker.vaultId, 'pause', { runId: blocker.runId });
+    // The asking vault must still be open when the pause goes: its window asked, under its grant.
+    const { result: view } = await send(blocker.vaultId, 'pause', { runId: blocker.runId }, () => stillAsking(id, epoch));
     return { paused: true, vaultName, state: typeof view?.state === 'string' ? view.state : null };
   }
 
@@ -211,8 +223,8 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
 
   return {
     ...verbs,
-    searchReadiness: async id => described(id, await verbs.searchReadiness(id)),
-    searchPlan: async id => described(id, await verbs.searchPlan(id)),
+    searchReadiness: id => described(id, 'searchReadiness'),
+    searchPlan: id => described(id, 'searchPlan'),
     pauseBlocking,
     rebuildIndex,
     find,
