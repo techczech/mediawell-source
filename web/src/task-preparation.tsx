@@ -65,7 +65,7 @@ export function TaskPreparation({ vault, taskId, needed, changed, save, onActiva
   const mine = (value: JobProgress) => value.vaultTask?.vaultId === vault && value.vaultTask.taskId === bound.current;
   /** An activation of this task's preparation finished: the job is done with, Run is offered, readiness is read again. */
   const complete = (id: string, outcome: SetupState['lastOutcome'] | ActivationOutcome | null) => {
-    setJob(null); setPlan(null); setAck([]);
+    setJob(null); setPlan(null); setAck([]); setUncertain(false);   // a completed activation settles any lost reply
     if (finished.current.has(id)) return;
     finished.current.add(id);
     setDone(`The prepared packages are in use.${outcome?.outcome === 'activated-unrecorded' ? ` ${outcome.detail}` : ''} Run the task when you are ready; nothing runs on its own.`);
