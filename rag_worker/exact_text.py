@@ -4,7 +4,7 @@
 machine entries, the person's notes and tags), from the text places of whole items in `index_places`, and from
 a migrated catalogue's `passages`. It is rebuilt whole: at the end of `replace_record_items`, when a run that
 made places finishes, and at query time when the signature stored with it no longer matches its sources. One
-item's record rows are replaced alone after a person's decision on it (`replace_record`). On
+item's record rows are replaced alone after a person's decision on it (`replace_records`). On
 any disagreement the record wins: a record result is shown only if the record still says it (`record_says`).
 
 A query is a person's words, never a full-text expression. Control characters and unpaired surrogates are
@@ -36,6 +36,7 @@ MAX_TERMS = 32
 UNAVAILABLE = 'Exact-word search is unavailable in this engine.'
 TOO_MANY = f'Use at most {MAX_TERMS} words for an exact-word search.'
 NO_WORDS = 'There are no words in this query to look for.'
+BUSY = 'This vault\'s index is being written just now, so it was not searched. Try again shortly.'
 SPOKEN = ('place', 'passage')       # rows with a place in the item; every other source is in the record
 TOKEN = re.compile(r'[^\W_]+')      # what unicode61 keeps as a token: letters and numbers
 UNSAYABLE = re.compile(r'[\x00-\x1f\x7f-\x9f\ud800-\udfff]')   # control characters and unpaired surrogates: never in a phrase
@@ -149,13 +150,14 @@ def is_current(db):
     return _stored(db) == signature(db)
 
 
-def replace_record(db, path, row):
-    """One item's record rows, in the caller's transaction, after its `record_items` row changed. `row` is its
-    IndexRow, or None if it has no record now. Then `mark_current`, if the table was current before."""
-    db.execute(f"DELETE FROM exact_text WHERE path=? AND source NOT IN ({','.join('?' for _ in SPOKEN)})", (path, *SPOKEN))
-    if row is not None:
-        db.executemany('INSERT INTO exact_text(path,kind,source,anchor,text) VALUES(?,?,?,?,?)',
-                       [(path, row.kind, source, '', text) for source, text in texts_of(row.tags, row.notes, row.machine)])
+def replace_records(db, rows):
+    """Some items' record rows, in the caller's transaction, after their `record_items` rows changed. `rows` is
+    {path: its IndexRow, or None if it has no record now}. Then `mark_current`, if the table was current before."""
+    if not rows:
+        return
+    db.execute(f"DELETE FROM exact_text WHERE path IN ({','.join('?' for _ in rows)}) AND source NOT IN ({','.join('?' for _ in SPOKEN)})", (*rows, *SPOKEN))
+    db.executemany('INSERT INTO exact_text(path,kind,source,anchor,text) VALUES(?,?,?,?,?)',
+                   [(path, row.kind, source, '', text) for path, row in sorted(rows.items()) if row is not None for source, text in texts_of(row.tags, row.notes, row.machine)])
 
 
 def mark_current(db):
@@ -267,9 +269,7 @@ def search(db, terms, kinds, limit, folders):
         else:
             hits.append(common | {'id': f"{row['path']}#{row['source']}", 'path': row['path'], 'name': row['path'].rsplit('/', 1)[-1], 'kind': row['kind'],
                                   'place': {}, '_text': row['text']})
-    # A record's transcript is the same words as the item's passages: the one with a place in the item is shown.
-    timed = {hit['path'] for hit in hits if hit['match']['source'] == 'place'}
-    return [hit for hit in hits if not (hit['match']['source'] == 'record:transcript' and hit['path'] in timed)]
+    return hits
 
 
 def coverage(db, kinds, folders):

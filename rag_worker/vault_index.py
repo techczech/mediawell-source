@@ -48,13 +48,23 @@ RECORD_TABLE = '''CREATE TABLE IF NOT EXISTS record_items (
 
 
 def _read_row(store, record):
-    """The IndexRow of one record file now, or None if it cannot be read."""
-    from .vault_record import RecordError
+    """The IndexRow of one record file now, or None if there is none or its content cannot be a record (as `rebuild`
+    leaves such a file out). A read that failed (OSError, a closed store) raises: what was known of it is kept."""
+    from .vault_record import ContainmentError, CorruptRecord, FutureSchema, UnsupportedKind
     try:
         found = store.load(record[:-3]) if record.endswith('.md') else None
         return None if found is None else found.row(record)
-    except (OSError, RecordError, ValueError):
+    except (CorruptRecord, FutureSchema, UnsupportedKind, ContainmentError, ValueError):
         return None
+    except (OSError, RecordError):
+        raise
+    except Exception:  # noqa: BLE001 - as `rebuild`: whatever else a record's bytes do, it is not a record
+        return None
+
+
+def _under(record, places):
+    """Whether a record path is one of, or inside one of, `places` (record paths or folders; '.' is all of them)."""
+    return any(place == '.' or record == place or record.startswith(place + '/') for place in places)
 
 
 def _record_row(r):
@@ -82,6 +92,7 @@ class VaultIndexes:
         self._base = base
         self._open = {}
         self._generations = {}      # counts each close: a search that spans one answers from nothing
+        self._stale = set()         # vaults whose records could not all be brought into the index before a search
         self._lock = threading.Lock()
 
     def _root(self, vault_id):
@@ -147,25 +158,39 @@ class VaultIndexes:
         finally:
             store.close()
 
-    def replace_record_items(self, vault_id, store):
+    def replace_record_items(self, vault_id, store, wait_ms=None):
         """`refresh_record_items` for a store already open. The records are read before the index is locked, so a
         record saved meanwhile (a person's decision, already put into the index) would be older here than there.
         So once the index is locked every record file is looked at again, and any that changed since is read again:
-        what is written is never older than a record whose change was finished before this wrote."""
+        what is written is never older than a record whose change was finished before this wrote. A record or folder
+        that could not be read keeps its rows and what was seen of it, so the next search reads it again. `wait_ms`
+        bounds the wait for another writer; on timeout sqlite3.OperationalError is raised and nothing changes."""
         from .exact_text import refresh_exact_text
-        before = store.record_stats()
+        before, _unseen = store.record_stats()
         rows, problems = store.rebuild_all()
         with self.using(vault_id), database() as db:
+            if wait_ms is not None:
+                db.execute(f'PRAGMA busy_timeout={int(wait_ms)}')
             db.execute(RECORD_TABLE)
             db.execute(RECORD_SEEN_TABLE)
             db.execute('BEGIN IMMEDIATE')
-            now = store.record_stats()
-            moved = {record for record in before.keys() | now.keys() if before.get(record) != now.get(record)}
-            rows = [row for row in rows if row.record not in moved] + [row for row in map(lambda record: _read_row(store, record), sorted(moved & now.keys())) if row]
+            now, unseen = store.record_stats()
+            again = {record for record in before.keys() | now.keys() if before.get(record) != now.get(record)} | {problem.record for problem in problems}
+            fresh, failed = {}, set(unseen) | {problem.record for problem in problems if problem.record not in now}   # a folder rebuild could not list
+            for record in sorted(again & now.keys()):
+                try:
+                    fresh[record] = _read_row(store, record)
+                except (OSError, RecordError):
+                    failed.add(record)
+            rows = [row for row in rows if row.record not in again and not _under(row.record, failed)] + [row for row in fresh.values() if row is not None]
+            kept_rows = [tuple(row) for row in db.execute('SELECT * FROM record_items') if _under(row['record'], failed)]
+            kept_seen = [tuple(row) for row in db.execute('SELECT * FROM record_seen') if _under(row['record'], failed)]
             db.execute('DELETE FROM record_items')
             db.executemany('INSERT OR REPLACE INTO record_items VALUES(?,?,?,?,?,?,?,?,?)', [_record_row(r) for r in rows])
+            db.executemany('INSERT OR IGNORE INTO record_items VALUES(?,?,?,?,?,?,?,?,?)', kept_rows)
             db.execute('DELETE FROM record_seen')
-            db.executemany('INSERT INTO record_seen VALUES(?,?,?,?)', [(record, *seen) for record, seen in now.items()])
+            db.executemany('INSERT INTO record_seen VALUES(?,?,?,?)', [(record, *seen) for record, seen in now.items() if not _under(record, failed)])
+            db.executemany('INSERT OR IGNORE INTO record_seen VALUES(?,?,?,?)', kept_seen)
             refresh_exact_text(db)
         return {'items': len(rows), 'problems': len(problems)}
 
@@ -180,8 +205,9 @@ class VaultIndexes:
     def refresh_records(self, vault_id, store, records):
         """These record files' rows of `record_items` and their exact words, and nothing else in the index. Each
         file is looked at, then read, inside the index's lock, and what was seen before reading is stored: a record
-        saved after that differs from it, so the next search reads it again (`sync_records`). A vault that is not
-        open or an index another process is writing is skipped (False), and the next search tries again."""
+        saved after that differs from it, so the next search reads it again (`sync_records`). A record that could not
+        be read keeps its rows and is not marked seen, so the next search tries it again. False if anything was left
+        for then: a vault that is not open, an index another process is writing, or a record that could not be read."""
         import sqlite3
         from . import exact_text
         try:
@@ -192,47 +218,64 @@ class VaultIndexes:
                 db.execute('BEGIN IMMEDIATE')
                 words = exact_text.available(db)
                 current = words and exact_text.is_current(db)
+                changed, complete = {}, True
                 for record in records:
-                    seen = store.record_stat(record)
-                    row = _read_row(store, record) if seen else None
-                    paths = {found['path'] for found in db.execute('SELECT path FROM record_items WHERE record=?', (record,))}
+                    try:
+                        seen = store.record_stat(record)
+                        row = _read_row(store, record) if seen else None
+                    except (OSError, RecordError):
+                        complete = False
+                        continue
+                    for found in db.execute('SELECT path FROM record_items WHERE record=?', (record,)):
+                        changed.setdefault(found['path'], None)
                     db.execute('DELETE FROM record_items WHERE record=?', (record,))
                     if row is not None:
                         db.execute('INSERT OR REPLACE INTO record_items VALUES(?,?,?,?,?,?,?,?,?)', _record_row(row))
-                        paths.add(row.path)
-                    if words:
-                        for path in sorted(paths):
-                            exact_text.replace_record(db, path, row if row is not None and row.path == path else None)
+                        changed[row.path] = row
                     if seen:
                         db.execute('INSERT OR REPLACE INTO record_seen VALUES(?,?,?,?)', (record, *seen))
                     else:
                         db.execute('DELETE FROM record_seen WHERE record=?', (record,))
-                if current:
-                    exact_text.mark_current(db)
-            return True
+                if words:
+                    exact_text.replace_records(db, changed)
+                    if current:
+                        exact_text.mark_current(db)
+            return complete
         except (VaultNotOpen, sqlite3.OperationalError):
             return False
 
     def sync_records(self, vault_id, store):
         """Before exact words are searched: every record file that differs from what the index last read of it is read
         again, whoever changed it and whatever stopped the index hearing of it then. Nothing is read when nothing
-        differs, and many changes at once are one whole rewrite. Never raises: a search then answers from what is there."""
+        differs. Many changes at once, or an index that has never been through this (no `record_seen` yet), are one
+        whole rewrite; after it `record_seen` holds every record, so that happens once and not on every search. Writes
+        wait at most REFRESH_WAIT_MS for another writer. Never raises: if anything is left, the vault's next search
+        answers from what is there, marked stale, and the mismatch with the record files is still there to retry."""
         import sqlite3
+        done = False
         try:
-            now = store.record_stats()
+            now, unseen = store.record_stats()
             with self.using(vault_id), database() as db:
                 held = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='record_seen'").fetchone())
                 seen = {row[0]: tuple(row[1:]) for row in db.execute('SELECT record,size,mtime_ns,inode FROM record_seen')} if held else {}
-            changed = sorted(record for record in now.keys() | seen.keys() if now.get(record) != seen.get(record))
-            if not changed:
+            changed = sorted(record for record in now.keys() | seen.keys() if now.get(record) != seen.get(record) and not _under(record, unseen))
+            if not changed and held:
+                done = True
                 return 0
             if not held or len(changed) > SYNC_LIMIT:
-                self.replace_record_items(vault_id, store)
+                self.replace_record_items(vault_id, store, wait_ms=REFRESH_WAIT_MS)
+                done = True
             else:
-                self.refresh_records(vault_id, store, changed)
+                done = self.refresh_records(vault_id, store, changed)
             return len(changed)
         except (VaultNotOpen, OSError, RecordError, sqlite3.OperationalError):
             return 0
+        finally:
+            with self._lock:
+                if done:
+                    self._stale.discard(vault_id)
+                else:
+                    self._stale.add(vault_id)
 
     def record_items(self, vault_id):
         with self.using(vault_id), database() as db:
@@ -379,15 +422,23 @@ class VaultIndexes:
                 continue
             try:
                 with self.using(vault_id), database() as db:
-                    if not exact_text.available(db):
+                    db.execute(f'PRAGMA busy_timeout={REFRESH_WAIT_MS}')
+                    try:
+                        held = exact_text.available(db)
+                    except sqlite3.OperationalError:     # the table is not there yet, and another writer holds the index
+                        vaults[vault_id] = {'vault_id': vault_id, 'searched': False, 'stale': True, 'message': exact_text.BUSY}
+                        continue
+                    if not held:
                         vaults[vault_id] = {'vault_id': vault_id, 'searched': False, 'unavailable': True, 'message': exact_text.UNAVAILABLE}
                         continue
                     line = vaults[vault_id] = {'vault_id': vault_id, 'searched': bool(terms)}
-                    db.execute(f'PRAGMA busy_timeout={REFRESH_WAIT_MS}')
                     try:
                         exact_text.refresh_exact_text(db, force=False)
                     except sqlite3.OperationalError:
                         line['stale'] = True
+                    with self._lock:
+                        if vault_id in self._stale:
+                            line['stale'] = True
                     db.execute('PRAGMA busy_timeout=30000')
                     line['words'] = exact_text.coverage(db, kinds, folders)
                     if not terms:
@@ -398,7 +449,11 @@ class VaultIndexes:
                 gone(vault_id)
         found.sort(key=lambda pair: (-pair[1]['score'], pair[0], pair[1]['id']))
         answer = self._page(guards, [hit for _, hit in found], limit, vaults, gone, live)
-        return answer | {'method': 'words', 'terms': terms}
+        # A record's transcript is the same words as the item's passages: once a passage of it is returned, the one with
+        # a place in the item is shown. Only after reachability, so a place that no longer answers hides nothing.
+        timed = {(hit['vault_id'], hit['path']) for hit in answer['hits'] if hit['match']['source'] == 'place'}
+        hits = [hit for hit in answer['hits'] if not (hit['match']['source'] == 'record:transcript' and (hit['vault_id'], hit['path']) in timed)]
+        return answer | {'hits': hits, 'method': 'words', 'terms': terms}
 
 indexes = VaultIndexes()
 

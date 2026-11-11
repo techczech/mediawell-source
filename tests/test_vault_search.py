@@ -1080,6 +1080,100 @@ class ExactWordsTests(SearchBase):
         self.assertEqual(self.words('pike')['hits'], [])
         self.assertEqual([(hit['path'], hit['match']['source']) for hit in self.words('mackerel')['hits']], [(f'{ONE}/talk.mp3', 'record:transcript')])
 
+    def test_a_retimed_transcript_stops_answering_through_its_old_place(self):
+        talk = self.timed('timed.mp3', [{'start': 1, 'end': 4, 'text': 'timed words about herring'}])
+        write(self.one, 'talk.mp3', b'ID3 not really audio, and not the timed one')
+        self.say(f'{ONE}/talk.mp3', transcript='herring in the first passage')
+        self.searchable()
+        self.assertEqual(sorted((hit['path'], tuple(sorted(hit['place'].items()))) for hit in self.words('herring')['hits']),
+                         [(f'{ONE}/talk.mp3', (('passage', 1),)), (talk, (('end', 4.0), ('start', 1.0)))])
+        with indexes.using(VAULT):
+            transcripts = index_root() / 'transcripts'
+        (transcripts / 'r1.json').write_text(json.dumps({'source_sha256': hashlib.sha256((self.one / 'timed.mp3').read_bytes()).hexdigest(), 'engine': 'Imported',
+                                                         'cues': [{'start': 10, 'end': 14, 'text': 'timed words about herring'}]}))
+        self.say(f'{ONE}/talk.mp3', transcript='a new first passage\n\n' + 'x' * task_embedding.PASSAGE_CHARS + '\n\nherring in the first passage')
+        hits = self.words('herring')['hits']
+        self.assertEqual([(hit['path'], hit['match']['source']) for hit in hits], [(f'{ONE}/talk.mp3', 'record:transcript')],
+                         'the same words at another time or passage are not where the old place points')
+
+    def test_an_original_replaced_with_the_same_size_and_date_is_hashed_again(self):
+        write(self.one, 'a.txt', 'four')
+        write(self.one, 'b.txt', 'nine')
+        task, _view = self.searchable()     # b.txt's bytes are vouched for by its embedding too
+        self.say(f'{ONE}/a.txt', notes='a lantern note')
+        self.say(f'{ONE}/b.txt', notes='another lantern note')
+        self.refresh()
+        self.assertEqual(len(self.words('lantern')['hits']), 2)
+        for name, other in (('a.txt', b'five'), ('b.txt', b'nein')):
+            path = self.one / name
+            kept = path.stat()
+            spare = self.one / f'.{name}.new'
+            spare.write_bytes(other)
+            os.utime(spare, ns=(kept.st_atime_ns, kept.st_mtime_ns))
+            os.replace(spare, path)     # atomically, as an editor saves: same size, same modified time
+            self.assertEqual((path.stat().st_size, path.stat().st_mtime_ns), (kept.st_size, kept.st_mtime_ns))
+        found = self.words('lantern')
+        self.assertEqual((found['hits'], found['vaults'][0]['dropped']), ([], 2))
+
+    def test_a_record_that_could_not_be_read_keeps_its_words_and_is_read_again(self):
+        from rag_worker.vault_record import RecordStore
+        write(self.one, 'a.txt', 'words')
+        self.say(f'{ONE}/a.txt', description='a lantern on the quay')
+        self.refresh()
+        real = RecordStore.load
+        failing = lambda store, rel: (_ for _ in ()).throw(OSError(5, 'Input/output error')) if rel == f'{ONE}/a.txt' else real(store, rel)
+        self.say(f'{ONE}/a.txt', notes='and a note about herring')
+        with mock.patch.object(RecordStore, 'load', failing):
+            busy = self.words('lantern')
+        self.assertEqual(json.loads(indexes.record_items(VAULT)[0]['machine']), {'description': 'a lantern on the quay'}, 'a failed read is not an empty record')
+        self.assertTrue(busy['vaults'][0].get('stale'))
+        self.assertEqual([hit['match']['source'] for hit in self.words('herring')['hits']], ['note'], 'the next search reads it again')
+        self.assertEqual(len(self.words('lantern')['hits']), 1)
+        self.say(f'{ONE}/a.txt', notes='now about mackerel')
+        reads = __import__('rag_worker.vault_record', fromlist=['_read_at'])
+        real_read = reads._read_at
+        with mock.patch.object(reads, '_read_at', lambda fd, name: (_ for _ in ()).throw(OSError(5, 'Input/output error')) if name == 'a.txt.md' else real_read(fd, name)):
+            self.refresh()      # the whole rewrite, with this one record unreadable
+        self.assertEqual((indexes.record_items(VAULT)[0]['notes'], json.loads(indexes.record_items(VAULT)[0]['machine'])),
+                         ('and a note about herring', {'description': 'a lantern on the quay'}), 'its rows as they were, not none')
+        self.assertEqual([hit['match']['source'] for hit in self.words('mackerel')['hits']], ['note'], 'and the whole rewrite leaves it for the next search too')
+
+    def test_a_bulk_sync_waits_no_longer_than_a_search_may_and_tries_again(self):
+        import sqlite3
+        from rag_worker.storage import CATALOGUE
+        from rag_worker import vault_index
+        write(self.one, 'a.txt', 'words')
+        self.say(f'{ONE}/a.txt', description='a lantern on the quay')
+        with indexes.using(VAULT):
+            catalogue = index_root() / CATALOGUE
+        holder = sqlite3.connect(catalogue, timeout=1, isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute('BEGIN IMMEDIATE')       # another writer, for longer than a search waits
+        with mock.patch.object(vault_index, 'REFRESH_WAIT_MS', 300):
+            started = time.monotonic()
+            busy = self.words('lantern')
+            waited = time.monotonic() - started
+        holder.execute('ROLLBACK')
+        self.assertLess(waited, 3, 'a search does not wait out the index\'s own 30-second timeout')
+        self.assertEqual((busy['hits'], busy['vaults'][0].get('stale')), ([], True))
+        self.assertEqual(len(self.words('lantern')['hits']), 1, 'the next search does the rewrite it could not do then')
+
+    def test_the_first_search_rewrites_an_index_once_and_then_only_what_changed(self):
+        write(self.one, 'a.txt', 'words')
+        write(self.one, 'b.txt', 'words')
+        self.say(f'{ONE}/a.txt', description='a lantern on the quay')
+        self.say(f'{ONE}/b.txt', description='a lantern in the hold')
+        whole, one = [], []
+        real_whole, real_one = indexes.replace_record_items, indexes.refresh_records
+        with mock.patch.object(indexes, 'replace_record_items', lambda *args, **kwargs: whole.append(1) or real_whole(*args, **kwargs)), \
+                mock.patch.object(indexes, 'refresh_records', lambda vault, store, records: one.append(list(records)) or real_one(vault, store, records)):
+            for _ in range(3):
+                self.assertEqual(len(self.words('lantern')['hits']), 2)
+            self.say(f'{ONE}/b.txt', notes='herring')
+            self.assertEqual(len(self.words('herring')['hits']), 1)
+        self.assertEqual(whole, [1], 'an index without record_seen is rewritten once')
+        self.assertEqual(one, [[f'{ONE}/b.txt.md']], 'afterwards only the changed record is read')
+
     def test_a_replaced_original_does_not_bring_back_its_record(self):
         write(self.one, 'a.png', picture())
         write(self.one, 'b.txt', 'four')
