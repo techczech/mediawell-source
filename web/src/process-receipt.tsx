@@ -47,6 +47,7 @@ export function useReceipts(vault: string, work: ModelWork, wanted: boolean): Re
       const found = await bridge.receipt!(vault, task.id).catch(failure => vaultRefusal(failure, 'MultiWell could not read what this task left.'));
       if (mine === turn.current) setRead(held => ({ ...held, [task.id]: found }));
     });
+    return () => { if (mine === turn.current) turn.current++; };   // hidden or replaced: reads not yet asked are dropped
   }, [vault, key, work.cover, work.loaded, wanted]); // eslint-disable-line react-hooks/exhaustive-deps
   return { available: !!bridge?.receipt, tasks, read, settled: work.loaded && tasks.every(task => read[task.id] !== undefined) };
 }
