@@ -5,6 +5,7 @@ import { FolderScreen } from './folder-screen';
 import { useVaultFrame } from './vault-frame';
 import type { VaultSession } from './vault-session';
 import type { FilesWork } from './files-record';
+import type { SourceRoutes } from './source-record';
 
 type Props = Omit<ComponentProps<typeof FolderScreen>, 'vault' | 'onStart' | 'earlier'> & {
   session: VaultSession;
@@ -17,9 +18,11 @@ type Props = Omit<ComponentProps<typeof FolderScreen>, 'vault' | 'onStart' | 'ea
   onFind?: (query: string) => void;
   /** Files: where the inspector hands over to work, and the job running now. */
   files?: FilesWork;
+  /** An open item's record panel: where Review proposal and the way back lead. */
+  routes?: SourceRoutes;
 };
 
-export function VaultScreen({ session, onVaults, onNew, onSwitch, onModels, onFind, files, ...screen }: Props) {
-  const frame = useVaultFrame({ session, browse: screen.browse, onVaults, onNew, onSwitch, onModels, onFind, heading: screen.shell.heading, files });
+export function VaultScreen({ session, onVaults, onNew, onSwitch, onModels, onFind, files, routes, ...screen }: Props) {
+  const frame = useVaultFrame({ session, browse: screen.browse, onVaults, onNew, onSwitch, onModels, onFind, heading: screen.shell.heading, files, routes });
   return <FolderScreen {...screen} vault={frame} />;
 }

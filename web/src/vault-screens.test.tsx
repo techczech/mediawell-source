@@ -7,7 +7,9 @@
 //     file:///tmp/mwfixture/src/vault-screens.test.html#check      (add --screenshot=<png> for a scene)
 // Scenes: first, normal, missing, newvault-empty, newvault-ready, newvault-changed, newvault-inside, newvault-taken,
 //         vault-all, vault-one, vault-missing, vault-recordaway, vault-busy, switcher, switcher-few, switcher-missing,
-//         files-raw, files-away, files-empty (Files with a fake `archiveDesktop.tasks`: record reads, captions, the way into work)
+//         files-raw, files-away, files-empty (Files with a fake `archiveDesktop.tasks`: record reads, captions, the way into work),
+//         source-picture, source-document, source-audio, source-away (an opened item beside its readable record; ticket 16),
+//         scope-selected, scope-changed (Choose files: five captured originals; one changed since they were chosen)
 import { createRoot } from 'react-dom/client';
 import App from './session-app';
 import type { SettingsState } from '@app-patterns/settings';
@@ -15,6 +17,7 @@ import type { VaultBridge, VaultView, VaultFolder, VaultOpened, Pick, AwayReason
 import { usedWords, vaultAwayLine, awayWords, vaultPath } from './vault-api';
 import type { ItemRecord, TaskBridge } from './tasks-api';
 import { newVaultHint } from './new-vault-screen';
+import { scopeEntries } from './files-scope-review';
 import './session-styles.css';
 import './archive-desktop.css';
 
@@ -50,7 +53,7 @@ const itemOf = (locationId: string, serial: number, n: number) => {
   const named = locations.get(locationId)!.names?.[n];
   const kind = named ? KIND_OF[named.split('.').pop()!] : KINDS[n % KINDS.length];
   return { locationId, itemId: hex(serial * 1000 + n), revision: hex(n + 1, 64), name: named ?? `${locations.get(locationId)!.name} ${kind === 'image' ? 'picture' : kind} ${n + 1}.${kind === 'image' ? 'jpg' : kind === 'video' ? 'mp4' : kind === 'audio' ? 'm4a' : 'pdf'}`, folder: '', kind,
-    availability: 'available', sizeBytes: 2000 + n, width: kind === 'image' ? 480 : null, height: kind === 'image' ? 320 : null, duration: kind === 'video' ? 3125 : kind === 'audio' ? 1700 : null, catalogueId: null, previewState: kind === 'image' ? 'not-prepared' : 'unsupported' };
+    availability: 'available', sizeBytes: named === 'Notes.pdf' ? madePdf.length : 2000 + n, width: kind === 'image' ? 480 : null, height: kind === 'image' ? 320 : null, duration: kind === 'video' ? 3125 : kind === 'audio' ? 1700 : null, catalogueId: null, previewState: kind === 'image' ? 'not-prepared' : 'unsupported' };
 };
 const stateOf = (id: string) => { const l = locations.get(id)!; return { locationId: id, engineEpoch: 'epoch-1', name: l.name, displayPath: l.path, discovery: 'complete', inventoryComplete: true, foundCount: l.items, foundBytes: l.items * 2000, skipped: 0, limitReached: false }; };
 
@@ -129,6 +132,8 @@ window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
   if (m) return respond({ locationId: m[1], engineEpoch: 'epoch-1', root: files.away.has(m[1]) ? 'unavailable' : 'available' });
   m = url.match(/^\/api\/browse\/locations\/([0-9a-f]{32})$/);
   if (m) return locations.has(m[1]) ? respond(stateOf(m[1])) : respond({ detail: 'Unknown folder.' }, 404);
+  const evidence = await sourceFetch(url);
+  if (evidence) return evidence;
   if (/^\/api\/browse\/items\/.+\/preview/.test(url)) return new Response(decodeURIComponent(art('preview', '#cfdfdf').replace('data:image/svg+xml,', '')), { headers: { 'Content-Type': 'image/svg+xml' } });
   if (/^\/api\/browse\/workspaces/.test(url)) return respond({ workspaces: [], nextOffset: null });
   const path = url.replace(/^\/api\//, '');
@@ -147,7 +152,7 @@ const PICS_NAMES = ['Canal-01.jpg', 'Street-02.jpg', 'Interview-01.wav', 'Notes.
 const picsPath = (name: string) => `${PICS_FOLDER}/${name}`;
 const files = { away: new Set<string>(), running: false, items: PICS_NAMES.length, records: {} as Record<string, ItemRecord>, calls: [] as string[] };
 const bare = (path: string): ItemRecord => ({ path, kind: 'image', original: 'available', accepted: [], pending: 0, tags: { person: [], machine: [] }, notes: '', revision: null });
-const described = (path: string): ItemRecord => ({ ...bare(path), revision: 'f'.repeat(64), pending: 1,
+const described = (path: string): ItemRecord => ({ ...bare(path), revision: 'f'.repeat(64), pending: 1, pendingTasks: [{ taskId: 'describe-pictures', count: 1 }],
   accepted: [{ field: 'description', text: 'A footbridge crosses a canal. Writing is too small to read.', model: 'Qwen2.5-VL 3B', provider: null, instructionVersion: 'describe-pictures.1', generatedAt: '2026-11-10T09:00:00Z' },
     { field: 'tags', text: 'bridge, canal', model: 'Qwen2.5-VL 3B', provider: null, instructionVersion: 'list-topics.1', generatedAt: '2026-11-10T09:01:00Z' }],
   tags: { person: ['my walk'], machine: ['bridge', 'canal'] }, notes: 'Taken on the towpath.' });
@@ -165,6 +170,9 @@ const tasksFake = {
   searchReadiness: async () => ({ blocked: null, model: { name: 'Recording search', status: 'ready', sizeBytes: 0, downloadBytes: 0 } }),
   // As the engine answers once main sends the stored folders: an away folder's record is read, its original is not reached.
   itemRecord: async (_vault: string, path: string) => { files.calls.push(`itemRecord:${path.split('/').pop()}`); const found = files.records[path] ?? bare(path); return files.away.size ? { ...found, original: 'away', checked: false } : { ...found, checked: true }; },
+  // Triage asks for the queue of one task: the fake answers an empty page and remembers which task it was.
+  reviewItems: async (_vault: string, taskId: string) => { files.calls.push(`reviewItems:${taskId}`); return { items: [], nextOffset: null, unreadable: 0 }; },
+  find: async (vaults: string[], request: { query?: string; method?: string }) => { files.calls.push(`find:${request.query}:${request.method ?? 'meaning'}`); return sourceHits(vaults, request.method); },
   recordStates: async (_vault: string, paths: string[]) => {
     files.calls.push(`recordStates:${paths.length}`);
     return Object.fromEntries(paths.map(path => [path, files.records[path] ? { fields: files.records[path].accepted.map(entry => entry.field), pending: files.records[path].pending } : { fields: [], pending: 0 }]));
@@ -176,6 +184,104 @@ const intoPics = async (items = PICS_NAMES.length) => { withTasks(true); files.i
 const tile = (name: string) => byText('.mw-tile strong', name)?.closest('button') as HTMLElement | undefined;
 /** Command-click: selects without opening the original, so the inspector shows it. */
 const pick = async (name: string) => { (await until(() => tile(name), name)).dispatchEvent(new MouseEvent('click', { bubbles: true, metaKey: true })); await until(() => q('.fr-inspector'), 'the Files inspector'); };
+/** Choose files with five originals of My pics, from the Files inspector. */
+const SCOPE_NAMES = ['Canal-01.jpg', 'Canal-02.jpg', 'Street-02.jpg', 'Interview-01.wav', 'Notes.pdf'];
+const intoScope = async () => {
+  await intoPics();
+  for (const name of SCOPE_NAMES) await pick(name);
+  await click('.fr-actions button', 'Process selected files');
+  await until(() => q('[data-scope]'), 'Choose files');
+};
+const scopeBox = (name: string) => all('[data-scope-item]').find(row => row.querySelector('label span')?.textContent === name);
+const scopeTick = async (name: string) => { (scopeBox(name)!.querySelector('input') as HTMLInputElement).click(); await delay(30); };
+
+// ---- Opening an item (ticket 16): a real PDF and a silent recording for the viewers, and Explore results with anchors ----
+// Notes.pdf is five made-up pages; Interview-01.wav plays a silent tone from memory, so the moment 12:40 can be reached.
+const MOMENT = 760, PAGE = 3;
+const madePdf = (() => {
+  const pages = 5, objects = ['<</Type/Catalog/Pages 2 0 R>>', `<</Type/Pages/Kids[${Array.from({ length: pages }, (_, i) => `${4 + i * 2} 0 R`).join(' ')}]/Count ${pages}>>`, '<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>'];
+  for (let page = 1; page <= pages; page++) {
+    const words = `BT /F1 26 Tf 72 760 Td (Field notes) Tj ET BT /F1 14 Tf 72 720 Td (Made-up words on page ${page} of five.) Tj ET`;
+    objects.push(`<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Resources<</Font<</F1 3 0 R>>>>/Contents ${4 + (page - 1) * 2 + 1} 0 R>>`, `<</Length ${words.length}>>\nstream\n${words}\nendstream`);
+  }
+  let out = '%PDF-1.7\n';
+  const offsets = objects.map((body, index) => { const at = out.length; out += `${index + 1} 0 obj\n${body}\nendobj\n`; return at; });
+  const xref = out.length;
+  out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map(at => `${String(at).padStart(10, '0')} 00000 n \n`).join('')}trailer\n<</Size ${objects.length + 1}/Root 1 0 R>>\nstartxref\n${xref}\n%%EOF\n`;
+  return out;
+})();
+let silence: string | null = null;
+const silentWav = () => {
+  if (silence) return silence;
+  const rate = 8000, samples = 1700 * rate, bytes = new ArrayBuffer(44 + samples), view = new DataView(bytes);
+  const tag = (at: number, word: string) => [...word].forEach((c, i) => view.setUint8(at + i, c.charCodeAt(0)));
+  tag(0, 'RIFF'); view.setUint32(4, 36 + samples, true); tag(8, 'WAVE'); tag(12, 'fmt '); view.setUint32(16, 16, true); view.setUint16(20, 1, true); view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true); view.setUint32(28, rate, true); view.setUint16(32, 1, true); view.setUint16(34, 8, true); tag(36, 'data'); view.setUint32(40, samples, true);
+  new Uint8Array(bytes, 44).fill(128);
+  return silence = URL.createObjectURL(new Blob([bytes], { type: 'audio/wav' }));
+};
+// The player asks the engine's content route; here that address plays the silent recording instead.
+const mediaSrc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src')!;
+Object.defineProperty(HTMLMediaElement.prototype, 'src', { configurable: true, get() { return mediaSrc.get!.call(this); }, set(value: string) { mediaSrc.set!.call(this, /\/api\/browse\/items\/.+\/content/.test(value) ? silentWav() : value); } });
+const picsItem = (url: string) => { const m = url.match(/^\/api\/browse\/items\/([0-9a-f]{32})\/([0-9a-f]{32})\//); const held = m && locations.get(m[1]); return held ? { locationId: m![1], itemId: m![2], revision: hex(Number(BigInt('0x' + m![2]) - BigInt(held.serial * 1000)) + 1, 64), name: held.names?.[Number(BigInt('0x' + m![2]) - BigInt(held.serial * 1000))] } : null; };
+const TRANSCRIPT = '[12:20] Interviewer: Where was the footbridge?\n[12:40] Speaker: Near the second lock, I think, but I am not sure.\n[13:05] Interviewer: And the boats?';
+/** A made-up picture of a canal and a footbridge, as the JPEG the engine's preview route sends. */
+let canal: Promise<Blob> | null = null;
+const canalJpeg = () => canal ??= new Promise<Blob>(resolve => {
+  const board = document.createElement('canvas'); board.width = 960; board.height = 640;
+  const pen = board.getContext('2d')!;
+  pen.fillStyle = '#dbe8dd'; pen.fillRect(0, 0, 960, 640);
+  pen.fillStyle = '#90afa3'; pen.beginPath(); pen.moveTo(0, 330); pen.lineTo(160, 200); pen.lineTo(340, 300); pen.lineTo(520, 130); pen.lineTo(960, 280); pen.lineTo(960, 640); pen.lineTo(0, 640); pen.fill();
+  pen.fillStyle = '#7fa6b5'; pen.beginPath(); pen.moveTo(280, 640); pen.lineTo(480, 330); pen.lineTo(700, 640); pen.fill();
+  pen.lineCap = 'round'; pen.strokeStyle = '#59645c'; pen.lineWidth = 46; pen.beginPath(); pen.moveTo(150, 470); pen.quadraticCurveTo(480, 150, 820, 460); pen.stroke();
+  pen.strokeStyle = '#e4cc9d'; pen.lineWidth = 22; pen.beginPath(); pen.moveTo(160, 410); pen.quadraticCurveTo(480, 100, 820, 400); pen.stroke();
+  board.toBlob(blob => resolve(blob!), 'image/jpeg', 0.85);
+});
+async function sourceFetch(url: string): Promise<Response | null> {
+  const item = /^\/api\/browse\/items\//.test(url) ? picsItem(url) : null;
+  if (!item || item.locationId !== PICS_KEY) return null;
+  if (/\/preview/.test(url) && /\.jpg$/.test(item.name ?? '')) return new Response(await canalJpeg(), { headers: { 'Content-Type': 'image/jpeg' } });
+  const ref = { locationId: item.locationId, itemId: item.itemId, revision: item.revision };
+  if (/\/read\?/.test(url) && item.name === 'Notes.pdf') {
+    const query = new URLSearchParams(url.split('?')[1]), offset = Number(query.get('offset')), part = madePdf.slice(offset, offset + Number(query.get('length')));
+    return respond({ ...ref, mime: 'application/pdf', offset, length: part.length, sizeBytes: madePdf.length, eof: offset + part.length >= madePdf.length, data: btoa(part) });
+  }
+  const link = { target: ref, text: { locationId: item.locationId, itemId: hex(1, 32), revision: hex(1, 64), name: 'Interview-01 transcript.txt', folder: null, locationName: 'Pictures' }, origin: 'associated-source-text', confirmedBy: 'person', remembered: true, linkedAt: '2026-11-10T09:00:00Z', availability: 'available' };
+  if (/\/association\?/.test(url)) return respond({ target: ref, association: item.name === 'Interview-01.wav' ? link : null });
+  if (/\/associated-text\?/.test(url) && item.name === 'Interview-01.wav') return respond({ association: link, mime: 'text/plain', text: TRANSCRIPT });
+  return null;
+}
+const sourceHits = (vaults: string[], method?: string) => ({ ...(method === 'words' ? { method: 'words', terms: ['canal', 'lock'] } : {}),
+  vaults: vaults.map(vault_id => ({ vault_id, searched: true, kinds: { pdf: { items: 1, places: 5 }, audio: { items: 1, places: 3 } }, ...(method === 'words' ? { words: { records: 3, fields: { 'record:description': 1 }, places: 5, passages: 3 } } : {}) })),
+  hits: [{ id: 'h1', vault_id: hex(PICS), path: picsPath('Notes.pdf'), name: 'Notes.pdf', kind: 'pdf', text: 'Made-up words on page 3 of five.', place: { page: PAGE }, score: 0.8 },
+    { id: 'h2', vault_id: hex(PICS), path: picsPath('Interview-01.wav'), name: 'Interview-01.wav', kind: 'audio', text: 'Near the second lock, I think, but I am not sure.', place: { start: MOMENT, end: MOMENT + 20 }, score: 0.7 }] });
+const audioRecord = (path: string): ItemRecord => ({ ...bare(path), kind: 'audio', revision: 'e'.repeat(64),
+  accepted: [{ field: 'summary', text: 'Two people talk about a canal walk and where a footbridge was.', model: 'Gemma 3 4B', provider: null, instructionVersion: 'summarise-recordings.2', generatedAt: '2026-11-09T15:00:00Z' }],
+  tags: { person: ['oral history'], machine: ['canal', 'interview'] }, notes: '' });
+const docRecord = (path: string): ItemRecord => ({ ...bare(path), kind: 'pdf', revision: 'd'.repeat(64), pending: 2, pendingTasks: [{ taskId: 'read-scans', count: 2 }],
+  accepted: [{ field: 'scanned-text', text: 'Field notes. Made-up words on five pages.', model: 'GPT-4.1 mini', provider: 'OpenAI', instructionVersion: 'read-scans.1', generatedAt: '2026-11-08T12:00:00Z' }],
+  tags: { person: [], machine: ['notes'] }, notes: 'Page 3 has the lock numbers.' });
+const plantSources = () => {
+  files.records[picsPath('Canal-01.jpg')] = described(picsPath('Canal-01.jpg'));
+  files.records[picsPath('Notes.pdf')] = docRecord(picsPath('Notes.pdf'));
+  files.records[picsPath('Interview-01.wav')] = audioRecord(picsPath('Interview-01.wav'));
+};
+/** Opens a picture with a plain click, as a person does in Files. */
+const openTile = async (name: string) => { (await until(() => tile(name), name)).click(); await delay(40); };
+/** The built page sits in src/, PDF.js's worker and data one folder up (vite.pdfjs.ts), where the app's own page finds them
+ *  beside it. Before the first PDF opens, a base element points the reader there; the fixture's own requests are absolute. */
+const pdfjsBeside = () => { if (!document.querySelector('base')) { const base = document.createElement('base'); base.href = new URL('../', location.href).href; document.head.prepend(base); } };
+/** Explore, a search (by meaning, or the method named), and the result at its anchor. */
+const openHit = async (name: string, method?: string) => {
+  pdfjsBeside();
+  await click('.vf-places button', 'Explore');
+  const input = await until(() => q('.mx-ex-find input[aria-label=Find]') as HTMLInputElement | null, 'the Explore find box');
+  await typeInto(input, 'canal lock');
+  input.form!.requestSubmit();
+  if (method) { await until(() => q('.mx-hit'), 'the results'); await click('button[aria-pressed]', method); await until(() => q(`button[aria-pressed=true]`) && byText('button[aria-pressed=true]', method) && q('.mx-hit'), `results found by ${method}`); }
+  const hit = await until(() => all('.mx-hit').find(row => row.querySelector('.mx-hit-body b')?.textContent!.startsWith(name))?.querySelector<HTMLElement>('[data-anchor]'), `the ${name} result`);
+  hit.click(); await delay(40);
+};
 
 // ---- Driving the real app ----
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -229,6 +335,15 @@ const scenes: Record<string, () => Promise<void>> = {
     files.away.add(PICS_KEY); await until(() => q('.fr-notice[data-state=away]'), 'the disconnected notice', 20000);
   },
   'files-empty': async () => { await intoPics(0); await until(() => q('.fr-empty'), 'the empty gallery'); },
+  'source-picture': async () => { plantSources(); await intoPics(); await openTile('Canal-01.jpg'); await until(() => text('.sr').includes('A footbridge') && q('.ph-pic img'), 'the picture beside its record'); },
+  'source-document': async () => { plantSources(); await intoPics(); await openHit('Notes.pdf'); await until(() => text('.do-cap') === `Notes.pdf, page ${PAGE} of 5` && text('.sr').includes('Field notes'), 'the page beside its record', 20000); await delay(400); },
+  'source-audio': async () => { plantSources(); await intoPics(); await openHit('Interview-01.wav'); await until(() => text('.rc-time').startsWith('12:40') && text('.sr').includes('canal walk'), 'the moment beside its record', 20000); },
+  'source-away': async () => {
+    plantSources(); await intoPics(); await openTile('Canal-01.jpg'); await until(() => text('.sr').includes('A footbridge'), 'the record');
+    files.away.add(PICS_KEY); await until(() => q('.sr-away'), 'the disconnected notice', 20000);
+  },
+  'scope-selected': () => intoScope(),
+  'scope-changed': async () => { await intoScope(); files.away.add(PICS_KEY); await until(() => q('[data-state=changed]'), 'the changed notice', 20000); },
 };
 
 // ---- Assertions ----
@@ -501,8 +616,8 @@ async function checks() {
     check(kept.includes('1 result waiting for review'), 'waiting results are counted apart from accepted entries');
     check(text('.fr-tags').includes('Model tags bridge, canal') && text('.fr-person').includes('Your tags my walk') && text('.fr-person').includes('Your notes Taken on the towpath.') && !text('.fr-person').includes('bridge'), 'the person\'s tags and notes stay apart from the models\' tags');
     await click('.fr-actions button', 'Process selected files');
-    await until(() => q('.vf-places button[aria-pressed=true]')?.textContent === 'Process and triage', 'Process selected files goes to Process and triage');
-    await click('.vf-places button', 'Files');
+    await until(() => q('[data-scope]') && q('.vf-places button[aria-pressed=true]')?.textContent === 'Files', 'Process selected files opens Choose files in Files');
+    await click('[data-scope] .vs-btn', 'Cancel');
     await until(() => q('.fr-inspector'), 'the selection is kept on the way back');
     await click('.fr-actions button', 'See what needs work');
     await until(() => q('.vf-places button[aria-pressed=true]')?.textContent === 'Process and triage', 'See what needs work goes to Process and triage');
@@ -545,12 +660,150 @@ async function checks() {
     await until(() => calls.includes('relocateFolder'), 'Reconnect source asks where the folder is');
   });
 
+  // Choose files (contract scope: selected, changed, confirmed).
+  const unlisted = scopeEntries({ purpose: 'task', items: [], paths: [picsPath('Gone.jpg')], from: 'process' }, { folders: [] }, () => null)[0];
+  check(unlisted.name === 'Gone.jpg' && unlisted.path === picsPath('Gone.jpg') && !!unlisted.reason?.startsWith('Not listed in a connected folder of this vault now.'), 'a path of a saved selection that no folder lists stays, with its own reason');
+  await filesSection('scope: selected', async () => {
+    await intoScope();
+    same(all('[data-scope-item] label span').map(el => el.textContent), SCOPE_NAMES, 'the captured names are listed, in the order they were chosen');
+    same(text('[data-scope-count]'), '5 originals selected', 'the count');
+    check(text('[data-consequence]') === `Uses these 5 originals where they are. Nothing is copied, renamed or changed. Results go to My pics record as proposals for review. Confirming starts no model.`, `the consequence before the button: ${text('[data-consequence]')}`);
+    const confirm = () => q('[data-scope-confirm]') as HTMLButtonElement;
+    check(confirm() && !confirm().disabled && q('[data-consequence]')!.compareDocumentPosition(confirm()) & Node.DOCUMENT_POSITION_FOLLOWING, 'the consequence precedes an enabled confirmation');
+    const outside = () => { const box = q('.mw-app')!.cloneNode(true) as HTMLElement; box.querySelectorAll('details').forEach(d => d.remove()); return box.textContent ?? ''; };
+    check(!/Operation|CLI|[0-9a-f]{32}/.test(outside()), 'no operation, CLI or hash text outside Details');
+    check(q('[data-scope] details') && !(q('[data-scope] details') as HTMLDetailsElement).open && /[0-9a-f]{64}/.test(q('[data-scope] details')!.textContent!), 'the identifiers are in a collapsed Details');
+    check(!q('.vf-note.banner') && all('.aw-bar').length === 1, 'no third bar');
+    await scopeTick('Canal-02.jpg');
+    same(text('[data-scope-count]'), '4 originals selected', 'unticking changes the count');
+    check(text('[data-consequence]').startsWith('Uses these 4 originals'), 'the consequence follows the count');
+    for (const name of SCOPE_NAMES.filter(name => name !== 'Canal-02.jpg')) await scopeTick(name);
+    same(text('[data-scope-count]'), '0 originals selected', 'none ticked');
+    check(confirm().disabled && !text('[data-consequence]').includes('Uses these'), 'zero blocks continuing');
+    for (const name of SCOPE_NAMES.filter(name => name !== 'Canal-02.jpg')) await scopeTick(name);
+    check(!confirm().disabled, 'ticking again allows continuing');
+    // Confirmed: the task view opens with the selection scope, unsaved; nothing has run.
+    confirm().click();
+    await until(() => q('.pt-task') && q('[data-eligible]'), 'the task view');
+    check(text('[data-eligible]').startsWith('4 captured originals'), `the task works on the four chosen: ${text('[data-eligible]')}`);
+    check(text('.pt-task').includes('Works on 4 chosen originals. Not saved; nothing has run.'), 'confirmed: nothing has run');
+    const area = q('textarea[name=instruction]') as HTMLTextAreaElement;
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area, 'Describe the canal.');
+    area.dispatchEvent(new Event('input', { bubbles: true })); await delay(30);
+    // Change scope of a selection goes back to Choose files with these four, and Cancel returns with what was typed.
+    await click('.pt-task-scope button', 'Change scope');
+    await until(() => q('[data-scope]'), 'Choose files again');
+    same(text('[data-scope-count]'), '4 originals selected', 'Change scope shows the chosen four');
+    await click('[data-scope] .vs-btn', 'Cancel');
+    await until(() => q('.pt-task'), 'back to the task view');
+    same((q('textarea[name=instruction]') as HTMLTextAreaElement).value, 'Describe the canal.', 'what was typed is kept');
+  });
+
+  await filesSection('scope: changed', async () => {
+    await intoScope();
+    files.away.add(PICS_KEY);
+    await until(() => q('[data-state=changed]'), 'the changed notice', 20000);
+    const confirm = () => q('[data-scope-confirm]') as HTMLButtonElement;
+    check(confirm().disabled, 'a changed selection cannot be confirmed');
+    check(text('[data-state=changed]').includes('5 originals changed'), `the change is named: ${text('[data-state=changed]')}`);
+    await click('[data-state=changed] button', 'Refresh selection');
+    check(!q('[data-state=changed]') && !confirm().disabled, 'Refresh makes it confirmable');
+    check(text('[data-scope]').includes('Its folder is disconnected.'), 'each original says why after Refresh');
+    files.away.delete(PICS_KEY);
+    await click('[data-scope] .vs-btn', 'Cancel');
+    await until(() => q('.fr-inspector'), 'Cancel returns to Files');
+  });
+
+  await filesSection('scope: catalogue route', async () => {
+    await intoPics();
+    await pick('Interview-01.wav');
+    await click('.vf-places button', 'Process and triage');
+    await click('.vs-btn', 'Process 1 selected sources…');
+    await until(() => q('[data-scope]'), 'Choose files before the catalogue route');
+    check(text('[data-consequence]').includes("Results stay in MultiWell's own library, not in My pics record") && text('[data-consequence]').includes('Confirming starts no model.'), 'the catalogue route says where its results go');
+    (q('[data-scope-confirm]') as HTMLButtonElement).click();
+    await until(() => q('.mw-selected-task'), 'the existing task panel');
+    check(text('.mw-selected-task').includes('explicitly confirm registration'), 'the panel keeps its registration gate');
+  });
+
   await filesSection('files: empty vault', async () => {
     await intoPics(0);
     await until(() => q('.fr-empty'), 'the empty gallery');
     check(text('.fr-empty').includes('No originals here yet') && text('.fr-empty').includes('Choose files to browse them in place.'), 'the empty gallery says what to do');
     await click('.fr-empty button', 'Choose files');
     await until(() => calls.includes('chooseFolders'), 'Choose files chooses folders for this vault');
+  });
+
+  // ---- Opening an item: the evidence beside its readable record (ticket 16) ----
+  /** Back out of a viewer, Explore or Process to Your vaults, whatever the section left open. */
+  const outToHome = async () => { for (let step = 0; step < 4 && !q('.vs-name'); step++) { if (!q('.vf-places') && !q('.aw-back')) break; if (q('.vf-places button[aria-pressed=true]')?.textContent !== 'Files' && q('.vf-places')) byText('.vf-places button', 'Files')?.click(); else q('.aw-back')?.click(); await delay(80); } };
+  const sourceSection = (name: string, run: () => Promise<void>) => filesSection(name, async () => { plantSources(); try { await run(); } finally { await outToHome(); } });
+
+  await sourceSection('source: picture', async () => {
+    await intoPics();
+    await openTile('Canal-01.jpg');
+    await until(() => text('.sr').includes('A footbridge crosses a canal.'), 'the accepted description beside the picture');
+    check(q('.ph-row > .ph-stage') && q('.ph-row > .sr'), 'the record is a column beside the picture');
+    check(text('.sr-kind') === 'Picture · original kept in place', 'the record says what the original is and that it is kept in place');
+    check(all('.sr-entry small').map(el => el.textContent).includes('Qwen2.5-VL 3B · on this Mac · instruction describe-pictures.1 · 10 Nov 2026'), 'accepted content carries model, where it ran, instruction version and day');
+    check(text('[data-part=pending]').includes('1 result waiting for review.') && text('[data-part=pending]').includes('not part of the record until you accept it'), 'a waiting result is counted apart from what is accepted');
+    check(text('[data-part=note]').includes('Written by you') && text('[data-part=note]').includes('Taken on the towpath.') && !text('[data-part=machine]').includes('towpath'), 'the human note is apart from model content');
+    same([text('[data-part=person-categories]'), text('[data-part=machine-categories]')], ['my walk', 'bridge · canal'], 'categories: the person\'s and the models\' are kept apart');
+    const details = q('[data-part=details]') as HTMLDetailsElement;
+    check(details && !details.open && text('[data-part=details] summary') === 'Details: record structure', 'record structure is in Details, closed');
+    check((details?.querySelector('pre')?.textContent ?? '').includes(`path: ${picsPath('Canal-01.jpg')}`) && details!.querySelector('pre')!.textContent!.includes('revision: ' + 'f'.repeat(64)), 'Details holds the record path and revision');
+    check(!q('.sr-foot'), 'opened from Files: no way back other than the window\'s Back');
+    check(all('.aw-bar').length === 1 && !q('.vf-note.banner'), 'no third bar');
+    await click('[data-part=pending] button', 'Review proposal');
+    await until(() => q('section[aria-label=Triage]'), 'Review proposal opens triage');
+    await until(() => files.calls.includes('reviewItems:describe-pictures'), 'triage opens at the task the waiting result came from');
+    check(q('.vf-places button[aria-pressed=true]')?.textContent === 'Process and triage', 'triage is in Process and triage');
+  });
+
+  await sourceSection('source: document at its page', async () => {
+    await intoPics();
+    await openHit('Notes.pdf', 'Exact words');
+    await until(() => text('.do-cap') === `Notes.pdf, page ${PAGE} of 5`, 'the document at the page of the result', 20000);
+    check(q('.do-pgw.sel')?.getAttribute('aria-label') === `Page ${PAGE}`, 'the page of the result is the one shown');
+    await until(() => text('.sr').includes('Field notes.'), 'the record beside the page');
+    check(q('.do-body > .sr'), 'the record is a column beside the page');
+    check(all('.sr-entry small').map(el => el.textContent).includes('GPT-4.1 mini · via OpenAI · instruction read-scans.1 · 8 Nov 2026'), 'a provider is named where a model ran elsewhere');
+    check(text('[data-part=pending]').includes('2 results waiting for review.'), 'waiting results are counted');
+    same([text('[data-part=person-categories]'), text('[data-part=machine-categories]')], ['None', 'notes'], 'no categories of the person are claimed');
+    await click('.sr-foot button', 'Back to Explore');
+    await until(() => q('.mx-hit'), 'Back to Explore shows the results again');
+    same(files.calls.filter(call => call.startsWith('find:')), ['find:canal lock:meaning', 'find:canal lock:words', 'find:canal lock:words'], 'the same words are searched again on the way back, the same way');
+    check(byText('button[aria-pressed=true]', 'Exact words'), 'Explore shows the method the results were found with');
+  });
+
+  await sourceSection('source: recording at its moment', async () => {
+    await intoPics();
+    await openHit('Interview-01.wav');
+    await until(() => text('.rc-time').startsWith('12:40'), 'the recording at the moment of the result', 20000);
+    check(text('.rc-ln.now').includes('Near the second lock'), 'the transcript line at that moment is the current one');
+    await until(() => text('.sr').includes('canal walk'), 'the record beside the recording');
+    check(q('.rc-body > .sr') && q('.rc-body > .rc-tr'), 'the record is a column beside the transcript');
+    check(text('[data-part=note]').includes('You have not written a note.') && !q('[data-part=pending]'), 'no note and nothing waiting are said plainly');
+    check(text('.sr-foot') === 'Back to Explore', 'the way back to Explore is offered');
+  });
+
+  await sourceSection('source: original unavailable', async () => {
+    await intoPics();
+    await openTile('Canal-01.jpg');
+    await until(() => text('.sr').includes('A footbridge'), 'the record');
+    files.away.add(PICS_KEY);
+    await until(() => q('.sr-away'), 'the disconnected notice', 20000);
+    check(text('.sr-away').includes('Original not connected; record remains readable.') && text('.sr-away').includes('Pictures folder is disconnected.'), 'the evidence area says the original is not connected');
+    check(!q('.ph-pic img') && !q('.mw-picture-figure') && !q('.mw-picture-cached'), 'no preview stands in for the original');
+    check(text('.sr').includes('A footbridge crosses a canal.') && text('.sr-kind').includes('original in a disconnected folder'), 'the record stays readable');
+    await click('.sr-away button', 'Reconnect');
+    await until(() => calls.includes('relocateFolder'), 'Reconnect asks where the folder is');
+    // A document of the same folder: the page area says so, and no page is drawn.
+    q('.aw-back')!.click();
+    await until(() => tile('Notes.pdf'), 'the gallery');
+    await openTile('Notes.pdf');
+    await until(() => q('.do .sr-away'), 'the document notice');
+    check(!q('.do-sheet') && text('.sr').includes('Field notes.'), 'a document away shows its record and no page');
   });
 }
 

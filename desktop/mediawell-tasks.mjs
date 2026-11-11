@@ -29,7 +29,7 @@ const VERBS = {
   archiveItems: ['offset', 'tag', 'kinds'],
   reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
   list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId'], sample: ['taskId', 'candidates'],
-  status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset'], sampleResults: ['runId'], coverage: [], reask: ['taskId', 'path'],
+  status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], reask: ['taskId', 'path'],
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
   itemRecord: ['path'], recordStates: ['paths'],
   organisations: [], saveOrganisation: ['entry', 'revision'], removeOrganisation: ['id', 'revision'], setCategories: ['path', 'tags', 'revision'],
@@ -39,7 +39,7 @@ const RECORD_READS = ['itemRecord', 'recordStates'];
 // goes: a gallery stays readable, and changeable, while one of the vault's folders is away.
 const RECORD_PLACE = [...RECORD_READS, 'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories'];
 // Record content read under the captured grant: checked again after the reply and its body are in.
-export const STILL_HELD = ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'organisations'];
+export const STILL_HELD = ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations'];
 const FIND_FIELDS = ['query', 'picture', 'kinds', 'limit', 'method'];
 
 
@@ -136,6 +136,17 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     // The asking vault must still be open when the pause goes: its window asked, under its grant.
     const { result: view } = await send(blocker.vaultId, 'pause', { runId: blocker.runId }, () => stillAsking(id, epoch));
     return { paused: true, vaultName, state: typeof view?.state === 'string' ? view.state : null };
+  }
+
+  // The task a package preparation is bound to (mediawell-runtime-setup.mjs vaultTaskBinding), read here under this
+  // vault's grant like every task call, and checked to be still held after the reply. Only what the binding uses
+  // leaves; `held` says whether the grant it was read under still stands. Not a window verb: main calls it.
+  async function preparationTask(id, taskId, ...extra) {
+    if (extra.length || typeof taskId !== 'string') throw new TypeError('Invalid task request.');
+    const { result, epoch } = await send(id, 'get', { taskId });
+    stillAsking(id, epoch);
+    const model = result?.model && typeof result.model === 'object' ? { source: result.model.source, id: result.model.id } : null;
+    return { task: { id: result?.id, version: result?.version, label: result?.label, model }, held: () => vaults.stillHeld(id, epoch) };
   }
 
   // Failures here are not anyone's to read: the next tick looks again, and a run says its own state.
@@ -236,6 +247,7 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     searchReadiness: id => described(id, 'searchReadiness'),
     searchPlan: id => described(id, 'searchPlan'),
     pauseBlocking,
+    preparationTask,
     rebuildIndex,
     find,
     run: (id, taskId) => confirmed(id, 'askRun', { taskId }, () => verbs.run(id, taskId)),

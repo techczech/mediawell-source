@@ -12,3 +12,10 @@
 .pt-task-review{display:flex;align-items:center;gap:12px;border-top:1px solid var(--line);margin-top:16px;padding-top:10px}.pt-task-review p{flex:1;margin:0}
 .pt-sample{margin-top:14px}.pt-sample article{margin:10px 0}.pt-sample p{white-space:pre-wrap}
 .pt-task-needs .vs-btn.pri{margin-top:4px}
+/* Preparing what a vault task needs (task-preparation.tsx): beside the requirement, in the secondary column. */
+.pt-prepare{margin:8px 0}.pt-prepare h4{font-size:13.5px;margin:6px 0}
+.pt-prepare-plan,.pt-prepare-job{border:1px solid var(--line);border-radius:6px;padding:8px 10px;margin:8px 0}
+.pt-prepare details{font-size:12.5px;margin:6px 0}.pt-prepare details summary{cursor:pointer;color:var(--muted)}
+.pt-prepare-ack{border:0;margin:8px 0;padding:0}.pt-prepare-ack legend{font-size:12.5px;font-weight:600;margin-bottom:4px}
+.pt-task .pt-prepare-ack label.pt-check{margin:6px 0;align-items:flex-start}.pt-prepare-ack input{margin-top:3px}
+.pt-prepare .pt-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}

@@ -1597,6 +1597,195 @@ class ProcessTriageTests(Base):
         self.assertIsNone(self.store().load(f'{TWO}/outside.txt'))
 
 
+class RunSummaryTests(Base):
+    """The bounded reads behind the running and recovery views. They write nothing and hold no control lock."""
+
+    def started(self, count=4, folder=None, **changes):
+        for n in range(count):
+            write(folder or self.one, f'{n}.txt')
+        task = self.verb('create', spec=spec(**changes))
+        run_id = self.verb('run', taskId=task['id'])['runId']
+        return task, run_id
+
+    def ledger(self, read, *args):
+        with vault_store(self.place()):
+            return read(*args)
+
+    def summary(self, run_id, place=None):
+        return handle(self.manager, place or self.place(), 'runSummary', {'runId': run_id})
+
+    def test_a_person_pause_and_an_interruption_are_told_apart(self):
+        task, run_id = self.started()
+        calls = iter([False, False, True])
+        self.work(cancelled=lambda: next(calls, True))
+        self.assertEqual(self.summary(run_id), {'kept': 2, 'pending': 2, 'failed': 0, 'pausedBy': 'person', 'disconnected': 0, 'changedProposals': 0, 'changedPaths': [], 'compatible': True})
+
+        other, crashed = self.started(2, self.two, name='Crashes')
+        def crash(row, *args, **kwargs):
+            raise SystemExit('power cut')
+        with mock.patch.object(ledger, 'finish_item', crash), self.assertRaises(SystemExit):
+            self.work(crashed)
+        self.assertEqual(self.ledger(ledger.run, crashed)['state'], 'running')
+        self.assertEqual(self.summary(crashed)['pausedBy'], 'interrupted')
+        self.assertEqual(self.ledger(ledger.run, crashed)['state'], 'running', 'the summary is a read: it settles nothing')
+        self.verb('status', runId=crashed)
+        self.assertEqual(self.ledger(ledger.run, crashed)['reason'], runner.INTERRUPTED)
+        self.assertEqual(self.summary(crashed)['pausedBy'], 'interrupted')
+
+        self.ledger(ledger.set_state, crashed, 'paused', runner.REVOKED)
+        self.assertEqual(self.summary(crashed)['pausedBy'], 'access')
+        self.ledger(ledger.set_state, crashed, 'paused', runner.SEND_CANCELLED)
+        self.assertEqual(self.summary(crashed)['pausedBy'], 'send-cancelled')
+        self.ledger(ledger.set_state, crashed, 'finished')
+        self.assertIsNone(self.summary(crashed)['pausedBy'])
+
+    def test_waiting_items_in_a_folder_that_is_not_connected_are_counted(self):
+        for n in range(2):
+            write(self.one, f'{n}.txt')
+        for n in range(3):
+            write(self.two, f'{n}.txt')
+        task = self.verb('create', spec=spec())
+        run_id = self.verb('run', taskId=task['id'])['runId']
+        self.work(cancelled=lambda: True)
+        self.assertEqual(self.summary(run_id)['disconnected'], 0)
+        whole = self.place()
+        away = Place(VAULT, whole.record, whole.folders[:1])
+        self.assertEqual(self.summary(run_id, away)['disconnected'], 3)
+        self.assertEqual(self.summary(run_id, away)['pending'], 5)
+
+    def test_changed_originals_under_proposals_are_counted_within_the_bound(self):
+        task, run_id = self.started(3)
+        self.work()
+        self.assertEqual(self.summary(run_id)['changedProposals'], 0)
+        write(self.one, '1.txt', 'changed synthetic text')
+        self.assertEqual(self.summary(run_id)['changedProposals'], 1)
+        with mock.patch.object(runner, 'CHANGES_CHECKED', 2):
+            self.assertIsNone(self.summary(run_id)['changedProposals'], 'beyond the bound it is not checked')
+
+    def test_the_changed_originals_are_named_only_when_the_check_ran(self):
+        task, run_id = self.started(3)
+        self.work()
+        self.assertEqual(self.summary(run_id)['changedPaths'], [])
+        write(self.one, '0.txt', 'changed synthetic text')
+        write(self.one, '2.txt', 'changed again')
+        seen = self.summary(run_id)
+        self.assertEqual((seen['changedProposals'], seen['changedPaths']), (2, [f'{ONE}/0.txt', f'{ONE}/2.txt']))
+        for limit in (('CHANGES_CHECKED', 2), ('SUMMARY_BYTES', 10)):
+            with mock.patch.object(runner, *limit):
+                seen = self.summary(run_id)
+                self.assertEqual((seen['changedProposals'], seen['changedPaths']), (None, None), f'{limit[0]}: not checked names nothing')
+
+    def test_a_run_that_no_longer_matches_its_task_says_so(self):
+        """Review P1: Resume must not quietly become a fresh run under a changed task."""
+        task, run_id = self.started()
+        calls = iter([False, True])
+        self.work(cancelled=lambda: next(calls, True))
+        self.assertTrue(self.summary(run_id)['compatible'])
+        self.verb('edit', taskId=task['id'], changes={'instruction': 'Describe it differently'})
+        self.assertFalse(self.summary(run_id)['compatible'])
+        self.assertEqual(self.ledger(ledger.run, run_id)['state'], 'paused', 'the summary stops nothing')
+
+    def test_the_change_check_is_bounded_by_size_and_a_whole_summary_budget(self):
+        """Review P2: an original past the fingerprint limit, or a summary past its byte budget, is not checked."""
+        task, run_id = self.started(3)
+        self.work()
+        with mock.patch.object(runner, 'FINGERPRINT_LIMIT', 3):
+            self.assertIsNone(self.summary(run_id)['changedProposals'], 'an original larger than the limit is not read whole')
+        with mock.patch.object(runner, 'SUMMARY_BYTES', 10):
+            self.assertIsNone(self.summary(run_id)['changedProposals'], 'the summary stops reading at its budget')
+        self.assertEqual(self.summary(run_id)['changedProposals'], 0)
+
+    def test_summaries_of_the_same_run_at_the_same_time_read_the_originals_once(self):
+        """Review P2: overlapping summaries share one reading instead of stacking in the thread pool."""
+        import threading
+        task, run_id = self.started(3)
+        self.work()
+        real, reads, gate = runner._bounded_fingerprint, [], threading.Event()
+
+        def slow(*args, **kwargs):
+            reads.append(1)
+            gate.wait(2)
+            return real(*args, **kwargs)
+        answers = []
+        with mock.patch.object(runner, '_bounded_fingerprint', slow):
+            threads = [threading.Thread(target=lambda: answers.append(self.summary(run_id))) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            time.sleep(.3)
+            gate.set()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(len(answers), 2)
+        self.assertEqual(answers[0], answers[1])
+        self.assertEqual(len(reads), 3, 'three originals, read once between the two summaries')
+
+    def test_a_summary_sharing_the_comparison_reads_its_own_run_state(self):
+        """Review follow-up 2: the caller that joins a summary under way gets the run as it is now, not the leader's."""
+        import threading
+        task, run_id = self.started(3)
+        self.work()
+        self.ledger(ledger.set_state, run_id, 'running')     # no job behind it: read as interrupted
+        real, reads, started, gate = runner._bounded_fingerprint, [], threading.Event(), threading.Event()
+
+        def slow(*args, **kwargs):
+            reads.append(1)
+            started.set()
+            gate.wait(2)
+            return real(*args, **kwargs)
+        answers = {}
+        with mock.patch.object(runner, '_bounded_fingerprint', slow):
+            first = threading.Thread(target=lambda: answers.__setitem__('first', self.summary(run_id)))
+            first.start()
+            started.wait(2)
+            self.ledger(ledger.set_state, run_id, 'finished')
+            second = threading.Thread(target=lambda: answers.__setitem__('second', self.summary(run_id)))
+            second.start()
+            time.sleep(.3)
+            gate.set()
+            first.join(10)
+            second.join(10)
+        # Both read the run after the shared comparison, when it had finished; before the fix the second got the
+        # first's snapshot, taken while it still said running (interrupted).
+        self.assertIsNone(answers['second']['pausedBy'], 'the second caller reads the run after it finished')
+        self.assertIsNone(answers['first']['pausedBy'], 'so does the first: the run is read after the comparison')
+        self.assertEqual(len(reads), 3, 'the originals are still compared once')
+
+    def test_the_summary_deadline_holds_inside_one_original(self):
+        """Review follow-up 3: the time budget is checked between chunks of an original, not only before it."""
+        for n in range(3):
+            write(self.one, f'{n}.txt', 'x' * 40)
+        task = self.verb('create', spec=spec())
+        run_id = self.verb('run', taskId=task['id'])['runId']
+        self.work()
+        ticks = iter(range(0, 10 ** 6))
+        with mock.patch.object(runner, 'HASH_CHUNK', 1), mock.patch.object(runner, 'SUMMARY_SECONDS', 8), mock.patch.object(runner, '_clock', lambda: next(ticks) * .5):
+            seen = self.summary(run_id)
+        self.assertEqual((seen['changedProposals'], seen['changedPaths']), (None, None))
+        self.assertEqual(self.summary(run_id)['changedProposals'], 0, 'without the deadline it is checked')
+
+    def test_run_items_page_through_the_plan_and_refuse_other_runs(self):
+        task, run_id = self.started(3)
+        self.model.fail = {b'1.txt'}
+        self.work()
+        items = self.verb('runItems', runId=run_id)['items']
+        self.assertEqual([(row['path'], row['state']) for row in items], [(f'{ONE}/0.txt', 'done'), (f'{ONE}/1.txt', 'failed'), (f'{ONE}/2.txt', 'done')])
+        self.assertEqual(items[1]['reason'], 'The model could not read this one.')
+        self.assertEqual(set(items[0]), {'path', 'state', 'reason'})
+        self.assertEqual(len(self.verb('runItems', runId=run_id, offset=2)['items']), 1)
+        for bad in (-1, '0', 1.5, 2 ** 63, 10 ** 30):    # Review P3: past signed 64 bits is refused before SQL
+            with self.assertRaises(TaskError):
+                self.verb('runItems', runId=run_id, offset=bad)
+        foreign = self.ledger(ledger.new_run, task['id'], 'run', self.ledger(ledger.run, run_id)['plan'] | {'vault_id': 'b' * 32}, 'paused')
+        for verb in ('runItems', 'runSummary'):
+            with self.assertRaises(TaskError):
+                self.verb(verb, runId=foreign)
+            with self.assertRaises(TaskError):
+                self.verb(verb, runId='missing')
+            with self.assertRaises(TaskError):
+                self.verb(verb, runId=run_id, vaultId='b' * 32)
+            self.assertIn(verb, runner.READ_ONLY_VERBS)
+
+
 class FilesRecordTests(Base):
     """What Files reads of a record: itemRecord and recordStates, read only, bounded and fenced to the folders."""
 
@@ -1628,9 +1817,23 @@ class FilesRecordTests(Base):
                                                'instructionVersion': 'describe.1', 'generatedAt': '2026-11-10T09:00:00Z'})
         self.assertNotIn('NO ENTRY', json.dumps(seen['accepted']))
         self.assertEqual(seen['pending'], 1)
+        self.assertEqual(seen['pendingTasks'], [{'taskId': 'scans', 'count': 1}])
         self.assertEqual((seen['kind'], seen['original'], seen['checked'], seen['shortened']), ('image', 'available', True, False))
         self.assertEqual(seen['revision'], self.store().load(path)._base)
         self.assertEqual(self.verb('recordStates', paths=[path, f'{ONE}/none.jpg']), {path: {'fields': ['description', 'tags'], 'pending': 1}, f'{ONE}/none.jpg': {'fields': [], 'pending': 0}})
+
+    def test_waiting_proposals_name_their_tasks_most_first(self):
+        path = self.recorded()
+        store = self.store()
+        record = store.load(path)
+        digest = record.meta['fingerprint']
+        record.propose('summary', 'A walk.', model='fake-reader', instruction_version='sum.1', input_digest=digest, task='summaries')
+        record.propose('topics', 'canal', model='fake-reader', instruction_version='topics.1', input_digest=digest, task='summaries')
+        record.propose('caption', 'No task.', model='fake-reader', instruction_version='cap.1', input_digest=digest)
+        store.save(record)
+        seen = self.verb('itemRecord', path=path)
+        self.assertEqual(seen['pending'], 4)
+        self.assertEqual(seen['pendingTasks'], [{'taskId': 'summaries', 'count': 2}, {'taskId': 'scans', 'count': 1}])
 
     def test_person_tags_and_notes_stay_apart_from_machine_tags(self):
         seen = self.verb('itemRecord', path=self.recorded())
@@ -1640,7 +1843,7 @@ class FilesRecordTests(Base):
     def test_an_item_without_a_record_says_so(self):
         write(self.one, 'Street-02.jpg', 'street')
         seen = self.verb('itemRecord', path=f'{ONE}/Street-02.jpg')
-        self.assertEqual((seen['accepted'], seen['pending'], seen['revision'], seen['original']), ([], 0, None, 'available'))
+        self.assertEqual((seen['accepted'], seen['pending'], seen['pendingTasks'], seen['revision'], seen['original']), ([], 0, [], None, 'available'))
         self.assertEqual(seen['tags'], {'person': [], 'machine': []})
 
     def test_text_is_capped_and_says_so(self):

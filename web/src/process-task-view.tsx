@@ -4,10 +4,14 @@
 // A model already usable on this Mac is used as it is, with no setup step. A model that is not usable yet names the
 // concrete requirement and links to the existing Settings models action; it never states a download size or a time.
 // Saving creates or edits the task and nothing else: no sample and no run. Proposals are reviewed in triage.
+// When MultiWell's own model is on this Mac but the packages that run it are not, the task offers to prepare exactly
+// those packages for this saved task (task-preparation.tsx): the plan's exact bytes, an acknowledgement, then Use.
+// After that it offers Run and never runs on its own; a run that was waiting carries on through Run.
 import { useEffect, useRef, useState } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
 import { ALL_KINDS, MW_NAMES, kindsOfScope, noun, taskBridge, unitOf, type Coverage, type DesktopModelRow, type Kind, type OfferedModel, type TaskBridge, type TaskRow, type TaskSpec } from './tasks-api';
+import { TaskPreparation, preparationAvailable } from './task-preparation';
 import './process-task-view.css';
 
 /** rag_worker/task_scope.SAMPLE_SIZE: a sample is never more than this many items. */
@@ -92,20 +96,27 @@ function choiceOf(view: ProcessView, work: ModelWork): Choice | null {
 
 /** The task view of the Process place. Keyed by the route, so a draft keeps its form (and its sample) when saving
  * it makes it a saved task. */
-export function TaskView({ vault, vaultName, work, view, go, back }: { vault: string; vaultName: string; work: ModelWork; view: ProcessView; go: (view: ProcessView) => void; back: () => void }) {
+export function TaskView({ vault, vaultName, work, view, go, back, onScope }: { vault: string; vaultName: string; work: ModelWork; view: ProcessView; go: (view: ProcessView) => void; back: () => void;
+  /** Change scope of a selection scope: Choose files in the Files place, with the form as it is. */
+  onScope?: (view: ProcessView) => void }) {
   const choice = choiceOf(view, work);
   const key = view.taskId ? `task:${view.taskId}` : view.starter ? `starter:${view.starter}` : 'new';
   if (!choice) return <div className="pt-view"><div className="pt-actions"><p role="status">{work.loaded ? 'This task is no longer in this vault.' : 'Reading this task…'}</p><button type="button" onClick={back}>Back to worklist</button></div></div>;
-  return <TaskForm key={key} vault={vault} vaultName={vaultName} choice={choice} draft={choice.task ? view.draft : undefined} work={work} go={go} back={back} />;
+  // Confirmed in Choose files: the form opens with that selection, unsaved; what was typed before Change scope is kept.
+  const start = view.scope || view.edits ? { ...(view.edits ?? choice.spec), ...(view.scope ? { scope: view.scope } : {}) } : undefined;
+  return <TaskForm key={key} vault={vault} vaultName={vaultName} choice={choice} start={start} draft={choice.task ? view.draft : undefined} work={work} go={go} back={back}
+    onScope={onScope ? spec => onScope({ ...view, scope: undefined, edits: spec }) : undefined} />;
 }
 
 type Sample = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-function TaskForm({ vault, vaultName, choice, draft, work, go, back }: { vault: string; vaultName: string; choice: Choice; draft?: ProcessView['draft']; work: ModelWork; go: (view: ProcessView) => void; back: () => void }) {
+function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onScope }: { vault: string; vaultName: string; choice: Choice; start?: TaskSpec; draft?: ProcessView['draft']; work: ModelWork; go: (view: ProcessView) => void; back: () => void; onScope?: (spec: TaskSpec) => void }) {
   const bridge = taskBridge()!;
   // A candidate chosen in the sample comparison is only in this draft until Save makes it the new instruction version.
-  const [spec, setSpec] = useState(draft ? { ...choice.spec, model: { ...draft.model }, instruction: draft.instruction } : choice.spec), [saved, setSaved] = useState(choice.task);
+  const initial = start ?? choice.spec;
+  const [spec, setSpec] = useState(draft ? { ...initial, model: { ...draft.model }, instruction: draft.instruction } : initial), [saved, setSaved] = useState(choice.task);
   const [savedSpec, setSavedSpec] = useState<TaskSpec | undefined>(choice.task ? choice.spec : undefined);
-  const [busy, setBusy] = useState(false), [error, setError] = useState(''), [said, setSaid] = useState('');
+  const chosenPaths = start?.scope.type === 'selection' && Array.isArray(start.scope.paths) ? start.scope.paths.length : 0;
+  const [busy, setBusy] = useState(false), [error, setError] = useState(''), [said, setSaid] = useState(chosenPaths ? `Works on ${noun(chosenPaths, 'chosen original')}. Not saved; nothing has run.` : '');
   const [scoping, setScoping] = useState(false);
   const [sample, setSample] = useState<Sample | null>(null);
   const [sampleId, setSampleId] = useState<string | null>(null), [alternative, setAlternative] = useState('');
@@ -131,6 +142,16 @@ function TaskForm({ vault, vaultName, choice, draft, work, go, back }: { vault: 
     if (alive.current) { setSaved(value); setSavedSpec(spec); } return value;
   };
   const need = requirementOf(spec.model, work.models, work.offered);
+  // Packages are what this view can prepare; model files keep their own licence and download in Settings.
+  const packagesNeeded = need.state === 'needs' && spec.model.source === 'multiwell' && work.models.find(entry => entry.id === spec.model.id)?.packages_ready === false;
+  const canPrepare = packagesNeeded && preparationAvailable();
+  const lastRun = saved ? work.tasks.find(entry => entry.id === saved.id)?.lastRun ?? null : null;
+  /** Saves the form as the task for a preparation review, under the same lock as every other change. Runs nothing. */
+  const saveForPreparation = async () => {
+    if (locked.current) throw new Error('Wait for the task to finish saving.');
+    locked.current = true; setBusy(true);
+    try { return await persist(); } finally { locked.current = false; if (alive.current) { setBusy(false); void work.reload(); } }
+  };
   const scope = eligibilityOf(spec, work.loaded ? work.cover : null, work.offered);
   const blocked = need.state === 'needs';
   const nothing = scope.eligible === 0;
@@ -150,7 +171,7 @@ function TaskForm({ vault, vaultName, choice, draft, work, go, back }: { vault: 
       <label>Task name<input name="name" value={spec.name} onChange={e => setSpec({ ...spec, name: e.target.value })} /></label>
       <label>What should the model do?<textarea name="instruction" value={spec.instruction} onChange={e => setSpec({ ...spec, instruction: e.target.value })} /></label>
       <div className="pt-task-scope">
-        <p>Works on: <b data-scope-summary>{named ? `${named} in ${vaultName}` : 'Part of this vault'}</b> <button type="button" className="vs-btn sm" aria-expanded={scoping} onClick={() => setScoping(!scoping)}>Change scope</button></p>
+        <p>Works on: <b data-scope-summary>{named ? `${named} in ${vaultName}` : 'Part of this vault'}</b> <button type="button" className="vs-btn sm" aria-expanded={scoping} onClick={() => spec.scope.type === 'selection' && onScope ? onScope(spec) : setScoping(!scoping)}>Change scope</button></p>
         <small data-eligible>{scope.captured === null ? (work.loaded ? 'The originals in this scope are counted when it runs.' : 'Counting the originals in this scope…')
           : `${noun(scope.captured, 'captured original')}; ${scope.kinds.length ? `only supported ${listWords([...new Set(scope.kinds.map(kind => unitOf([kind])[1]))])} are eligible for this task.` : 'this model can read none of them.'}`}</small>
         {scoping && <label>Works on<select value={scopeValue} onChange={e => setSpec({ ...spec, scope: e.target.value === 'vault' ? { type: 'vault' } : { type: 'kind', kinds: [e.target.value as Kind] } })}>
@@ -191,8 +212,9 @@ function TaskForm({ vault, vaultName, choice, draft, work, go, back }: { vault: 
       {need.state === 'needs' && <div className="pt-notice warn" data-requirement>
         <p>{need.says}</p>
         <button type="button" className="vs-btn" onClick={() => void window.archiveDesktop?.openSettings?.('models')}>Review requirement</button>
-        <p>Download size is not known here. Nothing is downloaded or set up from this view.</p>
+        <p>{canPrepare ? 'Nothing is downloaded until you review the exact packages and agree.' : 'Download size is not known here. Nothing is downloaded or set up from this view.'}</p>
       </div>}
+      <TaskPreparation vault={vault} taskId={saved?.id ?? null} needed={canPrepare} changed={dirty} save={saveForPreparation} onActivated={() => void work.reload()} />
       <p>{need.state === 'ready' && need.where === 'leaves' ? `Items leave this Mac for ${need.provider ?? 'an external service'}; each run asks first.` : 'Nothing leaves this Mac.'} Accepted output keeps model, instruction and date.</p>
       <label>Model<select value={`${spec.model.source}:${spec.model.id}`} onChange={e => { const [source, ...id] = e.target.value.split(':'); setSpec({ ...spec, model: { source, id: id.join(':') } }); }}>
         <option value="multiwell:generation">{MW_NAMES.generation} · this Mac</option>
@@ -200,6 +222,7 @@ function TaskForm({ vault, vaultName, choice, draft, work, go, back }: { vault: 
         {work.offered.filter(m => !(m.source === 'multiwell' && ['generation', 'embedding', 'transcription'].includes(m.id))).map(m => <option key={`${m.source}:${m.id}`} value={`${m.source}:${m.id}`}>{m.name} · {m.runs === 'this-mac' ? 'this Mac' : m.provider ?? m.runs}{m.issue ? ` · ${m.issue}` : ''}</option>)}
       </select></label>
       <p>Duration has not been measured.</p>
+      {lastRun?.state === 'waiting' && <p data-waiting>{lastRun.reason ? `${lastRun.reason} ` : ''}This task’s run is waiting. Run carries on from where it got to.</p>}
       <button type="button" className="vs-btn pri" disabled={!ready || blocked || nothing || !!work.busy} onClick={() => void act(async () => { const task = await persist(); if (!alive.current) return; await work.run(task); })}>{runLabel}</button>
       {nothing && <p>No {scope.many} in this scope. Change the scope or choose files.</p>}
     </aside>

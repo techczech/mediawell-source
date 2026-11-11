@@ -15,7 +15,7 @@ import './files-record.css';
 /** Where Files hands over to work: the Process place, and the job that is running now, if any. */
 export type FilesWork = {
   running: { name: string; done: number; of: number } | null;
-  /** Process selected files. Goes to the Process place until the scope view exists. */
+  /** Process selected files: Choose files (`scope`) with the selection. */
   onProcessSelected: () => void;
   /** See what needs work, and Show job. */
   onProcess: () => void;

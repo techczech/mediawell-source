@@ -52,3 +52,5 @@
 .rc-notr{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;padding:24px}
 .rc-notr b{font-size:17px;font-weight:650;margin-top:6px}
 .rc-notr .rc-mut{font-size:13px;margin-bottom:6px}
+/* Inside a vault the readable record is a third column (source-record.css); the transcript narrows to leave the player room. */
+.rc-body:has(> .sr) .rc-tr{width:340px}

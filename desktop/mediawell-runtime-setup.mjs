@@ -4,7 +4,12 @@
 // Settings destination, disk, hardware and endpoint fact is established here.
 //
 //   inspect  plan the selected roles' local packages from Settings, inventory and fresh
-//            measurements; returns a review identity and the uncertainties to acknowledge
+//            measurements; returns a review identity and the uncertainties to acknowledge.
+//            Bound to a task either by a catalogue `taskOperationId` (with its roles) or by a
+//            `vaultTask: {vaultId, taskId}` alone: main reads that task through its own task
+//            authority, under the vault's grant, and derives the roles from the task's model;
+//            the renderer never names them. Its id, version, label and roles are part of the
+//            review, so a new task version is a new review.
 //   recheck  plan the same request again (a new plan handle when anything changed)
 //   begin    recompute the plan; start only when it still has the reviewed identity, is not
 //            blocked, and every listed uncertainty was acknowledged
@@ -53,6 +58,18 @@ const { measureComputer, measureDestination } = hostModule;
 export const ROLES = ['embedding', 'transcription', 'generation'];
 export const SETUP_OPERATIONS = ['state', 'inspect', 'recheck', 'begin', 'pause', 'resume', 'cancel', 'discard', 'activate'];
 const HANDLE = /^[a-f0-9]{32}$/, REVIEW = /^[a-f0-9]{64}$/, CODE = /^[a-z][a-z-]{0,47}$/;
+// A vault id as the vault store issues it (mediawell-vaults.mjs ID); a task id as task_store issues it.
+const VAULT = /^[a-f0-9]{32}$/, TASK = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+// The one acknowledgement every vault-task plan asks for, beside its uncertainties: the person agrees to
+// download and install exactly these packages for that task.
+export const TASK_CONSENT = 'prepare-for-task';
+// MultiWell's own models are run by the packages of the role of the same name (rag_worker/task_models
+// `multiwell:<role>`). Any other model is not prepared here: its requirement stays with Settings.
+export const rolesOfModel = model => model && typeof model === 'object' && model.source === 'multiwell' && ROLES.includes(model.id) ? [model.id] : null;
+const VAULT_TASK_GONE = 'This task is not in an open vault now, or it no longer exists. Open its vault and review the task again.';
+const VAULT_TASK_CHANGED = 'This task changed since its preparation was reviewed. Review what it needs again.';
+const VAULT_TASK_MODEL = 'This task uses a model MultiWell does not prepare packages for. Its requirement is in Settings.';
+const OPTIONAL = ['roles', 'taskOperationId', 'vaultTask'];
 const MAX_PLANS = 8;
 // Keep revocation when a setup controller is recreated around the same engine.
 const readinessRevisions = new WeakMap();
@@ -128,8 +145,14 @@ function validated(request) {
   if (!request || typeof request !== 'object' || Array.isArray(request)) throw new TypeError('Invalid runtime setup request.');
   const { operation } = request;
   if (!SETUP_OPERATIONS.includes(operation)) throw new TypeError('Unknown runtime setup operation.');
-  const keys = { state: [], inspect: ['roles', 'taskOperationId'], recheck: ['plan'], begin: ['plan', 'review', 'acknowledge'], pause: ['job'], resume: ['job'], cancel: ['job'], discard: ['job'], activate: ['job'] }[operation];
-  if (Object.keys(request).some(key => key !== 'operation' && !keys.includes(key)) || keys.some(key => key !== 'taskOperationId' && request[key] === undefined)) throw new TypeError('Invalid runtime setup request.');
+  const keys = { state: [], inspect: ['roles', 'taskOperationId', 'vaultTask'], recheck: ['plan'], begin: ['plan', 'review', 'acknowledge'], pause: ['job'], resume: ['job'], cancel: ['job'], discard: ['job'], activate: ['job'] }[operation];
+  if (Object.keys(request).some(key => key !== 'operation' && !keys.includes(key)) || keys.some(key => !OPTIONAL.includes(key) && request[key] === undefined)) throw new TypeError('Invalid runtime setup request.');
+  // Roles come with a catalogue task or alone; a vault task brings none: main derives them.
+  if (operation === 'inspect' && (request.vaultTask !== undefined ? request.roles !== undefined || request.taskOperationId !== undefined : request.roles === undefined)) throw new TypeError('Invalid runtime setup request.');
+  if (request.vaultTask !== undefined) {
+    const ref = request.vaultTask;
+    if (!ref || typeof ref !== 'object' || Array.isArray(ref) || Object.keys(ref).sort().join() !== 'taskId,vaultId' || typeof ref.vaultId !== 'string' || !VAULT.test(ref.vaultId) || typeof ref.taskId !== 'string' || !TASK.test(ref.taskId)) throw new TypeError('Choose a task in an open vault.');
+  }
   if (request.taskOperationId !== undefined && (typeof request.taskOperationId !== 'string' || !HANDLE.test(request.taskOperationId))) throw new TypeError('Choose an issued task.');
   if (request.roles !== undefined && (!Array.isArray(request.roles) || !request.roles.length || request.roles.length > ROLES.length || new Set(request.roles).size !== request.roles.length || request.roles.some(role => !ROLES.includes(role)))) throw new TypeError('Choose embedding, transcription or generation.');
   if (request.plan !== undefined && (typeof request.plan !== 'string' || !HANDLE.test(request.plan))) throw new TypeError('Invalid plan.');
@@ -139,7 +162,9 @@ function validated(request) {
   return request;
 }
 
-export async function createRuntimeSetup({ runtime, support, resources = runtime.resources, settings, teaching = null, beforeSwitch = async () => {}, catalogue = null, transport, measure = {}, preparation: preparationOptions = {}, limits = LIMITS }) {
+// `vaultTasks.preparationTask(vaultId, taskId)` is main's task authority (mediawell-tasks.mjs): the task as the
+// engine holds it, read under that vault's grant, and `held()`, whether that grant still stands.
+export async function createRuntimeSetup({ runtime, support, resources = runtime.resources, settings, teaching = null, beforeSwitch = async () => {}, catalogue = null, transport, measure = {}, preparation: preparationOptions = {}, limits = LIMITS, vaultTasks = null }) {
   const environments = runtime.environments;
   const python = path.join(resources, 'runtime/python/bin/python3');
   const source = catalogue ?? JSON.parse(await readBounded(path.join(resources, 'engine/runtime-catalogue-mediawell.json'), 16 * 1024 * 1024));
@@ -215,8 +240,50 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     });
   }
 
-  async function compute(requested, taskOperationId = null) {
-    const task = await taskBinding(taskOperationId);
+  // A task in a vault, read through main's own task authority under that vault's grant: never from the renderer.
+  // The binding is what the person reviewed ({vaultId, taskId, version, label, roles}, with the engine instance);
+  // `held` is the grant it was read under, checked again before anything starts or switches.
+  // The read itself, without the lease: the activation fence runs inside the exclusive boundary.
+  async function readVaultTask(ref) {
+    if (!vaultTasks) refuse('unavailable');
+    const instance = runtimeBinding();
+    let read;
+    try { read = await vaultTasks.preparationTask(ref.vaultId, ref.taskId); }
+    catch { throw new RuntimeSetupRefused('vaultTask', VAULT_TASK_GONE); }
+    requireRuntime(instance);
+    const task = read?.task;
+    if (!task || task.id !== ref.taskId || !Number.isSafeInteger(task.version) || task.version < 1 || typeof task.label !== 'string' || !task.label || task.label.length > 200 || typeof read.held !== 'function' || !read.held()) throw new RuntimeSetupRefused('vaultTask', VAULT_TASK_GONE);
+    const roles = rolesOfModel(task.model);
+    if (!roles) throw new RuntimeSetupRefused('taskRoles', VAULT_TASK_MODEL);
+    return { binding: { runtimeBinding: instance, vaultId: ref.vaultId, taskId: task.id, version: task.version, label: task.label, roles }, held: read.held };
+  }
+  async function vaultTaskBinding(ref) {
+    if (!ref) return null;
+    return lease.guard(() => readVaultTask(ref));
+  }
+  const refOf = binding => ({ vaultId: binding.vaultId, taskId: binding.taskId });
+  const publicVaultTask = binding => ({ vaultId: binding.vaultId, taskId: binding.taskId, version: binding.version, label: binding.label, roles: [...binding.roles] });
+  const stillHeld = held => { if (held && !held()) throw new RuntimeSetupRefused('vaultTask', VAULT_TASK_GONE); };
+  // The task revision fence. Task edits reach the engine through its own task route, which never waits for runtime
+  // setup, so a task read before a slow step (measuring, creating or saving a stage, verifying a prepared runtime,
+  // writing the activation intent) can be stale by the time of the side effect. The fence reads the recorded task
+  // again through main's task authority and refuses any difference or removal. The comparison, the synchronous
+  // checks and the side effect `act(held)` (launch, or the switch) run in one continuation, so nothing queued can
+  // land between them; its result (the switch's promise) is returned.
+  async function fence(recorded, act, { guarded = true } = {}) {
+    const ref = refOf(recorded);
+    const fresh = guarded ? await vaultTaskBinding(ref) : await readVaultTask(ref);
+    if (JSON.stringify(fresh.binding) !== JSON.stringify(recorded)) throw new RuntimeSetupRefused('taskChanged', VAULT_TASK_CHANGED);
+    open(); requireRuntime(recorded.runtimeBinding); stillHeld(fresh.held);
+    return act(fresh.held);
+  }
+  const checked = held => held;
+
+  // `source` is what inspect was given: roles (with an optional catalogue task), or a vault task alone.
+  async function compute(source) {
+    const task = await taskBinding(source.taskOperationId);
+    const vault = await vaultTaskBinding(source.vaultTask);
+    const requested = vault ? vault.binding.roles : source.roles;
     if(task && JSON.stringify([...requested].sort()) !== JSON.stringify(Object.keys(task.requirements).sort())) throw new RuntimeSetupRefused('taskRoles', 'Preparation must use the captured task roles.');
     const values = settings();
     const local = requested.filter(role => settingsDestination(values, role) === 'local');
@@ -232,8 +299,8 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     const review = identity({ contract: 'mediawell-runtime-review/1', catalog: plan.catalogId, groups: plan.groups, roles: plan.roles, inventory: snapshot.id,
       components: plan.components.map(c => ({ id: c.id, missing: c.missingNetworkBytes, reuse: c.verifiedReuse ? { relativePath: c.verifiedReuse.relativePath, bytes: c.verifiedReuse.regularBytes } : null })),
       reasons: plan.reasons.map(r => [r.code, r.severity, r.role ?? null]), computer: { os: computer.os, architecture: computer.architecture, osVersion: computer.osVersion, pythonAbi: computer.pythonAbi, backends: computer.backends, memoryBytes: computer.memoryBytes },
-      disk: { destinationRootId: disk.destinationRootId, writable: disk.writable }, requested: [...requested].sort(), task, elsewhere, settingsRevision, active: active.identity, python: pythonId });
-    return { task, plan, review, requested: [...requested].sort(), elsewhere, local, root, active, computer, disk };
+      disk: { destinationRootId: disk.destinationRootId, writable: disk.writable }, requested: [...requested].sort(), task, ...(vault ? { vaultTask: vault.binding } : {}), elsewhere, settingsRevision, active: active.identity, python: pythonId });
+    return { source, task, vaultTask: vault?.binding ?? null, held: vault?.held ?? null, plan, review, requested: [...requested].sort(), elsewhere, local, root, active, computer, disk };
   }
 
   function store(entry) {
@@ -249,14 +316,14 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
   const current = active => active.kind === 'legacy-full' || (typeof active.identity === 'string' && active.identity === requiredIdentity(catalog, pythonId, active.groups));
   const covers = (active, groups) => groups.every(group => active.groups.includes(group)) && current(active);
   const wheels = plan => plan.components.filter(c => c.kind === 'wheel');
-  function view(handle, { task, plan, review, elsewhere, active }) {
+  function view(handle, { task, vaultTask, plan, review, elsewhere, active }) {
     const packages = wheels(plan);
-    const uncertainties = [...new Set(plan.reasons.filter(r => r.severity !== 'blocking').map(r => r.code))].sort();
+    const uncertainties = [...new Set([...plan.reasons.filter(r => r.severity !== 'blocking').map(r => r.code), ...(vaultTask ? [TASK_CONSENT] : [])])].sort();
     const blocked = plan.reasons.filter(r => r.severity === 'blocking');
     const nothing = plan.groups.length === 1;
     const coveredNow = covers(active, plan.groups);
     return {
-      ...(task ? {task:{operationId:task.operationId,catalogueIds:task.catalogueIds,destinations:task.destinations,requirements:task.requirements}} : {}), plan: handle, review, state: plan.state, ready: false,
+      ...(task ? {task:{operationId:task.operationId,catalogueIds:task.catalogueIds,destinations:task.destinations,requirements:task.requirements}} : {}), ...(vaultTask ? { vaultTask: publicVaultTask(vaultTask) } : {}), plan: handle, review, state: plan.state, ready: false,
       canBegin: !blocked.length && !nothing && !coveredNow,
       nothingToPrepare: nothing, alreadyActive: coveredNow,
       groups: plan.groups, active: { kind: active.kind, groups: active.groups },
@@ -278,12 +345,12 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     };
   }
 
-  async function inspect({ roles, taskOperationId }) { return store(await compute(roles, taskOperationId)); }
+  async function inspect({ roles, taskOperationId, vaultTask }) { return store(await compute(vaultTask ? { vaultTask: refOf(vaultTask) } : { roles, taskOperationId })); }
 
   async function recheck({ plan }) {
     const entry = plans.get(plan);
     if (!entry) refuse('planUnknown');
-    const fresh = await compute(entry.requested, entry.task?.operationId);
+    const fresh = await compute(entry.source);
     return { changed: fresh.review !== entry.review, ...store(fresh) };
   }
 
@@ -308,7 +375,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     const entry = plans.get(plan);
     if (!entry) refuse('planUnknown');
     if (await runningJob()) refuse('job');
-    const fresh = await compute(entry.requested, entry.task?.operationId);
+    const fresh = await compute(entry.source);
     if (entry.review !== review || fresh.review !== review) {
       const next = store(fresh);
       throw new RuntimeSetupRefused('planChanged', SETUP_MESSAGES.planChanged, { plan: next });
@@ -325,6 +392,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     const record = await preparation.create({ planId: fresh.plan.id, target: catalog.target, python: pythonId, groups: fresh.plan.groups, artifacts, acknowledged: given });
     record.roles = fresh.local;
     if(fresh.task) record.selectedTask = fresh.task;
+    if(fresh.vaultTask) record.vaultTask = fresh.vaultTask;
     await preparation.save(record);
     // Shutdown began while the stage was being created: kept and resumable, never started.
     if (closed) {
@@ -332,12 +400,14 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
       await preparation.save(record).catch(() => {});
       refuse('closed');
     }
-    if (fresh.task) {
-      try { requireRuntime(fresh.task.runtimeBinding); }
+    const bound = fresh.task ?? fresh.vaultTask;
+    const start = () => { plans.delete(plan); launch(record.id, bound); };
+    if (!bound) start();
+    else {
+      // A vault task launches inside its fence; a catalogue task after its runtime check.
+      try { if (fresh.vaultTask) await fence(fresh.vaultTask, start); else { open(); requireRuntime(bound.runtimeBinding); start(); } }
       catch (error) { record.state = 'paused'; await preparation.save(record); throw error; }
     }
-    plans.delete(plan);
-    launch(record.id, record.selectedTask);
     return publicProgress(record);
   }
 
@@ -351,6 +421,8 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
       const fresh = await taskBinding(record.selectedTask.operationId);
       if(JSON.stringify(fresh) !== JSON.stringify(record.selectedTask)) throw new RuntimeSetupRefused('taskChanged', 'The captured task changed. Review the same sources again.');
     }
+    if (record.vaultTask) await fence(record.vaultTask, checked);
+    const bound = record.selectedTask ?? record.vaultTask;
     if (!['paused', 'interrupted', 'failed'].includes(record.state)) refuse('notResumable');
     const busy = await runningJob();
     if (busy && busy !== id) refuse('job');
@@ -367,8 +439,9 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
       await preparation.save(record);
       try {
         open();
-        if (record.selectedTask) requireRuntime(record.selectedTask.runtimeBinding);
-        launch(id, record.selectedTask);
+        // The fence after the queued state was saved; it launches.
+        if (record.vaultTask) await fence(record.vaultTask, () => launch(id, bound));
+        else { open(); if (bound) requireRuntime(bound.runtimeBinding); launch(id, bound); }
       } catch (error) {
         Object.assign(record, before);
         await preparation.save(record);
@@ -383,7 +456,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
   async function cancel({ job: id }) {
     const record = await job(id);
     if (['verified', 'active'].includes(record.state)) refuse('referenced');
-    if(record.selectedTask) {
+    if(record.selectedTask || record.vaultTask) {
       preparation.pause(id);
       await preparation.running.get(id)?.promise.catch(() => {});
       const retained = await job(id);
@@ -425,11 +498,13 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
       const fresh = await taskBinding(record.selectedTask.operationId);
       if (JSON.stringify(fresh) !== JSON.stringify(record.selectedTask)) refuse('planChanged');
     }
+    const early = record.vaultTask ? await fence(record.vaultTask, checked) : null;
+    const bound = record.selectedTask ?? record.vaultTask;
     const target = await environments.staged(id, { full: true });
     if (target.problem || target.identity !== record.identity) refuse('changed');
     const outcome = await lease.exclusive(async () => {
       open();
-      if (record.selectedTask) requireRuntime(record.selectedTask.runtimeBinding);
+      if (bound) { requireRuntime(bound.runtimeBinding); stillHeld(early); }
       activating = true;
       try {
         const previous = runtime.selection;
@@ -438,11 +513,19 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
         const startedAt = new Date().toISOString();
         // Intent first: until confirmed, the recorded active environment stays the current one.
         await environments.writeRecord({ ...base, active: reference(previous), previous: base.previous ?? null, pending: { target: reference(target), at: startedAt } });
-        try { open(); if (record.selectedTask) requireRuntime(record.selectedTask.runtimeBinding); await runtime.activateEnvironment(target, { beforeSwitch }); }
+        try {
+          // The fence after verification and the intent write (inside the exclusive boundary, so not leased again);
+          // it starts the switch.
+          const switching = () => runtime.activateEnvironment(target, { beforeSwitch });
+          if (record.vaultTask) await fence(record.vaultTask, switching, { guarded: false });
+          else { open(); if (bound) requireRuntime(bound.runtimeBinding); await switching(); }
+        }
         catch (error) {
-          const reason = error?.code === 'ENGINE_STOP_FAILED' ? 'engine-stop' : error?.code === 'closed' ? 'closing' : 'busy';
+          const taskChanged = error instanceof RuntimeSetupRefused && ['taskChanged', 'vaultTask', 'taskRoles'].includes(error.code);
+          const reason = taskChanged ? 'task-changed' : error?.code === 'ENGINE_STOP_FAILED' ? 'engine-stop' : error?.code === 'closed' ? 'closing' : 'busy';
           const after = await environments.readRecord().catch(() => null);
           await environments.writeRecord({ ...(after && !after.damaged ? after : base), pending: null, receipts: [...(after?.receipts || []), { at: new Date().toISOString(), event: 'activation-refused', target: reference(target), reason }] }).catch(() => {});
+          if (taskChanged) throw error;
           if (reason === 'engine-stop') refuse('engineStop');
           refuse(reason === 'closing' ? 'closed' : 'busy');
         }

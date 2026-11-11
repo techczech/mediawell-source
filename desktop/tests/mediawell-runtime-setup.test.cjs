@@ -21,7 +21,7 @@ const tools = { python: path.join(bundled, 'python/bin/python3'), uv: path.join(
 const computer = async () => ({ os: 'darwin', architecture: 'arm64', osVersion: '26.5', pythonAbi: 'cp312', backends: ['cpu', 'mlx'], memoryBytes: 17179869184, memoryPressure: 'normal', libraryAvailable: true });
 const models = { embedding: { repo: 'fixture/embedding', revision: 'a'.repeat(40), licence: 'CC0-1.0', files: ['model.safetensors'] } };
 
-async function harness(t, { refuse = () => false, engineState = () => ({ job: { state: 'idle' }, models: [] }), settings = { inference_mode: 'local' } } = {}) {
+async function harness(t, { refuse = () => false, engineState = () => ({ job: { state: 'idle' }, models: [] }), settings = { inference_mode: 'local' }, vaultTasks = null } = {}) {
   const dir = await scratch(t, 'rs-');
   const resources = path.join(dir, 'resources'), support = path.join(dir, 'support');
   // Runtime records are written by the bundled interpreter: the repository's, linked.
@@ -69,7 +69,7 @@ async function harness(t, { refuse = () => false, engineState = () => ({ job: { 
   const transport = transportOf([base, search]);
   const { createRuntimeSetup } = await import('../mediawell-runtime-setup.mjs');
   const setup = await createRuntimeSetup({ runtime, support, resources, settings: () => values, catalogue: { manifest, models }, transport, measure: { computer },
-    preparation: { ...tools, groupImports: { base: ['mw_fixture_base'], local_search: ['mw_fixture_search'] } } });
+    preparation: { ...tools, groupImports: { base: ['mw_fixture_base'], local_search: ['mw_fixture_search'] } }, ...(vaultTasks ? { vaultTasks } : {}) });
   t.after(() => setup.close());
   const call = request => setup.dispatch(request);
   const settle = async job => {
@@ -144,6 +144,36 @@ test('a prepared environment activates at an idle boundary; the previous one is 
   const again = await h.call({ operation: 'inspect', roles: ['embedding'] });
   assert.equal(again.alreadyActive, true);
   assert.equal(again.packages.reusedBytes, h.base.download_bytes + h.search.download_bytes, 'verified owned wheels are planned as reuse');
+});
+
+test('a vault task prepares its own packages: the record keeps the task, a new version stops activation, cancel keeps downloads', async t => {
+  // Main's task authority, as mediawell-tasks.mjs preparationTask answers it; the grant is held throughout.
+  const VAULT = '1'.repeat(32), TASK = 'f'.repeat(16);
+  const task = { id: TASK, version: 1, model: { source: 'multiwell', id: 'embedding' } };
+  const h = await harness(t, { vaultTasks: { preparationTask: async (vaultId, taskId) => {
+    if (vaultId !== VAULT || taskId !== TASK) throw new Error('This vault is not open.');
+    return { task: { ...task, label: `${TASK}.${task.version}` }, held: () => true };
+  } } });
+  await assert.rejects(h.call({ operation: 'inspect', vaultTask: { vaultId: VAULT, taskId: TASK }, roles: ['embedding'] }), TypeError, 'roles never come with a vault task');
+  const plan = await h.call({ operation: 'inspect', vaultTask: { vaultId: VAULT, taskId: TASK } });
+  assert.deepEqual(plan.vaultTask, { vaultId: VAULT, taskId: TASK, version: 1, label: `${TASK}.1`, roles: ['embedding'] });
+  assert.deepEqual(plan.groups, ['base', 'local_search']);
+  assert.equal(plan.packages.downloadBytes, plan.packages.components.reduce((n, c) => n + (c.reused ? 0 : c.bytes), 0), 'exact bytes, from the plan');
+  await assert.rejects(h.call({ operation: 'begin', plan: plan.plan, review: plan.review, acknowledge: plan.acknowledge.filter(code => code !== 'prepare-for-task') }), { code: 'acknowledge' });
+  const progress = await h.call({ operation: 'begin', plan: plan.plan, review: plan.review, acknowledge: plan.acknowledge });
+  assert.deepEqual(progress.vaultTask, plan.vaultTask);
+  assert.equal((await h.settle(progress.job)).state, 'verified');
+  // The binding survives the preparation's own record, read back from disk.
+  const record = await h.setup.preparation.load(progress.job);
+  assert.equal(record.vaultTask.taskId, TASK);
+  assert.deepEqual((await h.call({ operation: 'state' })).jobs.find(j => j.job === progress.job).vaultTask, plan.vaultTask);
+  task.version = 2;
+  await assert.rejects(h.call({ operation: 'activate', job: progress.job }), { code: 'taskChanged' });
+  assert.equal(h.engines().length, 1, 'nothing was switched');
+  task.version = 1;
+  record.state = 'paused';
+  await h.setup.preparation.save(record);
+  assert.deepEqual(await h.call({ operation: 'cancel', job: progress.job }), { removed: false, retained: ['downloaded packages'] });
 });
 
 test('activation refuses while a dialog, request or engine job is running, and switches nothing', async t => {

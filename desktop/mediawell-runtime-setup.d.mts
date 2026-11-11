@@ -12,6 +12,8 @@ export type Review = string;
 export type SetupRequest =
   | { operation: 'state' }
   | { operation: 'inspect'; roles: Role[]; taskOperationId?: string }
+  /** A task in an open vault. Main reads the task itself and derives the roles from its model; none are sent. */
+  | { operation: 'inspect'; vaultTask: { vaultId: string; taskId: string } }
   | { operation: 'recheck'; plan: Handle }
   | { operation: 'begin'; plan: Handle; review: Review; acknowledge: string[] }
   | { operation: 'pause' | 'resume' | 'cancel' | 'discard' | 'activate'; job: Handle };
@@ -20,8 +22,12 @@ export type SetupRequest =
 export interface ByteTotal { exact: number | null; knownLowerBound: number }
 export interface Reason { code: string; severity: 'blocking' | 'uncertainty'; detail: string; role?: Role }
 
+/** The vault task a plan or preparation is bound to, as main read it: a new task version is a new review. */
+export interface VaultTaskBinding { vaultId: string; taskId: string; version: number; label: string; roles: Role[] }
+
 export interface PlanView {
   task?: {operationId:string;catalogueIds:string[]};
+  vaultTask?: VaultTaskBinding;
   plan: Handle;
   review: Review;
   state: 'planned' | 'unqualified' | 'blocked';
@@ -48,7 +54,8 @@ export interface PlanView {
   destination: { label: string; writable: boolean };
   memory: { physicalBytes: number | null; pressure: string | null; qualification: 'unknown' | 'no-local-inference-selected' };
   reasons: Reason[];
-  /** Every uncertainty code that `begin` must receive, exactly, in `acknowledge`. */
+  /** Every uncertainty code that `begin` must receive, exactly, in `acknowledge`. A vault-task plan also asks for
+   * `prepare-for-task`: consent to download and install these packages for that task. */
   acknowledge: string[];
 }
 
@@ -57,6 +64,7 @@ export type JobState = 'queued' | 'checking' | 'downloading' | 'measuring' | 'in
 
 export interface JobProgress {
   selectedTask?: {operationId:string;catalogueIds:string[]};
+  vaultTask?: VaultTaskBinding;
   job: Handle;
   state: JobState;
   phase: string;
@@ -108,6 +116,8 @@ export type Result<T> = Promise<T | Refused>;
 export interface RuntimeSetupBridge {
   state(): Result<SetupState>;
   inspect(roles: Role[], taskOperationId?: string): Result<PlanView>;
+  /** Plan exactly what one task in an open vault needs. Older bridges may lack it. */
+  inspectVaultTask?(vaultId: string, taskId: string): Result<PlanView>;
   recheck(plan: Handle): Result<PlanView & { changed: boolean }>;
   begin(plan: Handle, review: Review, acknowledge: string[]): Result<JobProgress>;
   pause(job: Handle): Result<JobProgress>;
@@ -122,4 +132,6 @@ export function settingsDestination(values: Record<string, unknown>, role: Role)
 export function createRuntimeSetup(options: {
   runtime: unknown; support: string; resources?: string;
   settings: () => Record<string, unknown>; teaching?: unknown; beforeSwitch?: () => Promise<void>;
+  /** Main's task authority (mediawell-tasks.mjs preparationTask). */
+  vaultTasks?: { preparationTask(vaultId: string, taskId: string): Promise<{ task: { id: unknown; version: unknown; label: unknown; model: { source: unknown; id: unknown } | null }; held: () => boolean }> };
 }): Promise<{ dispatch(request: SetupRequest): Promise<unknown>; respond(request: SetupRequest): Promise<unknown>; lease: { guard<T>(work: () => Promise<T>): Promise<T>; exclusive<T>(work: () => Promise<T>): Promise<T> }; on(name: 'changed', listener: (state: SetupState) => void): void; close(): Promise<void> }>;

@@ -81,7 +81,8 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
   /** The window bar and toolbar are the vault's, as in Files and Process and triage: its name, its item count and the three places. */
   itemsLine?: string | null; onVaults: () => void; onNew: () => void; onSwitch: (id: string) => void; onFiles: () => void; onModels: () => void;
   /** Opens a result of the open vault: the folder screen shows it, a moment or page given. */
-  onOpenHere: (item: CollectionItem, hit: FindHit | null) => void;
+  /** `searched` is what the results on screen were found with, so a way back to Explore can search the same way again. */
+  onOpenHere: (item: CollectionItem, hit: FindHit | null, searched?: { query: string; method: SearchMethod }) => void;
   /** Opens a result of another vault: that vault is opened first. */
   onOpenElsewhere: (vaultId: string, hit: FindHit) => void;
   /** Process missing coverage: the Make searchable view of the open vault. */
@@ -180,7 +181,8 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
   };
   const here = scope.includes(current.vaultId);
   const select = (item: CollectionItem) => browse.toggle(item.id);
-  const open = (hit: FindHit, item: CollectionItem | null) => item ? onOpenHere(item, hit) : onOpenElsewhere(hit.vault_id, hit);
+  const searched = { query: asked, method: ran.method };
+  const open = (hit: FindHit, item: CollectionItem | null) => item ? onOpenHere(item, hit, searched) : onOpenElsewhere(hit.vault_id, hit);
 
   return <AppWindow
     back={{ label: 'Your vaults', onBack: onVaults }}
@@ -260,7 +262,7 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
             {names.slice(0, 12).map(item => <div className="mx-hit" role="listitem" key={item.id} data-kind={item.kind}>
               <KindIcon kind={item.kind} />
               <div className="mx-hit-body"><b>{item.name}</b><span className="mx-mut">{item.folder || 'Top of the folder'}</span></div>
-              <div className="mx-hit-acts"><button type="button" className="vs-btn sm" data-anchor onClick={() => onOpenHere(item, null)}>{anchorLabel(item.kind)}</button></div>
+              <div className="mx-hit-acts"><button type="button" className="vs-btn sm" data-anchor onClick={() => onOpenHere(item, null, searched)}>{anchorLabel(item.kind)}</button></div>
             </div>)}
           </div>
           {names.length > 12 && <p className="mx-mut">And {(names.length - 12).toLocaleString('en-GB')} more. Type more of the name to narrow it.</p>}
