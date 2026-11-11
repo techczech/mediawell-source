@@ -480,22 +480,36 @@ class _NoAliasDumper(yaml.SafeDumper):
 
 
 class _StrictLoader(yaml.SafeLoader):
-    """safe_load, refusing any mapping that names a key twice, at any depth, before it is built."""
+    """safe_load, refusing any mapping that names a key twice, at any depth, before it is built. One `<<:` merge per
+    mapping is allowed, as safe_load always allowed it, and its keys may be overridden; the mappings it merges are held
+    to the same rule."""
+
+    _MERGE = 'tag:yaml.org,2002:merge'
+
+    def _refuse_repeats(self, node):
+        seen, merges = set(), 0
+        for key_node, value_node in node.value:
+            if key_node.tag == self._MERGE:
+                merges += 1
+                if merges > 1:
+                    raise CorruptRecord('the merge key <<: is given twice in one mapping')
+                sources = value_node.value if isinstance(value_node, yaml.SequenceNode) else [value_node]
+                for source in sources:
+                    if isinstance(source, yaml.MappingNode):
+                        self._refuse_repeats(source)
+                continue
+            key = self.construct_object(key_node, deep=True)
+            try:
+                repeated = key in seen
+            except TypeError:   # an unhashable key: the constructor refuses it
+                continue
+            if repeated:
+                raise CorruptRecord(f'the key {str(key)[:60]!r} is given twice in one mapping')
+            seen.add(key)
 
     def construct_mapping(self, node, deep=False):
         if isinstance(node, yaml.MappingNode):
-            seen = set()
-            for key_node, _ in node.value:
-                if key_node.tag == 'tag:yaml.org,2002:merge':   # `<<:` merges, as safe_load always allowed; its keys may be overridden
-                    continue
-                key = self.construct_object(key_node, deep=True)
-                try:
-                    repeated = key in seen
-                except TypeError:   # an unhashable key: the constructor below refuses it
-                    continue
-                if repeated:
-                    raise CorruptRecord(f'the key {str(key)[:60]!r} is given twice in one mapping')
-                seen.add(key)
+            self._refuse_repeats(node)
         return super().construct_mapping(node, deep)
 
 

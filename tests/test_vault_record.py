@@ -820,6 +820,15 @@ class DuplicateKeyTests(Base):
     Every record and vault file refuses it as corrupt, and a write never replaces it."""
 
 
+    def test_a_merge_cannot_hide_a_repeated_key(self):
+        from rag_worker.vault_record import CorruptRecord, _load_yaml
+        for text in ('extra:\n  <<: {left: one, left: two}\n',
+                     'extra:\n  <<: [{left: one, left: two}, {right: three}]\n',
+                     'extra:\n  <<: {left: one}\n  <<: {left: two}\n'):
+            with self.subTest(text=text), self.assertRaises(CorruptRecord):
+                _load_yaml(text)
+        self.assertEqual(_load_yaml('extra:\n  <<: [{left: one}, {right: three}]\n')['extra'], {'left': 'one', 'right': 'three'})
+
     def test_inline_merges_and_their_overrides_still_load(self):
         from rag_worker.vault_record import _load_yaml
         self.assertEqual(_load_yaml('extra:\n  <<: {left: one}\n  right: two\n')['extra'], {'left': 'one', 'right': 'two'})
