@@ -6,17 +6,26 @@
 //   chrome-headless-shell --no-sandbox --allow-file-access-from-files --virtual-time-budget=60000 --dump-dom \
 //     file:///tmp/mwfixture/src/models-screens.test.html#check      (add --screenshot=<png> for a scene)
 // Scenes: work-fresh work-usual work-running work-waiting work-review work-localoff
+//         process-attention process-mixed process-review process-fresh   (contract `process`, its four states)
+//         blocker-active blocker-none blocker-unknown blocker-queued blocker-closed   (contract `blocker`; closed: its vault is not open)
+//         blocker-order-1 blocker-order-2 blocker-order-3   (a part-vault embedding task beside the whole-vault one, in each order)
+//         triage-pending triage-conflict triage-decided triage-empty      (contract `triage`, its four states)
+//         task-ready task-needs task-saved (task-packages)                   (contract `task`, its three states)
+//         models-available models-missing models-lmoff                     (contract `models`: Settings · Models)
 //         shelf-usual shelf-fresh shelf-downloading shelf-confirm shelf-packages shelf-failed shelf-lmoff shelf-keyadded shelf-addkey shelf-keyfailed
-//         find-this find-all find-some find-none
-import { createRef } from 'react';
+//         find-this find-all find-some find-none find-words find-words-none
+import { createRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ModelsScreen } from './models-screen';
+import { ModelsSettingsPage } from './models-settings-page';
 import { ShelfScreen } from './model-shelf';
 import { FindScreen, locate } from './find-screen';
 import { useModelWork } from './models-session';
+import { VaultStatus, WORKLIST, type ProcessView } from './process-worklist';
 import type { VaultSession } from './vault-session';
 import type { BrowseController } from './mediawell-browse-controller';
-import type { Coverage, DesktopModelRow, EmbedCover, FindAnswer, FindHit, OfferedModel, SearchPlan, Service, TaskRow, TaskSpec } from './tasks-api';
+import type { Command } from './session-types';
+import { GENERIC_REASON, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type FindRequest, type OfferedModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
 import './session-styles.css';
 import './archive-desktop.css';
 import './mediawell-views.css';
@@ -28,7 +37,7 @@ const GB = 1e9;
 
 // ---- the fake world, rebuilt for each scene ----
 const calls: string[] = [];
-type World = { models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
+type World = { readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
 const kinds = (a: number, v: number, i: number, p: number, d: number): Coverage['kinds'] => ({
   audio: { items: a, recorded: 0, fields: {}, waiting: 0 }, video: { items: v, recorded: 0, fields: {}, waiting: 0 }, image: { items: i, recorded: 0, fields: {}, waiting: 0 },
@@ -76,6 +85,63 @@ function world(name: string): World {
     w.offered.push({ source: 'openai', id: 'gpt-5-mini', name: 'GPT-5 mini', reads: ['text', 'document', 'pdf'], runs: 'leaves', provider: 'OpenAI', issue: null });
     w.tasks.push(task('Summarise papers', ['document', 'pdf'], { source: 'openai', id: 'gpt-5-mini' }, { review: true }));
   }
+  // Process and triage, the four states of the drawing. Counts are the walkthrough's reference numbers, synthetic here.
+  if (name.startsWith('process-') || name.startsWith('task-') || name.startsWith('blocker-')) {
+    const embed = (items: number, embedded = 0) => ({ items, embedded, changed: 0, waiting: items - embedded, places: embedded, words: 0 });
+    const mixed = name === 'process-mixed';
+    w.cover = { kinds: mixed ? kinds(5, 0, 1480, 2181, 795) : kinds(0, 0, 65, 0, 5), unreadable_records: 0 };
+    w.emb = mixed ? { kinds: { audio: embed(5), image: embed(1480), pdf: embed(2181), document: embed(795) }, total: embed(4461), removed: 0, compatible: true }
+      : { kinds: { image: embed(65), document: embed(5) }, total: embed(70), removed: 0, compatible: true };
+    w.plan = { ...w.plan, items: w.emb.total.items, coverage: w.emb, model: { ...w.plan.model, name: 'EmbeddingGemma 2' },
+      blocked: name === 'process-attention' || mixed ? 'Another job is using the worker. MultiWell will check again.' : null };
+    if (name === 'task-needs') w.models[2] = own('generation', 'Grounded answers', 3.1, 'absent');
+    if (name === 'task-packages') w.models[2] = own('generation', 'Grounded answers', 3.1, 'ready', { packages_ready: false, package_detail: 'local_generation (mlx_vlm, mlx)' });
+    if (name === 'process-attention') w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('finished', 0, 0, { failed: 65, total: 65 }) })];
+    if (name === 'process-review') {
+      w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('stopped', 12, 53) })];
+      w.cover.kinds.image!.waiting = 12; w.cover.kinds.image!.waitingBy = { 'describe-pictures': 12 };
+    }
+    // Blocked work (contract `blocker`): the walkthrough's synthetic job, Read scanned text in Research archive, 18 of 120.
+    if (name.startsWith('blocker-')) {
+      const at = new Date(); at.setHours(10, 42, 0, 0);
+      const job = { operation: 'task', vaultId: hex(4), vaultName: 'Research archive', taskName: 'Read scanned text', updatedAt: at.toISOString(), state: 'processing', phase: 'task', completed: 18, queued: 120 };
+      const busy = name !== 'blocker-none';
+      w.plan = { ...w.plan, blocked: busy ? 'Read scanned text in another vault is running (18 of 120 items). Availability is checked automatically.' : null, blocker: busy ? job : null, queueable: busy };
+      w.readFails = name === 'blocker-unknown';
+      if (name === 'blocker-closed') w.pauseRefusal = 'Open Research archive to pause its work.';
+      const embed = (whole: boolean, queued: boolean) => task(whole ? 'Make searchable' : 'Search the pictures', ['image'], { source: 'multiwell', id: 'embedding' }, { id: whole ? 'make-searchable' : 'search-pictures',
+        ...(whole ? { scope: { type: 'vault' } } : {}), review: false, output: { kind: 'embedding', field: 'embedding' },
+        lastRun: queued ? run('queued', 0, whole ? 70 : 65, { runId: whole ? 'run-search' : 'run-pictures', reason: 'Another task is running. This one starts next.' }) : null });
+      if (name === 'blocker-queued') w.tasks = [embed(true, true)];
+      if (name === 'blocker-order-1') w.tasks = [embed(false, true), embed(true, false)];
+      if (name === 'blocker-order-2') w.tasks = [embed(true, false), embed(false, true)];
+      if (name === 'blocker-order-3') w.tasks = [embed(false, false), embed(true, true)];
+    }
+    return w;
+  }
+  // Triage: one task's queue of picture descriptions. Names, notes and texts are synthetic.
+  if (name.startsWith('triage-')) {
+    w.cover = { kinds: kinds(0, 0, 65, 0, 5), unreadable_records: 0 };
+    w.emb = { kinds: { image: { items: 65, embedded: 0, changed: 0, waiting: 65, places: 0, words: 0 } }, total: { items: 70, embedded: 0, changed: 0, waiting: 70, places: 0, words: 0 }, removed: 0, compatible: true };
+    w.plan = { ...w.plan, items: 70, coverage: w.emb };
+    w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('finished', 12, 0) }), task('List topics', ['document'], GEN, { output: { kind: 'tags', field: 'tags' }, lastRun: run('finished', 3, 0, { runId: 'run2' }) })];
+    const empty = name === 'triage-empty';
+    w.cover.kinds.image!.waiting = empty ? 0 : 12; w.cover.kinds.image!.waitingBy = { 'describe-pictures': empty ? 0 : 12 };
+    w.cover.kinds.document!.waiting = 3; w.cover.kinds.document!.waitingBy = { 'list-topics': 3 };
+    const proposal = (n: number, text: string) => ({ id: `proposal-${n}`, field: 'description', text, model: 'Qwen2.5-VL 3B', instruction_version: 'observation-first v2', generated_at: '2026-11-04T10:00:00Z', task: 'describe-pictures' });
+    const entry = (n: number, file: string, text: string, over: Partial<ReviewItem> = {}): ReviewItem => ({ path: `${hex(10)}/${file}`, fingerprint: `fingerprint-${n}`, revision: `revision-${n}`, entries: {}, notes: '', proposals: [proposal(n, text)], ...over });
+    w.queue = empty ? [] : [
+      entry(1, 'Canal-01.jpg', 'A footbridge crosses a canal. Its location is uncertain.', { notes: 'Check bridge location against the map.' }),
+      entry(2, 'Street-02.jpg', 'A terraced street in the rain, with two parked bicycles.', { entries: { description: { active: { text: 'A street with terraced houses.', model: 'Qwen2.5-VL 3B' } } } }),
+      entry(3, 'Market-03.jpg', 'An outdoor market with striped awnings.'),
+      entry(4, 'Harbour-04.jpg', 'Boats moored in a small harbour at low tide.')];
+    w.refuse = [`${hex(10)}/Harbour-04.jpg`];
+    w.changeAfterRead = name === 'triage-conflict';
+    return w;
+  }
+  if (name.startsWith('models-')) w.offered.push({ source: 'lmstudio', id: 'mistral-small', name: 'Mistral Small 3', reads: ['text', 'document', 'pdf'], runs: 'this-mac', provider: null, issue: null });
+  if (name === 'models-missing') { w.models[2] = own('generation', 'Grounded answers', 3.1, 'absent'); w.models[1] = own('embedding', 'Recording search', 1.5, 'ready', { packages_ready: false, package_detail: 'local_search (sentence-transformers)' }); w.offered[2].issue = 'LM Studio could not load Mistral Small 3.'; }
+  if (name === 'models-lmoff') { w.lm = 'not-running'; w.offered = []; }
   if (name === 'shelf-fresh') w.models = [own('transcription', 'Speech transcription', 2.5, 'absent'), own('embedding', 'Recording search', 1.5, 'absent'), own('generation', 'Grounded answers', 3.1, 'absent')];
   if (name === 'shelf-downloading') w.models[0] = own('transcription', 'Speech transcription', 2.5, 'downloading', { downloaded_bytes: 1 * GB });
   if (name === 'shelf-packages') w.models[2] = own('generation', 'Grounded answers', 3.1, 'ready', { packages_ready: false, package_detail: 'local_generation (mlx_vlm, mlx)' });
@@ -86,23 +152,43 @@ function world(name: string): World {
   return w;
 }
 let W = world('work-fresh');
+/** As the engine answers: the plan, and the run of the whole-vault embedding task that Make searchable uses (task_runner._search_run). */
+const searchAnswer = () => { const whole = W.tasks.find(t => t.output.kind === 'embedding' && t.scope.type === 'vault');
+  return { ...structuredClone(W.plan), searchRun: whole?.lastRun ? { taskId: whole.id, runId: whole.lastRun.runId, state: whole.lastRun.state } : null }; };
 let removeFails = false;
 
 window.archiveDesktop = {
   version: 'synthetic-renderer',
+  openSettings: async (section?: string) => { calls.push(`settings:${section ?? ''}`); return true; },
   tasks: {
-    list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async () => structuredClone(W.plan), searchReadiness: async () => structuredClone(W.plan), searchCoverage: async (vault: string) => structuredClone(FIND_COVER[vault] ?? W.emb),
+    list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async () => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(); }, searchReadiness: async () => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(); },
+    pauseBlocking: async () => { calls.push('pauseBlocking'); if (W.pauseRefusal) throw new Error(`Error invoking remote method 'mediawell:task-pauseBlocking': BrowseRefused: ${W.pauseRefusal}`); return { paused: true, vaultName: 'Research archive', state: 'running' }; }, searchCoverage: async (vault: string) => structuredClone(FIND_COVER[vault] ?? W.emb),
     models: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm } }),
     create: async (_vault: string, spec: TaskSpec) => { calls.push(`create:${spec.name}`); const row = task(spec.name, (spec.scope as { kinds: string[] }).kinds, spec.model); W.tasks.push(row); return row; },
     edit: async (_vault: string, id: string, changes: Partial<TaskSpec>) => { if(Object.keys(changes).some(key=>!['name','instruction','model','output','scope','review','schedule'].includes(key)))throw Error('Unexpected edit field');calls.push(`edit:${id}`); const row=W.tasks.find(t=>t.id===id)!;Object.assign(row,changes);return row; },
     sample: async (_vault:string,id:string,candidates?:unknown[]) => {calls.push(`sample:${id}:${candidates?.length ?? 1}`);return {...run('finished',2,0),runId:'sample-one'};},
     sampleResults: async () => ({...run('finished',2,0),runId:'sample-one',candidates:[{model:{source:'multiwell',id:'generation'},instruction:'First instructions'},{model:{source:'multiwell',id:'generation'},instruction:'Second instructions'}],items:[{path:'synthetic/picture.jpg',candidate:0,state:'done',reason:null,result:{text:'First candidate description'}},{path:'synthetic/picture.jpg',candidate:1,state:'done',reason:null,result:{text:'Second candidate description'}}]}),
-    reviewItems: async (_vault:string,id:string) => ({items:calls.includes(`decision:${id}:accept`) ? [] : [{path:'synthetic/picture.jpg',fingerprint:'synthetic-fingerprint',revision:'synthetic-revision',entries:{description:{active:{text:'Accepted earlier description',model:'Earlier local model'}}},proposals:[{id:'proposal-one',field:'description',text:'Proposed new description',model:'Synthetic model',instruction_version:'instruction-v2',generated_at:'2026-11-04',task:id}]}],nextOffset:null,unreadable:0}),
-    decideProposal: async (_vault:string,id:string,_path:string,_proposal:string,action:string) => {calls.push(`decision:${id}:${action}`);return {saved:true};},
+    reviewItems: async (_vault:string,id:string) => W.queue ? (() => { calls.push(`review:${id}`); const items = id === 'describe-pictures' ? structuredClone(W.queue!) : [];
+      // Someone else changes the first record after it was read: the next decision on it is refused.
+      if (W.changeAfterRead && W.queue!.length) { W.changeAfterRead = false; W.queue![0].revision += '-changed'; W.queue![0].notes = 'Check bridge location against the map. The 1930 photograph shows it too.'; }
+      return { items, nextOffset: null, unreadable: 0 }; })() : ({items:calls.includes(`decision:${id}:accept`) ? [] : [{path:'synthetic/picture.jpg',fingerprint:'synthetic-fingerprint',revision:'synthetic-revision',entries:{description:{active:{text:'Accepted earlier description',model:'Earlier local model'}}},proposals:[{id:'proposal-one',field:'description',text:'Proposed new description',model:'Synthetic model',instruction_version:'instruction-v2',generated_at:'2026-11-04',task:id}]}],nextOffset:null,unreadable:0}),
+    decideProposal: async (_vault:string,id:string,path:string,proposal:string,action:string,revision:string,text?:string) => {
+      if (!W.queue) { calls.push(`decision:${id}:${action}`); return {saved:true}; }
+      calls.push(`decision:${id}:${path.split('/').pop()}:${action}:${revision}`); await delay(30);
+      const at = W.queue.findIndex(item => item.path === path && item.proposals.some(p => p.id === proposal));
+      const refused = (why: string) => new Error(`Error invoking remote method 'mediawell:task-decideProposal': BrowseRefused: ${why}`);
+      if (at < 0) throw refused('This proposal changed or was already reviewed. Refresh the results.');
+      if (W.queue[at].revision !== revision) throw refused('The record changed since it was shown. Refresh before deciding.');
+      if (W.refuse?.includes(path)) throw refused('The original changed. This proposal cannot be accepted or edited.');
+      if (action === 'edit') { W.queue[at].proposals[0].edited_text = text; W.queue[at].revision += '-edited'; }
+      else { W.queue.splice(at, 1); W.cover.kinds.image!.waitingBy!['describe-pictures']--; }
+      return {saved:true}; },
     archiveItems: async () => ({items:[],categories:[],nextOffset:null,unreadable:0}),
     run: async (_vault: string, id: string) => { calls.push(`run:${id}`); return { cancelled: true as const }; },
     pause: async (_vault: string, id: string) => { calls.push(`pause:${id}`); return run('paused', 47, 81); }, stop: async (_vault: string, id: string) => { calls.push(`stop:${id}`); return run('stopped', 47, 81); },
-    status: async () => run('running', 1, 1), makeSearchable: async () => { calls.push('makeSearchable'); return { state: 'queued' }; }, find: async () => FOUND,
+    failures: async (_vault: string, id: string, offset = 0) => { calls.push(`failures:${id}:${offset}`); const failed = W.tasks.find(t => t.lastRun?.runId === id)?.lastRun?.failed ?? 0;
+      return { failures: Array.from({ length: Math.max(0, Math.min(200, failed - offset)) }, (_, n) => ({ path: `${hex(10)}/Picture-${offset + n + 1}.jpg`, reason: GENERIC_REASON })) }; },
+    status: async () => run('running', 1, 1), makeSearchable: async () => { calls.push('makeSearchable'); return { state: 'queued' }; }, find: async (_vaults: string[], request: FindRequest) => { if (request.method !== 'words') return FOUND; calls.push('find:words'); return WORDS; },
   },
   modelShelf: {
     list: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm }, services: structuredClone(W.services) }),
@@ -110,6 +196,8 @@ window.archiveDesktop = {
     removeKey: async (service: string) => { calls.push(`removeKey:${service}`); W.services.find(entry => entry.id === service)!.key = false; return { ok: true }; },
   },
 } as unknown as typeof window.archiveDesktop;
+
+window.mediawellModels = { action: async (action: string, id?: string) => { if (action !== 'list') calls.push(`${action}:${id}`); return { version: 's', models: structuredClone(W.models) } as never; } };
 
 window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
   const path = String(input).replace(/^\/api\//, '');
@@ -123,7 +211,7 @@ window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
 // ---- fake session and browse ----
 const vaultView = (id: number, name: string, localOnly = true) => ({ vaultId: hex(id), name, createdAt: '2026-10-01', lastOpenedAt: null, localOnly, record: { name: `${name} record`, displayPath: '~/r', disk: null, state: 'available' as const },
   folders: [{ folderId: hex(id * 10), name: 'Interviews', displayPath: '~/Interviews', disk: null, state: 'available' as const, location: { locationId: hex(id * 10 + 1) } }] });
-const here = vaultView(1, 'Housing histories');
+let here = vaultView(1, 'Housing histories');
 const others = [vaultView(2, 'AI talks 2026'), vaultView(3, 'Family photos')];
 const sessionOf = (): VaultSession => { const state = { local: W.localOnly };
   return { available: true, vaults: [here, ...others], listError: '', reload: async () => null, current: { view: { ...here, localOnly: state.local }, searchable: true }, opening: null, error: '', clearError() {}, notes: [], say() {}, dismiss() {},
@@ -136,6 +224,7 @@ const shellOf = () => ({ bindings: { palette: '⌘⇧P', cheat: '⌘/' }, onPale
 
 const hit = (id: string, name: string, vault: number, over: Record<string, unknown> = {}): FindHit => ({ id, vault_id: hex(vault), path: `${hex(10)}/${name}`, name, kind: 'audio' as const, text: 'we talked about attention and memory in the lecture', place: { start: 1122, end: 1180 }, score: 0.02, similarity: 0.5, ...over } as FindHit);
 let FOUND: FindAnswer = { hits: [], vaults: [] };
+let WORDS: FindAnswer = { hits: [], vaults: [], method: 'words' };
 let FIND_COVER: Record<string, EmbedCover> = {};
 const cover = (audio: [number, number], image: [number, number] = [0, 0]): EmbedCover => ({ kinds: { audio: { items: audio[0], embedded: audio[1], changed: 0, waiting: audio[0] - audio[1], places: 0, words: 0 }, image: { items: image[0], embedded: image[1], changed: 0, waiting: image[0] - image[1], places: 0, words: 0 } },
   total: { items: 0, embedded: 0, changed: 0, waiting: 0, places: 0, words: 0 }, removed: 0, compatible: true });
@@ -147,22 +236,41 @@ function found(name: string): FindAnswer {
   return { hits: [hit('a#1', 'Interview 12.mp3', 1), hit('a#2', 'Interview 7.mp3', 1, { place: { start: 134 } })], vaults: [line(1, 806, { dropped: 1 })] };
 }
 
+function words(name: string): FindAnswer {
+  const cover = { vault_id: hex(1), searched: true, words: { records: 12, fields: { 'record:description': 10, note: 3, tag: 0 }, places: 340, passages: 0 } };
+  const hits = name === 'find-words-none' ? [] : [
+    hit('p#record:description', 'Canal-01.jpg', 1, { kind: 'image', place: {}, text: 'A footbridge crosses a canal.', match: { source: 'record:description', offsets: [[2, 12]] } }),
+    hit('i#at-750', 'Interview 12.mp3', 1, { place: { start: 750, end: 755 }, text: 'We walked over the Footbridge.', match: { source: 'place', offsets: [[19, 29]] } })];
+  return { hits, vaults: [cover], method: 'words', terms: ['footbridge'] };
+}
+
 // ---- drawing ----
-function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: () => void }) {
+let offered: Command[] = [];
+const PICTURE = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 125"><rect width="240" height="125" fill="#dbe8dd"/><path d="M0 65L40 40 85 60 130 25 240 56V125H0" fill="#90afa3"/><path d="M38 92Q120 30 205 90" fill="none" stroke="#59645c" stroke-width="12"/></svg>')}`;
+function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: () => void; start?: ProcessView }) {
   const work = useModelWork(here.vaultId);
-  return <ModelsScreen session={sessionOf()} shell={shellOf()} work={work} itemsLine="1,400 items" onVaults={() => {}} onNew={() => {}} onSwitch={() => {}} onFiles={() => { calls.push('files'); }} onShelf={props.onShelf} onProcessing={props.onProcessing} />;
+  const [view, setView] = useState<ProcessView>(props.start ?? WORKLIST);
+  const session = sessionOf();
+  return <ModelsScreen session={session} shell={shellOf()} work={work} view={view} onView={next => { calls.push(`view:${next.at}`); setView(next); }} itemsLine={`${W.emb.total.items.toLocaleString('en-GB')} items`}
+    status={<VaultStatus session={session} work={work} onWork={setView} />} onVaults={() => {}} onNew={() => {}} onSwitch={() => {}} onOpenProcess={id => { calls.push(`openProcess:${id}`); }} onFiles={() => { calls.push('files'); }} onShelf={props.onShelf} onProcessing={props.onProcessing}
+    onCommands={list => { offered = list; }} original={path => { const name = path.split('/').pop()!; return { name, previewUrl: PICTURE, open: () => { calls.push(`open:${name}`); } }; }} onExplore={() => { calls.push('explore'); }} />;
 }
 let root: ReturnType<typeof createRoot> | null = null;
 function draw(scene: string) {
   W = world(scene);
+  here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('triage-') || scene.startsWith('task-') || scene.startsWith('blocker-') ? 'My pics' : 'Housing histories');
+  offered = [];
   FOUND = found(scene);
+  WORDS = words(scene);
   FIND_COVER = !scene.startsWith('find-') ? {} : { [hex(1)]: cover([1240, 806], [100, 10]), [hex(2)]: cover([212, 212]), [hex(3)]: cover([8312, 0]) };
   if (scene === 'find-all') FIND_COVER[hex(2)] = cover([300, 212]);
   root?.unmount();
   document.getElementById('root')!.innerHTML = '';
   root = createRoot(document.getElementById('root')!);
   const wrap = (child: React.ReactNode) => root!.render(<div className="mw-app mw-view-folder" style={{ height: '100vh' }}>{child}</div>);
-  if (scene.startsWith('work-')) wrap(<ModelsHarness onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
+  if (scene.startsWith('triage-')) wrap(<ModelsHarness start={{ at: 'triage', taskId: 'describe-pictures' }} onShelf={() => {}} onProcessing={() => {}} />);
+  else if (scene.startsWith('models-')) wrap(<ModelsSettingsPage />);
+  else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
   else if (scene.startsWith('shelf-')) wrap(<ShelfScreen shell={shellOf()} focusId={null} onBack={() => { calls.push('back'); }} onProcessing={() => { calls.push('processing'); }} />);
   else wrap(<FindScreen session={sessionOf()} browse={browseOf()} shell={shellOf()} initial={scene === 'find-this' ? 'interview' : 'attention and memory'} onBack={() => {}} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}:${h?.place.start ?? h?.place.page ?? ''}`); }}
     onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${id.slice(-1)}:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
@@ -178,51 +286,249 @@ const check = (ok: boolean, what: string) => { if (!ok) failures.push(what); };
 const setValue = (el: HTMLInputElement, value: string) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value); el.dispatchEvent(new Event('input', { bubbles: true })); };
 
 async function checks() {
-  const scene = async (name: string, ready: string) => { calls.length = 0; draw(name); check(await until(() => text().includes(ready)), `${name}: never showed "${ready}"`); if(name.startsWith('work-')) check(await until(()=>!!document.querySelector('.pt-row:not(:disabled)')),`${name}: task coverage did not load`); };
+  const scene = async (name: string, ready: string) => { calls.length = 0; draw(name); check(await until(() => text().includes(ready)), `${name}: never showed "${ready}"`); if(name.startsWith('work-') || name.startsWith('process-')) check(await until(()=>!!document.querySelector('.pt-row button:not(:disabled)')),`${name}: task coverage did not load`); };
+  const row = (id: string) => document.querySelector<HTMLElement>(`[data-outcome="${id}"]`);
+  const rowText = (id: string) => (row(id)?.textContent ?? '').replace(/\s+/g, ' ');
+  const act = async (id: string, label: string) => { const b = [...(row(id)?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(entry => entry.textContent === label); if (!b) throw new Error(`no ${label} on ${id}`); b.click(); await delay(100); };
+  const status = () => (document.querySelector('.aw-status-l')?.textContent ?? '').replace(/\s+/g, ' ');
   // Process and triage: real task configuration and review, no implicit run.
   await scene('work-fresh', 'Process and triage');
   check(document.querySelectorAll('.pt-row').length === 4, 'one worklist contains the four starter outcomes');
   check(!document.querySelector('.mx-ban'), 'no stacked running, waiting or review banners');
   check(!!document.querySelector('input[type=checkbox]:checked'), 'vault remains local only');
-  (document.querySelectorAll<HTMLButtonElement>('.pt-row')[1]).click(); await delay(100);
-  check(text().includes('Configure and review task') || !!document.querySelector('[aria-label="Configure and review task"]'), 'starter opens task panel');
-  check(!calls.some(c=>c.startsWith('create:')||c.startsWith('run:')), 'opening configuration creates and runs nothing');
-  check(text().includes('610 items in scope'), 'configured picture task uses real coverage count');
-  await click('Save task');
-  check(calls.includes('create:Describe pictures') && !calls.some(c=>c.startsWith('run:')), 'Save persists task without running it');
-  check(await until(()=>text().includes('Accepted earlier description') && text().includes('Proposed new description')), 'accepted record and candidate appear side by side');
-  check(text().includes('Synthetic model') && text().includes('instruction-v2'), 'candidate retains model and instruction attribution');
-  await click('Accept into record');
-  check(calls.includes('decision:describe-pictures:accept'), 'review calls the scoped proposal decision');
-  const alternative=document.querySelectorAll<HTMLTextAreaElement>('.pt-panel>label textarea')[1];
+  await act('starter:describe', 'Try a sample');
+  check(!!document.querySelector('[aria-label="Define the work"]'), 'starter opens the task view');
+  check(!calls.some(c=>c.startsWith('create:')||c.startsWith('run:')||c.startsWith('sample:')), 'opening configuration creates and runs nothing');
+  check(text().includes('610 pictures in Housing histories'), 'configured picture task uses real coverage count');
+  const alternative=document.querySelector<HTMLTextAreaElement>('textarea[name=alternative]')!;
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!.call(alternative,'Compare another description');alternative.dispatchEvent(new Event('input',{bubbles:true}));await delay(60);
-  await click('Try sample');
+  await click('Save for later');
+  check(calls.includes('create:Describe pictures') && !calls.some(c=>c.startsWith('run:')||c.startsWith('sample:')), 'Save persists task without running it');
+  await click('Try on 5 pictures');
   check(await until(()=>text().includes('First candidate description') && text().includes('Second candidate description')), 'sample results are compared side by side');
   check(calls.includes('sample:describe-pictures:2'), 'comparison submits both explicit instruction candidates');
-  await click('Run on scope');
+  await click('Run on reviewed pictures');
   check(calls.includes('run:describe-pictures'), 'explicit Run uses saved task scope');
   check(await until(()=>text().includes('Nothing was sent, and the task did not run.')), 'native run refusal is visible');
+  await click('Review proposals');
+  check(calls.includes('view:triage') && await until(()=>text().includes('Accepted earlier description') && text().includes('Proposed new description')), 'accepted record and candidate appear side by side in triage');
+  check(text().includes('Synthetic model') && text().includes('instruction-v2'), 'candidate retains model and instruction attribution');
+  await click('Accept this proposal');
+  check(await until(()=>calls.includes('decision:describe-pictures:accept')), 'review calls the scoped proposal decision');
   await scene('work-usual', 'Process and triage');
-  (document.querySelectorAll<HTMLButtonElement>('.pt-row')[1]).click();await delay(100);
-  const instructions=document.querySelector<HTMLTextAreaElement>('.pt-panel>label textarea')!;
+  await act('starter:describe', 'Try a sample');
+  const instructions=document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')!;
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!.call(instructions,'Changed instructions');instructions.dispatchEvent(new Event('input',{bubbles:true}));await delay(60);
-  await click('Save task');check(calls.includes('edit:describe-pictures'), 'existing task edits use only editable spec fields');
+  await click('Save for later');check(calls.includes('edit:describe-pictures'), 'existing task edits use only editable spec fields');
   await scene('work-row-identity', 'Process and triage');
-  let sameNameRows=[...document.querySelectorAll<HTMLButtonElement>('.pt-row')].filter(row=>row.querySelector('b')?.textContent==='Describe pictures');
+  let sameNameRows=[...document.querySelectorAll<HTMLElement>('.pt-row')].filter(row=>row.querySelector('.pt-name')?.textContent==='Describe pictures');
   check(sameNameRows.length===2,'same-name saved tasks both remain accessible');
   check(!!sameNameRows[0]?.textContent?.includes('Qwen2.5-VL 7B') && !!sameNameRows[0]?.textContent?.includes('260'),'saved starter row uses edited model and PDF scope count');
-  check(!!sameNameRows[1]?.textContent?.includes('Gemma 3 12B') && !!sameNameRows[1]?.textContent?.includes('3 awaiting review'),'second same-name task retains its own model and review queue');
-  sameNameRows[0]?.click();await delay(100);
-  check(document.querySelector<HTMLTextAreaElement>('.pt-panel>label textarea')?.value==='Read PDF pages','starter opens its bound saved task');
-  await click('Close');
-  sameNameRows=[...document.querySelectorAll<HTMLButtonElement>('.pt-row')].filter(row=>row.querySelector('b')?.textContent==='Describe pictures');
-  sameNameRows[1]?.click();await delay(100);
-  check(document.querySelector<HTMLTextAreaElement>('.pt-panel>label textarea')?.value==='Describe pictures separately','duplicate-name row opens its distinct saved task');
-  await click('Accept into record');
-  check(calls.includes('decision:picture-description:accept') && !calls.includes('decision:pdf-description:accept'),'same-name task review preserves exact task authority');
+  check(!!sameNameRows[1]?.textContent?.includes('Gemma 3 12B') && !!sameNameRows[1]?.textContent?.includes('3 proposals awaiting review'),'second same-name task retains its own model and review queue');
+  sameNameRows[0]?.querySelector<HTMLButtonElement>('.pt-name')?.click();await delay(100);
+  check(document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')?.value==='Read PDF pages','starter opens its bound saved task');
+  await click('Back to worklist');
+  sameNameRows=[...document.querySelectorAll<HTMLElement>('.pt-row')].filter(row=>row.querySelector('.pt-name')?.textContent==='Describe pictures');
+  sameNameRows[1]?.querySelector<HTMLButtonElement>('.pt-name')?.click();await delay(100);
+  check(document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')?.value==='Describe pictures separately','duplicate-name row opens its distinct saved task');
+  await click('Review proposals'); await until(()=>buttons('Accept this proposal').length>0); await click('Accept this proposal');
+  check(await until(()=>calls.includes('decision:picture-description:accept')) && !calls.includes('decision:pdf-description:accept'),'same-name task review preserves exact task authority');
   await scene('work-running', 'Process and triage');
   check(await until(()=>buttons('Pause').length>0 && buttons('Stop').length>0), 'running row has pause and stop');
   await click('Stop');check(calls.includes('stop:run1'), 'Stop calls captured run');
+  // Process and triage opens on a worklist: what was done, what failed, what can run next (contract `process`).
+  const noPanelWords = (name: string) => { check(!/Configure \/ review/.test(text()), `${name}: no "Configure / review" text remains`); check(!document.querySelector('.pt-panel'), `${name}: the worklist is drawn without opening a panel`); };
+  await scene('process-attention', 'Work on this archive');
+  noPanelWords('attention');
+  check(/^Describe pictures/.test(rowText('starter:describe')) && rowText('starter:describe').includes('Qwen2.5-VL 3B · on this Mac') && rowText('starter:describe').includes('65 pictures') && rowText('starter:describe').includes('0 accepted · 65 failed'), 'attention: the row names the outcome, then the model, scope and counts');
+  check(rowText('searchable').includes('70 items') && rowText('searchable').includes('0 searchable · blocked') && !!buttons('Show blocker').length, 'attention: the search row says it is blocked');
+  check(rowText('starter:transcribe').includes('No recordings in this scope') && rowText('starter:transcribe').includes('Choose files'), 'attention: speech says where recordings come from');
+  check([...document.querySelectorAll('.pt-row')].map(r => r.getAttribute('data-outcome')).join() === 'starter:describe,searchable,starter:transcribe', 'attention: outcomes in the drawn order, no row for PDFs the vault has none of');
+  check(await until(() => /Previous run of Describe pictures: 65 pictures failed, 0 results\. Cause not reported\./.test(text())), 'attention: the pane lists the failed run and says the cause was not reported');
+  check(/Make searchable by meaning cannot start\. Another job is using the worker/.test(text()), 'attention: the pane lists the blocked search plan');
+  check(text().includes('Describe what is in the pictures.') && buttons('Try a picture task').length === 1, 'attention: the next useful step is named');
+  check(status() === 'My pics · 0 of 70 searchable by meaning · Records: My pics record', `attention: bottom status reads vault, coverage and record (${status()})`);
+  check(document.querySelectorAll('.aw-bar').length === 1 && document.querySelectorAll('.mx-fbar').length === 1 && !document.querySelector('.mx-ban,.mw-banner'), 'attention: two top bars, no banner');
+  await act('starter:describe', 'See 65 failures');
+  check(await until(() => text().includes('Failed items · Describe pictures') && document.querySelectorAll('.pt-failures li').length === 65), '"See 65 failures" switches to the list of failed items');
+  check(text().includes('65 items could not be done in the last run. Cause not reported.') && text().includes(GENERIC_REASON), 'failures: says how many and the reason the engine gave');
+  check(calls.includes('view:failures') && calls.includes('failures:run1:0') && !calls.some(c => c.startsWith('run:') || c.startsWith('create:')), 'failures: opening the list reads it and changes nothing');
+  await click('Back to worklist');
+  check(!!row('starter:describe') && !document.querySelector('.pt-failures'), 'Back to worklist returns to the worklist');
+  await scene('process-mixed', 'Work on this archive');
+  noPanelWords('mixed');
+  check(rowText('starter:describe').includes('1,480 pictures') && rowText('starter:scans').includes('2,181 PDFs') && rowText('searchable').includes('4,461 items') && rowText('starter:transcribe').includes('5 recordings'), 'mixed: the 4,461-item archive keeps readable, formatted counts');
+  check(rowText('starter:describe').includes('Not run yet') && !!row('starter:describe')?.querySelector('button.vs-btn') && rowText('starter:transcribe').includes('Choose scope') && rowText('searchable').includes('Show blocker'), 'mixed: every row has its direct action');
+  check(status().startsWith('Research archive · 0 of 4,461 searchable by meaning · Records: Research archive record'), 'mixed: bottom status uses formatted counts');
+  await scene('process-review', 'Work on this archive');
+  noPanelWords('review');
+  check(rowText('starter:describe').includes('12 proposals awaiting review · 53 remaining') && !!buttons('Review 12 proposals').length, 'review: proposals and remaining work are counted, Review is direct');
+  check(text().includes('12 proposed descriptions are ready.'), 'review: the worklist says proposals are ready');
+  await act('starter:describe', 'Review 12 proposals');
+  check(calls.includes('view:triage') && await until(() => !!document.querySelector('.tq') && text().includes('Proposed new description')), 'review: Review opens the triage queue of that task');
+  await scene('process-fresh', 'Work on this archive');
+  noPanelWords('fresh');
+  check(rowText('starter:describe').includes('65 pictures') && rowText('starter:describe').includes('Not run yet') && !!buttons('Try a sample').length, 'fresh: the outcome and its scope are visible, with Try a sample');
+  check(!document.querySelector('[data-attention]') && text().includes('Describe what is in the pictures.'), 'fresh: no attention notices, one suggested first task');
+  check(rowText('searchable').includes('0 searchable · 70 to do') && rowText('searchable').includes('Check and run'), 'fresh: search row offers Check and run');
+  await click('Try a picture task');
+  check(await until(() => !!document.querySelector('[aria-label="Define the work"]') && text().includes('65 pictures in My pics')), 'fresh: the suggested task opens its task view with the real scope');
+  check(!calls.some(c => c.startsWith('create:') || c.startsWith('run:') || c.startsWith('sample:')), 'fresh: opening the suggestion creates and runs nothing');
+  await click('Back to worklist'); await act('searchable', 'Check and run');
+  check(await until(() => text().includes('Run on this vault') && text().includes('0 of 70 searchable')) && !calls.includes('makeSearchable'), 'fresh: Check and run opens the search plan without running');
+  // Define the work — say what you need (contract `task`: ready, needs, saved).
+  const on = (label: string) => buttons(label).some(b => !b.disabled);
+  const aside = () => (document.querySelector('[aria-label="What this needs"]')?.textContent ?? '').replace(/\s+/g, ' ');
+  const changes = (c: string) => /^(create|edit|run|sample|download|cancel|remove):/.test(c);
+  await scene('task-ready', 'Define the work');
+  check(await until(() => text().includes('65 pictures in My pics')), 'task ready: the scope names the eligible pictures of this vault');
+  check(text().includes('70 captured originals; only supported pictures are eligible for this task.'), 'task ready: eligibility is counted from coverage');
+  check(document.querySelector<HTMLTextAreaElement>('textarea[name=instruction]')?.value.startsWith('Describe this picture') === true && !!document.querySelector('input[name=name]'), 'task ready: name and instruction are editable, filled from the starter');
+  check(!!document.querySelector('.pt-task-main select') && document.querySelector<HTMLInputElement>('.pt-check input')?.checked === true, 'task ready: output kind and review setting are in the main column');
+  check(on('Try on 5 pictures') && on('Run on reviewed pictures') && on('Save for later') && on('Change scope'), 'task ready: Try on 5, Run on reviewed pictures, Save for later and Change scope');
+  check(aside().includes('Qwen2.5-VL 3B') && aside().includes('Available on this Mac') && aside().includes('Nothing leaves this Mac'), 'task ready: model, inputs and this Mac are secondary facts');
+  check(!document.querySelector('[data-requirement]') && !buttons('Review requirement').length && !/set ?up|download|prepar|GB\b/i.test(aside()), 'task ready: a ready model shows no setup step');
+  check(!calls.some(changes), 'task ready: opening the task changes and runs nothing');
+  await click('Change scope'); check(!!document.querySelector('.pt-task-scope select'), 'task ready: Change scope offers the scope');
+  await scene('task-needs', 'Define the work');
+  check(await until(() => aside().includes('Qwen2.5-VL 3B is not on this Mac yet.')), 'task needs: names the concrete requirement');
+  check(!on('Try on 5 pictures') && !on('Run on reviewed pictures') && on('Save for later'), 'task needs: sample and run wait for the requirement; saving does not');
+  check(!/\d[\d.,]*\s?(GB|MB|KB|bytes)\b|\b(minutes?|hours?|seconds?)\b/i.test(aside()) && aside().includes('Download size is not known here.'), 'task needs: no download size or time is invented');
+  await click('Review requirement');
+  check(calls.filter(c => c.startsWith('settings:')).join() === 'settings:models' && !calls.some(changes), 'task needs: Review requirement opens Settings models and changes nothing');
+  await scene('task-packages', 'Define the work');
+  check(await until(() => aside().includes('Qwen2.5-VL 3B is on this Mac, but the processing packages that run it are not ready: local_generation (mlx_vlm, mlx).')), 'task needs: model files and runnable processing are told apart');
+  await scene('task-saved', 'Define the work');
+  check(await until(() => on('Save for later')), 'task saved: Save is offered');
+  await click('Save for later');
+  check(await until(() => text().includes('Saved. Nothing has run.')), 'task saved: says it saved and nothing has run');
+  check(calls.includes('create:Describe pictures') && !calls.some(c => /^(run|sample):/.test(c)), 'task saved: Save makes no run or sample call');
+  check(on('Run on reviewed pictures') && on('Review proposals'), 'task saved: Run stays a separate choice; proposals go to triage');
+  await click('Back to worklist');
+  check(await until(() => rowText('starter:describe').includes('Not run yet')), 'task saved: the worklist says the task has not run');
+  // Settings · Models (contract `models`: available, missing, lmoff).
+  const groups = () => [...document.querySelectorAll('.mw-model-purpose')].map(group => group.getAttribute('data-purpose')).join();
+  const group = (id: string) => [...document.querySelectorAll(`[data-purpose=${id}] .mw-model-setting`)].map(row => (row.textContent ?? '').replace(/\s+/g, ' '));
+  await scene('models-available', 'Pictures, scanned pages and text');
+  check(await until(() => groups() === 'pictures,text,search,speech'), `settings models: grouped by purpose (${groups()})`);
+  check(group('pictures')[0]?.startsWith('Qwen2.5-VL 3B') && group('pictures').every(row => /Available/.test(row)) && group('pictures').some(row => row.includes('Qwen2.5-VL 7B') && row.includes('LM Studio')), 'available: built-in and LM Studio picture models are available');
+  check(group('search')[0]?.includes('EmbeddingGemma 2') && group('speech')[0]?.includes('Parakeet') && group('text')[0]?.includes('Mistral Small 3'), 'available: search, speech and text models in their own purpose');
+  check(buttons('Remove…').length === 3 && !buttons('Get · 3.1 GB').length && !/total|GB in/i.test(text()) && !text().includes('LM Studio not running'), 'available: nothing to get, no totals, no LM Studio note');
+  await scene('models-missing', 'Pictures, scanned pages and text');
+  check(await until(() => group('pictures').length === 3) && group('pictures')[2].startsWith('Qwen2.5-VL 3B') && group('pictures')[2].includes('Not on this Mac yet'), 'missing: available models first, the missing one says so');
+  check(buttons('Get · 3.1 GB').length === 1 && !/total|GB in/i.test(text()), 'missing: Get uses the engine\'s size, no totals');
+  check(group('search')[0]?.includes('Model files are on this Mac; the processing packages that run it are not ready: local_search (sentence-transformers)'), 'missing: model files and runnable processing are told apart');
+  check(group('text')[0]?.includes('LM Studio could not load Mistral Small 3.'), 'missing: an LM Studio model says the reason LM Studio gave');
+  await scene('models-lmoff', 'Pictures, scanned pages and text');
+  check(await until(() => text().includes('LM Studio not running: built-in models remain available.')), 'lmoff: says LM Studio is not running and built-in models remain');
+  check(groups() === 'pictures,search,speech' && [...group('pictures'), ...group('search'), ...group('speech')].every(row => row.includes('Available on this Mac')), 'lmoff: the built-in models are still available');
+  // Blocked work names the job holding the worker, with safe next actions (contract `blocker`, ticket 06).
+  const blockerState = () => document.querySelector('[data-blocker-state]')?.getAttribute('data-blocker-state');
+  const anyEnabled = (label: string) => buttons(label).some(b => !b.disabled);
+  const twoBars = (name: string) => check(document.querySelectorAll('.aw-bar').length === 1 && document.querySelectorAll('.mx-fbar').length === 1 && !document.querySelector('.mx-ban,.mw-banner'), `${name}: two top bars, no banner`);
+  await scene('blocker-active', 'Current worker status');
+  check(await until(() => blockerState() === 'active'), 'blocker active: the view reads the job');
+  check(text().includes('Make searchable is waiting') && text().includes('My pics · 70 items') && text().includes('This task has not started.'), 'blocker active: the blocked task is named apart from the job');
+  check(text().includes('Read scanned text') && text().includes('Research archive · this Mac') && text().includes('18 of 120 complete') && text().includes('Last update: 10:42.'), 'blocker active: task, vault, progress and last update');
+  check(!!document.querySelector('progress[value="18"][max="120"]'), 'blocker active: progress is drawn from the counts');
+  check(anyEnabled('Show job') && anyEnabled('Pause job') && anyEnabled('Queue this work') && anyEnabled('Refresh status'), 'blocker active: Show job, Pause job and Queue this work are offered');
+  check(!/run-|\/made-up|\.pdf|\.jpg/.test(text()), 'blocker active: no run id, path or item name of another vault');
+  twoBars('blocker active');
+  await click('Pause job');
+  check(calls.includes('pauseBlocking') && await until(() => text().includes('Asked the job in Research archive to pause after the item it is on.')), 'blocker active: Pause job asks main to pause the job it reads');
+  await click('Queue this work');
+  check(calls.includes('makeSearchable'), 'blocker active: Queue this work queues Make searchable');
+  await click('Show job');
+  check(calls.includes(`openProcess:${hex(4)}`), "blocker active: Show job opens the other vault's Process");
+  await click('Back to this task');
+  check(calls.includes('view:searchable') && await until(() => buttons('Show which job').length === 1) && buttons('Run on this vault').every(b => b.disabled), 'searchable blocked: Run stays off and Show which job leads to the blocker');
+  await click('Show which job');
+  check(calls.includes('view:blocker') && await until(() => blockerState() === 'active'), 'searchable blocked: Show which job opens the blocker view');
+  await scene('blocker-closed', 'Current worker status');
+  await until(() => blockerState() === 'active'); await click('Pause job');
+  check(await until(() => text().includes('Open Research archive to pause its work.')) && !text().includes('Asked the job'), 'blocker closed: a pause of a vault that is not open is refused in words');
+  await scene('blocker-none', 'Current worker status');
+  check(await until(() => blockerState() === 'none') && text().includes('No active job found') && anyEnabled('Review and retry'), 'blocker none: no worker, Review and retry');
+  check(!buttons('Pause job').length && !buttons('Queue this work').length && !buttons('Show job').length, 'blocker none: nothing to pause or queue behind');
+  await click('Review and retry'); check(calls.includes('view:searchable') && anyEnabled('Run on this vault'), 'blocker none: Review and retry returns to the task');
+  await scene('blocker-unknown', 'Current worker status');
+  check(await until(() => blockerState() === 'unknown') && text().includes('Cannot confirm the worker') && text().includes('Last update unavailable.'), 'blocker unknown: says the worker cannot be confirmed');
+  check(!buttons('Pause job').length && !buttons('Queue this work').length && !buttons('Show job').length && !buttons('Review and retry').length && anyEnabled('Refresh status'), 'blocker unknown: Refresh only; nothing can start');
+  await click('Refresh status'); check(!calls.includes('makeSearchable') && !calls.includes('pauseBlocking'), 'blocker unknown: refreshing starts nothing');
+  await scene('blocker-queued', 'Current worker status');
+  check(await until(() => blockerState() === 'queued') && text().includes('Make searchable is queued') && text().includes('Queued, not running.'), 'blocker queued: the task says it is queued, not running');
+  check(text().includes('Make searchable in My pics waits behind Read scanned text; not running.') && text().includes('18 of 120 complete'), 'blocker queued: names the job it waits behind');
+  check(!buttons('Queue this work').length && anyEnabled('Pause job'), 'blocker queued: no second queue; the job can still be paused');
+  check(await until(() => status().includes('Make searchable · queued')), 'blocker queued: the bottom status says queued');
+  // Review finding 2: only the whole-vault task is Make searchable; a queued part-vault embedding task is not, in either order.
+  for (const [order, expected] of [['blocker-order-1', 'active'], ['blocker-order-2', 'active'], ['blocker-order-3', 'queued']] as const) {
+    await scene(order, 'Current worker status');
+    check(await until(() => blockerState() === expected), `${order}: the state follows the whole-vault task (${expected}, saw ${blockerState()})`);
+    check(expected === 'active' ? anyEnabled('Queue this work') && text().includes('Make searchable is waiting') : !buttons('Queue this work').length && text().includes('Make searchable is queued'), `${order}: Queue is offered only when Make searchable itself is not queued`);
+  }
+  // Triage — keep, edit or reject (contract `triage`).
+  const entry = (file: string) => [...document.querySelectorAll<HTMLLIElement>('.tq-list li')].find(li => li.textContent?.includes(file));
+  const tick = async (file: string) => { entry(file)!.querySelector<HTMLInputElement>('input[type=checkbox]')!.click(); await delay(60); };
+  const pick = async (file: string) => { entry(file)!.querySelector<HTMLButtonElement>('.tq-pick')!.click(); await delay(60); };
+  const tag = (file: string) => entry(file)?.querySelector('.tq-tag')?.textContent ?? '';
+  const bulkLine = () => document.querySelector('[data-bulk-count]')?.textContent ?? '';
+  const decisions = () => calls.filter(c => c.startsWith('decision:'));
+  const typeInto = async (value: string) => { const box = document.querySelector<HTMLTextAreaElement>('.tq-proposal textarea')!; Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(box, value); box.dispatchEvent(new Event('input', { bubbles: true })); await delay(60); };
+  const enabled = (label: string) => buttons(label).length > 0 && !buttons(label)[0].disabled;
+  await scene('triage-pending', 'Does this belong in the record?');
+  check(await until(() => !!entry('Market-03.jpg')), 'triage: the queue lists the proposals');
+  check(text().includes('12 to review') && text().includes('Describe pictures · 12 waiting') && text().includes('List topics · 3 waiting'), 'triage: a task switcher with waiting counts');
+  check(document.querySelector('.tq-source')?.textContent?.includes('Canal-01.jpg') === true && enabled('Open original'), 'triage: the current item shows its source and Open original');
+  check(/^Accepted description/.test(document.querySelector('.tq-accepted')?.textContent ?? '') && document.querySelector('.tq-note')?.textContent?.includes('Check bridge location against the map.') === true
+    && /Qwen2\.5-VL 3B · on this Mac · instruction version observation-first v2 · 4 November 2026/.test(document.querySelector('.tq-proposal small')?.textContent ?? ''), 'triage: accepted field, the note and the proposal with model, instruction version and date stay apart');
+  check(!document.querySelector('.tq-note textarea,.tq-note input'), 'triage: the person note is read only');
+  check(bulkLine().startsWith('0 proposals selected') && !enabled('Accept checked (0)') && !enabled('Reject checked (0)'), 'triage: zero checked disables both bulk actions');
+  await tick('Canal-01.jpg'); await tick('Street-02.jpg');
+  check(bulkLine().startsWith('2 proposals selected') && enabled('Accept checked (2)') && enabled('Reject checked (2)'), 'triage: the bulk count follows the checks');
+  await pick('Street-02.jpg'); await typeInto('A terraced street in the rain.');
+  check(bulkLine().startsWith('1 proposal selected') && /1 checked proposal is left out/.test(bulkLine()) && enabled('Accept checked (1)'), 'triage: an unsaved edit leaves its proposal out of the checked scope');
+  check(!enabled('Accept this proposal') && enabled('Save edit for review'), 'triage: Accept waits until the edit is saved');
+  await click('Save edit for review');
+  check(await until(() => tag('Street-02.jpg') === 'Edited' && text().includes('Edit saved. It stays waiting until you accept it.')), 'triage: a saved edit stays pending');
+  check(decisions().join() === 'decision:describe-pictures:Street-02.jpg:edit:revision-2' && enabled('Accept this proposal') && enabled('Reject this proposal'), 'triage: the edit is one decision and the item can still be decided');
+  check(document.querySelector<HTMLTextAreaElement>('.tq-proposal textarea')?.value === 'A terraced street in the rain.' && text().includes('Edited by you. Not in the record until you accept it.'), 'triage: the edited text is shown as still a proposal');
+  await click('Accept this proposal');
+  check(await until(() => tag('Street-02.jpg') === 'Accepted') && decisions()[1] === 'decision:describe-pictures:Street-02.jpg:accept:revision-2-edited', 'triage: the edited proposal is accepted at the revision shown after the edit');
+  check(text().includes('Decision saved: accepted into this item\'s record. Only this proposal changed; 3 proposals still waiting on this page.'), 'triage: decided says this item only, not that the queue is done');
+  check(tag('Canal-01.jpg') === '' && tag('Market-03.jpg') === '' && decisions().length === 2, 'triage: a decision updates only its item');
+  check(bulkLine().startsWith('1 proposal selected'), 'triage: the other check survives a decision');
+  await click('Next proposal');
+  check(entry('Market-03.jpg')?.classList.contains('on') === true && enabled('Accept this proposal'), 'triage: Next proposal moves to the next waiting item');
+  // Commands: Accept, Reject and Next are offered while they can act, and do what the buttons do.
+  check(['triage-accept', 'triage-reject', 'triage-next'].every(id => offered.some(c => c.id === id)), 'triage: Accept, Reject and Next are offered as commands');
+  offered.find(c => c.id === 'triage-next')!.run(); await delay(80);
+  offered.find(c => c.id === 'triage-next')!.run(); await delay(80);
+  check(entry('Canal-01.jpg')?.classList.contains('on') === true, 'triage: the Next command moves on, past the decided item, from the top');
+  offered.find(c => c.id === 'triage-reject')!.run();
+  check(await until(() => tag('Canal-01.jpg') === 'Rejected') && decisions()[2] === 'decision:describe-pictures:Canal-01.jpg:reject:revision-1' && tag('Market-03.jpg') === '', 'triage: the Reject command rejects the current proposal only');
+  check(bulkLine().startsWith('0 proposals selected'), 'triage: a decided proposal leaves the checked scope');
+  // Bulk: one call per checked proposal with its own shown revision; one refusal leaves the others saved.
+  await scene('triage-pending', 'Does this belong in the record?'); await until(() => !!entry('Harbour-04.jpg'));
+  await tick('Canal-01.jpg'); await tick('Market-03.jpg'); await tick('Harbour-04.jpg');
+  await click('Accept checked (3)');
+  check(await until(() => text().includes('Accepted 2 of 3 checked proposals. 1 proposal was not saved; each says why.')), 'triage: bulk reports the outcome of each');
+  check(decisions().join() === 'decision:describe-pictures:Canal-01.jpg:accept:revision-1,decision:describe-pictures:Market-03.jpg:accept:revision-3,decision:describe-pictures:Harbour-04.jpg:accept:revision-4', 'triage: bulk is the existing decision per checked proposal, in order, with each shown revision');
+  check(tag('Canal-01.jpg') === 'Accepted' && tag('Market-03.jpg') === 'Accepted' && tag('Harbour-04.jpg') === 'Not saved' && tag('Street-02.jpg') === '', 'triage: the refusal affects only its own item, and the unchecked item is untouched');
+  await pick('Harbour-04.jpg');
+  check(text().includes('Not saved: The original changed. This proposal cannot be accepted or edited.') && bulkLine().startsWith('1 proposal selected'), 'triage: the refused item says why and stays checked');
+  // Conflict: a record changed since it was shown blocks decisions on that item until it is reloaded.
+  await scene('triage-conflict', 'Does this belong in the record?'); await until(() => !!entry('Canal-01.jpg'));
+  await tick('Canal-01.jpg'); await click('Accept this proposal');
+  check(await until(() => text().includes('The record changed since it was shown.')) && tag('Canal-01.jpg') === 'Record changed', 'triage conflict: the refusal is shown on the item');
+  check(!buttons('Accept this proposal').length && !buttons('Reject this proposal').length && document.querySelector<HTMLTextAreaElement>('.tq-proposal textarea')?.disabled === true, 'triage conflict: decisions on the item are disabled');
+  check(bulkLine().startsWith('0 proposals selected') && entry('Canal-01.jpg')!.querySelector<HTMLInputElement>('input')!.disabled && !offered.some(c => c.id === 'triage-accept' || c.id === 'triage-reject'), 'triage conflict: the item leaves the checked scope and its commands are withdrawn');
+  await click('Reload latest record');
+  check(await until(() => !text().includes('The record changed since it was shown.') && text().includes('The 1930 photograph shows it too.')), 'triage conflict: Reload latest record shows the newer record');
+  await click('Accept this proposal');
+  check(await until(() => tag('Canal-01.jpg') === 'Accepted') && decisions().join() === 'decision:describe-pictures:Canal-01.jpg:accept:revision-1,decision:describe-pictures:Canal-01.jpg:accept:revision-1-changed', 'triage conflict: after reload the decision uses the newer revision');
+  await scene('triage-empty', 'No proposals waiting for this task.');
+  check(text().includes('Review is complete for this task.') && enabled('Organise accepted records') && !buttons('Accept checked (0)').length && text().includes('List topics · 3 waiting'), 'triage empty: says review is complete and keeps organisation and other tasks');
+  await click('Organise accepted records'); check(calls.includes('explore'), 'triage empty: Organise accepted records opens Explore');
   // Shelf
   await scene('shelf-usual', 'External services');
   check(buttons('Remove').length === 3 && /7\.1 GB in MultiWell's own models/.test(text()), 'shelf: three installed, 7.1 GB');
@@ -294,9 +600,35 @@ async function checks() {
   check(/Family photos is not searched/.test(text()) && buttons('Make Family photos searchable…').length === 0, 'find some: no Make-searchable offer for a vault that is not this one');
   await scene('find-none', 'Nothing found');
   check(/does not show it is not there/.test(text()), 'find none: does not claim absence');
+  for (const name of ['find-words', 'find-words-none']) {
+    await scene(name, 'Searched');
+    const method = document.querySelector<HTMLSelectElement>('select[aria-label="Search method"]')!;
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(method, 'words'); method.dispatchEvent(new Event('change', { bubbles: true })); await delay(60);
+    const input = document.querySelector<HTMLInputElement>('input[aria-label="Find"]')!;
+    setValue(input, 'footbridge'); await delay(20);
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); await delay(120);
+    check(calls.includes('find:words'), `${name}: Exact words asks the engine for words`);
+    check(await until(() => /Exact words searched in descriptions and notes of 12 records and 340 passages of text and transcripts, in Housing histories\./.test(text())), `${name}: the summary names the fields and counts searched`);
+  }
+  check(/No exact match in descriptions and notes of 12 records and 340 passages/.test(text()) && /does not show the words are not there/.test(text()) && !/Nothing found/.test(text()), 'find words none: does not claim absence');
+  await scene('find-words', 'Searched');
+  const method = document.querySelector<HTMLSelectElement>('select[aria-label="Search method"]')!;
+  Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(method, 'words'); method.dispatchEvent(new Event('change', { bubbles: true })); await delay(60);
+  const input = document.querySelector<HTMLInputElement>('input[aria-label="Find"]')!;
+  setValue(input, 'footbridge'); input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  check(await until(() => document.querySelectorAll('.mx-hit mark').length === 2), 'find words: results arrive with their marks');
+  check([...document.querySelectorAll('.mx-hit mark')].map(mark => mark.textContent).join('|') === 'footbridge|Footbridge', 'find words: the engine\'s offsets mark the words');
+  check(/Canal-01\.jpg in description/.test(text()) && /Interview 12\.mp3 at 12:30/.test(text()), 'find words: each result names its field or moment');
   document.getElementById('result')!.textContent = failures.length ? `FAIL\n${failures.join('\n')}` : 'PASS';
 }
 
 const scene = location.hash.slice(1);
 if (!scene || scene === 'check') void checks().catch(error => { document.getElementById('result')!.textContent = `FAIL\n${String(error)}\n${failures.join('\n')}`; });
-else draw(scene);
+else {
+  draw(scene);
+  // A screenshot of a triage state that follows a press: conflict and decided press Accept; pending checks one item.
+  const box = () => document.querySelector<HTMLInputElement>('.tq-list input[type=checkbox]');
+  if (scene === 'triage-conflict' || scene === 'triage-decided') void until(() => !!box()).then(() => { box()!.click(); return delay(60); }).then(() => buttons('Accept this proposal')[0]?.click());
+  if (scene === 'triage-pending') void until(() => !!box()).then(() => box()!.click());
+  if (scene === 'task-saved') void until(() => buttons('Save for later').some(b => !b.disabled)).then(() => buttons('Save for later')[0].click());
+}

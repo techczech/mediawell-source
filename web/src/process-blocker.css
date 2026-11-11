@@ -1,0 +1,13 @@
+/* The blocker view (drawings/blocker.html): blocked task beside the current worker status. */
+.pt-view.pt-blocker{width:auto;padding:12px 24px 28px}
+.pt-blocker .pt-work{padding:6px 0 0}
+.pt-blocker .pt-list p{font-size:13.5px;line-height:1.5;margin:8px 0}
+.pt-blocker .pt-list p.pt-big{font-size:19px;font-weight:600;line-height:1.3}
+.pt-blocker h4{font-size:15px;font-weight:650;margin:4px 0 6px}
+.pt-blocker .pt-job p{margin:6px 0}
+.pt-blocker progress{width:100%;height:8px;accent-color:var(--green)}
+.pt-blocker small{display:block;color:var(--muted);font-size:12px;margin-top:4px;overflow-wrap:anywhere}
+.pt-blocker details{margin-top:14px;font-size:12.5px;color:var(--muted)}
+.pt-blocker details p{font-size:12.5px}
+.pt-blocker dl{display:grid;grid-template-columns:max-content 1fr;gap:3px 10px;margin:6px 0}
+.pt-blocker dd{margin:0;overflow-wrap:anywhere}
