@@ -70,16 +70,19 @@ async function fixture(t) {
   setup.preparation.save = async () => { await hook('save'); };
   setup.preparation.load = async id => { if (!records.has(id)) throw new Error('unknown'); return records.get(id); };
   setup.preparation.list = async () => [];
-  setup.preparation.run = async () => { runs++; };
+  // A side effect while the task differs from the one recorded (or is gone) is a stale one.
+  let stale = 0;
+  const current = id => { const task = tasks.get(TASK), recorded = records.get(id)?.vaultTask; return !!task && !!recorded && task.version === recorded.version; };
+  setup.preparation.run = async id => { runs++; if (!current(id)) stale++; };
   environments.staged = async id => { await hook('staged'); return { id, kind: 'staged', identity: records.get(id).identity }; };
   environments.readRecord = async () => null;
   environments.writeRecord = async () => { await hook('intent'); };
-  runtime.activateEnvironment = async () => { activations++; };
+  runtime.activateEnvironment = async target => { activations++; if (!current(target.id)) stale++; };
 
   const call = request => setup.respond(request);
   const inspect = (ref = { vaultId: VAULT, taskId: TASK }) => call({ operation: 'inspect', vaultTask: ref });
   const begin = (plan, acknowledge = plan.acknowledge) => call({ operation: 'begin', plan: plan.plan, review: plan.review, acknowledge });
-  return { setup, runtime, tasks, grants, asked, records, call, inspect, begin, hooks, runs: () => runs, activations: () => activations, afterReply: fn => { afterReply = fn; }, support };
+  return { setup, runtime, tasks, grants, asked, records, call, inspect, begin, hooks, runs: () => runs, activations: () => activations, stale: () => stale, afterReply: fn => { afterReply = fn; }, support };
 }
 
 test('a vault task is read by main, its roles come from its model, and its identity is part of the review', async t => {
@@ -227,3 +230,35 @@ for (const [step, change, code] of [['staged', edit, 'taskChanged'], ['intent', 
     assert.equal((await f.call({ operation: 'activate', job: JOB })).refused?.code, code);
     assert.equal(f.activations(), 0);
   });
+
+// The fence compares and acts in one continuation. An edit queued from the comparison itself (the recorded binding is
+// serialised there) lands in the very next microtask: it must find the side effect already done with the reviewed
+// task, never the side effect still to come with the changed one.
+const atComparison = (f, binding) => Object.defineProperty(binding, 'toJSON', { enumerable: false, configurable: true, value() {
+  delete binding.toJSON; queueMicrotask(edit(f)); return { ...binding };
+} });
+test('begin: an edit queued at the fence\'s comparison never meets a stale launch', async t => {
+  const f = await fixture(t);
+  const plan = await f.inspect();
+  // The stage is saved once with the binding begin will fence on; arm it then.
+  f.hooks.save = () => { atComparison(f, f.records.get(JOB).vaultTask); };
+  await f.begin(plan);
+  assert.equal(f.stale(), 0);
+});
+test('resume: an edit queued at the fence\'s comparison never meets a stale launch', async t => {
+  const f = await fixture(t);
+  await f.begin(await f.inspect());
+  f.records.get(JOB).state = 'paused';
+  // The first comparison is resume's early check; the second is the fence right before launch.
+  f.hooks.save = () => { atComparison(f, f.records.get(JOB).vaultTask); };
+  await f.call({ operation: 'resume', job: JOB });
+  assert.equal(f.stale(), 0);
+});
+test('activate: an edit queued at the fence\'s comparison never meets a stale switch', async t => {
+  const f = await fixture(t);
+  await f.begin(await f.inspect());
+  f.records.get(JOB).state = 'verified';
+  f.hooks.intent = () => { atComparison(f, f.records.get(JOB).vaultTask); };
+  await f.call({ operation: 'activate', job: JOB });
+  assert.equal(f.stale(), 0);
+});

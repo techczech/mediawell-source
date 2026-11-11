@@ -163,8 +163,10 @@ let removeFails = false;
 // Processing setup (desktop/mediawell-runtime-setup.mjs) for one vault task: a synthetic plan with exact bytes, a
 // preparation that becomes verified, and an activation that makes the generation packages ready. No package exists.
 // `lose`: the step whose reply is lost after main did it (a begin that left a paused stage, or a finished activation).
-const PREPARE = { listeners: new Set<(state: SetupState) => void>(), jobs: [] as JobProgress[], slow: false, lose: null as null | 'begin' | 'activate', outcome: null as SetupState['lastOutcome'] };
-const setupState = (): SetupState => ({ active: { kind: 'bundled-base', groups: ['base'], identity: null }, running: null, jobs: structuredClone(PREPARE.jobs), lastOutcome: structuredClone(PREPARE.outcome), receipts: [], pendingActivation: false });
+const PREPARE = { listeners: new Set<(state: SetupState) => void>(), jobs: [] as JobProgress[], slow: false, lose: null as null | 'begin' | 'activate', outcome: null as SetupState['lastOutcome'],
+  // `unrecorded`: the switch happened but its record could not be saved, so main still reports the pending intent.
+  unrecorded: false, pending: false, active: { kind: 'bundled-base', groups: ['base'], identity: null } as SetupState['active'] };
+const setupState = (): SetupState => ({ active: structuredClone(PREPARE.active), running: null, jobs: structuredClone(PREPARE.jobs), lastOutcome: structuredClone(PREPARE.outcome), receipts: [], pendingActivation: PREPARE.pending });
 const changedSetup = () => { for (const listener of PREPARE.listeners) listener(setupState()); };
 const preparePlan = (taskId: string): PlanView => ({ vaultTask: { vaultId: here.vaultId, taskId, version: 1, label: `${taskId}.1`, roles: ['generation'] }, plan: hex(77), review: 'a'.repeat(64), state: 'unqualified', ready: false,
   canBegin: true, nothingToPrepare: false, alreadyActive: false, groups: ['base', 'local_generation'], active: { kind: 'bundled-base', groups: ['base'] }, roles: { generation: { provider: 'local', state: 'planned', group: 'local_generation' } },
@@ -197,7 +199,11 @@ const runtimeSetup = {
     calls.push('setup:activate');
     W.models = W.models.map(m => m.id === 'generation' ? { ...m, packages_ready: true, package_detail: undefined } : m);
     PREPARE.jobs[0].state = 'active';
-    PREPARE.outcome = { outcome: 'activated' as const, running: { kind: 'staged' as const, id: job }, detail: 'The prepared runtime is running.', at: '2026-11-11T10:00:00Z', job };
+    PREPARE.active = { kind: 'staged', groups: ['base', 'local_generation'], identity: null, environment: job };
+    PREPARE.outcome = PREPARE.unrecorded
+      ? { outcome: 'activated-unrecorded' as const, running: { kind: 'staged' as const, id: job }, detail: 'The prepared runtime is running, but its record could not be saved; the previous runtime starts next time.', at: '2026-11-11T10:00:00Z', job }
+      : { outcome: 'activated' as const, running: { kind: 'staged' as const, id: job }, detail: 'The prepared runtime is running.', at: '2026-11-11T10:00:00Z', job };
+    PREPARE.pending = PREPARE.unrecorded;
     if (PREPARE.lose === 'activate') throw new Error('Error invoking remote method: reply lost');
     return structuredClone(PREPARE.outcome);
   },
@@ -297,7 +303,7 @@ function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: ()
 let root: ReturnType<typeof createRoot> | null = null;
 function draw(scene: string) {
   W = world(scene);
-  PREPARE.jobs = []; PREPARE.listeners.clear(); PREPARE.slow = scene === 'task-prepare-running'; PREPARE.lose = null; PREPARE.outcome = null;
+  PREPARE.jobs = []; PREPARE.listeners.clear(); PREPARE.slow = scene === 'task-prepare-running'; PREPARE.lose = null; PREPARE.outcome = null; PREPARE.unrecorded = false; PREPARE.pending = false; PREPARE.active = { kind: 'bundled-base', groups: ['base'], identity: null };
   here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('triage-') || scene.startsWith('task-') || scene.startsWith('blocker-') ? 'My pics' : 'Housing histories');
   offered = [];
   FOUND = found(scene);
@@ -480,6 +486,16 @@ async function checks() {
   check(await until(() => /nothing runs on its own/.test(aside())) && !buttons('Use the prepared packages').length, 'lost activation: checking completes the activation from the state');
   check(await until(() => on('Run on reviewed pictures')), 'lost activation: readiness is read again, so Run is offered');
   check(count('setup:activate') === 1 && !calls.some(c => /^(run|sample):/.test(c)), 'lost activation: activation is not asked again, and nothing runs');
+  // A lost `activated-unrecorded` reply: the switch happened, its record was not saved, and main still reports the
+  // pending intent. The running prepared environment is this preparation's, so checking completes the activation.
+  await scene('task-prepare', 'Define the work');
+  await reviewAndTick(); PREPARE.lose = 'activate'; PREPARE.unrecorded = true; await click('Download and install for this task');
+  await until(() => on('Use the prepared packages')); await click('Use the prepared packages');
+  check(await until(() => /reply was lost/.test(aside())), 'lost unrecorded activation: says the reply was lost');
+  await click('Check the preparation');
+  check(await until(() => /nothing runs on its own/.test(aside())) && !/still switching/.test(aside()), 'lost unrecorded activation: completes from the running environment despite the pending intent');
+  check(/record could not be saved/.test(aside()), 'lost unrecorded activation: says the record was not saved');
+  check(await until(() => on('Run on reviewed pictures')) && count('setup:activate') === 1 && !calls.some(c => /^(run|sample):/.test(c)), 'lost unrecorded activation: Run is offered, activation is not asked again, nothing runs');
   // A run of this task that waited for what it needs carries on through Run, which the person presses.
   await scene('task-waiting', 'Define the work');
   check(await until(() => !!document.querySelector('[data-waiting]') && on('Run on reviewed pictures')), 'task waiting: the waiting run is named and Run is offered');

@@ -267,14 +267,17 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
   // The task revision fence. Task edits reach the engine through its own task route, which never waits for runtime
   // setup, so a task read before a slow step (measuring, creating or saving a stage, verifying a prepared runtime,
   // writing the activation intent) can be stale by the time of the side effect. The fence reads the recorded task
-  // again through main's task authority and refuses any difference or removal; every caller runs its side effect
-  // (launch, or the switch) right after it, with only synchronous checks and no await between them.
-  async function fence(recorded, { guarded = true } = {}) {
+  // again through main's task authority and refuses any difference or removal. The comparison, the synchronous
+  // checks and the side effect `act(held)` (launch, or the switch) run in one continuation, so nothing queued can
+  // land between them; its result (the switch's promise) is returned.
+  async function fence(recorded, act, { guarded = true } = {}) {
     const ref = refOf(recorded);
     const fresh = guarded ? await vaultTaskBinding(ref) : await readVaultTask(ref);
     if (JSON.stringify(fresh.binding) !== JSON.stringify(recorded)) throw new RuntimeSetupRefused('taskChanged', VAULT_TASK_CHANGED);
-    return fresh.held;
+    open(); requireRuntime(recorded.runtimeBinding); stillHeld(fresh.held);
+    return act(fresh.held);
   }
+  const checked = held => held;
 
   // `source` is what inspect was given: roles (with an optional catalogue task), or a vault task alone.
   async function compute(source) {
@@ -398,13 +401,13 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
       refuse('closed');
     }
     const bound = fresh.task ?? fresh.vaultTask;
-    if (bound) {
-      // The fence, then only synchronous checks before launch.
-      try { const held = fresh.vaultTask ? await fence(fresh.vaultTask) : null; open(); requireRuntime(bound.runtimeBinding); stillHeld(held); }
+    const start = () => { plans.delete(plan); launch(record.id, bound); };
+    if (!bound) start();
+    else {
+      // A vault task launches inside its fence; a catalogue task after its runtime check.
+      try { if (fresh.vaultTask) await fence(fresh.vaultTask, start); else { open(); requireRuntime(bound.runtimeBinding); start(); } }
       catch (error) { record.state = 'paused'; await preparation.save(record); throw error; }
     }
-    plans.delete(plan);
-    launch(record.id, bound);
     return publicProgress(record);
   }
 
@@ -418,7 +421,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
       const fresh = await taskBinding(record.selectedTask.operationId);
       if(JSON.stringify(fresh) !== JSON.stringify(record.selectedTask)) throw new RuntimeSetupRefused('taskChanged', 'The captured task changed. Review the same sources again.');
     }
-    if (record.vaultTask) await fence(record.vaultTask);
+    if (record.vaultTask) await fence(record.vaultTask, checked);
     const bound = record.selectedTask ?? record.vaultTask;
     if (!['paused', 'interrupted', 'failed'].includes(record.state)) refuse('notResumable');
     const busy = await runningJob();
@@ -436,11 +439,9 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
       await preparation.save(record);
       try {
         open();
-        // The fence after the queued state was saved, then only synchronous checks before launch.
-        const held = record.vaultTask ? await fence(record.vaultTask) : null;
-        open();
-        if (bound) { requireRuntime(bound.runtimeBinding); stillHeld(held); }
-        launch(id, bound);
+        // The fence after the queued state was saved; it launches.
+        if (record.vaultTask) await fence(record.vaultTask, () => launch(id, bound));
+        else { open(); if (bound) requireRuntime(bound.runtimeBinding); launch(id, bound); }
       } catch (error) {
         Object.assign(record, before);
         await preparation.save(record);
@@ -497,7 +498,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
       const fresh = await taskBinding(record.selectedTask.operationId);
       if (JSON.stringify(fresh) !== JSON.stringify(record.selectedTask)) refuse('planChanged');
     }
-    const early = record.vaultTask ? await fence(record.vaultTask) : null;
+    const early = record.vaultTask ? await fence(record.vaultTask, checked) : null;
     const bound = record.selectedTask ?? record.vaultTask;
     const target = await environments.staged(id, { full: true });
     if (target.problem || target.identity !== record.identity) refuse('changed');
@@ -513,11 +514,11 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
         // Intent first: until confirmed, the recorded active environment stays the current one.
         await environments.writeRecord({ ...base, active: reference(previous), previous: base.previous ?? null, pending: { target: reference(target), at: startedAt } });
         try {
-          // The fence after verification and the intent write (inside the exclusive boundary, so not leased again),
-          // then only synchronous checks before the switch.
-          const held = record.vaultTask ? await fence(record.vaultTask, { guarded: false }) : null;
-          open(); if (bound) { requireRuntime(bound.runtimeBinding); stillHeld(held); }
-          await runtime.activateEnvironment(target, { beforeSwitch });
+          // The fence after verification and the intent write (inside the exclusive boundary, so not leased again);
+          // it starts the switch.
+          const switching = () => runtime.activateEnvironment(target, { beforeSwitch });
+          if (record.vaultTask) await fence(record.vaultTask, switching, { guarded: false });
+          else { open(); if (bound) requireRuntime(bound.runtimeBinding); await switching(); }
         }
         catch (error) {
           const taskChanged = error instanceof RuntimeSetupRefused && ['taskChanged', 'vaultTask', 'taskRoles'].includes(error.code);

@@ -136,7 +136,12 @@ export function TaskPreparation({ vault, taskId, needed, changed, save, onActiva
     const state = await api.state();
     if (!alive.current) return;
     if (refused(state)) throw new Error(state.refused.message);
-    if (state.pendingActivation) throw new Error('MultiWell is still switching to the prepared packages. Check again in a moment.');
+    // A pending intent alone is not a switch still under way: main keeps it when an activation finished but its
+    // record could not be saved (`activated-unrecorded`). This preparation saved active, with its own prepared
+    // environment running, is a finished activation and is completed first.
+    const id = followed.current, seen = id ? state.jobs.find(value => value.job === id) : state.jobs.find(value => mine(value) && !OVER.includes(value.state));
+    const switched = !!seen && mine(seen) && seen.state === 'active' && state.active.kind === 'staged' && state.active.environment === seen.job;
+    if (state.pendingActivation && !switched) throw new Error('MultiWell is still switching to the prepared packages. Check again in a moment.');
     const found = reconcile(state);
     setUncertain(false);
     if (!found && !job) { setPlan(null); setAck([]); setMessage('No preparation of this task was started. Review what it needs again before starting.'); }
