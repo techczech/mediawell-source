@@ -82,7 +82,6 @@ from typing import Iterator
 import yaml  # PyYAML, declared in pyproject.toml; safe_load only, and anchors/aliases are refused
 
 from .browse_documents import DERIVE_SUFFIXES, document_format
-from .task_models import converts_pictures
 
 SCHEMA_VERSION = 1
 VAULT_DIR = '_multiwell'           # vault-level files live in <root>/_multiwell/
@@ -96,7 +95,7 @@ KIND_EXTENSIONS = {
     'text': {'.txt', '.md', '.markdown', '.vtt', '.srt'},
     'pdf': {'.pdf'},
     'document': {'.doc', '.docx', '.rtf', '.odt', *DERIVE_SUFFIXES},   # and every name the reader takes for HTML (kind_for)
-    'image': {'.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.heic'},
+    'image': {'.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.heic', '.heif'},   # HEIC/HEIF become JPEGs at processing time, or are refused (task_models)
     'audio': {'.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg', '.aiff'},
     'video': {'.mp4', '.mov', '.m4v', '.mkv', '.avi', '.webm'},
 }
@@ -147,10 +146,7 @@ def kind_for(name: str) -> str | None:
     segments = name.lower().split('.')
     if 'sql' in segments[1:]:
         return None
-    suffix = os.path.splitext(name)[1].lower()
-    if suffix == '.heif':   # .heic is listed always, so that without sips it is refused plainly (task_models)
-        return 'image' if converts_pictures() else None
-    kind = _EXT_TO_KIND.get(suffix)
+    kind = _EXT_TO_KIND.get(os.path.splitext(name)[1].lower())
     return 'document' if kind is None and document_format(name) == 'html' else kind
 
 

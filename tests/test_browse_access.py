@@ -758,24 +758,24 @@ class PreviewTests(BrowseFixture):
                 self.assertEqual((self.root / name).read_bytes(), data)
         self.assertEqual(list(self.base.glob('.convert-*')), [], 'the private copies are removed')
 
-    def test_without_sips_iphone_pictures_stay_unsupported(self):
+    def test_without_sips_iphone_pictures_are_listed_and_their_previews_fail_plainly(self):
         from rag_worker import task_models
         from rag_worker.browse_locations import BrowseError
         from rag_worker.vault_record import kind_for
         for name in ('phone.HEIC', 'phone.heif'):
             (self.root / name).write_bytes(b'\x00\x00\x00\x18ftypheic')
-        with patch.object(task_models, 'SIPS', str(self.base / 'no-sips')):
+        with patch.object(task_models, 'SIPS', str(self.base / 'no-sips')), patch('rag_worker.storage.DATA', self.base):
             location = self.grant()['locationId']
             self.complete(location)
             found = self.by_name(location)
             for name in ('phone.HEIC', 'phone.heif'):
                 item = found[name]
-                self.assertEqual((item['kind'], item['previewState']), ('unsupported', 'unsupported'))
+                self.assertEqual((item['kind'], item['previewState']), ('image', 'not-prepared'), 'a picture is a picture, with or without sips')
                 with self.assertRaises(BrowseError) as caught:
                     self.sources.preview(item['locationId'], item['itemId'], item['revision'])
-                self.assertEqual(caught.exception.status, 415)
-            self.assertEqual((kind_for('a.heic'), kind_for('a.heif')), ('image', None))
-        self.assertEqual(kind_for('a.heif'), 'image' if os.path.isfile('/usr/bin/sips') else None)
+                self.assertEqual((caught.exception.status, caught.exception.detail), (422, 'This picture could not be previewed. Its original is unchanged.'))
+                self.assertEqual(self.sources.inspect(item['locationId'], item['itemId'], item['revision'])['previewState'], 'failed')
+            self.assertEqual((kind_for('a.heic'), kind_for('a.heif')), ('image', 'image'))
 
     def test_decompression_bomb_and_unsupported_raster_refuse(self):
         from rag_worker.browse_locations import BrowseError

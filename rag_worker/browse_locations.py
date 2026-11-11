@@ -29,7 +29,6 @@ import time
 
 from .browse_documents import DERIVE_SUFFIXES, document_format, has_sql_name
 from .source_handles import RootBinding, SourceRefused, absolute_parts, valid_name
-from .task_models import CONVERTED_PICTURES, converts_pictures
 
 ID = re.compile(r'^[0-9a-f]{32}$')
 REVISION = re.compile(r'^[0-9a-f]{64}$')
@@ -54,7 +53,7 @@ DISCOVERY_BATCH = 100_000
 MAX_DEPTH = 64
 DISCOVERY_WORKERS = 2
 
-IMAGE = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff'}
+IMAGE = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.heic', '.heif'}   # HEIC/HEIF previews come through sips (browse_sources)
 AUDIO = {'.mp3', '.wav', '.m4a', '.flac', '.ogg', '.aac'}
 VIDEO = {'.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi'}
 TEXT = {'.txt', '.md', '.vtt', '.srt'}
@@ -67,8 +66,6 @@ def kind_of(name):
     if has_sql_name(name):
         return 'unsupported'
     suffix = os.path.splitext(name)[1].lower()
-    if suffix in CONVERTED_PICTURES:    # iPhone photos: pictures where sips can make a JPEG of them
-        return 'image' if converts_pictures() else 'unsupported'
     if document_format(name) == 'html':
         return 'document'
     for kind, suffixes in (('image', IMAGE), ('audio', AUDIO), ('video', VIDEO), ('text', TEXT), ('document', DOCUMENT)):

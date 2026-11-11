@@ -19,6 +19,7 @@ the vault counts as Local only.
 from dataclasses import dataclass, replace
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -58,8 +59,18 @@ LOCAL_PICTURES = frozenset({'.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.
 CONVERTED_PICTURES = frozenset({'.heic', '.heif'})
 SIPS = '/usr/bin/sips'
 SIPS_SECONDS = 60
+PROBE_SECONDS = 15
 CONVERTED_SIDE = 4096   # a 48-megapixel iPhone photo becomes at most 4096 px a side (about 12.6 MP), inside every picture limit
+# What sips is asked to decode at all, read from the picture's header first: a small file can declare
+# a huge picture. Every iPhone photo (48 MP at most, 8064 x 6048) is well inside both.
+MAX_CONVERTED_PIXELS = 100_000_000
+MAX_CONVERTED_SOURCE_SIDE = 16384
 CANNOT_CONVERT = 'This picture could not be converted into a form the model can read.'
+TOO_LARGE_TO_CONVERT = 'This picture is too large to convert into a form the model can read.'
+# The private folders the conversions and the local model's copies are made in, directly in DATA. The
+# owning process is in the name, so a sweep can tell a dead worker's leftovers from a live one's.
+PRIVATE_COPY = re.compile(r'^\.(?:task|convert)-([1-9][0-9]{0,9})-[a-z0-9_]{8}$')
+EARLIER_PRIVATE_COPY = re.compile(r'^\.(?:task|convert)-[a-z0-9_]{8}$')   # before the owner was named
 
 
 class ItemFailed(Exception):
@@ -327,29 +338,89 @@ def local_pictures():
     return LOCAL_PICTURES | CONVERTED_PICTURES if converts_pictures() else LOCAL_PICTURES
 
 
-def _shrink(source):
-    """sips arguments that bring a picture larger than CONVERTED_SIDE down to it; nothing for a
-    smaller one, since sips would also enlarge it. An unreadable size converts at full size."""
+def _private_folder(kind):
+    from .storage import DATA
+    return tempfile.mkdtemp(prefix=f'.{kind}-{os.getpid()}-', dir=DATA)
+
+
+def _alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (PermissionError, OverflowError):
+        return True     # someone else's process, or a number no process has: not ours to judge
+    return True
+
+
+def sweep_private_copies(data, earlier_versions=False):
+    """Removes the private folders a worker killed outright left behind: only folders directly in
+    `data`, named as these are, whose owner is no longer running; never a symlink. Folders named
+    before the owner was are removed only when `earlier_versions` says no worker can be running."""
+    try:
+        entries = list(os.scandir(data))
+    except OSError:
+        return
+    for entry in entries:
+        named = PRIVATE_COPY.match(entry.name)
+        if named:
+            if _alive(int(named.group(1))):
+                continue
+        elif not (earlier_versions and EARLIER_PRIVATE_COPY.match(entry.name)):
+            continue
+        try:
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+        except OSError:
+            continue
+        shutil.rmtree(entry.path, ignore_errors=True)
+
+
+def _dimensions(source):
+    """(width, height) from the picture's header, by sips, or CANNOT_CONVERT. Nothing is decoded."""
     try:
         said = subprocess.run([SIPS, '-g', 'pixelWidth', '-g', 'pixelHeight', str(source)], stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=SIPS_SECONDS, check=False).stdout
-        side = max(int(line.split(':')[1]) for line in said.splitlines() if line.strip().startswith('pixel'))
-    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
-        return []
-    return ['--resampleHeightWidthMax', str(CONVERTED_SIDE)] if side > CONVERTED_SIDE else []
+                              capture_output=True, text=True, timeout=PROBE_SECONDS, check=False)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        raise ItemFailed(CANNOT_CONVERT) from None
+    widths = re.findall(r'^\s+pixelWidth: ([0-9]{1,9})$', said.stdout, re.MULTILINE)
+    heights = re.findall(r'^\s+pixelHeight: ([0-9]{1,9})$', said.stdout, re.MULTILINE)
+    if said.returncode != 0 or len(widths) != 1 or len(heights) != 1 or not int(widths[0]) or not int(heights[0]):
+        raise ItemFailed(CANNOT_CONVERT)
+    return int(widths[0]), int(heights[0])
+
+
+def _checked_jpeg(target):
+    """Whether what sips made is a JPEG inside the bounds every user of it relies on. Only the header is read."""
+    from PIL import Image
+    try:
+        size = os.lstat(target)
+        if not 0 < size.st_size <= MAX_READ_BYTES or not os.path.isfile(target) or os.path.islink(target):
+            return False
+        with Image.open(target) as made:
+            return made.format == 'JPEG' and 0 < min(made.size) and max(made.size) <= CONVERTED_SIDE
+    except Exception:  # noqa: BLE001 - whatever sips made, if a decoder will not take it, nothing uses it
+        return False
 
 
 def as_jpeg(source, target):
     """A JPEG copy of the picture at `source`, written to `target`, by macOS's `sips`. `source` is
-    only read. Anything that goes wrong is CANNOT_CONVERT, never what `sips` said."""
+    only read. The picture's size is read from its header first, and one too large for the Mac to
+    decode safely is never converted; a larger side than CONVERTED_SIDE is brought down to it. The
+    JPEG is checked before anything uses it. Anything that goes wrong is a fixed sentence, never what
+    `sips` said."""
     if not converts_pictures():
         raise ItemFailed(CANNOT_READ)
+    width, height = _dimensions(source)
+    if width * height > MAX_CONVERTED_PIXELS or max(width, height) > MAX_CONVERTED_SOURCE_SIDE:
+        raise ItemFailed(TOO_LARGE_TO_CONVERT)
+    # sips would also enlarge a smaller picture, so the shrink is only for a larger one.
+    shrink = ['--resampleHeightWidthMax', str(CONVERTED_SIDE)] if max(width, height) > CONVERTED_SIDE else []
     try:
-        done = subprocess.run([SIPS, '-s', 'format', 'jpeg', *_shrink(source), str(source), '--out', str(target)],
+        done = subprocess.run([SIPS, '-s', 'format', 'jpeg', *shrink, str(source), '--out', str(target)],
                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               timeout=SIPS_SECONDS, check=False)
-        with open(target, 'rb') as stream:
-            made = done.returncode == 0 and stream.read(2) == b'\xff\xd8'
+        made = done.returncode == 0 and _checked_jpeg(target)
     except (OSError, subprocess.SubprocessError):
         made = False
     if not made:
@@ -359,8 +430,9 @@ def as_jpeg(source, target):
 
 def picture_as_jpeg(data, suffix):
     """`as_jpeg` for bytes: the converted JPEG's bytes, made in a private folder that is then removed."""
-    from .storage import DATA
-    folder = tempfile.mkdtemp(prefix='.convert-', dir=DATA)
+    if not converts_pictures():
+        raise ItemFailed(CANNOT_READ)
+    folder = _private_folder('convert')
     try:
         source = os.path.join(folder, f'picture{suffix}')
         with open(source, 'wb') as stream:
@@ -411,14 +483,13 @@ class MultiWellSource:
             from .embedding_space import space_for
             return ModelResult(payload=space_for(ref.key).encode(request.read()))
         from .desktop_inference import local_generate
-        from .storage import DATA
         prompt, picture = item_prompt(request)
         if not picture:
             return self._result(local_generate(prompt, []))
         # The model loads pictures by path, so it gets private copies of the bytes that were
         # checked, not a path in the person's folder. A HEIC or HEIF copy is turned into a JPEG
         # beside it, and the model sees only that; the record keeps the item's own path and fingerprint.
-        folder = tempfile.mkdtemp(prefix='.task-', dir=DATA)
+        folder = _private_folder('task')
         try:
             images = []
             for number, item in enumerate(item_pictures(request)):
