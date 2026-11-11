@@ -17,11 +17,12 @@ export type ProcessView = {
 };
 export const WORKLIST: ProcessView = { at: 'worklist' };
 /** The surface each view is drawn on today. */
-export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'searchable' | 'failures' | 'triage' {
+export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'searchable' | 'blocker' | 'failures' | 'triage' {
   switch (view.at) {
     case 'triage': return 'triage';                                 // the whole review queue (process-triage-queue.tsx)
     case 'task': case 'compare': return 'task';                     // side-by-side samples live in the task panel
-    case 'searchable': case 'blocker': return 'searchable';         // the search plan says what blocks it
+    case 'searchable': return 'searchable';
+    case 'blocker': return 'blocker';                                 // process-blocker.tsx
     case 'failures': return view.runId ? 'failures' : 'worklist';
     default: return 'worklist';                                     // running, recovery, complete: the worklist rows say it
   }

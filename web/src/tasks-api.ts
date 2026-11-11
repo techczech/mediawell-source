@@ -22,9 +22,19 @@ export type TaskRow = Omit<TaskSpec, 'output' | 'model'> & {
 export type KindCover = { items: number; recorded: number; fields: Record<string, number>; waiting: number; /** Proposals awaiting review, by the task that made them. */ waitingBy?: Record<string, number> };
 export type Coverage = { kinds: Partial<Record<Kind, KindCover>>; unreadable_records: number };
 export type EmbedCover = { kinds: Partial<Record<Kind, { items: number; embedded: number; changed: number; waiting: number; places: number; words: number }>>; total: { items: number; embedded: number; changed: number; waiting: number; places: number; words: number }; removed: number; compatible: boolean };
+/** The job holding the worker, as main lets the window see it: `runId` only for this vault's own job; `vaultName`
+ * from main's store ("another vault" when it cannot be read); `updatedAt` is when its worker last wrote, or null. */
+export type Blocker = {
+  operation: string; model?: string | null; runId?: string | null; vaultId?: string | null; vaultName?: string;
+  taskName?: string | null; updatedAt?: string | null; state: string; phase: string; completed: number; queued: number;
+};
 export type SearchReadiness = {
   blocked: string | null;
-  blocker?: { operation: string; model?: string | null; runId?: string | null; vaultId?: string | null; state: string; phase: string; completed: number; queued: number } | null;
+  blocker?: Blocker | null;
+  /** The only thing in the way is the job holding the worker, so Make searchable can be queued behind it. */
+  queueable?: boolean;
+  /** The latest run of the whole-vault task Make searchable uses, as the engine identifies it; null before its first run. */
+  searchRun?: { taskId: string; runId: string; state: string } | null;
   model: { name: string; status: string; sizeBytes: number; downloadBytes: number };
 };
 export type SearchPlan = SearchReadiness & {
@@ -60,6 +70,8 @@ export type TaskBridge = {
   searchReadiness(vault: string): Promise<SearchReadiness>;
   searchCoverage(vault: string): Promise<EmbedCover>;
   makeSearchable(vault: string): Promise<RunAnswer>;
+  /** Pause the job holding the worker. Main reads which job that is; the window names only its own vault. */
+  pauseBlocking?(vault: string): Promise<{ paused: true; vaultName: string; state: string | null }>;
   models(vault: string, kind?: string): Promise<Offers>;
   find(vaults: string[], request: FindRequest): Promise<FindAnswer>;
 };

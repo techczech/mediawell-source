@@ -17,7 +17,7 @@ function harness(){
   useCallback(fn,deps){const i=cursor++;if(!slots[i]||deps.some((d,n)=>d!==slots[i].deps[n]))slots[i]={fn,deps};return slots[i].fn;},
   useEffect(fn,deps){const i=cursor++;if(!slots[i]||deps.some((d,n)=>d!==slots[i].deps[n])){pending.push(()=>{slots[i]?.clean?.();slots[i]={deps,clean:fn()};});}}
  };
- const bridge={list:async id=>{calls.push('list:'+id);return tasks;},coverage:async()=>({kinds:{},unreadable_records:0}),models:async()=>({models:[]}),searchCoverage:async()=>({total:{items:1,embedded:0}}),searchPlan:async id=>{calls.push('plan:'+id);return {items:1,...structuredClone(readiness)};},searchReadiness:async id=>{calls.push('ready:'+id);if(hold)return hold;return structuredClone(readiness);}};
+ const bridge={list:async id=>{calls.push('list:'+id);return tasks;},coverage:async()=>({kinds:{},unreadable_records:0}),models:async()=>({models:[]}),searchCoverage:async()=>({total:{items:1,embedded:0}}),searchPlan:async id=>{calls.push('plan:'+id);return {items:1,...structuredClone(readiness)};},searchReadiness:async id=>{calls.push('ready:'+id);if(hold)return hold;return structuredClone(readiness);},makeSearchable:async id=>{calls.push('make:'+id);return {state:'queued'};},pauseBlocking:async id=>{calls.push('pauseBlocking:'+id);return {paused:true,vaultName:'Research archive',state:'running'};}};
  const context={exports:{},require(name){if(name==='react')return react;if(name==='./archive-desktop-api')return {desktopApi:{state:async()=>({models:[]})}};if(name==='./vault-api')return {vaultRefusal:(_e,f)=>f};if(name==='./tasks-api')return {ACTIVE:['running'],STARTERS:[],taskBridge:()=>bridge,workView:()=>({})};throw Error(name);},setInterval(fn){const id=++next;intervals.set(id,fn);return id;},clearInterval(id){intervals.delete(id);},window:{addEventListener(k,fn){listeners.set(k,fn);},removeEventListener(k){listeners.delete(k);}},document:{visibilityState:'visible',addEventListener(k,fn){listeners.set(k,fn);},removeEventListener(k){listeners.delete(k);}}};
  vm.runInNewContext(js,context);
  async function settle(){for(let i=0;i<8;i++){if(dirty||!value){dirty=false;cursor=0;value=context.exports.useModelWork(vault);for(const fn of pending.splice(0))fn();}await flush();}}
@@ -38,4 +38,21 @@ test('a local task finishing updates the plan and coverage without reopening',as
 });
 test('a failed readiness read stays disabled and recovers on the next poll',async()=>{
  const h=harness();try{await h.mount();h.hold=Promise.reject(Error('unavailable'));await h.poll();assert.match(h.value.plan.blocked,/could not check/);h.hold=null;h.ready={blocked:null,blocker:null,model:h.value.plan.model};await h.poll();assert.equal(h.value.plan.blocked,null);}finally{h.unmount();}
+});
+
+test('an unknown worker status starts nothing: no queue, no pause, until a fresh read confirms the job',async()=>{
+ const h=harness();try{
+  h.ready={blocked:'Read scanned text in another vault is running.',blocker:{operation:'task',vaultId:'two',taskName:'Read scanned text',state:'processing',phase:'task',completed:18,queued:120},queueable:true,model:{name:'Search',status:'ready',sizeBytes:1,downloadBytes:0}};
+  await h.mount();assert.equal(h.value.mayStart,true);
+  h.hold=Promise.reject(Error('unavailable'));await h.poll();
+  assert.match(h.value.planError,/could not check/);assert.equal(h.value.plan.blocker,null);assert.equal(h.value.plan.queueable,false);assert.equal(h.value.mayStart,false);
+  await h.value.makeSearchable();await h.value.pauseBlocking();await h.settle();
+  assert.equal(h.calls.some(c=>c.startsWith('make:')||c.startsWith('pauseBlocking:')),false,'nothing was asked of main while the worker was unknown');
+  h.hold=null;await h.poll();assert.equal(h.value.mayStart,true);
+  await h.value.pauseBlocking();await h.settle();await h.value.makeSearchable();await h.settle();
+  assert.ok(h.calls.includes('pauseBlocking:one')&&h.calls.includes('make:one'),'a confirmed blocker can be paused or queued behind');
+  h.ready={blocked:'Recording search cannot run on this Mac yet: its parts are missing.',blocker:null,queueable:false,model:{name:'Search',status:'ready',sizeBytes:1,downloadBytes:0}};
+  h.calls.length=0;await h.poll();await h.value.makeSearchable();await h.value.pauseBlocking();await h.settle();
+  assert.equal(h.calls.some(c=>c.startsWith('make:')||c.startsWith('pauseBlocking:')),false,'a missing requirement is not queued, and no job means no pause');
+ }finally{h.unmount();}
 });

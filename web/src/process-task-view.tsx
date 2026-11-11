@@ -13,13 +13,14 @@ import './process-task-view.css';
 /** rag_worker/task_scope.SAMPLE_SIZE: a sample is never more than this many items. */
 export const SAMPLE_SIZE = 5;
 /** What MultiWell's own generation model reads, and the picture types it takes (rag_worker/task_models
- * READS_PICTURES and LOCAL_PICTURES), for when the engine's own offer has not been read. */
+ * READS_PICTURES and LOCAL_PICTURES), for when the engine's own offer has not been read. HEIC and HEIF are
+ * describable wherever /usr/bin/sips exists, which is every Mac. */
 const OWN_READS: Kind[] = ['text', 'document', 'pdf', 'image', 'video'];
-const OWN_PICTURES = ['.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp'];
+const OWN_PICTURES = ['.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.heic', '.heif'];
 /** rag_worker/vault_record.KIND_EXTENSIONS, to count a selection scope by the kinds of its paths. */
 const EXTENSIONS: Record<Kind, string[]> = {
   text: ['.txt', '.md', '.markdown', '.vtt', '.srt'], pdf: ['.pdf'], document: ['.doc', '.docx', '.rtf', '.odt', '.html', '.htm'],
-  image: ['.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.heic'], audio: ['.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg', '.aiff'], video: ['.mp4', '.mov', '.m4v', '.mkv', '.avi', '.webm'],
+  image: ['.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.heic', '.heif'], audio: ['.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg', '.aiff'], video: ['.mp4', '.mov', '.m4v', '.mkv', '.avi', '.webm'],
 };
 const suffix = (path: string) => { const name = path.split('/').pop() ?? ''; const dot = name.lastIndexOf('.'); return dot > 0 ? name.slice(dot).toLowerCase() : ''; };
 const kindOfPath = (path: string): Kind | null => (Object.keys(EXTENSIONS) as Kind[]).find(kind => EXTENSIONS[kind].includes(suffix(path))) ?? null;

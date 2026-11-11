@@ -49,7 +49,8 @@ export function useModelWork(vaultId: string) {
     else if (planned.status === 'rejected') {
       const message = vaultRefusal(planned.reason, 'MultiWell could not check search readiness. It will check again automatically.');
       setPlanError(message);
-      setPlan(previous => previous ? { ...previous, blocked: message, blocker: null } : null);
+      // Unknown is not idle: nothing the last read allowed (a queue, a pause) survives a failed one.
+      setPlan(previous => previous ? { ...previous, blocked: message, blocker: null, queueable: false } : null);
     }
   }, [bridge, vaultId]);
 
@@ -101,10 +102,17 @@ export function useModelWork(vaultId: string) {
     await bridge!.create(vaultId, starter.spec);
     setNote(`${starter.name} is in this vault's tasks. Nothing has run yet.`);
   });
-  const makeSearchable = () => act('searchable', async () => {
+  /** Unknown worker status starts nothing, and a requirement still missing is not something to wait behind. */
+  const mayStart = !planError && !!plan && (!plan.blocked || !!plan.queueable);
+  const makeSearchable = () => mayStart ? act('searchable', async () => {
     const answer = await bridge!.makeSearchable(vaultId);
-    if(currentVault.current === vaultId) setNote(answer.state ? 'MultiWell is making this vault searchable. You can keep browsing.' : '');
-  });
-  return { available: !!bridge, view, cover: cover ?? EMPTY, loaded: !!cover, plan, planError, models, offered, tasks, searched, error, readError, note, busy, run, pause, stop, useStarter, makeSearchable, reload: () => load(true), starters: STARTERS };
+    if(currentVault.current === vaultId) setNote(answer.state === 'queued' ? 'Make searchable is queued. It starts when the worker is free; it is not running yet.' : answer.state ? 'MultiWell is making this vault searchable. You can keep browsing.' : '');
+  }) : Promise.resolve();
+  /** Pause the job holding the worker. Main decides which job that is; only a confirmed blocker can be paused. */
+  const pauseBlocking = () => !planError && plan?.blocker && bridge?.pauseBlocking ? act('pauseBlocking', async () => {
+    const answer = await bridge!.pauseBlocking!(vaultId);
+    if(currentVault.current === vaultId) setNote(`Asked the job in ${answer.vaultName} to pause after the item it is on. Its results so far are kept.`);
+  }) : Promise.resolve();
+  return { available: !!bridge, view, cover: cover ?? EMPTY, loaded: !!cover, plan, planError, models, offered, tasks, searched, error, readError, note, busy, run, pause, stop, useStarter, makeSearchable, pauseBlocking, mayStart, reload: () => load(true), starters: STARTERS };
 }
 export type ModelWork = ReturnType<typeof useModelWork>;
