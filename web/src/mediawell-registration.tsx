@@ -66,6 +66,9 @@ export function useRegistration() {
   return { uncertain, now, needsReview, rereview: () => start(capturedItems.current), invalidate, names, review, outcome, busy, message, shown, start, run, close: () => setShown(false), reopen: () => setShown(true) };
 }
 
+/** The captured name of a source the engine reported by its id. */
+const nameOf = (r: ReturnType<typeof useRegistration>, itemId: string) => r.names[r.review?.selection.findIndex(ref => ref.itemId === itemId) ?? -1] ?? 'A captured source';
+
 export function RegistrationPanel({ registration: r }: { registration: ReturnType<typeof useRegistration> }) {
   if (!r.shown) return null;
   return <section className="mw-registration" aria-label="Add selected sources to library">
@@ -75,20 +78,24 @@ export function RegistrationPanel({ registration: r }: { registration: ReturnTyp
     {r.message && <p role="alert">{r.message}</p>}
     {r.review && <>
       <p>{r.review.selection.length} captured sources · {r.review.ready} prepared for confirmation. Prepared sources have not been added.</p>
-      <p>Confirmation expires at {new Date(r.review.expiresAt * 1000).toLocaleTimeString()}. Changed sources or a changed project need a fresh review.</p>
-      <p>Operation <code>{r.review.operationId}</code>. Retrieve its outcome through the CLI even after closing this panel.</p>
-      <ul>{r.review.selection.map((ref, i) => <li key={`${ref.locationId}:${ref.itemId}`}>{r.names[i]} · {ref.itemId} · revision {ref.revision}</li>)}</ul>
+      <p>{r.now >= r.review.expiresAt ? 'This review has run out. Review the same sources again to confirm.' : 'Changed sources or a changed project need a fresh review.'}</p>
+      <ul>{r.review.selection.map((ref, i) => <li key={`${ref.locationId}:${ref.itemId}`}>{r.names[i]}</li>)}</ul>
       {(!r.outcome || r.outcome.state === 'reviewed') && <><button disabled={r.busy || r.uncertain || !r.review.ready || r.now >= r.review.expiresAt} onClick={() => void r.run('confirm')}>Confirm add to library</button>
         <button disabled={r.busy} onClick={() => void r.run('cancel')}>Cancel registration</button></>}
       <button disabled={r.busy} onClick={() => void r.run('outcome')}>Check operation outcome</button>
-      {r.review.failures.map((failure, i) => <p key={i}>{failure.source.itemId}: {failure.reason}</p>)}
+      {r.review.failures.map((failure, i) => <p key={i}>{nameOf(r, failure.source.itemId)}: {failure.reason}</p>)}
     </>}
     {r.outcome && <div role="status"><p>Registration {r.outcome.state}.</p>
       {r.outcome.state === 'committed' && <p>{r.outcome.counts.added} added · {r.outcome.counts.duplicates} duplicate matches · {r.outcome.counts.repaired} repaired. New additions await processing. Duplicate matches retain their existing processing state. Registration does not make new sources searchable.</p>}
       {r.outcome.state === 'reviewed' && <p>No admission or committed outcome yet. Continue with this captured selection or cancel.</p>}
-      {r.outcome.mapping.map((item, i) => <p key={i}>{item.source.itemId} → {item.catalogueId} ({item.action})</p>)}
-      {r.outcome.failures.map((failure, i) => <p key={i}>{failure.source.itemId}: {failure.reason}</p>)}
+      {r.outcome.failures.map((failure, i) => <p key={i}>{nameOf(r, failure.source.itemId)}: {failure.reason}</p>)}
     </div>}
+    {r.review && <details className="mw-details"><summary>Details</summary>
+      <p>Confirmation expires at {new Date(r.review.expiresAt * 1000).toLocaleTimeString()}.</p>
+      <p>Operation <code>{r.review.operationId}</code>. Retrieve its outcome through the CLI even after closing this panel.</p>
+      <ul>{r.review.selection.map((ref, i) => <li key={`${ref.locationId}:${ref.itemId}`}>{r.names[i]} · {ref.itemId} · revision {ref.revision}</li>)}</ul>
+      {r.outcome?.mapping.map((item, i) => <p key={i}>{item.source.itemId} → {item.catalogueId} ({item.action})</p>)}
+    </details>}
     {!r.uncertain && r.review && (!r.outcome || ['reviewed', 'interrupted', 'failed', 'cancelled'].includes(r.outcome.state)) && (r.needsReview && r.outcome?.state === 'reviewed' || r.now >= r.review.expiresAt || !!r.outcome && r.outcome.state !== 'reviewed') && <button disabled={r.busy} onClick={() => void r.rereview()}>Review captured sources again</button>}
     <button disabled={r.busy} onClick={r.close}>Close review</button>
   </section>;

@@ -17,7 +17,7 @@ import './vault-screens.css';
 import './models-screens.css';
 import './process-triage.css';
 
-export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,onNew,onSwitch,onFiles,onProcessing,onExplore,onSelected,selectedCount,status,original,onCommands,onOpenProcess}: {
+export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,onNew,onSwitch,onFiles,onProcessing,onExplore,onSelected,selectedCount,status,original,onCommands,onOpenProcess,onScope}: {
   session: VaultSession; shell: FolderShell; work: ModelWork; itemsLine: string|null;
   /** Where this place is: the worklist or one of its views (`ProcessView`). The app holds it, so other places can open a view. */
   view: ProcessView; onView: (view: ProcessView) => void;
@@ -26,6 +26,8 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
   onOpenProcess?:(vaultId:string)=>void;
   /** Triage: the original behind a record path, and the view's own commands (Accept, Reject, Next) while it shows. */
   original?:(path:string)=>Original|null; onCommands?:(commands:Command[])=>void;
+  /** Change scope of a task's selection: Choose files in the Files place (`scope`). */
+  onScope?:(view:ProcessView)=>void;
 }) {
   const vault = session.current!.view;
   const back = () => onView(WORKLIST);
@@ -42,7 +44,7 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
         {onSelected && !!selectedCount && <button className="vs-btn" onClick={onSelected}>Process {selectedCount} selected sources…</button>}
         <button className="vs-btn" disabled={!work.available} onClick={()=>onView({at:'task', taskId: work.view?.bound.topics, starter: work.view?.bound.topics ? undefined : 'topics'})}>Organise with category tags…</button>
       </>}/>}
-      {surface === 'task' && <TaskView vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back}/>}
+      {surface === 'task' && <TaskView vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} onScope={onScope}/>}
       {surface === 'compare' && <CompareView key={`${view.taskId ?? view.starter ?? ''}:${view.runId ?? ''}`} vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} original={original}/>}
       {surface === 'blocker' && <BlockerView vault={vault.vaultId} vaultName={vault.name} work={work} go={onView} back={back} onOpenVault={onOpenProcess}/>}
       {surface === 'triage' && <TriageView vault={vault.vaultId} work={work} view={view} go={onView} back={back} original={original} onCommands={onCommands} onOrganise={onExplore}/>}

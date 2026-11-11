@@ -131,6 +131,9 @@ export function taskResourcesReady(task:SelectedTask) {
   return Object.entries(task.requirements).every(([role,r])=>task.destinations[role]?.provider==='worker' ? task.destinations[role]?.consent===true : task.destinations[role]?.provider==='local' && r.readiness.packages_ready && r.readiness.status==='ready');
 }
 
+/** A byte count as a person reads it; the exact count stays in Details. */
+const sizeWords=(bytes:number)=>bytes>=1e9?`${(bytes/1e9).toFixed(1)} GB`:bytes>=1e6?`${(bytes/1e6).toFixed(1)} MB`:bytes>=1e3?`${Math.round(bytes/1e3)} kB`:`${bytes} bytes`;
+
 export function SelectedTaskPanel({controller:c,onRegister,onResult}:{controller:ReturnType<typeof useSelectedTask>;onRegister:(items:CollectionItem[])=>void;onResult:(id:string)=>void}) {
   if(!c.shown)return null;
   const task=c.task;
@@ -148,11 +151,14 @@ export function SelectedTaskPanel({controller:c,onRegister,onResult}:{controller
     {task&&<>
       <button disabled={c.busy} onClick={()=>void c.prepare('state')}>Check linked preparation</button>
       <button disabled={c.busy||c.preparationUncertain||task.state!=='reviewed'||!Object.keys(task.requirements).some(role=>task.destinations[role]?.provider==='local')} onClick={()=>void c.prepare('inspect')}>Review package preparation for this task</button>
-      {c.preparation&&<div aria-label="Preparation review"><p>Package download: {c.preparation.packages.downloadBytes.toLocaleString('en-GB')} bytes, exact. Verified reuse: {c.preparation.packages.reusedBytes.toLocaleString('en-GB')} bytes.</p>
-        <p>Destination: {c.preparation.destination.label}. Installed space: {c.preparation.packages.installedBytes.exact===null?'unknown':c.preparation.packages.installedBytes.exact+' bytes'}.</p>
-        <p>Peak additional space: {c.preparation.totals?.peakAdditionalBytes.exact==null?'unknown':c.preparation.totals.peakAdditionalBytes.exact+' bytes'}. Package archive total: {c.preparation.packages.archiveBytes?.exact==null?'unknown':c.preparation.packages.archiveBytes.exact+' bytes'}.</p>
+      {c.preparation&&<div aria-label="Preparation review"><p>Package download: {sizeWords(c.preparation.packages.downloadBytes)}. Verified reuse: {sizeWords(c.preparation.packages.reusedBytes)}. Destination: {c.preparation.destination.label}.</p>
         <p>Memory qualification: {c.preparation.memory.qualification}. No inference suitability test is claimed.</p>
+        <details className="mw-details"><summary>Details</summary>
+        <p>Package download: {c.preparation.packages.downloadBytes.toLocaleString('en-GB')} bytes, exact. Verified reuse: {c.preparation.packages.reusedBytes.toLocaleString('en-GB')} bytes.</p>
+        <p>Installed space: {c.preparation.packages.installedBytes.exact===null?'unknown':c.preparation.packages.installedBytes.exact+' bytes'}.</p>
+        <p>Peak additional space: {c.preparation.totals?.peakAdditionalBytes.exact==null?'unknown':c.preparation.totals.peakAdditionalBytes.exact+' bytes'}. Package archive total: {c.preparation.packages.archiveBytes?.exact==null?'unknown':c.preparation.packages.archiveBytes.exact+' bytes'}.</p>
         <ul>{c.preparation.packages.components.map(value=><li key={value.name}>{value.name} {value.version} · {value.state} · {value.bytes} bytes</li>)}</ul>
+        </details>
         {c.preparation.reasons.map(reason=><p key={reason.code}>{reason.detail}</p>)}
         {c.preparation.acknowledge.map(code=><label key={code}><input type="checkbox" checked={c.ack.includes(code)} onChange={()=>c.toggleAck(code)}/>I have reviewed: {code}</label>)}
         <button disabled={c.busy||c.preparationUncertain||!c.preparation.canBegin||c.preparation.acknowledge.some(code=>!c.ack.includes(code))} onClick={()=>void c.prepare('begin')}>Start reviewed preparation</button>
@@ -167,14 +173,18 @@ export function SelectedTaskPanel({controller:c,onRegister,onResult}:{controller
       </div>}
       <p role="status">Processing {task.state}. {task.outcome.completed??0} completed; {task.outcome.failures??0} failed. Attempt {task.attempts} of 3.</p>
       {!!task.outcome.failedIds?.length&&<div aria-label="Failed captured sources"><h3>Sources that failed</h3>
-        <ul>{task.outcome.failedIds.map(id=><li key={id}>{[...new Set(c.items.filter(item=>item.catalogueId===id).map(item=>item.name))].join(', ')||id} · {id}</li>)}</ul>
+        <ul>{task.outcome.failedIds.map(id=><li key={id}>{[...new Set(c.items.filter(item=>item.catalogueId===id).map(item=>item.name))].join(', ')||'A captured source'}</li>)}</ul>
+        <details className="mw-details"><summary>Details</summary><ul>{task.outcome.failedIds.map(id=><li key={id}>{id}</li>)}</ul></details>
         <p>Resume retries this captured task. Completed results are retained.</p>
       </div>}
       {Object.entries(task.requirements).map(([role,requirement])=><div key={role}><h3>{role}</h3>
         <p>Destination: {task.destinations[role]?.provider==='worker'?'Configured remote worker':task.destinations[role]?.provider==='local'?'This Mac':'unknown'}. Remote consent: {task.destinations[role]?.consent?'granted':'not granted'}.</p>
         {task.destinations[role]?.provider==='worker'?<p>Remote readiness: {requirement.readiness.status}. Compatibility and readiness are checked before processing. No local packages or model weights are prepared for this role.</p>:<>
-        <p>Packages: {requirement.packages.join(', ')} · {requirement.readiness.packages_ready===true?'installed and available':requirement.readiness.packages_ready===false?'required packages absent or unavailable':'unknown'}. Model weights: {requirement.readiness.status}. Model: {requirement.model.repo}, revision {requirement.model.revision}.</p>
-        <p>Estimated model catalogue size: {requirement.model.size_bytes.toLocaleString('en-GB')} bytes. Actual download, installed space, peak space and memory requirement: unknown. Package readiness does not establish model readiness.</p>
+        <p>Packages: {requirement.packages.join(', ')} · {requirement.readiness.packages_ready===true?'installed and available':requirement.readiness.packages_ready===false?'required packages absent or unavailable':'unknown'}. Model weights: {requirement.readiness.status}. Package readiness does not establish model readiness.</p>
+        <details className="mw-details"><summary>Details</summary>
+        <p>Model: {requirement.model.repo}, revision {requirement.model.revision}.</p>
+        <p>Estimated model catalogue size: {requirement.model.size_bytes.toLocaleString('en-GB')} bytes. Actual download, installed space, peak space and memory requirement: unknown.</p>
+        </details>
         </>}
       </div>)}
       <p>Linked accompanying text is not automatically embedded. OCR, document extraction and extracted-text search are unavailable here.</p>
