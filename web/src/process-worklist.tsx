@@ -7,7 +7,7 @@ import type { ModelWork } from './models-session';
 import type { VaultSession } from './vault-session';
 import { causeWords, count, noun, taskBridge, type FailedItem, type Outcome, type ProcessAction } from './tasks-api';
 
-/** Where the Process place is. Views other than worklist, task, searchable and failures are filled by later
+/** Where the Process place is. Views other than worklist, task, searchable, failures and triage are filled by later
  * tickets; until then `surfaceOf` sends them to the existing surface that does their work. */
 export type ProcessView = {
   at: 'worklist' | 'task' | 'searchable' | 'blocker' | 'running' | 'recovery' | 'failures' | 'compare' | 'triage' | 'complete';
@@ -17,9 +17,10 @@ export type ProcessView = {
 };
 export const WORKLIST: ProcessView = { at: 'worklist' };
 /** The surface each view is drawn on today. */
-export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'searchable' | 'blocker' | 'failures' {
+export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'searchable' | 'blocker' | 'failures' | 'triage' {
   switch (view.at) {
-    case 'task': case 'triage': case 'compare': return 'task';     // review and side-by-side samples live in the task panel
+    case 'triage': return 'triage';                                 // the whole review queue (process-triage-queue.tsx)
+    case 'task': case 'compare': return 'task';                     // side-by-side samples live in the task panel
     case 'searchable': return 'searchable';
     case 'blocker': return 'blocker';                                 // process-blocker.tsx
     case 'failures': return view.runId ? 'failures' : 'worklist';

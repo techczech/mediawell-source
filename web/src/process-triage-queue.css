@@ -1,0 +1,44 @@
+/* Triage — keep, edit or reject (drawings/triage.html, .review-layout and .compare). Accepted machine content,
+   the person's note and the proposal each have their own look, so provenance stays visible. */
+.pt-view.tq{width:min(1240px,100%)}
+.tq .pt-actions h2{font-size:22px;font-weight:650;letter-spacing:-.3px}
+.tq-tasks{display:flex;gap:6px;flex-wrap:wrap;margin:0 0 16px}
+.mw-app .tq-tasks .vs-btn[aria-pressed=true]{background:var(--green);border-color:var(--green);color:var(--surface)}
+.tq-layout{display:grid;grid-template-columns:250px 1fr;gap:22px;align-items:start}
+.tq-layout h3{font-size:16px;margin:0 0 12px}
+.tq-queue{background:var(--soft);padding:14px;border-radius:4px;min-width:0}
+.tq-source{display:flex;flex-direction:column;gap:6px;margin-bottom:14px}
+.tq-source img{width:100%;max-height:150px;object-fit:contain;background:var(--surface);border-radius:3px}
+.tq-source b{overflow-wrap:anywhere}
+.tq-source small,.tq-current>small{color:var(--muted);font-size:12px;line-height:1.45}
+.tq-source .vs-btn{align-self:flex-start}
+.tq-list{list-style:none;margin:0;padding:0;border-top:1px solid var(--line)}
+.tq-list li{display:flex;align-items:center;gap:6px;padding:6px 4px;border-bottom:1px solid var(--line);font-size:13px}
+.tq-list li.on{background:var(--surface)}
+.mw-app .tq-pick{flex:1;min-width:0;border:0;background:transparent;padding:0;height:auto;font:inherit;color:var(--text);text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:pointer}
+.mw-app .tq-list li.on .tq-pick{font-weight:650}
+.tq-tag{flex:none;font-size:11px;padding:1px 6px;border-radius:3px;background:var(--surface);border:1px solid var(--line);color:var(--muted)}
+.tq-tag.accepted{background:#e8f4ec;border-color:var(--green);color:var(--green)}
+.tq-tag.conflict,.tq-tag.refused{background:#fbf3df;border-color:#b39149;color:#6d5521}
+.tq-pane{min-width:0}
+.tq-compare{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.tq-record{display:flex;flex-direction:column;gap:12px;min-width:0}
+.tq-compare article{min-width:0;padding:14px 16px;border-radius:4px}
+.tq-compare h4{font-size:15px;margin:0 0 4px}
+.tq-compare small{display:block;color:var(--muted);font-size:12px;line-height:1.45;overflow-wrap:anywhere}
+.tq-compare p{font-size:14px;line-height:1.5;margin:8px 0 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.tq-accepted{background:var(--surface);border:1px solid var(--line);border-left:3px solid var(--green)}
+.tq-note{background:#f7f3e8;border:1px solid #e1d6b8;border-left:3px solid #b39149}
+.tq-proposal{background:var(--surface);border:1px dashed #8aa596}
+.mw-app .tq-proposal textarea{display:block;width:100%;min-height:150px;margin-top:8px;resize:vertical;border:1px solid var(--line);border-radius:4px;background:var(--surface);color:var(--text);padding:9px;font:inherit;font-size:14px;line-height:1.5}
+.tq-status{font-size:13.5px;margin:10px 0}
+.tq-bulk{border-top:1px solid var(--line);margin-top:16px;padding-top:10px}
+.tq-bulk p{font-size:13.5px;margin:0}
+.tq-empty{background:var(--soft);padding:40px 22px;text-align:center;border-radius:4px}
+.tq-empty p{margin:0 0 12px}
+.tq-empty .pt-big{font-size:19px;font-weight:600}
+.tq-empty .vs-btn+.vs-btn{margin-left:6px}
+:root[data-theme=dark] .tq-note{background:#3a3222;border-color:#6b5a35}
+:root[data-theme=dark] .tq-tag.accepted{background:#1f3a2b}
+:root[data-theme=dark] .tq-tag.conflict,:root[data-theme=dark] .tq-tag.refused{background:#3a2b22;color:#f0c9ad}
+@media(max-width:1000px){.tq-layout{grid-template-columns:1fr}.tq-compare{grid-template-columns:1fr}}

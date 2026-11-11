@@ -331,7 +331,10 @@ export default function MediaWellApp() {
   useEffect(() => { setPlace(openOn.current??'files'); setProcessView(WORKLIST); openOn.current=null; },[openedId]);
   const inVault=app.view==='folder'&&!app.atStart&&!creating&&app.panel!=='get-started'&&!!session.current;
   /** The three places of an open vault, as commands (View menu and palette), keyless by default. */
+  // Accept, Reject and Next, offered by the triage view while it shows and can act.
+  const [triageCommands,setTriageCommands]=useState<Command[]>([]);
   const placeCommands: Command[]=inVault? [
+    ...(place==='models'? triageCommands:[]),
     { id: 'place-files',label: 'Show Files',shortcut: '',run: () => setPlace('files') },
     { id: 'place-process',label: 'Show Process and triage',shortcut: '',run: () => openProcess() },
     { id: 'place-explore',label: 'Show Explore',shortcut: '',run: () => { setFindQuery(''); setPlace('find'); } },
@@ -482,7 +485,10 @@ export default function MediaWellApp() {
         onOpenProcess={id => { openOn.current='models'; void session.enter(id).then(done => { if(!done) openOn.current=null; }); }}
         onFiles={() => setPlace('files')}
         onShelf={id => { setShelfFocus(id??null); setPlace('shelf'); }}
-        onProcessing={processing} />}
+        onProcessing={processing}
+        onCommands={setTriageCommands}
+        original={path => { const item=locate(app.browse,session.current!.view as never,path);
+          return item? { name: item.name,previewUrl: item.previewUrl,open: () => showItem(item,null) }:null; }} />}
       {place==='shelf'&&<ShelfScreen shell={here} focusId={shelfFocus} onBack={() => setPlace('models')} onProcessing={processing} />}
       {place==='find'&&<FindScreen
         session={session}
