@@ -17,6 +17,12 @@ const AWAY = 'This vault is not open, or its record folder is not connected.';
 const NO_QUESTION = 'MultiWell could not ask you about this run, so nothing was sent.';
 const NO_REBUILD_QUESTION = 'MultiWell could not ask you about this, so the search index was not changed.';
 const ONE_QUESTION = 'Answer the question about the other run first.';
+const NOTHING_TO_PAUSE = 'No job is holding the worker now, so nothing was paused.';
+const NOT_A_VAULT_TASK = 'This job is not a task in a vault, so it cannot be paused here. Wait for it to finish.';
+const UNNAMED_VAULT = 'another vault';
+// What the window may know of the job holding the worker. Another vault's job is named by its task, its vault and
+// its counts; its run is that vault's own, so it does not cross. Nothing here holds a path or an item name.
+const BLOCKER_FIELDS = ['operation', 'model', 'vaultId', 'taskName', 'state', 'phase', 'completed', 'queued', 'updatedAt'];
 const KINDS = { text: 'text files', document: 'documents', image: 'pictures', pdf: 'PDFs', audio: 'audio', video: 'video' };
 const ALL_KINDS = Object.keys(KINDS);
 const VERBS = {
@@ -27,7 +33,7 @@ const VERBS = {
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
   itemRecord: ['path'], recordStates: ['paths'],
 };
-const FIND_FIELDS = ['query', 'picture', 'kinds', 'limit'];
+const FIND_FIELDS = ['query', 'picture', 'kinds', 'limit', 'method'];
 
 
 const joined = values => values.length > 1 ? `${values.slice(0, -1).join(', ')} and ${values.at(-1)}` : values[0];
@@ -74,15 +80,53 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
   // Vaults with a rebuild question open. Nothing is scheduled there until it is answered.
   const rebuilding = new Set();
 
-  async function call(id, verb, args) {
+  // The reply and the grant it was asked under. `before` is the last check before the engine is asked: nothing is
+  // awaited between it and the request.
+  async function send(id, verb, args, before = null) {
     const place = await vaults.workPlace(id);
     if (!place) throw new BrowseRefused(AWAY);
+    before?.();
     const epoch = place.epoch;
     const result = await engineJson(await runtime.browseControl('task', { vaultId: id, verb, args, ...place }));
     // Record content must still belong to this captured grant after reply AND body decoding.
     // Mutations retain their existing committed-result semantics.
     if (['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates'].includes(verb) && !vaults.stillHeld(id, epoch)) throw new BrowseRefused(AWAY);
-    return result;
+    return { result, epoch };
+  }
+  const call = async (id, verb, args) => (await send(id, verb, args)).result;
+  const stillAsking = (id, epoch) => { if (!vaults.stillHeld(id, epoch)) throw new BrowseRefused(AWAY); };
+
+  const nameOf = id => Promise.resolve().then(() => vaults.vaultName(id)).then(name => typeof name === 'string' && name ? name : UNNAMED_VAULT, () => UNNAMED_VAULT);
+
+  // The blocker as the window sees it: the allowed fields, and the vault's name from main's own store. The asking
+  // vault's grant is checked again after the name lookup, as the last step before the reply reaches the window.
+  async function described(id, verb) {
+    const { result, epoch } = await send(id, verb, {});
+    const blocker = result?.blocker;
+    let shown = blocker;
+    if (blocker && typeof blocker === 'object') {
+      shown = Object.fromEntries(BLOCKER_FIELDS.filter(name => blocker[name] !== undefined).map(name => [name, blocker[name]]));
+      if (blocker.vaultId === id && blocker.runId) shown.runId = blocker.runId;
+      if (blocker.vaultId) shown.vaultName = await nameOf(blocker.vaultId);
+    }
+    stillAsking(id, epoch);
+    return blocker === undefined ? result : { ...result, blocker: shown };
+  }
+
+  // Pause the job that holds the worker. The window names only its own vault: main reads the blocker itself, and
+  // pauses through that vault's own pause, which the engine checks against the job it holds. A vault that is not
+  // open has no grant here, so its work is not touched.
+  async function pauseBlocking(id, ...extra) {
+    if (extra.length) throw new TypeError('Invalid task request.');
+    const { result, epoch } = await send(id, 'searchReadiness', {});
+    const { blocker } = result ?? {};
+    if (!blocker) throw new BrowseRefused(NOTHING_TO_PAUSE);
+    if (blocker.operation !== 'task' || typeof blocker.vaultId !== 'string' || typeof blocker.runId !== 'string') throw new BrowseRefused(NOT_A_VAULT_TASK);
+    const vaultName = await nameOf(blocker.vaultId);
+    if (!await Promise.resolve().then(() => vaults.workPlace(blocker.vaultId)).catch(() => null)) throw new BrowseRefused(`Open ${vaultName} to pause its work.`);
+    // The asking vault must still be open when the pause goes: its window asked, under its grant.
+    const { result: view } = await send(blocker.vaultId, 'pause', { runId: blocker.runId }, () => stillAsking(id, epoch));
+    return { paused: true, vaultName, state: typeof view?.state === 'string' ? view.state : null };
   }
 
   // Failures here are not anyone's to read: the next tick looks again, and a run says its own state.
@@ -180,6 +224,9 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
 
   return {
     ...verbs,
+    searchReadiness: id => described(id, 'searchReadiness'),
+    searchPlan: id => described(id, 'searchPlan'),
+    pauseBlocking,
     rebuildIndex,
     find,
     run: (id, taskId) => confirmed(id, 'askRun', { taskId }, () => verbs.run(id, taskId)),
@@ -194,7 +241,7 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
 // trusted main frame. The tick is not one of them, and these are not in BROWSE_ACTIONS, so the
 // headless content broker does not reach them.
 export function installTaskIpc({ ipcMain, validateMain, authority }) {
-  const channels = [['rebuildIndex', []], ['find', ['request']], ...Object.entries(VERBS)];
+  const channels = [['rebuildIndex', []], ['pauseBlocking', []], ['find', ['request']], ...Object.entries(VERBS)];
   return channels.map(([verb, names]) => {
     const channel = `mediawell:task-${verb}`;
     ipcMain.handle(channel, (event, ...args) => {

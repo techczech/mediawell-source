@@ -33,8 +33,9 @@ import sys
 import time
 
 from .desktop_config import DesktopError
+from .exact_text import record_says
 from .index_places import held as held_places
-from .task_embedding import REBUILD_COST, EmbedWork, coverage as search_coverage, plan as search_plan, blocked as search_blocked, readiness as search_readiness, still_reachable, task_spec as search_task
+from .task_embedding import REBUILD_COST, EmbedWork, coverage as search_coverage, plan as search_plan, blocked as search_blocked, readiness as search_readiness, same_original, still_reachable, still_said, task_spec as search_task
 from .embedding_space import ask_rebuild, makes_vectors, places_status, rebuild_places
 from .task_input import DEFAULT_FRAME_SECONDS, check_size, item_parts
 from .task_models import (CANNOT_READ, LEAVES, NOT_CONFIRMED, ItemFailed, ModelRef, ModelRefused, ModelRequest, ModelUnavailable, NeedsConfirmation, call_model,
@@ -108,7 +109,19 @@ def _review_item(record, path, proposal):
     return {'path': path, 'fingerprint': record.meta['fingerprint'], 'revision': record._base,
             'proposals': [{key: value for key, value in proposal.items() if key in
                            ('id', 'field', 'text', 'edited_text', 'model', 'provider', 'instruction_version', 'generated_at', 'task')}],
-            'entries': entries}
+            'entries': entries, **_person_notes(record)}
+
+
+NOTES_SHOWN = 2000
+
+
+def _person_notes(record):
+    # The person's own note, read only, beside the machine fields it must stay distinct from.
+    notes = record.notes if isinstance(record.notes, str) else ''
+    shown = {'notes': notes[:NOTES_SHOWN]}
+    if len(notes) > NOTES_SHOWN:
+        shown['notesLimited'] = True
+    return shown
 
 
 
@@ -188,6 +201,34 @@ def vault_store(place):
 def find_places(places, query=None, picture=None, *, kinds=None, limit=8):
     """A search from main, across the places it re-checked just now. The folders named there are the grant: an item
     outside them is not found, and a vault whose place has been fenced since gives nothing. It holds no lock."""
+    return _guarded(places, lambda store, hit, paths: still_reachable(store, hit, paths),
+                    lambda guards: indexes.find(guards, query, picture, kinds=kinds, limit=limit))
+
+
+def find_words(places, query, *, kinds=None, limit=8):
+    """Exact words, with the same grant as `find_places`. Each vault's records are brought up to date first, and a
+    result goes back only while what it was found in still stands (`_words_reachable`)."""
+    return _guarded(places, _words_reachable, lambda guards: indexes.find_words(guards, query, kinds=kinds, limit=limit), prepare=indexes.sync_records)
+
+
+def _words_reachable(store, hit, paths):
+    """A catalogue's passage as `find` holds it. A place also while its transcript still says it. A record's text
+    while its record says it about the original as it is now: a replaced original is not what the record describes."""
+    source = hit['match']['source']
+    try:
+        if source == 'passage':
+            return still_reachable(store, hit, paths)
+        if source == 'place':
+            return still_reachable(store, hit, paths) and still_said(store, hit)
+        if not (hit['path'].split('/')[0] in store.folders and readable(hit['path'])):
+            return False
+        record = store.load(hit['path'])
+        return record is not None and record_says(record, hit) and same_original(store, hit['path'], record.meta['fingerprint'])
+    except (OSError, RecordError):
+        return False
+
+
+def _guarded(places, reachable, search, prepare=None):
     stores, away = {}, []
     guards = []
     try:
@@ -197,11 +238,13 @@ def find_places(places, query=None, picture=None, *, kinds=None, limit=8):
             except (DesktopError, RecordError, OSError):
                 away.append({'vault_id': place.vault_id, 'searched': False, 'message': 'The folders of this vault are not available.'})
                 continue
+            if prepare is not None:
+                prepare(place.vault_id, store)
             paths = tuple(folder['path'] for folder in place.folders)
             guards.append(SearchGuard(place.vault_id, tuple(folder['id'] for folder in place.folders),
-                                      lambda hit, store=store, paths=paths: still_reachable(store, hit, paths),
+                                      lambda hit, store=store, paths=paths: reachable(store, hit, paths),
                                       lambda place=place: place.epoch >= _fences.get(place.vault_id, 0)))
-        found = indexes.find(guards, query, picture, kinds=kinds, limit=limit)
+        found = search(guards)
     finally:
         for store in stores.values():
             store.close()
@@ -619,7 +662,8 @@ class TaskRuns:
         longer matches its task ends here, so nothing is written to an old plan. A run that would
         send and has no confirmation waits for a person; a schedule cannot give one."""
         run = ledger.run(run_id)
-        if not plan_matches(run, self._task_of(run)):
+        task = self._task_of(run)
+        if not plan_matches(run, task):
             ledger.drop_send(run_id)
             ledger.set_state(run_id, 'stopped', TASK_CHANGED)
             return
@@ -642,7 +686,7 @@ class TaskRuns:
         ledger.set_send_state(run_id, 'granted', 'live')
         place = self.place
         try:
-            self.manager.start('task', {'run_id': run_id, 'place': dict(
+            self.manager.start('task', {'run_id': run_id, 'task_name': task['name'], 'place': dict(
                 vault_id=place.vault_id, record=place.record, folders=list(place.folders), epoch=place.epoch)})
         except DesktopError as error:
             ledger.set_send_state(run_id, 'live', 'granted')
@@ -670,9 +714,9 @@ class TaskRuns:
         and it holds nothing here. One job runs at a time, so a busy engine says so."""
         ledger.drop_send(run_id)
         ledger.set_state(run_id, 'preparing')
-        place = self.place
+        place, task = self.place, self._task_of(ledger.run(run_id))
         try:
-            self.manager.start('task', {'run_id': run_id, 'prepare': True, 'place': dict(
+            self.manager.start('task', {'run_id': run_id, 'prepare': True, 'task_name': task['name'] if task else None, 'place': dict(
                 vault_id=place.vault_id, record=place.record, folders=list(place.folders), epoch=place.epoch)})
         except DesktopError as error:
             ledger.set_state(run_id, 'paused', str(error))
@@ -814,6 +858,7 @@ class TaskRuns:
         if record is None or not record.reask(task['id']):
             raise TaskError('This task has no rejected result for this item.')
         self.store.save(record)
+        indexes.refresh_record_item(self.place.vault_id, self.store, path)
         return {'taskId': task['id'], 'path': path}
 
     def sample(self, taskId, candidates=None):
@@ -1025,6 +1070,7 @@ class TaskRuns:
             if self.store.identify(path).fingerprint != identity.fingerprint:
                 raise TaskError('The original changed during review. Refresh the results.')
         self.store.save(record, still_current)
+        indexes.refresh_record_item(self.place.vault_id, self.store, path)    # what was accepted is found at once
         return {'saved': True}
 
     def coverage(self):
@@ -1126,26 +1172,36 @@ class TaskRuns:
 
     def searchPlan(self):
         """Download, time and place for the whole vault, or why it cannot start."""
-        return search_plan(self.store, busy=self.manager.activity, watch=self._watch)
+        return search_plan(self.store, busy=self.manager.activity, watch=self._watch) | {'searchRun': self._search_run()}
 
     def searchReadiness(self):
         self._watch()
-        value = search_readiness(self.manager.activity())
+        value = search_readiness(self.manager.activity()) | {'searchRun': self._search_run()}
         self._watch()
         return value
+
+    def _search_task(self):
+        """The task behind Make searchable: the whole-vault embedding task, not one over part of the vault."""
+        ours = search_task()
+        return next((entry for entry in self.tasks.list() if entry['output']['kind'] == 'embedding' and entry['scope'] == ours['scope']), None)
+
+    def _search_run(self):
+        """Which run Make searchable is, and its state, so the window does not have to guess it from the task list."""
+        task = self._search_task()
+        runs = ledger.runs(task['id'], mode='run') if task else []
+        return {'taskId': task['id'], 'runId': runs[-1]['id'], 'state': runs[-1]['state']} if runs else None
 
     def searchCoverage(self):
         return search_coverage(self.store, self._watch)
 
     def makeSearchable(self):
         """The whole vault, in one action. The plan is the run's rows in the ledger, so it survives
-        anything, and Run carries on from where it got to. Nothing here lists a folder."""
-        reason = search_blocked(self.manager.activity())
+        anything, and Run carries on from where it got to. Nothing here lists a folder. When the only thing in the
+        way is a job holding the worker, the run is queued behind it (`_launch`), and `tick` starts it later."""
+        reason = search_blocked(None)
         if reason:
             raise TaskError(reason)
-        ours = search_task()
-        task = next((entry for entry in self.tasks.list() if entry['output']['kind'] == 'embedding' and entry['scope'] == ours['scope']), None)
-        return self.run((task or self.tasks.create(ours))['id'])
+        return self.run((self._search_task() or self.tasks.create(search_task()))['id'])
 
     def askRebuild(self):
         """Main's first step on Rebuild: what would be lost, for its native question, and a one-use nonce that goes no

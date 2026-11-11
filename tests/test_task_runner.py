@@ -1248,6 +1248,25 @@ class ProcessTriageTests(Base):
         self.assertEqual(self.verb('archiveItems', tag='personal category')['items'][0]['path'], path)
         self.assertEqual(self.verb('reviewItems', taskId=task['id'])['items'], [])
 
+    def test_review_items_carry_the_person_note_read_only_and_bounded(self):
+        task, path, proposal = self.prepared()
+        self.assertEqual(self.verb('reviewItems', taskId=task['id'])['items'][0]['notes'], '')
+        store = self.store()
+        record = store.load(path)
+        record.set_notes('Check the bridge against the map.')
+        store.save(record)
+        item = self.verb('reviewItems', taskId=task['id'])['items'][0]
+        self.assertEqual(item['notes'], 'Check the bridge against the map.')
+        self.assertNotIn('notesLimited', item)
+        store = self.store()
+        record = store.load(path)
+        record.set_notes('n' * 2500)
+        store.save(record)
+        item = self.verb('reviewItems', taskId=task['id'])['items'][0]
+        self.assertEqual(len(item['notes']), 2000)
+        self.assertTrue(item['notesLimited'])
+        self.assertEqual(self.store().load(path).notes, 'n' * 2500)
+
     def test_wrong_task_changed_original_and_duplicate_decision_refused(self):
         task, path, proposal = self.prepared()
         other = self.verb('create', spec=spec(name='Unrelated task'))

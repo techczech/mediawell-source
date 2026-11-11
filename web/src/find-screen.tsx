@@ -2,7 +2,8 @@
 // places in the media with the matching words, and a summary that says what was searched and what was not.
 // The search is `tasks.find`: main names the vaults that are reachable now and looks again before anything is
 // returned, so a vault that is not open comes back "not searched" with its reason, never silently left out.
-// File names are matched here against the folders already listed, and need no index.
+// File names are matched here against the folders already listed, and need no index. Exact words are found by the
+// engine in records and transcripts, with no model; each vault says which fields and how many passages it looked in.
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { FileText, Film, Image as ImageIcon, Plus, Check } from 'lucide-react';
 import { AppWindow } from './app-window';
@@ -11,7 +12,7 @@ import type { BrowseController } from './mediawell-browse-controller';
 import type { CollectionItem } from './mediawell-browse-state';
 import type { VaultSession } from './vault-session';
 import { pathIn, plural, vaultRefusal, type VaultView } from './vault-api';
-import { taskBridge, type EmbedCover, type FindAnswer, type FindHit, type FindVault, type Kind } from './tasks-api';
+import { taskBridge, type EmbedCover, type FindAnswer, type FindHit, type FindVault, type Kind, type WordCover } from './tasks-api';
 import './folder-screen.css';
 import './vault-screens.css';
 import './models-screens.css';
@@ -34,6 +35,21 @@ export function locate(browse: BrowseController, view: VaultView & { folders: (V
     if (found) return found;
   }
   return null;
+}
+
+/** What exact words looked in, as a person says it: the record fields by name, then the passages. */
+const FIELD_WORDS: Record<string, [string, string]> = { 'record:description': ['descriptions', 'description'], 'record:transcript': ['transcripts', 'transcript'],
+  'record:tags': ['category tags', 'category tags'], note: ['notes', 'notes'], tag: ['tags', 'tags'] };
+const fieldWords = (source: string, one = false) => FIELD_WORDS[source]?.[one ? 1 : 0] ?? `${source.replace(/^record:/, '')}${one ? '' : ' entries'}`;
+const listed = (words: string[]) => words.length > 1 ? `${words.slice(0, -1).join(', ')} and ${words.at(-1)}` : words[0] ?? '';
+
+/** The matches the engine marked, by their offsets: never by matching the words again here. */
+function Offsets({ text, offsets }: { text: string; offsets: [number, number][] }) {
+  const parts: ReactNode[] = [];
+  let at = 0;
+  offsets.forEach(([start, end], index) => { if (start < at || end > text.length) return; parts.push(text.slice(at, start), <mark key={index}>{text.slice(start, end)}</mark>); at = end; });
+  parts.push(text.slice(at));
+  return <>{parts}</>;
 }
 
 function Marked({ text, terms }: { text: string; terms: string[] }) {
@@ -73,7 +89,7 @@ export function FindScreen({ session, browse, shell, initial, onBack, onOpenHere
   const current = session.current!.view;
   const bridge = taskBridge();
   const all = useMemo(() => (session.vaults ?? []).some(vault => vault.vaultId === current.vaultId) ? session.vaults! : [current as VaultView, ...(session.vaults ?? [])], [session.vaults, current]);
-  const [searchMode,setSearchMode] = useState<'meaning'|'names'>('meaning');
+  const [searchMode,setSearchMode] = useState<'meaning'|'words'|'names'>('meaning');
   const [query, setQuery] = useState(initial);
   const [asked, setAsked] = useState('');
   const [scope, setScope] = useState<string[]>([current.vaultId]);
@@ -97,8 +113,9 @@ export function FindScreen({ session, browse, shell, initial, onBack, onOpenHere
     const mine = ++turn.current;
     setBusy(true); setError(''); setAsked(words);
     try {
-      const found = await bridge.find(vaults, { query: words, ...(FILTERS.find(entry => entry[0] === which)![2] ? { kinds: FILTERS.find(entry => entry[0] === which)![2] } : {}), limit: 30 });
-      const held = await Promise.all(found.vaults.filter(line => line.searched).map(async line => [line.vault_id, await bridge.searchCoverage(line.vault_id).catch(() => null)] as const));
+      const found = await bridge.find(vaults, { query: words, ...(FILTERS.find(entry => entry[0] === which)![2] ? { kinds: FILTERS.find(entry => entry[0] === which)![2] } : {}), limit: 30, ...(searchMode === 'words' ? { method: 'words' as const } : {}) });
+      // Exact words bring their own coverage, counted under the filter; meaning reads what each vault has made searchable.
+      const held = searchMode === 'words' ? [] : await Promise.all(found.vaults.filter(line => line.searched).map(async line => [line.vault_id, await bridge.searchCoverage(line.vault_id).catch(() => null)] as const));
       if (mine === turn.current) { setCovers(Object.fromEntries(held)); setRan(which); setAnswer(found); }
     } catch (failure) { if (mine === turn.current) { setAnswer(null); setError(vaultRefusal(failure, 'MultiWell could not search. Nothing was changed.')); } }
     finally { if (mine === turn.current) setBusy(false); }
@@ -117,13 +134,14 @@ export function FindScreen({ session, browse, shell, initial, onBack, onOpenHere
   }, [asked, scope, current, browse.state.collections, filter]);
 
   const lines = answer?.vaults ?? [];
+  const exact = answer?.method === 'words';
   // What was searched is counted under the filter the search ran with: a kind the filter left out is not counted.
   const wanted = FILTERS.find(entry => entry[0] === ran)![2];
   const inFilter = (kind: string) => !wanted || wanted.includes(kind as Kind);
   const searchedOf = (line: FindVault) => { const cover = covers[line.vault_id]; return cover ? Object.entries(cover.kinds).reduce((sum, [kind, value]) => sum + (inFilter(kind) ? value!.embedded : 0), 0)
     : Object.entries(line.kinds ?? {}).reduce((sum, [kind, value]) => sum + (inFilter(kind) ? value!.items : 0), 0); };
   const notYetOf = (line: FindVault) => { const cover = covers[line.vault_id]; return cover ? Object.entries(cover.kinds).reduce((sum, [kind, value]) => sum + (inFilter(kind) ? value!.changed + value!.waiting : 0), 0) : null; };
-  const searched = lines.filter(line => line.searched && !line.rebuild && searchedOf(line) > 0);
+  const searched = exact ? lines.filter(line => line.searched && line.words) : lines.filter(line => line.searched && !line.rebuild && searchedOf(line) > 0);
   const notSearched = lines.filter(line => !searched.includes(line));
   const total = searched.reduce((sum, line) => sum + searchedOf(line), 0);
   const things = ran === 'picture' ? 'pictures' : ran === 'recording' ? 'recordings' : ran === 'document' ? 'documents' : 'items';
@@ -132,8 +150,16 @@ export function FindScreen({ session, browse, shell, initial, onBack, onOpenHere
   const why = (line: FindVault) => line.message ?? (line.rebuild ? 'Its search index has to be rebuilt first.' : ran === 'all' ? 'Only its file names can be found until it is made searchable.' : `Nothing of this kind in it is searchable yet. Only file names can be found until it is made searchable.`);
   const partial = searched.map(line => ({ line, left: notYetOf(line) })).filter((entry): entry is { line: FindVault; left: number } => !!entry.left);
 
+  // Exact words: which fields and how many records and passages were looked in. Never a claim that the words are absent.
+  const looked = (exact ? searched : []).reduce((sum, line) => { const words = line.words as WordCover; return { records: sum.records + words.records, passages: sum.passages + words.places + words.passages,
+    fields: [...new Set([...sum.fields, ...Object.entries(words.fields).filter(([, count]) => count > 0).map(([source]) => source)])] }; }, { records: 0, passages: 0, fields: [] as string[] });
+  const lookedWords = [looked.records ? `${listed(looked.fields.map(source => fieldWords(source)).sort())} of ${plural(looked.records, 'record')}` : '', looked.passages ? `${plural(looked.passages, 'passage')} of text and transcripts` : ''].filter(Boolean);
+  const where = searched.length === 1 ? nameOf(searched[0].vault_id) : plural(searched.length, 'vault');
+
   let summary = '';
-  if (answer) {
+  if (answer && exact) {
+    summary = lookedWords.length ? `Exact words searched in ${listed(lookedWords)}, in ${where}.` : 'Nothing was searched: no record or passage holds words yet.';
+  } else if (answer) {
     summary = searched.length === 1 && partial.length <= 1 && covers[searched[0].vault_id]
       ? `Searched ${count(searchedOf(searched[0]))} of ${(searchedOf(searched[0]) + (notYetOf(searched[0]) ?? 0)).toLocaleString('en-GB')} in ${nameOf(searched[0].vault_id)}.`
       : searched.length ? `Searched ${count(total)} in ${plural(searched.length, 'vault')}.` : 'Nothing was searched inside the files.';
@@ -145,11 +171,11 @@ export function FindScreen({ session, browse, shell, initial, onBack, onOpenHere
     location={<h1 ref={shell.heading} tabIndex={-1} className="fo-name vf-h1">Explore</h1>}
     find={{ value: query, onChange: value => setQuery(value), label: 'Find', placeholder: mode === 'this' ? 'Find in this vault' : mode === 'all' ? 'Find across all vaults' : 'Find in the chosen vaults', inputRef: shell.findInput, onSubmit: () => void search(query, scope, filter) }}
     bindings={shell.bindings} onPalette={shell.onPalette} onCheat={shell.onCheat} onSettings={shell.onSettings}
-    status={<>{status}{busy ? <span role="status">Searching…</span> : <span>{searchMode === 'meaning' ? 'Semantic search · processed content' : 'Text search · file names only, this vault'}</span>}</>}>
+    status={<>{status}{busy ? <span role="status">Searching…</span> : <span>{searchMode === 'meaning' ? 'Semantic search · processed content' : searchMode === 'words' ? 'Exact words · records and transcripts' : 'Text search · file names only, this vault'}</span>}</>}>
     <div className="mx-stage">
       <div className="mx-find pt-find">
         <div className="pt-find-toolbar">
-        <select aria-label="Search method" value={searchMode} onChange={e=>{++turn.current;setBusy(false);setSearchMode(e.target.value as 'meaning'|'names');setAnswer(null);setAsked('');if(e.target.value==='names')setScope([current.vaultId]);}}><option value="meaning">Semantic · processed content</option><option value="names">Text · file names only</option></select>
+        <select aria-label="Search method" value={searchMode} onChange={e=>{++turn.current;setBusy(false);setSearchMode(e.target.value as 'meaning'|'words'|'names');setAnswer(null);setAsked('');if(e.target.value==='names')setScope([current.vaultId]);}}><option value="meaning">Semantic · processed content</option><option value="words">Exact words · records and transcripts</option><option value="names">Text · file names only</option></select>
         <div className="mx-chips" role="group" aria-label="Where to search" data-part="scope">
           <div className="fo-seg">
             <button type="button" aria-pressed={mode === 'this'} onClick={() => choose([current.vaultId])}>This vault</button>
@@ -163,25 +189,27 @@ export function FindScreen({ session, browse, shell, initial, onBack, onOpenHere
         </div>
         {error && <div className="mw-banner warning" role="alert"><span>{error}</span><button type="button" onClick={() => setError('')}>Dismiss</button></div>}
         {!asked && <ArchiveOrganisation vault={current.vaultId} view={current} browse={browse} onOpen={onOpenHere}/>}
-        {!asked && !busy && <p className="mx-sum" role="status">Choose semantic search over processed content, or text matching in file names. Text inside records and transcripts is not searched literally by this screen. Scope is the vaults and file kinds chosen above.</p>}
+        {!asked && !busy && <p className="mx-sum" role="status">Choose semantic search over processed content, exact words in records and transcripts, or text matching in file names. Scope is the vaults and file kinds chosen above.</p>}
         {answer && <div data-part="summary" role="status">
           <p className="mx-sum">{summary}{dropped > 0 && ` ${plural(dropped, 'result')} left out because the file changed or moved since it was searched.`}</p>
           {partial.map(({ line, left }) => <p className="mx-sum warn" key={line.vault_id} data-part="partial">{nameOf(line.vault_id)}: {count(left)} {left === 1 ? 'is' : 'are'} not searchable yet.</p>)}
           {notSearched.map(line => <p className="mx-sum warn" key={line.vault_id} data-part="notsearched">
             {nameOf(line.vault_id)} is not searched: {why(line)}{' '}
-            {line.vault_id === current.vaultId && <button type="button" className="vf-link" onClick={onMakeSearchable}>Make {nameOf(line.vault_id)} searchable…</button>}
+            {!exact && line.vault_id === current.vaultId && <button type="button" className="vf-link" onClick={onMakeSearchable}>Make {nameOf(line.vault_id)} searchable…</button>}
           </p>)}
-          {!answer.hits.length && searched.length > 0 && <p className="mx-sum">Nothing found in the {plural(total, 'item')} searched. That does not show it is not there.</p>}
+          {!answer.hits.length && !exact && searched.length > 0 && <p className="mx-sum">Nothing found in the {plural(total, 'item')} searched. That does not show it is not there.</p>}
+          {!answer.hits.length && exact && lookedWords.length > 0 && <p className="mx-sum">No exact match in {listed(lookedWords)}. That does not show the words are not there: other items may not have records or transcripts yet.</p>}
         </div>}
         <div className="mx-res" role="list" aria-label="Results" aria-busy={busy}>
           {answer?.hits.map(hit => {
             const item = hit.vault_id === current.vaultId ? locate(browse, current as never, hit.path) : null;
-            const where = placeWords(hit);
+            const source = hit.match?.source;
+            const where = placeWords(hit) || (source && !['place', 'passage'].includes(source) ? `in ${fieldWords(source, true)}` : '');
             return <div className="mx-hit" role="listitem" key={`${hit.vault_id}:${hit.id}`}>
               <KindIcon kind={hit.kind} />
               <button type="button" className="open" onClick={() => item ? onOpenHere(item, hit) : onOpenElsewhere(hit.vault_id, hit)}>
                 <b>{hit.name}{where && <span className="mx-mut"> {where}</span>}</b>
-                {hit.text && <span><Marked text={hit.text.length > 240 ? `${hit.text.slice(0, 240)}…` : hit.text} terms={terms} /></span>}
+                {hit.text && <span>{hit.match ? <Offsets text={hit.text} offsets={hit.match.offsets} /> : <Marked text={hit.text.length > 240 ? `${hit.text.slice(0, 240)}…` : hit.text} terms={terms} />}</span>}
                 {(several || hit.vault_id !== current.vaultId) && <span className="mx-tag" data-part="vaulttag">{nameOf(hit.vault_id)}</span>}
               </button>
               {item && <button type="button" className="vs-btn sm" aria-pressed={browse.state.selectedIds.includes(item.id)} onClick={() => select(item)}>

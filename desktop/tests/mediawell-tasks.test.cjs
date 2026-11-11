@@ -154,3 +154,109 @@ test('the preload exposes the Files record reads as task verbs', async () => {
   const preload = await require('node:fs/promises').readFile(require('node:path').join(__dirname, '../archive-preload.cjs'), 'utf8');
   assert.match(preload, /'itemRecord', 'recordStates'/);
 });
+
+// Ticket 06: the job holding the worker, named across vaults, and paused only through its own open vault.
+const BLOCKER = { operation: 'task', vaultId: 'b', runId: 'run-b', taskName: 'Read scanned text', state: 'processing', phase: 'task', completed: 18, queued: 120, updatedAt: '2026-11-10T10:42:00Z', path: '/made-up/private.pdf' };
+function blocked({ blocker = BLOCKER, places = {}, names = { a: 'My pics', b: 'Research archive' } } = {}) {
+  const calls = [];
+  const runtime = { async browseControl(operation, body) {
+    calls.push([operation, body]);
+    if (body.verb === 'searchReadiness' || body.verb === 'searchPlan') return Response.json({ blocked: 'busy', blocker, queueable: true });
+    if (body.verb === 'pause') return Response.json({ runId: body.args.runId, state: 'running', taskId: 'secret-task', reason: null });
+    return Response.json({ ok: true });
+  } };
+  const vaults = { workPlace: async id => (id in places ? places[id] : PLACE), opened: () => ['a', 'b'], stillHeld: () => true,
+    vaultName: async id => { if (!(id in names)) throw new Error('Unknown vault'); return names[id]; } };
+  return { calls, runtime, vaults };
+}
+
+test('readiness and plan name the blocking vault, and show another vault only its allowed fields', async () => {
+  const { createTaskAuthority } = await tasks();
+  const { runtime, vaults } = blocked();
+  const authority = createTaskAuthority({ runtime, vaults });
+  for (const verb of ['searchReadiness', 'searchPlan']) {
+    const { blocker } = await authority[verb]('a');
+    assert.deepEqual(blocker, { operation: 'task', vaultId: 'b', taskName: 'Read scanned text', state: 'processing', phase: 'task', completed: 18, queued: 120, updatedAt: '2026-11-10T10:42:00Z', vaultName: 'Research archive' });
+  }
+  const own = await authority.searchReadiness('b');
+  assert.equal(own.blocker.runId, 'run-b', 'its own vault sees the run, to show it');
+  assert.equal(own.blocker.vaultName, 'Research archive');
+  assert.equal('path' in own.blocker, false);
+});
+
+test('an unreadable blocking vault is called another vault; no blocker passes through untouched', async () => {
+  const { createTaskAuthority } = await tasks();
+  const gone = blocked({ names: { a: 'My pics' } });
+  assert.equal((await createTaskAuthority(gone).searchReadiness('a')).blocker.vaultName, 'another vault');
+  const idle = blocked({ blocker: null });
+  assert.equal((await createTaskAuthority(idle).searchReadiness('a')).blocker, null);
+  const download = blocked({ blocker: { operation: 'download', model: 'embedding', taskName: 'Recording search', vaultId: null, runId: null, state: 'idle', completed: 0, queued: 0, updatedAt: null } });
+  const shown = (await createTaskAuthority(download).searchReadiness('a')).blocker;
+  assert.equal(shown.taskName, 'Recording search');
+  assert.equal('vaultName' in shown, false);
+});
+
+test('pauseBlocking pauses the run main read, through the blocking vault, and answers only its state', async () => {
+  const { createTaskAuthority } = await tasks();
+  const { calls, runtime, vaults } = blocked();
+  const answer = await createTaskAuthority({ runtime, vaults }).pauseBlocking('a');
+  assert.deepEqual(answer, { paused: true, vaultName: 'Research archive', state: 'running' });
+  assert.deepEqual(calls.map(([, body]) => [body.vaultId, body.verb, body.args]), [['a', 'searchReadiness', {}], ['b', 'pause', { runId: 'run-b' }]]);
+});
+
+test('pauseBlocking refuses a closed vault, extra arguments, and work that is not a vault task', async () => {
+  const { createTaskAuthority, installTaskIpc } = await tasks();
+  const closed = blocked({ places: { b: null } });
+  await assert.rejects(createTaskAuthority(closed).pauseBlocking('a'), /^.*Open Research archive to pause its work\./);
+  assert.deepEqual(closed.calls.map(([, body]) => body.verb), ['searchReadiness'], 'nothing reaches the closed vault');
+  const unnamed = blocked({ places: { b: null }, names: { a: 'My pics' } });
+  await assert.rejects(createTaskAuthority(unnamed).pauseBlocking('a'), /Open another vault to pause its work/);
+  const extra = blocked();
+  const authority = createTaskAuthority(extra);
+  await assert.rejects(authority.pauseBlocking('a', 'run-chosen-by-window'), /Invalid task request/);
+  await assert.rejects(authority.pauseBlocking('a', { runId: 'run-b', vaultId: 'b' }), /Invalid task request/);
+  assert.deepEqual(extra.calls, []);
+  const handlers = new Map();
+  installTaskIpc({ ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) }, validateMain: () => {}, authority });
+  assert.throws(() => handlers.get('mediawell:task-pauseBlocking')('trusted', 'a', 'run-b'), /Invalid task request/);
+  assert.deepEqual(extra.calls, []);
+  for (const blocker of [{ ...BLOCKER, operation: 'import', runId: null, vaultId: null }, { ...BLOCKER, operation: 'download' }, { ...BLOCKER, runId: undefined }, null]) {
+    const other = blocked({ blocker });
+    await assert.rejects(createTaskAuthority(other).pauseBlocking('a'), blocker ? /not a task in a vault/ : /nothing was paused/);
+    assert.deepEqual(other.calls.map(([, body]) => body.verb), ['searchReadiness']);
+  }
+  const away = blocked({ places: { a: null } });
+  await assert.rejects(createTaskAuthority(away).pauseBlocking('a'), /not open/);
+  assert.deepEqual(away.calls, []);
+});
+
+// Review finding 1: the asking vault's grant is checked again after main's own name lookup, before anything returns
+// or is paused. The name lookup is held open while the asking vault is closed.
+function revokedDuringName() {
+  const fix = blocked();
+  let held = true, release;
+  const gate = new Promise(resolve => { release = resolve; });
+  fix.vaults.workPlace = async id => ({ ...PLACE, epoch: id === 'a' ? 7 : 9 });
+  fix.vaults.stillHeld = (id, epoch) => (id !== 'a' || held) && epoch === (id === 'a' ? 7 : 9);
+  fix.vaults.vaultName = async id => { await gate; return id === 'b' ? 'Research archive' : 'My pics'; };
+  return { ...fix, revoke() { held = false; release(); } };
+}
+for (const verb of ['searchReadiness', 'searchPlan']) {
+  test(`${verb} refuses when the asking vault closes during the vault-name lookup`, async () => {
+    const { createTaskAuthority } = await tasks();
+    const fix = revokedDuringName();
+    const pending = createTaskAuthority(fix)[verb]('a');
+    await new Promise(resolve => setTimeout(resolve, 5));
+    fix.revoke();
+    await assert.rejects(pending, /not open/);
+  });
+}
+test('pauseBlocking sends no pause when the asking vault closes during the vault-name lookup', async () => {
+  const { createTaskAuthority } = await tasks();
+  const fix = revokedDuringName();
+  const pending = createTaskAuthority(fix).pauseBlocking('a');
+  await new Promise(resolve => setTimeout(resolve, 5));
+  fix.revoke();
+  await assert.rejects(pending, /not open/);
+  assert.deepEqual(fix.calls.map(([, body]) => body.verb), ['searchReadiness'], 'nothing reached the blocking vault');
+});

@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -25,13 +26,13 @@ from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from rag_worker import desktop_inference, desktop_models, embedding_space, index_places, pdf_pages, task_embedding, task_input, task_ledger as ledger, task_models  # noqa: E402
+from rag_worker import desktop_inference, desktop_models, embedding_space, exact_text, index_places, pdf_pages, task_embedding, task_input, task_ledger as ledger, task_models  # noqa: E402
 from rag_worker.document_derived import Shelf  # noqa: E402
 from rag_worker.document_tools import Made  # noqa: E402
 from rag_worker.storage import database, index_root  # noqa: E402
 from rag_worker.task_input import frame_times, item_parts  # noqa: E402
 from rag_worker.task_models import THIS_MAC, ModelInfo, ModelResult  # noqa: E402
-from rag_worker.task_runner import find_places, run_items, vault_store  # noqa: E402
+from rag_worker.task_runner import find_places, find_words, run_items, vault_store  # noqa: E402
 from rag_worker.task_store import TaskError  # noqa: E402
 from rag_worker.vault_index import VaultNotOpen, indexes  # noqa: E402
 from test_task_runner import FAKE, ONE, ROOT, TWO, VAULT, Base, write  # noqa: E402
@@ -614,8 +615,8 @@ class PlanTests(SearchBase):
             self.verb('makeSearchable')
         self.model_state |= {'packages_ready': True}
         self.manager.is_busy = True
-        with self.assertRaisesRegex(TaskError, 'task'):
-            self.verb('makeSearchable')
+        # Ticket 06: a busy worker is the one gate that is waited behind, not refused.
+        self.assertEqual(self.verb('makeSearchable')['state'], 'queued')
         self.assertEqual(self.manager.started, [])
 
     def test_starting_again_carries_on_with_the_same_task_and_run(self):
@@ -898,6 +899,452 @@ class RouteTests(SearchBase):
     def test_there_is_no_route_to_places_that_does_not_go_through_main(self):
         from rag_worker.api import app
         self.assertNotIn('/api/find', {route.path for route in app.routes if hasattr(route, 'path')})
+
+
+class ExactWordsTests(SearchBase):
+    """Exact words in records and transcripts: a derived full-text table, found through main's grant like `find`."""
+
+    def words(self, query, place=None, **kwargs):
+        return find_words([place or self.place()], query, **kwargs)
+
+    def say(self, path, notes=None, tags=None, **fields):
+        """Accepted machine entries, notes and tags in an item's record, written as the app writes them."""
+        store, identity = self.identity(path)
+        record = store.load(path) or store.create(identity)
+        for field, text in fields.items():
+            record.add_machine_revision(field, text, model='m', instruction_version=f'v-{text}', input_digest=identity.fingerprint)
+        if notes is not None:
+            record.set_notes(notes)
+        if tags is not None:
+            record.set_tags(tags)
+        store.save(record)
+        return store
+
+    def refresh(self):
+        return indexes.replace_record_items(VAULT, self.store())
+
+    def timed(self, rel, cues):
+        """An audio item with a timed transcript in this index, as transcription leaves one."""
+        path = write(self.one, rel, b'ID3 not really audio')
+        fingerprint = hashlib.sha256(path.read_bytes()).hexdigest()
+        with indexes.using(VAULT), database() as db:
+            db.execute("INSERT INTO recordings(id,title,path,sha256,duration,has_video,source_name,has_audio,media_kind) VALUES('r1','t','/x',?,900,0,'t',1,'audio')", (fingerprint,))
+            root = index_root()
+        (root / 'transcripts').mkdir(exist_ok=True)
+        (root / 'transcripts' / 'r1.json').write_text(json.dumps({'source_sha256': fingerprint, 'engine': 'Imported', 'cues': cues}))
+        return f'{ONE}/{rel}'
+
+    @staticmethod
+    def marked(hit):
+        return [hit['text'][start:end] for start, end in hit['match']['offsets']]
+
+    def test_a_description_and_a_transcript_passage_are_found_each_with_its_anchor(self):
+        write(self.one, 'canal.png', picture())
+        self.say(f'{ONE}/canal.png', description='A footbridge crosses the canal at dusk.')
+        talk = self.timed('talk.mp3', [{'start': 750, 'end': 755, 'text': 'We walked over the Footbridge together.'}])
+        self.searchable()
+        found = self.words('footbridge')
+        by_source = {hit['match']['source']: hit for hit in found['hits']}
+        self.assertEqual(set(by_source), {'record:description', 'place'})
+        described, spoken = by_source['record:description'], by_source['place']
+        self.assertEqual((described['path'], described['kind'], described['place'], described['vault_id']), (f'{ONE}/canal.png', 'image', {}, VAULT))
+        self.assertEqual((spoken['path'], spoken['kind'], spoken['place']), (talk, 'audio', {'start': 750.0, 'end': 755.0}))
+        self.assertEqual(self.marked(described), ['footbridge'])
+        self.assertEqual(self.marked(spoken), ['Footbridge'])
+        self.assertTrue(all(not key.startswith('_') for hit in found['hits'] for key in hit))
+        self.assertEqual(self.embedder.seen.count('footbridge'), 0, 'exact words embed nothing')
+
+    def test_a_record_transcript_already_in_passages_comes_back_once_with_its_passage(self):
+        write(self.one, 'talk.mp3', b'ID3 not really audio')
+        self.say(f'{ONE}/talk.mp3', transcript='spoken words about herring in the record')
+        self.searchable()
+        hits = self.words('herring')['hits']
+        self.assertEqual([(hit['match']['source'], hit['place']) for hit in hits], [('place', {'passage': 1})])
+
+    def test_a_long_text_comes_back_as_a_window_around_the_words(self):
+        write(self.one, 'a.txt', 'words')
+        self.say(f'{ONE}/a.txt', notes=('filler ' * 150) + 'the harbour lantern ' + ('more ' * 150))
+        self.refresh()
+        hit = self.words('lantern')['hits'][0]
+        self.assertLessEqual(len(hit['text']), exact_text.WINDOW)
+        self.assertEqual(self.marked(hit), ['lantern'])
+
+    def test_query_characters_neither_error_nor_widen_the_search(self):
+        write(self.one, 'a.txt', 'the harbour lantern burned')
+        write(self.one, 'b.txt', 'lanterns everywhere near the herring')
+        write(self.one, 'c.txt', 'quote " star * colon : NEAR ( brackets )')
+        self.searchable()
+        self.assertEqual({hit['path'] for hit in self.words('lantern')['hits']}, {f'{ONE}/a.txt'})
+        plain = lambda query: {hit['path'] for hit in self.words(' '.join(re.findall(r'[^\W_]+', query)))['hits']} if re.search(r'[^\W_]', query) else set()
+        for query in ('"lantern', 'lantern"', 'lantern*', '"lantern*"', 'lantern OR herring', 'NEAR(lantern herring)', 'NEAR(lantern, 5)', 'text:lantern',
+                      '{text}: lantern', '(lantern)', 'lantern AND (herring', '^lantern', '-herring', 'lantern NOT harbour', 'l"a"ntern', '"', '*', ':', '(', ')', 'NEAR'):
+            with self.subTest(query=query):
+                self.assertLessEqual({hit['path'] for hit in self.words(query)['hits']}, plain(query), 'nothing typed reaches more than its plain words')
+        self.assertEqual({hit['path'] for hit in self.words('lantern*')['hits']}, {f'{ONE}/a.txt'}, 'a star is not a prefix')
+        self.assertEqual(self.words('lantern OR herring')['hits'], [], 'OR is a word to find, not a way to widen')
+        nothing = self.words('" * : ( )')
+        self.assertEqual((nothing['hits'], nothing['terms'], nothing['vaults'][0]['message']), ([], [], exact_text.NO_WORDS))
+        self.assertEqual(exact_text.expression(['a"b', 'NEAR(']), '"a""b" "NEAR("')
+
+    def test_changed_records_refresh_the_table_and_the_record_wins_meanwhile(self):
+        write(self.one, 'a.txt', 'words')
+        self.say(f'{ONE}/a.txt', notes='first note about herring')
+        self.refresh()
+        self.assertEqual([hit['match']['source'] for hit in self.words('herring')['hits']], ['note'])
+        self.say(f'{ONE}/a.txt', notes='now about mackerel')
+        with mock.patch.object(indexes, 'sync_records', lambda *args: 0):     # the index not told, by any way
+            before = self.words('herring')
+        self.assertEqual(before['hits'], [], 'the record says otherwise now, so the old words do not come back')
+        self.assertEqual(before['vaults'][0]['dropped'], 1)
+        self.assertEqual(self.words('herring')['hits'], [])
+        self.assertEqual([hit['path'] for hit in self.words('mackerel')['hits']], [f'{ONE}/a.txt'], 'a changed record is read again before a search')
+        self.refresh()
+        self.assertEqual([hit['path'] for hit in self.words('mackerel')['hits']], [f'{ONE}/a.txt'])
+
+    def test_an_accepted_proposal_is_found_at_once_and_a_rejected_one_is_not(self):
+        from test_task_runner import spec
+        task = self.verb('create', spec=spec())
+        for name, words in (('kept.txt', 'a footbridge over the canal'), ('refused.txt', 'a gondola under the bridge')):
+            write(self.one, name, 'words')
+            store, identity = self.identity(f'{ONE}/{name}')
+            record = store.create(identity)
+            record.propose('description', words, model='m', instruction_version='v1', input_digest=identity.fingerprint, task=task['id'])
+            store.save(record)
+        self.refresh()
+        self.assertEqual(self.words('footbridge')['hits'], [], 'a proposal is not accepted content')
+
+        def decide(name, action):
+            record = self.store().load(f'{ONE}/{name}')
+            self.verb('decideProposal', taskId=task['id'], path=f'{ONE}/{name}', proposalId=record.pending_proposals()[0]['id'], revision=record._base, action=action)
+        decide('kept.txt', 'accept')
+        decide('refused.txt', 'reject')
+        hits = self.words('footbridge')['hits']
+        self.assertEqual([(hit['path'], hit['match']['source']) for hit in hits], [(f'{ONE}/kept.txt', 'record:description')])
+        self.assertEqual(self.words('gondola')['hits'], [])
+        rows = {row['path']: row for row in indexes.record_items(VAULT)}
+        self.assertEqual((rows[f'{ONE}/kept.txt']['pending_proposals'], json.loads(rows[f'{ONE}/kept.txt']['machine'])), (0, {'description': 'a footbridge over the canal'}))
+        with indexes.using(VAULT), database() as db:
+            self.assertTrue(exact_text.is_current(db), 'one item was rewritten, and the table did not need a whole rebuild')
+
+    def test_a_decision_the_index_missed_is_found_by_the_next_search_without_a_run(self):
+        from test_task_runner import spec
+        import sqlite3
+        task = self.verb('create', spec=spec())
+        write(self.one, 'kept.txt', 'words')
+        store, identity = self.identity(f'{ONE}/kept.txt')
+        record = store.create(identity)
+        record.propose('description', 'a footbridge over the canal', model='m', instruction_version='v1', input_digest=identity.fingerprint, task=task['id'])
+        store.save(record)
+        record = self.store().load(f'{ONE}/kept.txt')
+        with mock.patch.object(exact_text, 'available', side_effect=sqlite3.OperationalError('database is locked')):
+            self.verb('decideProposal', taskId=task['id'], path=f'{ONE}/kept.txt', proposalId=record.pending_proposals()[0]['id'], revision=record._base, action='accept')
+        self.assertEqual(self.store().load(f'{ONE}/kept.txt').machine_entry('description')['active']['text'], 'a footbridge over the canal')
+        self.assertEqual([hit['match']['source'] for hit in self.words('footbridge')['hits']], ['record:description'])
+        self.assertEqual(self.words('footbridge')['vaults'][0]['words']['records'], 1)
+
+    def test_a_full_refresh_never_publishes_a_record_older_than_a_finished_decision(self):
+        from test_task_runner import spec
+        task = self.verb('create', spec=spec())
+        write(self.one, 'kept.txt', 'words')
+        store, identity = self.identity(f'{ONE}/kept.txt')
+        record = store.create(identity)
+        record.propose('description', 'a footbridge over the canal', model='m', instruction_version='v1', input_digest=identity.fingerprint, task=task['id'])
+        store.save(record)
+        real = store.rebuild_all
+
+        def decided_meanwhile():
+            read = real()
+            record = self.store().load(f'{ONE}/kept.txt')
+            self.verb('decideProposal', taskId=task['id'], path=f'{ONE}/kept.txt', proposalId=record.pending_proposals()[0]['id'], revision=record._base, action='accept')
+            return read
+        with mock.patch.object(store, 'rebuild_all', decided_meanwhile):
+            indexes.replace_record_items(VAULT, store)
+        row = indexes.record_items(VAULT)[0]
+        self.assertEqual((json.loads(row['machine']), row['pending_proposals']), ({'description': 'a footbridge over the canal'}, 0))
+        with indexes.using(VAULT), database() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM exact_text WHERE exact_text MATCH ?', ('"footbridge"',)).fetchone()[0], 1)
+
+    def test_a_replaced_transcript_stops_answering_through_its_old_places(self):
+        write(self.one, 'talk.mp3', b'ID3 not really audio, and not the timed one')
+        self.say(f'{ONE}/talk.mp3', transcript='old herring transcript')
+        talk = self.timed('timed.mp3', [{'start': 1, 'end': 4, 'text': 'timed words about pike'}])
+        self.searchable()
+        self.assertEqual({(hit['path'], hit['match']['source']) for hit in self.words('herring')['hits'] + self.words('pike')['hits']}, {(f'{ONE}/talk.mp3', 'place'), (talk, 'place')})
+        self.say(f'{ONE}/talk.mp3', transcript='new mackerel transcript')
+        self.refresh()
+        with indexes.using(VAULT):
+            transcripts = index_root() / 'transcripts'
+        (transcripts / 'r1.json').write_text(json.dumps({'source_sha256': hashlib.sha256((self.one / 'timed.mp3').read_bytes()).hexdigest(), 'engine': 'Imported',
+                                                         'cues': [{'start': 1, 'end': 4, 'text': 'timed words about perch'}]}))
+        self.assertEqual(self.words('herring')['hits'], [], 'a superseded transcript is not found through its old places')
+        self.assertEqual(self.words('pike')['hits'], [])
+        self.assertEqual([(hit['path'], hit['match']['source']) for hit in self.words('mackerel')['hits']], [(f'{ONE}/talk.mp3', 'record:transcript')])
+
+    def test_a_retimed_transcript_stops_answering_through_its_old_place(self):
+        talk = self.timed('timed.mp3', [{'start': 1, 'end': 4, 'text': 'timed words about herring'}])
+        write(self.one, 'talk.mp3', b'ID3 not really audio, and not the timed one')
+        self.say(f'{ONE}/talk.mp3', transcript='herring in the first passage')
+        self.searchable()
+        self.assertEqual(sorted((hit['path'], tuple(sorted(hit['place'].items()))) for hit in self.words('herring')['hits']),
+                         [(f'{ONE}/talk.mp3', (('passage', 1),)), (talk, (('end', 4.0), ('start', 1.0)))])
+        with indexes.using(VAULT):
+            transcripts = index_root() / 'transcripts'
+        (transcripts / 'r1.json').write_text(json.dumps({'source_sha256': hashlib.sha256((self.one / 'timed.mp3').read_bytes()).hexdigest(), 'engine': 'Imported',
+                                                         'cues': [{'start': 10, 'end': 14, 'text': 'timed words about herring'}]}))
+        self.say(f'{ONE}/talk.mp3', transcript='a new first passage\n\n' + 'x' * task_embedding.PASSAGE_CHARS + '\n\nherring in the first passage')
+        hits = self.words('herring')['hits']
+        self.assertEqual([(hit['path'], hit['match']['source']) for hit in hits], [(f'{ONE}/talk.mp3', 'record:transcript')],
+                         'the same words at another time or passage are not where the old place points')
+
+    def test_an_original_replaced_with_the_same_size_and_date_is_hashed_again(self):
+        write(self.one, 'a.txt', 'four')
+        write(self.one, 'b.txt', 'nine')
+        task, _view = self.searchable()     # b.txt's bytes are vouched for by its embedding too
+        self.say(f'{ONE}/a.txt', notes='a lantern note')
+        self.say(f'{ONE}/b.txt', notes='another lantern note')
+        self.refresh()
+        self.assertEqual(len(self.words('lantern')['hits']), 2)
+        for name, other in (('a.txt', b'five'), ('b.txt', b'nein')):
+            path = self.one / name
+            kept = path.stat()
+            spare = self.one / f'.{name}.new'
+            spare.write_bytes(other)
+            os.utime(spare, ns=(kept.st_atime_ns, kept.st_mtime_ns))
+            os.replace(spare, path)     # atomically, as an editor saves: same size, same modified time
+            self.assertEqual((path.stat().st_size, path.stat().st_mtime_ns), (kept.st_size, kept.st_mtime_ns))
+        found = self.words('lantern')
+        self.assertEqual((found['hits'], found['vaults'][0]['dropped']), ([], 2))
+
+    def test_a_record_that_could_not_be_read_keeps_its_words_and_is_read_again(self):
+        from rag_worker.vault_record import RecordStore
+        write(self.one, 'a.txt', 'words')
+        self.say(f'{ONE}/a.txt', description='a lantern on the quay')
+        self.refresh()
+        real = RecordStore.load
+        failing = lambda store, rel: (_ for _ in ()).throw(OSError(5, 'Input/output error')) if rel == f'{ONE}/a.txt' else real(store, rel)
+        self.say(f'{ONE}/a.txt', notes='and a note about herring')
+        with mock.patch.object(RecordStore, 'load', failing):
+            busy = self.words('lantern')
+        self.assertEqual(json.loads(indexes.record_items(VAULT)[0]['machine']), {'description': 'a lantern on the quay'}, 'a failed read is not an empty record')
+        self.assertTrue(busy['vaults'][0].get('stale'))
+        self.assertEqual([hit['match']['source'] for hit in self.words('herring')['hits']], ['note'], 'the next search reads it again')
+        self.assertEqual(len(self.words('lantern')['hits']), 1)
+        self.say(f'{ONE}/a.txt', notes='now about mackerel')
+        reads = __import__('rag_worker.vault_record', fromlist=['_read_at'])
+        real_read = reads._read_at
+        with mock.patch.object(reads, '_read_at', lambda fd, name: (_ for _ in ()).throw(OSError(5, 'Input/output error')) if name == 'a.txt.md' else real_read(fd, name)):
+            self.refresh()      # the whole rewrite, with this one record unreadable
+        self.assertEqual((indexes.record_items(VAULT)[0]['notes'], json.loads(indexes.record_items(VAULT)[0]['machine'])),
+                         ('and a note about herring', {'description': 'a lantern on the quay'}), 'its rows as they were, not none')
+        self.assertEqual([hit['match']['source'] for hit in self.words('mackerel')['hits']], ['note'], 'and the whole rewrite leaves it for the next search too')
+
+    def test_a_bulk_sync_waits_no_longer_than_a_search_may_and_tries_again(self):
+        import sqlite3
+        from rag_worker.storage import CATALOGUE
+        from rag_worker import vault_index
+        write(self.one, 'a.txt', 'words')
+        self.say(f'{ONE}/a.txt', description='a lantern on the quay')
+        with indexes.using(VAULT):
+            catalogue = index_root() / CATALOGUE
+        holder = sqlite3.connect(catalogue, timeout=1, isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute('BEGIN IMMEDIATE')       # another writer, for longer than a search waits
+        with mock.patch.object(vault_index, 'REFRESH_WAIT_MS', 300):
+            started = time.monotonic()
+            busy = self.words('lantern')
+            waited = time.monotonic() - started
+        holder.execute('ROLLBACK')
+        self.assertLess(waited, 3, 'a search does not wait out the index\'s own 30-second timeout')
+        self.assertEqual((busy['hits'], busy['vaults'][0].get('stale')), ([], True))
+        self.assertEqual(len(self.words('lantern')['hits']), 1, 'the next search does the rewrite it could not do then')
+
+    def test_the_first_search_rewrites_an_index_once_and_then_only_what_changed(self):
+        write(self.one, 'a.txt', 'words')
+        write(self.one, 'b.txt', 'words')
+        self.say(f'{ONE}/a.txt', description='a lantern on the quay')
+        self.say(f'{ONE}/b.txt', description='a lantern in the hold')
+        whole, one = [], []
+        real_whole, real_one = indexes.replace_record_items, indexes.refresh_records
+        with mock.patch.object(indexes, 'replace_record_items', lambda *args, **kwargs: whole.append(1) or real_whole(*args, **kwargs)), \
+                mock.patch.object(indexes, 'refresh_records', lambda vault, store, records: one.append(list(records)) or real_one(vault, store, records)):
+            for _ in range(3):
+                self.assertEqual(len(self.words('lantern')['hits']), 2)
+            self.say(f'{ONE}/b.txt', notes='herring')
+            self.assertEqual(len(self.words('herring')['hits']), 1)
+        self.assertEqual(whole, [1], 'an index without record_seen is rewritten once')
+        self.assertEqual(one, [[f'{ONE}/b.txt.md']], 'afterwards only the changed record is read')
+
+    def test_a_replaced_original_does_not_bring_back_its_record(self):
+        write(self.one, 'a.png', picture())
+        write(self.one, 'b.txt', 'four')
+        self.say(f'{ONE}/a.png', description='secret lantern')
+        self.say(f'{ONE}/b.txt', notes='a lantern note')
+        self.refresh()
+        hashed = []
+        from rag_worker.vault_record import RecordStore
+        real = RecordStore.identify
+        with mock.patch.object(RecordStore, 'identify', lambda store, rel: hashed.append(rel) or real(store, rel)):
+            self.assertEqual(len(self.words('lantern')['hits']), 2)
+            self.assertEqual(len(self.words('lantern')['hits']), 2)
+        self.assertEqual(sorted(hashed), [f'{ONE}/a.png', f'{ONE}/b.txt'], 'each original is hashed once, then vouched for by its size and date')
+        write(self.one, 'a.png', picture('olive', size=(400, 300)))
+        write(self.one, 'b.txt', 'five')       # the same size, other bytes
+        found = self.words('lantern')
+        self.assertEqual(found['hits'], [], 'a record describes the bytes it was made from')
+        self.assertEqual(found['vaults'][0]['dropped'], 2)
+
+    def test_control_characters_and_lone_surrogates_are_separators(self):
+        write(self.one, 'a.txt', 'words')
+        self.say(f'{ONE}/a.txt', notes='the harbour lantern')
+        self.refresh()
+        for query in ('lantern\x00', '\x00lantern', 'lan\x00tern', 'lantern\ud800', '\udfff', '\x00', 'lantern\x1b[0m', 'harbour\x7flantern'):
+            with self.subTest(query=repr(query)):
+                self.assertLessEqual(len(self.words(query)['hits']), 1)
+        self.assertEqual(len(self.words('lantern\x00')['hits']), 1)
+
+    def test_too_many_words_are_refused_and_never_dropped(self):
+        write(self.one, 'a.txt', 'words')
+        self.say(f'{ONE}/a.txt', notes=' '.join(f'word{n}' for n in range(exact_text.MAX_TERMS)))
+        self.refresh()
+        self.assertEqual(len(self.words(' '.join(f'word{n}' for n in range(exact_text.MAX_TERMS)))['hits']), 1)
+        found = self.words(' '.join(f'word{n}' for n in range(exact_text.MAX_TERMS + 1)))
+        self.assertEqual((found['hits'], found['vaults'][0]['searched'], found['vaults'][0]['message']), ([], False, exact_text.TOO_MANY))
+
+    def test_offsets_count_utf16_code_units_as_the_window_does(self):
+        write(self.one, 'a.txt', 'words')
+        self.say(f'{ONE}/a.txt', notes='😀 lantern 𝄞 and the lantern again')
+        self.refresh()
+        hit = self.words('lantern')['hits'][0]
+        units = hit['text'].encode('utf-16-le')
+        self.assertEqual([units[start * 2:end * 2].decode('utf-16-le') for start, end in hit['match']['offsets']], ['lantern', 'lantern'])
+        self.assertEqual(hit['match']['offsets'][0], [3, 10])
+
+    def test_a_changed_index_refreshes_the_table_when_it_is_next_searched(self):
+        write(self.one, 'a.txt', 'the harbour lantern')
+        self.searchable()
+        self.assertEqual(len(self.words('lantern')['hits']), 1)
+        self.rebuild()      # every place goes, by another way than a run
+        self.assertEqual(self.words('lantern')['hits'], [])
+        with indexes.using(VAULT), database() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM exact_text WHERE source='place'").fetchone()[0], 0)
+        vector = fake_vector('old passage').tobytes()
+        source = write(self.one, 'old.mp3', b'old audio')
+        with indexes.using(VAULT), database() as db:
+            db.execute("INSERT INTO recordings(id,title,path,sha256,duration,has_video,source_name,has_audio,media_kind,status,index_version,size_bytes) VALUES('r9','Talk',?,'abc',10,0,'t',1,'audio','indexed',3,9)", (str(source),))
+            db.execute('INSERT INTO passages VALUES(?,?,?,?,?,?,?,?)', ('p9', 'r9', 1.0, 2.0, 'a migrated lantern passage', None, vector, None))
+        hit = self.words('lantern')['hits'][0]
+        self.assertEqual((hit['id'], hit['path'], hit['place'], hit['match']['source']), ('p9', None, {'start': 1.0, 'end': 2.0}, 'passage'))
+        self.assertIn(f'?vault={VAULT}', hit['media_url'])
+
+    def test_an_unreachable_hit_is_dropped(self):
+        kept = write(self.one, 'kept.txt', 'lantern kept here')
+        write(self.one, 'gone.txt', 'lantern about to go')
+        write(self.two, 'other.txt', 'lantern in the other folder')
+        photo = write(self.one, 'photo.png', picture())
+        self.searchable()
+        self.say(f'{ONE}/photo.png', description='a lantern on a quay')
+        self.refresh()
+        self.assertEqual(len(self.words('lantern')['hits']), 4)
+        (self.one / 'gone.txt').unlink()
+        photo.unlink()
+        found = self.words('lantern')
+        self.assertEqual({hit['path'] for hit in found['hits']}, {f'{ONE}/kept.txt', f'{TWO}/other.txt'})
+        self.assertEqual(found['vaults'][0]['dropped'], 2)
+        narrowed = replace(self.place(), folders=self.place().folders[:1])
+        found = self.words('lantern', place=narrowed)
+        self.assertEqual({hit['path'] for hit in found['hits']}, {f'{ONE}/kept.txt'})
+        self.assertNotIn('other', json.dumps(found))
+        write(self.one, 'kept.txt', 'lantern kept, then edited')
+        self.assertEqual({hit['path'] for hit in self.words('lantern', place=narrowed)['hits']}, set(), 'a changed file is not what was read')
+        self.assertTrue(kept.exists())
+
+    def test_a_query_that_spans_a_close_or_a_fence_returns_nothing(self):
+        from rag_worker import task_runner
+        write(self.one, 'a.txt', 'lantern words')
+        self.searchable()
+        real = exact_text.search
+
+        def closing(*args):
+            indexes.close(VAULT)
+            indexes.open(VAULT)
+            return real(*args)
+        with mock.patch.object(exact_text, 'search', closing):
+            self.assertEqual(self.words('lantern')['hits'], [])
+        self.addCleanup(task_runner._fences.pop, VAULT, None)
+
+        def fenced(*args):
+            task_runner._fences[VAULT] = 5
+            return real(*args)
+        with mock.patch.object(exact_text, 'search', fenced):
+            found = self.words('lantern')
+        self.assertEqual((found['hits'], found['vaults'][0]['searched']), ([], False))
+
+    def test_diacritics_and_case_are_folded_and_offsets_point_at_the_original(self):
+        write(self.one, 'a.txt', 'words')
+        write(self.one, 'b.txt', 'words')
+        self.say(f'{ONE}/a.txt', notes='Příliš žluťoučký kůň úpěl ďábelské ódy.')
+        self.say(f'{ONE}/b.txt', description='Un café crème, s’il vous plaît.')
+        self.refresh()
+        for query, word in (('zlutoucky kun', ['žluťoučký', 'kůň']), ('ŽLUŤOUČKÝ', ['žluťoučký']), ('cafe', ['café']), ('CAFÉ creme', ['café', 'crème'])):
+            with self.subTest(query=query):
+                hits = self.words(query)['hits']
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(self.marked(hits[0]), word)
+
+    def test_coverage_counts_what_was_looked_in(self):
+        write(self.one, 'a.png', picture())
+        write(self.one, 'b.png', picture('olive'))
+        write(self.one, 'c.txt', 'first passage of words')
+        write(self.two, 'd.txt', 'words in the other folder')
+        self.searchable()
+        self.say(f'{ONE}/a.png', description='a quay', notes='seen at night', tags=['harbour'])
+        self.say(f'{ONE}/b.png', description='an olive tree')
+        self.say(f'{ONE}/c.txt', tags=['letters'])
+        self.refresh()
+        words = self.words('anything')['vaults'][0]['words']
+        self.assertEqual(words, {'records': 3, 'fields': {'note': 1, 'record:description': 2, 'tag': 2}, 'places': 2, 'passages': 0})
+        self.assertEqual(self.words('anything', kinds=['image'])['vaults'][0]['words'], {'records': 2, 'fields': {'note': 1, 'record:description': 2, 'tag': 1}, 'places': 0, 'passages': 0})
+        narrowed = replace(self.place(), folders=self.place().folders[:1])
+        self.assertEqual(self.words('anything', place=narrowed)['vaults'][0]['words']['places'], 1)
+
+    def test_without_full_text_search_the_vault_says_so_and_records_still_refresh(self):
+        write(self.one, 'a.txt', 'words')
+        self.say(f'{ONE}/a.txt', notes='herring')
+        missing = exact_text.TABLE.replace('fts5', 'fts_absent')
+        with mock.patch.object(exact_text, 'TABLE', missing):
+            self.assertEqual(self.refresh(), {'items': 1, 'problems': 0})
+            found = self.words('herring')
+        self.assertEqual(found['hits'], [])
+        self.assertEqual((found['vaults'][0]['searched'], found['vaults'][0]['message']), (False, exact_text.UNAVAILABLE))
+
+    def test_words_through_the_route_take_no_inference_slot(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from rag_worker import api, browse_api
+        write(self.one, 'a.txt', 'lantern words')
+        self.searchable()
+        app = FastAPI()
+        app.include_router(browse_api.control)
+        place = self.place()
+        vault = {'vaultId': place.vault_id, 'epoch': place.epoch, 'record': place.record, 'folders': list(place.folders)}
+        busy = mock.Mock(acquire=mock.Mock(return_value=False))
+        with mock.patch.object(browse_api, 'CONTROL', 'made-up-control'), mock.patch.object(api, '_inference_slots', busy):
+            client = TestClient(app)
+            post = lambda **body: client.post('/api/browse-control/find', content=json.dumps({'vaults': [vault]} | body),     # escaped, so a lone surrogate travels as JSON does
+                                              headers={browse_api.CONTROL_HEADER: 'made-up-control', 'content-type': 'application/json'})
+            words = post(query='lantern*', method='words')
+            self.assertEqual(words.status_code, 200, words.text)
+            self.assertEqual([hit['path'] for hit in words.json()['hits']], [f'{ONE}/a.txt'])
+            for hostile in ('lantern\u0000', '\u0000lantern\u001b'):
+                answer = post(query=hostile, method='words')
+                self.assertEqual((answer.status_code, len(answer.json()['hits'])), (200, 1), answer.text)
+            self.assertEqual(post(query='\u0000', method='words').json()['hits'], [])
+            refused = post(query='lantern\ud800', method='words')      # not valid JSON text: refused at the boundary, plainly
+            self.assertEqual((refused.status_code, refused.json()['detail']), (422, 'Invalid request. Check the selected values and retry.'))
+            self.assertEqual(post(query='lantern').status_code, 429, 'meaning still needs the model')
+            self.assertEqual(post(picture='eA==', method='words').status_code, 422)
+            self.assertEqual(post(query='lantern', method='names').status_code, 422)
+        busy.acquire.assert_called_once()
 
 
 WORKER_PLANT = '''

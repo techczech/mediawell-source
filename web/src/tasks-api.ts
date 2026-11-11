@@ -1,8 +1,8 @@
 // What the window knows of model work in a vault: the verbs of `archiveDesktop.tasks` and `archiveDesktop.modelShelf`
 // (desktop/mediawell-tasks.mjs, desktop/mediawell-model-keys.mjs), the starter tasks, and the plain words for the
 // numbers they return. Every call names a vault by id; nothing here holds a path, a key or a nonce.
-// `workView` is the one place that turns the engine's counts into what the Models screen says, so the screen draws
-// and does not decide.
+// `workView` is the one place that turns the engine's counts into what the Process and triage place says (its
+// worklist rows, the attention pane and the next useful step), so the screen draws and does not decide.
 
 export type Kind = 'text' | 'document' | 'image' | 'pdf' | 'audio' | 'video';
 export type TaskScope = { type: 'vault' } | { type: 'kind'; kinds: Kind[] } | { type: string; [key: string]: unknown };
@@ -22,9 +22,19 @@ export type TaskRow = Omit<TaskSpec, 'output' | 'model'> & {
 export type KindCover = { items: number; recorded: number; fields: Record<string, number>; waiting: number; /** Proposals awaiting review, by the task that made them. */ waitingBy?: Record<string, number> };
 export type Coverage = { kinds: Partial<Record<Kind, KindCover>>; unreadable_records: number };
 export type EmbedCover = { kinds: Partial<Record<Kind, { items: number; embedded: number; changed: number; waiting: number; places: number; words: number }>>; total: { items: number; embedded: number; changed: number; waiting: number; places: number; words: number }; removed: number; compatible: boolean };
+/** The job holding the worker, as main lets the window see it: `runId` only for this vault's own job; `vaultName`
+ * from main's store ("another vault" when it cannot be read); `updatedAt` is when its worker last wrote, or null. */
+export type Blocker = {
+  operation: string; model?: string | null; runId?: string | null; vaultId?: string | null; vaultName?: string;
+  taskName?: string | null; updatedAt?: string | null; state: string; phase: string; completed: number; queued: number;
+};
 export type SearchReadiness = {
   blocked: string | null;
-  blocker?: { operation: string; model?: string | null; runId?: string | null; vaultId?: string | null; state: string; phase: string; completed: number; queued: number } | null;
+  blocker?: Blocker | null;
+  /** The only thing in the way is the job holding the worker, so Make searchable can be queued behind it. */
+  queueable?: boolean;
+  /** The latest run of the whole-vault task Make searchable uses, as the engine identifies it; null before its first run. */
+  searchRun?: { taskId: string; runId: string; state: string } | null;
   model: { name: string; status: string; sizeBytes: number; downloadBytes: number };
 };
 export type SearchPlan = SearchReadiness & {
@@ -51,6 +61,8 @@ export type TaskBridge = {
   create(vault: string, spec: TaskSpec): Promise<TaskRow>;
   run(vault: string, task: string): Promise<RunAnswer>;
   status(vault: string, run: string): Promise<RunView>;
+  /** One page of a run's failed items, each with the reason the engine wrote for the person. */
+  failures(vault: string, run: string, offset?: number): Promise<{ failures: FailedItem[] }>;
   pause(vault: string, run: string): Promise<RunView>;
   stop(vault: string, run: string): Promise<RunView>;
   coverage(vault: string): Promise<Coverage>;
@@ -58,6 +70,8 @@ export type TaskBridge = {
   searchReadiness(vault: string): Promise<SearchReadiness>;
   searchCoverage(vault: string): Promise<EmbedCover>;
   makeSearchable(vault: string): Promise<RunAnswer>;
+  /** Pause the job holding the worker. Main reads which job that is; the window names only its own vault. */
+  pauseBlocking?(vault: string): Promise<{ paused: true; vaultName: string; state: string | null }>;
   models(vault: string, kind?: string): Promise<Offers>;
   find(vaults: string[], request: FindRequest): Promise<FindAnswer>;
   itemRecord?(vault: string, path: string): Promise<ItemRecord>;
@@ -68,22 +82,29 @@ export type ShelfBridge = {
   addKey(service: string, key: string): Promise<{ ok: true } | { ok: false; error: string }>;
   removeKey(service: string): Promise<{ ok: boolean; error?: string }>;
 };
-export type FindRequest = { query?: string; picture?: string; kinds?: Kind[]; limit?: number };
+/** meaning: by meaning, with the search model. words: exact words in records and transcripts, with no model. */
+export type FindMethod = 'meaning' | 'words';
+export type FindRequest = { query?: string; picture?: string; kinds?: Kind[]; limit?: number; method?: FindMethod };
 export type FindHit = {
   id: string; vault_id: string; path: string | null; name: string; kind: Kind; text: string | null;
-  place: { start?: number; end?: number; page?: number; slide?: number; [key: string]: unknown }; score: number; similarity: number;
+  place: { start?: number; end?: number; page?: number; slide?: number; [key: string]: unknown }; score: number; similarity?: number;
+  /** Exact words only: where the words were (`record:<field>`, `note`, `tag`, `place`, `passage`) and their [start, end] in `text`. */
+  match?: { source: string; offsets: [number, number][] };
 };
+/** What exact words looked in, in one vault: records with words, how many records hold each source, and passages. */
+export type WordCover = { records: number; fields: Record<string, number>; places: number; passages: number };
 export type FindVault = {
   vault_id: string; searched: boolean; rebuild?: boolean; message?: string; dropped?: number;
   kinds?: Partial<Record<Kind, { items: number; places: number }>>;
+  words?: WordCover; unavailable?: boolean; stale?: boolean;
 };
-export type FindAnswer = { hits: FindHit[]; vaults: FindVault[] };
+export type FindAnswer = { hits: FindHit[]; vaults: FindVault[]; method?: FindMethod; terms?: string[] };
 
 export const taskBridge = () => (typeof window === 'undefined' ? undefined : window.archiveDesktop?.tasks);
 export const shelfBridge = () => (typeof window === 'undefined' ? undefined : window.archiveDesktop?.modelShelf);
 
 // ---- words ----
-const count = (value: number) => value.toLocaleString('en-GB');
+export const count = (value: number) => value.toLocaleString('en-GB');
 export const gigabytes = (bytes: number) => `${(bytes / 1e9).toFixed(1)} GB`;
 export const noun = (value: number, one: string, many = `${one}s`) => `${count(value)} ${value === 1 ? one : many}`;
 export const ACTIVE = ['starting', 'running', 'preparing', 'asking'];
@@ -105,7 +126,7 @@ export const CANDIDATES = [
   { name: 'Face finder', sub: 'InsightFace buffalo_l. Licence not yet checked.', kinds: { audio: 'no', video: 'no', image: 'yes', pdf: 'no', text: 'no' } as OwnModel['kinds'] },
 ];
 export type DesktopModelRow = { id: string; name: string; size_bytes: number; status: string; packages_ready?: boolean; package_detail?: string; error?: string; downloaded_bytes?: number; licence?: string };
-const MW_NAMES: Record<string, string> = { generation: 'Qwen2.5-VL 3B', transcription: 'Parakeet TDT 0.6B v3', embedding: 'EmbeddingGemma 2' };
+export const MW_NAMES: Record<string, string> = { generation: 'Qwen2.5-VL 3B', transcription: 'Parakeet TDT 0.6B v3', embedding: 'EmbeddingGemma 2' };
 
 // ---- starter tasks ----
 export type Starter = {
@@ -136,9 +157,28 @@ export type Card = {
 export type TaskLine = {
   task: TaskRow; works: string; modelName: string; leaves: string | null; runs: string; last: string;
   state: 'idle' | 'running' | 'paused' | 'waiting' | 'review'; waitingFor: string | null; progress: { done: number; of: number } | null; waitingCount: number;
+  /** The last run's numbers and what the record holds, null before any run and with nothing waiting. */
+  counts: Counts | null;
 };
+/** completed, failed and remaining are the last run's; review is proposals waiting for this task; accepted is what the record holds. */
+export type Counts = { completed: number; review: number; failed: number; remaining: number; accepted: number };
+/** A direct action of the worklist. The screen maps `do` to a view or a call; it never chooses one itself. */
+export type ProcessAction = {
+  do: 'task' | 'review' | 'sample' | 'failures' | 'run' | 'resume' | 'pause' | 'stop' | 'searchable' | 'blocker' | 'files' | 'processing' | 'new';
+  label: string; taskId?: string; runId?: string; starter?: Starter['id'];
+};
+/** One row of the worklist: the outcome first, the model second, then scope, counts and the actions. */
+export type Outcome = { id: string; name: string; model: string; scope: string; status: string; counts: Counts | null; open: ProcessAction | null; actions: ProcessAction[] };
+/** Failed runs and a blocked search plan. `cause` is filled by the screen from the run's failure list. */
+export type Attention = { id: string; kind: 'failed' | 'blocked'; text: string; action: ProcessAction; failed: number };
+export type NextStep = { says: string; why: string; action: ProcessAction };
 export type WorkView = {
   empty: boolean; cards: Card[]; lines: TaskLine[];
+  outcomes: Outcome[]; attention: Attention[]; next: NextStep;
+  /** Proposals waiting in the first task that has them, for the notice under the worklist. */
+  ready: { taskId: string; text: string } | null;
+  /** The saved task each starter stands for, matched by name, each task once. */
+  bound: Partial<Record<Starter['id'], string>>;
   running: { task: TaskRow; run: RunView; of: number } | null;
   waiting: { names: string[]; tasks: number; model: DesktopModelRow | null } | null;
   review: { task: TaskRow; results: number } | null;
@@ -160,13 +200,13 @@ const lastWords = (run: RunView | null, task: TaskRow, external: boolean) => {
   const made = `${noun(run.done, 'result')} made`;
   if (run.state === 'queued') return `Queued.${run.reason ? ` ${run.reason}` : ''}`;
   if (run.state === 'finished') return `${when ? `${when}. ` : ''}${made}${run.remaining ? `, ${run.remaining} still to do` : ''}${run.failed ? `, ${run.failed} could not be done` : ''}.`;
-  if (run.state === 'stopped' || run.state === 'refused') return `${when ? `${when}. ` : ''}Stopped: ${made}, ${run.remaining} still to do.${run.reason ? ` ${run.reason}` : ''}`;
+  if (run.state === 'stopped' || run.state === 'refused') return `${when ? `${when}. ` : ''}Stopped: ${made}, ${run.remaining} still to do${run.failed ? `, ${run.failed} could not be done` : ''}.${run.reason ? ` ${run.reason}` : ''}`;
   return `${made}, ${run.remaining} still to do.`;
 };
 
 /** Everything the Models place says, from the record's counts, the tasks, and which MultiWell models are on this Mac. */
-export function workView(input: { cover: Coverage; searched: EmbedCover | null; tasks: TaskRow[]; models: DesktopModelRow[]; offered: OfferedModel[] }): WorkView {
-  const { cover, searched, tasks, models, offered } = input;
+export function workView(input: { cover: Coverage; searched: EmbedCover | null; tasks: TaskRow[]; models: DesktopModelRow[]; offered: OfferedModel[]; plan?: SearchPlan | null }): WorkView {
+  const { cover, searched, tasks, models, offered, plan = null } = input;
   const own = (id: string) => models.find(row => row.id === id) ?? null;
   const ready = (id: string) => own(id)?.status === 'ready';
   const av: Kind[] = ['audio', 'video'], pics: Kind[] = ['image'], docs: Kind[] = ['document', 'pdf', 'text'];
@@ -204,14 +244,134 @@ export function workView(input: { cover: Coverage; searched: EmbedCover | null; 
     const state: TaskLine['state'] = active ? 'running' : run?.state === 'paused' ? 'paused' : missing || run?.state === 'waiting' ? 'waiting' : waitingCount > 0 && run?.state === 'finished' ? 'review' : 'idle';
     if (active && run && !running) running = { task, run, of: run.total };
     if (state === 'review' && !review) review = { task, results: waitingCount };
+    const accepted = kindSum(cover, kindsOf ?? ['text', 'document', 'image', 'pdf', 'audio', 'video'], field(task.output.field));
+    const counts = run || waitingCount ? { completed: run?.done ?? 0, review: waitingCount, failed: run?.failed ?? 0, remaining: run?.remaining ?? 0, accepted } : null;
     return { task, works: worksOn(task, cover), modelName, leaves: external ? `Leaves this Mac: ${info!.provider}` : null, runs: SCHEDULE_WORDS[task.schedule] ?? task.schedule,
-      last: lastWords(run, task, external), state, waitingFor: missing ?? (run?.state === 'waiting' ? run.reason : null), progress: active && run ? { done: run.done, of: run.total } : null, waitingCount };
+      last: lastWords(run, task, external), state, waitingFor: missing ?? (run?.state === 'waiting' ? run.reason : null), progress: active && run ? { done: run.done, of: run.total } : null, waitingCount, counts };
   });
   const stuck = lines.filter(line => line.state === 'waiting' && line.task.model.source === 'multiwell');
   const needed = stuck.length ? own(stuck[0].task.model.id) : null;
   const nothingDone = tasks.length === 0 && cards.every(card => card.meters.every(meter => meter.done === 0));
-  return { empty: nothingDone, cards, lines, running, review,
+  return { empty: nothingDone, cards, lines, running, review, ...worklist(cover, lines, plan, own),
     waiting: stuck.length ? { names: [...new Set(stuck.map(line => line.modelName))], tasks: stuck.length, model: needed } : null };
+}
+
+// ---- the Process worklist ----
+/** The catch-all reason of rag_worker/task_runner._reason: the engine did not say why. */
+export const GENERIC_REASON = 'This item could not be done. Check the file and try again.';
+export type FailedItem = { path: string; reason: string | null };
+export const ALL_KINDS: Kind[] = ['text', 'document', 'image', 'pdf', 'audio', 'video'];
+const UNITS: Record<Kind, [string, string]> = { image: ['picture', 'pictures'], pdf: ['PDF', 'PDFs'], audio: ['recording', 'recordings'], video: ['recording', 'recordings'], text: ['text file', 'text files'], document: ['document', 'documents'] };
+/** What a set of kinds is called: one word when they share one, otherwise items. */
+export const unitOf = (kinds: Kind[]): [string, string] => new Set(kinds.map(kind => UNITS[kind][1])).size === 1 ? UNITS[kinds[0]] : ['item', 'items'];
+export const kindsOfScope = (scope: TaskScope): Kind[] | null => scope.type === 'vault' ? ALL_KINDS : scope.type === 'kind' ? (scope as { kinds: Kind[] }).kinds : null;
+const MADE: Record<string, string> = { description: 'descriptions', tags: 'tag proposals', field: 'results', match: 'matches', transcript: 'transcripts' };
+/** The row of a saved task: its counts in words and the one or two actions its state allows. */
+function taskOutcome(line: TaskLine, cover: Coverage, open: ProcessAction | null = null): Outcome {
+  const { task, counts } = line, run = task.lastRun;
+  const kinds = kindsOfScope(task.scope), [one, many] = kinds ? unitOf(kinds) : ['item', 'items'];
+  const items = kinds ? kindSum(cover, kinds, entry => entry.items) : null;
+  const scope = items === null ? 'Part of this vault' : items === 0 ? `No ${many} in this scope` : noun(items, one, many);
+  const model = `${line.modelName} · ${line.leaves ?? (line.state === 'waiting' && task.model.source === 'multiwell' ? 'not on this Mac yet' : 'on this Mac')}`;
+  const taskOpen: ProcessAction = open ?? { do: 'task', label: `Open ${task.name}`, taskId: task.id };
+  let status: string, actions: ProcessAction[];
+  if (line.state === 'running' && run) {
+    status = `${count(run.done)} of ${count(run.total)} complete${run.failed ? ` · ${count(run.failed)} failed` : ''}`;
+    actions = [{ do: 'pause', label: 'Pause', runId: run.runId }, { do: 'stop', label: 'Stop', runId: run.runId }];
+  } else if (run?.state === 'queued') {
+    status = `Queued${run.reason ? ` · ${run.reason}` : ''}`;
+    actions = [{ do: 'pause', label: 'Pause', runId: run.runId }, { do: 'stop', label: 'Stop', runId: run.runId }];
+  } else if (line.state === 'paused' && run) {
+    status = `Paused · ${count(run.done)} of ${count(run.total)} kept`;
+    actions = [{ do: 'resume', label: 'Resume', taskId: task.id }, { do: 'stop', label: 'Stop', runId: run.runId }];
+  } else if (line.state === 'waiting') {
+    status = `Waiting: ${line.waitingFor ?? 'the reason was not reported'}`;
+    actions = [{ do: 'task', label: 'Review task', taskId: task.id }];
+  } else {
+    const parts = !counts ? ['Not run yet'] : [counts.review ? `${noun(counts.review, 'proposal')} awaiting review` : `${count(counts.accepted)} accepted`,
+      ...(counts.failed ? [`${count(counts.failed)} failed`] : []), ...(counts.remaining ? [`${count(counts.remaining)} remaining`] : [])];
+    status = parts.join(' · ');
+    actions = items === 0 ? [{ do: 'files', label: 'Choose files' }]
+      : counts?.review ? [{ do: 'review', label: `Review ${noun(counts.review, 'proposal')}`, taskId: task.id }]
+      : counts?.failed && run ? [{ do: 'failures', label: `See ${noun(counts.failed, 'failure')}`, taskId: task.id, runId: run.runId }]
+      : !run ? [{ do: 'sample', label: 'Try a sample', taskId: task.id }]
+      : counts?.remaining ? [{ do: 'run', label: 'Run', taskId: task.id }]
+      : [{ do: 'task', label: 'Review task', taskId: task.id }];
+  }
+  return { id: `task:${task.id}`, name: task.name, model, scope, status, counts, open: taskOpen, actions };
+}
+/** The worklist, the attention pane and the next useful step, from the same lines the rest of the view uses. */
+function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, own: (id: string) => DesktopModelRow | null): Pick<WorkView, 'outcomes' | 'attention' | 'next' | 'ready' | 'bound'> {
+  const bound: WorkView['bound'] = {}, taken = new Set<string>();
+  for (const starter of STARTERS.filter(entry => entry.id !== 'faces')) {
+    const line = lines.find(entry => entry.task.name === starter.name && !taken.has(entry.task.id));
+    if (line) { bound[starter.id] = line.task.id; taken.add(line.task.id); }
+  }
+  const lineOf = (id: Starter['id']) => lines.find(entry => entry.task.id === bound[id]) ?? null;
+  const items = (kinds: Kind[]) => kindSum(cover, kinds, entry => entry.items);
+  const onMac = (id: string, name: string) => `${name} · ${own(id)?.status === 'ready' ? 'on this Mac' : 'not on this Mac yet'}`;
+  const outcomes: Outcome[] = [];
+  for (const starter of (['describe', 'scans', 'transcribe'] as const).map(id => STARTERS.find(entry => entry.id === id)!)) {
+    const line = lineOf(starter.id), total = items(starter.kinds), [one, many] = unitOf(starter.kinds);
+    if (line) { outcomes.push({ ...taskOutcome(line, cover), id: `starter:${starter.id}` }); continue; }
+    if (starter.viaProcessing) {
+      const done = kindSum(cover, starter.kinds, field('transcript'));
+      outcomes.push(total === 0
+        ? { id: `starter:${starter.id}`, name: starter.name, model: '', scope: `No ${many} in this scope`, status: `Choose ${many} in Files`, counts: null, open: null, actions: [{ do: 'files', label: 'Choose files' }] }
+        : { id: `starter:${starter.id}`, name: starter.name, model: onMac(starter.modelId, starter.model), scope: noun(total, one, many), status: done ? `${count(done)} transcribed · ${count(total - done)} remaining` : 'Not transcribed yet', counts: null, open: null, actions: [{ do: 'processing', label: 'Choose scope' }] });
+      continue;
+    }
+    // A starter shows when there is something for it to work on; Transcribe speech always shows, to say where recordings come from.
+    if (total === 0) continue;
+    const sample: ProcessAction = { do: 'sample', label: 'Try a sample', starter: starter.id };
+    outcomes.push({ id: `starter:${starter.id}`, name: starter.name, model: onMac(starter.modelId, starter.model), scope: noun(total, one, many), status: 'Not run yet', counts: null, open: { ...sample, label: `Open ${starter.name}` }, actions: [sample] });
+  }
+  const searchRow: Outcome = !plan
+    ? { id: 'searchable', name: 'Make searchable by meaning', model: '', scope: 'Coverage not read yet', status: 'Reading the search plan', counts: null, open: null, actions: [{ do: 'searchable', label: 'Check and run' }] }
+    : { id: 'searchable', name: 'Make searchable by meaning', model: `${plan.model.name} · ${plan.runs === 'this-mac' ? 'on this Mac' : plan.runs}`, scope: noun(plan.coverage.total.items, 'item'),
+      status: `${count(plan.coverage.total.embedded)} searchable${plan.blocked ? ' · blocked' : plan.coverage.total.waiting ? ` · ${count(plan.coverage.total.waiting)} to do` : ''}`, counts: null, open: null,
+      actions: [plan.blocked ? { do: 'blocker', label: 'Show blocker' } : { do: 'searchable', label: 'Check and run' }] };
+  // Make searchable sits after the picture and document outcomes and before speech, as the drawing orders them.
+  const speech = outcomes.findIndex(row => row.id === 'starter:transcribe');
+  outcomes.splice(speech < 0 ? outcomes.length : speech, 0, searchRow);
+  for (const line of lines.filter(entry => !taken.has(entry.task.id) || bound.topics === entry.task.id)) outcomes.push(taskOutcome(line, cover));
+
+  const attention: Attention[] = [];
+  for (const line of lines) {
+    const run = line.task.lastRun;
+    if (!run || !run.failed || ACTIVE.includes(run.state)) continue;
+    const kinds = kindsOfScope(line.task.scope), [one, many] = kinds ? unitOf(kinds) : ['item', 'items'];
+    attention.push({ id: `failed:${run.runId}`, kind: 'failed', failed: run.failed,
+      text: `Previous run of ${line.task.name}: ${noun(run.failed, one, many)} failed, ${noun(run.done, 'result')}.${run.reason ? ` ${run.reason}` : ''}`,
+      action: { do: 'failures', label: `See ${noun(run.failed, 'failure')}`, taskId: line.task.id, runId: run.runId } });
+  }
+  if (plan?.blocked) attention.push({ id: 'blocked:search', kind: 'blocked', failed: 0, text: `Make searchable by meaning cannot start. ${plan.blocked}`, action: { do: 'blocker', label: 'Show blocker' } });
+
+  const waiting = lines.find(entry => entry.counts?.review);
+  const ready = waiting ? { taskId: waiting.task.id, text: `${count(waiting.counts!.review)} proposed ${MADE[waiting.task.output.kind] ?? 'results'} ${waiting.counts!.review === 1 ? 'is' : 'are'} ready.` } : null;
+
+  // The next useful step: the first outcome the archive has material for and the record does not yet hold.
+  const unfinished = (kinds: Kind[], name: string) => items(kinds) > 0 && kindSum(cover, kinds, field(name)) < items(kinds);
+  const steps: [boolean, NextStep][] = [
+    [unfinished(['image'], lineOf('describe')?.task.output.field ?? 'description'), { says: 'Describe what is in the pictures.', why: 'Try instructions on a few examples before choosing a full run.', action: { do: 'sample', label: 'Try a picture task', starter: 'describe', taskId: bound.describe } }],
+    [unfinished(['pdf'], lineOf('scans')?.task.output.field ?? 'scanned-text'), { says: 'Type out the words on scanned pages.', why: 'Try instructions on a few pages before choosing a full run.', action: { do: 'sample', label: 'Try a scanned-text task', starter: 'scans', taskId: bound.scans } }],
+    [unfinished(['audio', 'video'], 'transcript'), { says: 'Turn what people say into text with times.', why: 'Choose the recordings first. Nothing runs until you start it.', action: { do: 'processing', label: 'Choose recordings' } }],
+    [!!plan && plan.coverage.total.embedded < plan.coverage.total.items, { says: 'Make this vault searchable by meaning.', why: 'See what will be covered before anything runs.', action: plan?.blocked ? { do: 'blocker', label: 'Show blocker' } : { do: 'searchable', label: 'Check and run' } }],
+  ];
+  const next = steps.find(([open]) => open)?.[1] ?? { says: 'Everything listed here is in the record.', why: 'New files, or a task of your own, will show here.', action: { do: 'new', label: 'New task' } };
+  return { outcomes, attention, next, ready, bound };
+}
+
+/** What the failure list says about why: the engine's own reasons, most frequent first, or that none was reported. */
+export function causeWords(items: FailedItem[], failed: number): string {
+  if (!items.length) return failed ? 'Cause not read yet.' : '';
+  const given = new Map<string, number>();
+  for (const item of items) if (item.reason && item.reason !== GENERIC_REASON) given.set(item.reason, (given.get(item.reason) ?? 0) + 1);
+  const partial = items.length < failed ? ` (from the first ${count(items.length)} of ${count(failed)})` : '';
+  if (!given.size) return `Cause not reported${partial}.`;
+  const unexplained = items.length - [...given.values()].reduce((sum, value) => sum + value, 0);
+  const reasons = [...given].sort((a, b) => b[1] - a[1]).map(([reason, n]) => `${reason.replace(/\.$/, '')} (${count(n)})`);
+  return `Reasons given${partial}: ${reasons.join('; ')}${unexplained ? `; cause not reported (${count(unexplained)})` : ''}.`;
 }
 
 /** A line on a starter: how much of the vault it covers. */
@@ -222,7 +382,9 @@ export function starterCount(starter: Starter, cover: Coverage): string {
 /** Download words for a model of MultiWell's own that is not on this Mac yet: the engine's real size, no time promised. */
 export const downloadWords = (row: DesktopModelRow | null) => row ? `${gigabytes(row.size_bytes)} to get` : 'its size is not known yet';
 
-export type ReviewItem = {path: string; fingerprint: string; revision: string; proposals: {id: string; field: string; text: string; edited_text?: string; model: string; provider?: string; instruction_version: string; generated_at: string; task?: string}[]; entries: Record<string, {active: {text: string; model: string; provider?: string}}>};
+export type ReviewItem = {path: string; fingerprint: string; revision: string; proposals: {id: string; field: string; text: string; edited_text?: string; model: string; provider?: string; instruction_version: string; generated_at: string; task?: string}[]; entries: Record<string, {active: {text: string; model: string; provider?: string}}>;
+  /** The person's own note on this item, read only: at most 2,000 characters, `notesLimited` when it is longer. */
+  notes?: string; notesLimited?: boolean};
 /** Record position plus an exact revision while paging inside that record. Numeric offsets
  * remain supported at record boundaries. Changes require a refresh from the first page. */
 export type ReviewCursor = {record: number; proposal: number; path: string; revision: string};
