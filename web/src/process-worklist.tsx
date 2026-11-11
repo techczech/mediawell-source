@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { ModelWork } from './models-session';
 import type { VaultSession } from './vault-session';
-import { causeWords, count, noun, taskBridge, type FailedItem, type Outcome, type ProcessAction } from './tasks-api';
+import { causeWords, count, noun, taskBridge, type FailedItem, type Outcome, type ProcessAction, type TaskSpec } from './tasks-api';
 
 /** Where the Process place is. Views other than worklist, task, compare, searchable, failures and triage are filled
  * by later tickets; until then `surfaceOf` sends them to the existing surface that does their work. */
@@ -17,6 +17,10 @@ export type ProcessView = {
   /** The candidate chosen in the sample comparison: the task view opens with this model and instruction in its
    * draft, not saved. Only Save there changes the task. */
   draft?: { model: { source: string; id: string }; instruction: string; label: string };
+  /** The originals confirmed in Files' Choose files (`scope`): the task view opens with this selection scope, unsaved. */
+  scope?: { type: 'selection'; paths: string[] };
+  /** The task form as it was left for Change scope, so returning from Choose files keeps what was typed. */
+  edits?: TaskSpec;
 };
 export const WORKLIST: ProcessView = { at: 'worklist' };
 /** The surface each view is drawn on today. */

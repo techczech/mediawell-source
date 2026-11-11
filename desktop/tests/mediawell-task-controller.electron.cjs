@@ -44,7 +44,7 @@ app.whenReady().then(async()=>{app.dock?.hide();try{
  if(!packages||status!=='ready') {const before=calls.length;await js("taskBrowse.task.action('start')");assert.equal(calls.length,before,'resource gate admitted processing');}
  if(packages&&status==='absent')await fs.writeFile(path.join(screens,'packages-installed-model-absent.png'),await win.webContents.capturePage().then(i=>i.toPNG()));
  }
- await js("taskBrowse.task.prepare('inspect')");assert.match(await text(),/Package download: 123 bytes, exact. Verified reuse: 17 bytes/);assert.match(await text(),/Peak additional space: unknown. Package archive total: 140 bytes/);assert.match(await text(),/Installed space: unknown/);
+ await js("taskBrowse.task.prepare('inspect')");await js("document.querySelectorAll('[aria-label=\"Preparation review\"] details').forEach(d=>{d.open=true;})");assert.match(await text(),/Package download: 123 bytes, exact. Verified reuse: 17 bytes/);assert.match(await text(),/Peak additional space: unknown. Package archive total: 140 bytes/);assert.match(await text(),/Installed space: unknown/);
  await js("document.querySelector('[aria-label=\"Preparation review\"]').scrollIntoView()");await new Promise(r=>setTimeout(r,200));await fs.writeFile(path.join(screens,'package-review-exact-unknown.png'),await win.webContents.capturePage().then(i=>i.toPNG()));
  // Native refusal text is readable and does not replace the captured canonical scope.
  const held=[...receipt.catalogueIds];lose=true;await js("taskBrowse.task.action('status')");assert.deepEqual(await js('taskBrowse.task.task.catalogueIds'),held);lose=false;

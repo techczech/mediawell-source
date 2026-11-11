@@ -8,7 +8,8 @@
 // Scenes: first, normal, missing, newvault-empty, newvault-ready, newvault-changed, newvault-inside, newvault-taken,
 //         vault-all, vault-one, vault-missing, vault-recordaway, vault-busy, switcher, switcher-few, switcher-missing,
 //         files-raw, files-away, files-empty (Files with a fake `archiveDesktop.tasks`: record reads, captions, the way into work),
-//         source-picture, source-document, source-audio, source-away (an opened item beside its readable record; ticket 16)
+//         source-picture, source-document, source-audio, source-away (an opened item beside its readable record; ticket 16),
+//         scope-selected, scope-changed (Choose files: five captured originals; one changed since they were chosen)
 import { createRoot } from 'react-dom/client';
 import App from './session-app';
 import type { SettingsState } from '@app-patterns/settings';
@@ -16,6 +17,7 @@ import type { VaultBridge, VaultView, VaultFolder, VaultOpened, Pick, AwayReason
 import { usedWords, vaultAwayLine, awayWords, vaultPath } from './vault-api';
 import type { ItemRecord, TaskBridge } from './tasks-api';
 import { newVaultHint } from './new-vault-screen';
+import { scopeEntries } from './files-scope-review';
 import './session-styles.css';
 import './archive-desktop.css';
 
@@ -182,6 +184,16 @@ const intoPics = async (items = PICS_NAMES.length) => { withTasks(true); files.i
 const tile = (name: string) => byText('.mw-tile strong', name)?.closest('button') as HTMLElement | undefined;
 /** Command-click: selects without opening the original, so the inspector shows it. */
 const pick = async (name: string) => { (await until(() => tile(name), name)).dispatchEvent(new MouseEvent('click', { bubbles: true, metaKey: true })); await until(() => q('.fr-inspector'), 'the Files inspector'); };
+/** Choose files with five originals of My pics, from the Files inspector. */
+const SCOPE_NAMES = ['Canal-01.jpg', 'Canal-02.jpg', 'Street-02.jpg', 'Interview-01.wav', 'Notes.pdf'];
+const intoScope = async () => {
+  await intoPics();
+  for (const name of SCOPE_NAMES) await pick(name);
+  await click('.fr-actions button', 'Process selected files');
+  await until(() => q('[data-scope]'), 'Choose files');
+};
+const scopeBox = (name: string) => all('[data-scope-item]').find(row => row.querySelector('label span')?.textContent === name);
+const scopeTick = async (name: string) => { (scopeBox(name)!.querySelector('input') as HTMLInputElement).click(); await delay(30); };
 
 // ---- Opening an item (ticket 16): a real PDF and a silent recording for the viewers, and Explore results with anchors ----
 // Notes.pdf is five made-up pages; Interview-01.wav plays a silent tone from memory, so the moment 12:40 can be reached.
@@ -330,6 +342,8 @@ const scenes: Record<string, () => Promise<void>> = {
     plantSources(); await intoPics(); await openTile('Canal-01.jpg'); await until(() => text('.sr').includes('A footbridge'), 'the record');
     files.away.add(PICS_KEY); await until(() => q('.sr-away'), 'the disconnected notice', 20000);
   },
+  'scope-selected': () => intoScope(),
+  'scope-changed': async () => { await intoScope(); files.away.add(PICS_KEY); await until(() => q('[data-state=changed]'), 'the changed notice', 20000); },
 };
 
 // ---- Assertions ----
@@ -602,8 +616,8 @@ async function checks() {
     check(kept.includes('1 result waiting for review'), 'waiting results are counted apart from accepted entries');
     check(text('.fr-tags').includes('Model tags bridge, canal') && text('.fr-person').includes('Your tags my walk') && text('.fr-person').includes('Your notes Taken on the towpath.') && !text('.fr-person').includes('bridge'), 'the person\'s tags and notes stay apart from the models\' tags');
     await click('.fr-actions button', 'Process selected files');
-    await until(() => q('.vf-places button[aria-pressed=true]')?.textContent === 'Process and triage', 'Process selected files goes to Process and triage');
-    await click('.vf-places button', 'Files');
+    await until(() => q('[data-scope]') && q('.vf-places button[aria-pressed=true]')?.textContent === 'Files', 'Process selected files opens Choose files in Files');
+    await click('[data-scope] .vs-btn', 'Cancel');
     await until(() => q('.fr-inspector'), 'the selection is kept on the way back');
     await click('.fr-actions button', 'See what needs work');
     await until(() => q('.vf-places button[aria-pressed=true]')?.textContent === 'Process and triage', 'See what needs work goes to Process and triage');
@@ -644,6 +658,72 @@ async function checks() {
     check(text('.aw-status').includes('Pictures folder is disconnected.') && (byText('.fr-actions button', 'Open original', false) as HTMLButtonElement).disabled, 'the bottom status says so too, and the original cannot be opened while away');
     await click('.fr-notice button', 'Reconnect source');
     await until(() => calls.includes('relocateFolder'), 'Reconnect source asks where the folder is');
+  });
+
+  // Choose files (contract scope: selected, changed, confirmed).
+  const unlisted = scopeEntries({ purpose: 'task', items: [], paths: [picsPath('Gone.jpg')], from: 'process' }, { folders: [] }, () => null)[0];
+  check(unlisted.name === 'Gone.jpg' && unlisted.path === picsPath('Gone.jpg') && !!unlisted.reason?.startsWith('Not listed in a connected folder of this vault now.'), 'a path of a saved selection that no folder lists stays, with its own reason');
+  await filesSection('scope: selected', async () => {
+    await intoScope();
+    same(all('[data-scope-item] label span').map(el => el.textContent), SCOPE_NAMES, 'the captured names are listed, in the order they were chosen');
+    same(text('[data-scope-count]'), '5 originals selected', 'the count');
+    check(text('[data-consequence]') === `Uses these 5 originals where they are. Nothing is copied, renamed or changed. Results go to My pics record as proposals for review. Confirming starts no model.`, `the consequence before the button: ${text('[data-consequence]')}`);
+    const confirm = () => q('[data-scope-confirm]') as HTMLButtonElement;
+    check(confirm() && !confirm().disabled && q('[data-consequence]')!.compareDocumentPosition(confirm()) & Node.DOCUMENT_POSITION_FOLLOWING, 'the consequence precedes an enabled confirmation');
+    const outside = () => { const box = q('.mw-app')!.cloneNode(true) as HTMLElement; box.querySelectorAll('details').forEach(d => d.remove()); return box.textContent ?? ''; };
+    check(!/Operation|CLI|[0-9a-f]{32}/.test(outside()), 'no operation, CLI or hash text outside Details');
+    check(q('[data-scope] details') && !(q('[data-scope] details') as HTMLDetailsElement).open && /[0-9a-f]{64}/.test(q('[data-scope] details')!.textContent!), 'the identifiers are in a collapsed Details');
+    check(!q('.vf-note.banner') && all('.aw-bar').length === 1, 'no third bar');
+    await scopeTick('Canal-02.jpg');
+    same(text('[data-scope-count]'), '4 originals selected', 'unticking changes the count');
+    check(text('[data-consequence]').startsWith('Uses these 4 originals'), 'the consequence follows the count');
+    for (const name of SCOPE_NAMES.filter(name => name !== 'Canal-02.jpg')) await scopeTick(name);
+    same(text('[data-scope-count]'), '0 originals selected', 'none ticked');
+    check(confirm().disabled && !text('[data-consequence]').includes('Uses these'), 'zero blocks continuing');
+    for (const name of SCOPE_NAMES.filter(name => name !== 'Canal-02.jpg')) await scopeTick(name);
+    check(!confirm().disabled, 'ticking again allows continuing');
+    // Confirmed: the task view opens with the selection scope, unsaved; nothing has run.
+    confirm().click();
+    await until(() => q('.pt-task') && q('[data-eligible]'), 'the task view');
+    check(text('[data-eligible]').startsWith('4 captured originals'), `the task works on the four chosen: ${text('[data-eligible]')}`);
+    check(text('.pt-task').includes('Works on 4 chosen originals. Not saved; nothing has run.'), 'confirmed: nothing has run');
+    const area = q('textarea[name=instruction]') as HTMLTextAreaElement;
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area, 'Describe the canal.');
+    area.dispatchEvent(new Event('input', { bubbles: true })); await delay(30);
+    // Change scope of a selection goes back to Choose files with these four, and Cancel returns with what was typed.
+    await click('.pt-task-scope button', 'Change scope');
+    await until(() => q('[data-scope]'), 'Choose files again');
+    same(text('[data-scope-count]'), '4 originals selected', 'Change scope shows the chosen four');
+    await click('[data-scope] .vs-btn', 'Cancel');
+    await until(() => q('.pt-task'), 'back to the task view');
+    same((q('textarea[name=instruction]') as HTMLTextAreaElement).value, 'Describe the canal.', 'what was typed is kept');
+  });
+
+  await filesSection('scope: changed', async () => {
+    await intoScope();
+    files.away.add(PICS_KEY);
+    await until(() => q('[data-state=changed]'), 'the changed notice', 20000);
+    const confirm = () => q('[data-scope-confirm]') as HTMLButtonElement;
+    check(confirm().disabled, 'a changed selection cannot be confirmed');
+    check(text('[data-state=changed]').includes('5 originals changed'), `the change is named: ${text('[data-state=changed]')}`);
+    await click('[data-state=changed] button', 'Refresh selection');
+    check(!q('[data-state=changed]') && !confirm().disabled, 'Refresh makes it confirmable');
+    check(text('[data-scope]').includes('Its folder is disconnected.'), 'each original says why after Refresh');
+    files.away.delete(PICS_KEY);
+    await click('[data-scope] .vs-btn', 'Cancel');
+    await until(() => q('.fr-inspector'), 'Cancel returns to Files');
+  });
+
+  await filesSection('scope: catalogue route', async () => {
+    await intoPics();
+    await pick('Interview-01.wav');
+    await click('.vf-places button', 'Process and triage');
+    await click('.vs-btn', 'Process 1 selected sources…');
+    await until(() => q('[data-scope]'), 'Choose files before the catalogue route');
+    check(text('[data-consequence]').includes("Results stay in MultiWell's own library, not in My pics record") && text('[data-consequence]').includes('Confirming starts no model.'), 'the catalogue route says where its results go');
+    (q('[data-scope-confirm]') as HTMLButtonElement).click();
+    await until(() => q('.mw-selected-task'), 'the existing task panel');
+    check(text('.mw-selected-task').includes('explicitly confirm registration'), 'the panel keeps its registration gate');
   });
 
   await filesSection('files: empty vault', async () => {
