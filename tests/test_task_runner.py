@@ -424,6 +424,27 @@ class RunnerTests(Base):
         self.assertEqual(self.store().rebuild_all(), ([], []))
         self.assertEqual(self.verb('coverage')['kinds']['text'], {'items': 9, 'recorded': 0, 'fields': {}, 'waiting': 0, 'waitingBy': {}})
 
+    def test_two_models_each_answer_their_own_column_of_the_same_sample(self):
+        for n in range(3):
+            write(self.one, f'{n}.txt', f'item {n}')
+        second = FakeModel()
+        second.fail.add(b'item 1')
+        task_models.register_source('other', second)
+        self.addCleanup(task_models._sources.pop, 'other', None)
+        task = self.task()
+        started = self.verb('sample', taskId=task['id'], candidates=[
+            {'model': FAKE, 'instruction': 'Same words'}, {'model': {'source': 'other', 'id': 'second'}, 'instruction': 'Same words'}])
+        self.work()
+        shown = self.verb('sampleResults', runId=started['runId'])
+        self.assertEqual([entry['model'] for entry in shown['candidates']], [FAKE, {'source': 'other', 'id': 'second'}])
+        self.assertEqual((len(self.model.seen), len(second.seen)), (3, 3))
+        by = {(row['path'].split('/')[-1], row['candidate']): row for row in shown['items']}
+        self.assertEqual([by[(f'{n}.txt', 0)]['state'] for n in range(3)], ['done'] * 3)
+        self.assertEqual([by[(f'{n}.txt', 1)]['state'] for n in range(3)], ['done', 'failed', 'done'])
+        self.assertIn('could not read', by[('1.txt', 1)]['reason'])
+        self.assertEqual((shown['done'], shown['failed']), (5, 1))
+        self.assertEqual(self.records(), [])
+
     def test_time_range_comes_from_what_was_measured(self):
         for n in range(6):
             write(self.one, f'{n}.txt')

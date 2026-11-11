@@ -7,6 +7,7 @@ import { PlaceSwitch, Switcher } from './vault-frame';
 import type { ModelWork } from './models-session';
 import { timeWords } from './tasks-api';
 import { TaskView } from './process-task-view';
+import { CompareView } from './process-compare';
 import { FailuresView, surfaceOf, Worklist, WORKLIST, type ProcessCalls, type ProcessView } from './process-worklist';
 import { BlockerView } from './process-blocker';
 import { TriageView, type Original } from './process-triage-queue';
@@ -42,6 +43,7 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
         <button className="vs-btn" disabled={!work.available} onClick={()=>onView({at:'task', taskId: work.view?.bound.topics, starter: work.view?.bound.topics ? undefined : 'topics'})}>Organise with category tags…</button>
       </>}/>}
       {surface === 'task' && <TaskView vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back}/>}
+      {surface === 'compare' && <CompareView key={`${view.taskId ?? view.starter ?? ''}:${view.runId ?? ''}`} vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} original={original}/>}
       {surface === 'blocker' && <BlockerView vault={vault.vaultId} vaultName={vault.name} work={work} go={onView} back={back} onOpenVault={onOpenProcess}/>}
       {surface === 'triage' && <TriageView vault={vault.vaultId} work={work} view={view} go={onView} back={back} original={original} onCommands={onCommands} onOrganise={onExplore}/>}
       {surface === 'failures' && <FailuresView key={view.runId} vault={vault.vaultId} work={work} view={view} back={back}/>}

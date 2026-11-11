@@ -54,7 +54,7 @@ export type TaskBridge = {
   list(vault: string): Promise<TaskRow[]>;
   edit(vault: string, task: string, changes: Partial<TaskSpec>): Promise<TaskRow>;
   sample(vault: string, task: string, candidates?: {model: TaskSpec['model']; instruction: string}[]): Promise<RunAnswer>;
-  sampleResults(vault: string, run: string): Promise<RunView & {candidates: {model: TaskSpec['model']; instruction: string}[]; items: {path: string; candidate: number; state: string; reason: string | null; result: {text?: string} | null}[]}>;
+  sampleResults(vault: string, run: string): Promise<RunView & {candidates: {model: TaskSpec['model']; instruction: string}[]; items: {path: string; candidate: number; kind?: string; state: string; reason: string | null; result: {text?: string} | null}[]}>;
   archiveItems?(vault: string, offset?: number, tag?: string): Promise<{items: {path: string; kind: string; tags: string[]; tagsLimited?: boolean; description: string}[]; categories: string[]; categoriesLimited?: boolean; nextOffset: number | null; unreadable: number}>;
   reviewItems?(vault: string, task: string, offset?: ReviewOffset): Promise<ReviewPage>;
   decideProposal?(vault: string, task: string, path: string, proposal: string, action: 'accept' | 'edit' | 'reject', revision: string, text?: string): Promise<{saved: boolean}>;
@@ -315,7 +315,7 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
     // A starter shows when there is something for it to work on; Transcribe speech always shows, to say where recordings come from.
     if (total === 0) continue;
     const sample: ProcessAction = { do: 'sample', label: 'Try a sample', starter: starter.id };
-    outcomes.push({ id: `starter:${starter.id}`, name: starter.name, model: onMac(starter.modelId, starter.model), scope: noun(total, one, many), status: 'Not run yet', counts: null, open: { ...sample, label: `Open ${starter.name}` }, actions: [sample] });
+    outcomes.push({ id: `starter:${starter.id}`, name: starter.name, model: onMac(starter.modelId, starter.model), scope: noun(total, one, many), status: 'Not run yet', counts: null, open: { do: 'task', label: `Open ${starter.name}`, starter: starter.id }, actions: [sample] });
   }
   const searchRow: Outcome = !plan
     ? { id: 'searchable', name: 'Make searchable by meaning', model: '', scope: 'Coverage not read yet', status: 'Reading the search plan', counts: null, open: null, actions: [{ do: 'searchable', label: 'Check and run' }] }
