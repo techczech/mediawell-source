@@ -14,8 +14,8 @@ import './source-record.css';
 
 /** Where the record panel leads, given by the app: triage for a waiting result, and back to where the item was opened from. */
 export type SourceRoutes = {
-  /** Review proposal: Process and triage, at the task whose proposals wait when that is known. */
-  onReview?: () => void;
+  /** Review proposal: Process and triage, at `taskId`, the task with most of this item's waiting results, when the record names one. */
+  onReview?: (taskId?: string) => void;
   /** Back to the place the item was opened from (Explore, or triage), when it was not Files. */
   returnTo?: { label: string; go: () => void } | null;
 };
@@ -62,11 +62,11 @@ function Machine({ record }: { record: ItemRecord }) {
   </section>;
 }
 
-function Waiting({ pending, onReview }: { pending: number; onReview?: () => void }) {
+function Waiting({ pending, taskId, onReview }: { pending: number; taskId?: string; onReview?: (taskId?: string) => void }) {
   if (!pending) return null;
   return <section className="sr-part sr-waiting" data-part="pending" aria-label="Waiting for review">
-    <p><b>{waitingWords(pending)}.</b> It is not part of the record until you accept it.</p>
-    {onReview && <button type="button" className="sr-btn" onClick={onReview}><ListChecks size={14} aria-hidden="true" />Review proposal</button>}
+    <p><b>{waitingWords(pending)}.</b> {pending === 1 ? 'It is not part of the record until you accept it.' : 'They are not part of the record until you accept them.'}</p>
+    {onReview && <button type="button" className="sr-btn" onClick={() => onReview(taskId)}><ListChecks size={14} aria-hidden="true" />Review proposal</button>}
   </section>;
 }
 
@@ -100,7 +100,7 @@ export function SourceRecord({ item, evidence }: { item: CollectionItem; evidenc
       {read.state === 'none' && <p className="sr-none">This item is not in a folder of this vault, so it has no record here.</p>}
       {record && <>
         <Machine record={record} />
-        <Waiting pending={record.pending} onReview={onReview} />
+        <Waiting pending={record.pending} taskId={record.pendingTasks?.[0]?.taskId} onReview={onReview} />
         <Person record={record} />
         <Categories record={record} />
         {organisation}

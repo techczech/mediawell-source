@@ -15,6 +15,8 @@
 //         models-available models-missing models-lmoff                     (contract `models`: Settings · Models)
 //         shelf-usual shelf-fresh shelf-downloading shelf-confirm shelf-packages shelf-failed shelf-lmoff shelf-keyadded shelf-addkey shelf-keyfailed
 //         find-this find-all find-some find-none find-words find-words-none
+//         searchable-meaning searchable-text searchable-blocked searchable-setup searchable-localoff searchable-remote   (contract `searchable`)
+//         explore-meaning explore-words explore-names explore-none                                                    (contract `explore`)
 import { createRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ModelsScreen } from './models-screen';
@@ -89,6 +91,7 @@ function world(name: string): World {
     w.offered.push({ source: 'openai', id: 'gpt-5-mini', name: 'GPT-5 mini', reads: ['text', 'document', 'pdf'], runs: 'leaves', provider: 'OpenAI', issue: null });
     w.tasks.push(task('Summarise papers', ['document', 'pdf'], { source: 'openai', id: 'gpt-5-mini' }, { review: true }));
   }
+  if (name.startsWith('searchable-') || name.startsWith('explore-')) return searchWorld(w, name);
   // Process and triage, the four states of the drawing. Counts are the walkthrough's reference numbers, synthetic here.
   if (name.startsWith('process-') || name.startsWith('task-') || name.startsWith('blocker-') || name.startsWith('compare-')) {
     const embed = (items: number, embedded = 0) => ({ items, embedded, changed: 0, waiting: items - embedded, places: embedded, words: 0 });
@@ -208,7 +211,7 @@ window.archiveDesktop = {
     pause: async (_vault: string, id: string) => { calls.push(`pause:${id}`); return run('paused', 47, 81); }, stop: async (_vault: string, id: string) => { calls.push(`stop:${id}`); return run('stopped', 47, 81); },
     failures: async (_vault: string, id: string, offset = 0) => { calls.push(`failures:${id}:${offset}`); const failed = W.tasks.find(t => t.lastRun?.runId === id)?.lastRun?.failed ?? 0;
       return { failures: Array.from({ length: Math.max(0, Math.min(200, failed - offset)) }, (_, n) => ({ path: `${hex(10)}/Picture-${offset + n + 1}.jpg`, reason: GENERIC_REASON })) }; },
-    status: async () => run('running', 1, 1), makeSearchable: async () => { calls.push('makeSearchable'); return { state: 'queued' }; }, find: async (_vaults: string[], request: FindRequest) => { if (request.method !== 'words') return FOUND; calls.push('find:words'); return WORDS; },
+    status: async () => run('running', 1, 1), makeSearchable: async () => { calls.push('makeSearchable'); return { state: 'queued' }; }, find: async (vaults: string[], request: FindRequest) => { if (EXPLORE) { calls.push(`find:${request.method ?? 'meaning'}:${(request.kinds ?? []).join('+')}:${vaults.length}`); return EXPLORE(vaults, request); } if (request.method !== 'words') return FOUND; calls.push('find:words'); return WORDS; },
   },
   modelShelf: {
     list: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm }, services: structuredClone(W.services) }),
@@ -273,16 +276,24 @@ function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: ()
   const session = sessionOf();
   return <ModelsScreen session={session} shell={shellOf()} work={work} view={view} onView={next => { calls.push(`view:${next.at}`); setView(next); }} itemsLine={`${W.emb.total.items.toLocaleString('en-GB')} items`}
     status={<VaultStatus session={session} work={work} onWork={setView} />} onVaults={() => {}} onNew={() => {}} onSwitch={() => {}} onOpenProcess={id => { calls.push(`openProcess:${id}`); }} onFiles={() => { calls.push('files'); }} onShelf={props.onShelf} onProcessing={props.onProcessing}
-    onCommands={list => { offered = list; }} original={path => { const name = path.split('/').pop()!; return { name, previewUrl: PICTURE, open: () => { calls.push(`open:${name}`); } }; }} onExplore={() => { calls.push('explore'); }} />;
+    onCommands={list => { offered = list; }} original={path => { const name = path.split('/').pop()!; return { name, previewUrl: PICTURE, open: () => { calls.push(`open:${name}`); } }; }} onExplore={() => { calls.push('explore'); }} onExploreWords={() => { calls.push('explore:words'); }} />;
+}
+/** Explore as the third place of the vault: the same window location, place switch and vault status as the others. */
+function ExploreHarness(props: Omit<Parameters<typeof FindScreen>[0], 'session' | 'status' | 'itemsLine' | 'onVaults' | 'onNew' | 'onSwitch' | 'onFiles' | 'onModels'>) {
+  const work = useModelWork(here.vaultId);
+  const session = sessionOf();
+  return <FindScreen {...props} session={session} status={<VaultStatus session={session} work={work} onWork={() => {}} />} itemsLine={`${W.emb.total.items.toLocaleString('en-GB')} items`}
+    onVaults={() => { calls.push('vaults'); }} onNew={() => {}} onSwitch={() => {}} onFiles={() => { calls.push('files'); }} onModels={() => { calls.push('models'); }} />;
 }
 let root: ReturnType<typeof createRoot> | null = null;
 function draw(scene: string) {
   W = world(scene);
-  here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('triage-') || scene.startsWith('task-') || scene.startsWith('blocker-') || scene.startsWith('compare-') ? 'My pics' : 'Housing histories');
+  here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('triage-') || scene.startsWith('task-') || scene.startsWith('blocker-') || scene.startsWith('compare-') || scene.startsWith('searchable-') || scene.startsWith('explore-') ? 'My pics' : 'Housing histories');
   offered = [];
   FOUND = found(scene);
   WORDS = words(scene);
-  FIND_COVER = !scene.startsWith('find-') ? {} : { [hex(1)]: cover([1240, 806], [100, 10]), [hex(2)]: cover([212, 212]), [hex(3)]: cover([8312, 0]) };
+  EXPLORE = scene.startsWith('explore-') ? exploreFind(scene) : null;
+  FIND_COVER = scene.startsWith('explore-') ? { [hex(1)]: EXPLORE_COVER } : !scene.startsWith('find-') ? {} : { [hex(1)]: cover([1240, 806], [100, 10]), [hex(2)]: cover([212, 212]), [hex(3)]: cover([8312, 0]) };
   if (scene === 'find-all') FIND_COVER[hex(2)] = cover([300, 212]);
   root?.unmount();
   document.getElementById('root')!.innerHTML = '';
@@ -290,9 +301,12 @@ function draw(scene: string) {
   const wrap = (child: React.ReactNode) => root!.render(<div className="mw-app mw-view-folder" style={{ height: '100vh' }}>{child}</div>);
   if (scene.startsWith('triage-')) wrap(<ModelsHarness start={{ at: 'triage', taskId: 'describe-pictures' }} onShelf={() => {}} onProcessing={() => {}} />);
   else if (scene.startsWith('models-')) wrap(<ModelsSettingsPage />);
+  else if (scene.startsWith('searchable-')) wrap(<ModelsHarness start={{ at: 'searchable' }} onShelf={() => {}} onProcessing={() => {}} />);
+  else if (scene.startsWith('explore-')) wrap(<ExploreHarness browse={exploreBrowse()} shell={shellOf()} initial={scene === 'explore-names' ? 'canal' : scene === 'explore-none' ? 'zeppelin' : 'bridge'}
+    initialMethod={scene === 'explore-words' ? 'words' : scene === 'explore-names' ? 'names' : 'meaning'} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}`); }} onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
   else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-') || scene.startsWith('compare-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : scene.startsWith('compare-') ? { at: 'compare', taskId: 'describe-pictures', runId: 'sample-one' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
   else if (scene.startsWith('shelf-')) wrap(<ShelfScreen shell={shellOf()} focusId={null} onBack={() => { calls.push('back'); }} onProcessing={() => { calls.push('processing'); }} />);
-  else wrap(<FindScreen session={sessionOf()} browse={browseOf()} shell={shellOf()} initial={scene === 'find-this' ? 'interview' : 'attention and memory'} onBack={() => {}} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}:${h?.place.start ?? h?.place.page ?? ''}`); }}
+  else wrap(<ExploreHarness browse={browseOf()} shell={shellOf()} initial={scene === 'find-this' ? 'interview' : 'attention and memory'} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}:${h?.place.start ?? h?.place.page ?? ''}`); }}
     onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${id.slice(-1)}:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
 }
 
@@ -303,6 +317,8 @@ const click = async (label: string, nth = 0) => { const b = buttons(label)[nth];
 const until = async (test: () => boolean, ms = 3000) => { const end = Date.now() + ms; while (Date.now() < end) { if (test()) return true; await delay(40); } return test(); };
 const failures: string[] = [];
 const check = (ok: boolean, what: string) => { if (!ok) failures.push(what); };
+/** The media filter of Explore, as a person changes it. */
+const media = async (value: string) => { const el = document.querySelector<HTMLSelectElement>('select[aria-label="Media"]')!; Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(el, value); el.dispatchEvent(new Event('change', { bubbles: true })); await delay(80); };
 const setValue = (el: HTMLInputElement, value: string) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value); el.dispatchEvent(new Event('input', { bubbles: true })); };
 
 async function checks() {
@@ -406,7 +422,7 @@ async function checks() {
   check(!calls.some(c => c.startsWith('run:') || c.startsWith('edit:')), 'fresh: trying a sample runs nothing on the vault');
   await scene('process-fresh', 'Work on this archive');
   await act('searchable', 'Check and run');
-  check(await until(() => text().includes('Run on this vault') && text().includes('0 of 70 searchable')) && !calls.includes('makeSearchable'), 'fresh: Check and run opens the search plan without running');
+  check(await until(() => text().includes('Run reviewed work') && text().includes('Current coverage: 0 of 70 items.')) && !calls.includes('makeSearchable'), 'fresh: Check and run opens the search plan without running');
   // Define the work — say what you need (contract `task`: ready, needs, saved).
   const on = (label: string) => buttons(label).some(b => !b.disabled);
   const aside = () => (document.querySelector('[aria-label="What this needs"]')?.textContent ?? '').replace(/\s+/g, ' ');
@@ -472,7 +488,7 @@ async function checks() {
   await click('Show job');
   check(calls.includes(`openProcess:${hex(4)}`), "blocker active: Show job opens the other vault's Process");
   await click('Back to this task');
-  check(calls.includes('view:searchable') && await until(() => buttons('Show which job').length === 1) && buttons('Run on this vault').every(b => b.disabled), 'searchable blocked: Run stays off and Show which job leads to the blocker');
+  check(calls.includes('view:searchable') && await until(() => buttons('Show which job').length === 1) && buttons('Run reviewed work').every(b => b.disabled), 'searchable blocked: Run stays off and Show which job leads to the blocker');
   await click('Show which job');
   check(calls.includes('view:blocker') && await until(() => blockerState() === 'active'), 'searchable blocked: Show which job opens the blocker view');
   await scene('blocker-closed', 'Current worker status');
@@ -481,7 +497,7 @@ async function checks() {
   await scene('blocker-none', 'Current worker status');
   check(await until(() => blockerState() === 'none') && text().includes('No active job found') && anyEnabled('Review and retry'), 'blocker none: no worker, Review and retry');
   check(!buttons('Pause job').length && !buttons('Queue this work').length && !buttons('Show job').length, 'blocker none: nothing to pause or queue behind');
-  await click('Review and retry'); check(calls.includes('view:searchable') && anyEnabled('Run on this vault'), 'blocker none: Review and retry returns to the task');
+  await click('Review and retry'); check(calls.includes('view:searchable') && anyEnabled('Run reviewed work'), 'blocker none: Review and retry returns to the task');
   await scene('blocker-unknown', 'Current worker status');
   check(await until(() => blockerState() === 'unknown') && text().includes('Cannot confirm the worker') && text().includes('Last update unavailable.'), 'blocker unknown: says the worker cannot be confirmed');
   check(!buttons('Pause job').length && !buttons('Queue this work').length && !buttons('Show job').length && !buttons('Review and retry').length && anyEnabled('Refresh status'), 'blocker unknown: Refresh only; nothing can start');
@@ -654,24 +670,26 @@ async function checks() {
   // Find
   await scene('find-this', 'Searched');
   check(/Searched 816 items of 1,340 in Housing histories\./.test(text()) && /Housing histories: 524 items are not searchable yet\./.test(text()), 'find this: says what was searched and what was not');
-  await click('Pictures');
+  await media('picture');
   check(await until(() => /Searched 10 pictures of 100 in Housing histories\./.test(text())), 'find this: under Pictures, counts only the pictures searched');
   check(/90 pictures are not searchable yet/.test(text()) && !/816|1,340|524/.test(text()), 'find this: under Pictures, nothing of other kinds is counted');
-  await click('All');
+  await media('all');
   check(!document.querySelector('[data-part=vaulttag]'), 'find this: no vault names on results');
   check(/left out because the file changed or moved/.test(text()), 'find this: says results were dropped');
   check(/at 18:42/.test(text()) && /at 02:14/.test(text()), 'find this: results name their moment');
-  document.querySelectorAll<HTMLButtonElement>('.mx-hit .open')[0].click(); await delay(40);
+  document.querySelectorAll<HTMLButtonElement>('.mx-hit [data-anchor]')[0].click(); await delay(40);
   check(calls.includes('openHere:Interview 12.mp3:1122'), 'find this: opens at the exact moment');
   await click('Add to selection'); check(calls.some(c => c.startsWith('select:')), 'find this: adds to a selection');
-  check(/2 files in Housing histories have “interview” in the name/.test(text()), 'find this: files with the words in their name are listed without any index');
+  check(!/in the name/.test(text()), 'find this: by meaning does not mix in file names');
+  await click('File names');
+  check(await until(() => /2 files in Housing histories have “interview” in the name/.test(text())), 'find this: files with the words in their name are listed without any index');
   await scene('find-all', 'Searched');
   await click('All vaults');
   check(/Searched 1,028 items in 2 vaults\./.test(text()), 'find all: counts add up across searched vaults');
   check(/AI talks 2026: 88 items are not searchable yet\./.test(text()) && /Housing histories: 524 items are not searchable yet\./.test(text()), 'find all: each vault says what was not searched');
   check(document.querySelectorAll('[data-part=vaulttag]').length >= 2 && /AI talks 2026/.test(text()), 'find all: results name their vault');
   check(/Family photos is not searched: This vault is not open/.test(text()), 'find all: names the vault that was not searched and why');
-  document.querySelectorAll<HTMLButtonElement>('.mx-hit .open')[1].click(); await delay(40);
+  document.querySelectorAll<HTMLButtonElement>('.mx-hit [data-anchor]')[1].click(); await delay(40);
   check(calls.some(c => c.startsWith('openElsewhere:2')), 'find all: a result of another vault opens that vault');
   const elsewhere = locate(browseOf(), others[0] as never, `${hex(20)}/Notes.pdf`);
   check(elsewhere?.name === 'Notes.pdf', 'a result of another open vault resolves by folder id');
@@ -682,8 +700,7 @@ async function checks() {
   check(/does not show it is not there/.test(text()), 'find none: does not claim absence');
   for (const name of ['find-words', 'find-words-none']) {
     await scene(name, 'Searched');
-    const method = document.querySelector<HTMLSelectElement>('select[aria-label="Search method"]')!;
-    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(method, 'words'); method.dispatchEvent(new Event('change', { bubbles: true })); await delay(60);
+    await click('Exact words');
     const input = document.querySelector<HTMLInputElement>('input[aria-label="Find"]')!;
     setValue(input, 'footbridge'); await delay(20);
     input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); await delay(120);
@@ -692,14 +709,163 @@ async function checks() {
   }
   check(/No exact match in descriptions and notes of 12 records and 340 passages/.test(text()) && /does not show the words are not there/.test(text()) && !/Nothing found/.test(text()), 'find words none: does not claim absence');
   await scene('find-words', 'Searched');
-  const method = document.querySelector<HTMLSelectElement>('select[aria-label="Search method"]')!;
-  Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(method, 'words'); method.dispatchEvent(new Event('change', { bubbles: true })); await delay(60);
+  await click('Exact words');
   const input = document.querySelector<HTMLInputElement>('input[aria-label="Find"]')!;
   setValue(input, 'footbridge'); input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
   check(await until(() => document.querySelectorAll('.mx-hit mark').length === 2), 'find words: results arrive with their marks');
   check([...document.querySelectorAll('.mx-hit mark')].map(mark => mark.textContent).join('|') === 'footbridge|Footbridge', 'find words: the engine\'s offsets mark the words');
   check(/Canal-01\.jpg in description/.test(text()) && /Interview 12\.mp3 at 12:30/.test(text()), 'find words: each result names its field or moment');
+  await searchChecks(scene);
   document.getElementById('result')!.textContent = failures.length ? `FAIL\n${failures.join('\n')}` : 'PASS';
+}
+
+// ---- Make searchable and Explore (ticket 12: contracts `searchable` and `explore`) ----
+// My pics: 70 items, 65 pictures without a description, nothing searchable by meaning yet (the walkthrough's synthetic counts).
+function searchWorld(w: World, name: string): World {
+  w.cover = { kinds: kinds(0, 0, 65, 0, 5), unreadable_records: 0 };
+  const embed = (items: number, embedded = 0, words = 0) => ({ items, embedded, changed: 0, waiting: items - embedded, places: embedded, words });
+  w.emb = { kinds: { image: embed(65), document: embed(5) }, total: embed(70), removed: 0, compatible: true };
+  w.plan = { ...w.plan, items: 70, toDo: { image: 65, document: 5 }, coverage: w.emb, blocked: null, blocker: null, queueable: false, model: { ...w.plan.model, name: 'EmbeddingGemma 2' } };
+  if (name === 'searchable-text') {
+    w.cover.kinds.image!.fields = { description: 5 }; w.cover.kinds.document!.fields = { description: 2, transcript: 1 };
+    w.emb = { kinds: { image: embed(65), document: embed(5, 3, 3) }, total: embed(70, 3, 3), removed: 0, compatible: true }; w.plan.coverage = w.emb;
+  }
+  if (name === 'searchable-blocked') {
+    const at = new Date(); at.setHours(10, 42, 0, 0);
+    w.plan.blocker = { operation: 'task', vaultId: hex(4), vaultName: 'Research archive', taskName: 'Read scanned text', updatedAt: at.toISOString(), state: 'processing', phase: 'task', completed: 18, queued: 120 };
+    w.plan.blocked = 'Read scanned text in another vault is running (18 of 120 items). Availability is checked automatically.'; w.plan.queueable = true;
+  }
+  if (name === 'searchable-setup') {
+    w.models[1] = own('embedding', 'EmbeddingGemma 2', 1.5, 'absent');
+    w.plan.model = { ...w.plan.model, status: 'absent' }; w.plan.blocked = 'Download EmbeddingGemma 2 first.';
+    w.tasks = [task('Make searchable', ['image'], { source: 'multiwell', id: 'embedding' }, { id: 'make-searchable', scope: { type: 'vault' }, review: false, output: { kind: 'embedding', field: 'embedding' } })];
+  }
+  if (name === 'searchable-localoff') w.localOnly = false;
+  if (name === 'searchable-remote') { w.localOnly = false; w.plan = { ...w.plan, runs: 'another-computer' as never, leaves: true as never }; }
+  return w;
+}
+// Explore over My pics: four results the drawing names, one of each anchor; what each kind has made searchable.
+const EXPLORE_COVER: EmbedCover = { kinds: {
+  image: { items: 40, embedded: 8, changed: 0, waiting: 32, places: 8, words: 0 }, pdf: { items: 12, embedded: 1, changed: 0, waiting: 11, places: 4, words: 1 },
+  document: { items: 8, embedded: 1, changed: 0, waiting: 7, places: 2, words: 1 }, audio: { items: 10, embedded: 2, changed: 0, waiting: 8, places: 6, words: 2 } },
+  total: { items: 70, embedded: 12, changed: 0, waiting: 58, places: 20, words: 4 }, removed: 0, compatible: true };
+const EXPLORE_HITS: FindHit[] = [
+  hit('c#1', 'Canal-01.jpg', 1, { kind: 'image', place: {}, text: 'A footbridge crosses a canal.', match: { source: 'record:description', offsets: [[6, 12]] } }),
+  hit('n#4', 'Notes.pdf', 1, { kind: 'pdf', place: { page: 4 }, text: 'The bridge was rebuilt beside the old crossing.', match: { source: 'place', offsets: [[4, 10]] } }),
+  hit('w#2', 'Workshop.pptx', 1, { kind: 'document', place: { slide: 2 }, text: 'Bridges and crossings' }),
+  hit('i#760', 'Interview-01.wav', 1, { kind: 'audio', place: { start: 760, end: 770 }, text: 'We walked over the bridge.', match: { source: 'place', offsets: [[19, 25]] } })];
+let EXPLORE: ((vaults: string[], request: FindRequest) => FindAnswer) | null = null;
+function exploreFind(name: string) {
+  return (vaults: string[], request: FindRequest): FindAnswer => {
+    const wanted = (kind: string) => !request.kinds || request.kinds.includes(kind as never);
+    const words = request.method === 'words';
+    const none = name === 'explore-none' || request.query === 'zeppelin';
+    // Exact words find the literal word only: "Bridges" on the slide is not "bridge".
+    const hits = none ? [] : EXPLORE_HITS.filter(entry => wanted(entry.kind) && (!words || entry.match)).map(entry => words ? entry : { ...entry, match: undefined });   // meaning hits carry no match
+    const kindsHeld = Object.fromEntries(Object.entries(EXPLORE_COVER.kinds).filter(([kind]) => wanted(kind)).map(([kind, line]) => [kind, { items: line!.embedded, places: line!.places }]));
+    const pictures = wanted('image'), papers = wanted('pdf') || wanted('document'), spoken = wanted('audio');
+    const cover = { records: (pictures ? 8 : 0) + (papers ? 1 : 0), fields: { 'record:description': (pictures ? 8 : 0) + (papers ? 1 : 0), note: pictures ? 2 : 0 }, places: (papers ? 6 : 0) + (spoken ? 6 : 0), passages: 0 };
+    return { hits, method: words ? 'words' : 'meaning', vaults: vaults.map(id => id === hex(1) ? { vault_id: id, searched: true, ...(words ? { words: cover } : { kinds: kindsHeld }) }
+      : { vault_id: id, searched: false, message: 'This vault is not open, or its record folder is not connected.' }) };
+  };
+}
+const exploreBrowse = (): BrowseController => ({ state: { collections: { [hex(11)]: { items: [item('Canal-01.jpg', 'image'), item('Canal-02.jpg', 'image'), item('Street-02.jpg', 'image'), item('Notes.pdf', 'pdf'), item('Workshop.pptx', 'document'), item('Interview-01.wav', 'audio')] } }, selectedIds: [] as string[] },
+  group: { key: 'g', focus: null }, toggle: (id: string) => { calls.push(`select:${id}`); } }) as unknown as BrowseController;
+
+async function searchChecks(scene: (name: string, ready: string) => Promise<void>) {
+  const review = (part: string) => (document.querySelector(`[data-review="${part}"]`)?.textContent ?? '').trim();
+  const coverage = () => (document.querySelector('.mx-ex-side [data-part=coverage]')?.textContent ?? '').replace(/\s+/g, ' ');
+  const rows = () => [...document.querySelectorAll('.mx-ex-main .mx-hit')];
+  const anchors = () => [...document.querySelectorAll<HTMLButtonElement>('.mx-hit [data-anchor]')].map(b => b.textContent);
+  const countLine = () => document.querySelector('[data-part=count]')?.textContent ?? '';
+  const enabled = (label: string) => buttons(label).some(b => !b.disabled);
+  const status = () => (document.querySelector('.aw-status-l')?.textContent ?? '').replace(/\s+/g, ' ').trim();
+
+  // Make searchable — by meaning (contract `searchable:meaning`).
+  await scene('searchable-meaning', 'Run review');
+  check(await until(() => text().includes('Current coverage: 0 of 70 items.')), 'searchable meaning: the meaning card says its coverage from the engine');
+  check(/Uses extracted documents, accepted picture descriptions and recording transcripts/.test(text()) && /Literal text inside readable records and transcripts/.test(text()), 'searchable: both cards say what they read');
+  check(review('scope') === 'My pics · 70 items to check; 65 pictures need usable descriptions', `searchable meaning: scope names the missing descriptions (${review('scope')})`);
+  check(review('model') === 'EmbeddingGemma 2 · on this Mac' && /^Not measured on this Mac yet/.test(review('time')) && review('leaves') === 'No', 'searchable meaning: model on this Mac, time not promised, nothing leaves');
+  check(await until(() => enabled('Run reviewed work')) && !buttons('Show which job').length && !buttons('Review requirement').length, 'searchable meaning: Run is offered and no gate shows');
+  await click('Run reviewed work');
+  check(calls.includes('makeSearchable'), 'searchable meaning: Run reviewed work starts Make searchable');
+  // Exact words (contract `searchable:text`).
+  await scene('searchable-text', 'Run review');
+  await click('Exact words');
+  check(await until(() => text().includes('Record text: descriptions in 7 records and transcripts in 1 record. Notes and tags: not counted until you search.')), 'searchable text: record fields are counted from the record');
+  check(text().includes('Text inside items: 3 of 70 items have words in the search index.'), 'searchable text: words inside items come from the engine\'s words count');
+  check(review('model') === 'None: exact words need no model' && review('leaves') === 'No' && !buttons('Run reviewed work').length, 'searchable text: no model, nothing to run, nothing leaves');
+  check(review('scope') === 'My pics · 70 items to check; 60 pictures need usable descriptions', 'searchable text: the scope counts the pictures still without descriptions');
+  await click('Explore exact words');
+  check(calls.includes('explore:words'), 'searchable text: Explore exact words opens Explore on exact words');
+  // Blocked: a job claims the worker (contract `searchable:blocked`).
+  await scene('searchable-blocked', 'Run review');
+  check(await until(() => buttons('Show which job').length === 1) && /A job claims the worker/.test(text()) && buttons('Run reviewed work').every(b => b.disabled), 'searchable blocked: Run stays off; the gate names a job');
+  await click('Show which job');
+  check(calls.includes('view:blocker'), 'searchable blocked: Show which job opens the blocker view');
+  // Setup: the search model is missing (contract `searchable:setup`).
+  await scene('searchable-setup', 'Run review');
+  check(await until(() => buttons('Review requirement').length === 1) && /Required processing is unavailable\. Download EmbeddingGemma 2 first\./.test(text()), 'searchable setup: the requirement is named in the engine\'s words');
+  check(!buttons('Show which job').length && buttons('Run reviewed work').every(b => b.disabled) && review('model') === 'EmbeddingGemma 2 · not on this Mac yet', 'searchable setup: no job is claimed and nothing can run');
+  await click('Review requirement');
+  check(calls.includes('view:task') && await until(() => !!document.querySelector('[aria-label="Define the work"]')), 'searchable setup: Review requirement opens the task view of Make searchable');
+  // Content leaves this Mac: No only when it is true.
+  await scene('searchable-localoff', 'Run review');
+  check(await until(() => review('leaves') === 'No'), 'searchable: with Local only off, a model on this Mac still sends nothing');
+  await scene('searchable-remote', 'Run review');
+  check(await until(() => review('model').includes('another-computer')) && review('leaves') !== 'No' && /Not confirmed/.test(review('leaves')), 'searchable: when the work may leave this Mac, No is not claimed');
+
+  // Explore — by meaning (contract `explore:semantic`).
+  await scene('explore-meaning', 'Searched');
+  check(document.querySelector('[data-part=method] button[aria-pressed=true]')?.textContent === 'By meaning' && buttons('Exact words').length === 1 && buttons('File names').length === 1, 'explore meaning: the three methods, By meaning chosen');
+  check(coverage().includes('By meaning · My pics · all media') && coverage().includes('Searched 12 items of 70 in My pics.') && coverage().includes('My pics: 58 items are not searchable yet.'), `explore meaning: coverage names method, vault, media and counts (${coverage()})`);
+  check(rows().length === 4 && countLine() === '4 results.', 'explore meaning: four rows and their count');
+  check(anchors().join('|') === 'Open picture|Open page 4|Open slide 2|Open at 12:40', `explore meaning: each result has its explicit anchor (${anchors().join('|')})`);
+  await media('picture');
+  check(await until(() => rows().length === 1) && countLine() === '1 result.' && calls.includes(`find:meaning:image:1`), 'explore meaning: Pictures changes the rows and the count');
+  check(coverage().includes('By meaning · My pics · pictures') && coverage().includes('Searched 8 pictures of 40 in My pics.') && rows().length > 0, 'explore meaning: coverage stays beside the results, counted for pictures');
+  await click('Open picture');
+  check(calls.includes('openHere:Canal-01.jpg'), 'explore meaning: Open picture opens the picture');
+  await media('document');
+  check(await until(() => rows().length === 2) && anchors().join('|') === 'Open page 4|Open slide 2' && coverage().includes('Searched 2 documents of 20 in My pics.'), 'explore meaning: Documents and slides shows pages and slides');
+  await click('Open slide 2');
+  check(calls.includes('openHere:Workshop.pptx'), 'explore meaning: Open slide 2 opens the presentation');
+  await media('recording');
+  check(await until(() => anchors().join('|') === 'Open at 12:40') && countLine() === '1 result.', 'explore meaning: Recordings shows the moment');
+  await click('Process missing coverage');
+  check(calls.includes('makeSearchable?'), 'explore meaning: Process missing coverage opens Make searchable');
+  check([...document.querySelectorAll('[data-part=views] button')].map(b => `${b.textContent}:${b.getAttribute('aria-pressed')}`).join() === 'Files:false,Process and triage:false,Explore:true', 'explore: the toolbar is the vault\'s three places, Explore pressed');
+  check(await until(() => status() === 'My pics · 12 of 70 searchable by meaning · Records: My pics record'), `explore: the bottom status is the vault status (${status()})`);
+  check(!!document.querySelector('.mx-ex-side input[aria-label="Find"]') && !document.querySelector('.aw-find'), 'explore: the search box is in the content, beside method and scope');
+  await click('Process and triage'); check(calls.includes('models'), 'explore: Process and triage is one click away');
+  // Exact words (contract `explore:text`).
+  await scene('explore-words', 'Exact words searched');
+  check(calls.includes('find:words::1') && document.querySelector('[data-part=method] button[aria-pressed=true]')?.textContent === 'Exact words', 'explore words: opens on Exact words and asks the engine for words');
+  check(coverage().includes('Exact words · My pics · all media') && coverage().includes('Exact words searched in descriptions and notes of 9 records and 12 passages of text and transcripts, in My pics.'), `explore words: coverage names fields and counts (${coverage()})`);
+  check(rows().length === 3 && countLine() === '3 results.' && anchors().join('|') === 'Open picture|Open page 4|Open at 12:40', 'explore words: literal matches with their anchors');
+  await media('picture');
+  check(await until(() => rows().length === 1) && coverage().includes('Exact words searched in descriptions and notes of 8 records, in My pics.') && countLine() === '1 result.', 'explore words: Pictures changes rows, count and coverage');
+  // File names (contract `explore:names`).
+  await scene('explore-names', 'File names of');
+  check(coverage().includes('File names · My pics · all media') && coverage().includes('File names of 6 items in My pics checked. No text inside records was searched.'), `explore names: coverage says only names were checked (${coverage()})`);
+  check(rows().length === 2 && anchors().join('|') === 'Open picture|Open picture' && /2 files in My pics have “canal” in the name/.test(text()), 'explore names: matching names with their anchors');
+  check(buttons('All vaults').every(b => b.disabled) && !calls.some(c => c.startsWith('find:')), 'explore names: this vault only, with no engine search');
+  await media('recording');
+  check(await until(() => !!document.querySelector('[data-part=none]')) && rows().length === 0 && coverage().includes('File names of 1 recording in My pics checked.'), 'explore names: Recordings leaves no rows and keeps coverage');
+  await click('Broaden and search again');
+  check(await until(() => rows().length === 2) && document.querySelector<HTMLSelectElement>('select[aria-label="Media"]')!.value === 'all', 'explore names: Broaden returns to all media');
+  // No results (contract `explore:none`).
+  await scene('explore-none', 'No result within this scope');
+  check(/Check coverage before concluding absence/.test(text()) && /Nothing found in the 12 items searched\. That does not show it is not there\./.test(text()), 'explore none: says so without claiming absence');
+  check(coverage().includes('By meaning · My pics · all media') && coverage().includes('Searched 12 items of 70 in My pics.'), 'explore none: scope and coverage stay');
+  check(enabled('Broaden and search again') && enabled('Process missing coverage'), 'explore none: offers Broaden and Process missing coverage');
+  await click('Broaden and search again');
+  check(await until(() => calls.includes('find:meaning::3')) && /all 3 vaults/.test(coverage()) && /is not searched: This vault is not open/.test(coverage()), 'explore none: Broaden searches every vault and says which were not searched');
+  await click('Exact words');
+  check(await until(() => /No exact match in descriptions and notes of 9 records/.test(text())) && !!document.querySelector('[data-part=none]') && coverage().includes('Exact words · all 3 vaults · all media'), 'explore none: Exact words keeps the scope and says what it searched');
+  await click('Process missing coverage');
+  check(calls.includes('makeSearchable?'), 'explore none: Process missing coverage opens Make searchable');
 }
 
 const scene = location.hash.slice(1);

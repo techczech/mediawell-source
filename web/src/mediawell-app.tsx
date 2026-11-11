@@ -21,7 +21,7 @@ import { UNCONFIRMED } from './vault-api';
 import { ModelsScreen } from './models-screen';
 import { VaultStatus, WORKLIST, type ProcessView } from './process-worklist';
 import { ShelfScreen } from './model-shelf';
-import { FindScreen, locate } from './find-screen';
+import { FindScreen, locate, type SearchMethod } from './find-screen';
 import { useModelWork } from './models-session';
 import { vaultItemsLine } from './vault-frame';
 import { isReadableDocument } from './document-screen';
@@ -317,6 +317,8 @@ export default function MediaWellApp() {
   const [place,setPlace]=useState<Place>('files');
   const [shelfFocus,setShelfFocus]=useState<string|null>(null);
   const [findQuery,setFindQuery]=useState('');
+  /** The method Explore opens with: Exact words from Make searchable, otherwise by meaning. */
+  const [findMethod,setFindMethod]=useState<SearchMethod>('meaning');
   const openedId=session.current?.view.vaultId;
   // Keep task progress alive while moving among vault screens.
   const vaultWork=useModelWork(openedId ?? '');
@@ -338,7 +340,7 @@ export default function MediaWellApp() {
     ...(place==='models'? triageCommands:[]),
     { id: 'place-files',label: 'Show Files',shortcut: '',run: () => setPlace('files') },
     { id: 'place-process',label: 'Show Process and triage',shortcut: '',run: () => openProcess() },
-    { id: 'place-explore',label: 'Show Explore',shortcut: '',run: () => { setFindQuery(''); setPlace('find'); } },
+    { id: 'place-explore',label: 'Show Explore',shortcut: '',run: () => { setFindQuery(''); setFindMethod('meaning'); setPlace('find'); } },
   ]:[];
   const commands=[...app.commands.map(command => command.id==='browse-open'&&exampleOpen? { ...command,run: () => { const gate=leaveExample();
         if(gate===true)
@@ -355,8 +357,8 @@ export default function MediaWellApp() {
   useEffect(() => setCameFrom(null),[openedId]);
   const waitingTasks=(vaultWork.view?.lines??[]).filter(line => line.task.review&&line.waitingCount>0);
   const sourceRoutes: SourceRoutes={
-    // The record counts what waits, not which task it belongs to: with one task waiting, triage opens at it.
-    onReview: () => openProcess({ at: 'triage',taskId: waitingTasks.length===1? waitingTasks[0].task.id:undefined }),
+    // At the task the item's waiting results came from; a record that does not say (an older engine) opens at the only task waiting, if one.
+    onReview: taskId => openProcess({ at: 'triage',taskId: taskId??(waitingTasks.length===1? waitingTasks[0].task.id:undefined) }),
     returnTo: !cameFrom? null:{ label: cameFrom==='find'? 'Back to Explore':'Back to Process and triage',go: () => { app.browse.setMode('gallery'); setPlace(cameFrom); } },
   };
   const showItem=(item: CollectionItem,hit: FindHit|null,from: 'find'|'models'|null=null) => {
@@ -368,7 +370,7 @@ export default function MediaWellApp() {
     else if(kind==='image')
       app.browse.openPicture(item.id);
     else if(isReadableDocument(item))
-      app.browse.openDocument(item.id,hit?.place.page);
+      app.browse.openDocument(item.id,hit?.place.page??hit?.place.slide);
     else
       app.browse.select(item.id,true);
   };
@@ -486,7 +488,8 @@ export default function MediaWellApp() {
         selectedCount={app.browse.selection.length}
         onSelected={selectedProcessing}
         status={vaultStatus}
-        onExplore={() => { setFindQuery(''); setPlace('find'); }}
+        onExplore={() => { setFindQuery(''); setFindMethod('meaning'); setPlace('find'); }}
+        onExploreWords={() => { setFindQuery(''); setFindMethod('words'); setPlace('find'); }}
         key={session.current.view.vaultId}
         session={session}
         shell={here}
@@ -507,9 +510,15 @@ export default function MediaWellApp() {
         browse={app.browse}
         shell={here}
         initial={findQuery}
+        initialMethod={findMethod}
         status={vaultStatus}
-        onBack={() => setPlace('files')}
-        onOpenHere={(item,hit) => { setFindQuery(app.queryInput.current?.value??''); showItem(item,hit,'find'); }}
+        itemsLine={vaultItemsLine(app.browse)}
+        onVaults={toVaults}
+        onNew={() => setCreating(true)}
+        onSwitch={id => void session.enter(id)}
+        onFiles={() => setPlace('files')}
+        onModels={() => openProcess()}
+        onOpenHere={(item,hit,searched) => { if(searched) { setFindQuery(searched.query); setFindMethod(searched.method); } showItem(item,hit,'find'); }}
         onOpenElsewhere={(id,hit) => { pendingHit.current={ vaultId: id,hit,until: Date.now()+30000 };
           void session.enter(id).then(done => { if(!done)
             pendingHit.current=null; }); }}
@@ -529,7 +538,7 @@ export default function MediaWellApp() {
         status={vaultProgress}
         onModels={() => openProcess()}
         files={{ running: vaultWork.view?.running ? { name: vaultWork.view.running.task.name, done: vaultWork.view.running.run.done, of: vaultWork.view.running.of } : null, onProcessSelected: () => openProcess(), onProcess: () => openProcess() }}
-        onFind={query => { setFindQuery(query); setPlace('find'); }}
+        onFind={query => { setFindQuery(query); setFindMethod('meaning'); setPlace('find'); }}
         routes={sourceRoutes}
         onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }}
         banners={banners}

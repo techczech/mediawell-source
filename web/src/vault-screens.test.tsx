@@ -150,7 +150,7 @@ const PICS_NAMES = ['Canal-01.jpg', 'Street-02.jpg', 'Interview-01.wav', 'Notes.
 const picsPath = (name: string) => `${PICS_FOLDER}/${name}`;
 const files = { away: new Set<string>(), running: false, items: PICS_NAMES.length, records: {} as Record<string, ItemRecord>, calls: [] as string[] };
 const bare = (path: string): ItemRecord => ({ path, kind: 'image', original: 'available', accepted: [], pending: 0, tags: { person: [], machine: [] }, notes: '', revision: null });
-const described = (path: string): ItemRecord => ({ ...bare(path), revision: 'f'.repeat(64), pending: 1,
+const described = (path: string): ItemRecord => ({ ...bare(path), revision: 'f'.repeat(64), pending: 1, pendingTasks: [{ taskId: 'describe-pictures', count: 1 }],
   accepted: [{ field: 'description', text: 'A footbridge crosses a canal. Writing is too small to read.', model: 'Qwen2.5-VL 3B', provider: null, instructionVersion: 'describe-pictures.1', generatedAt: '2026-11-10T09:00:00Z' },
     { field: 'tags', text: 'bridge, canal', model: 'Qwen2.5-VL 3B', provider: null, instructionVersion: 'list-topics.1', generatedAt: '2026-11-10T09:01:00Z' }],
   tags: { person: ['my walk'], machine: ['bridge', 'canal'] }, notes: 'Taken on the towpath.' });
@@ -168,7 +168,9 @@ const tasksFake = {
   searchReadiness: async () => ({ blocked: null, model: { name: 'Recording search', status: 'ready', sizeBytes: 0, downloadBytes: 0 } }),
   // As the engine answers once main sends the stored folders: an away folder's record is read, its original is not reached.
   itemRecord: async (_vault: string, path: string) => { files.calls.push(`itemRecord:${path.split('/').pop()}`); const found = files.records[path] ?? bare(path); return files.away.size ? { ...found, original: 'away', checked: false } : { ...found, checked: true }; },
-  find: async (vaults: string[], request: { query?: string }) => { files.calls.push(`find:${request.query}`); return sourceHits(vaults); },
+  // Triage asks for the queue of one task: the fake answers an empty page and remembers which task it was.
+  reviewItems: async (_vault: string, taskId: string) => { files.calls.push(`reviewItems:${taskId}`); return { items: [], nextOffset: null, unreadable: 0 }; },
+  find: async (vaults: string[], request: { query?: string; method?: string }) => { files.calls.push(`find:${request.query}:${request.method ?? 'meaning'}`); return sourceHits(vaults, request.method); },
   recordStates: async (_vault: string, paths: string[]) => {
     files.calls.push(`recordStates:${paths.length}`);
     return Object.fromEntries(paths.map(path => [path, files.records[path] ? { fields: files.records[path].accepted.map(entry => entry.field), pending: files.records[path].pending } : { fields: [], pending: 0 }]));
@@ -237,13 +239,14 @@ async function sourceFetch(url: string): Promise<Response | null> {
   if (/\/associated-text\?/.test(url) && item.name === 'Interview-01.wav') return respond({ association: link, mime: 'text/plain', text: TRANSCRIPT });
   return null;
 }
-const sourceHits = (vaults: string[]) => ({ vaults: vaults.map(vault_id => ({ vault_id, searched: true, kinds: { pdf: { items: 1, places: 5 }, audio: { items: 1, places: 3 } } })),
+const sourceHits = (vaults: string[], method?: string) => ({ ...(method === 'words' ? { method: 'words', terms: ['canal', 'lock'] } : {}),
+  vaults: vaults.map(vault_id => ({ vault_id, searched: true, kinds: { pdf: { items: 1, places: 5 }, audio: { items: 1, places: 3 } }, ...(method === 'words' ? { words: { records: 3, fields: { 'record:description': 1 }, places: 5, passages: 3 } } : {}) })),
   hits: [{ id: 'h1', vault_id: hex(PICS), path: picsPath('Notes.pdf'), name: 'Notes.pdf', kind: 'pdf', text: 'Made-up words on page 3 of five.', place: { page: PAGE }, score: 0.8 },
     { id: 'h2', vault_id: hex(PICS), path: picsPath('Interview-01.wav'), name: 'Interview-01.wav', kind: 'audio', text: 'Near the second lock, I think, but I am not sure.', place: { start: MOMENT, end: MOMENT + 20 }, score: 0.7 }] });
 const audioRecord = (path: string): ItemRecord => ({ ...bare(path), kind: 'audio', revision: 'e'.repeat(64),
   accepted: [{ field: 'summary', text: 'Two people talk about a canal walk and where a footbridge was.', model: 'Gemma 3 4B', provider: null, instructionVersion: 'summarise-recordings.2', generatedAt: '2026-11-09T15:00:00Z' }],
   tags: { person: ['oral history'], machine: ['canal', 'interview'] }, notes: '' });
-const docRecord = (path: string): ItemRecord => ({ ...bare(path), kind: 'pdf', revision: 'd'.repeat(64), pending: 2,
+const docRecord = (path: string): ItemRecord => ({ ...bare(path), kind: 'pdf', revision: 'd'.repeat(64), pending: 2, pendingTasks: [{ taskId: 'read-scans', count: 2 }],
   accepted: [{ field: 'scanned-text', text: 'Field notes. Made-up words on five pages.', model: 'GPT-4.1 mini', provider: 'OpenAI', instructionVersion: 'read-scans.1', generatedAt: '2026-11-08T12:00:00Z' }],
   tags: { person: [], machine: ['notes'] }, notes: 'Page 3 has the lock numbers.' });
 const plantSources = () => {
@@ -256,14 +259,15 @@ const openTile = async (name: string) => { (await until(() => tile(name), name))
 /** The built page sits in src/, PDF.js's worker and data one folder up (vite.pdfjs.ts), where the app's own page finds them
  *  beside it. Before the first PDF opens, a base element points the reader there; the fixture's own requests are absolute. */
 const pdfjsBeside = () => { if (!document.querySelector('base')) { const base = document.createElement('base'); base.href = new URL('../', location.href).href; document.head.prepend(base); } };
-/** Explore, a search, and the result at its anchor. */
-const openHit = async (name: string) => {
+/** Explore, a search (by meaning, or the method named), and the result at its anchor. */
+const openHit = async (name: string, method?: string) => {
   pdfjsBeside();
   await click('.vf-places button', 'Explore');
-  const input = await until(() => q('.aw-find input') as HTMLInputElement | null, 'the Explore find box');
+  const input = await until(() => q('.mx-ex-find input[aria-label=Find]') as HTMLInputElement | null, 'the Explore find box');
   await typeInto(input, 'canal lock');
-  input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
-  const hit = await until(() => all('.mx-hit button.open').find(button => button.textContent!.includes(name)), `the ${name} result`);
+  input.form!.requestSubmit();
+  if (method) { await until(() => q('.mx-hit'), 'the results'); await click('button[aria-pressed]', method); await until(() => q(`button[aria-pressed=true]`) && byText('button[aria-pressed=true]', method) && q('.mx-hit'), `results found by ${method}`); }
+  const hit = await until(() => all('.mx-hit').find(row => row.querySelector('.mx-hit-body b')?.textContent!.startsWith(name))?.querySelector<HTMLElement>('[data-anchor]'), `the ${name} result`);
   hit.click(); await delay(40);
 };
 
@@ -385,7 +389,7 @@ async function checks() {
     await until(() => text('.vf-note').includes('Photos is on Photo Disk, which is not connected.'), 'the folder note');
     check(text('.vf-note').includes('Its items are not shown.'), 'the note says what is left out');
     check(!!byText('.vf-note button', 'choose where it moved…'), 'the way to put it right is offered');
-    check(!!q('.chip.warn') && text('.chip.warn').includes('not connected'), 'the chip says not connected');
+    check(!!byText('.vf-folderpop span', 'Photos · away'), 'the folder list marks the folder away');
     check(!q('.fo-primary'), 'no stray Choose another folder button inside a vault');
   });
 
@@ -401,8 +405,8 @@ async function checks() {
   await section('vault home: chips, counts, record', async () => {
     await intoVault('Lecture archive');
     await until(() => all('.vf-folderpop button').length === 4, 'four chips');
-    check(text('.vf-folderpop').includes('All'), 'All chip');
-    check(text('.aw-loc').startsWith('Lecture archive') && /, 32 items/.test(text('.aw-loc')), 'location is the vault name and its real item count');
+    check(!!byText('.vf-folderpop button', 'All folders', false), 'All chip');
+    check(text('.aw-loc').startsWith('Lecture archive') && /\b32 items$/.test(text('.aw-loc')), 'location is the vault name and its real item count');
     check(text('.vf-record').includes('Record folder') && text('.vf-record').includes('~/Documents/Teaching/Lecture archive record'), 'the record folder is named with its place');
     check(!text('.vf-record').includes('up to date'), 'no claim the record is up to date without data');
     check(!byText('button', 'Browse by tag') && !byText('button', 'Works'), 'no tag or works controls without data');
@@ -532,7 +536,7 @@ async function checks() {
     nextFolderChoice = [issue('More', '~/More', null)];
     await click('.fo-pop [role=menuitem]', 'Add a folder…');
     await until(() => calls.includes('addFolders:1'), 'added');
-    await until(() => q('.vf-chips') && all('.vf-folderpop button').length === 4, 'the new folder is a chip');
+    await until(() => all('.vf-folderpop button').length === 4, 'the new folder is a chip');
     (q('[aria-label="Folder menu"]') as HTMLElement).click();
     await click('.fo-pop [role=menuitem]', 'Rename vault…');
     const input = await until(() => q('.vf-dialog input') as HTMLInputElement, 'rename dialog');
@@ -672,12 +676,13 @@ async function checks() {
     check(all('.aw-bar').length === 1 && !q('.vf-note.banner'), 'no third bar');
     await click('[data-part=pending] button', 'Review proposal');
     await until(() => q('section[aria-label=Triage]'), 'Review proposal opens triage');
+    await until(() => files.calls.includes('reviewItems:describe-pictures'), 'triage opens at the task the waiting result came from');
     check(q('.vf-places button[aria-pressed=true]')?.textContent === 'Process and triage', 'triage is in Process and triage');
   });
 
   await sourceSection('source: document at its page', async () => {
     await intoPics();
-    await openHit('Notes.pdf');
+    await openHit('Notes.pdf', 'Exact words');
     await until(() => text('.do-cap') === `Notes.pdf, page ${PAGE} of 5`, 'the document at the page of the result', 20000);
     check(q('.do-pgw.sel')?.getAttribute('aria-label') === `Page ${PAGE}`, 'the page of the result is the one shown');
     await until(() => text('.sr').includes('Field notes.'), 'the record beside the page');
@@ -687,7 +692,8 @@ async function checks() {
     same([text('[data-part=person-categories]'), text('[data-part=machine-categories]')], ['None', 'notes'], 'no categories of the person are claimed');
     await click('.sr-foot button', 'Back to Explore');
     await until(() => q('.mx-hit'), 'Back to Explore shows the results again');
-    check(files.calls.filter(call => call === 'find:canal lock').length === 2, 'the same words are searched again on the way back');
+    same(files.calls.filter(call => call.startsWith('find:')), ['find:canal lock:meaning', 'find:canal lock:words', 'find:canal lock:words'], 'the same words are searched again on the way back, the same way');
+    check(byText('button[aria-pressed=true]', 'Exact words'), 'Explore shows the method the results were found with');
   });
 
   await sourceSection('source: recording at its moment', async () => {

@@ -1628,9 +1628,23 @@ class FilesRecordTests(Base):
                                                'instructionVersion': 'describe.1', 'generatedAt': '2026-11-10T09:00:00Z'})
         self.assertNotIn('NO ENTRY', json.dumps(seen['accepted']))
         self.assertEqual(seen['pending'], 1)
+        self.assertEqual(seen['pendingTasks'], [{'taskId': 'scans', 'count': 1}])
         self.assertEqual((seen['kind'], seen['original'], seen['checked'], seen['shortened']), ('image', 'available', True, False))
         self.assertEqual(seen['revision'], self.store().load(path)._base)
         self.assertEqual(self.verb('recordStates', paths=[path, f'{ONE}/none.jpg']), {path: {'fields': ['description', 'tags'], 'pending': 1}, f'{ONE}/none.jpg': {'fields': [], 'pending': 0}})
+
+    def test_waiting_proposals_name_their_tasks_most_first(self):
+        path = self.recorded()
+        store = self.store()
+        record = store.load(path)
+        digest = record.meta['fingerprint']
+        record.propose('summary', 'A walk.', model='fake-reader', instruction_version='sum.1', input_digest=digest, task='summaries')
+        record.propose('topics', 'canal', model='fake-reader', instruction_version='topics.1', input_digest=digest, task='summaries')
+        record.propose('caption', 'No task.', model='fake-reader', instruction_version='cap.1', input_digest=digest)
+        store.save(record)
+        seen = self.verb('itemRecord', path=path)
+        self.assertEqual(seen['pending'], 4)
+        self.assertEqual(seen['pendingTasks'], [{'taskId': 'summaries', 'count': 2}, {'taskId': 'scans', 'count': 1}])
 
     def test_person_tags_and_notes_stay_apart_from_machine_tags(self):
         seen = self.verb('itemRecord', path=self.recorded())
@@ -1640,7 +1654,7 @@ class FilesRecordTests(Base):
     def test_an_item_without_a_record_says_so(self):
         write(self.one, 'Street-02.jpg', 'street')
         seen = self.verb('itemRecord', path=f'{ONE}/Street-02.jpg')
-        self.assertEqual((seen['accepted'], seen['pending'], seen['revision'], seen['original']), ([], 0, None, 'available'))
+        self.assertEqual((seen['accepted'], seen['pending'], seen['pendingTasks'], seen['revision'], seen['original']), ([], 0, [], None, 'available'))
         self.assertEqual(seen['tags'], {'person': [], 'machine': []})
 
     def test_text_is_capped_and_says_so(self):
