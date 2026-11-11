@@ -815,5 +815,70 @@ def _nfd(text):
     return unicodedata.normalize('NFD', text)
 
 
+class DuplicateKeyTests(Base):
+    """A YAML mapping that names a key twice is ambiguous: a loader keeps the last one and silently drops the rest.
+    Every record and vault file refuses it as corrupt, and a write never replaces it."""
+
+
+    def test_a_merge_cannot_hide_a_repeated_key(self):
+        from rag_worker.vault_record import CorruptRecord, _load_yaml
+        for text in ('extra:\n  <<: {left: one, left: two}\n',
+                     'extra:\n  <<: [{left: one, left: two}, {right: three}]\n',
+                     'extra:\n  <<: {left: one}\n  <<: {left: two}\n'):
+            with self.subTest(text=text), self.assertRaises(CorruptRecord):
+                _load_yaml(text)
+        self.assertEqual(_load_yaml('extra:\n  <<: [{left: one}, {right: three}]\n')['extra'], {'left': 'one', 'right': 'three'})
+
+    def test_inline_merges_and_their_overrides_still_load(self):
+        from rag_worker.vault_record import _load_yaml
+        self.assertEqual(_load_yaml('extra:\n  <<: {left: one}\n  right: two\n')['extra'], {'left': 'one', 'right': 'two'})
+        self.assertEqual(_load_yaml('extra:\n  <<: {left: one}\n  left: two\n')['extra'], {'left': 'two'})
+        from rag_worker.vault_record import CorruptRecord
+        with self.assertRaises(CorruptRecord):
+            _load_yaml('extra:\n  <<: {left: one}\n  right: two\n  right: three\n')
+    def test_duplicate_keys_at_any_depth_make_an_item_record_corrupt_and_left_alone(self):
+        self.new_record('talks/a.mp3'); self.new_record('talks/b.mp3')
+        rec = self.store.load('talks/a.mp3'); rec.set_tags(['mine']); self.store.save(rec)
+        f = self.rec_file('talks/a.mp3'); good = f.read_text()
+        for damaged in (good.replace('kind: audio\n', 'kind: audio\nkind: audio\n'),
+                        good.replace('  tags:\n  - mine\n', '  tags:\n  - mine\n  tags: []\n'),
+                        good.replace('kind: audio\n', 'kind: audio\nmachine:\n  entries:\n    d:\n      active: {text: a, text: b}\n')):
+            with self.subTest(damaged=damaged):
+                self.assertNotEqual(damaged, good)
+                f.write_text(damaged)
+                before = f.read_bytes()
+                with self.assertRaises(vr.CorruptRecord):
+                    self.store.load('talks/a.mp3')
+                rows, problems = self.store.rebuild_all()
+                self.assertEqual(([r.path for r in rows], [p.record for p in problems]), (['talks/b.mp3'], ['talks/a.mp3.md']))
+                with self.assertRaises(vr.ConflictError):   # the copy read before the damage cannot replace it
+                    self.store.save(rec)
+                self.assertEqual(f.read_bytes(), before)
+
+    def test_duplicate_keys_make_a_vault_file_corrupt_and_left_alone(self):
+        for name in ('tasks', 'selections', 'works'):
+            with self.subTest(name=name):
+                file = self.store.load_vault_file(name)
+                file.meta['entries'].append({'id': 'kept'})
+                self.store.save(file)
+                f = self.tmp / 'records' / '_multiwell' / f'{name}.md'
+                text = f.read_text()
+                f.write_text(text.replace('\n---\n', '\nentries: []\n---\n', 1))   # a second, empty `entries` after the real one
+                before = f.read_bytes()
+                self.assertIn(b'entries: []', before)
+                with self.assertRaises(vr.CorruptRecord):
+                    self.store.load_vault_file(name)
+                with self.assertRaises(vr.ConflictError):
+                    self.store.save(file)
+                self.assertEqual(f.read_bytes(), before)
+
+    def test_distinct_keys_and_the_writer_round_trip(self):
+        rec = self.new_record()
+        rec.meta['person'] = {'tags': ['a', 'b'], 'notes': 'n'}
+        rec.meta['unknown'] = {'x': 1, 'y': {'x': 2}}   # the same key in different mappings is fine
+        self.store.save(rec)
+        self.assertEqual(self.store.load('talks/a.mp3').meta['unknown'], {'x': 1, 'y': {'x': 2}})
+
+
 if __name__ == '__main__':
     unittest.main()

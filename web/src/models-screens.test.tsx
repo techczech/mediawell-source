@@ -19,6 +19,7 @@
 //         searchable-meaning searchable-text searchable-blocked searchable-setup searchable-packages searchable-localoff searchable-remote   (contract `searchable`)
 //         explore-meaning explore-words explore-names explore-none                                                    (contract `explore`)
 //         failures-unknown failures-reported failures-retry failures-run                                              (contract `failures`, its three states; run: one run's list)
+//         organise-categories organise-gallery organise-empty explore-gallery                    (ticket 14: contracts `organise` and `explore:gallery`)
 import { createRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ModelsScreen } from './models-screen';
@@ -31,7 +32,7 @@ import type { VaultSession } from './vault-session';
 import type { BrowseController } from './mediawell-browse-controller';
 import type { Command } from './session-types';
 import type { JobProgress, PlanView, SetupState } from '../../desktop/mediawell-runtime-setup.mjs';
-import { GENERIC_REASON, UNKNOWN_REASON, type FailedItem, type ReasonFilter, type TaskBridge, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type FindRequest, type OfferedModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
+import { GENERIC_REASON, UNKNOWN_REASON, type FailedItem, type ReasonFilter, type ArchiveRow, type Organisation, type OrganisationDraft, type TaskBridge, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type FindRequest, type OfferedModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
 import './session-styles.css';
 import './archive-desktop.css';
 import './mediawell-views.css';
@@ -94,7 +95,7 @@ function world(name: string): World {
     w.offered.push({ source: 'openai', id: 'gpt-5-mini', name: 'GPT-5 mini', reads: ['text', 'document', 'pdf'], runs: 'leaves', provider: 'OpenAI', issue: null });
     w.tasks.push(task('Summarise papers', ['document', 'pdf'], { source: 'openai', id: 'gpt-5-mini' }, { review: true }));
   }
-  if (name.startsWith('searchable-') || name.startsWith('explore-')) return searchWorld(w, name);
+  if (name.startsWith('searchable-') || name.startsWith('explore-') || name.startsWith('organise-')) return searchWorld(w, name);
   // Process and triage, the four states of the drawing. Counts are the walkthrough's reference numbers, synthetic here.
   if (name.startsWith('process-') || name.startsWith('task-') || name.startsWith('blocker-') || name.startsWith('compare-') || name.startsWith('failures-')) {
     const embed = (items: number, embedded = 0) => ({ items, embedded, changed: 0, waiting: items - embedded, places: embedded, words: 0 });
@@ -191,6 +192,62 @@ const searchAnswer = () => { const whole = W.tasks.find(t => t.output.kind === '
   return { ...structuredClone(W.plan), searchRun: whole?.lastRun ? { taskId: whole.id, runId: whole.lastRun.runId, state: whole.lastRun.state } : null }; };
 let removeFails = false;
 
+// ---- Organise (ticket 14): saved organisation and a person's categories, as the engine answers them ----
+type Org = { entries: Organisation[]; revision: string | null; rows: ArchiveRow[]; records: Record<string, string>; n: number };
+let ORG: Org | null = null;
+const refusedBy = (verb: string, why: string) => new Error(`Error invoking remote method 'mediawell:task-${verb}': BrowseRefused: ${why}`);
+const STALE_ORG = 'Your saved organisation changed since it was shown, so nothing was saved. Reload it and try again.';
+const STALE_RECORD = "This item's record changed since it was shown, so its categories were not saved. Reload it and try again.";
+const orgRow = (name: string, kind: string, person: string[], made: string[] = [], description = ''): ArchiveRow => ({ path: `${hex(10)}/${name}`, kind, tags: [...person, ...made.filter(tag => !person.includes(tag))], person, description });
+const CANALS: Organisation = { id: '0123456789abcdef', type: 'gallery', name: 'Canals and bridges', created_at: '2026-11-10T10:00:00Z', updated_at: '2026-11-10T10:00:00Z', filter: { category: 'Waterways', kinds: ['image'] }, layout: 'gallery' };
+function orgWorld(scene: string): Org {
+  const rows = [orgRow('Canal-01.jpg', 'image', ['Waterways', 'Bridges'], ['bridge'], 'A footbridge crosses a canal.'), orgRow('Street-02.jpg', 'image', ['Streets'], [], 'A narrow street at dusk.'),
+    orgRow('Canal-02.jpg', 'image', [], ['Waterways'], 'A towpath beside the canal.'), orgRow('Interview-01.wav', 'audio', ['Waterways'], [], 'We walked over the bridge.'), orgRow('Notes.pdf', 'pdf', [], [], 'The bridge was rebuilt.')];
+  const saved = scene === 'explore-gallery' || scene === 'organise-gallery' ? [structuredClone(CANALS)] : [];
+  return { entries: saved, revision: saved.length ? 'rev-1' : null, rows, records: Object.fromEntries(rows.map(row => [row.path, 'r0'])), n: 1 };
+}
+function orgArchive(tag?: string, kinds?: string[]) {
+  calls.push(`archive:${tag ?? ''}:${kinds?.join('+') ?? ''}`);
+  const rows = ORG!.rows.filter(row => (!tag || row.tags.includes(tag)) && (!kinds || kinds.includes(row.kind)));
+  return { items: structuredClone(rows), categories: [...new Set(ORG!.rows.flatMap(row => row.tags))].sort(), nextOffset: null, unreadable: 0 };
+}
+const organiseFake = {
+  organisations: async () => { calls.push('organisations'); return ORG ? { entries: structuredClone(ORG.entries), revision: ORG.revision } : { entries: [], revision: null }; },
+  saveOrganisation: async (_vault: string, entry: OrganisationDraft, revision: string | null) => {
+    calls.push(`saveOrganisation:${JSON.stringify(entry)}:${revision}`); await delay(20);
+    const org = ORG!;
+    if (revision !== org.revision) throw refusedBy('saveOrganisation', STALE_ORG);
+    if (!entry.name.trim()) throw refusedBy('saveOrganisation', 'Give it a name of up to 120 characters.');
+    const at = entry.id ? org.entries.findIndex(old => old.id === entry.id) : -1;
+    const made: Organisation = { ...entry, id: entry.id ?? `${'f'.repeat(15)}${org.entries.length}`, created_at: at >= 0 ? org.entries[at].created_at : '2026-11-11T09:00:00Z', updated_at: `2026-11-11T09:0${org.n}:00Z` } as Organisation;
+    if (at >= 0) org.entries[at] = made; else org.entries.push(made);
+    org.revision = `rev-${++org.n}`;
+    return { entries: structuredClone(org.entries), revision: org.revision, entry: structuredClone(made) };
+  },
+  removeOrganisation: async (_vault: string, id: string, revision: string | null) => {
+    calls.push(`removeOrganisation:${id}:${revision}`);
+    const org = ORG!;
+    if (revision !== org.revision) throw refusedBy('removeOrganisation', STALE_ORG);
+    org.entries = org.entries.filter(entry => entry.id !== id); org.revision = `rev-${++org.n}`;
+    return { entries: structuredClone(org.entries), revision: org.revision };
+  },
+  itemRecord: async (_vault: string, path: string) => {
+    const row = ORG?.rows.find(entry => entry.path === path);
+    calls.push(`itemRecord:${path.split('/').pop()}`);
+    return { path, kind: row?.kind ?? 'image', original: 'available', checked: true, accepted: [], pending: 0, notes: '', revision: ORG?.records[path] ?? null,
+      tags: { person: [...(row?.person ?? [])], machine: (row?.tags ?? []).filter(tag => !(row?.person ?? []).includes(tag)) } };
+  },
+  setCategories: async (_vault: string, path: string, tags: string[], revision: string | null) => {
+    calls.push(`setCategories:${path.split('/').pop()}:${tags.join('+')}:${revision}`); await delay(20);
+    const org = ORG!, row = org.rows.find(entry => entry.path === path)!;
+    if (revision !== org.records[path]) throw refusedBy('setCategories', STALE_RECORD);
+    const made = row.tags.filter(tag => !row.person!.includes(tag));
+    row.person = [...tags]; row.tags = [...tags, ...made.filter(tag => !tags.includes(tag))];
+    org.records[path] = `r${++org.n}`;
+    return { saved: true as const, path, revision: org.records[path], tags: { person: [...tags], machine: made } };
+  },
+};
+
 // Processing setup (desktop/mediawell-runtime-setup.mjs) for one vault task: a synthetic plan with exact bytes, a
 // preparation that becomes verified, and an activation that makes the generation packages ready. No package exists.
 // `lose`: the step whose reply is lost after main did it (a begin that left a paused stage, or a finished activation).
@@ -271,7 +328,8 @@ window.archiveDesktop = {
       if (action === 'edit') { W.queue[at].proposals[0].edited_text = text; W.queue[at].revision += '-edited'; }
       else { W.queue.splice(at, 1); W.cover.kinds.image!.waitingBy!['describe-pictures']--; }
       return {saved:true}; },
-    archiveItems: async () => ({items:[],categories:[],nextOffset:null,unreadable:0}),
+    archiveItems: async (_vault: string, offset?: number, tag?: string, kinds?: string[]) => ORG ? orgArchive(tag, kinds) : ({items:[],categories:[],nextOffset:null,unreadable:0}),
+    ...organiseFake,
     run: async (_vault: string, id: string) => { calls.push(`run:${id}`); return { cancelled: true as const }; },
     pause: async (_vault: string, id: string) => { calls.push(`pause:${id}`); return run('paused', 47, 81); }, stop: async (_vault: string, id: string) => { calls.push(`stop:${id}`); return run('stopped', 47, 81); },
     failures: async (_vault: string, id: string, offset = 0, reason?: ReasonFilter) => { calls.push(`failures:${id}:${offset}${reason === undefined ? '' : `:${JSON.stringify(reason)}`}`);
@@ -366,11 +424,13 @@ let root: ReturnType<typeof createRoot> | null = null;
 function draw(scene: string) {
   W = world(scene);
   PREPARE.jobs = []; PREPARE.listeners.clear(); PREPARE.slow = scene === 'task-prepare-running'; PREPARE.lose = null; PREPARE.outcome = null; PREPARE.unrecorded = false; PREPARE.pending = false; PREPARE.active = { kind: 'bundled-base', groups: ['base'], identity: null };
-  here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('failures-') || scene.startsWith('triage-') || scene.startsWith('task-') || scene.startsWith('blocker-') || scene.startsWith('compare-') || scene.startsWith('searchable-') || scene.startsWith('explore-') ? 'My pics' : 'Housing histories');
+  here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('failures-') || scene.startsWith('triage-') || scene.startsWith('task-') || scene.startsWith('blocker-') || scene.startsWith('compare-') || scene.startsWith('searchable-') || scene.startsWith('explore-') || scene.startsWith('organise-') ? 'My pics' : 'Housing histories');
   offered = [];
   FOUND = found(scene);
   WORDS = words(scene);
   EXPLORE = scene.startsWith('explore-') ? exploreFind(scene) : null;
+  ORG = scene.startsWith('organise-') || scene === 'explore-gallery' ? orgWorld(scene) : null;
+  if (ORG && scene !== 'organise-empty') W.tasks.push(task('Suggest categories', ['image'], GEN, { output: { kind: 'tags', field: 'tags' } }));
   FIND_COVER = scene.startsWith('explore-') ? { [hex(1)]: EXPLORE_COVER } : !scene.startsWith('find-') ? {} : { [hex(1)]: cover([1240, 806], [100, 10]), [hex(2)]: cover([212, 212]), [hex(3)]: cover([8312, 0]) };
   if (scene === 'find-all') FIND_COVER[hex(2)] = cover([300, 212]);
   root?.unmount();
@@ -381,6 +441,8 @@ function draw(scene: string) {
   else if (scene.startsWith('failures-')) wrap(<ModelsHarness start={{ at: 'failures', taskId: 'describe-pictures', ...(scene === 'failures-run' ? { runId: 'run1' } : {}) }} onShelf={() => {}} onProcessing={() => {}} />);
   else if (scene.startsWith('models-')) wrap(<ModelsSettingsPage />);
   else if (scene.startsWith('searchable-')) wrap(<ModelsHarness start={{ at: 'searchable' }} onShelf={() => {}} onProcessing={() => {}} />);
+  else if (ORG) wrap(<ExploreHarness browse={exploreBrowse()} shell={shellOf()} initial="" onOpenHere={it => { calls.push(`openHere:${it.name}`); }} onOpenElsewhere={() => {}}
+    onMakeSearchable={() => { calls.push('makeSearchable?'); }} onReviewCategories={id => { calls.push(`triage:${id}`); }} />);
   else if (scene.startsWith('explore-')) wrap(<ExploreHarness browse={exploreBrowse()} shell={shellOf()} initial={scene === 'explore-names' ? 'canal' : scene === 'explore-none' ? 'zeppelin' : 'bridge'}
     initialMethod={scene === 'explore-words' ? 'words' : scene === 'explore-names' ? 'names' : 'meaning'} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}`); }} onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
   else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-') || scene.startsWith('compare-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : scene === 'task-waiting' ? { at: 'task', taskId: 'describe-pictures' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : scene.startsWith('compare-') ? { at: 'compare', taskId: 'describe-pictures', runId: 'sample-one' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
@@ -909,6 +971,7 @@ async function checks() {
   check([...document.querySelectorAll('.mx-hit mark')].map(mark => mark.textContent).join('|') === 'footbridge|Footbridge', 'find words: the engine\'s offsets mark the words');
   check(/Canal-01\.jpg in description/.test(text()) && /Interview 12\.mp3 at 12:30/.test(text()), 'find words: each result names its field or moment');
   await searchChecks(scene);
+  await organiseChecks(scene);
   document.getElementById('result')!.textContent = failures.length ? `FAIL\n${failures.join('\n')}` : 'PASS';
 }
 
@@ -1072,6 +1135,104 @@ async function searchChecks(scene: (name: string, ready: string) => Promise<void
   check(calls.includes('makeSearchable?'), 'explore none: Process missing coverage opens Make searchable');
 }
 
+// ---- Organise and a saved gallery (ticket 14: contracts `organise` categories, gallery, empty and `explore:gallery`) ----
+const pick = async (label: string, value: string) => { const el = document.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!; Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(el, value); el.dispatchEvent(new Event('change', { bubbles: true })); await delay(80); };
+const orgRowOf = (name: string) => document.querySelector<HTMLElement>(`.og-row[data-path$="/${name}"]`);
+const tagsOf = (el: Element | null, by: string) => [...(el?.querySelectorAll(`.og-row-head .og-tag[data-by=${by}]`) ?? [])].map(tag => tag.textContent);
+const within = async (el: HTMLElement | null, label: string) => { const b = [...(el?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(entry => entry.textContent === label); if (!b) throw new Error(`no ${label}`); b.click(); await delay(80); };
+const tiles = () => [...document.querySelectorAll('.og-saved article b')].map(b => b.textContent);
+const orgStatus = () => document.querySelector('[data-org-status]')?.textContent ?? '';
+async function intoOrganise() { await click('Organise accepted records'); await until(() => text().includes('Organise — reusable ways into the archive')); }
+
+async function organiseChecks(scene: (name: string, ready: string) => Promise<void>) {
+  // Categories (contract `organise:categories`): several memberships per item, the person's apart from the model's.
+  await scene('organise-categories', 'Saved views');
+  check(/No saved gallery yet/.test(text()) && !/not available yet/.test(text().replace('Adding moments to a playlist is not available yet.', '')), 'organise: Explore offers saved views and no longer says organisation is not available');
+  await intoOrganise();
+  check(['Categories', 'Playlist', 'Gallery'].every(label => buttons(label).some(b => b.getAttribute('role') === 'tab')) && buttons('Categories')[0].getAttribute('aria-pressed') === 'true', 'organise: three tabs, Categories first');
+  check(await until(() => !!orgRowOf('Canal-01.jpg')), 'organise categories: items are listed with their categories');
+  check(tagsOf(orgRowOf('Canal-01.jpg'), 'person').join() === 'Waterways,Bridges' && tagsOf(orgRowOf('Canal-01.jpg'), 'model').join() === 'bridge', `organise categories: Canal-01.jpg belongs to two of the person's categories and one accepted from a model (${tagsOf(orgRowOf('Canal-01.jpg'), 'person')})`);
+  check(text().includes('One item can belong to several categories.'), 'organise categories: says an item can belong to several');
+  check(!!document.querySelector('.mx-fbar') && document.querySelectorAll('.aw-bar').length <= 1, 'organise: a view of the Explore place, no extra top bar');
+  // Add a category to Street-02.jpg: only the person's tags go to the engine, with the record's revision.
+  await within(orgRowOf('Street-02.jpg'), 'Edit categories');
+  check(await until(() => !!document.querySelector('[data-part=edit-categories] input')), 'organise categories: the editor opens with the record read');
+  setValue(document.querySelector<HTMLInputElement>('[data-part=edit-categories] input')!, 'Night'); await delay(40);
+  await click('Add'); await click('Save categories');
+  check(await until(() => calls.includes('setCategories:Street-02.jpg:Streets+Night:r0')), `organise categories: Save sends the person's categories and the revision shown (${calls.filter(c => c.startsWith('setCategories')).join()})`);
+  check(await until(() => tagsOf(orgRowOf('Street-02.jpg'), 'person').join() === 'Streets,Night') && orgStatus().includes('Categories saved for Street-02.jpg.'), 'organise categories: the saved categories are read back and said');
+  // A record changed since it was shown is a conflict with a way to reload; the model's categories stay out of it.
+  await within(orgRowOf('Canal-01.jpg'), 'Edit categories');
+  check(await until(() => /Accepted from a model's suggestions: bridge\. These change only in triage\./.test(text())), 'organise categories: model categories are shown apart and are not editable here');
+  ORG!.records[`${hex(10)}/Canal-01.jpg`] = 'r-elsewhere';
+  await click('Remove Bridges'); await click('Save categories');
+  check(await until(() => text().includes(STALE_RECORD)) && buttons('Reload this record').length === 1, 'organise categories: a stale record is refused in words, with Reload this record');
+  check(tagsOf(orgRowOf('Canal-01.jpg'), 'person').join() === 'Waterways,Bridges', 'organise categories: nothing changed on a conflict');
+  await click('Reload this record');
+  check(await until(() => buttons('Save categories').length === 1), 'organise categories: the record is read again');
+  await click('Remove Bridges'); await click('Save categories');
+  check(await until(() => calls.includes('setCategories:Canal-01.jpg:Waterways:r-elsewhere')) && await until(() => tagsOf(orgRowOf('Canal-01.jpg'), 'model').join() === 'bridge'), 'organise categories: after reloading the change is saved; the model category stays');
+  await click('Review suggested categories');
+  check(calls.includes('triage:suggest-categories'), 'organise categories: Review suggested categories opens triage for the tags task');
+  await click('Playlist');
+  check(text().includes('Adding moments to a playlist is not available yet.'), 'organise playlist: the place for playlists says what is not built');
+
+  // Gallery (contract `organise:gallery`): a name keeps category, kind and layout; an empty name cannot be saved.
+  await click('Gallery');
+  check(buttons('Save gallery')[0]?.disabled === true && text().includes('Give the gallery a name to save it.'), 'organise gallery: an empty name cannot be saved');
+  await pick('Gallery category', 'Waterways'); await pick('Gallery media', 'picture');
+  check(await until(() => calls.includes('archive:Waterways:image')) && await until(() => document.querySelectorAll('.og-main article').length === 2), 'organise gallery: the preview asks for the category and kind');
+  check(document.querySelector('[data-part=gallery-words]')?.textContent === 'Pictures · Waterways · gallery', 'organise gallery: says what the gallery holds');
+  setValue(document.querySelector<HTMLInputElement>('[data-org-name]')!, '   '); await delay(40);
+  check(buttons('Save gallery')[0].disabled, 'organise gallery: a name of spaces is no name');
+  setValue(document.querySelector<HTMLInputElement>('[data-org-name]')!, 'Canals and bridges'); await delay(40);
+  check(buttons('Open in Explore')[0].disabled, 'organise gallery: nothing to open before it is saved');
+  await click('Save gallery');
+  const sent = calls.find(c => c.startsWith('saveOrganisation:'));
+  check(sent === `saveOrganisation:${JSON.stringify({ type: 'gallery', name: 'Canals and bridges', filter: { category: 'Waterways', kinds: ['image'] }, layout: 'gallery' })}:null`, `organise gallery: Save sends the name, category, kind and layout with the revision shown (${sent})`);
+  check(await until(() => orgStatus().includes('Saved “Canals and bridges”')) && !!document.querySelector('.og-list-saved li'), 'organise gallery: saved, and listed');
+  await click('Open in Explore');
+  check(await until(() => document.querySelector('[data-saved-name]')?.textContent === 'Canals and bridges'), 'explore gallery: Open in Explore reopens it by its name');
+  check(await until(() => tiles().join() === 'Canal-01.jpg,Canal-02.jpg') && document.querySelector('.og-saved [data-layout]')?.getAttribute('data-layout') === 'gallery', `explore gallery: its category, kind and layout (${tiles()})`);
+  check(document.querySelector<HTMLSelectElement>('select[aria-label="Media"]')!.value === 'picture' && /My pics · pictures/.test(document.querySelector('[data-part=searchscope]')?.textContent ?? ''), 'explore gallery: Explore\'s media and coverage line follow the gallery\'s kind');
+  // Change it to a list; someone else's save in between is a conflict, said in words, with a reload.
+  await click('Change organisation');
+  check(await until(() => document.querySelector<HTMLInputElement>('[data-org-name]')?.value === 'Canals and bridges') && buttons('Save changes').length === 1, 'organise gallery: Change organisation opens it to change');
+  await click('List');
+  ORG!.revision = 'rev-elsewhere';
+  await click('Save changes');
+  check(await until(() => orgStatus() === STALE_ORG) && buttons('Reload saved organisation').length === 1, 'organise gallery: a stale revision is a conflict with a sentence and Reload');
+  await click('Reload saved organisation'); await delay(60);
+  await click('Save changes');
+  check(await until(() => calls.some(c => c.startsWith('saveOrganisation:') && c.includes('"id":"f') && c.includes('"layout":"list"') && c.endsWith(':rev-elsewhere'))), 'organise gallery: after reloading the change saves under the new revision, keeping its id');
+  await click('Open in Explore');
+  check(await until(() => document.querySelector('.og-saved [data-layout]')?.getAttribute('data-layout') === 'list'), 'explore gallery: reopens as the list it was saved as');
+  await click('Close gallery');
+  check(await until(() => [...document.querySelectorAll('[data-part=saved-views] button[data-gallery]')].length === 1), 'explore: the closed gallery is a saved view again');
+  // Remove asks first, then removes; records are not touched.
+  await intoOrganise(); await click('Gallery');
+  await within(document.querySelector('.og-list-saved li'), 'Remove');
+  await click('Remove “Canals and bridges”');
+  check(await until(() => calls.some(c => c.startsWith('removeOrganisation:'))) && await until(() => text().includes('No saved organisation yet. Name your first view.')), 'organise: Remove asks, removes, and the empty state returns');
+
+  // Empty (contract `organise:empty`): nothing saved, and no task suggests categories.
+  await scene('organise-empty', 'Saved views');
+  await intoOrganise(); await click('Gallery');
+  check(await until(() => text().includes('No saved organisation yet. Name your first view.')), 'organise empty: says nothing is saved yet');
+  await click('Categories');
+  check(buttons('Review suggested categories')[0]?.disabled === true && text().includes('No task in this vault suggests categories yet.'), 'organise empty: no tags task, so review is not offered');
+
+  // A saved gallery reopened in Explore (contract `explore:gallery`).
+  await scene('explore-gallery', 'Canals and bridges');
+  const view = document.querySelector<HTMLButtonElement>('[data-part=saved-views] button[data-gallery]');
+  check(!!view && /Pictures · Waterways · gallery/.test(view.textContent ?? ''), 'explore gallery: the saved view names what it holds');
+  view?.click();
+  check(await until(() => document.querySelector('[data-saved-name]')?.textContent === 'Canals and bridges' && tiles().join() === 'Canal-01.jpg,Canal-02.jpg'), 'explore gallery: reopens with its category, kind and layout');
+  check(calls.includes('archive:Waterways:image'), 'explore gallery: asks the engine for its category and kind');
+  await within(document.querySelector('.og-saved article'), 'Open original');
+  check(calls.includes('openHere:Canal-01.jpg'), 'explore gallery: an item opens its original');
+}
+
 const scene = location.hash.slice(1);
 if (!scene || scene === 'check') void checks().catch(error => { document.getElementById('result')!.textContent = `FAIL\n${String(error)}\n${failures.join('\n')}`; });
 else {
@@ -1083,6 +1244,11 @@ else {
   // Sample comparison: models shows B chosen; draft is B promoted into the task view, not saved.
   if (scene === 'compare-models' || scene === 'compare-draft') void until(() => buttons('Choose B').some(b => !b.disabled)).then(() => { buttons('Choose B')[0].click(); return delay(60); })
     .then(() => { if (scene === 'compare-draft') buttons('Use chosen candidate')[0]?.click(); });
+  // Organise: the categories, gallery and empty states; a saved gallery reopened in Explore.
+  if (scene.startsWith('organise-')) void until(() => buttons('Organise accepted records').length > 0).then(() => buttons('Organise accepted records')[0].click()).then(() => delay(150)).then(() => {
+    if (scene === 'organise-gallery') buttons('Edit')[0]?.click();
+    if (scene === 'organise-empty') buttons('Gallery')[0]?.click(); });
+  if (scene === 'explore-gallery') void until(() => !!document.querySelector('[data-part=saved-views] button[data-gallery]')).then(() => document.querySelector<HTMLButtonElement>('[data-part=saved-views] button[data-gallery]')!.click());
   if (scene === 'task-saved') void until(() => buttons('Save for later').some(b => !b.disabled)).then(() => buttons('Save for later')[0].click());
   // Failed items: retry shows the changed-source reason chosen and two of its rows checked.
   if (scene === 'failures-retry') void until(() => document.querySelectorAll('[data-failures] .chip').length === 3).then(() => chip(CHANGED_REASON.replace(/\.$/, '')))
