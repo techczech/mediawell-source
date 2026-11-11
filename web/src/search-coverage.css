@@ -1,0 +1,32 @@
+/* Explore and Make searchable (drawings/explore.html and drawings/searchable.html): method and scope with the
+   coverage beside the results; two outcome cards beside the run review. Colours come from the theme variables. */
+.mx-explore{display:grid;grid-template-columns:minmax(300px,340px) 1fr;gap:20px;padding:16px 24px 32px;align-items:start;width:min(1180px,100%);align-self:center}
+.mx-ex-side{display:flex;flex-direction:column;gap:12px;position:sticky;top:0;background:var(--soft);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
+.mx-ex-side h2,.mx-ex-main h2{font-size:16px;margin:0}
+.mx-ex-side .fo-seg{align-self:flex-start}
+.mx-ex-media{display:flex;align-items:center;gap:8px;font-size:13px}
+.mw-app .mx-ex-media select{border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);padding:4px 8px;font:inherit}
+.mx-ex-side>p.mx-mut{margin:0;line-height:1.45}
+.mx-ex-cover{display:flex;flex-direction:column;gap:6px;background:var(--surface);border-left:3px solid var(--green);border-radius:4px;padding:9px 12px}
+.mx-ex-cover .mx-ex-scope{margin:0;font-size:12.5px;font-weight:600;color:var(--muted)}
+.mx-ex-side>.vs-btn{align-self:flex-start}
+.mx-ex-main{display:flex;flex-direction:column;gap:10px;min-width:0}
+.mx-ex-none{background:#fbf3df;border-left:3px solid #b39149;border-radius:4px;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+.mx-ex-none .pt-actions{display:flex;gap:8px;flex-wrap:wrap}
+.mx-hit-body{flex:1;min-width:0;display:flex;flex-direction:column;gap:3px;font-size:13.5px;line-height:1.45}
+.mx-hit-acts{display:flex;flex-direction:column;gap:6px;align-items:flex-end;flex:none}
+:root[data-theme=dark] .mx-ex-none{background:#3a2b22;color:#f0c9ad}
+
+.pt-view.pt-searchable{width:auto;padding:12px 24px 28px}
+.pt-searchable .pt-work{padding:6px 0 0}
+.pt-search-cards{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-top:10px}
+.pt-search-card{display:flex;flex-direction:column;gap:6px;padding:14px 16px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+.pt-search-card[aria-current=true]{border-color:var(--green);box-shadow:0 0 0 1px var(--green) inset}
+.pt-search-card b{font-size:15px}
+.pt-search-card span,.pt-search-card small{font-size:13px;line-height:1.45}
+.pt-search-card small{color:var(--muted)}
+.pt-search-card [data-coverage]{font-weight:600;color:var(--text)}
+.pt-searchable dl{display:grid;grid-template-columns:max-content 1fr;gap:6px 14px;margin:6px 0 12px;font-size:13.5px;line-height:1.45}
+.pt-searchable dt{color:var(--muted)}
+.pt-searchable dd{margin:0}
+.pt-searchable .pt-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
