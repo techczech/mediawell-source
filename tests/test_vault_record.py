@@ -819,6 +819,14 @@ class DuplicateKeyTests(Base):
     """A YAML mapping that names a key twice is ambiguous: a loader keeps the last one and silently drops the rest.
     Every record and vault file refuses it as corrupt, and a write never replaces it."""
 
+
+    def test_inline_merges_and_their_overrides_still_load(self):
+        from rag_worker.vault_record import _load_yaml
+        self.assertEqual(_load_yaml('extra:\n  <<: {left: one}\n  right: two\n')['extra'], {'left': 'one', 'right': 'two'})
+        self.assertEqual(_load_yaml('extra:\n  <<: {left: one}\n  left: two\n')['extra'], {'left': 'two'})
+        from rag_worker.vault_record import CorruptRecord
+        with self.assertRaises(CorruptRecord):
+            _load_yaml('extra:\n  <<: {left: one}\n  right: two\n  right: three\n')
     def test_duplicate_keys_at_any_depth_make_an_item_record_corrupt_and_left_alone(self):
         self.new_record('talks/a.mp3'); self.new_record('talks/b.mp3')
         rec = self.store.load('talks/a.mp3'); rec.set_tags(['mine']); self.store.save(rec)

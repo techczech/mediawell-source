@@ -486,6 +486,8 @@ class _StrictLoader(yaml.SafeLoader):
         if isinstance(node, yaml.MappingNode):
             seen = set()
             for key_node, _ in node.value:
+                if key_node.tag == 'tag:yaml.org,2002:merge':   # `<<:` merges, as safe_load always allowed; its keys may be overridden
+                    continue
                 key = self.construct_object(key_node, deep=True)
                 try:
                     repeated = key in seen
