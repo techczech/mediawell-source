@@ -510,7 +510,8 @@ export default function MediaWellApp() {
         onOpenElsewhere={(id,hit) => { pendingHit.current={ vaultId: id,hit,until: Date.now()+30000 };
           void session.enter(id).then(done => { if(!done)
             pendingHit.current=null; }); }}
-        onMakeSearchable={() => openProcess({ at: 'searchable' })} />}
+        onMakeSearchable={() => openProcess({ at: 'searchable' })}
+        onReviewCategories={taskId => openProcess({ at: 'triage',taskId })} />}
       {overlays}
     </div>;
   }

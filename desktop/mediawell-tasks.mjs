@@ -26,14 +26,20 @@ const BLOCKER_FIELDS = ['operation', 'model', 'vaultId', 'taskName', 'state', 'p
 const KINDS = { text: 'text files', document: 'documents', image: 'pictures', pdf: 'PDFs', audio: 'audio', video: 'video' };
 const ALL_KINDS = Object.keys(KINDS);
 const VERBS = {
-  archiveItems: ['offset', 'tag'],
+  archiveItems: ['offset', 'tag', 'kinds'],
   reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
   list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId'], sample: ['taskId', 'candidates'],
   status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset'], sampleResults: ['runId'], coverage: [], reask: ['taskId', 'path'],
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
   itemRecord: ['path'], recordStates: ['paths'],
+  organisations: [], saveOrganisation: ['entry', 'revision'], removeOrganisation: ['id', 'revision'], setCategories: ['path', 'tags', 'revision'],
 };
 const RECORD_READS = ['itemRecord', 'recordStates'];
+// Saved organisation lives in the record folder (rag_worker/organisation_store.py), so these go where a record read
+// goes: a gallery stays readable, and changeable, while one of the vault's folders is away.
+const RECORD_PLACE = [...RECORD_READS, 'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories'];
+// Record content read under the captured grant: checked again after the reply and its body are in.
+export const STILL_HELD = ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'organisations'];
 const FIND_FIELDS = ['query', 'picture', 'kinds', 'limit', 'method'];
 
 
@@ -86,14 +92,14 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
   async function send(id, verb, args, before = null) {
     // A record read goes where the vault's records are, with the ids of all its stored folders: the record of an
     // original whose folder is away stays readable. Every other verb needs the folders that are here.
-    const place = await (RECORD_READS.includes(verb) ? vaults.recordPlace(id) : vaults.workPlace(id));
+    const place = await (RECORD_PLACE.includes(verb) ? vaults.recordPlace(id) : vaults.workPlace(id));
     if (!place) throw new BrowseRefused(AWAY);
     before?.();
     const epoch = place.epoch;
     const result = await engineJson(await runtime.browseControl('task', { vaultId: id, verb, args, ...place }));
     // Record content must still belong to this captured grant after reply AND body decoding.
     // Mutations retain their existing committed-result semantics.
-    if (['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates'].includes(verb) && !vaults.stillHeld(id, epoch)) throw new BrowseRefused(AWAY);
+    if (STILL_HELD.includes(verb) && !vaults.stillHeld(id, epoch)) throw new BrowseRefused(AWAY);
     return { result, epoch };
   }
   const call = async (id, verb, args) => (await send(id, verb, args)).result;

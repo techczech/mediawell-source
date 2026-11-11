@@ -55,7 +55,7 @@ export type TaskBridge = {
   edit(vault: string, task: string, changes: Partial<TaskSpec>): Promise<TaskRow>;
   sample(vault: string, task: string, candidates?: {model: TaskSpec['model']; instruction: string}[]): Promise<RunAnswer>;
   sampleResults(vault: string, run: string): Promise<RunView & {candidates: {model: TaskSpec['model']; instruction: string}[]; items: {path: string; candidate: number; kind?: string; state: string; reason: string | null; result: {text?: string} | null}[]}>;
-  archiveItems?(vault: string, offset?: number, tag?: string): Promise<{items: {path: string; kind: string; tags: string[]; tagsLimited?: boolean; description: string}[]; categories: string[]; categoriesLimited?: boolean; nextOffset: number | null; unreadable: number}>;
+  archiveItems?(vault: string, offset?: number, tag?: string, kinds?: Kind[]): Promise<ArchivePage>;
   reviewItems?(vault: string, task: string, offset?: ReviewOffset): Promise<ReviewPage>;
   decideProposal?(vault: string, task: string, path: string, proposal: string, action: 'accept' | 'edit' | 'reject', revision: string, text?: string): Promise<{saved: boolean}>;
   create(vault: string, spec: TaskSpec): Promise<TaskRow>;
@@ -76,7 +76,27 @@ export type TaskBridge = {
   find(vaults: string[], request: FindRequest): Promise<FindAnswer>;
   itemRecord?(vault: string, path: string): Promise<ItemRecord>;
   recordStates?(vault: string, paths: string[]): Promise<Record<string, RecordState>>;
+  /** Saved organisation (`_multiwell/selections.md`): what is saved and the revision a change names. */
+  organisations?(vault: string): Promise<Organisations>;
+  /** Add an entry (no id) or replace the one with its id; refused when `revision` is not the file shown. */
+  saveOrganisation?(vault: string, entry: OrganisationDraft, revision: string | null): Promise<Organisations & { entry: Organisation }>;
+  removeOrganisation?(vault: string, id: string, revision: string | null): Promise<Organisations>;
+  /** The person's own categories on one item, and nothing else in its record; `revision` is its record as shown. */
+  setCategories?(vault: string, path: string, tags: string[], revision: string | null): Promise<{ saved: true; path: string; revision: string; tags: { person: string[]; machine: string[] } }>;
 };
+/** A page of accepted records (`archiveItems`). `tags` are all of an item's categories; `person` the ones that are the person's own. */
+export type ArchiveRow = { path: string; kind: string; tags: string[]; person?: string[]; tagsLimited?: boolean; description: string };
+export type ArchivePage = { items: ArchiveRow[]; categories: string[]; categoriesLimited?: boolean; nextOffset: number | null; unreadable: number };
+/** A place in a source: a moment, a page or a slide. */
+export type SourcePlace = { start: number; end: number } | { page: number } | { slide: number };
+export type OrganisationItem = { path: string; fingerprint?: string; place?: SourcePlace };
+/** One saved way into the archive, schema v1: a gallery (category, kinds, layout), a playlist (ordered moments) or a link (two places). */
+export type Organisation = {
+  id: string; type: 'gallery' | 'playlist' | 'link'; name: string; created_at: string; updated_at: string;
+  filter?: { category?: string; kinds?: Kind[] }; layout?: 'gallery' | 'list'; items?: OrganisationItem[];
+};
+export type OrganisationDraft = Omit<Organisation, 'id' | 'created_at' | 'updated_at'> & { id?: string };
+export type Organisations = { entries: Organisation[]; revision: string | null };
 export type ShelfBridge = {
   list(): Promise<Shelf>;
   addKey(service: string, key: string): Promise<{ ok: true } | { ok: false; error: string }>;

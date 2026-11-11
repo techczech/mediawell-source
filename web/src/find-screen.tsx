@@ -6,6 +6,8 @@
 // returned, so a vault that is not open comes back "not searched" with its reason, never silently left out.
 // File names are matched here against the folders of this vault already listed, and need no index. Exact words are
 // found by the engine in records and transcripts, with no model. The words of coverage are made in search-coverage.ts.
+// Organise is a view of this place (organise-view.tsx): categories, playlists and named galleries, and a saved gallery
+// reopens here by its name with its category, kind and layout.
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { FileText, Film, Image as ImageIcon, Plus, Check } from 'lucide-react';
 import { AppWindow } from './app-window';
@@ -17,6 +19,8 @@ import type { VaultSession } from './vault-session';
 import { pathIn, plural, vaultRefusal, type VaultView } from './vault-api';
 import { taskBridge, type EmbedCover, type FindAnswer, type FindHit } from './tasks-api';
 import { FILTERS, METHODS, anchorLabel, coverLine, fieldWords, filterOf, inFilter, placeWords, type Filter, type SearchMethod } from './search-coverage';
+import { OrganiseView, SavedGallery, SavedViews, filterFor, useOrganisations } from './organise-view';
+import type { Organisation } from './tasks-api';
 import './folder-screen.css';
 import './vault-screens.css';
 import './models-screens.css';
@@ -61,7 +65,7 @@ function ArchiveOrganisation({vault,browse,view,onOpen}: {vault:string; browse:B
   const [previous,setPrevious]=useState<number[]>([]);
   useEffect(()=>{let alive=true;setPage(null);setError('');if(bridge?.archiveItems) void bridge.archiveItems(vault,offset,tag || undefined).then(value=>{if(alive)setPage(value);}).catch(e=>{if(alive)setError(String(e));});return()=>{alive=false;};},[vault,tag,offset]);
   return <section className="pt-archive" aria-label="Explore accepted records"><div className="pt-actions"><h2>Explore processed data</h2><label>Category <select value={tag} onChange={e=>{setTag(e.target.value);setOffset(0);setPrevious([]);}}><option value="">All categories</option>{[...new Set([...(tag?[tag]:[]),...(page?.categories ?? [])])].map(t=><option key={t}>{t}</option>)}</select></label><label>View <select value={layout} onChange={e=>setLayout(e.target.value)}><option value="gallery">Gallery</option><option value="list">Archive list</option></select></label></div>
-    <p>Accepted descriptions and category tags from this vault's records. Open an item to see its original. Playlists and saved custom galleries are not available yet.</p>
+    <p>Accepted descriptions and category tags from this vault's records. Open an item to see its original. To keep a category, media and layout as a named gallery, use Organise.</p>
     {!bridge?.archiveItems && <p>Archive records cannot be read by this version of the engine.</p>}{error && <p role="alert">{error}</p>}{page?.unreadable ? <p role="alert">{page.unreadable} unreadable records were left out.</p>:null}
     {page && <p>Categories shown come from this page of records.{page.categoriesLimited ? ' Some category names are omitted from this page.' : ''}</p>}
     {page && !page.items.length && <p>{page.nextOffset != null ? 'No matching accepted records in this batch. Continue to the next records.' : 'No matching accepted records in this batch.'}</p>}
@@ -70,7 +74,7 @@ function ArchiveOrganisation({vault,browse,view,onOpen}: {vault:string; browse:B
   </section>;
 }
 
-export function FindScreen({ session, browse, shell, initial, initialMethod = 'meaning', itemsLine = null, onVaults, onNew, onSwitch, onFiles, onModels, onOpenHere, onOpenElsewhere, onMakeSearchable, status }: {
+export function FindScreen({ session, browse, shell, initial, initialMethod = 'meaning', itemsLine = null, onVaults, onNew, onSwitch, onFiles, onModels, onOpenHere, onOpenElsewhere, onMakeSearchable, onReviewCategories, status }: {
   session: VaultSession; browse: BrowseController; shell: FolderShell; initial: string;
   /** The method Explore opens with: Make searchable's Explore exact words opens it on Exact words. */
   initialMethod?: SearchMethod;
@@ -82,6 +86,8 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
   onOpenElsewhere: (vaultId: string, hit: FindHit) => void;
   /** Process missing coverage: the Make searchable view of the open vault. */
   onMakeSearchable: () => void;
+  /** Review suggested categories, from Organise: triage of the task that suggests them. */
+  onReviewCategories?: (taskId: string) => void;
   status?: ReactNode;
 }) {
   const current = session.current!.view;
@@ -99,6 +105,20 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const turn = useRef(0);
+  /** Organise, a view of this place, or a saved gallery reopened here by its name. */
+  const organised = useOrganisations(current.vaultId);
+  const [organising, setOrganising] = useState<{ start: Organisation | null } | null>(null);
+  const [gallery, setGallery] = useState<Organisation | null>(null);
+  useEffect(() => { setOrganising(null); setGallery(null); }, [current.vaultId]);
+  const at = (path: string) => locate(browse, current as never, path);
+  /** A saved gallery opens with its kind as the media filter here too, so a search from it keeps that scope, and the
+   *  coverage line says that media before anything is searched. */
+  const reopen = (entry: Organisation) => {
+    setOrganising(null); setGallery(entry);
+    const which = filterFor(entry.filter?.kinds);
+    if (which && which !== filter) { media(which); if (!asked) setRan(held => ({ ...held, filter: which })); }
+  };
+  const savedViews = organised.available ? <SavedViews organised={organised} onOpen={reopen} onOrganise={() => setOrganising({ start: null })} /> : null;
   const nameOf = (id: string) => all.find(vault => vault.vaultId === id)?.name ?? 'Another vault';
   const several = scope.length > 1;
   const mode = scope.length === 1 && scope[0] === current.vaultId ? 'this' : scope.length === all.length ? 'all' : 'chosen';
@@ -170,7 +190,9 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
     status={<>{status}{busy && <span role="status"> · Searching…</span>}</>}>
     <div className="mx-fbar"><PlaceSwitch place="explore" onFiles={onFiles} onModels={onModels} onExplore={() => {}} /><span className="mx-sp" /><label><input type="checkbox" checked={current.localOnly} disabled={!!session.opening} onChange={() => void session.setLocalOnly(!current.localOnly)} /> Local only</label></div>
     <div className="mx-stage">
-      <div className="mx-explore">
+      {organising && <OrganiseView vault={current.vaultId} locate={at} organised={organised} start={organising.start} onOpen={item => onOpenHere(item, null)}
+        onOpenInExplore={reopen} onReviewCategories={onReviewCategories} onBack={() => setOrganising(null)} />}
+      {!organising && <div className="mx-explore">
         <section className="mx-ex-side" aria-label="Search this archive">
           <h2>Search this archive</h2>
           <form className="mx-ex-find" role="search" onSubmit={event => { event.preventDefault(); void search(query, scope, filter); }}>
@@ -202,9 +224,12 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
         </section>
         <section className="mx-ex-main" aria-label="Results and saved views">
           {error && <div className="mw-banner warning" role="alert"><span>{error}</span><button type="button" onClick={() => setError('')}>Dismiss</button></div>}
-          {!asked && <ArchiveOrganisation vault={current.vaultId} view={current} browse={browse} onOpen={onOpenHere} />}
-          {!asked && !busy && <p className="mx-sum" role="status">Choose a method, the vaults and the media, then type in Find. Explore says what each search covered.</p>}
-          {nothing && <div className="mx-ex-none" data-part="none">
+          {gallery && <SavedGallery key={gallery.id + gallery.updated_at} vault={current.vaultId} entry={gallery} locate={at} onOpen={item => onOpenHere(item, null)}
+            onChange={() => { setOrganising({ start: gallery }); setGallery(null); }} onClose={() => setGallery(null)} />}
+          {!gallery && !asked && savedViews}
+          {!asked && !gallery && <ArchiveOrganisation vault={current.vaultId} view={current} browse={browse} onOpen={onOpenHere} />}
+          {!asked && !busy && !gallery && <p className="mx-sum" role="status">Choose a method, the vaults and the media, then type in Find. Explore says what each search covered.</p>}
+          {!gallery && <>{nothing && <div className="mx-ex-none" data-part="none">
             <p className="mx-sum"><b>No result within this scope.</b> Check coverage before concluding absence.</p>
             {line.none && <p className="mx-sum">{line.none}</p>}
             <div className="pt-actions">
@@ -241,9 +266,10 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
           {names.length > 12 && <p className="mx-mut">And {(names.length - 12).toLocaleString('en-GB')} more. Type more of the name to narrow it.</p>}
           {showing && results > 0 && <p className="mx-mut" data-part="count">{method === 'names'
             ? `${plural(names.length, 'file')} in ${current.name} ${names.length === 1 ? 'has' : 'have'} “${asked}” in the name.`
-            : `${plural(results, 'result')}${answer?.hits.length === 30 ? ', the first 30' : ''}.`}</p>}
+            : `${plural(results, 'result')}${answer?.hits.length === 30 ? ', the first 30' : ''}.`}</p>}</>}
+          {!gallery && asked && savedViews}
         </section>
-      </div>
+      </div>}
     </div>
   </AppWindow>;
 }

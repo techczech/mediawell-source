@@ -45,8 +45,9 @@ from . import task_ledger as ledger
 from . import task_sources  # noqa: F401 - registers LM Studio and the external services
 from .task_scope import coverage, listed, new_items, pick_sample, readable, resolve, scope_digest, time_range
 from .task_store import OUTPUTS, TaskError, TaskStore, clean_candidate, clean_scope
+from .organisation_store import Organisation
 from .vault_index import SearchGuard, VaultNotOpen, indexes
-from .vault_record import MAX_TAG_CHARS, ConflictError, ContainmentError, CorruptRecord, FutureSchema, Original, RecordError, RecordStore, UnsupportedKind, check_rel, kind_for
+from .vault_record import KIND_EXTENSIONS, MAX_TAG_CHARS, ConflictError, ContainmentError, CorruptRecord, FutureSchema, Original, RecordError, RecordStore, UnsupportedKind, check_rel, kind_for
 
 IDLE_AFTER_SECONDS = 300
 MAX_CANDIDATES = 4
@@ -90,7 +91,10 @@ ITEM_TAGS = 200
 FINGERPRINT_LIMIT = 512 * 1024 * 1024    # the most of one original read to compare it with its record
 HASH_CHUNK = 1024 * 1024
 # Record reads: they take the record folder and the stored folder ids, and reach an original only in a folder that is here.
-RECORD_VERBS = frozenset({'itemRecord', 'recordStates'})
+# Saved organisation is kept in the record folder, so it goes the same way: a gallery stays readable, and can be
+# changed, while one of the vault's folders is away (organisation_store.py).
+ORGANISE_VERBS = frozenset({'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories'})
+RECORD_VERBS = frozenset({'itemRecord', 'recordStates'}) | ORGANISE_VERBS
 REVIEW_TOO_LARGE = ('This candidate or its accepted comparison is too large to review here. '
                     'Reject it without accepting, or shorten it in the canonical record and refresh. '
                     'Nothing was truncated or accepted.')
@@ -955,10 +959,13 @@ class TaskRuns:
             raise TaskError('This run is not a sample.')
         return {**self._view(run), 'candidates': run['plan']['candidates'], 'items': ledger.items(runId)}
 
-    def archiveItems(self, offset=0, tag=None):
-        """Bounded accepted-record previews. Canonical tags and records remain intact."""
+    def archiveItems(self, offset=0, tag=None, kinds=None):
+        """Bounded accepted-record previews. Canonical tags and records remain intact. `person` is the part of
+        `tags` that is the person's own; `kinds` keeps only items of those kinds, as a saved gallery names them."""
         if type(offset) is not int or offset < 0 or tag is not None and (not isinstance(tag, str) or len(tag) > 200):
             raise TaskError('Choose a page and category.')
+        if kinds is not None and (not isinstance(kinds, list) or not kinds or any(kind not in KIND_EXTENSIONS for kind in kinds)):
+            raise TaskError('Choose a kind of file.')
         items, categories, unreadable, used = [], set(), 0, 16384 + 128 * 1204
         limited = False
         next_offset = None
@@ -987,9 +994,10 @@ class TaskRuns:
                     tags.append(value)
                 else:
                     tags_limited = True
-            if tag and tag not in all_tags:
+            if tag and tag not in all_tags or kinds and row.kind not in kinds:
                 continue
             item = {'path': row.path, 'kind': row.kind, 'tags': tags, 'tagsLimited': tags_limited,
+                    'person': [value for value in tags if value in row.tags],
                     'description': row.machine.get('description', '')[:2000]}
             size = _json_bytes(item)
             if used + size > RECORD_PAGE_BYTES:
@@ -1103,6 +1111,22 @@ class TaskRuns:
 
     def coverage(self):
         return coverage(self.store)
+
+    # -- saved organisation (organisation_store.py): galleries, playlists and links, and a person's categories
+    def _organisation(self):
+        return Organisation(self.store, self.place.members, lambda path: indexes.refresh_record_item(self.place.vault_id, self.store, path))
+
+    def organisations(self):
+        return self._organisation().list()
+
+    def saveOrganisation(self, entry=None, revision=None):
+        return self._organisation().save(entry, revision)
+
+    def removeOrganisation(self, id=None, revision=None):  # noqa: A002 - the window's name for it
+        return self._organisation().remove(id, revision)
+
+    def setCategories(self, path=None, tags=None, revision=None):
+        return self._organisation().set_categories(path, tags, revision)
 
     # -- what Files shows of an item: its record, read only and bounded. Accepted model entries, waiting
     # proposals, the person's tags and notes and the models' tags stay apart, in the record's own words.
@@ -1335,15 +1359,16 @@ class TaskRuns:
         return {'started': None}
 
 
-VERBS = {'archiveItems': ('offset', 'tag'), 'reviewItems': ('taskId', 'offset'), 'decideProposal': ('taskId', 'path', 'proposalId', 'action', 'revision', 'text'), 'list': (), 'get': ('taskId',), 'create': ('spec',), 'edit': ('taskId', 'changes'), 'run': ('taskId',),
+VERBS = {'archiveItems': ('offset', 'tag', 'kinds'), 'reviewItems': ('taskId', 'offset'), 'decideProposal': ('taskId', 'path', 'proposalId', 'action', 'revision', 'text'), 'list': (), 'get': ('taskId',), 'create': ('spec',), 'edit': ('taskId', 'changes'), 'run': ('taskId',),
          'sample': ('taskId', 'candidates'), 'status': ('runId',), 'pause': ('runId',), 'stop': ('runId',),
          'failures': ('runId', 'offset'), 'sampleResults': ('runId',), 'coverage': (), 'reask': ('taskId', 'path'),
          'timeRange': ('taskId', 'scope', 'model'), 'tick': ('idleSeconds',), 'models': ('kind',),
          'askRun': ('taskId',), 'askSample': ('taskId', 'candidates'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',),
          'searchPlan': (), 'searchReadiness': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',),
-         'itemRecord': ('path',), 'recordStates': ('paths',)}
+         'itemRecord': ('path',), 'recordStates': ('paths',),
+         'organisations': (), 'saveOrganisation': ('entry', 'revision'), 'removeOrganisation': ('id', 'revision'), 'setCategories': ('path', 'tags', 'revision')}
 # These reads do not admit work. Folder walks and readiness hold no control lock (browse_api).
-READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates'})
+READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates', 'organisations'})
 
 
 def handle(manager, place, verb, args):
