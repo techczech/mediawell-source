@@ -309,7 +309,7 @@ test('the window has no verb that says yes, and no way to a key', async () => {
   installModelIpc({ ipcMain, validateMain: event => seen.push(event), keys: { add: () => ({ ok: true }), remove: () => ({ ok: true }) }, shelf: () => ({ services: [] }) });
   for (const channel of channels.keys()) assert.doesNotMatch(channel, /askRun|askSample|grant|cancelSend|confirm|nonce|tick|getKey/i, channel);
   assert.ok(channels.has('mediawell:task-models') && channels.has('mediawell:model-shelf') && channels.has('mediawell:model-addKey') && channels.has('mediawell:model-removeKey'));
-  assert.throws(() => channels.get('mediawell:task-run')('event', 'a', 'task', 'yes'), /Invalid task request/);
+  assert.throws(() => channels.get('mediawell:task-run')('event', 'a', 'task', 'run-1', 'yes'), /Invalid task request/);   // vault, task, optional run id: a fourth value (a yes) is refused
   assert.throws(() => channels.get('mediawell:model-addKey')('event', 'openai'), /Invalid model request/);
   const preload = await fs.readFile(path.join(__dirname, '../archive-preload.cjs'), 'utf8');
   assert.doesNotMatch(preload, /grantSend|askRun|cancelSend/);
