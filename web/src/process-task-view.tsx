@@ -96,13 +96,14 @@ export function TaskView({ vault, vaultName, work, view, go, back }: { vault: st
   const choice = choiceOf(view, work);
   const key = view.taskId ? `task:${view.taskId}` : view.starter ? `starter:${view.starter}` : 'new';
   if (!choice) return <div className="pt-view"><div className="pt-actions"><p role="status">{work.loaded ? 'This task is no longer in this vault.' : 'Reading this task…'}</p><button type="button" onClick={back}>Back to worklist</button></div></div>;
-  return <TaskForm key={key} vault={vault} vaultName={vaultName} choice={choice} work={work} go={go} back={back} />;
+  return <TaskForm key={key} vault={vault} vaultName={vaultName} choice={choice} draft={choice.task ? view.draft : undefined} work={work} go={go} back={back} />;
 }
 
 type Sample = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-function TaskForm({ vault, vaultName, choice, work, go, back }: { vault: string; vaultName: string; choice: Choice; work: ModelWork; go: (view: ProcessView) => void; back: () => void }) {
+function TaskForm({ vault, vaultName, choice, draft, work, go, back }: { vault: string; vaultName: string; choice: Choice; draft?: ProcessView['draft']; work: ModelWork; go: (view: ProcessView) => void; back: () => void }) {
   const bridge = taskBridge()!;
-  const [spec, setSpec] = useState(choice.spec), [saved, setSaved] = useState(choice.task);
+  // A candidate chosen in the sample comparison is only in this draft until Save makes it the new instruction version.
+  const [spec, setSpec] = useState(draft ? { ...choice.spec, model: { ...draft.model }, instruction: draft.instruction } : choice.spec), [saved, setSaved] = useState(choice.task);
   const [savedSpec, setSavedSpec] = useState<TaskSpec | undefined>(choice.task ? choice.spec : undefined);
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), [said, setSaid] = useState('');
   const [scoping, setScoping] = useState(false);
@@ -169,10 +170,12 @@ function TaskForm({ vault, vaultName, choice, work, go, back }: { vault: string;
         <button type="button" className="vs-btn pri" disabled={!ready || blocked || nothing} onClick={() => void act(async () => { const task = await persist(); if (!alive.current) return; setSample(null); const started = await bridge.sample(vault, task.id, candidates); if (alive.current && started.runId) setSampleId(started.runId); })}>{tryLabel}</button>
         <button type="button" className="vs-btn" disabled={!ready} onClick={() => void act(async () => { await persist(); if (alive.current) setSaid('Saved. Nothing has run.'); })}>Save for later</button>
       </div>
+      {draft && !said && <div className="pt-notice warn" data-draft>{dirty ? `Candidate ${draft.label} from the sample comparison is in this draft: not saved. Save for later makes its model and instruction this task’s new instruction version. Nothing reaches the record.` : `Candidate ${draft.label} is this task as saved. Nothing to save.`}</div>}
       {said && <div className="pt-notice" role="status">{said}</div>}
       {dirty && !said && <small>Unsaved changes. Saving alone runs nothing; a sample or a run uses the task as shown.</small>}
       {error && <p role="alert">{error}</p>}
-      {sample && <section className="pt-sample" aria-label="Sample comparison"><h3>Sample · {sample.state}</h3><p>Samples stay outside the record. {sample.done} complete, {sample.failed} failed.</p>
+      {sample && <section className="pt-sample" aria-label="Sample results"><h3>Sample · {sample.state}</h3><p>Samples stay outside the record. {sample.done} complete, {sample.failed} failed.</p>
+        {saved && <button type="button" className="vs-btn" disabled={dirty} title={dirty ? 'Save or try your changes first.' : undefined} onClick={() => go({ at: 'compare', taskId: saved.id, runId: sample.runId })}>Compare side by side</button>}
         {[...new Set(sample.items.map(item => item.path))].map(path => <article key={path}><b>{path.split('/').pop()}</b><div className="pt-compare">{sample.candidates.map((candidate, column) => {
           const item = sample.items.find(entry => entry.path === path && entry.candidate === column);
           return <section key={column}><b>{candidate.model.source} · {candidate.model.id}</b><small>{candidate.instruction}</small><p>{item?.result?.text ?? item?.reason ?? item?.state ?? 'Waiting'}</p></section>; })}</div></article>)}

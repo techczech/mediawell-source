@@ -53,7 +53,7 @@ DISCOVERY_BATCH = 100_000
 MAX_DEPTH = 64
 DISCOVERY_WORKERS = 2
 
-IMAGE = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff'}
+IMAGE = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff', '.heic', '.heif'}   # HEIC/HEIF previews come through sips (browse_sources)
 AUDIO = {'.mp3', '.wav', '.m4a', '.flac', '.ogg', '.aac'}
 VIDEO = {'.mp4', '.mov', '.mkv', '.webm', '.m4v', '.avi'}
 TEXT = {'.txt', '.md', '.vtt', '.srt'}

@@ -95,7 +95,7 @@ KIND_EXTENSIONS = {
     'text': {'.txt', '.md', '.markdown', '.vtt', '.srt'},
     'pdf': {'.pdf'},
     'document': {'.doc', '.docx', '.rtf', '.odt', *DERIVE_SUFFIXES},   # and every name the reader takes for HTML (kind_for)
-    'image': {'.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.heic'},
+    'image': {'.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.heic', '.heif'},   # HEIC/HEIF become JPEGs at processing time, or are refused (task_models)
     'audio': {'.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg', '.aiff'},
     'video': {'.mp4', '.mov', '.m4v', '.mkv', '.avi', '.webm'},
 }

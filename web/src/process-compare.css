@@ -1,0 +1,29 @@
+/* Sample comparison — choose before running (drawings/compare.html, .sample-source and .compare): the same original
+   above two columns of equal weight, each with its own instruction and model. */
+.pt-view.pc{width:min(1240px,100%)}
+.pc .pt-actions h2{font-size:22px;font-weight:650;letter-spacing:-.3px}
+.pc-task{font-size:13.5px;color:var(--muted);margin:0 0 12px;overflow-wrap:anywhere}
+.pc-source{display:flex;gap:20px;background:var(--soft);padding:12px 15px;border-radius:4px;margin-bottom:14px}
+.pc-picture{width:220px;flex:none}
+.pc-picture img{display:block;width:100%;max-height:124px;object-fit:contain;background:var(--surface);border-radius:3px}
+.pc-noimg{height:110px;display:grid;place-items:center;background:var(--surface);border:1px dashed var(--line);border-radius:3px;color:var(--muted);font-size:12px}
+.pc-source>div:last-child{flex:1;min-width:0}
+.pc-source p{font-size:13.5px;line-height:1.5;margin:6px 0 10px;overflow-wrap:anywhere}
+.pc h3{font-size:16px;margin:0 0 10px}
+.pc label{display:flex;flex-direction:column;gap:5px;margin:8px 0;font-size:13px;font-weight:600}
+.mw-app .pc textarea,.mw-app .pc select{width:100%;border:1px solid var(--line);border-radius:5px;background:var(--surface);color:var(--text);padding:8px;font:inherit;font-size:13.5px;font-weight:400}
+.pc textarea{min-height:54px;resize:vertical}
+.pc small{display:block;color:var(--muted);font-size:12px;line-height:1.45;overflow-wrap:anywhere}
+.pc-compare{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.pc-col{display:flex;flex-direction:column;min-width:0;padding:14px 16px;background:var(--surface);border:1px solid var(--line);border-radius:4px}
+.pc-col.on{outline:3px solid #72a37a;outline-offset:-1px}
+.pc-col h4{font-size:15px;font-weight:650;margin:0 0 2px}
+.pc-out{font-size:15px;line-height:1.5;min-height:44px;margin:10px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+.pc-out.pc-none{color:var(--muted);font-size:13.5px}
+.pc-out.pt-notice{font-size:13.5px;min-height:0}
+.pc-col .vs-btn{align-self:flex-start;margin-top:auto}
+.mw-app .pc-col .vs-btn[aria-pressed=true]{background:var(--green);border-color:var(--green);color:var(--surface)}
+.pc-status{font-size:13.5px;line-height:1.5;margin:10px 0}
+.pc-head{display:flex;align-items:baseline;gap:14px;flex-wrap:wrap}.pc-head h3{margin:0}.pc-head .pc-status{margin:0 0 10px;color:var(--muted)}
+.pc-col>small:not([data-model]){margin-bottom:10px}
+@media(max-width:900px){.pc-compare{grid-template-columns:1fr}.pc-source{flex-direction:column}}
