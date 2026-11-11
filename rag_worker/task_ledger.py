@@ -55,9 +55,15 @@ def _db():
 
 
 # The order items were attempted in: `attempt` rises each time an item becomes done, skipped or failed; pending has
-# none. An index from before it was kept is given one from run order (the run's rowid, then the item's place in it),
-# below every attempt made since, so the order it had is kept and every later attempt comes after.
-ATTEMPT_OF_BACKFILL = '(SELECT r.rowid FROM task_runs r WHERE r.id = task_run_items.run_id) * 4294967296 + seq'
+# none. An index from before it was kept numbers its finished items 1, 2, 3… in run order (the run's rowid, then the
+# item's place in it), so the order it had is kept, the numbers stay small, and every later attempt comes after.
+# The backfill is one statement over a per-vault ledger (items × runs rows; 300,000 rows take about 4 s here),
+# far inside the 30 s busy timeout, so it runs at open rather than as a separate coordinated step. Opening a
+# migrated ledger with an older version works (the column is nullable), but attempts that version finishes are not
+# numbered; downgrade-then-upgrade ordering is not supported.
+BACKFILL_ATTEMPTS = ('UPDATE task_run_items SET attempt = ordered.n FROM (SELECT i.rowid AS item, '
+                     'row_number() OVER (ORDER BY r.rowid, i.seq) AS n FROM task_run_items i JOIN task_runs r ON r.id = i.run_id '
+                     "WHERE i.state != 'pending') AS ordered WHERE task_run_items.rowid = ordered.item")
 NEXT_ATTEMPT = '(SELECT coalesce(max(attempt), 0) + 1 FROM task_run_items)'
 
 
@@ -65,7 +71,7 @@ def _add_attempts(db):
     db.execute('BEGIN IMMEDIATE')
     if not any(column['name'] == 'attempt' for column in db.execute('PRAGMA table_info(task_run_items)')):
         db.execute('ALTER TABLE task_run_items ADD COLUMN attempt INTEGER')
-        db.execute(f"UPDATE task_run_items SET attempt = {ATTEMPT_OF_BACKFILL} WHERE state != 'pending'")
+        db.execute(BACKFILL_ATTEMPTS)
     db.execute('COMMIT')
 
 
