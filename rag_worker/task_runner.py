@@ -32,6 +32,7 @@ import os
 from pathlib import Path
 import secrets
 import sys
+import threading
 import time
 
 from .desktop_config import DesktopError
@@ -65,6 +66,12 @@ TEXT_CHANGED = 'The text of this file came out differently from the text you con
 BUSY = 'Another task is running. Run this one when it has finished.'
 PREPARE_LATE = 'Finding out what this run would send took too long, so nothing was sent.'
 PREPARE_SECONDS = 1800
+INTERRUPTED = 'Work was interrupted. Run the task to carry on.'
+SEND_CANCELLED = 'Cancelled. Nothing was sent.'
+CHANGES_CHECKED = 200      # records a run summary fingerprints again; beyond that, changed proposals are not checked
+SUMMARY_BYTES = 256 * 1024 * 1024   # what one run summary may read of originals in all; past it, changes are not checked
+SUMMARY_SECONDS = 10.0              # and for how long
+MAX_OFFSET = 2 ** 63 - 1            # SQLite's largest integer: a page past it is refused before the query
 UNKNOWN_FAILURE = 'This item could not be done, for a reason MultiWell does not recognise. Run the task again for it.'
 FAILURE_CATEGORIES = (  # in order: the first class an error is an instance of gives its sentence
     (MemoryError, 'This Mac ran out of memory on this item. Close other apps, then run the task again for it.'),
@@ -155,6 +162,68 @@ def place_from(value):
 # The newest access change main has announced, per vault. A place older than that was looked up
 # before the change and is refused. It lasts as long as this engine: a stale call dies with it.
 _fences = {}
+
+
+class _NotChecked(Exception):
+    """An original that cannot be compared within the limits: it is not said to be changed or unchanged."""
+
+
+def _clock():
+    """The run summary's clock: monotonic time, one place to read it."""
+    return time.monotonic()
+
+
+def _bounded_fingerprint(store, path, limit, deadline=None):
+    """SHA-256 of an original read on the descriptor it was opened by, and the bytes read. More than `limit` bytes, a
+    file that changes while it is read, or a `deadline` (on `_clock`) passed between chunks or after the last read, is
+    _NotChecked. OSError and RecordError are the original's absence. Without a deadline, time does not limit it."""
+    late = (lambda: False) if deadline is None else (lambda: _clock() > deadline)
+    with store.opened(path) as (fd, seen):
+        if seen.st_size > limit:
+            raise _NotChecked
+        digest, total = hashlib.sha256(), 0
+        while chunk := os.read(fd, min(HASH_CHUNK, limit - total + 1)):
+            total += len(chunk)
+            if total > limit or late():
+                raise _NotChecked
+            digest.update(chunk)
+        if late():
+            raise _NotChecked
+        after = os.fstat(fd)
+        if total != seen.st_size or (after.st_size, after.st_mtime_ns) != (seen.st_size, seen.st_mtime_ns):
+            raise _NotChecked
+    return digest.hexdigest(), total
+
+
+# Comparisons of a run's originals being made now, by vault, run and the folders they were asked with. A second summary
+# of the same run waits for the first comparison and shares it, so overlapping polls do not each read the originals.
+_summary_lock = threading.Lock()
+_summary_flights = {}
+
+
+def _coalesced(key, make):
+    with _summary_lock:
+        flight = _summary_flights.get(key)
+        mine = flight is None
+        if mine:
+            flight = _summary_flights[key] = {'done': threading.Event(), 'value': None, 'error': None}
+    if not mine:
+        flight['done'].wait(SUMMARY_SECONDS * 6)
+        if not flight['done'].is_set():
+            raise TaskError('MultiWell is still reading this run. Try again.')
+        if flight['error'] is not None:
+            raise flight['error']
+        return flight['value']
+    try:
+        flight['value'] = make()
+        return flight['value']
+    except BaseException as error:
+        flight['error'] = error
+        raise
+    finally:
+        with _summary_lock:
+            _summary_flights.pop(key, None)
+        flight['done'].set()
 
 
 def stop_worker(manager, vault_id):
@@ -679,7 +748,7 @@ class TaskRuns:
     def _settled(self, run):
         """A run that says it is going, with no job behind it, was interrupted."""
         if run['state'] in ledger.ACTIVE and not self._holds(run['id']):
-            ledger.set_state(run['id'], 'paused', 'Work was interrupted. Run the task to carry on.')
+            ledger.set_state(run['id'], 'paused', INTERRUPTED)
             return ledger.run(run['id'])
         return run
 
@@ -839,7 +908,7 @@ class TaskRuns:
         if run['state'] == 'asking':
             tally = ledger.counts(run['id'])
             begun = tally['done'] + tally['skipped'] + tally['failed'] > 0
-            ledger.set_state(run['id'], 'paused' if begun else 'stopped', 'Cancelled. Nothing was sent.')
+            ledger.set_state(run['id'], 'paused' if begun else 'stopped', SEND_CANCELLED)
         return self.status(runId)
 
     # -- verbs
@@ -949,6 +1018,79 @@ class TaskRuns:
         if type(offset) is not int or offset < 0:
             raise TaskError('Choose a page of the list.')
         return {'failures': ledger.failures(runId, PAGE, offset)}
+
+    # -- reads of one run, for the running and recovery views. They hold no control lock and write nothing: a run
+    # that says it is going with no job behind it is read as interrupted here, and `_settled` records that later.
+    def _own_run(self, run_id):
+        run = ledger.run(run_id) if isinstance(run_id, str) else None
+        if run is None or run['plan'].get('vault_id') != self.place.vault_id:
+            raise TaskError('This run no longer exists.')
+        return run
+
+    def runItems(self, runId, offset=0):
+        """One page of a run's items, in plan order: where each is, its state and the engine's reason."""
+        self._own_run(runId)
+        if type(offset) is not int or not 0 <= offset <= MAX_OFFSET:
+            raise TaskError('Choose a page of the list.')
+        return {'items': ledger.item_page(runId, PAGE, offset)}
+
+    def _paused_by(self, run):
+        if run['state'] in ledger.ACTIVE:
+            return None if self._holds(run['id']) else 'interrupted'
+        if run['state'] != 'paused':
+            return None
+        return {None: 'person', INTERRUPTED: 'interrupted', REVOKED: 'access', SEND_CANCELLED: 'send-cancelled'}.get(run['reason'])
+
+    def _changed_proposals(self, run):
+        """The vault paths of originals whose proposals from this run's task no longer match them, so cannot be accepted. Only a run with
+        at most CHANGES_CHECKED results is checked, each original read at most FINGERPRINT_LIMIT bytes on its own
+        descriptor, and the whole check within SUMMARY_BYTES and SUMMARY_SECONDS: past any of these it is None (not
+        checked). A disconnected folder is not read, and an original that cannot be read now counts as changed. The paths
+        are only of originals actually checked, in path order, so a partial check names none."""
+        paths = ledger.done_paths(run['id'], CHANGES_CHECKED + 1)
+        if len(paths) > CHANGES_CHECKED:
+            return None
+        changed, spent, end = [], 0, _clock() + SUMMARY_SECONDS
+        for path in paths:
+            self._watch()
+            if path.split('/')[0] not in self.store.folders:
+                continue
+            try:
+                record = self.store.load(path)
+            except (RecordError, OSError):
+                continue
+            waiting = [p for p in record.pending_proposals() if record._task_of(p) == run['task_id']] if record else []
+            if not waiting:
+                continue
+            if _clock() > end:
+                return None
+            try:
+                now, read = _bounded_fingerprint(self.store, path, min(FINGERPRINT_LIMIT, SUMMARY_BYTES - spent), end)
+                spent += read
+            except _NotChecked:
+                return None
+            except (RecordError, OSError):
+                now = None
+            if now != record.meta['fingerprint'] or any(p.get('input_digest') != now for p in waiting):
+                changed.append(path)
+        return changed
+
+    def runSummary(self, runId):
+        """What a stopped-short run kept and what is left: why it is paused, how many waiting items are in a folder that
+        is not connected now, how many originals changed under their proposals, and whether the run still matches its
+        saved task (`compatible`, the test Run uses): a run that does not cannot be resumed, only replaced. Summaries of
+        the same run asked at the same time share one comparison of the originals, the only costly part; each caller
+        then reads the run's state, counts and why it stopped afresh, so a caller never gets another's older run."""
+        run = self._own_run(runId)
+        key = (self.place.vault_id, run['id'], self.place.epoch, tuple(sorted(self.store.folders)))
+        changed = _coalesced(key, lambda: self._changed_proposals(run))
+        run = ledger.run(run['id']) or run
+        tally = ledger.counts(run['id'])
+        folders = set(self.store.folders)
+        disconnected = sum(n for folder, n in ledger.pending_folders(run['id']).items() if folder not in folders)
+        return {'kept': tally['done'], 'pending': tally['pending'], 'failed': tally['failed'], 'pausedBy': self._paused_by(run),
+                'disconnected': disconnected, 'changedProposals': None if changed is None else len(changed), 'changedPaths': changed,
+                'compatible': plan_matches(run, self._task_of(run))}
 
     def sampleResults(self, runId):
         run = self._run_of(runId)
@@ -1127,23 +1269,15 @@ class TaskRuns:
         if parts[0] not in self.store.folders:
             return 'away', False
         try:
-            with self.store.opened(path) as (fd, seen):
-                if record is None:
+            if record is None:
+                with self.store.opened(path):
                     return 'available', True
-                if seen.st_size > FINGERPRINT_LIMIT:
-                    return 'available', False
-                digest, total = hashlib.sha256(), 0
-                while chunk := os.read(fd, min(HASH_CHUNK, FINGERPRINT_LIMIT - total + 1)):
-                    total += len(chunk)
-                    if total > FINGERPRINT_LIMIT:
-                        return 'available', False
-                    digest.update(chunk)
-                after = os.fstat(fd)
-                if total != seen.st_size or (after.st_size, after.st_mtime_ns) != (seen.st_size, seen.st_mtime_ns):
-                    return 'available', False
+            digest, _read = _bounded_fingerprint(self.store, path, FINGERPRINT_LIMIT)
+        except _NotChecked:
+            return 'available', False
         except (OSError, RecordError):
             return 'missing', True
-        return ('available' if digest.hexdigest() == record.meta.get('fingerprint') else 'changed'), True
+        return ('available' if digest == record.meta.get('fingerprint') else 'changed'), True
 
     def itemRecord(self, path=None):
         """One item's record, as the Files inspector shows it. An original that is gone still has its record."""
@@ -1343,13 +1477,13 @@ class TaskRuns:
 
 VERBS = {'archiveItems': ('offset', 'tag'), 'reviewItems': ('taskId', 'offset'), 'decideProposal': ('taskId', 'path', 'proposalId', 'action', 'revision', 'text'), 'list': (), 'get': ('taskId',), 'create': ('spec',), 'edit': ('taskId', 'changes'), 'run': ('taskId',),
          'sample': ('taskId', 'candidates'), 'status': ('runId',), 'pause': ('runId',), 'stop': ('runId',),
-         'failures': ('runId', 'offset'), 'sampleResults': ('runId',), 'coverage': (), 'reask': ('taskId', 'path'),
+         'failures': ('runId', 'offset'), 'runItems': ('runId', 'offset'), 'runSummary': ('runId',), 'sampleResults': ('runId',), 'coverage': (), 'reask': ('taskId', 'path'),
          'timeRange': ('taskId', 'scope', 'model'), 'tick': ('idleSeconds',), 'models': ('kind',),
          'askRun': ('taskId',), 'askSample': ('taskId', 'candidates'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',),
          'searchPlan': (), 'searchReadiness': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',),
          'itemRecord': ('path',), 'recordStates': ('paths',)}
 # These reads do not admit work. Folder walks and readiness hold no control lock (browse_api).
-READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates'})
+READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates', 'runItems', 'runSummary'})
 
 
 def handle(manager, place, verb, args):

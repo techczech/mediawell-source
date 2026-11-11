@@ -29,7 +29,7 @@ const VERBS = {
   archiveItems: ['offset', 'tag'],
   reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
   list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId'], sample: ['taskId', 'candidates'],
-  status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset'], sampleResults: ['runId'], coverage: [], reask: ['taskId', 'path'],
+  status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], reask: ['taskId', 'path'],
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
   itemRecord: ['path'], recordStates: ['paths'],
 };
@@ -93,7 +93,7 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     const result = await engineJson(await runtime.browseControl('task', { vaultId: id, verb, args, ...place }));
     // Record content must still belong to this captured grant after reply AND body decoding.
     // Mutations retain their existing committed-result semantics.
-    if (['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates'].includes(verb) && !vaults.stillHeld(id, epoch)) throw new BrowseRefused(AWAY);
+    if (['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'runItems', 'runSummary'].includes(verb) && !vaults.stillHeld(id, epoch)) throw new BrowseRefused(AWAY);
     return { result, epoch };
   }
   const call = async (id, verb, args) => (await send(id, verb, args)).result;

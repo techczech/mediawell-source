@@ -63,6 +63,9 @@ export type TaskBridge = {
   status(vault: string, run: string): Promise<RunView>;
   /** One page of a run's failed items, each with the reason the engine wrote for the person. */
   failures(vault: string, run: string, offset?: number): Promise<{ failures: FailedItem[] }>;
+  /** One page of a run's items (200), in plan order, and what a stopped-short run kept and left (ticket 07). */
+  runItems?(vault: string, run: string, offset?: number): Promise<{ items: RunItem[] }>;
+  runSummary?(vault: string, run: string): Promise<RunSummary>;
   pause(vault: string, run: string): Promise<RunView>;
   stop(vault: string, run: string): Promise<RunView>;
   coverage(vault: string): Promise<Coverage>;
@@ -260,6 +263,16 @@ export function workView(input: { cover: Coverage; searched: EmbedCover | null; 
 /** The catch-all reason of rag_worker/task_runner._reason: the engine did not say why. */
 export const GENERIC_REASON = 'This item could not be done. Check the file and try again.';
 export type FailedItem = { path: string; reason: string | null };
+/** One item of a run as the ledger holds it: pending, done, skipped or failed, with the engine's reason. */
+export type RunItem = { path: string; state: 'pending' | 'done' | 'skipped' | 'failed' | string; reason: string | null };
+/** What a run kept and what is left. `pausedBy` is null when the run is not paused for one of these reasons;
+ * `disconnected` counts waiting items in a folder that is not connected now; `changedProposals` is null when the run
+ * made more results than the engine checks (shown as "not checked"). */
+export type RunSummary = { kept: number; pending: number; failed: number; pausedBy: 'person' | 'interrupted' | 'access' | 'send-cancelled' | null; disconnected: number; changedProposals: number | null;
+  /** The vault paths of the originals found changed (at most 200), or null when the check did not run or ran out of budget. */
+  changedPaths: string[] | null;
+  /** Whether the run still matches its saved task (the engine's own Run test). A run that does not is never resumed. */
+  compatible: boolean };
 export const ALL_KINDS: Kind[] = ['text', 'document', 'image', 'pdf', 'audio', 'video'];
 const UNITS: Record<Kind, [string, string]> = { image: ['picture', 'pictures'], pdf: ['PDF', 'PDFs'], audio: ['recording', 'recordings'], video: ['recording', 'recordings'], text: ['text file', 'text files'], document: ['document', 'documents'] };
 /** What a set of kinds is called: one word when they share one, otherwise items. */

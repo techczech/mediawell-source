@@ -2,8 +2,10 @@
 // task on one side, the job holding the worker on the other, and only the actions each state makes safe.
 // Everything about the job comes from main's reading of the engine (`SearchReadiness.blocker`): its task, its vault's
 // name, its counts and when its worker last wrote. Nothing here guesses a cause or a time that was not reported.
+import { useState } from 'react';
 import type { ModelWork } from './models-session';
-import type { ProcessView } from './process-worklist';
+import type { PausedJob, ProcessView } from './process-worklist';
+import { jobName } from './process-work-line';
 import { count, noun, type Blocker, type SearchReadiness } from './tasks-api';
 import './process-blocker.css';
 
@@ -19,9 +21,7 @@ export function blockerState(work: Pick<ModelWork, 'plan' | 'planError'>): { sta
   return { state: queued ? 'queued' : blocker ? 'active' : 'none', blocker, queued };
 }
 
-const OPERATION: Record<string, string> = { task: 'A task', import: 'Adding files to the library', process: 'Library processing', download: 'A model download' };
-/** The job's own name: its task's, or the model it downloads; otherwise what kind of work it is. */
-export const jobName = (blocker: Blocker) => blocker.taskName || (blocker.operation === 'download' && blocker.model ? `Downloading ${blocker.model}` : OPERATION[blocker.operation] ?? 'An unidentified job');
+export { jobName };
 /** When its worker last wrote, in this Mac's time; unknown stays unknown. */
 export function updatedWords(at: string | null | undefined): string {
   const when = at ? new Date(at) : null;
@@ -42,6 +42,9 @@ export function BlockerView({ vault, vaultName, work, go, back, onOpenVault }: {
   const here = blocker?.vaultId === vault;
   const where = blocker?.vaultId ? `${here ? vaultName : blocker.vaultName ?? 'another vault'} · this Mac` : 'This Mac';
   const acting = !!work.busy;
+  // The job as it was when its pause was asked for: recovery (state `blocking`) names it without reading it again.
+  const [paused, setPaused] = useState<PausedJob | null>(null);
+  const pause = () => { const asked = blocker; void work.pauseBlocking().then(answer => { if (answer && asked) setPaused({ name: jobName(asked), vaultName: answer.vaultName, completed: asked.completed, queued: asked.queued, paused: answer.state === 'paused' }); }); };
   const showJob = () => {
     if (!blocker) return;
     if (here) {
@@ -64,7 +67,7 @@ export function BlockerView({ vault, vaultName, work, go, back, onOpenVault }: {
     {finishing && <p>Finishing: waiting for its worker to stop.</p>}
     <div className="pt-actions">
       {canShow && <button type="button" className="vs-btn pri" onClick={showJob}>Show job</button>}
-      {blocker.operation === 'task' && blocker.vaultId && <button type="button" className="vs-btn" disabled={!canPause || acting} onClick={() => void work.pauseBlocking()}>Pause job</button>}
+      {blocker.operation === 'task' && blocker.vaultId && <button type="button" className="vs-btn" disabled={!canPause || acting} onClick={pause}>Pause job</button>}
       {state === 'active' && <button type="button" className="vs-btn" disabled={!plan?.queueable || acting} onClick={() => void work.makeSearchable()}>Queue this work</button>}
     </div>
     {canShow && !here && blocker.vaultId && <small>Show job opens {blocker.vaultName ?? 'another vault'}.</small>}
@@ -95,6 +98,8 @@ export function BlockerView({ vault, vaultName, work, go, back, onOpenVault }: {
           <p>Last update unavailable. Nothing can start until the worker is confirmed, so a second run is never started beside it.</p>
           <p role="alert">{work.planError}</p>
         </div>}
+        {/* After a pause the worker may be free, so this stays when the job above has gone. */}
+        {paused && <p className="pt-notice" role="status">{paused.name} in {paused.vaultName} was asked to pause. <button type="button" className="vs-btn" onClick={() => go({ at: 'recovery', job: paused })}>See what is kept</button></p>}
         <div className="pt-actions"><button type="button" className="vs-btn" disabled={acting} onClick={() => void work.reload()}>Refresh status</button></div>
         <details><summary>Details</summary>
           <p>Worker details show the last state the engine acknowledged. Refresh status before starting work when the current worker cannot be confirmed.</p>
