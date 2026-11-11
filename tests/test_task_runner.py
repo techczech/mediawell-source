@@ -457,6 +457,72 @@ class RunnerTests(Base):
         self.assertEqual(status['state'], 'waiting')
         self.assertEqual(self.manager.started, [])
 
+    def own_model(self, packages_ready=True):
+        """MultiWell's own answering model, with its weights present and no real model behind it.
+        Returns the stand-in for the model call."""
+        detail = None if packages_ready else ('Local generation processing packages are unavailable (local_generation: mlx_vlm, mlx). '
+                                              'Prepare this local capability before retrying.')
+        patches = (mock.patch('rag_worker.desktop_models.model_state', return_value={'status': 'ready', 'packages_ready': detail is None, 'package_detail': detail}),
+                   mock.patch('rag_worker.desktop_inference.local_generate', return_value={'text': 'A picture.', 'truncated': False}),
+                   mock.patch('rag_worker.storage.DATA', self.base_path))
+        started = [patch.start() for patch in patches]
+        for patch in patches:
+            self.addCleanup(patch.stop)
+        return started[1]
+
+    def test_missing_packages_leave_the_run_waiting_with_no_failed_items(self):
+        for n in range(3):
+            write(self.one, f'{n}.png')
+        task = self.task(model={'source': 'multiwell', 'id': 'generation'})
+        answered = self.own_model(packages_ready=False)
+        at_start = self.verb('run', taskId=task['id'])
+        self.assertEqual((at_start['state'], self.manager.started), ('waiting', []))
+        # The packages can also go between the start and the items (alpha.11: the runtime fell back).
+        with mock.patch('rag_worker.desktop_models.model_state', return_value={'status': 'ready', 'packages_ready': True}):
+            self.assertEqual(self.verb('tick', idleSeconds=0)['started'], at_start['runId'])
+        status = self.work()
+        self.assertEqual((status['state'], status['done'], status['failed']), ('waiting', 0, 0))
+        self.assertIn('processing packages are unavailable', status['reason'])
+        self.assertEqual(self.verb('failures', runId=status['runId'])['failures'], [])
+        self.assertEqual(answered.call_count, 0)
+
+    def test_a_picture_the_local_model_cannot_decode_is_cannot_read_before_any_call(self):
+        write(self.one, 'a.heic', b'not a picture')
+        write(self.one, 'b.png', b'a picture')
+        answered = self.own_model()
+        task = self.task(model={'source': 'multiwell', 'id': 'generation'})
+        self.verb('run', taskId=task['id'])
+        status = self.work()
+        self.assertEqual((status['state'], status['done'], status['failed']), ('finished', 1, 1))
+        self.assertEqual(self.verb('failures', runId=status['runId'])['failures'],
+                         [{'path': f'{ONE}/a.heic', 'reason': task_models.CANNOT_READ}])
+        self.assertEqual(answered.call_count, 1)    # the .png only
+
+    def test_an_unrecognised_error_gives_its_category_and_never_its_message(self):
+        class Strange(Exception):
+            pass
+        errors = {b'a.txt': Strange('/Users/someone/private/a.txt secret words'),
+                  b'b.txt': RuntimeError('[METAL] /private/x failed'), b'c.txt': MemoryError('/private/y')}
+
+        def call(ref, request):
+            raise errors[request.read()]
+        for name in ('a', 'b', 'c'):
+            write(self.one, f'{name}.txt')
+        self.model.call = call
+        self.verb('run', taskId=self.task()['id'])
+        with mock.patch('sys.stderr') as log:
+            status = self.work()
+        self.assertEqual((status['state'], status['failed']), ('finished', 3))
+        reasons = {row['path']: row['reason'] for row in self.verb('failures', runId=status['runId'])['failures']}
+        self.assertEqual(reasons[f'{ONE}/a.txt'], runner.UNKNOWN_FAILURE)
+        self.assertEqual(reasons[f'{ONE}/b.txt'], dict(runner.FAILURE_CATEGORIES)[RuntimeError])
+        self.assertEqual(reasons[f'{ONE}/c.txt'], dict(runner.FAILURE_CATEGORIES)[MemoryError])
+        logged = ''.join(str(call.args) for call in log.write.call_args_list)
+        for said in (*reasons.values(), logged):
+            self.assertNotIn('private', said)
+            self.assertNotIn('secret', said)
+        self.assertIn('Strange', logged)
+
     def test_one_task_at_a_time_and_the_next_waits(self):
         write(self.one, 'a.txt')
         first, second = self.task(), self.task(name='Other')
@@ -1181,6 +1247,25 @@ class ProcessTriageTests(Base):
         self.assertEqual(self.verb('archiveItems', tag='missing')['items'], [])
         self.assertEqual(self.verb('archiveItems', tag='personal category')['items'][0]['path'], path)
         self.assertEqual(self.verb('reviewItems', taskId=task['id'])['items'], [])
+
+    def test_review_items_carry_the_person_note_read_only_and_bounded(self):
+        task, path, proposal = self.prepared()
+        self.assertEqual(self.verb('reviewItems', taskId=task['id'])['items'][0]['notes'], '')
+        store = self.store()
+        record = store.load(path)
+        record.set_notes('Check the bridge against the map.')
+        store.save(record)
+        item = self.verb('reviewItems', taskId=task['id'])['items'][0]
+        self.assertEqual(item['notes'], 'Check the bridge against the map.')
+        self.assertNotIn('notesLimited', item)
+        store = self.store()
+        record = store.load(path)
+        record.set_notes('n' * 2500)
+        store.save(record)
+        item = self.verb('reviewItems', taskId=task['id'])['items'][0]
+        self.assertEqual(len(item['notes']), 2000)
+        self.assertTrue(item['notesLimited'])
+        self.assertEqual(self.store().load(path).notes, 'n' * 2500)
 
     def test_wrong_task_changed_original_and_duplicate_decision_refused(self):
         task, path, proposal = self.prepared()

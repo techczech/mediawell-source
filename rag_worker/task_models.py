@@ -47,6 +47,11 @@ READS_ALONE = frozenset({'text', 'document', 'pdf'})    # a PDF's text needs no 
 READS_PICTURES = READS_ALONE | {'image', 'video'}
 PAGED_KINDS = ('pdf', 'video')          # given as words and pictures made from the file, never as the file (task_input)
 PICTURE_NOTE = 'The pictures come in the order listed. When you use one, name its page or time.'
+# The picture files MultiWell's own answering model takes: the ones the Pillow in its generation
+# environment decodes, which is all mlx_vlm's loader uses. Checked on 2026-11-10 with one synthetic
+# picture per suffix against that environment's Pillow 13.0.0: .heic does not decode (no HEIF
+# plugin), so it is refused as CANNOT_READ before any model call, and each of these does.
+LOCAL_PICTURES = frozenset({'.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp'})
 
 
 class ItemFailed(Exception):
@@ -318,17 +323,22 @@ class MultiWellSource:
             return ModelInfo(CATALOGUE['embedding']['repo'], READS_PICTURES | {'audio'}, THIS_MAC, space=space_for(ref.key).id)
         if ref.id != 'generation':
             raise ModelRefused('This model is not one MultiWell can use for tasks.')
-        return ModelInfo(CATALOGUE['generation']['repo'], READS_PICTURES, THIS_MAC)
+        return ModelInfo(CATALOGUE['generation']['repo'], READS_PICTURES, THIS_MAC, pictures=LOCAL_PICTURES)
 
     def listing(self, vault_id):
         return [ModelRef('multiwell', 'generation')]
 
     def ready(self, ref):
+        """The weights and the packages that run them. Without the packages every item would fail
+        the same way, so the run waits instead, with the one reason."""
         from .desktop_models import CATALOGUE, model_state
         row = CATALOGUE[ref.id]
-        if model_state(ref.id).get('status') == 'ready':
-            return None
-        return f"{row['name']} is not on this Mac yet."
+        state = model_state(ref.id)
+        if state.get('status') != 'ready':
+            return f"{row['name']} is not on this Mac yet."
+        if not state.get('packages_ready'):
+            return state.get('package_detail') or f"The processing packages for {row['name']} are not ready on this Mac."
+        return None
 
     def call(self, ref, request):
         if ref.id == 'embedding':

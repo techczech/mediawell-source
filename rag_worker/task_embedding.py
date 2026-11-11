@@ -439,6 +439,7 @@ def plan(store, *, busy=False, watch=None):
         vectors = db.execute('SELECT count(*) n FROM index_places').fetchone()['n']
     activity = busy() if callable(busy) else busy
     return {'items': len(entries), 'toDo': outstanding, 'coverage': covered, 'blocked': _blocked(state, covered, activity), 'blocker': activity or None,
+            'queueable': _queueable(state, covered, activity),
             'model': {'name': state['name'], 'status': state.get('status'), 'sizeBytes': state['size_bytes'], 'downloadBytes': 0 if on_mac else state['size_bytes']},
             'time': time_range(outstanding, measures) | {'basis': TIME_BASIS}, 'runs': 'this-mac', 'leaves': False,
             'rebuild': {'needed': not covered['compatible'], 'vectors': vectors, 'cost': REBUILD_COST}}
@@ -448,7 +449,8 @@ def readiness(busy=False):
     """Current admission gates without walking sources or reading their contents."""
     from .desktop_models import model_state
     state = model_state('embedding')
-    return {'blocked': _blocked(state, {'compatible': places_status()['compatible']}, busy), 'blocker': busy or None,
+    covered = {'compatible': places_status()['compatible']}
+    return {'blocked': _blocked(state, covered, busy), 'blocker': busy or None, 'queueable': _queueable(state, covered, busy),
             'model': {'name': state['name'], 'status': state.get('status'), 'sizeBytes': state['size_bytes'],
                       'downloadBytes': 0 if state.get('status') == 'ready' else state['size_bytes']}}
 
@@ -456,6 +458,11 @@ def readiness(busy=False):
 def blocked(busy=False):
     """The same answer for Start, without listing the folders: it holds the control lock."""
     return readiness(busy)['blocked']
+
+
+def _queueable(state, covered, busy):
+    """Whether the only thing in the way is a job holding the worker, so Make searchable can wait behind it."""
+    return bool(busy) and _blocked(state, covered, None) is None
 
 
 def _blocked(state, covered, busy):
@@ -473,8 +480,10 @@ def _blocked(state, covered, busy):
         operation = busy.get('operation')
         if operation == 'task':
             where = 'another vault' if busy.get('vaultId') and busy['vaultId'] != current_vault() else 'this vault' if busy.get('vaultId') else 'an unidentified vault'
-            identity = f" (run {busy['runId'][:8]})" if busy.get('runId') else ''
-            work = f'A task in {where}{identity}'
+            # Another vault's work is named by its task only; its run is that vault's business.
+            identity = f" (run {busy['runId'][:8]})" if busy.get('runId') and where == 'this vault' else ''
+            name = busy.get('taskName')
+            work = f'{name} in {where}' if isinstance(name, str) and name else f'A task in {where}{identity}'
         else:
             work = {'import': 'An import', 'process': 'Library processing', 'download': 'A model download'}.get(operation, 'An unidentified engine job')
         if busy.get('state') in {'idle', 'paused', 'error'} and operation != 'download':

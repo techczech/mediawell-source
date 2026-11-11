@@ -839,7 +839,7 @@ class LMStudioTests(Sources):
         write(self.one, 'a.txt')
         ref = ModelRef('multiwell', 'generation')
         request = ModelRequest('x', 'description', 'text', '.txt', lambda: b'x')
-        with mock.patch('rag_worker.desktop_models.model_state', return_value={'status': 'ready'}), \
+        with mock.patch('rag_worker.desktop_models.model_state', return_value={'status': 'ready', 'packages_ready': True}), \
                 mock.patch('rag_worker.desktop_inference.local_generate', return_value={'text': 'Said'}):
             self.assertEqual(call_model(ref, request, vault_id=VAULT).result.text, 'Said')
         self.assertEqual((self.provider.connections, self.main.connections), (0, 0))

@@ -28,6 +28,16 @@ def required_processing_roles(db):
     return ['embedding']
 
 
+def _modified(path):
+    """When a worker last wrote its state, in UTC, or None when that cannot be read: never a guess."""
+    try:
+        seconds = path.stat().st_mtime
+    except OSError:
+        return None
+    from datetime import datetime, timezone
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
 class JobManager:
     def __init__(self):
         self.process = None
@@ -100,9 +110,14 @@ class JobManager:
             self.reap()
             if self.process is None:
                 return None
-            job = IDLE | read_json(DATA / JOB, {}) if self.operation != 'download' else IDLE
-            return {'operation': self.operation or 'unknown', 'model': self.model if self.operation == 'download' else None,
+            download = self.operation == 'download'
+            job = IDLE | read_json(DATA / JOB, {}) if not download else IDLE
+            # The name a person gave the work, and when its worker last wrote: the job file, or the download's own file.
+            name = CATALOGUE.get(self.model, {}).get('name') if download else job.get('task_name')
+            return {'operation': self.operation or 'unknown', 'model': self.model if download else None,
                     'runId': job.get('task_run_id'), 'vaultId': job.get('task_vault_id'),
+                    'taskName': name if isinstance(name, str) else None,
+                    'updatedAt': _modified(DATA / (f"desktop-model-{self.model}.json" if download else JOB)),
                     'state': job['state'], 'phase': job.get('phase', ''),
                     'completed': job.get('completed', 0), 'queued': job.get('queued', 0)}
 
@@ -151,7 +166,7 @@ class JobManager:
             else:
                 previous = self.job()
                 private_json(DATA / JOB, IDLE | {"state": "importing" if operation == "import" else "processing",
-                                               "phase": "starting", "task_operation_id": selected["task_operation_id"] if selected else None, "task_run_id": payload["run_id"] if operation == "task" else None, "task_vault_id": payload["place"]["vault_id"] if operation == "task" else None, "import_id": payload.get("import_id") if operation == "import" and isinstance(payload, dict) else None,
+                                               "phase": "starting", "task_operation_id": selected["task_operation_id"] if selected else None, "task_run_id": payload["run_id"] if operation == "task" else None, "task_vault_id": payload["place"]["vault_id"] if operation == "task" else None, "task_name": payload.get("task_name") if operation == "task" else None, "import_id": payload.get("import_id") if operation == "import" and isinstance(payload, dict) else None,
                                                "import_report": {} if operation == "import" else previous.get("import_report", {})})
             (DATA / "desktop-pause-request").unlink(missing_ok=True)
             try:
@@ -313,7 +328,7 @@ def main():
         previous = read_json(DATA / JOB, {})
         if cancelled() and fields.get("state") in {"processing", "importing"}:
             fields["state"] = "pausing"
-        value = IDLE | {"task_operation_id": previous.get("task_operation_id"), "task_run_id": previous.get("task_run_id"), "task_vault_id": previous.get("task_vault_id"), "import_id": previous.get("import_id"), "import_report": previous.get("import_report", {})} | fields
+        value = IDLE | {"task_operation_id": previous.get("task_operation_id"), "task_run_id": previous.get("task_run_id"), "task_vault_id": previous.get("task_vault_id"), "task_name": previous.get("task_name"), "import_id": previous.get("import_id"), "import_report": previous.get("import_report", {})} | fields
         private_json(DATA / JOB, value)
         progress(**{k: v for k, v in value.items() if k != "import_report"})
 

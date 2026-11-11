@@ -615,8 +615,8 @@ class PlanTests(SearchBase):
             self.verb('makeSearchable')
         self.model_state |= {'packages_ready': True}
         self.manager.is_busy = True
-        with self.assertRaisesRegex(TaskError, 'task'):
-            self.verb('makeSearchable')
+        # Ticket 06: a busy worker is the one gate that is waited behind, not refused.
+        self.assertEqual(self.verb('makeSearchable')['state'], 'queued')
         self.assertEqual(self.manager.started, [])
 
     def test_starting_again_carries_on_with_the_same_task_and_run(self):

@@ -1,0 +1,14 @@
+/* Define the work (drawings/task.html): the outcome in the main column, what it needs beside it. */
+.pt-task-main{min-width:0}
+.pt-task-main h2{font-size:22px;font-weight:650;letter-spacing:-.3px}
+.pt-task-main>h3{font-size:16px;margin:4px 0 10px}
+.pt-task label{display:flex;flex-direction:column;gap:5px;margin:12px 0;font-size:13px}
+.pt-task label.pt-check{flex-direction:row;align-items:center;gap:8px}
+.mw-app .pt-task textarea,.mw-app .pt-task input:not([type=checkbox]),.mw-app .pt-task select{width:100%;border:1px solid var(--line);border-radius:5px;background:var(--surface);color:var(--text);padding:8px;font:inherit}
+.pt-task textarea{min-height:96px;resize:vertical}
+.pt-task-main p,.pt-task-needs p{font-size:13.5px;line-height:1.5;overflow-wrap:anywhere}
+.pt-task-scope{margin:12px 0}.pt-task-scope p{margin:0 0 4px}.pt-task-scope small,.pt-task small{display:block;color:var(--muted);font-size:12px;overflow-wrap:anywhere}
+.pt-task-alt{margin:8px 0;font-size:13px}.pt-task-alt summary{cursor:pointer;color:var(--muted)}
+.pt-task-review{display:flex;align-items:center;gap:12px;border-top:1px solid var(--line);margin-top:16px;padding-top:10px}.pt-task-review p{flex:1;margin:0}
+.pt-sample{margin-top:14px}.pt-sample article{margin:10px 0}.pt-sample p{white-space:pre-wrap}
+.pt-task-needs .vs-btn.pri{margin-top:4px}
