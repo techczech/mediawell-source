@@ -34,7 +34,8 @@ the destination from the store's own bookkeeping and validates every component (
 supported kind, vault-file name) at the write boundary; a record not made by this store is refused.
 Originals are only ever opened read-only, and only for supported item kinds (never any name with a
 ``.sql`` component). Unknown YAML keys and the body survive a rewrite; YAML comments do not
-(safe_load drops them). Records with YAML anchors or aliases are refused as corrupt.
+(safe_load drops them). Records with YAML anchors or aliases, or with a key named twice in any one mapping (a loader
+would keep the last and drop the rest without a word), are refused as corrupt.
 Writes are temp file + fsync + atomic replace + directory fsync (and fsync of the parent of every
 directory created), under an advisory lock on the directory, and refused when the file on disk
 changed since it was read.
@@ -478,12 +479,30 @@ class _NoAliasDumper(yaml.SafeDumper):
         return True
 
 
+class _StrictLoader(yaml.SafeLoader):
+    """safe_load, refusing any mapping that names a key twice, at any depth, before it is built."""
+
+    def construct_mapping(self, node, deep=False):
+        if isinstance(node, yaml.MappingNode):
+            seen = set()
+            for key_node, _ in node.value:
+                key = self.construct_object(key_node, deep=True)
+                try:
+                    repeated = key in seen
+                except TypeError:   # an unhashable key: the constructor below refuses it
+                    continue
+                if repeated:
+                    raise CorruptRecord(f'the key {str(key)[:60]!r} is given twice in one mapping')
+                seen.add(key)
+        return super().construct_mapping(node, deep)
+
+
 def _load_yaml(text: str) -> dict:
     try:
         for event in yaml.parse(text, Loader=yaml.SafeLoader):
             if isinstance(event, yaml.AliasEvent) or getattr(event, 'anchor', None) is not None:
                 raise CorruptRecord('YAML anchors and aliases are not allowed')
-        data = yaml.safe_load(text)
+        data = yaml.load(text, Loader=_StrictLoader)  # noqa: S506 - a SafeLoader subclass
     except CorruptRecord:
         raise
     except Exception as exc:  # YAMLError, ValueError (bad dates), RecursionError ...
@@ -1307,10 +1326,13 @@ class RecordStore:
             raise RecordError(f'unknown vault file: {name}')
         return (VAULT_DIR, name + '.md')
 
-    def load_vault_file(self, name: str) -> Record:
-        """Read `selections` or `works`; a new in-memory one if absent. Entries live in `meta['entries']`."""
+    def load_vault_file(self, name: str, limit: int | None = None) -> Record:
+        """Read `selections` or `works`; a new in-memory one if absent. Entries live in `meta['entries']`.
+        A file of more than `limit` bytes is refused with TooLarge before it is parsed, and left as it is."""
         parts = self._vault_parts(name)
         (raw,) = self._read_doc(parts)
+        if raw is not None and limit is not None and len(raw) > limit:
+            raise TooLarge(f'{name} is larger than {limit} bytes')
         if raw is None:
             return Record(parts, {'schema_version': SCHEMA_VERSION, 'vault_file': name, 'entries': []}, '', None,
                           False, self, name)

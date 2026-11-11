@@ -4,7 +4,7 @@ import yaml
 
 from tests import test_task_runner as fixtures
 from tests.test_task_runner import ONE, TWO, write
-from rag_worker.organisation_store import CHANGED, MAX_ITEMS, UNREADABLE
+from rag_worker.organisation_store import CHANGED, MAX_ITEMS, TOO_BIG_TO_OPEN, UNREADABLE
 from rag_worker.task_runner import Place, handle
 from rag_worker.task_store import TaskError
 from rag_worker.vault_index import indexes
@@ -163,6 +163,61 @@ class OrganisationTests(fixtures.Base):
         self.file.write_text(good.replace('schema_version: 1', 'schema_version: 2'))
         with self.assertRaisesRegex(TaskError, 'newer version'):
             self.verb('organisations')
+
+    def test_a_second_entries_key_is_refused_never_read_as_empty_or_overwritten(self):
+        saved = self.verb('saveOrganisation', entry=gallery(), revision=None)
+        text = self.file.read_text()
+        self.file.write_text(text.replace('\n---\n', '\nentries: []\n---\n', 1))
+        before = self.file.read_bytes()
+        with self.assertRaises(TaskError) as refused:
+            self.verb('organisations')
+        self.assertEqual(str(refused.exception), UNREADABLE)
+        for revision in (saved['revision'], None):
+            with self.assertRaises(TaskError):
+                self.verb('saveOrganisation', entry=gallery(name='Another'), revision=revision)
+        self.assertEqual(self.file.read_bytes(), before, 'the real entries are never overwritten')
+
+    def test_oversized_files_and_fields_are_refused_before_they_reach_the_window(self):
+        saved = self.verb('saveOrganisation', entry=gallery(), revision=None)
+        good = self.file.read_text()
+        created = yaml.safe_load(good[4:].split('\n---\n', 1)[0])['entries'][0]['created_at']
+        # A file larger than the most an answer may carry is not parsed at all.
+        self.file.write_text(good.replace(f"created_at: '{created}'", f"created_at: '{'2' * (4 * 1024 * 1024)}'"))
+        before = self.file.read_bytes()
+        with self.assertRaises(TaskError) as refused:
+            self.verb('organisations')
+        self.assertEqual(str(refused.exception), TOO_BIG_TO_OPEN)
+        with self.assertRaises(TaskError):
+            self.verb('saveOrganisation', entry=gallery(name='Another'), revision=saved['revision'])
+        self.assertEqual(self.file.read_bytes(), before)
+        # Dates are short ISO times; anything else is a damaged file.
+        for date in ('2' * 1000, 'yesterday', '2026-11-11'):
+            self.file.write_text(good.replace(f"created_at: '{created}'", f"created_at: '{date}'"))
+            with self.assertRaises(TaskError, msg=date) as refused:
+                self.verb('organisations')
+            self.assertEqual(str(refused.exception), UNREADABLE)
+        # A file under the byte limit whose answer, escaped for the bridge, would be over it is refused too.
+        wide = [{'path': f'{ONE}/' + '界' * 1300 + f'{n}.jpg', 'fingerprint': FP} for n in range(450)]
+        meta = {'schema_version': 1, 'vault_file': 'selections', 'entries': [{'id': '0' * 16, 'type': 'playlist', 'name': 'Wide', 'created_at': '2026-11-11T00:00:00Z',
+                                                                            'updated_at': '2026-11-11T00:00:00Z', 'items': wide}]}
+        self.file.write_text('---\n' + yaml.safe_dump(meta, allow_unicode=True) + '---\n')
+        self.assertLess(self.file.stat().st_size, 3 * 1024 * 1024)
+        with self.assertRaises(TaskError) as refused:
+            self.verb('organisations')
+        self.assertEqual(str(refused.exception), TOO_BIG_TO_OPEN)
+        self.file.unlink()
+        with self.assertRaisesRegex(TaskError, 'too much saved organisation'):
+            self.verb('saveOrganisation', entry={'type': 'playlist', 'name': 'Wide', 'items': wide}, revision=None)
+        self.assertFalse(self.file.exists())
+
+    def test_names_cannot_restructure_the_readable_list(self):
+        name = 'Bridges](javascript:x) **bold** _x_ #1 <b>|`'
+        self.verb('saveOrganisation', entry=gallery(name=name, filter={'category': '*Waterways*'}), revision=None)
+        body = self.file.read_text().split('\n---\n', 1)[1]
+        line = next(line for line in body.splitlines() if line.startswith('- **'))
+        self.assertIn(r'Bridges\](javascript:x) \*\*bold\*\* \_x\_ \#1 \<b\>\|\`', line)
+        self.assertIn(r'“\*Waterways\*”', line)
+        self.assertEqual(self.verb('organisations')['entries'][0]['name'], name, 'the front matter keeps the name as typed')
 
     def test_person_categories_leave_machine_tags_and_notes_untouched(self):
         path = self.recorded()

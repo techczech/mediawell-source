@@ -32,6 +32,7 @@ entry is reported and left as it is, never silently dropped or overwritten (as `
 paths are vault paths whose first segment is one of the vault's stored folders (main sends their ids); nothing
 here opens an original except to fingerprint the one item whose categories are set before it has a record.
 """
+import json
 import math
 import re
 import secrets
@@ -39,7 +40,7 @@ import unicodedata
 
 from .task_store import TaskError
 from .vault_record import (KIND_EXTENSIONS, MAX_TAG_CHARS, ConflictError, ContainmentError, CorruptRecord, FutureSchema,
-                           RecordError, check_rel, kind_for, _dump, _now)
+                           RecordError, TooLarge, check_rel, kind_for, _dump, _now)
 
 TYPES = ('gallery', 'playlist', 'link')
 LAYOUTS = ('gallery', 'list')
@@ -49,7 +50,9 @@ MAX_ENTRIES = 1000
 MAX_PATH = 4096
 MAX_CATEGORIES = 200          # on one item, as Files shows at most (task_runner.ITEM_TAGS)
 MAX_PLACE = 10_000_000        # seconds, pages or slides
-MAX_FILE_BYTES = 3 * 1024 * 1024   # what organisations() returns must fit the 4 MiB bridge
+MAX_FILE_BYTES = 3 * 1024 * 1024   # the file, read or written, and what a verb answers, measured as escaped JSON:
+                                   # under the bridge's 4 MiB ceiling with room for the rest of the reply
+_DATE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$')
 _ID = re.compile(r'^[0-9a-f]{16}$')
 _HEX64 = re.compile(r'^[0-9a-f]{64}$')
 ENTRY_KEYS = {'id', 'type', 'name', 'created_at', 'updated_at', 'filter', 'layout', 'items'}
@@ -62,12 +65,21 @@ UNREADABLE = ("This vault's saved organisation could not be read, so MultiWell h
 NEWER = "This vault's saved organisation was made by a newer version of MultiWell, so this version cannot change it."
 TOO_BIG = 'There is too much saved organisation in this vault to keep. Remove a gallery or playlist first.'
 NO_DISK = 'The record folder could not be used. Check that its disk is connected.'
+TOO_BIG_TO_OPEN = ("This vault's saved organisation is larger than MultiWell can open, so it has not been read or changed. "
+                   'It is the file _multiwell/selections.md in the record folder.')
 OUTSIDE = "An item is not in this vault's folders, so nothing was saved."
 GONE = 'This saved organisation no longer exists. Reload and try again.'
 NAME = 'Give it a name of up to 120 characters.'
 RECORD_CHANGED = "This item's record changed since it was shown, so its categories were not saved. Reload it and try again."
 RECORD_UNREADABLE = "This item's record could not be read. MultiWell has not changed it."
 FOLDER_AWAY = "This item's folder is not connected, so its categories cannot be saved now."
+
+
+def _answer_bytes(entries, copies=1):
+    """The size of a verb's answer as JSON with every non-ASCII character escaped (the largest it can be); a save
+    answers its entry as well, so the largest entry is counted twice."""
+    size = len(json.dumps(entries).encode())
+    return size + (max((len(json.dumps(entry).encode()) for entry in entries), default=0) if copies > 1 else 0) + 256
 
 
 class _Malformed(Exception):
@@ -168,7 +180,7 @@ def clean_entry(value, members=None, *, stored=False):
     entry['name'] = _name(value.get('name'))
     if stored:
         for key in ('created_at', 'updated_at'):
-            if not isinstance(value.get(key), str) or not value[key]:
+            if not isinstance(value.get(key), str) or not _DATE.match(value[key]):
                 raise _Malformed('A saved entry has lost its dates.')
             entry[key] = value[key]
     if 'filter' in value:
@@ -193,6 +205,15 @@ def clean_entry(value, members=None, *, stored=False):
 
 # ---------------------------------------------------------------- the readable body
 
+# Inline marks only: every item sits after its own list marker, so a hyphen or a full stop in a name is just text.
+_MARKDOWN = re.compile(r'([\\`*_{}\[\]#<>|~])')
+
+
+def _md(text):
+    """A person's text inside the list, as text: Markdown punctuation escaped, line breaks made spaces, so no name,
+    category or path can add a heading, a link or a list item of its own."""
+    return _MARKDOWN.sub(r'\\\1', re.sub(r'[\r\n\u2028\u2029]+', ' ', str(text)))
+
 def _kinds_words(kinds):
     words = [KIND_WORDS.get(kind, kind) for kind in kinds]
     return words[0] if len(words) == 1 else ', '.join(words[:-1]) + ' and ' + words[-1]
@@ -206,18 +227,18 @@ def _clock(seconds):
 def _anchor(item):
     place = item.get('place') or {}
     if 'start' in place:
-        return f"{item['path']} from {_clock(place['start'])} to {_clock(place['end'])}"
+        return f"{_md(item['path'])} from {_clock(place['start'])} to {_clock(place['end'])}"
     if 'page' in place:
-        return f"{item['path']}, page {place['page']}"
+        return f"{_md(item['path'])}, page {place['page']}"
     if 'slide' in place:
-        return f"{item['path']}, slide {place['slide']}"
-    return item['path']
+        return f"{_md(item['path'])}, slide {place['slide']}"
+    return _md(item['path'])
 
 
 def _summary(entry):
     shown = entry.get('filter') or {}
     what = _kinds_words(shown['kinds']) if shown.get('kinds') else 'all media'
-    bits = [what + (f' in the category “{shown["category"]}”' if 'category' in shown else '')] if shown or entry['type'] == 'gallery' else []
+    bits = [what + (f' in the category “{_md(shown["category"])}”' if 'category' in shown else '')] if shown or entry['type'] == 'gallery' else []
     if 'layout' in entry:
         bits.append('shown as a gallery' if entry['layout'] == 'gallery' else 'shown as a list')
     count = len(entry.get('items', ()))
@@ -240,7 +261,7 @@ def render_body(entries):
         lines += [f'## {WORDS[kind][1].capitalize()}', '']
         for entry in mine:
             summary = _summary(entry)
-            lines.append(f"- **{entry['name']}**" + (f': {summary}' if summary else ''))
+            lines.append(f"- **{_md(entry['name'])}**" + (f': {summary}' if summary else ''))
             lines += [f'  {n}. {_anchor(item)}' if kind == 'playlist' else f'  - {_anchor(item)}' for n, item in enumerate(entry.get('items', ()), 1)]
         lines.append('')
     return '\n'.join(lines)
@@ -258,7 +279,9 @@ class Organisation:
 
     def _file(self):
         try:
-            file = self.store.load_vault_file('selections')
+            file = self.store.load_vault_file('selections', MAX_FILE_BYTES)
+        except TooLarge:
+            raise TaskError(TOO_BIG_TO_OPEN) from None
         except CorruptRecord:
             raise TaskError(UNREADABLE) from None
         except (OSError, RecordError):
@@ -273,6 +296,8 @@ class Organisation:
             raise TaskError(UNREADABLE) from None
         if len({entry['id'] for entry in file.meta['entries']}) != len(file.meta['entries']):
             raise TaskError(UNREADABLE)
+        if _answer_bytes(file.meta['entries']) > MAX_FILE_BYTES:   # escaped, it would not fit the bridge
+            raise TaskError(TOO_BIG_TO_OPEN)
         return file
 
     @staticmethod
@@ -283,7 +308,7 @@ class Organisation:
     def _save(self, file):
         entries = file.meta['entries']
         file.body = render_body(entries)
-        if len(_dump(file.meta, file.body)) > MAX_FILE_BYTES:
+        if len(_dump(file.meta, file.body)) > MAX_FILE_BYTES or _answer_bytes(entries, 2) > MAX_FILE_BYTES:
             raise TaskError(TOO_BIG)
         try:
             self.store.save(file)

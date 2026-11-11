@@ -190,7 +190,7 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
     status={<>{status}{busy && <span role="status"> · Searching…</span>}</>}>
     <div className="mx-fbar"><PlaceSwitch place="explore" onFiles={onFiles} onModels={onModels} onExplore={() => {}} /><span className="mx-sp" /><label><input type="checkbox" checked={current.localOnly} disabled={!!session.opening} onChange={() => void session.setLocalOnly(!current.localOnly)} /> Local only</label></div>
     <div className="mx-stage">
-      {organising && <OrganiseView vault={current.vaultId} locate={at} organised={organised} start={organising.start} onOpen={item => onOpenHere(item, null)}
+      {organising && <OrganiseView key={current.vaultId} vault={current.vaultId} locate={at} organised={organised} start={organising.start} onOpen={item => onOpenHere(item, null)}
         onOpenInExplore={reopen} onReviewCategories={onReviewCategories} onBack={() => setOrganising(null)} />}
       {!organising && <div className="mx-explore">
         <section className="mx-ex-side" aria-label="Search this archive">
@@ -224,7 +224,7 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
         </section>
         <section className="mx-ex-main" aria-label="Results and saved views">
           {error && <div className="mw-banner warning" role="alert"><span>{error}</span><button type="button" onClick={() => setError('')}>Dismiss</button></div>}
-          {gallery && <SavedGallery key={gallery.id + gallery.updated_at} vault={current.vaultId} entry={gallery} locate={at} onOpen={item => onOpenHere(item, null)}
+          {gallery && <SavedGallery key={`${current.vaultId}:${gallery.id}:${gallery.updated_at}`} vault={current.vaultId} entry={gallery} locate={at} onOpen={item => onOpenHere(item, null)}
             onChange={() => { setOrganising({ start: gallery }); setGallery(null); }} onClose={() => setGallery(null)} />}
           {!gallery && !asked && savedViews}
           {!asked && !gallery && <ArchiveOrganisation vault={current.vaultId} view={current} browse={browse} onOpen={onOpenHere} />}
