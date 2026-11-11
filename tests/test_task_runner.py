@@ -327,7 +327,7 @@ class RunnerTests(Base):
         status = self.work()
         self.assertEqual((status['state'], status['done'], status['failed']), ('finished', 4, 1))
         self.assertEqual(self.verb('failures', runId=status['runId'])['failures'],
-                         [{'path': f'{ONE}/2.txt', 'reason': 'The model could not read this one.'}])
+                         [{'path': f'{ONE}/2.txt', 'kind': 'text', 'reason': 'The model could not read this one.'}])
 
     def test_a_file_gone_since_the_plan_is_listed(self):
         write(self.one, 'a.txt')
@@ -536,8 +536,8 @@ class RunnerTests(Base):
         status = self.work()
         self.assertEqual((status['state'], status['done'], status['failed']), ('finished', 1, 2))
         self.assertEqual(sorted(self.verb('failures', runId=status['runId'])['failures'], key=lambda row: row['path']),
-                         [{'path': f'{ONE}/a.heic', 'reason': task_models.CANNOT_READ},
-                          {'path': f'{ONE}/c.heif', 'reason': task_models.CANNOT_READ}])
+                         [{'path': f'{ONE}/a.heic', 'kind': 'image', 'reason': task_models.CANNOT_READ},
+                          {'path': f'{ONE}/c.heif', 'kind': 'image', 'reason': task_models.CANNOT_READ}])
         self.assertEqual(answered.call_count, 1)    # the .png only
         self.assertEqual(vault_record.kind_for('c.heif'), 'image', 'what an item is does not depend on sips')
 
@@ -574,7 +574,7 @@ class RunnerTests(Base):
         status = self.work()
         self.assertEqual((status['state'], status['failed']), ('finished', 1))
         self.assertEqual(self.verb('failures', runId=status['runId'])['failures'],
-                         [{'path': f'{ONE}/broken.heic', 'reason': task_models.CANNOT_CONVERT}])
+                         [{'path': f'{ONE}/broken.heic', 'kind': 'image', 'reason': task_models.CANNOT_CONVERT}])
         self.assertEqual(answered.call_count, 0)
 
     def test_an_unrecognised_error_gives_its_category_and_never_its_message(self):
@@ -1274,7 +1274,7 @@ class ReviewFixTests(Base):
         status = self.work()
         self.assertEqual((status['done'], status['failed']), (1, 1))
         self.assertEqual(self.verb('failures', runId=status['runId'])['failures'],
-                         [{'path': f'{ONE}/paper.rtf', 'reason': 'This model cannot read this kind of file.'}])
+                         [{'path': f'{ONE}/paper.rtf', 'kind': 'document', 'reason': 'This model cannot read this kind of file.'}])
 
     def test_a_text_file_that_is_a_dump_inside_is_not_given_to_a_model(self):
         write(self.one, 'renamed.txt', '-- PostgreSQL database dump\nsecret')

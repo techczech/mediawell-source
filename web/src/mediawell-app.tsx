@@ -497,6 +497,7 @@ export default function MediaWellApp() {
         onProcessing={processing}
         onCommands={setTriageCommands}
         onScope={route => chooseFiles({ purpose: 'task',items: [],paths: route.edits?.scope.type==='selection'&&Array.isArray(route.edits.scope.paths)? route.edits.scope.paths as string[]:[],from: 'process',route })}
+        onRetry={({ taskId,runId,paths }) => chooseFiles({ purpose: 'task',items: [],paths,from: 'process',route: processView,retry: { taskId,runId } })}
         original={path => { const item=locate(app.browse,session.current!.view as never,path);
           return item? { name: item.name,previewUrl: item.previewUrl,open: () => showItem(item,null) }:null; }} />}
       {place==='shelf'&&<ShelfScreen shell={here} focusId={shelfFocus} onBack={() => setPlace('models')} onProcessing={processing} />}
@@ -536,7 +537,13 @@ export default function MediaWellApp() {
         onSwitch={id => void session.enter(id)}
         onConfirm={({ paths,items }) => {
           setScopeAsk(null);
-          if(ask.purpose==='task')
+          // A retry runs the task again on the confirmed failed items only, then shows the worklist with that run.
+          if(ask.retry) {
+            openProcess(WORKLIST);
+            if(paths.length)
+              void vaultWork.retry(ask.retry.taskId,ask.retry.runId,paths);
+          }
+          else if(ask.purpose==='task')
             openProcess({ ...(ask.route??{ at: 'task' }),at: 'task',scope: { type: 'selection',paths } });
           else { app.browse.registration.close(); void app.browse.task.open(items); }
         }}

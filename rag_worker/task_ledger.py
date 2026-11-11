@@ -214,11 +214,65 @@ def counts(run_id):
     return {state: found.get(state, 0) for state in ('pending', 'done', 'skipped', 'failed')}
 
 
-def failures(run_id, limit, offset):
+def _reason_filter(reasons):
+    """SQL for a list of reasons, any of which may be None for a row that has none."""
+    given = [reason for reason in reasons if reason is not None]
+    parts = ([f"reason IN ({','.join('?' for _ in given)})"] if given else []) + (['reason IS NULL'] if None in reasons else [])
+    return f" AND ({' OR '.join(parts)})", given
+
+
+def failures(run_id, limit, offset, reasons=None):
+    """A page of a run's failed items, with their kind. `reasons`, when given, keeps only rows with one of them."""
+    where, values = _reason_filter(reasons) if reasons is not None else ('', [])
     with _db() as db:
         return [dict(row) for row in db.execute(
-            "SELECT path,reason FROM task_run_items WHERE run_id=? AND state='failed' ORDER BY seq,candidate LIMIT ? OFFSET ?",
-            (run_id, limit, offset))]
+            f"SELECT path,kind,reason FROM task_run_items WHERE run_id=? AND state='failed'{where} ORDER BY seq,candidate LIMIT ? OFFSET ?",
+            (run_id, *values, limit, offset))]
+
+
+def failure_reasons(run_id):
+    """Each reason a run's failed items gave, with how many gave it, most first."""
+    with _db() as db:
+        return [dict(row) for row in db.execute(
+            "SELECT reason,count(*) AS count FROM task_run_items WHERE run_id=? AND state='failed' GROUP BY reason ORDER BY count DESC, reason",
+            (run_id,))]
+
+
+# Each item's latest attempt in a task's runs at one instruction version: done, skipped (the record had it) or failed.
+# A pending row is no attempt. Runs are ordered by when they were made; one run holds an item once.
+_LATEST = """WITH attempts AS (
+    SELECT i.path, i.kind, i.reason, i.state, ROW_NUMBER() OVER (PARTITION BY i.path ORDER BY r.rowid DESC) AS n
+    FROM task_run_items i JOIN task_runs r ON r.id = i.run_id
+    WHERE r.task_id=? AND r.mode='run' AND json_extract(r.plan, '$.label')=? AND i.state IN ('done','skipped','failed'))
+  SELECT path, kind, reason FROM attempts WHERE n=1 AND state='failed'"""
+
+
+def outstanding_failures(task_id, label, limit, offset, reasons=None):
+    """A page of a task's outstanding failures: items whose latest attempt at this instruction version failed."""
+    where, values = _reason_filter(reasons) if reasons is not None else ('', [])
+    with _db() as db:
+        return [dict(row) for row in db.execute(f'{_LATEST}{where} ORDER BY path LIMIT ? OFFSET ?', (task_id, label, *values, limit, offset))]
+
+
+def outstanding_reasons(task_id, label):
+    with _db() as db:
+        return [dict(row) for row in db.execute(
+            f'SELECT reason, count(*) AS count FROM ({_LATEST}) GROUP BY reason ORDER BY count DESC, reason', (task_id, label))]
+
+
+def outstanding_among(task_id, label, paths):
+    """Which of these paths are outstanding failures of the task."""
+    with _db() as db:
+        return {row['path'] for row in db.execute(
+            f"{_LATEST} AND path IN ({','.join('?' for _ in paths)})", (task_id, label, *paths))}
+
+
+def failed_among(run_id, paths):
+    """Which of these paths failed in this run."""
+    with _db() as db:
+        return {row['path'] for row in db.execute(
+            f"SELECT DISTINCT path FROM task_run_items WHERE run_id=? AND state='failed' AND path IN ({','.join('?' for _ in paths)})",
+            (run_id, *paths))}
 
 
 def items(run_id):

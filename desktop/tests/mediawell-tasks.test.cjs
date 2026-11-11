@@ -69,7 +69,7 @@ test('the window has every verb but the tick, each checked as the main frame', a
   assert.equal(channels.includes('mediawell:task-tick'), false);
   assert.deepEqual(await handlers.get('mediawell:task-run')('event', 'a', 'task'), ['a', 'task']);
   assert.deepEqual(seen, ['event']);
-  assert.throws(() => handlers.get('mediawell:task-run')('event', 'a', 'task', 'more'), /Invalid task request/);
+  assert.throws(() => handlers.get('mediawell:task-run')('event', 'a', 'task', 'run', 'more'), /Invalid task request/);
 });
 
 

@@ -28,12 +28,26 @@ const ALL_KINDS = Object.keys(KINDS);
 const VERBS = {
   archiveItems: ['offset', 'tag'],
   reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
-  list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId'], sample: ['taskId', 'candidates'],
-  status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset'], sampleResults: ['runId'], coverage: [], reask: ['taskId', 'path'],
+  list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId', 'runId'], sample: ['taskId', 'candidates'],
+  status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset', 'reason'], sampleResults: ['runId'], coverage: [], reask: ['taskId', 'path'],
+  failureReasons: ['runId'], retryItems: ['taskId', 'runId', 'paths'], outstandingFailures: ['taskId', 'offset', 'reason'], outstandingReasons: ['taskId'],
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
   itemRecord: ['path'], recordStates: ['paths'],
 };
 const RECORD_READS = ['itemRecord', 'recordStates'];
+// Reads whose reply names items of the vault: fenced against a change of access while the engine answered.
+const CONTENT_READS = ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'failures', 'failureReasons', 'outstandingFailures', 'outstandingReasons'];
+const MAX_RETRY = 512;
+const MAX_PATH = 4096;
+
+// A retry names one task, one of its runs or null for the task's outstanding failures, and 1 to 512 different failed
+// items. The engine checks they are.
+export function retryArgs(taskId, runId, paths, ...extra) {
+  const text = (value, most) => typeof value === 'string' && value.length > 0 && value.length <= most;
+  if (extra.length || !text(taskId, 200) || !(runId === null || text(runId, 200)) || !Array.isArray(paths) || paths.length < 1 || paths.length > MAX_RETRY
+    || !paths.every(path => text(path, MAX_PATH)) || new Set(paths).size !== paths.length) throw new TypeError('Invalid task request.');
+  return { taskId, runId, paths: [...paths] };
+}
 const FIND_FIELDS = ['query', 'picture', 'kinds', 'limit', 'method'];
 
 
@@ -93,7 +107,7 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     const result = await engineJson(await runtime.browseControl('task', { vaultId: id, verb, args, ...place }));
     // Record content must still belong to this captured grant after reply AND body decoding.
     // Mutations retain their existing committed-result semantics.
-    if (['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates'].includes(verb) && !vaults.stillHeld(id, epoch)) throw new BrowseRefused(AWAY);
+    if (CONTENT_READS.includes(verb) && !vaults.stillHeld(id, epoch)) throw new BrowseRefused(AWAY);
     return { result, epoch };
   }
   const call = async (id, verb, args) => (await send(id, verb, args)).result;
@@ -232,8 +246,11 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     pauseBlocking,
     rebuildIndex,
     find,
-    run: (id, taskId) => confirmed(id, 'askRun', { taskId }, () => verbs.run(id, taskId)),
+    // With a run id, Resume of that run (a recovery view); without, Run of the task's whole scope.
+    run: (id, taskId, runId) => confirmed(id, 'askRun', runId === undefined ? { taskId } : { taskId, runId }, () => verbs.run(id, taskId, runId)),
     sample: (id, taskId, candidates) => confirmed(id, 'askSample', candidates === undefined ? { taskId } : { taskId, candidates }, () => verbs.sample(id, taskId, candidates)),
+    // A retry starts a run, so it is asked about like Run: main's own question governs a model outside this Mac.
+    retryItems: async (id, ...values) => { const args = retryArgs(...values); return confirmed(id, 'askRetry', args, () => call(id, 'retryItems', args)); },
     tick,
     start() { if (!timer) { timer = setInterval(() => { void tick(); }, every); timer.unref?.(); } },
     stop() { clearInterval(timer); timer = null; },

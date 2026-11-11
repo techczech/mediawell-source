@@ -7,7 +7,8 @@ import { PlaceSwitch, Switcher } from './vault-frame';
 import type { ModelWork } from './models-session';
 import { TaskView } from './process-task-view';
 import { CompareView } from './process-compare';
-import { FailuresView, surfaceOf, Worklist, WORKLIST, type ProcessCalls, type ProcessView } from './process-worklist';
+import { surfaceOf, Worklist, WORKLIST, type ProcessCalls, type ProcessView } from './process-worklist';
+import { FailuresView, type RetryAsk } from './process-failures';
 import { BlockerView } from './process-blocker';
 import { SearchableView } from './process-searchable';
 import { TriageView, type Original } from './process-triage-queue';
@@ -17,7 +18,7 @@ import './vault-screens.css';
 import './models-screens.css';
 import './process-triage.css';
 
-export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,onNew,onSwitch,onFiles,onProcessing,onExplore,onExploreWords,onSelected,selectedCount,status,original,onCommands,onOpenProcess,onScope}: {
+export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,onNew,onSwitch,onFiles,onProcessing,onExplore,onExploreWords,onSelected,selectedCount,status,original,onCommands,onOpenProcess,onScope,onRetry}: {
   session: VaultSession; shell: FolderShell; work: ModelWork; itemsLine: string|null;
   /** Where this place is: the worklist or one of its views (`ProcessView`). The app holds it, so other places can open a view. */
   view: ProcessView; onView: (view: ProcessView) => void;
@@ -30,6 +31,8 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
   original?:(path:string)=>Original|null; onCommands?:(commands:Command[])=>void;
   /** Change scope of a task's selection: Choose files in the Files place (`scope`). */
   onScope?:(view:ProcessView)=>void;
+  /** Failed items: review the checked ones in Choose files, then retry what is confirmed there. */
+  onRetry?:(ask:RetryAsk)=>void;
 }) {
   const vault = session.current!.view;
   const back = () => onView(WORKLIST);
@@ -50,7 +53,7 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
       {surface === 'compare' && <CompareView key={`${view.taskId ?? view.starter ?? ''}:${view.runId ?? ''}`} vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} original={original}/>}
       {surface === 'blocker' && <BlockerView vault={vault.vaultId} vaultName={vault.name} work={work} go={onView} back={back} onOpenVault={onOpenProcess}/>}
       {surface === 'triage' && <TriageView vault={vault.vaultId} work={work} view={view} go={onView} back={back} original={original} onCommands={onCommands} onOrganise={onExplore}/>}
-      {surface === 'failures' && <FailuresView key={view.runId} vault={vault.vaultId} work={work} view={view} back={back}/>}
+      {surface === 'failures' && <FailuresView key={view.runId} vault={vault.vaultId} work={work} view={view} back={back} original={original} onRetry={onRetry}/>}
       {surface === 'searchable' && <SearchableView vaultName={vault.name} localOnly={vault.localOnly} work={work} go={onView} back={back} onExplore={onExploreWords}/>}
     </div></div>
   </AppWindow>;

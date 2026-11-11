@@ -90,9 +90,23 @@ export function useModelWork(vaultId: string) {
     if (after && currentVault.current === vaultId) await load(true);
   }, [bridge, vaultId, load]);
 
-  const run = (task: TaskRow) => act(`run:${task.id}`, async () => {
-    const answer = await bridge!.run(vaultId, task.id);
+  /** Run the task's whole scope, or with `runId` resume only that run of it (a recovery view's Resume). */
+  const run = (task: TaskRow, runId?: string) => act(`run:${task.id}`, async () => {
+    const answer = runId === undefined ? await bridge!.run(vaultId, task.id) : await bridge!.run(vaultId, task.id, runId);
     if (currentVault.current === vaultId && answer.cancelled) setNote('Nothing was sent, and the task did not run.');
+  });
+  /** Retry exactly these failed items of one run, after the person reviewed them in Choose files. */
+  const retry = (taskId: string, runId: string | null, paths: string[]) => act(`retry:${taskId}`, async () => {
+    if (!bridge!.retryItems) throw new Error('Retrying is unavailable in this window.');
+    const task = { name: tasks.find(entry => entry.id === taskId)?.name ?? 'This task' };
+    const answer = await bridge!.retryItems(vaultId, taskId, runId, paths);
+    if (currentVault.current !== vaultId) return;
+    const items = paths.length === 1 ? 'one item' : `${paths.length.toLocaleString('en-GB')} items`;
+    setNote(answer.cancelled ? 'Nothing was sent, and the retry did not run.'
+      : answer.preparing ? `${task.name}: finding out what retrying ${items} would send. You are asked before anything leaves this Mac.`
+      : answer.state === 'queued' ? `${task.name}: retry of ${items} is queued. It starts when the worker is free. Other results are kept.`
+      : answer.state && !ACTIVE.includes(answer.state) ? `${task.name}: the retry did not start. ${answer.reason ?? 'The reason was not reported.'}`
+      : `${task.name}: retrying ${items}. Other results are kept.`);
   });
   const pause = (runId: string) => act('pause', () => bridge!.pause(vaultId, runId));
   const stop = (runId: string) => act('stop', () => bridge!.stop(vaultId, runId));
@@ -113,6 +127,6 @@ export function useModelWork(vaultId: string) {
     const answer = await bridge!.pauseBlocking!(vaultId);
     if(currentVault.current === vaultId) setNote(`Asked the job in ${answer.vaultName} to pause after the item it is on. Its results so far are kept.`);
   }) : Promise.resolve();
-  return { available: !!bridge, view, cover: cover ?? EMPTY, loaded: !!cover, plan, planError, models, offered, tasks, searched, error, readError, note, busy, run, pause, stop, useStarter, makeSearchable, pauseBlocking, mayStart, reload: () => load(true), starters: STARTERS };
+  return { available: !!bridge, view, cover: cover ?? EMPTY, loaded: !!cover, plan, planError, models, offered, tasks, searched, error, readError, note, busy, run, retry, pause, stop, useStarter, makeSearchable, pauseBlocking, mayStart, reload: () => load(true), starters: STARTERS };
 }
 export type ModelWork = ReturnType<typeof useModelWork>;

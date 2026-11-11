@@ -2,10 +2,10 @@
 // fresh): one list of outcomes with their scope, counts and direct actions, the attention pane with failed runs
 // and a blocked search plan, the next useful step, the list of a run's failed items, and the bottom status line.
 // Every word and number comes from `workView`; this file draws it and turns an action into a view or a call.
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import type { ModelWork } from './models-session';
 import type { VaultSession } from './vault-session';
-import { causeWords, count, noun, taskBridge, type FailedItem, type Outcome, type ProcessAction, type TaskSpec } from './tasks-api';
+import { causeWords, count, taskBridge, type Outcome, type ProcessAction, type TaskSpec } from './tasks-api';
 
 /** Where the Process place is. Views other than worklist, task, compare, searchable, failures and triage are filled
  * by later tickets; until then `surfaceOf` sends them to the existing surface that does their work. */
@@ -31,7 +31,7 @@ export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'compare' | 
     case 'compare': return 'compare';                               // sample comparison (process-compare.tsx)
     case 'searchable': return 'searchable';
     case 'blocker': return 'blocker';                                 // process-blocker.tsx
-    case 'failures': return view.runId ? 'failures' : 'worklist';
+    case 'failures': return view.runId || view.taskId ? 'failures' : 'worklist';   // one run's, or the task's outstanding
     default: return 'worklist';                                     // running, recovery, complete: the worklist rows say it
   }
 }
@@ -74,17 +74,21 @@ function Row({ outcome, work, go, calls }: { outcome: Outcome; work: ModelWork; 
   </div>;
 }
 
-/** Why a run failed, read from its own failure list. Only the first page is read: it says so when there are more. */
-function useCauses(vault: string, runs: { runId: string; failed: number }[]) {
+/** Why a task's items failed, read from its outstanding failures, or from one run's list when that is what the
+ * action names. Only the first page is read: it says so when there are more. Keyed by the attention item. */
+function useCauses(vault: string, failed: { id: string; taskId: string; runId?: string; failed: number }[]) {
   const [causes, setCauses] = useState<Record<string, string>>({});
-  const key = runs.map(run => `${run.runId}:${run.failed}`).join(',');
+  const key = failed.map(entry => `${entry.id}:${entry.runId ?? ''}:${entry.failed}`).join(',');
   useEffect(() => {
     const bridge = taskBridge();
-    if (!bridge?.failures || !runs.length) return;
+    if (!bridge?.failures || !failed.length) return;
     let current = true;
-    for (const run of runs) void bridge.failures(vault, run.runId, 0)
-      .then(page => { if (current) setCauses(seen => ({ ...seen, [run.runId]: causeWords(page.failures, run.failed) })); })
-      .catch(() => { if (current) setCauses(seen => ({ ...seen, [run.runId]: 'The failure list could not be read.' })); });
+    for (const entry of failed) {
+      const page = entry.runId ? bridge.failures(vault, entry.runId, 0) : bridge.outstandingFailures?.(vault, entry.taskId, 0);
+      if (!page) continue;
+      void page.then(answer => { if (current) setCauses(seen => ({ ...seen, [entry.id]: causeWords(answer.failures, entry.failed) })); })
+        .catch(() => { if (current) setCauses(seen => ({ ...seen, [entry.id]: 'The failure list could not be read.' })); });
+    }
     return () => { current = false; };
   }, [vault, key]); // eslint-disable-line react-hooks/exhaustive-deps
   return causes;
@@ -92,8 +96,8 @@ function useCauses(vault: string, runs: { runId: string; failed: number }[]) {
 
 export function Worklist({ vault, work, go, calls, extra }: { vault: string; work: ModelWork; go: (view: ProcessView) => void; calls: ProcessCalls; extra?: ReactNode }) {
   const view = work.view;
-  const failedRuns = (view?.attention ?? []).filter(item => item.kind === 'failed').map(item => ({ runId: item.action.runId!, failed: item.failed }));
-  const causes = useCauses(vault, failedRuns);
+  const failedTasks = (view?.attention ?? []).filter(item => item.kind === 'failed').map(item => ({ id: item.id, taskId: item.action.taskId!, runId: item.action.runId, failed: item.failed }));
+  const causes = useCauses(vault, failedTasks);
   return <div className="pt-work">
     <section className="pt-list" aria-label="Work on this archive">
       <h2>Process and triage — choose an outcome</h2>
@@ -115,7 +119,7 @@ export function Worklist({ vault, work, go, calls, extra }: { vault: string; wor
         <p>{view.next.why}</p>
         <ActionButton action={view.next.action} primary work={work} go={go} calls={calls} />
         {view.attention.map(item => <div key={item.id} className="pt-notice warn" data-attention={item.kind}>
-          <p>{item.text}{item.kind === 'failed' ? ` ${causes[item.action.runId!] ?? 'Reading the reasons…'}` : ''}</p>
+          <p>{item.text}{item.kind === 'failed' ? ` ${causes[item.id] ?? 'Reading the reasons…'}` : ''}</p>
           <ActionButton action={item.action} work={work} go={go} calls={calls} />
         </div>)}
       </>}
@@ -123,35 +127,7 @@ export function Worklist({ vault, work, go, calls, extra }: { vault: string; wor
   </div>;
 }
 
-/** The failed items of one run, a page at a time, each with the engine's own reason. Retrying them is ticket 05. */
-export function FailuresView({ vault, work, view, back }: { vault: string; work: ModelWork; view: ProcessView; back: () => void }) {
-  const line = work.view?.lines.find(entry => entry.task.lastRun?.runId === view.runId) ?? work.view?.lines.find(entry => entry.task.id === view.taskId);
-  const run = line?.task.lastRun;
-  const failed = run && run.runId === view.runId ? run.failed : null;
-  const [offset, setOffset] = useState(0);
-  const [page, setPage] = useState<FailedItem[] | null>(null), [error, setError] = useState('');
-  const alive = useRef(true);
-  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  useEffect(() => {
-    const bridge = taskBridge();
-    setPage(null); setError('');
-    if (!bridge?.failures || !view.runId) { setError('The failure list is unavailable in this window.'); return; }
-    void bridge.failures(vault, view.runId, offset).then(answer => { if (alive.current) setPage(answer.failures); })
-      .catch(() => { if (alive.current) setError('MultiWell could not read the failed items of this run.'); });
-  }, [vault, view.runId, offset]);
-  const name = (path: string) => path.split('/').pop() || path;
-  return <section className="pt-view" aria-label="Failed items">
-    <div className="pt-actions"><h2>Failed items{line ? ` · ${line.task.name}` : ''}</h2><button type="button" onClick={back}>Back to worklist</button></div>
-    {failed !== null && <p>{noun(failed, 'item')} could not be done in the last run. {page && offset === 0 ? causeWords(page, failed) : ''}</p>}
-    {error && <p role="alert">{error}</p>}
-    {!page && !error && <p role="status">Reading the failed items…</p>}
-    {page && <ol className="pt-failures" start={offset + 1}>{page.map((item, n) => <li key={`${item.path}:${n}`}><b>{name(item.path)}</b><small>{item.reason || 'No reason was reported.'}</small></li>)}</ol>}
-    <div className="pt-actions">
-      {offset > 0 && <button type="button" onClick={() => setOffset(Math.max(0, offset - (page?.length || 200)))}>Previous</button>}
-      {page && page.length > 0 && failed !== null && offset + page.length < failed && <button type="button" onClick={() => setOffset(offset + page.length)}>Next</button>}
-    </div>
-  </section>;
-}
+// The failed items of one run, by reason, and their retry: process-failures.tsx (ticket 05).
 
 /** The bottom status of a vault's places: vault · search coverage · record folder · current work. */
 export function VaultStatus({ session, work, onWork }: { session: VaultSession; work: ModelWork; onWork: (view: ProcessView) => void }) {
