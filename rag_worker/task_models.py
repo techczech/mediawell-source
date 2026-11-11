@@ -371,13 +371,17 @@ def sweep_private_copies(data, earlier_versions=False):
     if not shutil.rmtree.avoids_symlink_attacks:
         return False
     try:
-        if not stat.S_ISDIR(os.lstat(data).st_mode):
+        looked = os.lstat(data)
+        if not stat.S_ISDIR(looked.st_mode):
             return False
         held = os.open(data, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
         return False
     try:
-        if not stat.S_ISDIR(os.fstat(held).st_mode):
+        opened = os.fstat(held)
+        # The folder opened must be the one looked at: a folder above `data` swapped between the two
+        # would otherwise lead the open somewhere else.
+        if not stat.S_ISDIR(opened.st_mode) or (opened.st_dev, opened.st_ino) != (looked.st_dev, looked.st_ino):
             return False
         for entry in list(os.scandir(held)):
             if not _swept(entry.name, earlier_versions):

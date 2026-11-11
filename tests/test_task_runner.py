@@ -733,6 +733,27 @@ class PrivateCopySweepTests(unittest.TestCase):
         (data / 'file-data').write_text('not a folder')
         self.assertFalse(task_models.sweep_private_copies(data / 'file-data'))
 
+    def test_a_folder_above_data_swapped_before_the_open_leaves_the_outside_alone(self):
+        import shutil as _shutil
+        from rag_worker import task_models
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(_shutil.rmtree, root, True)
+        app, outside = root / 'app', root / 'outside'
+        (app / 'data').mkdir(parents=True)
+        victim = outside / 'data' / '.task-999999999-abcdefgh'
+        victim.mkdir(parents=True)
+        (victim / 'keep').write_text('keep')
+        real_open = os.open
+        def swap_then_open(path, *args, **kwargs):
+            if str(path) == str(app / 'data'):
+                app.rename(root / 'app-moved')
+                app.symlink_to(outside, target_is_directory=True)
+            return real_open(path, *args, **kwargs)
+        with mock.patch.object(task_models.os, 'open', swap_then_open):
+            swept = task_models.sweep_private_copies(str(app / 'data'))
+        self.assertFalse(swept)
+        self.assertTrue((victim / 'keep').exists())
+
     def test_a_data_folder_swapped_for_a_symlink_after_listing_leaves_the_outside_alone(self):
         base, outside, dead = self.folders()
         data, moved = base / 'data', base / 'moved'
