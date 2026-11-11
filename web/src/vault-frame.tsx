@@ -4,9 +4,11 @@
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Check, ChevronDown, Layers, HardDrive, Plus, TriangleAlert, X } from 'lucide-react';
 import type { BrowseController } from './mediawell-browse-controller';
-import { folderSummary, groupCollection } from './mediawell-browse-state';
+import type { PreviewQueue } from './mediawell-browse-previews';
+import { folderSummary, groupCollection, type CollectionItem } from './mediawell-browse-state';
+import { FilesEmpty, FilesInspector, useItemRecord, useRecordCaptions, type FilesWork } from './files-record';
 import type { VaultSession } from './vault-session';
-import { awayWords, foldersLine, plural, vaultAwayShort, type VaultFolder } from './vault-api';
+import { awayWords, foldersLine, plural, vaultAwayShort, vaultPath, type VaultFolder } from './vault-api';
 import './vault-screens.css';
 
 /** The parts of the folder screen that a vault replaces or adds. */
@@ -24,6 +26,13 @@ export type VaultFrame = {
   status: ReactNode;
   /** The grid's empty states in a vault: nothing to offer except what the vault itself can do. */
   empty: string;
+  /** An empty vault whose folders are all here: the gallery offers Choose files inside it. */
+  emptyGallery?: ReactNode;
+  /** Files: the inspector of the selection, with what each record holds and the way into work. */
+  inspect?: (here: { queue: PreviewQueue; canOpen: (id: string) => boolean; open: (id: string) => void }) => ReactNode;
+  /** A tile's caption from its record, or null to keep the tile's own line; `onShown` names the tiles in view. */
+  caption?: (item: CollectionItem) => string | null;
+  onShown?: (items: CollectionItem[]) => void;
 };
 
 /** Closes a popover on a click outside it or Escape. */
@@ -179,9 +188,11 @@ function RecordBar({ session }: { session: VaultSession }) {
 }
 
 /** Everything the folder screen takes from a vault. A vault is the session's `current`; the group is its open folders. */
-export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onModels, onFind, heading }: {
+export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onModels, onFind, heading, files }: {
   session: VaultSession; browse: BrowseController; onVaults: () => void; onNew: () => void; onSwitch: (id: string) => void; onModels?: () => void; onFind?: (query: string) => void;
   heading: RefObject<HTMLHeadingElement | null>;
+  /** Where Files hands over to work, and the job running now. */
+  files?: FilesWork;
 }): VaultFrame {
   const [which, setWhich] = useState<'rename' | 'remove' | null>(null);
   const dialogs = { which, set: setWhich };
@@ -193,7 +204,22 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
   const everything = group ? folderSummary(groupCollection({ ...group, focus: null }, browse.state.collections)) : null;
   const focused = open.view.folders.find(folder => folder.state === 'available' && folder.location?.locationId === group?.focus);
   const shown = whole && (whole.counts.media > 0 || whole.phase === 'done') ? plural(whole.counts.media, 'item') + (whole.phase === 'looking' ? ' so far' : '') + (away.length > 0 && !group?.focus ? ' shown' : '') : null;
+  // Files: records are read again when the job running here moves on.
+  const refresh = files?.running ? `${files.running.name}:${files.running.done}` : '';
+  const captions = useRecordCaptions(open.view.vaultId, open.view, refresh);
+  const single = browse.selection.length === 1 ? browse.selected : null;
+  const read = useItemRecord(open.view.vaultId, single ? vaultPath(open.view, single) : null, refresh);
+  // The item's folder is away when the vault says so, or when its folder stopped answering while it was listed.
+  const home = single ? open.view.folders.find(entry => entry.location?.locationId === single.locationId) : undefined;
+  const disconnected = !!single && (home?.state === 'away' || (single.locationId ? browse.state.collections[single.locationId]?.root === 'unavailable' : false) || single.availability === 'offline');
+  const silent = open.view.folders.filter(entry => entry.state === 'available' && entry.location && browse.state.collections[entry.location.locationId]?.root === 'unavailable');
+  const inspect: VaultFrame['inspect'] = ({ queue, canOpen, open: openOriginal }) => <FilesInspector items={browse.selection} item={single} queue={queue} read={read}
+    away={disconnected && home ? { folderId: home.folderId, folderName: home.name } : null} recordName={open.view.record.name} work={files ?? null}
+    canOpen={!!single && canOpen(single.id)} onOpen={() => single && openOriginal(single.id)} onReconnect={id => void session.relocate(id)} reconnecting={!!session.opening}
+    onClose={browse.clearSelection} />;
   return {
+    inspect, caption: captions.caption, onShown: captions.want,
+    emptyGallery: away.length < open.view.folders.length ? <FilesEmpty busy={!!session.opening} onChoose={() => void session.addFolder()} /> : undefined,
     back: { label: 'Your vaults', onBack: onVaults },
     location: <>
       <h1 ref={heading} tabIndex={-1} className="fo-name vf-h1">
@@ -220,7 +246,7 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
       {away.map(folder => <FolderNote key={folder.folderId} folder={folder} session={session} />)}
       <Dialogs session={session} which={dialogs.which} close={() => dialogs.set(null)} onRemoved={onVaults} />
     </>,
-    status: <><RecordBar session={session} />{open.searchable ? null : <span className="fo-note">This vault's search could not be opened. File names can still be searched.</span>}</>,
+    status: <><RecordBar session={session} />{silent.map(entry => <span key={entry.folderId} className="fo-note">{entry.name} folder is disconnected. <button type="button" className="vf-link" disabled={!!session.opening} onClick={() => void session.relocate(entry.folderId)}>Reconnect source</button></span>)}{open.searchable ? null : <span className="fo-note">This vault's search could not be opened. File names can still be searched.</span>}</>,
     empty: away.length === open.view.folders.length ? 'Every folder in this vault is away, so there is nothing to show yet.' : 'No pictures, recordings or documents here.',
   };
 }

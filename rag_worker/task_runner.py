@@ -44,7 +44,7 @@ from . import task_sources  # noqa: F401 - registers LM Studio and the external 
 from .task_scope import coverage, listed, new_items, pick_sample, readable, resolve, scope_digest, time_range
 from .task_store import OUTPUTS, TaskError, TaskStore, clean_candidate, clean_scope
 from .vault_index import SearchGuard, VaultNotOpen, indexes
-from .vault_record import ConflictError, ContainmentError, CorruptRecord, FutureSchema, Original, RecordError, RecordStore, UnsupportedKind, kind_for
+from .vault_record import MAX_TAG_CHARS, ConflictError, ContainmentError, CorruptRecord, FutureSchema, Original, RecordError, RecordStore, UnsupportedKind, check_rel, kind_for
 
 IDLE_AFTER_SECONDS = 300
 MAX_CANDIDATES = 4
@@ -77,6 +77,15 @@ FAILURE_CATEGORIES = (  # in order: the first class an error is an instance of g
 RECORD_PAGE_BYTES = 512 * 1024
 REVIEW_CANDIDATE_BYTES = 480 * 1024
 RECORD_SCAN_PAGE = 128
+# What Files reads of one record (itemRecord) and of a page of tiles (recordStates).
+OUTSIDE = "This item is not in this vault's folders."
+RECORD_UNREADABLE = "This item's record could not be read. MultiWell has not changed it."
+MAX_ITEM_PATH = 4096
+MAX_STATES = 120
+ITEM_TEXT = 2000
+ITEM_FIELDS = 64
+ITEM_TAGS = 200
+FINGERPRINT_LIMIT = 512 * 1024 * 1024
 REVIEW_TOO_LARGE = ('This candidate or its accepted comparison is too large to review here. '
                     'Reject it without accepting, or shorten it in the canonical record and refresh. '
                     'Nothing was truncated or accepted.')
@@ -84,6 +93,11 @@ REVIEW_TOO_LARGE = ('This candidate or its accepted comparison is too large to r
 
 def _json_bytes(value):
     return len(json.dumps(value).encode('utf-8'))
+
+
+def _entries(record):
+    """A record's accepted model entries, by field; none for an item without a record."""
+    return ((record.meta.get('machine') or {}).get('entries') or {}) if record else {}
 
 
 def _review_item(record, path, proposal):
@@ -1016,6 +1030,94 @@ class TaskRuns:
     def coverage(self):
         return coverage(self.store)
 
+    # -- what Files shows of an item: its record, read only and bounded. Accepted model entries, waiting
+    # proposals, the person's tags and notes and the models' tags stay apart, in the record's own words.
+    def _item_path(self, path):
+        """A vault path the window named, in one of this vault's folders as main checked them just now."""
+        if not isinstance(path, str) or len(path) > MAX_ITEM_PATH:
+            raise TaskError(OUTSIDE)
+        try:
+            parts = check_rel(path)
+        except ContainmentError:
+            raise TaskError(OUTSIDE) from None
+        if len(parts) < 2 or parts[0] not in self.store.folders:
+            raise TaskError(OUTSIDE)
+        return parts
+
+    def _original_state(self, path, record):
+        """available | missing | changed. A record's fingerprint is compared only up to a size that a
+        read for the inspector can afford; a larger original is reported as found."""
+        try:
+            size = self.store.size_of(path)
+        except (OSError, RecordError):
+            return 'missing'
+        if record is None or size > FINGERPRINT_LIMIT:
+            return 'available'
+        try:
+            return 'available' if self.store.identify(path).fingerprint == record.meta.get('fingerprint') else 'changed'
+        except (OSError, RecordError):
+            return 'missing'
+
+    def itemRecord(self, path=None):
+        """One item's record, as the Files inspector shows it. An original that is gone still has its record."""
+        parts = self._item_path(path)
+        if kind_for(parts[-1]) is None:
+            raise TaskError(NOT_READ)
+        try:
+            record = self.store.load(path)
+        except (RecordError, OSError):
+            raise TaskError(RECORD_UNREADABLE) from None
+        cut = [False]
+
+        def capped(value, limit=ITEM_TEXT):
+            text = value if isinstance(value, str) else ''
+            if len(text) > limit:
+                cut[0] = True
+            return text[:limit]
+
+        def tag_list(values):
+            kept = []
+            for value in values:
+                if not isinstance(value, str) or len(value) > MAX_TAG_CHARS or len(kept) >= ITEM_TAGS:
+                    cut[0] = True
+                    continue
+                kept.append(value)
+            return kept
+
+        entries = _entries(record)
+        accepted = []
+        for name, entry in entries.items():
+            if len(accepted) >= ITEM_FIELDS:
+                cut[0] = True
+                break
+            active = (entry or {}).get('active') or {}
+            accepted.append({'field': name, 'text': capped(active.get('text')), 'model': capped(active.get('model'), 200),
+                             'provider': capped(active['provider'], 200) if isinstance(active.get('provider'), str) else None,
+                             'instructionVersion': capped(active.get('instruction_version'), 200), 'generatedAt': capped(active.get('generated_at'), 40)})
+        machine_tags = dict.fromkeys(tag for entry in entries.values() for tag in (((entry or {}).get('active') or {}).get('tags') or ()))
+        return {'path': path, 'kind': record.meta['kind'] if record else kind_for(parts[-1]), 'original': self._original_state(path, record),
+                'accepted': accepted, 'pending': len(record.pending_proposals()) if record else 0,
+                'tags': {'person': tag_list(record.tags if record else ()), 'machine': tag_list(machine_tags)},
+                'notes': capped(record.notes if record else ''), 'revision': record._base if record else None, 'shortened': cut[0]}
+
+    def recordStates(self, paths=None):
+        """For gallery captions: which fields each item's record has accepted, and how many results wait.
+        An item whose record cannot be read is left out, so its caption claims nothing."""
+        if not isinstance(paths, list) or len(paths) > MAX_STATES:
+            raise TaskError(f'Choose at most {MAX_STATES} items.')
+        for path in paths:
+            self._item_path(path)
+        states = {}
+        for path in dict.fromkeys(paths):
+            if kind_for(path.rsplit('/', 1)[-1]) is None:
+                continue
+            try:
+                record = self.store.load(path)
+            except (RecordError, OSError):
+                continue
+            states[path] = {'fields': list(_entries(record))[:ITEM_FIELDS], 'pending': len(record.pending_proposals()) if record else 0}
+        return states
+
     # -- making the vault searchable: the runner's own task, and what a person sees before starting it
     def _watch(self):
         """For a walk of the folders outside the control lock: it ends when access to them changes."""
@@ -1141,9 +1243,10 @@ VERBS = {'archiveItems': ('offset', 'tag'), 'reviewItems': ('taskId', 'offset'),
          'failures': ('runId', 'offset'), 'sampleResults': ('runId',), 'coverage': (), 'reask': ('taskId', 'path'),
          'timeRange': ('taskId', 'scope', 'model'), 'tick': ('idleSeconds',), 'models': ('kind',),
          'askRun': ('taskId',), 'askSample': ('taskId', 'candidates'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',),
-         'searchPlan': (), 'searchReadiness': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',)}
+         'searchPlan': (), 'searchReadiness': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',),
+         'itemRecord': ('path',), 'recordStates': ('paths',)}
 # These reads do not admit work. Folder walks and readiness hold no control lock (browse_api).
-READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage'})
+READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates'})
 
 
 def handle(manager, place, verb, args):

@@ -494,6 +494,7 @@ export default function MediaWellApp() {
         onSwitch={id => void session.enter(id)}
         status={vaultProgress}
         onModels={() => setPlace('models')}
+        files={{ running: vaultWork.view?.running ? { name: vaultWork.view.running.task.name, done: vaultWork.view.running.run.done, of: vaultWork.view.running.of } : null, onProcessSelected: () => setPlace('models'), onProcess: () => setPlace('models') }}
         onFind={query => { setFindQuery(query); setPlace('find'); }}
         onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }}
         banners={banners}

@@ -60,6 +60,8 @@ export type TaskBridge = {
   makeSearchable(vault: string): Promise<RunAnswer>;
   models(vault: string, kind?: string): Promise<Offers>;
   find(vaults: string[], request: FindRequest): Promise<FindAnswer>;
+  itemRecord?(vault: string, path: string): Promise<ItemRecord>;
+  recordStates?(vault: string, paths: string[]): Promise<Record<string, RecordState>>;
 };
 export type ShelfBridge = {
   list(): Promise<Shelf>;
@@ -226,3 +228,14 @@ export type ReviewItem = {path: string; fingerprint: string; revision: string; p
 export type ReviewCursor = {record: number; proposal: number; path: string; revision: string};
 export type ReviewOffset = number | ReviewCursor;
 export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; unreadable: number; blocked?: {path: string; proposalId: string; revision: string; reason: string}[]};
+
+/** What Files reads of one item's record (`itemRecord`): accepted model entries with their provenance, how many
+ *  model results wait for review, the person's tags and notes apart from the models' tags. Text is cut at 2,000
+ *  characters; `shortened` says when anything was. Read only: nothing here can change the record. */
+export type AcceptedEntry = { field: string; text: string; model: string; provider: string | null; instructionVersion: string; generatedAt: string };
+export type ItemRecord = {
+  path: string; kind: Kind; original: 'available' | 'missing' | 'changed'; accepted: AcceptedEntry[]; pending: number;
+  tags: { person: string[]; machine: string[] }; notes: string; revision: string | null; shortened?: boolean;
+};
+/** A tile's caption (`recordStates`, at most 120 paths a call): the accepted fields and waiting results. An item whose record could not be read is absent. */
+export type RecordState = { fields: string[]; pending: number };

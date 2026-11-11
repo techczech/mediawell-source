@@ -10,7 +10,7 @@ import type { FolderShell } from './folder-screen';
 import type { BrowseController } from './mediawell-browse-controller';
 import type { CollectionItem } from './mediawell-browse-state';
 import type { VaultSession } from './vault-session';
-import { plural, vaultRefusal, type VaultView } from './vault-api';
+import { pathIn, plural, vaultRefusal, type VaultView } from './vault-api';
 import { taskBridge, type EmbedCover, type FindAnswer, type FindHit, type FindVault, type Kind } from './tasks-api';
 import './folder-screen.css';
 import './vault-screens.css';
@@ -30,7 +30,7 @@ export function locate(browse: BrowseController, view: VaultView & { folders: (V
   for (const folder of view.folders) {
     const key = folder.location?.locationId;
     const held = key ? browse.state.collections[key] : null;
-    const found = held?.items.find(item => `${folder.folderId}/${item.folder ? `${item.folder}/` : ''}${item.name}` === path);
+    const found = held?.items.find(item => pathIn(folder.folderId, item) === path);
     if (found) return found;
   }
   return null;

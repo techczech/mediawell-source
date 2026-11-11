@@ -1302,5 +1302,91 @@ class ProcessTriageTests(Base):
         self.assertIsNotNone(self.store().load(f'{ONE}/chosen.txt'))
         self.assertIsNone(self.store().load(f'{TWO}/outside.txt'))
 
+
+class FilesRecordTests(Base):
+    """What Files reads of a record: itemRecord and recordStates, read only, bounded and fenced to the folders."""
+
+    def recorded(self, rel='Canal-01.jpg', data='synthetic picture bytes'):
+        write(self.one, rel, data)
+        path = f'{ONE}/{rel}'
+        store = self.store()
+        record = store.create(store.identify(path))
+        digest = record.meta['fingerprint']
+        record.add_machine_revision('description', 'A footbridge crosses a canal.', model='fake-reader', instruction_version='describe.1',
+                                    input_digest=digest, generated_at='2026-11-10T09:00:00Z')
+        record.add_machine_revision('tags', 'bridge, canal', model='fake-reader', instruction_version='tags.1', input_digest=digest)
+        record.propose('scanned-text', 'NO ENTRY', model='fake-reader', instruction_version='scans.1', input_digest=digest, task='scans')
+        record.set_tags(['my walk'])
+        record.set_notes('Taken on the towpath.')
+        store.save(record)
+        return path
+
+    def test_accepted_entries_and_proposals_stay_separate(self):
+        path = self.recorded()
+        seen = self.verb('itemRecord', path=path)
+        self.assertEqual([entry['field'] for entry in seen['accepted']], ['description', 'tags'])
+        self.assertEqual(seen['accepted'][0], {'field': 'description', 'text': 'A footbridge crosses a canal.', 'model': 'fake-reader', 'provider': None,
+                                               'instructionVersion': 'describe.1', 'generatedAt': '2026-11-10T09:00:00Z'})
+        self.assertNotIn('NO ENTRY', json.dumps(seen['accepted']))
+        self.assertEqual(seen['pending'], 1)
+        self.assertEqual((seen['kind'], seen['original'], seen['shortened']), ('image', 'available', False))
+        self.assertEqual(seen['revision'], self.store().load(path)._base)
+        self.assertEqual(self.verb('recordStates', paths=[path, f'{ONE}/none.jpg']), {path: {'fields': ['description', 'tags'], 'pending': 1}, f'{ONE}/none.jpg': {'fields': [], 'pending': 0}})
+
+    def test_person_tags_and_notes_stay_apart_from_machine_tags(self):
+        seen = self.verb('itemRecord', path=self.recorded())
+        self.assertEqual(seen['tags'], {'person': ['my walk'], 'machine': ['bridge', 'canal']})
+        self.assertEqual(seen['notes'], 'Taken on the towpath.')
+
+    def test_an_item_without_a_record_says_so(self):
+        write(self.one, 'Street-02.jpg', 'street')
+        seen = self.verb('itemRecord', path=f'{ONE}/Street-02.jpg')
+        self.assertEqual((seen['accepted'], seen['pending'], seen['revision'], seen['original']), ([], 0, None, 'available'))
+        self.assertEqual(seen['tags'], {'person': [], 'machine': []})
+
+    def test_text_is_capped_and_says_so(self):
+        path = self.recorded()
+        store = self.store()
+        record = store.load(path)
+        record.set_notes('n' * 5000)
+        store.save(record)
+        seen = self.verb('itemRecord', path=path)
+        self.assertEqual(len(seen['notes']), runner.ITEM_TEXT)
+        self.assertTrue(seen['shortened'])
+
+    def test_a_path_outside_the_folders_is_refused(self):
+        path = self.recorded()
+        for outside in ('../one/Canal-01.jpg', f'{"3" * 32}/Canal-01.jpg', f'/{ONE}/Canal-01.jpg', '_multiwell/tasks.md', ONE, f'{ONE}/../{TWO}/x.jpg', None, 7, 'x' * 5000):
+            with self.assertRaises(TaskError, msg=outside):
+                self.verb('itemRecord', path=outside)
+            with self.assertRaises(TaskError, msg=outside):
+                self.verb('recordStates', paths=[path, outside])
+        with self.assertRaises(TaskError):
+            self.verb('itemRecord')
+        with self.assertRaises(TaskError):
+            self.verb('recordStates', paths=[path] * 121)
+        with self.assertRaises(TaskError):
+            self.verb('recordStates', paths=path)
+        with self.assertRaises(TaskError):
+            self.verb('itemRecord', path=path, extra=1)
+
+    def test_a_missing_or_changed_original_still_returns_its_record(self):
+        path = self.recorded()
+        write(self.one, 'Canal-01.jpg', 'other bytes')
+        self.assertEqual(self.verb('itemRecord', path=path)['original'], 'changed')
+        (self.one / 'Canal-01.jpg').unlink()
+        seen = self.verb('itemRecord', path=path)
+        self.assertEqual(seen['original'], 'missing')
+        self.assertEqual(seen['accepted'][0]['text'], 'A footbridge crosses a canal.')
+        self.assertEqual(self.verb('recordStates', paths=[path])[path]['fields'], ['description', 'tags'])
+
+    def test_reads_take_no_control_lock_and_write_nothing(self):
+        self.assertLessEqual({'itemRecord', 'recordStates'}, runner.READ_ONLY_VERBS)
+        path = self.recorded()
+        before = {str(p): p.read_bytes() for p in self.record.rglob('*') if p.is_file()}
+        self.verb('itemRecord', path=path)
+        self.verb('recordStates', paths=[path])
+        self.assertEqual({str(p): p.read_bytes() for p in self.record.rglob('*') if p.is_file()}, before)
+
 if __name__ == '__main__':
     unittest.main()

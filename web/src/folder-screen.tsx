@@ -147,7 +147,8 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
     {workspaces.message && <div className={`mw-banner${workspaces.message.startsWith('Workspace operation failed.') ? ' warning' : ''}`} role={workspaces.message.startsWith('Workspace operation failed.') ? 'alert' : 'status'}><span>{workspaces.message}</span></div>}
       {workspaces.busy && <div className="mw-banner"><span>Workspace operation in progress…</span><button type="button" onClick={workspaces.cancel}>Cancel</button></div>}
       {banners}
-      {folder && <Banner collection={folder} browse={browse} compact />}
+      {/* In a vault, a folder that stopped answering is said in the inspector and the bottom status, with Reconnect, not as a banner. */}
+      {folder && !(vault && folder.root === 'unavailable' && !folder.disconnected) && <Banner collection={folder} browse={browse} compact />}
       {vault?.notices}
       {!vault && browse.openError && <div className="mw-banner warning" role="alert"><span>{browse.openError}</span><button type="button" onClick={browse.dismissOpenError}>Dismiss</button></div>}
       {browse.linkError && <div className="mw-banner warning" role="alert"><span>{browse.linkError}</span></div>}
@@ -188,7 +189,6 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
       {vault?.above}
       {(vault || folder && summary && (opened || summary.counts.media > 0)) && <div className={`fo-bar${summary?.phase === 'empty' ? ' fo-dim' : ''}`} role="group" aria-label="Show" data-part="filters">
         {vault?.toolbar}
-        {vault && selection.length > 0 && <button type="button" className="fo-btn" onClick={() => {browse.registration.close();void browse.task.open(selection);}}>Process selection…</button>}
         <div className="fo-seg">
           {FILTERS.map(({ id, label, Icon }) => {
             const group = id === 'media' ? null : summary?.counts[id] ?? null;
@@ -203,8 +203,9 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
         <div className="mw-collection-main">
           {shown.length ? <SourceGrid items={shown} selectedIds={state.selectedIds} activeId={state.activeId} queue={queue} onClick={click}
               onMove={(id, extend) => extend ? browse.extend(id) : browse.select(id)} onOpen={openItem} onClear={browse.clearSelection} lengthBadge
-              label={`${title} items`} rootUnavailable={rootUnavailable}
+              label={`${title} items`} rootUnavailable={rootUnavailable} caption={vault?.caption} onShown={vault?.onShown}
               position={{ restore: browse.galleryPosition, queryRevision: browse.queryRevision, report: (anchorId, offset) => { browse.galleryAt.current = { anchorId, offset }; } }} />
+            : nothingHere === 'empty' && vault?.emptyGallery ? vault.emptyGallery
             : nothingHere === 'empty' ? <div className="fo-empty" role="status">
                 <span className="fo-big"><FolderOpen size={34} aria-hidden="true" /></span>
                 <b>{vault?.empty ?? 'No pictures, recordings or documents here.'}</b>
@@ -221,7 +222,8 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
         </div>
         <RegistrationPanel registration={browse.registration} />
         {!browse.registration.shown && <SelectedTaskPanel controller={browse.task} onRegister={entries => { browse.task.close(); void browse.registration.start(entries.filter(item => !item.catalogueId)); }} onResult={onOpenSource} />}
-        {folder && !browse.registration.shown && !browse.task.shown && browse.inspectorShown && <SourceInspector items={selection} active={selected} view={state.inspector === 'text' ? 'text' : 'details'} queue={queue}
+        {folder && !browse.registration.shown && !browse.task.shown && vault?.inspect && selection.length > 0 && vault.inspect({ queue, canOpen: hasScreen, open })}
+        {folder && !browse.registration.shown && !browse.task.shown && !vault?.inspect && browse.inspectorShown && <SourceInspector items={selection} active={selected} view={state.inspector === 'text' ? 'text' : 'details'} queue={queue}
           outside={browse.outside} hidden={browse.hidden} rootUnavailable={rootUnavailable} picture={picture} text={browse.text}
           actions={{ onView: view => browse.setInspector(view), onClose: () => browse.setInspector('closed'), onOpenSource, onOpenPicture: open,
             onLinkText: browse.openLink, onUnlinkText: () => void browse.unlinkText(), onClearSelection: browse.clearSelection }} />}
