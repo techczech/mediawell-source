@@ -84,12 +84,12 @@ export function Switcher({ name, session, onVaults, onNew, onSwitch }: { name: s
   </span>;
 }
 
-/** Files and Models: two places of one vault, equal, one click apart. The vault's name stays in the window location in both. */
-export function PlaceSwitch({ place, onFiles, onModels, onExplore }: { place: 'files' | 'models'; onFiles: () => void; onModels: () => void; onExplore?: () => void }) {
+/** Files, Process and triage and Explore: the places of one vault, equal, one click apart. The vault's name stays in the window location in all. */
+export function PlaceSwitch({ place, onFiles, onModels, onExplore }: { place: 'files' | 'models' | 'explore'; onFiles: () => void; onModels: () => void; onExplore?: () => void }) {
   return <div className="fo-seg vf-places" role="group" aria-label="Places in this vault" data-part="views">
     <button type="button" aria-pressed={place === 'files'} aria-label={place === 'files' ? 'Files' : 'Files, opens the vault'} onClick={place === 'files' ? undefined : onFiles}>Files</button>
     <button type="button" aria-pressed={place === 'models'} onClick={place === 'models' ? undefined : onModels}>Process and triage</button>
-    {onExplore && <button type="button" onClick={onExplore}>Explore</button>}
+    {onExplore && <button type="button" aria-pressed={place === 'explore'} onClick={place === 'explore' ? undefined : onExplore}>Explore</button>}
   </div>;
 }
 
