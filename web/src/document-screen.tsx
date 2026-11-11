@@ -293,11 +293,11 @@ export function DocumentScreen({ browse, shell, documents, active, title, notice
           <SourceRecord item={active} evidence={evidence} />
         </div></div>
       : <Reading key={`${active.id}:${active.revision}`} item={active} browse={browse} notices={notices} onBack={back}
-          aside={evidence ? <SourceRecord item={active} evidence={evidence} /> : null} />}
+          aside={evidence ? <SourceRecord item={active} evidence={evidence} /> : null} actions={evidence?.actions} />}
   </AppWindow>;
 }
 
-function Reading({ item, browse, notices, onBack, aside }: { item: CollectionItem; browse: BrowseController; notices?: ReactNode; onBack: () => void; aside?: ReactNode }) {
+function Reading({ item, browse, notices, onBack, aside, actions }: { item: CollectionItem; browse: BrowseController; notices?: ReactNode; onBack: () => void; aside?: ReactNode; actions?: SourceEvidence['actions'] }) {
   const { reading, unlock, failed } = useReading(item, browse.recheck);
   const view = useRef<HTMLDivElement>(null);
   const asked = browse.leaf?.id === item.id ? browse.leaf : null;
@@ -334,7 +334,9 @@ function Reading({ item, browse, notices, onBack, aside }: { item: CollectionIte
       <span className="do-cap" data-part="page" aria-live="polite">{caption}</span>
       <span className="do-sp" />
       <div className={`do-acts${live ? '' : ' dim'}`} data-part="actions">
-        <button type="button" className="do-btn" disabled title="Selections arrive with the Selection screen."><ListPlus size={15} aria-hidden="true" /><span>Add to a selection</span></button>
+        {/* Inside a vault: Add to playlist… and Link to… at the page or slide in view; a text-like document is kept whole. */}
+        {actions ? actions(open ? isSlides(item.name) ? { slide: shown } : { page: shown } : undefined, { className: 'do-btn' })
+          : <button type="button" className="do-btn" disabled title="Selections arrive with the Selection screen."><ListPlus size={15} aria-hidden="true" /><span>Add to a selection</span></button>}
         <button type="button" className="do-btn" disabled title="Figures arrive with the figures reader."><Images size={15} aria-hidden="true" /><span>Show figures</span></button>
       </div>
     </div>

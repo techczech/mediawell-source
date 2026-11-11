@@ -22,6 +22,7 @@ const respond = (value: unknown, status = 200) => new Response(JSON.stringify(va
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 const hex = (n: number) => n.toString(16).padStart(32, '0');
 const calls: string[] = [];
+let inFlight = 0, maxInFlight = 0;
 
 const run = (state: string, done: number, remaining: number, over: Partial<RunView> = {}): RunView => ({ runId: 'run-pics', taskId: 'describe-pictures', mode: 'run', state, reason: null, review: true,
   total: done + remaining, done, skipped: 0, failed: 0, remaining, sent: null, createdAt: '2026-11-10T09:00:00Z', finishedAt: null, ...over });
@@ -43,9 +44,9 @@ function world(name: string): World {
       receipts: { [describe]: receipt({ latestRun: last, completed: 65, accepted: 65, remaining: 0, everRan: true }) } };
   }
   const last = run('paused', 12, 53);
-  return { tasks: [task('Describe places and visible writing', describe, { lastRun: last })], accepted: 3, waiting: 9,
+  return { tasks: [task('Describe places and visible writing', describe, { lastRun: last }), task('List topics', 'list-topics', { scope: { type: 'kind', kinds: ['document', 'pdf', 'text'] } as TaskRow['scope'], output: { kind: 'tags', field: 'tags' } })], accepted: 3, waiting: 9,
     galleries: [gallery('g-old', 'Street signs', '2026-11-02'), gallery('g-water', 'Waterways', '2026-11-09')],
-    receipts: { [describe]: receipt({ latestRun: last, completed: 12, accepted: 3, awaiting: 9, remaining: 53, everRan: true }) } };
+    receipts: { [describe]: receipt({ latestRun: last, completed: 12, accepted: 3, awaiting: 9, remaining: 53, everRan: true }), 'list-topics': receipt({ taskId: 'list-topics', scope: 5, remaining: 5 }) } };
 }
 let W = world('complete-reopen');
 const cover = (): Coverage => ({ kinds: { image: { items: 65, recorded: W.accepted + W.waiting, fields: W.accepted ? { description: W.accepted } : {}, waiting: W.waiting, waitingBy: W.waiting ? { 'describe-pictures': W.waiting } : {}, acceptedBy: W.accepted ? { 'describe-pictures': W.accepted } : {} }, document: { items: 5, recorded: 0, fields: {}, waiting: 0 } }, unreadable_records: 0 });
@@ -59,7 +60,10 @@ window.archiveDesktop = {
     list: async () => structuredClone(W.tasks), coverage: async () => cover(),
     searchPlan: async () => structuredClone(plan), searchReadiness: async () => structuredClone(plan), searchCoverage: async () => structuredClone(emb),
     models: async () => ({ models: [], states: { lmstudio: 'not-running' } }),
-    receipt: async (_vault: string, id: string) => { calls.push(`receipt:${id}`); if (!W.receipts[id]) throw new Error('This task no longer exists.'); return structuredClone(W.receipts[id]); },
+    receipt: async (_vault: string, id: string) => {
+      calls.push(`receipt:${id}`); inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+      try { await delay(60); if (!W.receipts[id]) throw new Error('This task no longer exists.'); return structuredClone(W.receipts[id]); } finally { inFlight--; }
+    },
     organisations: async () => ({ entries: structuredClone(W.galleries), revision: 'r1' }), saveOrganisation: async () => { throw new Error('not in this fixture'); },
     run: async (_vault: string, id: string) => { calls.push(`run:${id}`); return run('running', 12, 53); },
     failures: async () => ({ failures: [] }), reviewItems: async () => ({ items: [], nextOffset: null, unreadable: 0 }), archiveItems: async () => ({ items: [], categories: [], nextOffset: null, unreadable: 0 }),
@@ -86,13 +90,14 @@ function Harness({ start }: { start: ProcessView }) {
   const go = (next: ProcessView) => { calls.push(`view:${next.at}${next.taskId ? `:${next.taskId}` : ''}`); setView(next); };
   return <ModelsScreen session={session} shell={shellOf()} work={work} view={view} onView={go} itemsLine="70 items"
     status={<VaultStatus session={session} work={work} onWork={go} />} onVaults={() => {}} onNew={() => {}} onSwitch={() => {}}
-    onFiles={() => { calls.push('files'); }} onShelf={() => {}} onProcessing={() => {}} onExplore={() => { calls.push('explore'); }} onOpenGallery={id => { calls.push(`gallery:${id}`); }} />;
+    onFiles={() => { calls.push('files'); }} onShelf={() => {}} onProcessing={() => {}} onExplore={() => { calls.push('explore'); }} onOpenGallery={entry => { calls.push(`gallery:${entry.id}`); }} />;
 }
 let root: ReturnType<typeof createRoot> | null = null;
 /** `again`: Process was already shown for this vault in this session. `start`: the view the place opens on. */
 function draw(scene: string, { again = scene === 'worklist-line', start = scene === 'complete-saved' ? COMPLETE : WORKLIST }: { again?: boolean; start?: ProcessView } = {}) {
   W = world(scene === 'worklist-line' ? 'complete-reopen' : scene);
   resetShownVaults(again ? [hex(1)] : []);
+  inFlight = 0; maxInFlight = 0;
   root?.unmount();
   document.getElementById('root')!.innerHTML = '';
   root = createRoot(document.getElementById('root')!);
@@ -113,7 +118,7 @@ const shown = (el: HTMLElement) => {
   const rows = Object.fromEntries([...el.querySelectorAll('dl [data-count]')].map(row => [row.querySelector('dt')!.textContent ?? '', row.querySelector('dd')!.textContent ?? '']));
   const number = (label: string) => rows[label] === undefined ? 0 : Number(rows[label].replace(/,/g, '').split(' ')[0]);
   const scope = rows.Completed ? Number(rows.Completed.replace(/,/g, '').split(' of ')[1].split(' ')[0]) : NaN;
-  return { rows, scope, completed: number('Completed'), accepted: number('Accepted into records'), awaiting: number('Awaiting review'), rejected: number('Rejected'), remaining: number('Remaining to process'), failed: number('Failed in the last run') };
+  return { rows, scope, completed: number('Completed'), accepted: number('Accepted into records'), awaiting: number('Awaiting review'), rejected: number('Rejected'), remaining: number('Remaining to process'), failed: number('Still failing') };
 };
 const addsUp = (name: string, el: HTMLElement) => {
   const n = shown(el);
@@ -132,6 +137,7 @@ async function checks() {
   await scene('complete-reopen', () => !!card('reopen'), 'the first showing lands on Return later');
   check(calls.includes('view:complete') && text().includes('Return later — done and remaining') && enabled('Back to worklist') && !document.querySelector('.pt-work'), 'reopen: its own view, not a block above the worklist');
   const reopen = card('reopen')!;
+  check(await until(() => !!card('saved')) && maxInFlight === 1 && calls.filter(c => c.startsWith('receipt:')).length === 2, `reopen: receipts are asked one at a time (${maxInFlight} at once)`);
   check(text().includes('Last work on My pics') && (reopen.textContent ?? '').includes('Describe places and visible writing'), 'reopen: names the vault and the task');
   const n = addsUp('reopen', reopen);
   check(n.completed === 12 && n.scope === 65 && n.accepted === 3 && n.awaiting === 9 && n.remaining === 53 && n.failed === 0, `reopen: the synthetic counts (${JSON.stringify(n.rows)})`);

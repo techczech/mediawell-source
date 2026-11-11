@@ -9,7 +9,7 @@ const source = fs.readFileSync(path.join(__dirname, '../../web/src/tasks-api.ts'
 const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText;
 const api = { exports: {} };
 new Function('exports', js)(api.exports);
-const { workView, causeWords, GENERIC_REASON } = api.exports;
+const { workView, causeWords, GENERIC_REASON, receiptCard } = api.exports;
 
 const line = (items, extra = {}) => ({ items, recorded: 0, fields: {}, waiting: 0, ...extra });
 const embed = items => ({ items, embedded: 0, changed: 0, waiting: items, places: 0, words: 0 });
@@ -87,4 +87,30 @@ test('a renamed starter task replaces its starter row and shows its new name; on
   // Change scope makes a selection: the task still stands for its starter when no task covers the whole kind.
   const chosen = { ...renamed, scope: { type: 'selection', paths: ['a/Canal-01.jpg'] } };
   assert.equal(view([chosen], pics, plan(70)).bound.describe, 'describe-pictures');
+});
+
+test('review fix: a task over other media is never the picture starter, by its output or by its name', () => {
+  const notes = { ...describe(null), id: 'notes', name: 'Describe the notes', scope: { type: 'item', path: 'a/notes.txt' } };
+  const v = view([notes], { image: line(65), text: line(1) }, plan(66));
+  assert.equal(v.bound.describe, undefined, 'a description of one text document does not stand for Describe pictures');
+  assert.equal(v.next.action.taskId, undefined, 'Try a picture task does not route to it');
+  assert.ok(v.outcomes.some(row => row.id === 'task:notes'));
+  const named = { ...notes, name: 'Describe pictures', scope: { type: 'selection', paths: ['a/notes.txt', 'a/Canal-01.jpg'] } };
+  assert.equal(view([named], { image: line(65), text: line(1) }, plan(66)).bound.describe, undefined, 'nor does the name alone, over mixed media');
+  const pictures = { ...notes, scope: { type: 'selection', paths: ['a/Canal-01.jpg', 'a/Street-02.HEIC'] } };
+  assert.equal(view([pictures], pics, plan(70)).bound.describe, 'notes', 'chosen pictures still do');
+});
+
+const receipt = over => ({ taskId: 'describe-pictures', review: true, scope: 65, latestRun: run({ done: 65 }), completed: 65, accepted: 60, awaiting: 5, rejected: 0, remaining: 0, failed: 0, sampleOnly: false, everRan: true, ...over });
+test('review fix: every item processed with proposals still waiting is not done, and Review stays', () => {
+  const card = receiptCard(describe(run({ done: 65 })), receipt({}));
+  assert.equal(card.state, 'reopen');
+  assert.deepEqual(card.actions.map(action => [action.do, action.label]), [['review', 'Review 5 proposals']]);
+  assert.equal(receiptCard(describe(run({ done: 65 })), receipt({ accepted: 65, awaiting: 0 })).state, 'done');
+});
+
+test('review fix: proposals from an earlier reviewed run show and are offered for review after review is turned off', () => {
+  const card = receiptCard({ ...describe(run({ done: 12 })), review: false }, receipt({ review: false, completed: 12, accepted: 3, awaiting: 9, remaining: 53 }));
+  assert.deepEqual(Object.fromEntries(card.rows), { Completed: '12 of 65 pictures', 'Accepted into records': '3', 'Awaiting review': '9', 'Remaining to process': '53', 'Still failing': '0' });
+  assert.equal(card.actions[0].label, 'Review 9 proposals');
 });

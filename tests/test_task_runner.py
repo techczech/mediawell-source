@@ -10,10 +10,12 @@ import json
 import os
 from pathlib import Path
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from unittest import mock
@@ -327,7 +329,7 @@ class RunnerTests(Base):
         status = self.work()
         self.assertEqual((status['state'], status['done'], status['failed']), ('finished', 4, 1))
         self.assertEqual(self.verb('failures', runId=status['runId'])['failures'],
-                         [{'path': f'{ONE}/2.txt', 'reason': 'The model could not read this one.'}])
+                         [{'path': f'{ONE}/2.txt', 'kind': 'text', 'reason': 'The model could not read this one.'}])
 
     def test_a_file_gone_since_the_plan_is_listed(self):
         write(self.one, 'a.txt')
@@ -536,8 +538,8 @@ class RunnerTests(Base):
         status = self.work()
         self.assertEqual((status['state'], status['done'], status['failed']), ('finished', 1, 2))
         self.assertEqual(sorted(self.verb('failures', runId=status['runId'])['failures'], key=lambda row: row['path']),
-                         [{'path': f'{ONE}/a.heic', 'reason': task_models.CANNOT_READ},
-                          {'path': f'{ONE}/c.heif', 'reason': task_models.CANNOT_READ}])
+                         [{'path': f'{ONE}/a.heic', 'kind': 'image', 'reason': task_models.CANNOT_READ},
+                          {'path': f'{ONE}/c.heif', 'kind': 'image', 'reason': task_models.CANNOT_READ}])
         self.assertEqual(answered.call_count, 1)    # the .png only
         self.assertEqual(vault_record.kind_for('c.heif'), 'image', 'what an item is does not depend on sips')
 
@@ -574,7 +576,7 @@ class RunnerTests(Base):
         status = self.work()
         self.assertEqual((status['state'], status['failed']), ('finished', 1))
         self.assertEqual(self.verb('failures', runId=status['runId'])['failures'],
-                         [{'path': f'{ONE}/broken.heic', 'reason': task_models.CANNOT_CONVERT}])
+                         [{'path': f'{ONE}/broken.heic', 'kind': 'image', 'reason': task_models.CANNOT_CONVERT}])
         self.assertEqual(answered.call_count, 0)
 
     def test_an_unrecognised_error_gives_its_category_and_never_its_message(self):
@@ -1274,7 +1276,7 @@ class ReviewFixTests(Base):
         status = self.work()
         self.assertEqual((status['done'], status['failed']), (1, 1))
         self.assertEqual(self.verb('failures', runId=status['runId'])['failures'],
-                         [{'path': f'{ONE}/paper.rtf', 'reason': 'This model cannot read this kind of file.'}])
+                         [{'path': f'{ONE}/paper.rtf', 'kind': 'document', 'reason': 'This model cannot read this kind of file.'}])
 
     def test_a_text_file_that_is_a_dump_inside_is_not_given_to_a_model(self):
         write(self.one, 'renamed.txt', '-- PostgreSQL database dump\nsecret')
@@ -1893,6 +1895,71 @@ class ReceiptTests(Base):
         for args in ({'taskId': 'missing'}, {}, {'taskId': task['id'], 'runId': run_id}, {'taskId': task['id'], 'vaultId': 'b' * 32}):
             with self.assertRaises(TaskError):
                 handle(self.manager, self.place(), 'receipt', args)
+
+
+class ReceiptReviewFixTests(Base):
+    """Review of 0c9f71a..d6e929a: the receipt creates nothing in a fresh index, counts outstanding failures, and
+    receipts of one task asked together share one walk."""
+    receipt, adds_up = ReceiptTests.receipt, ReceiptTests.adds_up
+
+    def ledger_objects(self):
+        found = list(indexes._base.rglob('session-search.sqlite3'))
+        self.assertEqual(len(found), 1)
+        con = sqlite3.connect(found[0])
+        try:
+            return con.execute("SELECT count(*) FROM sqlite_master WHERE name LIKE 'task_%'").fetchone()[0]
+        finally:
+            con.close()
+
+    def test_a_receipt_on_a_fresh_index_creates_no_ledger(self):
+        write(self.one, 'a.txt')
+        task = self.verb('create', spec=spec(name='Saved only'))
+        before = self.ledger_objects()
+        seen = self.receipt(task)
+        self.assertEqual((seen['everRan'], seen['sampleOnly'], seen['latestRun'], seen['remaining']), (False, False, None, 1))
+        self.assertEqual(self.ledger_objects(), before)
+        self.assertEqual(before, 0, 'nothing had made the ledger yet')
+
+    def test_failed_is_the_outstanding_failures_so_a_retry_that_works_clears_them(self):
+        for name in ('a', 'b', 'c'):
+            write(self.one, f'{name}.txt')
+        self.model.fail = {b'b.txt', b'c.txt'}
+        task = self.verb('create', spec=spec())
+        run_id = self.verb('run', taskId=task['id'])['runId']
+        self.work()
+        seen = self.receipt(task)
+        self.assertEqual((seen['failed'], seen['awaiting'], seen['remaining']), (2, 1, 0))
+        self.model.fail = {b'c.txt'}
+        retry = self.verb('retryItems', taskId=task['id'], runId=run_id, paths=[f'{ONE}/b.txt'])['runId']
+        self.work(retry)
+        seen = self.receipt(task)
+        self.adds_up(seen)
+        self.assertEqual(seen['latestRun']['runId'], retry)
+        self.assertEqual((seen['failed'], seen['awaiting'], seen['completed']), (1, 2, 2), 'c failed in the first run and is still outstanding')
+
+    def test_receipts_of_one_task_asked_together_share_one_walk(self):
+        for n in range(3):
+            write(self.one, f'{n}.txt')
+        task = self.verb('create', spec=spec())
+        walks, gate = [], threading.Event()
+        real = TaskRuns._receipt_states
+
+        def slow(runs, asked):
+            walks.append(asked['id'])
+            gate.wait(5)
+            return real(runs, asked)
+        answers = []
+        with mock.patch.object(TaskRuns, '_receipt_states', slow):
+            threads = [threading.Thread(target=lambda: answers.append(self.receipt(task))) for _ in range(2)]
+            for thread in threads:
+                thread.start()
+            time.sleep(.3)
+            gate.set()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(len(answers), 2)
+        self.assertEqual(walks, [task['id']], 'one walk for both')
+        self.assertEqual(answers[0], answers[1])
 
 
 class FilesRecordTests(Base):

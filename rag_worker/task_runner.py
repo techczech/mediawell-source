@@ -67,6 +67,15 @@ TEXT_CHANGED = 'The text of this file came out differently from the text you con
 BUSY = 'Another task is running. Run this one when it has finished.'
 PREPARE_LATE = 'Finding out what this run would send took too long, so nothing was sent.'
 PREPARE_SECONDS = 1800
+MAX_RETRY = 512      # the most failed items one retry names
+MAX_REASONS = 16     # the most reasons one page of failures is filtered by
+RETRY_NOT_THIS_RUN = "This is not a run of this task in this vault, so nothing was retried."
+RETRY_CHOOSE = 'Choose between 1 and 512 different failed items to retry. Nothing was retried.'
+RETRY_NOT_FAILED = 'Only items that failed in this run can be retried. Nothing was retried.'
+RETRY_BUSY = 'This task is already running or waiting to run. Retry when it has finished.'
+RETRY_NOT_OUTSTANDING = 'Only items whose latest attempt by this task failed can be retried. Nothing was retried.'
+RUN_NOT_THIS = "This is not a run of this task in this vault, so nothing was resumed."
+RUN_NOT_RESUMABLE = 'This run has ended, so it cannot be resumed. Run the task to start again.'
 INTERRUPTED = 'Work was interrupted. Run the task to carry on.'
 SEND_CANCELLED = 'Cancelled. Nothing was sent.'
 CHANGES_CHECKED = 200      # records a run summary fingerprints again; beyond that, changed proposals are not checked
@@ -739,6 +748,22 @@ def run_job(request, cancelled, update, revoked=lambda: False):
         work(store, request['run_id'], cancelled, update, revoked)
 
 
+_ALL = object()    # failures with no reason filter
+
+
+def is_retry(run):
+    """A retry of failed items (`retryItems`): its plan names what it retries. Run on the worklist never resumes one."""
+    return 'retry_of' in run['plan']
+
+
+def _reasons_of(reason):
+    """The reasons a page is filtered by, or None for no filter. Refused unless one reason, None, or a short list of them."""
+    reasons = None if reason is _ALL else reason if isinstance(reason, list) else [reason]
+    if reasons is not None and (not 1 <= len(reasons) <= MAX_REASONS or not all(entry is None or isinstance(entry, str) and len(entry) <= 2000 for entry in reasons)):
+        raise TaskError('Choose a reason from the list.')
+    return reasons
+
+
 class TaskRuns:
     """The verbs for one vault, for the length of one call. Nothing here runs a model."""
 
@@ -797,8 +822,8 @@ class TaskRuns:
     def _plan(self, task, candidates, paths=None, trigger='person'):
         return _plan_of(self.place.vault_id, task, candidates, paths, trigger)
 
-    def _new_run(self, task, paths=None, trigger='person'):
-        run_id = ledger.new_run(task['id'], 'run', self._plan(task, [_current(task)], paths, trigger), 'queued')
+    def _new_run(self, task, paths=None, trigger='person', marks=None):
+        run_id = ledger.new_run(task['id'], 'run', self._plan(task, [_current(task)], paths, trigger) | (marks or {}), 'queued')
         self._launch(run_id)
         return run_id
 
@@ -850,24 +875,30 @@ class TaskRuns:
         ready = run['state'] == 'asking' and ledger.send_state(run['id']) in ('prepared', 'asked')
         return self._question(run, task) if ready else self._prepare(run['id'])
 
-    def askRun(self, taskId):
+    def askRun(self, taskId, runId=None):
         """Main's first step on Run. `asks` False means Run needs no question, or the run is already
         going, or there was nothing to ask about. `preparing` means a worker is finding out what
-        would leave, and `askStatus` says when it knows. Nothing here reads an item."""
+        would leave, and `askStatus` says when it knows. Nothing here reads an item. With `runId`,
+        only that run of this task is resumed (a recovery view's Resume); without, a retry is never
+        what Run carries on."""
         task = self.tasks.get(taskId)
+        target = self._task_run(task, runId) if runId is not None else None
         if not self._may_send([_current(task)]):
             return {'asks': False}
-        for run in ledger.runs(task['id'], mode='run'):
+        for run in [target] if target else ledger.runs(task['id'], mode='run'):
             run = self._settled(run)
             if run['state'] == 'preparing':
                 return self._preparing(run)
-            if run['state'] in ledger.ACTIVE or (run['state'] in ledger.RESUMABLE and ledger.send_state(run['id']) == 'granted'):
+            ours = target is not None or not is_retry(run)
+            if run['state'] in ledger.ACTIVE or (ours and run['state'] in ledger.RESUMABLE and ledger.send_state(run['id']) == 'granted'):
                 return {'asks': False}
-            if run['state'] in (*ledger.RESUMABLE, 'asking'):
+            if ours and run['state'] in (*ledger.RESUMABLE, 'asking'):
                 if plan_matches(run, task):
                     return self._ask(run, task)
                 ledger.drop_send(run['id'])
                 ledger.set_state(run['id'], 'stopped', TASK_CHANGED)
+        if target is not None:
+            return {'asks': False}      # nothing to resume: `run` says why
         self._free()
         return self._prepare(ledger.new_run(task['id'], 'run', self._plan(task, [_current(task)]), 'preparing'))
 
@@ -920,7 +951,8 @@ class TaskRuns:
         latest = {}
         for run in ledger.runs(mode='run'):
             latest[run['task_id']] = run
-        return [task | {'lastRun': self._view(latest[task['id']]) if task['id'] in latest else None} for task in self.tasks.list()]
+        return [task | {'lastRun': self._view(latest[task['id']]) if task['id'] in latest else None,
+                        'outstandingFailed': sum(row['count'] for row in ledger.outstanding_reasons(task['id'], task['label']))} for task in self.tasks.list()]
 
     def get(self, taskId):
         return self.tasks.get(taskId)
@@ -937,15 +969,26 @@ class TaskRuns:
             self._baseline(task)
         return task
 
-    def run(self, taskId):
+    def run(self, taskId, runId=None):
         """Run now, whatever the saved schedule. Carries on from where a stopped-short run got to,
-        if the task is still what it planned; otherwise it gives way to a new run."""
+        if the task is still what it planned; otherwise it gives way to a new run. A retry is never
+        carried on here: Run is the task's whole scope. With `runId`, only that run of this task is
+        resumed, through the same admission."""
         task = self.tasks.get(taskId)
+        if runId is not None:
+            run = self._settled(self._task_run(task, runId))
+            if run['state'] in ledger.ACTIVE:
+                return self._view(run)
+            if run['state'] not in ledger.RESUMABLE:
+                raise TaskError(RUN_NOT_RESUMABLE)
+            ledger.set_trigger(run['id'], 'person')
+            self._launch(run['id'])
+            return self.status(run['id'])
         for run in ledger.runs(task['id'], mode='run'):
             run = self._settled(run)
             if run['state'] in ledger.ACTIVE:
                 return self._view(run)
-            if run['state'] in ledger.RESUMABLE:
+            if run['state'] in ledger.RESUMABLE and not is_retry(run):
                 ledger.set_trigger(run['id'], 'person')
                 self._launch(run['id'])
                 if ledger.run(run['id'])['state'] != 'stopped':
@@ -988,10 +1031,13 @@ class TaskRuns:
         return self._settled(run)
 
     def _view(self, run):
-        tally = ledger.counts(run['id'])
+        return self._view_of(run, ledger.counts(run['id']), ledger.sent(run['id']))
+
+    @staticmethod
+    def _view_of(run, tally, sent):
         return {'runId': run['id'], 'taskId': run['task_id'], 'mode': run['mode'], 'state': run['state'], 'reason': run['reason'],
                 'review': run['plan']['review'], 'total': sum(tally.values()), 'done': tally['done'], 'skipped': tally['skipped'],
-                'failed': tally['failed'], 'remaining': tally['pending'], 'sent': ledger.sent(run['id']),
+                'failed': tally['failed'], 'remaining': tally['pending'], 'sent': sent,
                 'createdAt': run['created_at'], 'finishedAt': run['finished_at']}
 
     def status(self, runId):
@@ -1017,11 +1063,73 @@ class TaskRuns:
             ledger.set_state(run['id'], 'stopped')
         return self.status(runId)
 
-    def failures(self, runId, offset=0):
+    def failures(self, runId, offset=0, reason=_ALL):
+        """A page of a run's failed items, each with its kind and reason. `reason` keeps only one reason, or any of a
+        short list of them; None is the rows with no reason."""
         self._run_of(runId)
         if type(offset) is not int or offset < 0:
             raise TaskError('Choose a page of the list.')
-        return {'failures': ledger.failures(runId, PAGE, offset)}
+        return {'failures': ledger.failures(runId, PAGE, offset, _reasons_of(reason))}
+
+    def failureReasons(self, runId):
+        """Each reason the run's failed items gave, with its count. Read only: a run that says it is going is not settled here."""
+        run = ledger.run(runId) if isinstance(runId, str) else None
+        if run is None:
+            raise TaskError('This run no longer exists.')
+        return ledger.failure_reasons(run['id'])
+
+    def _task_run(self, task, run_id, refusal=RUN_NOT_THIS):
+        """One of this task's own runs, in this vault, that works on the record (not a sample)."""
+        run = ledger.run(run_id) if isinstance(run_id, str) else None
+        if run is None or run['task_id'] != task['id'] or run['mode'] != 'run' or run['plan'].get('vault_id') != self.place.vault_id:
+            raise TaskError(refusal)
+        return run
+
+    def outstandingFailures(self, taskId, offset=0, reason=_ALL):
+        """A page of the task's outstanding failures: items whose latest attempt by this task, at its current
+        instruction version, failed. A later run that did or skipped an item clears it. Read only."""
+        task = self.tasks.get(taskId)
+        if type(offset) is not int or offset < 0:
+            raise TaskError('Choose a page of the list.')
+        return {'failures': ledger.outstanding_failures(task['id'], task['label'], PAGE, offset, _reasons_of(reason))}
+
+    def outstandingReasons(self, taskId):
+        """Each reason the task's outstanding failures gave, with its count. Read only."""
+        task = self.tasks.get(taskId)
+        return ledger.outstanding_reasons(task['id'], task['label'])
+
+    def _retry(self, taskId, runId, paths):
+        """The task and the items of a retry, refused unless nothing of this task is going or waiting to go, and the
+        items are failed items of one of this task's own runs in this vault, or with no run named, outstanding failures
+        of the task."""
+        task = self.tasks.get(taskId)
+        run = self._task_run(task, runId, RETRY_NOT_THIS_RUN) if runId is not None else None
+        if (not isinstance(paths, list) or not 1 <= len(paths) <= MAX_RETRY or len(set(map(str, paths))) != len(paths)
+                or not all(isinstance(path, str) and 0 < len(path) <= MAX_ITEM_PATH for path in paths)):
+            raise TaskError(RETRY_CHOOSE)
+        if run is not None and ledger.failed_among(run['id'], paths) != set(paths):
+            raise TaskError(RETRY_NOT_FAILED)
+        if run is None and ledger.outstanding_among(task['id'], task['label'], paths) != set(paths):
+            raise TaskError(RETRY_NOT_OUTSTANDING)
+        if any(self._settled(other)['state'] in (*ledger.ACTIVE, 'asking', 'queued') for other in ledger.runs(task['id'])):
+            raise TaskError(RETRY_BUSY)
+        return task, list(paths), {'retry_of': runId}
+
+    def askRetry(self, taskId, runId, paths):
+        """Main's first step on a retry, as `askRun` is on Run: a retry that sends anything gets its own run, prepared
+        for main's question. The checks are the retry's own."""
+        task, paths, marks = self._retry(taskId, runId, paths)
+        if not self._may_send([_current(task)]):
+            return {'asks': False}
+        self._free()
+        return self._prepare(ledger.new_run(task['id'], 'run', self._plan(task, [_current(task)], paths) | marks, 'preparing'))
+
+    def retryItems(self, taskId, runId, paths):
+        """Run the task again on failed items: of one of its runs, or with `runId` None its outstanding failures. A new
+        run of exactly these, marked as a retry, admitted like any other. Other results are kept; an item whose record
+        already has the result is skipped."""
+        task, paths, marks = self._retry(taskId, runId, paths)
+        return self.status(self._new_run(task, paths, 'person', marks))
 
     # -- reads of one run, for the running and recovery views. They hold no control lock and write nothing: a run
     # that says it is going with no job behind it is read as interrupted here, and `_settled` records that later.
@@ -1257,22 +1365,41 @@ class TaskRuns:
 
     def receipt(self, taskId=None):
         """What a task's latest work left, for a person coming back: read only and outside the control lock, so it
-        settles no run and writes nothing. Each item the task's scope covers now is counted once, in the first of:
+        settles no run and writes nothing, not even the ledger's tables (`ledger.receipt_reads`). Each item the task's
+        scope covers now is counted once, in the first of:
 
           awaiting   a proposal from this task waits for review (pending or edited)
           accepted   the record holds an active entry this task made (accepted from review, or written directly)
           rejected   a person rejected this task's result and has not asked again
-          failed     the latest run failed it
+          failed     an outstanding failure: its latest attempt by this task, at its current instruction, failed
           remaining  none of these: still to process
 
         so `completed = accepted + awaiting + rejected` and `scope = completed + failed + remaining` always hold.
         A result is this task's by its instruction version `<task id>.<n>`, so every version of the task counts.
-        `failed` is the latest run's failures that are in the scope now and not completed since, so it can be less
-        than that run's own count. `everRan` is whether a full run was ever started or the record holds a result of
-        this task. A sample never writes to the record, so a task only tried on a sample (`sampleOnly`) has not run."""
+        `failed` counts outstanding failures in the scope now and not completed since (ticket 05's outstanding
+        failures, so a retry that succeeded clears them). `everRan` is whether a full run was ever started or the
+        record holds a result of this task. A sample never writes to the record, so a task only tried on a sample
+        (`sampleOnly`) has not run. Receipts of one task asked at the same time share one walk of its scope."""
         task = self.tasks.get(taskId)
         if OUTPUTS[task['output']['kind']] != 'record':
             raise TaskError('Make searchable says what it covered in its own check.')
+        key = ('receipt', self.place.vault_id, task['id'], scope_digest(task['scope']), self.place.epoch, tuple(sorted(self.store.folders)))
+        within, state = _coalesced(key, lambda: self._receipt_states(task))
+        seen = ledger.receipt_reads(task['id'], task['label'])
+        latest = seen['latest']
+        tally = dict.fromkeys(('awaiting', 'accepted', 'rejected', 'failed', 'remaining'), 0)
+        for path in within:
+            tally[state.get(path) or ('failed' if path in seen['outstanding'] else 'remaining')] += 1
+        completed = tally['accepted'] + tally['awaiting'] + tally['rejected']
+        self._watch()
+        return {'taskId': task['id'], 'review': task['review'], 'scope': len(within),
+                'latestRun': self._view_of(latest, latest['counts'], latest['sent']) if latest else None,
+                'completed': completed, 'accepted': tally['accepted'], 'awaiting': tally['awaiting'], 'rejected': tally['rejected'],
+                'remaining': tally['remaining'], 'failed': tally['failed'],
+                'sampleOnly': latest is None and seen['sampled'], 'everRan': latest is not None or completed > 0}
+
+    def _receipt_states(self, task):
+        """The receipt's costly part: the scope's items now, and what the record holds of this task for each."""
         self._watch()
         within = {entry.path for entry in resolve(self.store, task['scope'])}
         self._watch()
@@ -1283,19 +1410,7 @@ class TaskRuns:
             if isinstance(row, IndexRow) and row.path in within:
                 state[row.path] = ('awaiting' if mine(row.pending_tasks) else 'accepted' if mine(row.accepted_by)
                                    else 'rejected' if mine(row.rejected_by) else None)
-        runs = ledger.runs(task['id'], mode='run')
-        latest = runs[-1] if runs else None
-        failed_total = ledger.counts(latest['id'])['failed'] if latest else 0
-        failed = {row['path'] for row in ledger.failures(latest['id'], failed_total, 0)} if failed_total else set()
-        tally = dict.fromkeys(('awaiting', 'accepted', 'rejected', 'failed', 'remaining'), 0)
-        for path in within:
-            tally[state.get(path) or ('failed' if path in failed else 'remaining')] += 1
-        completed = tally['accepted'] + tally['awaiting'] + tally['rejected']
-        self._watch()
-        return {'taskId': task['id'], 'review': task['review'], 'scope': len(within), 'latestRun': self._view(latest) if latest else None,
-                'completed': completed, 'accepted': tally['accepted'], 'awaiting': tally['awaiting'], 'rejected': tally['rejected'],
-                'remaining': tally['remaining'], 'failed': tally['failed'],
-                'sampleOnly': latest is None and bool(ledger.runs(task['id'], mode='sample')), 'everRan': latest is not None or completed > 0}
+        return within, state
 
     # -- saved organisation (organisation_store.py): galleries, playlists and links, and a person's categories
     def _organisation(self):
@@ -1391,7 +1506,10 @@ class TaskRuns:
         return {'path': path, 'kind': record.meta['kind'] if record else kind_for(parts[-1]), 'original': original, 'checked': checked,
                 'accepted': accepted, 'pending': len(pending), 'pendingTasks': pending_tasks,
                 'tags': {'person': tag_list(record.tags if record else ()), 'machine': tag_list(machine_tags)},
-                'notes': capped(record.notes if record else ''), 'revision': record._base if record else None, 'shortened': cut[0]}
+                'notes': capped(record.notes if record else ''), 'revision': record._base if record else None, 'shortened': cut[0],
+                # What the record knows the original by: a saved playlist moment or link names the same fingerprint, so
+                # the window can tell an anchor made on other bytes from one made on these (organisation_store.py).
+                'fingerprint': record.meta['fingerprint'] if record else None}
 
     def recordStates(self, paths=None):
         """For gallery captions: which fields each item's record has accepted, and how many results wait.
@@ -1541,16 +1659,17 @@ class TaskRuns:
         return {'started': None}
 
 
-VERBS = {'archiveItems': ('offset', 'tag', 'kinds'), 'reviewItems': ('taskId', 'offset'), 'decideProposal': ('taskId', 'path', 'proposalId', 'action', 'revision', 'text'), 'list': (), 'get': ('taskId',), 'create': ('spec',), 'edit': ('taskId', 'changes'), 'run': ('taskId',),
+VERBS = {'archiveItems': ('offset', 'tag', 'kinds'), 'reviewItems': ('taskId', 'offset'), 'decideProposal': ('taskId', 'path', 'proposalId', 'action', 'revision', 'text'), 'list': (), 'get': ('taskId',), 'create': ('spec',), 'edit': ('taskId', 'changes'), 'run': ('taskId', 'runId'),
          'sample': ('taskId', 'candidates'), 'status': ('runId',), 'pause': ('runId',), 'stop': ('runId',),
-         'failures': ('runId', 'offset'), 'runItems': ('runId', 'offset'), 'runSummary': ('runId',), 'sampleResults': ('runId',), 'coverage': (), 'receipt': ('taskId',), 'reask': ('taskId', 'path'),
+         'failures': ('runId', 'offset', 'reason'), 'failureReasons': ('runId',), 'outstandingFailures': ('taskId', 'offset', 'reason'), 'outstandingReasons': ('taskId',), 'retryItems': ('taskId', 'runId', 'paths'), 'askRetry': ('taskId', 'runId', 'paths'),
+         'runItems': ('runId', 'offset'), 'runSummary': ('runId',), 'sampleResults': ('runId',), 'coverage': (), 'receipt': ('taskId',), 'reask': ('taskId', 'path'),
          'timeRange': ('taskId', 'scope', 'model'), 'tick': ('idleSeconds',), 'models': ('kind',),
-         'askRun': ('taskId',), 'askSample': ('taskId', 'candidates'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',),
+         'askRun': ('taskId', 'runId'), 'askSample': ('taskId', 'candidates'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',),
          'searchPlan': (), 'searchReadiness': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',),
          'itemRecord': ('path',), 'recordStates': ('paths',),
          'organisations': (), 'saveOrganisation': ('entry', 'revision'), 'removeOrganisation': ('id', 'revision'), 'setCategories': ('path', 'tags', 'revision')}
 # These reads do not admit work. Folder walks and readiness hold no control lock (browse_api).
-READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations', 'receipt'})
+READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt'})
 
 
 def handle(manager, place, verb, args):

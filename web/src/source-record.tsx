@@ -7,7 +7,8 @@
 import type { ReactNode } from 'react';
 import { ArrowLeft, ListChecks, PlugZap } from 'lucide-react';
 import type { CollectionItem } from './mediawell-browse-state';
-import type { AcceptedEntry, ItemRecord } from './tasks-api';
+import type { AcceptedEntry, ItemRecord, Organisation, SourcePlace } from './tasks-api';
+import type { Anchor } from './playlists';
 import { fieldWords, waitingWords, type RecordRead } from './files-record-reads';
 import { originalWords } from './files-record';
 import './source-record.css';
@@ -18,6 +19,10 @@ export type SourceRoutes = {
   onReview?: (taskId?: string) => void;
   /** Back to the place the item was opened from (Explore, or triage), when it was not Files. */
   returnTo?: { label: string; go: () => void } | null;
+  /** A saved place (a link's other end) opened in its viewer, after its record says the original is the one it was saved on. */
+  onOpenAnchor?: (anchor: Anchor) => void;
+  /** A playlist or gallery that includes this item, opened where it is kept: Organise, or Explore. */
+  onOpenOrganisation?: (entry: Organisation) => void;
 };
 
 /** What a viewer shows beside its evidence: the record of the item in view, and whether its original can be reached. */
@@ -25,8 +30,10 @@ export type SourceEvidence = SourceRoutes & {
   read: RecordRead;
   /** The original's folder is disconnected: the evidence area says so instead of showing the original. */
   away: { folderName: string; onReconnect: () => void; reconnecting: boolean } | null;
-  /** Reserved for tickets 14 and 15: the galleries and playlists that include this item, and its links. Not drawn until they exist. */
+  /** The playlists and galleries that include this item, and its links (playlists.tsx), drawn after its categories. */
   organisation?: ReactNode;
+  /** Add to playlist… and Link to… for the place in view: a moment, a page or slide, or none for a whole item. A viewer outside a vault has none. */
+  actions?: (place: SourcePlace | undefined, look: { className: string; up?: boolean; start?: boolean }) => ReactNode;
 };
 
 // ---- words ----

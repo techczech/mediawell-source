@@ -285,7 +285,7 @@ class RefusalTests(SearchBase):
         write(self.one, 'good.pdf', text_pdf('a good page of perfectly readable words'))
         _task, view = self.searchable()
         self.assertEqual((view['done'], view['failed']), (1, 1))
-        self.assertEqual(self.verb('failures', runId=view['runId'])['failures'], [{'path': f'{ONE}/bad.pdf', 'reason': task_input.UNREADABLE}])
+        self.assertEqual(self.verb('failures', runId=view['runId'])['failures'], [{'path': f'{ONE}/bad.pdf', 'kind': 'pdf', 'reason': task_input.UNREADABLE}])
 
     def test_nothing_changes_in_the_folders_or_the_record(self):
         write(self.one, 'paper.pdf', text_pdf('a page of perfectly readable words'))

@@ -7,19 +7,21 @@ import { PlaceSwitch, Switcher } from './vault-frame';
 import type { ModelWork } from './models-session';
 import { TaskView } from './process-task-view';
 import { CompareView } from './process-compare';
-import { FailuresView, surfaceOf, Worklist, WORKLIST, type ProcessCalls, type ProcessView } from './process-worklist';
+import { surfaceOf, Worklist, WORKLIST, type ProcessCalls, type ProcessView } from './process-worklist';
+import { FailuresView, type RetryAsk } from './process-failures';
 import { BlockerView } from './process-blocker';
 import { RecoveryView, RunningView, type ChangedFilesAsk } from './process-running';
 import { SearchableView } from './process-searchable';
 import { TriageView, type Original } from './process-triage-queue';
 import { CompleteView, LastWorkLine, useReceipts, useReturnLanding } from './process-receipt';
 import type { Command } from './session-types';
+import type { Organisation } from './tasks-api';
 import './folder-screen.css';
 import './vault-screens.css';
 import './models-screens.css';
 import './process-triage.css';
 
-export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,onNew,onSwitch,onFiles,onProcessing,onExplore,onExploreWords,onSelected,selectedCount,status,original,onCommands,onOpenProcess,onScope,onChooseFiles,onOpenGallery}: {
+export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,onNew,onSwitch,onFiles,onProcessing,onExplore,onExploreWords,onSelected,selectedCount,status,original,onCommands,onOpenProcess,onScope,onRetry,onChooseFiles,onOpenGallery}: {
   session: VaultSession; shell: FolderShell; work: ModelWork; itemsLine: string|null;
   /** Where this place is: the worklist or one of its views (`ProcessView`). The app holds it, so other places can open a view. */
   view: ProcessView; onView: (view: ProcessView) => void;
@@ -32,10 +34,12 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
   original?:(path:string)=>Original|null; onCommands?:(commands:Command[])=>void;
   /** Change scope of a task's selection: Choose files in the Files place (`scope`). */
   onScope?:(view:ProcessView)=>void;
+  /** Failed items: review the checked ones in Choose files, then retry what is confirmed there. */
+  onRetry?:(ask:RetryAsk)=>void;
   /** Choose files over a run's changed originals (recovery, state `changed`). */
   onChooseFiles?:(ask:ChangedFilesAsk)=>void;
-  /** Reopen a saved gallery in Explore by its id, from the receipts at the top of the worklist (ticket 17). */
-  onOpenGallery?:(id:string)=>void;
+  /** Reopen a saved gallery in Explore, from Return later (ticket 17), the way an item's record panel opens one. */
+  onOpenGallery?:(entry:Organisation)=>void;
 }) {
   const vault = session.current!.view;
   const back = () => onView(WORKLIST);
@@ -61,7 +65,7 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
       {surface === 'recovery' && <RecoveryView key={view.runId ?? 'job'} vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} calls={calls} folders={vault.folders} onRecheck={()=>session.enter(vault.vaultId)} onChooseFiles={onChooseFiles}/>}
       {surface === 'blocker' && <BlockerView vault={vault.vaultId} vaultName={vault.name} work={work} go={onView} back={back} onOpenVault={onOpenProcess}/>}
       {surface === 'triage' && <TriageView vault={vault.vaultId} work={work} view={view} go={onView} back={back} original={original} onCommands={onCommands} onOrganise={onExplore}/>}
-      {surface === 'failures' && <FailuresView key={view.runId} vault={vault.vaultId} work={work} view={view} back={back}/>}
+      {surface === 'failures' && <FailuresView key={`${view.taskId ?? ''}:${view.runId ?? ''}`} vault={vault.vaultId} work={work} view={view} back={back} original={original} onRetry={onRetry}/>}
       {surface === 'searchable' && <SearchableView vault={vault.vaultId} vaultName={vault.name} localOnly={vault.localOnly} work={work} go={onView} back={back} onExplore={onExploreWords}/>}
     </div></div>
   </AppWindow>;

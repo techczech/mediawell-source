@@ -246,7 +246,8 @@ export function RecoveryView({ vault, vaultName, work, view, go, back, calls, fo
   const kept = s?.kept ?? run?.done ?? 0, pending = s?.pending ?? run?.remaining ?? 0, failed = s?.failed ?? run?.failed ?? 0;
   const acting = !!work.busy;
   const [checking, setChecking] = useState(false);
-  const resume = () => { if (!line) return; void work.run(line.task).then(() => go({ at: 'running', taskId: line.task.id, runId: run?.runId })); };
+  // Resume carries on this run and no other: a paused retry resumes as itself, never as a run of the whole scope (ticket 05).
+  const resume = () => { if (!line) return; void (run ? work.run(line.task, run.runId) : work.run(line.task)).then(() => go({ at: 'running', taskId: line.task.id, runId: run?.runId })); };
   const recheck = () => { setChecking(true); void onRecheck().then(() => work.reload()).finally(() => { setChecking(false); reads.reread(); }); };
   const job = view.job;
   return <section className="pt-view pt-running pt-recovery" aria-label="Resume" data-recovery-state={state}>

@@ -1,0 +1,17 @@
+/* Failed items — targeted recovery (contract `failures`). */
+.pt-view.pf{width:min(1240px,100%)}
+.pf .pt-work{padding:4px 0 0}
+.pf .pt-actions h2{font-size:22px;font-weight:650;letter-spacing:-.3px}
+.pf-chips{margin:4px 0 12px}
+.mw-app .pf-chips .chip{max-width:100%;cursor:pointer}
+.pf-chip-label{overflow:hidden;text-overflow:ellipsis;max-width:46ch}
+.pf-select{margin:6px 0}
+.pf-rows{padding-left:30px}
+.pf-row{display:grid;grid-template-columns:1fr auto;column-gap:12px;align-items:center}
+.pf-row label{display:flex;gap:8px;align-items:center;min-width:0}
+.pf-row label b{display:inline;overflow-wrap:anywhere}
+.pf-row small{grid-column:1;margin-left:24px}
+.pf-row .vs-btn{grid-column:2;grid-row:1 / span 2}
+.pf-row[data-unreported] small{font-style:italic}
+.pf-details{font-size:12.5px;color:var(--muted);margin-top:14px}
+.pf-details code{overflow-wrap:anywhere}

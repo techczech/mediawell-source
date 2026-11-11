@@ -9,7 +9,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ModelWork } from './models-session';
 import { useOrganisations } from './organise-state';
 import { viewOf, type ProcessCalls, type ProcessView } from './process-worklist';
-import { count, receiptCard, taskBridge, type ProcessAction, type Receipt, type ReceiptCard, type TaskRow } from './tasks-api';
+import { count, receiptCard, taskBridge, type Organisation, type ProcessAction, type Receipt, type ReceiptCard, type TaskRow } from './tasks-api';
 import { vaultRefusal } from './vault-api';
 import './process-receipt.css';
 
@@ -20,9 +20,19 @@ const recorded = (tasks: TaskRow[]) => tasks.filter(task => task.output.kind !==
 const latestFirst = (tasks: TaskRow[]) => [...tasks].sort((a, b) => (b.lastRun?.createdAt ?? '').localeCompare(a.lastRun?.createdAt ?? ''));
 
 export type Receipts = { available: boolean; tasks: TaskRow[]; read: Record<string, Receipt | string>; settled: boolean };
+/** One receipt request in flight per vault: each walks the task's scope and reads its records, so they queue. */
+const lanes = new Map<string, Promise<unknown>>();
+function inTurn<T>(vault: string, ask: () => Promise<T>): Promise<T> {
+  const mine = (lanes.get(vault) ?? Promise.resolve()).catch(() => undefined).then(ask);
+  const settled = mine.catch(() => undefined);
+  lanes.set(vault, settled);
+  void settled.then(() => { if (lanes.get(vault) === settled) lanes.delete(vault); });
+  return mine;
+}
 /** Each recorded task's receipt, read only while `wanted` (the worklist or this view is showing), again when a run
  *  starts, changes state or ends, and on every full read of the vault's work (focus, a finished run). Not on every
- *  progress poll: a receipt walks the scope and reads the record. `settled` once every task has an answer. */
+ *  progress poll. One at a time, latest work first, each card filled as its answer comes; a newer read drops what an
+ *  older one has not asked yet. `settled` once every task has an answer. */
 export function useReceipts(vault: string, work: ModelWork, wanted: boolean): Receipts {
   const bridge = taskBridge();
   const tasks = useMemo(() => latestFirst(recorded(work.tasks)), [work.tasks]);
@@ -32,8 +42,11 @@ export function useReceipts(vault: string, work: ModelWork, wanted: boolean): Re
   useEffect(() => {
     if (!bridge?.receipt || !work.loaded || !wanted) return;
     const mine = ++turn.current;
-    void Promise.all(tasks.map(async task => [task.id, await bridge.receipt!(vault, task.id).catch(failure => vaultRefusal(failure, 'MultiWell could not read what this task left.'))] as const))
-      .then(found => { if (mine === turn.current) setRead(Object.fromEntries(found)); });
+    for (const task of tasks) void inTurn(vault, async () => {
+      if (mine !== turn.current) return;
+      const found = await bridge.receipt!(vault, task.id).catch(failure => vaultRefusal(failure, 'MultiWell could not read what this task left.'));
+      if (mine === turn.current) setRead(held => ({ ...held, [task.id]: found }));
+    });
   }, [vault, key, work.cover, work.loaded, wanted]); // eslint-disable-line react-hooks/exhaustive-deps
   return { available: !!bridge?.receipt, tasks, read, settled: work.loaded && tasks.every(task => read[task.id] !== undefined) };
 }
@@ -95,8 +108,8 @@ function Card({ card, work, go, calls }: { card: ReceiptCard; work: ModelWork; g
 /** The view `complete`: the receipts in the main column, "Pick up where you left off" beside them. */
 export function CompleteView({ vault, vaultName, receipts, work, go, back, calls, onOpenGallery }: {
   vault: string; vaultName: string; receipts: Receipts; work: ModelWork; go: (view: ProcessView) => void; back: () => void; calls: ProcessCalls;
-  /** Reopen a saved gallery in Explore, by its id (ticket 14's reopen). */
-  onOpenGallery?: (id: string) => void;
+  /** Reopen a saved gallery in Explore (the app's `FindStart`, as ticket 15 opens one). */
+  onOpenGallery?: (entry: Organisation) => void;
 }) {
   const organised = useOrganisations(vault);
   const gallery = [...organised.galleries].sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0] ?? null;
@@ -117,7 +130,7 @@ export function CompleteView({ vault, vaultName, receipts, work, go, back, calls
       </div>
       <aside className="pt-rc-side" aria-label="Pick up where you left off">
         <h3>Pick up where you left off</h3>
-        {gallery && onOpenGallery && <p><button type="button" className="vs-btn" data-reopen-gallery={gallery.id} onClick={() => onOpenGallery(gallery.id)}>Reopen saved gallery</button><small>{gallery.name}</small></p>}
+        {gallery && onOpenGallery && <p><button type="button" className="vs-btn" data-reopen-gallery={gallery.id} onClick={() => onOpenGallery(gallery)}>Reopen saved gallery</button><small>{gallery.name}</small></p>}
         <p><button type="button" className="vs-btn" onClick={calls.files}>Browse originals</button></p>
         <p className="pt-rc-note">Files, Process and triage and Explore are connected, repeatable activities.</p>
       </aside>

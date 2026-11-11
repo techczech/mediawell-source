@@ -16,11 +16,12 @@ import type { FolderShell } from './folder-screen';
 import type { BrowseController } from './mediawell-browse-controller';
 import type { CollectionItem } from './mediawell-browse-state';
 import type { VaultSession } from './vault-session';
-import { pathIn, plural, vaultRefusal, type VaultView } from './vault-api';
+import { plural, vaultRefusal, type VaultView } from './vault-api';
 import { taskBridge, type EmbedCover, type FindAnswer, type FindHit } from './tasks-api';
 import { FILTERS, METHODS, anchorLabel, coverLine, fieldWords, filterOf, inFilter, placeWords, type Filter, type SearchMethod } from './search-coverage';
 import { OrganiseView, SavedGallery, SavedViews, filterFor, useOrganisations } from './organise-view';
 import type { Organisation } from './tasks-api';
+import { AddToPlaylist, locate, placeOfHit } from './playlists';
 import './folder-screen.css';
 import './vault-screens.css';
 import './models-screens.css';
@@ -29,17 +30,10 @@ import './search-coverage.css';
 
 export { placeWords, type Filter, type SearchMethod };
 
-/** The item a hit is, among the folders of the open vault, or null. An indexed path starts with the folder's id, not its name. */
-export function locate(browse: BrowseController, view: VaultView & { folders: (VaultView['folders'][number] & { location?: { locationId: string } | null })[] }, path: string | null): CollectionItem | null {
-  if (!path) return null;
-  for (const folder of view.folders) {
-    const key = folder.location?.locationId;
-    const held = key ? browse.state.collections[key] : null;
-    const found = held?.items.find(item => pathIn(folder.folderId, item) === path);
-    if (found) return found;
-  }
-  return null;
-}
+/** The item a hit is, among the folders of the open vault, or null (playlists.tsx, where saved places are found the same way). */
+export { locate };
+/** What Explore opens with when it is reached from a record panel: a playlist in Organise, or a gallery by its name. */
+export type FindStart = { playlist: string } | { gallery: Organisation };
 
 /** The matches the engine marked, by their offsets: never by matching the words again here. */
 function Offsets({ text, offsets }: { text: string; offsets: [number, number][] }) {
@@ -74,10 +68,12 @@ function ArchiveOrganisation({vault,browse,view,onOpen}: {vault:string; browse:B
   </section>;
 }
 
-export function FindScreen({ session, browse, shell, initial, initialMethod = 'meaning', itemsLine = null, onVaults, onNew, onSwitch, onFiles, onModels, onOpenHere, onOpenElsewhere, onMakeSearchable, onReviewCategories, status, initialGallery = null }: {
+export function FindScreen({ session, browse, shell, initial, initialMethod = 'meaning', start = null, itemsLine = null, onVaults, onNew, onSwitch, onFiles, onModels, onOpenHere, onOpenElsewhere, onMakeSearchable, onReviewCategories, status }: {
   session: VaultSession; browse: BrowseController; shell: FolderShell; initial: string;
   /** The method Explore opens with: Make searchable's Explore exact words opens it on Exact words. */
   initialMethod?: SearchMethod;
+  /** A playlist to show in Organise, or a gallery to reopen, when Explore is opened from an item's record panel. */
+  start?: FindStart | null;
   /** The window bar and toolbar are the vault's, as in Files and Process and triage: its name, its item count and the three places. */
   itemsLine?: string | null; onVaults: () => void; onNew: () => void; onSwitch: (id: string) => void; onFiles: () => void; onModels: () => void;
   /** Opens a result of the open vault: the folder screen shows it, a moment or page given. */
@@ -90,8 +86,6 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
   /** Review suggested categories, from Organise: triage of the task that suggests them. */
   onReviewCategories?: (taskId: string) => void;
   status?: ReactNode;
-  /** A saved gallery to reopen on arrival, by its id: Reopen saved gallery from Process and triage (ticket 17). */
-  initialGallery?: string | null;
 }) {
   const current = session.current!.view;
   const bridge = taskBridge();
@@ -110,9 +104,10 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
   const turn = useRef(0);
   /** Organise, a view of this place, or a saved gallery reopened here by its name. */
   const organised = useOrganisations(current.vaultId);
-  const [organising, setOrganising] = useState<{ start: Organisation | null } | null>(null);
-  const [gallery, setGallery] = useState<Organisation | null>(null);
-  useEffect(() => { setOrganising(null); setGallery(null); }, [current.vaultId]);
+  const [organising, setOrganising] = useState<{ start: Organisation | null; playlist?: string } | null>(() => start && 'playlist' in start ? { start: null, playlist: start.playlist } : null);
+  const [gallery, setGallery] = useState<Organisation | null>(() => start && 'gallery' in start ? start.gallery : null);
+  const shownVault = useRef(current.vaultId);
+  useEffect(() => { if (shownVault.current === current.vaultId) return; shownVault.current = current.vaultId; setOrganising(null); setGallery(null); }, [current.vaultId]);
   const at = (path: string) => locate(browse, current as never, path);
   /** A saved gallery opens with its kind as the media filter here too, so a search from it keeps that scope, and the
    *  coverage line says that media before anything is searched. */
@@ -121,13 +116,6 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
     const which = filterFor(entry.filter?.kinds);
     if (which && which !== filter) { media(which); if (!asked) setRan(held => ({ ...held, filter: which })); }
   };
-  const wantedGallery = useRef(initialGallery);
-  useEffect(() => {
-    if (!wantedGallery.current || !organised.saved) return;
-    const entry = organised.galleries.find(saved => saved.id === wantedGallery.current);
-    wantedGallery.current = null;
-    if (entry) reopen(entry);
-  }, [organised.saved]); // eslint-disable-line react-hooks/exhaustive-deps
   const savedViews = organised.available ? <SavedViews organised={organised} onOpen={reopen} onOrganise={() => setOrganising({ start: null })} /> : null;
   const nameOf = (id: string) => all.find(vault => vault.vaultId === id)?.name ?? 'Another vault';
   const several = scope.length > 1;
@@ -201,7 +189,7 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
     status={<>{status}{busy && <span role="status"> · Searching…</span>}</>}>
     <div className="mx-fbar"><PlaceSwitch place="explore" onFiles={onFiles} onModels={onModels} onExplore={() => {}} /><span className="mx-sp" /><label><input type="checkbox" checked={current.localOnly} disabled={!!session.opening} onChange={() => void session.setLocalOnly(!current.localOnly)} /> Local only</label></div>
     <div className="mx-stage">
-      {organising && <OrganiseView key={current.vaultId} vault={current.vaultId} locate={at} organised={organised} start={organising.start} onOpen={item => onOpenHere(item, null)}
+      {organising && <OrganiseView key={current.vaultId} vault={current.vaultId} locate={at} organised={organised} start={organising.start} playlist={organising.playlist} onOpen={(item, hit) => onOpenHere(item, hit ?? null)}
         onOpenInExplore={reopen} onReviewCategories={onReviewCategories} onBack={() => setOrganising(null)} />}
       {!organising && <div className="mx-explore">
         <section className="mx-ex-side" aria-label="Search this archive">
@@ -265,6 +253,8 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
                   <button type="button" className="vs-btn sm" data-anchor onClick={() => open(hit, item)}>{anchorLabel(hit.kind, hit.place)}</button>
                   {item && <button type="button" className="vs-btn sm" aria-pressed={browse.state.selectedIds.includes(item.id)} onClick={() => select(item)}>
                     {browse.state.selectedIds.includes(item.id) ? <><Check size={13} aria-hidden="true" />Added</> : <><Plus size={13} aria-hidden="true" />Add to selection</>}</button>}
+                  {/* The result's own start–end, page or slide goes into a playlist; the engine takes the fingerprint from its record. */}
+                  {item && hit.path && organised.available && <AddToPlaylist organised={organised} anchor={{ path: hit.path, ...(placeOfHit(hit.place) ? { place: placeOfHit(hit.place) } : {}) }} find={path => locate(browse, current as never, path)} look={{ className: 'vs-btn sm' }} />}
                 </div>
               </div>;
             })}

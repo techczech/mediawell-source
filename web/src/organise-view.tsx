@@ -5,11 +5,12 @@
 // which change only through triage ("Review suggested categories"). A gallery is a named category, kind and layout,
 // saved in the vault's record folder (`tasks.saveOrganisation`, `_multiwell/selections.md`) and reopened by name in
 // Explore. Every change names the revision it was shown; a stale one is refused by the engine in words, shown here
-// with a way to reload. Playlists keep the place for ticket 15.
+// with a way to reload. Playlists (ordered source moments, Move up and Move down, Play in order) are playlists.tsx.
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { CollectionItem } from './mediawell-browse-state';
 import { plural, vaultRefusal } from './vault-api';
-import { taskBridge, type ArchivePage, type ArchiveRow, type Kind, type Organisation, type OrganisationDraft, type TaskRow } from './tasks-api';
+import { taskBridge, type ArchivePage, type ArchiveRow, type FindHit, type Kind, type Organisation, type OrganisationDraft, type TaskRow } from './tasks-api';
+import { PlaylistSide, PlaylistTab } from './playlists';
 import type { OrganiseState } from './organise-state';
 export { useOrganisations, type OrganiseState } from './organise-state';
 import { FILTERS, filterOf, type Filter } from './search-coverage';
@@ -216,15 +217,20 @@ export function SavedViews({ organised, onOpen, onOrganise }: { organised: Organ
 
 // ---- the view ----
 
-export function OrganiseView({ vault, locate, organised, start, onOpen, onOpenInExplore, onReviewCategories, onBack }: {
+export function OrganiseView({ vault, locate, organised, start, playlist, onOpen, onOpenInExplore, onReviewCategories, onBack }: {
   vault: string; locate: Locate; organised: OrganiseState;
   /** A saved gallery to change, or null for a new one. */
-  start?: Organisation | null; onOpen: (item: CollectionItem) => void; onOpenInExplore: (entry: Organisation) => void;
+  start?: Organisation | null;
+  /** A saved playlist to show: Organise opens on the Playlist tab with it. */
+  playlist?: string;
+  /** Opens an original; a playlist moment gives its place, as a result does. */
+  onOpen: (item: CollectionItem, hit?: FindHit | null) => void; onOpenInExplore: (entry: Organisation) => void;
   /** Review suggested categories: triage of the task that suggests them. */
   onReviewCategories?: (taskId: string) => void; onBack: () => void;
 }) {
   const bridge = taskBridge();
-  const [tab, setTab] = useState<OrganiseTab>(start ? 'gallery' : 'categories');
+  const [tab, setTab] = useState<OrganiseTab>(playlist ? 'playlist' : start ? 'gallery' : 'categories');
+  const [chosen, setChosen] = useState<string | null>(playlist ?? null);
   const [draft, setDraft] = useState<Draft>(() => draftOf(start));
   const [status, setStatus] = useState<{ text: string; warn?: boolean; conflict?: boolean } | null>(null);
   const [savedNow, setSavedNow] = useState<Organisation | null>(null);
@@ -233,8 +239,6 @@ export function OrganiseView({ vault, locate, organised, start, onOpen, onOpenIn
   const [tasks, setTasks] = useState<TaskRow[]>([]);
   useEffect(() => { let alive = true; void bridge?.list(vault).then(rows => { if (alive) setTasks(rows); }).catch(() => {}); return () => { alive = false; }; }, [bridge, vault]);
   const tagsTask = useMemo(() => tasks.find(task => task.output.kind === 'tags') ?? null, [tasks]);
-  const entries = organised.saved?.entries ?? [];
-  const playlists = entries.filter(entry => entry.type === 'playlist');
   const named = draft.name.trim().length > 0;
 
   const edit = (next: Draft) => { setDraft(next); if (savedNow) setSavedNow(null); };
@@ -264,12 +268,7 @@ export function OrganiseView({ vault, locate, organised, start, onOpen, onOpenIn
         <div className="fo-seg" role="tablist" aria-label="Organise">{(['categories', 'playlist', 'gallery'] as const).map(id => <button key={id} type="button" role="tab" aria-selected={tab === id} aria-pressed={tab === id} onClick={() => setTab(id)}>
           {id === 'categories' ? 'Categories' : id === 'playlist' ? 'Playlist' : 'Gallery'}</button>)}</div>
         {tab === 'categories' && <CategoriesTab vault={vault} locate={locate} tagsTask={tagsTask} onReviewCategories={onReviewCategories} onSaved={text => setStatus({ text })} />}
-        {tab === 'playlist' && <div data-state="playlist">
-          <h4>Playlists</h4>
-          <p>A playlist keeps moments from recordings, and pages and slides from documents, in the order you choose. The sources stay where they are.</p>
-          <p className="mx-mut">Adding moments to a playlist is not available yet.</p>
-          {playlists.length > 0 && <ul>{playlists.map(entry => <li key={entry.id}>{entry.name} · {plural(entry.items?.length ?? 0, 'moment')}</li>)}</ul>}
-        </div>}
+        {tab === 'playlist' && <PlaylistTab vault={vault} organised={organised} find={locate} show={onOpen} chosen={chosen} onChoose={setChosen} onSaid={setStatus} />}
         {tab === 'gallery' && <GalleryTab vault={vault} locate={locate} onOpen={onOpen} draft={draft} setDraft={edit} />}
       </section>
       <section className="og-side" aria-label="Save this way into the archive">
@@ -285,12 +284,12 @@ export function OrganiseView({ vault, locate, organised, start, onOpen, onOpenIn
           <button type="button" className="vs-btn" disabled={!savedNow} onClick={() => savedNow && onOpenInExplore(savedNow)}>Open in Explore</button>
         </> : tab === 'categories'
           ? <p className="mx-mut">Your categories are saved in each item's record when you save them. They stay apart from categories accepted from a model.</p>
-          : <p className="mx-mut">Playlists are saved here once adding moments is available.</p>}
+          : <PlaylistSide organised={organised} chosen={chosen} onChoose={setChosen} onSaid={setStatus} />}
         <p className={status?.warn ? 'og-warn' : 'mx-sum'} data-org-status role="status">{status?.text ?? (tab === 'gallery' ? (draft.id ? 'Saved. Change it and save again.' : 'Not saved yet.') : '')}</p>
         {status?.conflict && <button type="button" className="vs-btn" onClick={() => { void organised.reload(); setStatus({ text: 'Reloaded. Save again to keep your change.' }); }}>Reload saved organisation</button>}
         {organised.error && <p className="og-warn" role="alert">{organised.error}</p>}
         <p className="mx-mut">Different researchers can organise the same records differently.</p>
-        <h4>Saved galleries</h4>
+        {tab !== 'playlist' && <><h4>Saved galleries</h4>
         {organised.saved && !organised.galleries.length && <p data-state="empty" className="mx-sum">No saved organisation yet. Name your first view.</p>}
         <ul className="og-list-saved">{organised.galleries.map(entry => <li key={entry.id} data-gallery={entry.id} aria-current={draft.id === entry.id || undefined}>
           <span><b>{entry.name}</b><small className="mx-mut">{galleryWords(entry)}</small></span>
@@ -299,7 +298,7 @@ export function OrganiseView({ vault, locate, organised, start, onOpen, onOpenIn
             : <span className="pt-actions"><button type="button" className="vs-btn sm" onClick={() => onOpenInExplore(entry)}>Open</button>
               <button type="button" className="vs-btn sm" onClick={() => { setTab('gallery'); setDraft(draftOf(entry)); setSavedNow(entry); setStatus(null); }}>Edit</button>
               <button type="button" className="vs-btn sm" onClick={() => setRemoving(entry.id)}>Remove</button></span>}
-        </li>)}</ul>
+        </li>)}</ul></>}
       </section>
     </div>
   </div>;

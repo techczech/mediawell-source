@@ -10,7 +10,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
-import { ALL_KINDS, MW_NAMES, kindsOfScope, noun, taskBridge, unitOf, type Coverage, type DesktopModelRow, type Kind, type OfferedModel, type TaskBridge, type TaskRow, type TaskSpec } from './tasks-api';
+import { ALL_KINDS, MW_NAMES, kindOfPath, kindsOfScope, noun, suffix, taskBridge, unitOf, type Coverage, type DesktopModelRow, type Kind, type OfferedModel, type TaskBridge, type TaskRow, type TaskSpec } from './tasks-api';
 import { TaskPreparation, preparationAvailable } from './task-preparation';
 import './process-task-view.css';
 
@@ -21,13 +21,6 @@ export const SAMPLE_SIZE = 5;
  * describable wherever /usr/bin/sips exists, which is every Mac. */
 const OWN_READS: Kind[] = ['text', 'document', 'pdf', 'image', 'video'];
 const OWN_PICTURES = ['.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.heic', '.heif'];
-/** rag_worker/vault_record.KIND_EXTENSIONS, to count a selection scope by the kinds of its paths. */
-const EXTENSIONS: Record<Kind, string[]> = {
-  text: ['.txt', '.md', '.markdown', '.vtt', '.srt'], pdf: ['.pdf'], document: ['.doc', '.docx', '.rtf', '.odt', '.html', '.htm'],
-  image: ['.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.heic', '.heif'], audio: ['.mp3', '.wav', '.m4a', '.flac', '.aac', '.ogg', '.aiff'], video: ['.mp4', '.mov', '.m4v', '.mkv', '.avi', '.webm'],
-};
-const suffix = (path: string) => { const name = path.split('/').pop() ?? ''; const dot = name.lastIndexOf('.'); return dot > 0 ? name.slice(dot).toLowerCase() : ''; };
-const kindOfPath = (path: string): Kind | null => (Object.keys(EXTENSIONS) as Kind[]).find(kind => EXTENSIONS[kind].includes(suffix(path))) ?? null;
 const OUTPUT_WORDS: Record<string, string> = { description: 'Description', tags: 'Suggested category tags', transcript: 'Transcript', match: 'Matches', embedding: 'Search vectors' };
 const listWords = (words: string[]) => words.length < 2 ? words.join('') : `${words.slice(0, -1).join(', ')} and ${words[words.length - 1]}`;
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);

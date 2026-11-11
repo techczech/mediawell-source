@@ -18,6 +18,7 @@
 //         find-this find-all find-some find-none find-words find-words-none
 //         searchable-meaning searchable-text searchable-blocked searchable-setup searchable-packages searchable-localoff searchable-remote   (contract `searchable`)
 //         explore-meaning explore-words explore-names explore-none                                                    (contract `explore`)
+//         failures-unknown failures-reported failures-retry failures-run                                              (contract `failures`, its three states; run: one run's list)
 //         organise-categories organise-gallery organise-empty explore-gallery                    (ticket 14: contracts `organise` and `explore:gallery`)
 import { createRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
@@ -31,7 +32,7 @@ import type { VaultSession } from './vault-session';
 import type { BrowseController } from './mediawell-browse-controller';
 import type { Command } from './session-types';
 import type { JobProgress, PlanView, SetupState } from '../../desktop/mediawell-runtime-setup.mjs';
-import { GENERIC_REASON, type ArchiveRow, type Organisation, type OrganisationDraft, type TaskBridge, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type FindRequest, type OfferedModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
+import { GENERIC_REASON, UNKNOWN_REASON, type FailedItem, type ReasonFilter, type ArchiveRow, type Organisation, type OrganisationDraft, type TaskBridge, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type FindRequest, type OfferedModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
 import './session-styles.css';
 import './archive-desktop.css';
 import './mediawell-views.css';
@@ -46,7 +47,7 @@ const calls: string[] = [];
 /** What `sample` was asked to try and what `edit` was asked to change, in order. */
 const sampled: unknown[][] = [], edits: { id: string; changes: Partial<TaskSpec> }[] = [];
 type SampleAnswer = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-type World = { sample?: SampleAnswer; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
+type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; sample?: SampleAnswer; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
 const kinds = (a: number, v: number, i: number, p: number, d: number): Coverage['kinds'] => ({
   audio: { items: a, recorded: 0, fields: {}, waiting: 0 }, video: { items: v, recorded: 0, fields: {}, waiting: 0 }, image: { items: i, recorded: 0, fields: {}, waiting: 0 },
@@ -96,7 +97,7 @@ function world(name: string): World {
   }
   if (name.startsWith('searchable-') || name.startsWith('explore-') || name.startsWith('organise-')) return searchWorld(w, name);
   // Process and triage, the four states of the drawing. Counts are the walkthrough's reference numbers, synthetic here.
-  if (name.startsWith('process-') || name.startsWith('task-') || name.startsWith('blocker-') || name.startsWith('compare-')) {
+  if (name.startsWith('process-') || name.startsWith('task-') || name.startsWith('blocker-') || name.startsWith('compare-') || name.startsWith('failures-')) {
     const embed = (items: number, embedded = 0) => ({ items, embedded, changed: 0, waiting: items - embedded, places: embedded, words: 0 });
     const mixed = name === 'process-mixed';
     w.cover = { kinds: mixed ? kinds(5, 0, 1480, 2181, 795) : kinds(0, 0, 65, 0, 5), unreadable_records: 0 };
@@ -120,7 +121,10 @@ function world(name: string): World {
         failed ? { seq, path: `${hex(10)}/${file}`, kind: 'image', candidate: 1, state: 'failed', reason: 'LM Studio could not load Qwen2.5-VL 7B.', result: null } : { seq, path: `${hex(10)}/${file}`, kind: 'image', candidate: 1, state: 'done', reason: null, result: { text: b } }]);
       w.sample = { ...run('finished', failed ? 3 : 6, 0, { failed: failed ? 3 : 0, total: 6, mode: 'sample', taskId: 'describe-pictures' }), runId: 'sample-one', candidates, items };
     }
-    if (name === 'process-attention') w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('finished', 0, 0, { failed: 65, total: 65 }) })];
+    if (name === 'process-attention' || name.startsWith('failures-')) w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('finished', 0, 0, { failed: 65, total: 65 }), outstandingFailed: 65 })];
+    // Failed items with reasons (contract `failures:reported`): synthetic names; 5 say why, 60 do not, written by two engine versions.
+    if (name === 'failures-reported' || name === 'failures-retry' || name === 'failures-run') w.failed = Array.from({ length: 65 }, (_, n) => ({ path: `${hex(10)}/${n < 5 ? `Canal-0${n + 1}` : `Street-${String(n + 1).padStart(2, '0')}`}.jpg`, kind: 'image' as const,
+      reason: n < 5 ? CHANGED_REASON : n % 2 ? GENERIC_REASON : UNKNOWN_REASON }));
     if (name === 'process-review') {
       w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('stopped', 12, 53) })];
       w.cover.kinds.image!.waiting = 12; w.cover.kinds.image!.waitingBy = { 'describe-pictures': 12 };
@@ -176,6 +180,13 @@ function world(name: string): World {
   return w;
 }
 let W = world('work-fresh');
+/** Outstanding-failure replies held back by `deferFailures`, oldest first: the test answers them in any order. */
+const HELD: { resolve: () => void; reject: (error: Error) => void }[] = [];
+/** The changed-source reason of task_runner.CHANGED: a hypothetical response in the walkthrough, synthetic here. */
+const CHANGED_REASON = 'This file has changed since its record was made. Nothing was written.';
+/** A run's failed items as the engine gives them: from the world, or 65 with the catch-all reason. */
+const failedOf = (id: string): FailedItem[] => W.failed ?? Array.from({ length: W.tasks.find(t => t.lastRun?.runId === id)?.lastRun?.failed ?? 0 }, (_, n) => ({ path: `${hex(10)}/Picture-${n + 1}.jpg`, kind: 'image' as const, reason: GENERIC_REASON }));
+const matches = (reason: string | null, filter: ReasonFilter) => (Array.isArray(filter) ? filter : [filter]).includes(reason);
 /** As the engine answers: the plan, and the run of the whole-vault embedding task that Make searchable uses (task_runner._search_run). */
 const searchAnswer = () => { const whole = W.tasks.find(t => t.output.kind === 'embedding' && t.scope.type === 'vault');
   return { ...structuredClone(W.plan), searchRun: whole?.lastRun ? { taskId: whole.id, runId: whole.lastRun.runId, state: whole.lastRun.state } : null }; };
@@ -321,8 +332,19 @@ window.archiveDesktop = {
     ...organiseFake,
     run: async (_vault: string, id: string) => { calls.push(`run:${id}`); return { cancelled: true as const }; },
     pause: async (_vault: string, id: string) => { calls.push(`pause:${id}`); return run('paused', 47, 81); }, stop: async (_vault: string, id: string) => { calls.push(`stop:${id}`); return run('stopped', 47, 81); },
-    failures: async (_vault: string, id: string, offset = 0) => { calls.push(`failures:${id}:${offset}`); const failed = W.tasks.find(t => t.lastRun?.runId === id)?.lastRun?.failed ?? 0;
-      return { failures: Array.from({ length: Math.max(0, Math.min(200, failed - offset)) }, (_, n) => ({ path: `${hex(10)}/Picture-${offset + n + 1}.jpg`, reason: GENERIC_REASON })) }; },
+    failures: async (_vault: string, id: string, offset = 0, reason?: ReasonFilter) => { calls.push(`failures:${id}:${offset}${reason === undefined ? '' : `:${JSON.stringify(reason)}`}`);
+      return { failures: failedOf(id).filter(item => reason === undefined || matches(item.reason, reason)).slice(offset, offset + 200) }; },
+    failureReasons: async (_vault: string, id: string) => { calls.push(`failureReasons:${id}`); const counted = new Map<string | null, number>();
+      for (const item of failedOf(id)) counted.set(item.reason, (counted.get(item.reason) ?? 0) + 1);
+      return [...counted].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count); },
+    // The task's outstanding failures: in this fixture, those of its last run.
+    outstandingFailures: async (_vault: string, id: string, offset = 0, reason?: ReasonFilter) => { calls.push(`outstanding:${id}:${offset}${reason === undefined ? '' : `:${JSON.stringify(reason)}`}`);
+      if (W.deferFailures) await new Promise<void>((resolve, reject) => { HELD.push({ resolve, reject }); });
+      return { failures: failedOf(W.tasks.find(t => t.id === id)?.lastRun?.runId ?? '').filter(item => reason === undefined || matches(item.reason, reason)).slice(offset, offset + 200) }; },
+    outstandingReasons: async (_vault: string, id: string) => { calls.push(`outstandingReasons:${id}`); const counted = new Map<string | null, number>();
+      for (const item of failedOf(W.tasks.find(t => t.id === id)?.lastRun?.runId ?? '')) counted.set(item.reason, (counted.get(item.reason) ?? 0) + 1);
+      return [...counted].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count); },
+    retryItems: async () => { throw new Error('The fixture retries through the onRetry of the view, not the bridge.'); },
     status: async () => run('running', 1, 1), makeSearchable: async () => { calls.push('makeSearchable'); return { state: 'queued' }; }, find: async (vaults: string[], request: FindRequest) => { if (EXPLORE) { calls.push(`find:${request.method ?? 'meaning'}:${(request.kinds ?? []).join('+')}:${vaults.length}`); return EXPLORE(vaults, request); } if (request.method !== 'words') return FOUND; calls.push('find:words'); return WORDS; },
   },
   modelShelf: {
@@ -388,6 +410,7 @@ function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: ()
   const session = sessionOf();
   return <ModelsScreen session={session} shell={shellOf()} work={work} view={view} onView={next => { calls.push(`view:${next.at}`); setView(next); }} itemsLine={`${W.emb.total.items.toLocaleString('en-GB')} items`}
     status={<VaultStatus session={session} work={work} onWork={setView} />} onVaults={() => {}} onNew={() => {}} onSwitch={() => {}} onOpenProcess={id => { calls.push(`openProcess:${id}`); }} onFiles={() => { calls.push('files'); }} onShelf={props.onShelf} onProcessing={props.onProcessing}
+    onRetry={ask => { calls.push(`retry:${ask.taskId}:${ask.runId}:${ask.paths.map(path => path.split('/').pop()).join('+')}`); }}
     onCommands={list => { offered = list; }} original={path => { const name = path.split('/').pop()!; return { name, previewUrl: PICTURE, open: () => { calls.push(`open:${name}`); } }; }} onExplore={() => { calls.push('explore'); }} onExploreWords={() => { calls.push('explore:words'); }} />;
 }
 /** Explore as the third place of the vault: the same window location, place switch and vault status as the others. */
@@ -401,7 +424,7 @@ let root: ReturnType<typeof createRoot> | null = null;
 function draw(scene: string) {
   W = world(scene);
   PREPARE.jobs = []; PREPARE.listeners.clear(); PREPARE.slow = scene === 'task-prepare-running'; PREPARE.lose = null; PREPARE.outcome = null; PREPARE.unrecorded = false; PREPARE.pending = false; PREPARE.active = { kind: 'bundled-base', groups: ['base'], identity: null };
-  here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('triage-') || scene.startsWith('task-') || scene.startsWith('blocker-') || scene.startsWith('compare-') || scene.startsWith('searchable-') || scene.startsWith('explore-') || scene.startsWith('organise-') ? 'My pics' : 'Housing histories');
+  here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('failures-') || scene.startsWith('triage-') || scene.startsWith('task-') || scene.startsWith('blocker-') || scene.startsWith('compare-') || scene.startsWith('searchable-') || scene.startsWith('explore-') || scene.startsWith('organise-') ? 'My pics' : 'Housing histories');
   offered = [];
   FOUND = found(scene);
   WORDS = words(scene);
@@ -415,6 +438,7 @@ function draw(scene: string) {
   root = createRoot(document.getElementById('root')!);
   const wrap = (child: React.ReactNode) => root!.render(<div className="mw-app mw-view-folder" style={{ height: '100vh' }}>{child}</div>);
   if (scene.startsWith('triage-')) wrap(<ModelsHarness start={{ at: 'triage', taskId: 'describe-pictures' }} onShelf={() => {}} onProcessing={() => {}} />);
+  else if (scene.startsWith('failures-')) wrap(<ModelsHarness start={{ at: 'failures', taskId: 'describe-pictures', ...(scene === 'failures-run' ? { runId: 'run1' } : {}) }} onShelf={() => {}} onProcessing={() => {}} />);
   else if (scene.startsWith('models-')) wrap(<ModelsSettingsPage />);
   else if (scene.startsWith('searchable-')) wrap(<ModelsHarness start={{ at: 'searchable' }} onShelf={() => {}} onProcessing={() => {}} />);
   else if (ORG) wrap(<ExploreHarness browse={exploreBrowse()} shell={shellOf()} initial="" onOpenHere={it => { calls.push(`openHere:${it.name}`); }} onOpenElsewhere={() => {}}
@@ -428,6 +452,12 @@ function draw(scene: string) {
 }
 
 // ---- checks ----
+const chips = () => [...document.querySelectorAll('[data-failures] .chip')].map(b => (b.textContent ?? '').replace(/\s+/g, ' ').trim());
+const chip = async (label: string) => { const b = [...document.querySelectorAll<HTMLButtonElement>('[data-failures] .chip')].find(entry => entry.textContent?.replace(/\s+/g, ' ').trim().startsWith(label)); if (!b) throw new Error(`no chip ${label}`); b.click(); await delay(80); };
+const failureRows = () => [...document.querySelectorAll('[data-failure-row]')].map(li => (li.textContent ?? '').replace(/\s+/g, ' '));
+const tickFailed = async (name: string) => { const li = [...document.querySelectorAll('[data-failure-row]')].find(entry => entry.querySelector('b')?.textContent === name); li?.querySelector<HTMLInputElement>('input')!.click(); await delay(40); };
+const retryLine = () => (document.querySelector('[data-retry-count]')?.textContent ?? '').trim();
+const reviewButton = () => document.querySelector<HTMLButtonElement>('[data-retry-confirm]')!;
 const text = () => (document.body.textContent ?? '').replace(/\s+/g, ' ');
 const buttons = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('button')].filter(b => (b.textContent ?? '').trim() === label || b.getAttribute('aria-label') === label);
 const click = async (label: string, nth = 0) => { const b = buttons(label)[nth]; if (!b) throw new Error(`no button ${label}`); b.click(); await delay(60); };
@@ -513,10 +543,59 @@ async function checks() {
   check(document.querySelectorAll('.aw-bar').length === 1 && document.querySelectorAll('.mx-fbar').length === 1 && !document.querySelector('.mx-ban,.mw-banner'), 'attention: two top bars, no banner');
   await act('starter:describe', 'See 65 failures');
   check(await until(() => text().includes('Failed items · Describe pictures') && document.querySelectorAll('.pt-failures li').length === 65), '"See 65 failures" switches to the list of failed items');
-  check(text().includes('65 items could not be done in the last run. Cause not reported.') && text().includes(GENERIC_REASON), 'failures: says how many and the reason the engine gave');
-  check(calls.includes('view:failures') && calls.includes('failures:run1:0') && !calls.some(c => c.startsWith('run:') || c.startsWith('create:')), 'failures: opening the list reads it and changes nothing');
+  check(await until(() => text().includes('65 pictures failed and are not done yet')) && chips().join('|') === 'All failures 65|Cause not reported 65', `failures unknown: says how many, and that the cause was not reported (${chips().join('|')})`);
+  check(failureRows().every(row => row.includes('Cause not reported.')) && !text().includes(GENERIC_REASON), 'failures unknown: no row invents a cause');
+  check(calls.includes('view:failures') && calls.includes('outstanding:describe-pictures:0') && calls.includes('outstandingReasons:describe-pictures') && !calls.some(c => c.startsWith('run:') || c.startsWith('create:') || c.startsWith('retry:')), 'failures: See 65 failures reads the task\'s outstanding failures and changes nothing');
   await click('Back to worklist');
   check(!!row('starter:describe') && !document.querySelector('.pt-failures'), 'Back to worklist returns to the worklist');
+  // Failed items — targeted recovery (contract `failures`: reported, retry).
+  await scene('failures-reported', 'failed and are not done yet');
+  check(await until(() => chips().length === 3 && failureRows().length === 65), 'reported: the reasons and the rows are read');
+  check(chips().join('|') === `All failures 65|Cause not reported 60|${CHANGED_REASON.replace(/\.$/, '')} 5`, `reported: one chip per reason the engine gave, with counts; both catch-alls are one chip (${chips().join('|')})`);
+  check(retryLine() === '0 displayed items selected for retry' && reviewButton().disabled, 'retry: nothing is checked at first, and zero disables the review');
+  await chip(CHANGED_REASON.replace(/\.$/, ''));
+  check(await until(() => failureRows().length === 5) && failureRows().every(row => row.includes(CHANGED_REASON)) && calls.includes(`outstanding:describe-pictures:0:${JSON.stringify(CHANGED_REASON)}`), 'reported: the reason filter changes the visible rows, asked of the engine');
+  await tickFailed('Canal-02.jpg'); await tickFailed('Canal-04.jpg');
+  check(retryLine() === '2 displayed items selected for retry' && !reviewButton().disabled, `retry: the count follows the checks (${retryLine()})`);
+  await tickFailed('Canal-02.jpg');
+  check(retryLine() === '1 displayed item selected for retry', 'retry: unchecking lowers the count');
+  await click('Open original', 3);
+  check(calls.includes('open:Canal-04.jpg'), 'reported: Open original opens that row\'s original');
+  reviewButton().click(); await delay(60);
+  check(calls.includes('retry:describe-pictures:null:Canal-04.jpg') && !calls.some(c => c.startsWith('run:')), 'retry: Review selected retry hands on only the checked, shown item, and runs nothing itself');
+  await chip('Cause not reported');
+  check(await until(() => failureRows().length === 60) && failureRows().every(row => row.includes('Cause not reported.')) && (calls.includes(`outstanding:describe-pictures:0:${JSON.stringify([UNKNOWN_REASON, GENERIC_REASON])}`) || calls.includes(`outstanding:describe-pictures:0:${JSON.stringify([GENERIC_REASON, UNKNOWN_REASON])}`)), 'reported: Cause not reported asks for both catch-alls and shows no invented cause');
+  check(retryLine() === '0 displayed items selected for retry' && reviewButton().disabled, 'retry: a change of reason clears the checks, so nothing hidden is retried');
+  await click('Check all 60 shown');
+  check(retryLine() === '60 displayed items selected for retry', 'retry: check all counts what is shown');
+  calls.length = 0; reviewButton().click(); await delay(60);
+  check(calls.length === 1 && calls[0].split(':')[3].split('+').length === 60 && !calls[0].includes('Canal-'), 'retry: the shown 60 go on for review, none of the other reason');
+  // One run's own list, as the running and recovery views open it: read from that run, retried as that run's.
+  await scene('failures-run', 'could not be done in this run');
+  check(await until(() => failureRows().length === 65) && calls.includes('failures:run1:0') && calls.includes('failureReasons:run1') && !calls.some(c => c.startsWith('outstanding')), 'run: a view named by its run reads that run\'s failures');
+  await tickFailed('Canal-01.jpg'); reviewButton().click(); await delay(60);
+  check(calls.includes('retry:describe-pictures:run1:Canal-01.jpg'), 'run: its retry names the run');
+  // Review finding (Sol, P2): a superseded reason's reply, answered last, never replaces the rows or errors of the current one.
+  await scene('failures-reported', 'failed and are not done yet');
+  await until(() => chips().length === 3 && failureRows().length === 65);
+  W.deferFailures = true; HELD.length = 0;
+  await chip(CHANGED_REASON.replace(/\.$/, ''));
+  await chip('Cause not reported');
+  const [older, newer] = HELD;
+  check(!!older && !!newer && HELD.length === 2, `superseded: both requests are held (${HELD.length})`);
+  newer?.resolve(); await delay(80);
+  check(await until(() => failureRows().length === 60) && failureRows().every(row => row.includes('Cause not reported.')), 'superseded: the current reason\'s rows are shown');
+  older?.resolve(); await delay(80);
+  check(failureRows().length === 60 && failureRows().every(row => row.includes('Cause not reported.')), `superseded: the older reply, answered last, is dropped (${failureRows().length} rows)`);
+  HELD.length = 0;
+  await chip('All failures');
+  await chip(CHANGED_REASON.replace(/\.$/, ''));
+  const [failed, current] = HELD;
+  current?.resolve(); await delay(80);
+  check(await until(() => failureRows().length === 5), 'superseded: the changed-source rows are shown');
+  failed?.reject(new Error('engine did not answer')); await delay(80);
+  check(!document.querySelector('[data-failures] [role=alert]') && failureRows().length === 5, 'superseded: an older request\'s error is dropped');
+  W.deferFailures = false;
   await scene('process-mixed', 'Work on this archive');
   noPanelWords('mixed');
   check(rowText('starter:describe').includes('1,480 pictures') && rowText('starter:scans').includes('2,181 PDFs') && rowText('searchable').includes('4,461 items') && rowText('starter:transcribe').includes('5 recordings'), 'mixed: the 4,461-item archive keeps readable, formatted counts');
@@ -1098,7 +1177,7 @@ async function organiseChecks(scene: (name: string, ready: string) => Promise<vo
   await click('Review suggested categories');
   check(calls.includes('triage:suggest-categories'), 'organise categories: Review suggested categories opens triage for the tags task');
   await click('Playlist');
-  check(text().includes('Adding moments to a playlist is not available yet.'), 'organise playlist: the place for playlists says what is not built');
+  check(text().includes('No playlist yet.') && !text().includes('not available yet'), 'organise playlist: an empty vault says there is no playlist yet and how to add one');
 
   // Gallery (contract `organise:gallery`): a name keeps category, kind and layout; an empty name cannot be saved.
   await click('Gallery');
@@ -1173,6 +1252,9 @@ else {
     if (scene === 'organise-empty') buttons('Gallery')[0]?.click(); });
   if (scene === 'explore-gallery') void until(() => !!document.querySelector('[data-part=saved-views] button[data-gallery]')).then(() => document.querySelector<HTMLButtonElement>('[data-part=saved-views] button[data-gallery]')!.click());
   if (scene === 'task-saved') void until(() => buttons('Save for later').some(b => !b.disabled)).then(() => buttons('Save for later')[0].click());
+  // Failed items: retry shows the changed-source reason chosen and two of its rows checked.
+  if (scene === 'failures-retry') void until(() => document.querySelectorAll('[data-failures] .chip').length === 3).then(() => chip(CHANGED_REASON.replace(/\.$/, '')))
+    .then(() => until(() => document.querySelectorAll('[data-failure-row]').length === 5)).then(() => tickFailed('Canal-01.jpg')).then(() => tickFailed('Canal-03.jpg'));
   if (scene.startsWith('task-prepare-')) void (async () => {
     await until(() => buttons('Review what this task needs').length > 0); await click('Review what this task needs');
     await until(() => !!document.querySelector('.pt-prepare-ack'));
