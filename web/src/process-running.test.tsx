@@ -6,7 +6,7 @@
 //   file://<dir>/src/process-running.test.html#check in chrome-headless-shell with --allow-file-access-from-files and
 //   --window-size=1440,900 (the work line is checked to fit Show job at that width).
 // Scenes: running-active running-queued running-done running-blocking running-search
-//         recovery-paused recovery-interrupted recovery-changed recovery-away recovery-blocking recovery-unchecked blocker-pause
+//         recovery-paused recovery-interrupted recovery-changed recovery-away recovery-blocking recovery-unchecked blocker-pause recovery-changed-unnamed
 //         recovery-incompatible recovery-summary-fails recovery-stale running-interrupt-later   (review fixes, 6239381)
 // The interval checks need --virtual-time-budget=120000.
 // Names, counts and files are the walkthrough's synthetic My pics example.
@@ -16,6 +16,8 @@ import { ModelsScreen } from './models-screen';
 import { useModelWork } from './models-session';
 import { VaultStatus, type ProcessView } from './process-worklist';
 import type { VaultSession } from './vault-session';
+import { scopeEntries } from './files-scope-review';
+import type { ChangedFilesAsk } from './process-running';
 import type { Blocker, Coverage, EmbedCover, RunItem, RunSummary, SearchPlan, TaskRow } from './tasks-api';
 import './session-styles.css';
 import './archive-desktop.css';
@@ -44,7 +46,7 @@ function world(name: string): World {
     time: { measured: false, items: 70 }, runs: 'this-mac', leaves: false, rebuild: { needed: false, vectors: 0, cost: '' } };
   const items: RunItem[] = FILES.map((file, n) => ({ path: `${hex(10)}/${file}`, state: n < 2 ? 'done' : 'pending', reason: null }));
   const w: World = { tasks: [task('Describe pictures', 'describe-pictures', { lastRun: run('running', 12, 53) })], cover, emb, plan, items, summary: null, away: false };
-  const summary = (over: Partial<RunSummary>): RunSummary => ({ kept: 12, pending: 53, failed: 0, pausedBy: null, disconnected: 0, changedProposals: 0, compatible: true, ...over });
+  const summary = (over: Partial<RunSummary>): RunSummary => ({ kept: 12, pending: 53, failed: 0, pausedBy: null, disconnected: 0, changedProposals: 0, changedPaths: [], compatible: true, ...over });
   if (name === 'running-active') w.summary = summary({});
   if (name === 'running-interrupt-later') { w.summary = summary({}); w.later = { summary: summary({ pausedBy: 'interrupted' }), reply: 'slow' }; }
   if (name === 'running-queued' || name === 'running-blocking' || name === 'blocker-pause') {
@@ -69,8 +71,9 @@ function world(name: string): World {
   if (name.startsWith('recovery-')) {
     w.tasks[0].lastRun = run(name === 'recovery-interrupted' ? 'running' : 'paused', 12, 53, name === 'recovery-interrupted' ? {} : {});
     w.summary = summary({ pausedBy: name === 'recovery-interrupted' ? 'interrupted' : 'person' });
-    if (name === 'recovery-changed') w.summary!.changedProposals = 2;
-    if (name === 'recovery-unchecked') w.summary!.changedProposals = null;
+    if (name === 'recovery-changed') { w.summary!.changedProposals = 2; w.summary!.changedPaths = [`${hex(10)}/Canal-01.jpg`, `${hex(10)}/Street-02.jpg`]; }
+    if (name === 'recovery-changed-unnamed') { w.summary!.changedProposals = 2; w.summary!.changedPaths = null; }
+    if (name === 'recovery-unchecked') { w.summary!.changedProposals = null; w.summary!.changedPaths = null; }
     if (name === 'recovery-incompatible') w.summary!.compatible = false;
     if (name === 'recovery-summary-fails') w.summary = null;
     if (name === 'recovery-stale') { w.tasks[0].lastRun = run('running', 12, 53); w.summary!.pausedBy = 'interrupted'; w.later = { run: run('finished', 65, 0, { finishedAt: '2026-11-11T11:00:00Z' }), reply: 'hang' }; }
@@ -135,9 +138,12 @@ const START: Record<string, ProcessView> = {
 function Harness({ start }: { start: ProcessView }) {
   const work = useModelWork(hex(1));
   const [view, setView] = useState<ProcessView>(start);
+  // Choose files, as the app opens it (mediawell-app.tsx chooseFiles): the rows come from ticket 04's own scopeEntries.
+  const [asked, setAsked] = useState<ChangedFilesAsk | null>(null);
   const session = sessionOf();
   const go = (next: ProcessView) => { calls.push(`view:${next.at}`); setView(next); };
-  return <ModelsScreen session={session} shell={shellOf()} work={work} view={view} onView={go} itemsLine="70 items"
+  if (asked) return <section aria-label="Choose files" data-choose-files>{scopeEntries(asked, here(W.away), () => null).map(entry => <p key={entry.key} data-scope-path={entry.path}>{entry.name}</p>)}</section>;
+  return <ModelsScreen session={session} onChooseFiles={ask => { calls.push(`choose:${JSON.stringify(ask)}`); setAsked(ask); }} shell={shellOf()} work={work} view={view} onView={go} itemsLine="70 items"
     status={<VaultStatus session={session} work={work} onWork={go} onOpenVault={id => { calls.push(`openProcess:${id.slice(-1)}`); }} />} onVaults={() => {}} onNew={() => {}} onSwitch={() => {}}
     onOpenProcess={id => { calls.push(`openProcess:${id.slice(-1)}`); }} onFiles={() => { calls.push('files'); }} onShelf={() => {}} onProcessing={() => {}} onExplore={() => { calls.push('explore'); }} />;
 }
@@ -221,7 +227,13 @@ async function checks() {
   await scene('recovery-changed', () => recoveryState() === 'changed', 'changed state');
   check(text().includes('2 originals changed. Their previous proposals cannot be accepted.') && enabled('Review changed files') && !buttons('Resume unchanged work').length, 'changed: stale work cannot resume; review the changed files');
   await click('Review changed files');
-  check(calls.includes('view:task'), 'changed: Review changed files opens the task, where its scope is set');
+  const chosen = JSON.parse(calls.find(c => c.startsWith('choose:'))?.slice(7) ?? 'null');
+  check(JSON.stringify(chosen) === JSON.stringify({ purpose: 'task', items: [], paths: [`${hex(10)}/Canal-01.jpg`, `${hex(10)}/Street-02.jpg`], from: 'process', route: { at: 'task', taskId: 'describe-pictures' } }), `changed: Choose files is asked for exactly the changed paths, back to the task (${JSON.stringify(chosen)})`);
+  check(JSON.stringify([...document.querySelectorAll('[data-choose-files] [data-scope-path]')].map(row => row.getAttribute('data-scope-path'))) === JSON.stringify([`${hex(10)}/Canal-01.jpg`, `${hex(10)}/Street-02.jpg`]), 'changed: Choose files lists exactly those originals');
+  await scene('recovery-changed-unnamed', () => recoveryState() === 'changed', 'changed, paths not named');
+  check(enabled('Review the task') && !buttons('Review changed files').length, 'changed without named paths: Review the task');
+  await click('Review the task');
+  check(calls.includes('view:task') && !calls.some(c => c.startsWith('choose:')), 'changed without named paths: opens the task view, not Choose files');
   await scene('recovery-away', () => recoveryState() === 'away', 'away state');
   check(text().includes('Pictures is not connected. 53 waiting items are in it. Records remain readable.') && enabled('Reconnect and recheck') && !buttons('Resume unchanged work').length, 'away: names the folder; reconnect before resume');
   await click('Reconnect and recheck');

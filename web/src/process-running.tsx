@@ -10,6 +10,7 @@ import type { ProcessCalls, ProcessView } from './process-worklist';
 import { jobName, showJob } from './process-work-line';
 import { ACTIVE, count, noun, taskBridge, type RunItem, type RunSummary, type RunView, type TaskLine } from './tasks-api';
 import type { VaultFolder } from './vault-api';
+import type { ScopeAsk } from './files-scope-review';
 import './process-running.css';
 
 const PAGE = 200;
@@ -102,11 +103,12 @@ function useRunReads(vault: string, runId: string | undefined, moved: string, it
   return { summary: current?.value ?? null, summaryError: current?.error ?? '', page, itemsError, offset, setOffset, reread: () => setAgain(n => n + 1) };
 }
 
-/** Where "Review changed files" goes: the seam for ticket 04. Today it opens the task view, where the scope is set;
- * when ScopeReview lands, point this at it with the run's changed paths. */
-export function changedFilesView(taskId: string, runId: string | undefined): ProcessView {
-  void runId;
-  return { at: 'task', taskId };
+/** What "Review changed files" asks of Choose files (ticket 04): exactly the originals the summary found changed,
+ * reviewed for this task, and back to its task view with that selection. Null when no paths were named (the check did
+ * not run, or ran out of budget): then the task view is reviewed instead. */
+export type ChangedFilesAsk = ScopeAsk & { route: ProcessView };
+export function changedFilesAsk(taskId: string, changedPaths: string[] | null | undefined): ChangedFilesAsk | null {
+  return changedPaths?.length ? { purpose: 'task', items: [], paths: [...changedPaths], from: 'process', route: { at: 'task', taskId } } : null;
 }
 
 /** What a row of the run says. Done is a result made, never an accepted one. */
@@ -223,11 +225,13 @@ const PAUSED_WORDS: Record<NonNullable<RunSummary['pausedBy']>, string> = {
   'send-cancelled': 'You said no to sending items off this Mac, so nothing was sent and the run stopped.',
 };
 
-export function RecoveryView({ vault, vaultName, work, view, go, back, calls, folders, onRecheck }: Props & {
+export function RecoveryView({ vault, vaultName, work, view, go, back, calls, folders, onRecheck, onChooseFiles }: Props & {
   /** The vault's folders, as the session last opened them: an away folder is named, never guessed. */
   folders: VaultFolder[];
   /** Open the vault again, which re-checks its folders. */
   onRecheck: () => Promise<unknown>;
+  /** Choose files (ticket 04), over the originals that changed under this run's proposals. */
+  onChooseFiles?: (ask: ChangedFilesAsk) => void;
 }) {
   const { line, run } = lineOf(work, view);
   const runId = view.job ? undefined : run?.runId;
@@ -285,10 +289,13 @@ export function RecoveryView({ vault, vaultName, work, view, go, back, calls, fo
           <p>Resuming would not carry on this run: the saved task now asks for something else, so Run would start a new one.</p>
           <button type="button" className="vs-btn pri" onClick={() => go({ at: 'task', taskId: line.task.id })}>Review the task</button>
         </div>}
-        {state === 'changed' && line && <div>
-          <p>Review the changed files before resuming. Opens this task, where its scope is set.</p>
-          <button type="button" className="vs-btn pri" onClick={() => go(changedFilesView(line.task.id, run?.runId))}>Review changed files</button>
-        </div>}
+        {state === 'changed' && line && (() => {
+          const ask = onChooseFiles ? changedFilesAsk(line.task.id, s?.changedPaths) : null;
+          return <div>
+            <p>{ask ? `Review the ${noun(ask.paths!.length, 'changed file')} before resuming: Choose files lists exactly those, for ${line.task.name}.` : 'Review the task before resuming. Opens this task, where its scope is set.'}</p>
+            <button type="button" className="vs-btn pri" onClick={() => ask ? onChooseFiles!(ask) : go({ at: 'task', taskId: line.task.id })}>{ask ? 'Review changed files' : 'Review the task'}</button>
+          </div>;
+        })()}
         {state === 'away' && <div>
           <p>Reconnect the folder, then recheck before resuming.</p>
           <button type="button" className="vs-btn pri" disabled={checking} onClick={recheck}>{checking ? 'Rechecking…' : 'Reconnect and recheck'}</button>

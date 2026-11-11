@@ -269,6 +269,8 @@ export type RunItem = { path: string; state: 'pending' | 'done' | 'skipped' | 'f
  * `disconnected` counts waiting items in a folder that is not connected now; `changedProposals` is null when the run
  * made more results than the engine checks (shown as "not checked"). */
 export type RunSummary = { kept: number; pending: number; failed: number; pausedBy: 'person' | 'interrupted' | 'access' | 'send-cancelled' | null; disconnected: number; changedProposals: number | null;
+  /** The vault paths of the originals found changed (at most 200), or null when the check did not run or ran out of budget. */
+  changedPaths: string[] | null;
   /** Whether the run still matches its saved task (the engine's own Run test). A run that does not is never resumed. */
   compatible: boolean };
 export const ALL_KINDS: Kind[] = ['text', 'document', 'image', 'pdf', 'audio', 'video'];

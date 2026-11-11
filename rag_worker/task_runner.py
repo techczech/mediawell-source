@@ -1032,14 +1032,15 @@ class TaskRuns:
         return {None: 'person', INTERRUPTED: 'interrupted', REVOKED: 'access', SEND_CANCELLED: 'send-cancelled'}.get(run['reason'])
 
     def _changed_proposals(self, run, clock=time.monotonic):
-        """Originals whose proposals from this run's task no longer match them, so cannot be accepted. Only a run with
+        """The vault paths of originals whose proposals from this run's task no longer match them, so cannot be accepted. Only a run with
         at most CHANGES_CHECKED results is checked, each original read at most FINGERPRINT_LIMIT bytes on its own
         descriptor, and the whole check within SUMMARY_BYTES and SUMMARY_SECONDS: past any of these it is None (not
-        checked). A disconnected folder is not read, and an original that cannot be read now counts as changed."""
+        checked). A disconnected folder is not read, and an original that cannot be read now counts as changed. The paths
+        are only of originals actually checked, in path order, so a partial check names none."""
         paths = ledger.done_paths(run['id'], CHANGES_CHECKED + 1)
         if len(paths) > CHANGES_CHECKED:
             return None
-        changed, spent, end = 0, 0, clock() + SUMMARY_SECONDS
+        changed, spent, end = [], 0, clock() + SUMMARY_SECONDS
         for path in paths:
             self._watch()
             if path.split('/')[0] not in self.store.folders:
@@ -1061,7 +1062,7 @@ class TaskRuns:
             except (RecordError, OSError):
                 now = None
             if now != record.meta['fingerprint'] or any(p.get('input_digest') != now for p in waiting):
-                changed += 1
+                changed.append(path)
         return changed
 
     def runSummary(self, runId):
@@ -1078,8 +1079,9 @@ class TaskRuns:
         tally = ledger.counts(run['id'])
         folders = set(self.store.folders)
         disconnected = sum(n for folder, n in ledger.pending_folders(run['id']).items() if folder not in folders)
+        changed = self._changed_proposals(run)
         return {'kept': tally['done'], 'pending': tally['pending'], 'failed': tally['failed'], 'pausedBy': self._paused_by(run),
-                'disconnected': disconnected, 'changedProposals': self._changed_proposals(run),
+                'disconnected': disconnected, 'changedProposals': None if changed is None else len(changed), 'changedPaths': changed,
                 'compatible': plan_matches(run, self._task_of(run))}
 
     def sampleResults(self, runId):

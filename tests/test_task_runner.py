@@ -1618,7 +1618,7 @@ class RunSummaryTests(Base):
         task, run_id = self.started()
         calls = iter([False, False, True])
         self.work(cancelled=lambda: next(calls, True))
-        self.assertEqual(self.summary(run_id), {'kept': 2, 'pending': 2, 'failed': 0, 'pausedBy': 'person', 'disconnected': 0, 'changedProposals': 0, 'compatible': True})
+        self.assertEqual(self.summary(run_id), {'kept': 2, 'pending': 2, 'failed': 0, 'pausedBy': 'person', 'disconnected': 0, 'changedProposals': 0, 'changedPaths': [], 'compatible': True})
 
         other, crashed = self.started(2, self.two, name='Crashes')
         def crash(row, *args, **kwargs):
@@ -1661,6 +1661,19 @@ class RunSummaryTests(Base):
         self.assertEqual(self.summary(run_id)['changedProposals'], 1)
         with mock.patch.object(runner, 'CHANGES_CHECKED', 2):
             self.assertIsNone(self.summary(run_id)['changedProposals'], 'beyond the bound it is not checked')
+
+    def test_the_changed_originals_are_named_only_when_the_check_ran(self):
+        task, run_id = self.started(3)
+        self.work()
+        self.assertEqual(self.summary(run_id)['changedPaths'], [])
+        write(self.one, '0.txt', 'changed synthetic text')
+        write(self.one, '2.txt', 'changed again')
+        seen = self.summary(run_id)
+        self.assertEqual((seen['changedProposals'], seen['changedPaths']), (2, [f'{ONE}/0.txt', f'{ONE}/2.txt']))
+        for limit in (('CHANGES_CHECKED', 2), ('SUMMARY_BYTES', 10)):
+            with mock.patch.object(runner, *limit):
+                seen = self.summary(run_id)
+                self.assertEqual((seen['changedProposals'], seen['changedPaths']), (None, None), f'{limit[0]}: not checked names nothing')
 
     def test_a_run_that_no_longer_matches_its_task_says_so(self):
         """Review P1: Resume must not quietly become a fresh run under a changed task."""
