@@ -54,7 +54,7 @@ export type TaskBridge = {
   list(vault: string): Promise<TaskRow[]>;
   edit(vault: string, task: string, changes: Partial<TaskSpec>): Promise<TaskRow>;
   sample(vault: string, task: string, candidates?: {model: TaskSpec['model']; instruction: string}[]): Promise<RunAnswer>;
-  sampleResults(vault: string, run: string): Promise<RunView & {candidates: {model: TaskSpec['model']; instruction: string}[]; items: {path: string; candidate: number; state: string; reason: string | null; result: {text?: string} | null}[]}>;
+  sampleResults(vault: string, run: string): Promise<RunView & {candidates: {model: TaskSpec['model']; instruction: string}[]; items: {path: string; candidate: number; kind?: string; state: string; reason: string | null; result: {text?: string} | null}[]}>;
   archiveItems?(vault: string, offset?: number, tag?: string): Promise<{items: {path: string; kind: string; tags: string[]; tagsLimited?: boolean; description: string}[]; categories: string[]; categoriesLimited?: boolean; nextOffset: number | null; unreadable: number}>;
   reviewItems?(vault: string, task: string, offset?: ReviewOffset): Promise<ReviewPage>;
   decideProposal?(vault: string, task: string, path: string, proposal: string, action: 'accept' | 'edit' | 'reject', revision: string, text?: string): Promise<{saved: boolean}>;
@@ -74,22 +74,31 @@ export type TaskBridge = {
   pauseBlocking?(vault: string): Promise<{ paused: true; vaultName: string; state: string | null }>;
   models(vault: string, kind?: string): Promise<Offers>;
   find(vaults: string[], request: FindRequest): Promise<FindAnswer>;
+  itemRecord?(vault: string, path: string): Promise<ItemRecord>;
+  recordStates?(vault: string, paths: string[]): Promise<Record<string, RecordState>>;
 };
 export type ShelfBridge = {
   list(): Promise<Shelf>;
   addKey(service: string, key: string): Promise<{ ok: true } | { ok: false; error: string }>;
   removeKey(service: string): Promise<{ ok: boolean; error?: string }>;
 };
-export type FindRequest = { query?: string; picture?: string; kinds?: Kind[]; limit?: number };
+/** meaning: by meaning, with the search model. words: exact words in records and transcripts, with no model. */
+export type FindMethod = 'meaning' | 'words';
+export type FindRequest = { query?: string; picture?: string; kinds?: Kind[]; limit?: number; method?: FindMethod };
 export type FindHit = {
   id: string; vault_id: string; path: string | null; name: string; kind: Kind; text: string | null;
-  place: { start?: number; end?: number; page?: number; slide?: number; [key: string]: unknown }; score: number; similarity: number;
+  place: { start?: number; end?: number; page?: number; slide?: number; [key: string]: unknown }; score: number; similarity?: number;
+  /** Exact words only: where the words were (`record:<field>`, `note`, `tag`, `place`, `passage`) and their [start, end] in `text`. */
+  match?: { source: string; offsets: [number, number][] };
 };
+/** What exact words looked in, in one vault: records with words, how many records hold each source, and passages. */
+export type WordCover = { records: number; fields: Record<string, number>; places: number; passages: number };
 export type FindVault = {
   vault_id: string; searched: boolean; rebuild?: boolean; message?: string; dropped?: number;
   kinds?: Partial<Record<Kind, { items: number; places: number }>>;
+  words?: WordCover; unavailable?: boolean; stale?: boolean;
 };
-export type FindAnswer = { hits: FindHit[]; vaults: FindVault[] };
+export type FindAnswer = { hits: FindHit[]; vaults: FindVault[]; method?: FindMethod; terms?: string[] };
 
 export const taskBridge = () => (typeof window === 'undefined' ? undefined : window.archiveDesktop?.tasks);
 export const shelfBridge = () => (typeof window === 'undefined' ? undefined : window.archiveDesktop?.modelShelf);
@@ -315,7 +324,7 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
     // A starter shows when there is something for it to work on; Transcribe speech always shows, to say where recordings come from.
     if (total === 0) continue;
     const sample: ProcessAction = { do: 'sample', label: 'Try a sample', starter: starter.id };
-    outcomes.push({ id: `starter:${starter.id}`, name: starter.name, model: onMac(starter.modelId, starter.model), scope: noun(total, one, many), status: 'Not run yet', counts: null, open: { ...sample, label: `Open ${starter.name}` }, actions: [sample] });
+    outcomes.push({ id: `starter:${starter.id}`, name: starter.name, model: onMac(starter.modelId, starter.model), scope: noun(total, one, many), status: 'Not run yet', counts: null, open: { do: 'task', label: `Open ${starter.name}`, starter: starter.id }, actions: [sample] });
   }
   const searchRow: Outcome = !plan
     ? { id: 'searchable', name: 'Make searchable by meaning', model: '', scope: 'Coverage not read yet', status: 'Reading the search plan', counts: null, open: null, actions: [{ do: 'searchable', label: 'Check and run' }] }
@@ -381,3 +390,16 @@ export type ReviewItem = {path: string; fingerprint: string; revision: string; p
 export type ReviewCursor = {record: number; proposal: number; path: string; revision: string};
 export type ReviewOffset = number | ReviewCursor;
 export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; unreadable: number; blocked?: {path: string; proposalId: string; revision: string; reason: string}[]};
+
+/** What Files reads of one item's record (`itemRecord`): accepted model entries with their provenance, how many
+ *  model results wait for review, the person's tags and notes apart from the models' tags. Text is cut at 2,000
+ *  characters; `shortened` says when anything was. Read only: nothing here can change the record. */
+export type AcceptedEntry = { field: string; text: string; model: string; provider: string | null; instructionVersion: string; generatedAt: string };
+export type ItemRecord = {
+  path: string; kind: Kind; original: 'available' | 'missing' | 'changed' | 'away'; accepted: AcceptedEntry[]; pending: number;
+  tags: { person: string[]; machine: string[] }; notes: string; revision: string | null; shortened?: boolean;
+  /** False when the original was found but not compared with its record in full: too large, or it changed while read. */
+  checked?: boolean;
+};
+/** A tile's caption (`recordStates`, at most 120 paths a call): the accepted fields and waiting results. An item whose record could not be read is absent. */
+export type RecordState = { fields: string[]; pending: number };

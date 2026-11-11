@@ -5,22 +5,30 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { ModelWork } from './models-session';
 import type { VaultSession } from './vault-session';
-import { causeWords, count, noun, taskBridge, type FailedItem, type Outcome, type ProcessAction } from './tasks-api';
+import { causeWords, count, noun, taskBridge, type FailedItem, type Outcome, type ProcessAction, type TaskSpec } from './tasks-api';
 
-/** Where the Process place is. Views other than worklist, task, searchable, failures and triage are filled by later
- * tickets; until then `surfaceOf` sends them to the existing surface that does their work. */
+/** Where the Process place is. Views other than worklist, task, compare, searchable, failures and triage are filled
+ * by later tickets; until then `surfaceOf` sends them to the existing surface that does their work. */
 export type ProcessView = {
   at: 'worklist' | 'task' | 'searchable' | 'blocker' | 'running' | 'recovery' | 'failures' | 'compare' | 'triage' | 'complete';
   taskId?: string; runId?: string;
   /** A starter that has no saved task yet: the task view opens its draft, and saving it creates the task. */
   starter?: 'transcribe' | 'describe' | 'scans' | 'topics' | 'faces';
+  /** The candidate chosen in the sample comparison: the task view opens with this model and instruction in its
+   * draft, not saved. Only Save there changes the task. */
+  draft?: { model: { source: string; id: string }; instruction: string; label: string };
+  /** The originals confirmed in Files' Choose files (`scope`): the task view opens with this selection scope, unsaved. */
+  scope?: { type: 'selection'; paths: string[] };
+  /** The task form as it was left for Change scope, so returning from Choose files keeps what was typed. */
+  edits?: TaskSpec;
 };
 export const WORKLIST: ProcessView = { at: 'worklist' };
 /** The surface each view is drawn on today. */
-export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'searchable' | 'blocker' | 'failures' | 'triage' {
+export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'compare' | 'searchable' | 'blocker' | 'failures' | 'triage' {
   switch (view.at) {
     case 'triage': return 'triage';                                 // the whole review queue (process-triage-queue.tsx)
-    case 'task': case 'compare': return 'task';                     // side-by-side samples live in the task panel
+    case 'task': return 'task';
+    case 'compare': return 'compare';                               // sample comparison (process-compare.tsx)
     case 'searchable': return 'searchable';
     case 'blocker': return 'blocker';                                 // process-blocker.tsx
     case 'failures': return view.runId ? 'failures' : 'worklist';
@@ -32,7 +40,8 @@ export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'searchable'
 export type ProcessCalls = { run: (taskId: string) => void; pause: (runId: string) => void; stop: (runId: string) => void; files: () => void; processing: () => void };
 export function viewOf(action: ProcessAction): ProcessView | null {
   switch (action.do) {
-    case 'task': case 'sample': return { at: 'task', taskId: action.taskId, starter: action.taskId ? undefined : action.starter };
+    case 'task': return { at: 'task', taskId: action.taskId, starter: action.taskId ? undefined : action.starter };
+    case 'sample': return { at: 'compare', taskId: action.taskId, starter: action.taskId ? undefined : action.starter };
     case 'review': return { at: 'triage', taskId: action.taskId };
     case 'failures': return { at: 'failures', taskId: action.taskId, runId: action.runId };
     case 'searchable': return { at: 'searchable' };

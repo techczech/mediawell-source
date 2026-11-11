@@ -611,6 +611,7 @@ test('a task learns where a vault is only while it is open, and never a folder t
   assert.deepEqual(authority.opened(), [vaultId]);
   const place = await authority.workPlace(vaultId);
   assert.deepEqual(place.folders.map(entry => entry.path), [lectures, seminars]);
+  assert.equal('members' in place, false, 'work is placed only in the folders that are here');
   assert.equal(place.record.path.endsWith('Tasks record'), true);
   await fs.rename(seminars, `${seminars} moved`);
   assert.deepEqual((await authority.workPlace(vaultId)).folders.map(entry => entry.path), [lectures]);
@@ -619,6 +620,24 @@ test('a task learns where a vault is only while it is open, and never a folder t
   await authority.close(vaultId);
   assert.deepEqual(authority.opened(), []);
   assert.equal(runtime.state.status, 'ready');
+});
+
+test('a record read learns every stored folder of an open vault, away or not, and nothing once its record folder is away', async t => {
+  const { authority, newVault, folder } = await fixture(t);
+  const lectures = await folder('Lectures'), seminars = await folder('Seminars');
+  const { vaultId, folders } = await newVault('Records', [lectures, seminars]);
+  assert.equal(await authority.recordPlace(vaultId), null, 'not open yet');
+  await authority.open(vaultId);
+  const ids = folders.map(entry => entry.folderId);
+  assert.deepEqual((await authority.recordPlace(vaultId)).members, ids);
+  await fs.rename(lectures, `${lectures} moved`);
+  await fs.rename(seminars, `${seminars} moved`);
+  assert.equal(await authority.workPlace(vaultId), null, 'no folder is here, so no work can be placed');
+  const place = await authority.recordPlace(vaultId);
+  assert.deepEqual([place.folders, place.members], [[], ids], 'the records of away folders stay readable');
+  assert.equal('members' in (await authority.recordPlace(vaultId)), true);
+  await fs.rename(place.record.path, `${place.record.path} moved`);
+  assert.equal(await authority.recordPlace(vaultId), null, 'no record folder, nothing to read');
 });
 
 test('removing, moving or replacing a folder stops tasks first, and access is not reported gone until they have', async t => {

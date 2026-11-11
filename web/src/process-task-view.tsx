@@ -96,19 +96,27 @@ function choiceOf(view: ProcessView, work: ModelWork): Choice | null {
 
 /** The task view of the Process place. Keyed by the route, so a draft keeps its form (and its sample) when saving
  * it makes it a saved task. */
-export function TaskView({ vault, vaultName, work, view, go, back }: { vault: string; vaultName: string; work: ModelWork; view: ProcessView; go: (view: ProcessView) => void; back: () => void }) {
+export function TaskView({ vault, vaultName, work, view, go, back, onScope }: { vault: string; vaultName: string; work: ModelWork; view: ProcessView; go: (view: ProcessView) => void; back: () => void;
+  /** Change scope of a selection scope: Choose files in the Files place, with the form as it is. */
+  onScope?: (view: ProcessView) => void }) {
   const choice = choiceOf(view, work);
   const key = view.taskId ? `task:${view.taskId}` : view.starter ? `starter:${view.starter}` : 'new';
   if (!choice) return <div className="pt-view"><div className="pt-actions"><p role="status">{work.loaded ? 'This task is no longer in this vault.' : 'Reading this task…'}</p><button type="button" onClick={back}>Back to worklist</button></div></div>;
-  return <TaskForm key={key} vault={vault} vaultName={vaultName} choice={choice} work={work} go={go} back={back} />;
+  // Confirmed in Choose files: the form opens with that selection, unsaved; what was typed before Change scope is kept.
+  const start = view.scope || view.edits ? { ...(view.edits ?? choice.spec), ...(view.scope ? { scope: view.scope } : {}) } : undefined;
+  return <TaskForm key={key} vault={vault} vaultName={vaultName} choice={choice} start={start} draft={choice.task ? view.draft : undefined} work={work} go={go} back={back}
+    onScope={onScope ? spec => onScope({ ...view, scope: undefined, edits: spec }) : undefined} />;
 }
 
 type Sample = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-function TaskForm({ vault, vaultName, choice, work, go, back }: { vault: string; vaultName: string; choice: Choice; work: ModelWork; go: (view: ProcessView) => void; back: () => void }) {
+function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onScope }: { vault: string; vaultName: string; choice: Choice; start?: TaskSpec; draft?: ProcessView['draft']; work: ModelWork; go: (view: ProcessView) => void; back: () => void; onScope?: (spec: TaskSpec) => void }) {
   const bridge = taskBridge()!;
-  const [spec, setSpec] = useState(choice.spec), [saved, setSaved] = useState(choice.task);
+  // A candidate chosen in the sample comparison is only in this draft until Save makes it the new instruction version.
+  const initial = start ?? choice.spec;
+  const [spec, setSpec] = useState(draft ? { ...initial, model: { ...draft.model }, instruction: draft.instruction } : initial), [saved, setSaved] = useState(choice.task);
   const [savedSpec, setSavedSpec] = useState<TaskSpec | undefined>(choice.task ? choice.spec : undefined);
-  const [busy, setBusy] = useState(false), [error, setError] = useState(''), [said, setSaid] = useState('');
+  const chosenPaths = start?.scope.type === 'selection' && Array.isArray(start.scope.paths) ? start.scope.paths.length : 0;
+  const [busy, setBusy] = useState(false), [error, setError] = useState(''), [said, setSaid] = useState(chosenPaths ? `Works on ${noun(chosenPaths, 'chosen original')}. Not saved; nothing has run.` : '');
   const [scoping, setScoping] = useState(false);
   const [sample, setSample] = useState<Sample | null>(null);
   const [sampleId, setSampleId] = useState<string | null>(null), [alternative, setAlternative] = useState('');
@@ -163,7 +171,7 @@ function TaskForm({ vault, vaultName, choice, work, go, back }: { vault: string;
       <label>Task name<input name="name" value={spec.name} onChange={e => setSpec({ ...spec, name: e.target.value })} /></label>
       <label>What should the model do?<textarea name="instruction" value={spec.instruction} onChange={e => setSpec({ ...spec, instruction: e.target.value })} /></label>
       <div className="pt-task-scope">
-        <p>Works on: <b data-scope-summary>{named ? `${named} in ${vaultName}` : 'Part of this vault'}</b> <button type="button" className="vs-btn sm" aria-expanded={scoping} onClick={() => setScoping(!scoping)}>Change scope</button></p>
+        <p>Works on: <b data-scope-summary>{named ? `${named} in ${vaultName}` : 'Part of this vault'}</b> <button type="button" className="vs-btn sm" aria-expanded={scoping} onClick={() => spec.scope.type === 'selection' && onScope ? onScope(spec) : setScoping(!scoping)}>Change scope</button></p>
         <small data-eligible>{scope.captured === null ? (work.loaded ? 'The originals in this scope are counted when it runs.' : 'Counting the originals in this scope…')
           : `${noun(scope.captured, 'captured original')}; ${scope.kinds.length ? `only supported ${listWords([...new Set(scope.kinds.map(kind => unitOf([kind])[1]))])} are eligible for this task.` : 'this model can read none of them.'}`}</small>
         {scoping && <label>Works on<select value={scopeValue} onChange={e => setSpec({ ...spec, scope: e.target.value === 'vault' ? { type: 'vault' } : { type: 'kind', kinds: [e.target.value as Kind] } })}>
@@ -183,10 +191,12 @@ function TaskForm({ vault, vaultName, choice, work, go, back }: { vault: string;
         <button type="button" className="vs-btn pri" disabled={!ready || blocked || nothing} onClick={() => void act(async () => { const task = await persist(); if (!alive.current) return; setSample(null); const started = await bridge.sample(vault, task.id, candidates); if (alive.current && started.runId) setSampleId(started.runId); })}>{tryLabel}</button>
         <button type="button" className="vs-btn" disabled={!ready} onClick={() => void act(async () => { await persist(); if (alive.current) setSaid('Saved. Nothing has run.'); })}>Save for later</button>
       </div>
+      {draft && !said && <div className="pt-notice warn" data-draft>{dirty ? `Candidate ${draft.label} from the sample comparison is in this draft: not saved. Save for later makes its model and instruction this task’s new instruction version. Nothing reaches the record.` : `Candidate ${draft.label} is this task as saved. Nothing to save.`}</div>}
       {said && <div className="pt-notice" role="status">{said}</div>}
       {dirty && !said && <small>Unsaved changes. Saving alone runs nothing; a sample or a run uses the task as shown.</small>}
       {error && <p role="alert">{error}</p>}
-      {sample && <section className="pt-sample" aria-label="Sample comparison"><h3>Sample · {sample.state}</h3><p>Samples stay outside the record. {sample.done} complete, {sample.failed} failed.</p>
+      {sample && <section className="pt-sample" aria-label="Sample results"><h3>Sample · {sample.state}</h3><p>Samples stay outside the record. {sample.done} complete, {sample.failed} failed.</p>
+        {saved && <button type="button" className="vs-btn" disabled={dirty} title={dirty ? 'Save or try your changes first.' : undefined} onClick={() => go({ at: 'compare', taskId: saved.id, runId: sample.runId })}>Compare side by side</button>}
         {[...new Set(sample.items.map(item => item.path))].map(path => <article key={path}><b>{path.split('/').pop()}</b><div className="pt-compare">{sample.candidates.map((candidate, column) => {
           const item = sample.items.find(entry => entry.path === path && entry.candidate === column);
           return <section key={column}><b>{candidate.model.source} · {candidate.model.id}</b><small>{candidate.instruction}</small><p>{item?.result?.text ?? item?.reason ?? item?.state ?? 'Waiting'}</p></section>; })}</div></article>)}

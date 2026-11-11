@@ -6,13 +6,17 @@
 //   chrome-headless-shell --no-sandbox --allow-file-access-from-files --virtual-time-budget=90000 --dump-dom \
 //     file:///tmp/mwfixture/src/vault-screens.test.html#check      (add --screenshot=<png> for a scene)
 // Scenes: first, normal, missing, newvault-empty, newvault-ready, newvault-changed, newvault-inside, newvault-taken,
-//         vault-all, vault-one, vault-missing, vault-recordaway, vault-busy, switcher, switcher-few, switcher-missing
+//         vault-all, vault-one, vault-missing, vault-recordaway, vault-busy, switcher, switcher-few, switcher-missing,
+//         files-raw, files-away, files-empty (Files with a fake `archiveDesktop.tasks`: record reads, captions, the way into work),
+//         scope-selected, scope-changed (Choose files: five captured originals; one changed since they were chosen)
 import { createRoot } from 'react-dom/client';
 import App from './session-app';
 import type { SettingsState } from '@app-patterns/settings';
 import type { VaultBridge, VaultView, VaultFolder, VaultOpened, Pick, AwayReason } from './vault-api';
-import { usedWords, vaultAwayLine, awayWords } from './vault-api';
+import { usedWords, vaultAwayLine, awayWords, vaultPath } from './vault-api';
+import type { ItemRecord, TaskBridge } from './tasks-api';
 import { newVaultHint } from './new-vault-screen';
+import { scopeEntries } from './files-scope-review';
 import './session-styles.css';
 import './archive-desktop.css';
 
@@ -23,7 +27,7 @@ const hex = (n: number, width = 32) => n.toString(16).padStart(width, '0');
 const ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
 
 // ---- The fake store ----
-type Spec = { id: number; name: string; used: number | null; folders: { name: string; path: string; disk: string | null; away?: AwayReason; items: number }[]; record: { name: string; path: string; disk: string | null; away?: AwayReason } };
+type Spec = { id: number; name: string; used: number | null; folders: { name: string; path: string; disk: string | null; away?: AwayReason; items: number; names?: string[] }[]; record: { name: string; path: string; disk: string | null; away?: AwayReason } };
 let specs: Spec[] = [];
 let nextId = 100;
 const reset = () => {
@@ -41,11 +45,13 @@ const view = (spec: Spec): VaultView => ({
 const family = () => specs.find(spec => spec.id === 3)!;
 
 // ---- Fake engine: locations and items ----
-const locations = new Map<string, { name: string; path: string; items: number; serial: number }>();
+const locations = new Map<string, { name: string; path: string; items: number; serial: number; names?: string[] }>();
 const KINDS = ['image', 'video', 'document', 'audio', 'image', 'image'] as const;
+const KIND_OF: Record<string, (typeof KINDS)[number]> = { jpg: 'image', wav: 'audio', mp4: 'video', pdf: 'document', pptx: 'document' };
 const itemOf = (locationId: string, serial: number, n: number) => {
-  const kind = KINDS[n % KINDS.length];
-  return { locationId, itemId: hex(serial * 1000 + n), revision: hex(n + 1, 64), name: `${locations.get(locationId)!.name} ${kind === 'image' ? 'picture' : kind} ${n + 1}.${kind === 'image' ? 'jpg' : kind === 'video' ? 'mp4' : kind === 'audio' ? 'm4a' : 'pdf'}`, folder: '', kind,
+  const named = locations.get(locationId)!.names?.[n];
+  const kind = named ? KIND_OF[named.split('.').pop()!] : KINDS[n % KINDS.length];
+  return { locationId, itemId: hex(serial * 1000 + n), revision: hex(n + 1, 64), name: named ?? `${locations.get(locationId)!.name} ${kind === 'image' ? 'picture' : kind} ${n + 1}.${kind === 'image' ? 'jpg' : kind === 'video' ? 'mp4' : kind === 'audio' ? 'm4a' : 'pdf'}`, folder: '', kind,
     availability: 'available', sizeBytes: 2000 + n, width: kind === 'image' ? 480 : null, height: kind === 'image' ? 320 : null, duration: kind === 'video' ? 3125 : kind === 'audio' ? 1700 : null, catalogueId: null, previewState: kind === 'image' ? 'not-prepared' : 'unsupported' };
 };
 const stateOf = (id: string) => { const l = locations.get(id)!; return { locationId: id, engineEpoch: 'epoch-1', name: l.name, displayPath: l.path, discovery: 'complete', inventoryComplete: true, foundCount: l.items, foundBytes: l.items * 2000, skipped: 0, limitReached: false }; };
@@ -101,7 +107,7 @@ const vaults: VaultBridge = {
       if (folder.state === 'away') return { ...folder, location: null };
       if (faults.busyGrant && index === 0) return { ...folder, state: 'away' as const, reason: 'try-again' as const, location: null };
       const key = hex(spec.id * 10 + index + 500);
-      locations.set(key, { name: spec.folders[index].name, path: spec.folders[index].path, items: spec.folders[index].items, serial: spec.id * 10 + index });
+      locations.set(key, { name: spec.folders[index].name, path: spec.folders[index].path, items: spec.folders[index].items, serial: spec.id * 10 + index, names: spec.folders[index].names });
       return { ...folder, location: stateOf(key) };
     });
     return { opened: true, released: spec.id === 2 ? [hex(3)] : [], searchable: true, vault: { ...v, folders } } as VaultOpened;
@@ -122,7 +128,7 @@ window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
   let m = url.match(/^\/api\/browse\/locations\/([0-9a-f]{32})\/items/);
   if (m) { const l = locations.get(m[1]); if (!l) return respond({ detail: 'Unknown folder.' }, 404); return respond({ locationId: m[1], engineEpoch: 'epoch-1', items: Array.from({ length: l.items }, (_, n) => itemOf(m![1], l.serial, n)), cursor: null, foundCount: l.items, discovery: 'complete', inventoryComplete: true }); }
   m = url.match(/^\/api\/browse\/locations\/([0-9a-f]{32})\/availability/);
-  if (m) return respond({ locationId: m[1], engineEpoch: 'epoch-1', root: 'available' });
+  if (m) return respond({ locationId: m[1], engineEpoch: 'epoch-1', root: files.away.has(m[1]) ? 'unavailable' : 'available' });
   m = url.match(/^\/api\/browse\/locations\/([0-9a-f]{32})$/);
   if (m) return locations.has(m[1]) ? respond(stateOf(m[1])) : respond({ detail: 'Unknown folder.' }, 404);
   if (/^\/api\/browse\/items\/.+\/preview/.test(url)) return new Response(decodeURIComponent(art('preview', '#cfdfdf').replace('data:image/svg+xml,', '')), { headers: { 'Content-Type': 'image/svg+xml' } });
@@ -135,6 +141,53 @@ window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
   if (path === 'research/results') return respond([]);
   return respond({ detail: `Unimplemented synthetic fixture: ${path}` }, 404);
 }) as typeof fetch;
+
+// ---- Files: a fake `archiveDesktop.tasks`, installed only for the Files scenes and section ----
+// The vault My pics, with one folder, Pictures; paths are the folder's id and the name, as the engine names them.
+const PICS = 4, PICS_FOLDER = hex(PICS * 1000), PICS_KEY = hex(PICS * 10 + 500);
+const PICS_NAMES = ['Canal-01.jpg', 'Street-02.jpg', 'Interview-01.wav', 'Notes.pdf', 'Canal-02.jpg', 'Workshop.pptx'];
+const picsPath = (name: string) => `${PICS_FOLDER}/${name}`;
+const files = { away: new Set<string>(), running: false, items: PICS_NAMES.length, records: {} as Record<string, ItemRecord>, calls: [] as string[] };
+const bare = (path: string): ItemRecord => ({ path, kind: 'image', original: 'available', accepted: [], pending: 0, tags: { person: [], machine: [] }, notes: '', revision: null });
+const described = (path: string): ItemRecord => ({ ...bare(path), revision: 'f'.repeat(64), pending: 1,
+  accepted: [{ field: 'description', text: 'A footbridge crosses a canal. Writing is too small to read.', model: 'Qwen2.5-VL 3B', provider: null, instructionVersion: 'describe-pictures.1', generatedAt: '2026-11-10T09:00:00Z' },
+    { field: 'tags', text: 'bridge, canal', model: 'Qwen2.5-VL 3B', provider: null, instructionVersion: 'list-topics.1', generatedAt: '2026-11-10T09:01:00Z' }],
+  tags: { person: ['my walk'], machine: ['bridge', 'canal'] }, notes: 'Taken on the towpath.' });
+const picsSpec = (items = PICS_NAMES.length): Spec => ({ id: PICS, name: 'My pics', used: 0, folders: [{ name: 'Pictures', path: '~/Pictures/My pics', disk: null, items, names: PICS_NAMES }], record: { name: 'My pics record', path: '~/Pictures/My pics record', disk: null } });
+const runningTask = { id: 'describe-pictures', name: 'Describe pictures', instruction: 'Describe it.', scope: { type: 'kind', kinds: ['image'] }, schedule: 'manual', review: true, created_at: '2026-11-10', version: 1,
+  model: { source: 'multiwell', id: 'generation' }, output: { kind: 'description', field: 'description' },
+  lastRun: { runId: 'run1', taskId: 'describe-pictures', mode: 'run', state: 'running', reason: null, review: true, total: 65, done: 12, skipped: 0, failed: 0, remaining: 53, sent: null, createdAt: '2026-11-10', finishedAt: null } };
+const noSearch = () => ({ kinds: {}, total: { items: files.items, embedded: 0, changed: 0, waiting: files.items, places: 0, words: 0 }, removed: 0, compatible: true });
+const tasksFake = {
+  list: async () => files.running ? [runningTask] : [],
+  coverage: async () => ({ kinds: { image: { items: 2, recorded: 0, fields: {}, waiting: 0 } }, unreadable_records: 0 }),
+  models: async () => ({ models: [], states: {} }),
+  searchCoverage: async () => noSearch(),
+  searchPlan: async () => ({ blocked: null, model: { name: 'Recording search', status: 'ready', sizeBytes: 0, downloadBytes: 0 }, items: 6, toDo: {}, coverage: noSearch(), time: { measured: false, items: 6 }, runs: 'this-mac', leaves: false, rebuild: { needed: false, vectors: 0, cost: '' } }),
+  searchReadiness: async () => ({ blocked: null, model: { name: 'Recording search', status: 'ready', sizeBytes: 0, downloadBytes: 0 } }),
+  // As the engine answers once main sends the stored folders: an away folder's record is read, its original is not reached.
+  itemRecord: async (_vault: string, path: string) => { files.calls.push(`itemRecord:${path.split('/').pop()}`); const found = files.records[path] ?? bare(path); return files.away.size ? { ...found, original: 'away', checked: false } : { ...found, checked: true }; },
+  recordStates: async (_vault: string, paths: string[]) => {
+    files.calls.push(`recordStates:${paths.length}`);
+    return Object.fromEntries(paths.map(path => [path, files.records[path] ? { fields: files.records[path].accepted.map(entry => entry.field), pending: files.records[path].pending } : { fields: [], pending: 0 }]));
+  },
+} as unknown as TaskBridge;
+const withTasks = (on: boolean) => { const desk = window.archiveDesktop as unknown as { tasks?: TaskBridge }; if (on) desk.tasks = tasksFake; else delete desk.tasks; };
+const resetFiles = () => { files.away.clear(); files.running = false; files.items = PICS_NAMES.length; files.records = {}; files.calls.length = 0; };
+const intoPics = async (items = PICS_NAMES.length) => { withTasks(true); files.items = items; specs.push(picsSpec(items)); await refreshHome(); await home(); await until(() => byText('.vs-card b', 'My pics'), 'My pics card'); await click('.vs-card', 'My pics', false); await until(() => q('.vf-namebtn'), 'the vault screen'); };
+const tile = (name: string) => byText('.mw-tile strong', name)?.closest('button') as HTMLElement | undefined;
+/** Command-click: selects without opening the original, so the inspector shows it. */
+const pick = async (name: string) => { (await until(() => tile(name), name)).dispatchEvent(new MouseEvent('click', { bubbles: true, metaKey: true })); await until(() => q('.fr-inspector'), 'the Files inspector'); };
+/** Choose files with five originals of My pics, from the Files inspector. */
+const SCOPE_NAMES = ['Canal-01.jpg', 'Canal-02.jpg', 'Street-02.jpg', 'Interview-01.wav', 'Notes.pdf'];
+const intoScope = async () => {
+  await intoPics();
+  for (const name of SCOPE_NAMES) await pick(name);
+  await click('.fr-actions button', 'Process selected files');
+  await until(() => q('[data-scope]'), 'Choose files');
+};
+const scopeBox = (name: string) => all('[data-scope-item]').find(row => row.querySelector('label span')?.textContent === name);
+const scopeTick = async (name: string) => { (scopeBox(name)!.querySelector('input') as HTMLInputElement).click(); await delay(30); };
 
 // ---- Driving the real app ----
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -181,6 +234,15 @@ const scenes: Record<string, () => Promise<void>> = {
   switcher: async () => { await intoVault('Lecture archive'); await openSwitcher(); },
   'switcher-few': async () => { specs = [specs[0]]; await intoVault('Lecture archive'); await openSwitcher(); },
   'switcher-missing': async () => { family().folders[0].away = 'not-connected'; await intoVault('Lecture archive'); await openSwitcher(); },
+  'files-raw': async () => { await intoPics(); await until(() => text('.mw-tile').includes('no accepted description'), 'record captions'); await pick('Canal-01.jpg'); await until(() => text('.fr-inspector').includes('No model result has been added.'), 'the record state'); },
+  'files-away': async () => {
+    files.records[picsPath('Canal-01.jpg')] = described(picsPath('Canal-01.jpg'));
+    await intoPics(); await pick('Canal-01.jpg'); await until(() => text('.fr-inspector').includes('A footbridge'), 'the accepted description');
+    files.away.add(PICS_KEY); await until(() => q('.fr-notice[data-state=away]'), 'the disconnected notice', 20000);
+  },
+  'files-empty': async () => { await intoPics(0); await until(() => q('.fr-empty'), 'the empty gallery'); },
+  'scope-selected': () => intoScope(),
+  'scope-changed': async () => { await intoScope(); files.away.add(PICS_KEY); await until(() => q('[data-state=changed]'), 'the changed notice', 20000); },
 };
 
 // ---- Assertions ----
@@ -240,7 +302,7 @@ async function checks() {
     await until(() => text('.vf-note').includes('Photos is on Photo Disk, which is not connected.'), 'the folder note');
     check(text('.vf-note').includes('Its items are not shown.'), 'the note says what is left out');
     check(!!byText('.vf-note button', 'choose where it moved…'), 'the way to put it right is offered');
-    check(!!q('.chip.warn') && text('.chip.warn').includes('not connected'), 'the chip says not connected');
+    check(!!byText('.vf-folderpop span', 'Photos · away'), 'the folder list marks the folder away');
     check(!q('.fo-primary'), 'no stray Choose another folder button inside a vault');
   });
 
@@ -256,8 +318,8 @@ async function checks() {
   await section('vault home: chips, counts, record', async () => {
     await intoVault('Lecture archive');
     await until(() => all('.vf-folderpop button').length === 4, 'four chips');
-    check(text('.vf-folderpop').includes('All'), 'All chip');
-    check(text('.aw-loc').startsWith('Lecture archive') && /, 32 items/.test(text('.aw-loc')), 'location is the vault name and its real item count');
+    check(!!byText('.vf-folderpop button', 'All folders', false), 'All chip');
+    check(text('.aw-loc').startsWith('Lecture archive') && /\b32 items$/.test(text('.aw-loc')), 'location is the vault name and its real item count');
     check(text('.vf-record').includes('Record folder') && text('.vf-record').includes('~/Documents/Teaching/Lecture archive record'), 'the record folder is named with its place');
     check(!text('.vf-record').includes('up to date'), 'no claim the record is up to date without data');
     check(!byText('button', 'Browse by tag') && !byText('button', 'Works'), 'no tag or works controls without data');
@@ -387,7 +449,7 @@ async function checks() {
     nextFolderChoice = [issue('More', '~/More', null)];
     await click('.fo-pop [role=menuitem]', 'Add a folder…');
     await until(() => calls.includes('addFolders:1'), 'added');
-    await until(() => q('.vf-chips') && all('.vf-folderpop button').length === 4, 'the new folder is a chip');
+    await until(() => all('.vf-folderpop button').length === 4, 'the new folder is a chip');
     (q('[aria-label="Folder menu"]') as HTMLElement).click();
     await click('.fo-pop [role=menuitem]', 'Rename vault…');
     const input = await until(() => q('.vf-dialog input') as HTMLInputElement, 'rename dialog');
@@ -423,6 +485,152 @@ async function checks() {
     q('.aw-back')!.click();
     await home();
     check(!q('.vf-namebtn'), 'left the vault');
+  });
+
+  // Files (contracts: files raw, working, away, empty). The record is read through the fake tasks bridge.
+  const filesSection = (name: string, run: () => Promise<void>) => section(name, async () => { resetFiles(); try { await run(); } finally { withTasks(false); } });
+  same(vaultPath({ folders: [{ folderId: PICS_FOLDER, location: { locationId: PICS_KEY } }] }, { locationId: PICS_KEY, folder: 'trip', name: 'Canal-01.jpg' }), `${PICS_FOLDER}/trip/Canal-01.jpg`, 'vaultPath is the folder id, then the path inside it');
+  same(vaultPath({ folders: [{ folderId: PICS_FOLDER, location: null }] }, { locationId: PICS_KEY, folder: '', name: 'Canal-01.jpg' }), null, 'an item of no listed folder has no vault path');
+
+  await filesSection('files: raw archive', async () => {
+    files.records[picsPath('Street-02.jpg')] = described(picsPath('Street-02.jpg'));
+    await intoPics();
+    await until(() => text('.mw-tile').includes('Original · no accepted description'), 'record captions');
+    check(files.calls.some(call => /^recordStates:[1-9]/.test(call)) && files.calls.filter(call => call.startsWith('recordStates:')).every(call => Number(call.split(':')[1]) <= 120), 'captions are read at most 120 paths a call');
+    same(tile('Canal-01.jpg')?.querySelector(':scope > small')?.textContent, 'Original · no accepted description', 'a tile without a record says so');
+    same(tile('Street-02.jpg')?.querySelector(':scope > small')?.textContent, 'Original · description and tags accepted · 1 result waiting for review', 'a tile says what its record accepted and what waits');
+    check(!q('.fr-inspector'), 'no inspector before anything is selected');
+    check(!byText('.fo-bar button', 'Process selection…'), 'the catalogue task is no longer a toolbar button in a vault');
+    await pick('Canal-01.jpg');
+    const raw = text('.fr-inspector');
+    check(raw.includes('Canal-01.jpg') && raw.includes('Picture · original kept in place') && raw.includes('No accepted description. No model result has been added.'), 'the inspector names the original and its empty record');
+    same(all('.fr-actions button').map(button => button.textContent), ['Open original', 'Process selected files', 'See what needs work'], 'the inspector offers the way into work');
+    check(!q('.fr-notice'), 'no working or away notice without a job or a disconnected folder');
+    check(!q('.vf-note.banner') && all('.aw-bar').length === 1, 'no third bar');
+    await pick('Canal-01.jpg');   // command-click again deselects
+    await pick('Street-02.jpg');
+    await until(() => text('.fr-inspector').includes('A footbridge crosses a canal.'), 'the accepted description');
+    const kept = text('.fr-inspector');
+    check(kept.includes('Accepted · Qwen2.5-VL 3B · instruction describe-pictures.1 · 10 Nov 2026'), 'an accepted entry carries its provenance');
+    check(kept.includes('1 result waiting for review'), 'waiting results are counted apart from accepted entries');
+    check(text('.fr-tags').includes('Model tags bridge, canal') && text('.fr-person').includes('Your tags my walk') && text('.fr-person').includes('Your notes Taken on the towpath.') && !text('.fr-person').includes('bridge'), 'the person\'s tags and notes stay apart from the models\' tags');
+    await click('.fr-actions button', 'Process selected files');
+    await until(() => q('[data-scope]') && q('.vf-places button[aria-pressed=true]')?.textContent === 'Files', 'Process selected files opens Choose files in Files');
+    await click('[data-scope] .vs-btn', 'Cancel');
+    await until(() => q('.fr-inspector'), 'the selection is kept on the way back');
+    await click('.fr-actions button', 'See what needs work');
+    await until(() => q('.vf-places button[aria-pressed=true]')?.textContent === 'Process and triage', 'See what needs work goes to Process and triage');
+  });
+
+  await filesSection('files: work continues', async () => {
+    files.running = true;
+    await intoPics();
+    await pick('Canal-01.jpg');
+    await until(() => q('.fr-notice[data-state=working]'), 'the working notice');
+    check(text('.fr-notice[data-state=working]').includes('Describe pictures · 12 of 65 complete.'), 'the job is named with its progress');
+    check(all('.mw-tile').length === PICS_NAMES.length, 'browsing stays available during work');
+    await click('.fr-notice button', 'Show job');
+    await until(() => q('.vf-places button[aria-pressed=true]')?.textContent === 'Process and triage', 'Show job goes to the work');
+  });
+
+  await filesSection('files: folder unavailable', async () => {
+    files.records[picsPath('Canal-01.jpg')] = described(picsPath('Canal-01.jpg'));
+    await intoPics();
+    await pick('Canal-01.jpg');
+    await until(() => text('.fr-inspector').includes('A footbridge'), 'the record');
+    files.away.add(PICS_KEY);
+    await until(() => q('.fr-notice[data-state=away]'), 'the disconnected notice', 20000);
+    check(text('.fr-notice[data-state=away]').includes('Pictures folder is disconnected.'), 'the notice names the folder');
+    check(text('.fr-inspector').includes('A footbridge crosses a canal.') && text('.fr-inspector').includes('original in a disconnected folder'), 'the record already read stays readable');
+    // A record not read before the folder went away is read now, from the record folder.
+    files.records[picsPath('Street-02.jpg')] = described(picsPath('Street-02.jpg'));
+    await pick('Canal-01.jpg');   // deselect
+    await pick('Street-02.jpg');
+    await until(() => text('.fr-inspector').includes('Street-02.jpg') && text('.fr-inspector').includes('A footbridge'), 'an uncached record after disconnection');
+    check(text('.fr-inspector').includes('original in a disconnected folder') && !text('.fr-inspector').includes('read again when'), 'the record is read while the folder is away, with no fallback words');
+    // Leaving Files and coming back: the inspector is new, and still reads the record.
+    await click('.vf-places button', 'Process and triage');
+    await until(() => q('.vf-places button[aria-pressed=true]')?.textContent === 'Process and triage', 'Process and triage');
+    await click('.vf-places button', 'Files');
+    await until(() => q('.fr-inspector') && text('.fr-inspector').includes('A footbridge'), 'the record after leaving and returning to Files');
+    check(!q('.vf-note.banner') && !all('.mw-banner').some(banner => banner.textContent!.includes('Folder unavailable')), 'the notice is in the inspector, not a banner');
+    check(text('.aw-status').includes('Pictures folder is disconnected.') && (byText('.fr-actions button', 'Open original', false) as HTMLButtonElement).disabled, 'the bottom status says so too, and the original cannot be opened while away');
+    await click('.fr-notice button', 'Reconnect source');
+    await until(() => calls.includes('relocateFolder'), 'Reconnect source asks where the folder is');
+  });
+
+  // Choose files (contract scope: selected, changed, confirmed).
+  const unlisted = scopeEntries({ purpose: 'task', items: [], paths: [picsPath('Gone.jpg')], from: 'process' }, { folders: [] }, () => null)[0];
+  check(unlisted.name === 'Gone.jpg' && unlisted.path === picsPath('Gone.jpg') && !!unlisted.reason?.startsWith('Not listed in a connected folder of this vault now.'), 'a path of a saved selection that no folder lists stays, with its own reason');
+  await filesSection('scope: selected', async () => {
+    await intoScope();
+    same(all('[data-scope-item] label span').map(el => el.textContent), SCOPE_NAMES, 'the captured names are listed, in the order they were chosen');
+    same(text('[data-scope-count]'), '5 originals selected', 'the count');
+    check(text('[data-consequence]') === `Uses these 5 originals where they are. Nothing is copied, renamed or changed. Results go to My pics record as proposals for review. Confirming starts no model.`, `the consequence before the button: ${text('[data-consequence]')}`);
+    const confirm = () => q('[data-scope-confirm]') as HTMLButtonElement;
+    check(confirm() && !confirm().disabled && q('[data-consequence]')!.compareDocumentPosition(confirm()) & Node.DOCUMENT_POSITION_FOLLOWING, 'the consequence precedes an enabled confirmation');
+    const outside = () => { const box = q('.mw-app')!.cloneNode(true) as HTMLElement; box.querySelectorAll('details').forEach(d => d.remove()); return box.textContent ?? ''; };
+    check(!/Operation|CLI|[0-9a-f]{32}/.test(outside()), 'no operation, CLI or hash text outside Details');
+    check(q('[data-scope] details') && !(q('[data-scope] details') as HTMLDetailsElement).open && /[0-9a-f]{64}/.test(q('[data-scope] details')!.textContent!), 'the identifiers are in a collapsed Details');
+    check(!q('.vf-note.banner') && all('.aw-bar').length === 1, 'no third bar');
+    await scopeTick('Canal-02.jpg');
+    same(text('[data-scope-count]'), '4 originals selected', 'unticking changes the count');
+    check(text('[data-consequence]').startsWith('Uses these 4 originals'), 'the consequence follows the count');
+    for (const name of SCOPE_NAMES.filter(name => name !== 'Canal-02.jpg')) await scopeTick(name);
+    same(text('[data-scope-count]'), '0 originals selected', 'none ticked');
+    check(confirm().disabled && !text('[data-consequence]').includes('Uses these'), 'zero blocks continuing');
+    for (const name of SCOPE_NAMES.filter(name => name !== 'Canal-02.jpg')) await scopeTick(name);
+    check(!confirm().disabled, 'ticking again allows continuing');
+    // Confirmed: the task view opens with the selection scope, unsaved; nothing has run.
+    confirm().click();
+    await until(() => q('.pt-task') && q('[data-eligible]'), 'the task view');
+    check(text('[data-eligible]').startsWith('4 captured originals'), `the task works on the four chosen: ${text('[data-eligible]')}`);
+    check(text('.pt-task').includes('Works on 4 chosen originals. Not saved; nothing has run.'), 'confirmed: nothing has run');
+    const area = q('textarea[name=instruction]') as HTMLTextAreaElement;
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(area, 'Describe the canal.');
+    area.dispatchEvent(new Event('input', { bubbles: true })); await delay(30);
+    // Change scope of a selection goes back to Choose files with these four, and Cancel returns with what was typed.
+    await click('.pt-task-scope button', 'Change scope');
+    await until(() => q('[data-scope]'), 'Choose files again');
+    same(text('[data-scope-count]'), '4 originals selected', 'Change scope shows the chosen four');
+    await click('[data-scope] .vs-btn', 'Cancel');
+    await until(() => q('.pt-task'), 'back to the task view');
+    same((q('textarea[name=instruction]') as HTMLTextAreaElement).value, 'Describe the canal.', 'what was typed is kept');
+  });
+
+  await filesSection('scope: changed', async () => {
+    await intoScope();
+    files.away.add(PICS_KEY);
+    await until(() => q('[data-state=changed]'), 'the changed notice', 20000);
+    const confirm = () => q('[data-scope-confirm]') as HTMLButtonElement;
+    check(confirm().disabled, 'a changed selection cannot be confirmed');
+    check(text('[data-state=changed]').includes('5 originals changed'), `the change is named: ${text('[data-state=changed]')}`);
+    await click('[data-state=changed] button', 'Refresh selection');
+    check(!q('[data-state=changed]') && !confirm().disabled, 'Refresh makes it confirmable');
+    check(text('[data-scope]').includes('Its folder is disconnected.'), 'each original says why after Refresh');
+    files.away.delete(PICS_KEY);
+    await click('[data-scope] .vs-btn', 'Cancel');
+    await until(() => q('.fr-inspector'), 'Cancel returns to Files');
+  });
+
+  await filesSection('scope: catalogue route', async () => {
+    await intoPics();
+    await pick('Interview-01.wav');
+    await click('.vf-places button', 'Process and triage');
+    await click('.vs-btn', 'Process 1 selected sources…');
+    await until(() => q('[data-scope]'), 'Choose files before the catalogue route');
+    check(text('[data-consequence]').includes("Results stay in MultiWell's own library, not in My pics record") && text('[data-consequence]').includes('Confirming starts no model.'), 'the catalogue route says where its results go');
+    (q('[data-scope-confirm]') as HTMLButtonElement).click();
+    await until(() => q('.mw-selected-task'), 'the existing task panel');
+    check(text('.mw-selected-task').includes('explicitly confirm registration'), 'the panel keeps its registration gate');
+  });
+
+  await filesSection('files: empty vault', async () => {
+    await intoPics(0);
+    await until(() => q('.fr-empty'), 'the empty gallery');
+    check(text('.fr-empty').includes('No originals here yet') && text('.fr-empty').includes('Choose files to browse them in place.'), 'the empty gallery says what to do');
+    await click('.fr-empty button', 'Choose files');
+    await until(() => calls.includes('chooseFolders'), 'Choose files chooses folders for this vault');
   });
 }
 

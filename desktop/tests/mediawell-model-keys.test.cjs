@@ -232,11 +232,12 @@ test('a search names what main can reach, and a vault released while it ran give
     return Response.json({ hits: [{ vault_id: VAULT, text: 'gone' }, { vault_id: OTHER, text: 'kept' }], vaults: [{ vault_id: VAULT, searched: true }, { vault_id: OTHER, searched: true }] });
   } };
   const vaults = { workPlace: async id => (id === 'c'.repeat(32) ? null : { ...PLACE, epoch: 4 }), stillHeld: (id, epoch) => epoch === 4 && !(released && id === VAULT), opened: () => [] };
-  const found = await createTaskAuthority({ runtime, vaults }).find([VAULT, OTHER, 'c'.repeat(32)], { query: 'x', path: '/etc' });
+  const found = await createTaskAuthority({ runtime, vaults }).find([VAULT, OTHER, 'c'.repeat(32)], { query: 'x', method: 'words', path: '/etc' });
   assert.deepEqual(found.hits.map(hit => hit.text), ['kept']);
   assert.deepEqual(found.vaults.map(line => line.searched), [false, true, false]);
   assert.deepEqual(body.vaults.map(vault => vault.vaultId), [VAULT, OTHER]);
   assert.equal(body.path, undefined, 'only a search\'s own fields go on');
+  assert.equal(body.method, 'words', 'the method goes on, for the engine to check');
 });
 
 test('while a worker prepares the window has its answer, and the question comes up when it knows', async () => {

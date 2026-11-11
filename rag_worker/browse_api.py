@@ -20,7 +20,7 @@ import threading
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, model_validator
 
@@ -180,7 +180,8 @@ class TaskRequest(BaseModel):
     verb: StrictStr = Field(max_length=32)
     args: dict
     record: TaskFolder
-    folders: list[TaskFolder] = Field(min_length=1, max_length=64)
+    folders: list[TaskFolder] = Field(max_length=64)    # at least one, except for a record read
+    members: list[Annotated[StrictStr, Field(pattern=ID)]] | None = Field(default=None, min_length=1, max_length=64)  # record reads only
 
 
 # A task verb from main, which re-checked the vault's folders just now and sends where they are.
@@ -189,11 +190,13 @@ class TaskRequest(BaseModel):
 async def task(request: Request):
     _authorised(request)
     body = await _body(request, TaskRequest, MAX_TASK_BYTES)
-    if any(folder.id is None for folder in body.folders):
+    from .task_runner import READ_ONLY_VERBS, RECORD_VERBS, Place, handle
+    # A record read carries the vault's stored folder ids, and may have no folder here; every other verb needs one.
+    record_read = body.verb in RECORD_VERBS
+    if any(folder.id is None for folder in body.folders) or (body.members is not None) != record_read or not (record_read or body.folders):
         raise HTTPException(422, 'Invalid request. Check the selected values and retry.')
     from .desktop_api import manager, safe_control
-    from .task_runner import READ_ONLY_VERBS, Place, handle
-    place = Place(body.vaultId, body.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in body.folders), body.epoch)
+    place = Place(body.vaultId, body.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in body.folders), body.epoch, tuple(body.members or ()))
     if body.verb in READ_ONLY_VERBS:
         return await run_in_threadpool(_unlocked, lambda: handle(manager, place, body.verb, body.args))
     return await run_in_threadpool(safe_control, lambda: handle(manager, place, body.verb, body.args))
@@ -214,11 +217,14 @@ class FindRequest(BaseModel):
     vaults: list[FindVault] = Field(min_length=1, max_length=256)
     kinds: list[Literal['text', 'pdf', 'document', 'image', 'audio', 'video']] | None = Field(default=None, min_length=1, max_length=6)
     limit: int = Field(default=8, ge=1, le=50)
+    method: Literal['meaning', 'words'] = 'meaning'     # words: exact words in records and transcripts; no model
 
     @model_validator(mode='after')
     def one_query(self):
         if bool((self.query or '').strip()) == bool(self.picture):
             raise ValueError('one query')
+        if self.method == 'words' and self.picture:
+            raise ValueError('words are found by words')
         return self
 
 
@@ -241,8 +247,16 @@ async def find(request: Request):
     from .api import _inference_slots
     from .desktop_config import inference_activity
     from .storage import DESKTOP
-    from .task_runner import Place, find_places
+    from .task_runner import Place, find_places, find_words
     places = [Place(vault.vaultId, vault.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in vault.folders), vault.epoch) for vault in body.vaults]
+
+    def words():
+        try:
+            return find_words(places, body.query.strip(), kinds=body.kinds, limit=body.limit)
+        except VaultNotOpen as error:
+            raise HTTPException(409, str(error)) from None
+    if body.method == 'words':     # nothing to embed, so no inference slot is taken
+        return await run_in_threadpool(_unlocked, words)
 
     def search():
         if not _inference_slots.acquire(blocking=False):

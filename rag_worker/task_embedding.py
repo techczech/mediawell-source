@@ -43,9 +43,9 @@ from .media_sources import MAX_IMAGE_BYTES, image_jpeg
 from .pdf_pages import blank
 from .storage import current_vault, database, index_root
 from .task_input import (DEFAULT_FRAME_SECONDS, NOT_PLAYABLE, UNREADABLE, _bytes_of, _checked_head, frame_times, item_content, open_pdf, open_video, slide_pages)
-from .task_models import ItemFailed, ModelRef, ModelRefused, model_info
+from .task_models import CONVERTED_PICTURES, ItemFailed, ModelRef, ModelRefused, model_info, picture_as_jpeg
 from .task_scope import listed, readable, time_range
-from .vault_record import RecordError, RebuildProblem, digest_of
+from .vault_record import ItemIdentity, RecordError, RebuildProblem, digest_of
 
 BATCH = 16
 PASSAGE_CHARS = 1200        # about two minutes of speech: small enough that a place is a place
@@ -91,6 +91,45 @@ def still_reachable(store, hit, folders):
     except OSError:
         return False
     return stat.S_ISREG(info.st_mode) and (size is None or info.st_size == size)
+
+
+VERIFIED_LIMIT = 4096
+_verified = {}      # (vault, path, RecordStore.file_key) -> the fingerprint those bytes were hashed to, in this engine
+
+
+def same_original(store, path, fingerprint):
+    """Whether the original at `path` is still the bytes a record was made from (`fingerprint`). The bytes are hashed
+    unless this engine hashed this same file already: the same size, modified and changed times, inode and device,
+    so a replacement that keeps size and date is hashed again. A hash is remembered only if the file did not change
+    while it was read."""
+    key = (current_vault(), path, *store.file_key(path))
+    if _verified.get(key) == fingerprint:
+        return True
+    found = store.identify(path).fingerprint
+    if key == (current_vault(), path, *store.file_key(path)):
+        while len(_verified) >= VERIFIED_LIMIT:
+            _verified.pop(next(iter(_verified)))
+        _verified[key] = found
+    return found == fingerprint
+
+
+def still_said(store, hit):
+    """Whether a recording's text place is still a passage of its transcript as it is now, at the same place in it:
+    the same times for a timed transcript, the same passage number for one without. A transcript replaced or retimed
+    in the record or in this index stops answering through its old places at once, before any run makes new ones.
+    Other places are made from the original's own bytes, which `still_reachable` holds them to."""
+    if hit['kind'] not in ('audio', 'video'):
+        return True
+    found = transcript_of(store, ItemIdentity(hit['_fingerprint'], hit['path'], hit['kind'], 0))
+    if found is None:
+        return False
+    _digest, chunks, words = found
+    place = hit['place']
+    if chunks is not None:
+        return any(chunk['text'] == hit['_text'] and (chunk['start'], chunk['end']) == (place.get('start'), place.get('end')) for chunk in chunks)
+    passages = passages_of(words)
+    number = place.get('passage')
+    return isinstance(number, int) and 1 <= number <= len(passages) and passages[number - 1] == hit['_text']
 
 
 def task_spec():
@@ -203,6 +242,9 @@ def _spoken(identity, transcript):
 def _image(store, identity):
     def load():
         data = _bytes_of(store, identity, MAX_IMAGE_BYTES)
+        suffix = os.path.splitext(identity.path)[1].lower()
+        if suffix in CONVERTED_PICTURES:
+            data = picture_as_jpeg(data, suffix)     # Pillow here has no HEIF decoder; sips does. No sips: CANNOT_READ
         try:
             return image_jpeg(data, max_edge=1536)     # as ingestion: the same still for the same space
         except Exception:  # noqa: BLE001 - whatever a picture file does to its decoder, it fails alone
@@ -339,7 +381,7 @@ class EmbedWork:
         return {'places': stored, 'seconds': whole if tried and (sample or tried == stored) else None}     # part of an item measures nothing
 
     def finish(self, store, run):
-        """Items that have left the vault leave the index."""
+        """Items that have left the vault leave the index, and exact words are made again from what it holds now."""
         keep, spared = [], []
         for entry in store.originals():
             if isinstance(entry, RebuildProblem):
@@ -347,6 +389,9 @@ class EmbedWork:
             elif readable(entry.path):
                 keep.append(entry.path)
         places.retire(self._space_of(run).id, keep, spared)
+        from .exact_text import refresh_exact_text
+        with database() as db:
+            refresh_exact_text(db)
 
     @staticmethod
     def _space_of(run):

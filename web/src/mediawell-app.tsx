@@ -21,12 +21,13 @@ import { UNCONFIRMED } from './vault-api';
 import { ModelsScreen } from './models-screen';
 import { VaultStatus, WORKLIST, type ProcessView } from './process-worklist';
 import { ShelfScreen } from './model-shelf';
-import { FindScreen, locate } from './find-screen';
+import { FindScreen, locate, type SearchMethod } from './find-screen';
 import { useModelWork } from './models-session';
 import { vaultItemsLine } from './vault-frame';
 import { isReadableDocument } from './document-screen';
 import type { CollectionItem } from './mediawell-browse-state';
 import { STARTERS,type FindHit } from './tasks-api';
+import { ScopeReview,type ScopeAsk } from './files-scope-review';
 import './mediawell-views.css';
 import logo from './assets/mediawell-logo';
 function LibraryTable({ app }: {
@@ -316,19 +317,25 @@ export default function MediaWellApp() {
   const [place,setPlace]=useState<Place>('files');
   const [shelfFocus,setShelfFocus]=useState<string|null>(null);
   const [findQuery,setFindQuery]=useState('');
+  /** The method Explore opens with: Exact words from Make searchable, otherwise by meaning. */
+  const [findMethod,setFindMethod]=useState<SearchMethod>('meaning');
   const openedId=session.current?.view.vaultId;
   // Keep task progress alive while moving among vault screens.
   const vaultWork=useModelWork(openedId ?? '');
   // Where Process and triage is: its worklist or one of its views. Opening the place shows the worklist; other places open a view directly.
   const [processView,setProcessView]=useState<ProcessView>(WORKLIST);
   const openProcess=(view: ProcessView=WORKLIST) => { setProcessView(view); setPlace('models'); };
+  // Choose files (`scope`): a view of the Files place that fronts a vault task and the catalogue route. It is gone once Files is left.
+  const [scopeAsk,setScopeAsk]=useState<(ScopeAsk&{ route?: ProcessView })|null>(null);
+  const chooseFiles=(ask: ScopeAsk&{ route?: ProcessView }) => { setScopeAsk(ask); setPlace('files'); };
+  useEffect(() => { if(place!=='files') setScopeAsk(null); },[place]);
   const queuedTask=vaultWork.tasks.find(task=>task.lastRun?.state==='queued');
   // Files keeps its own record bar (ticket 03); Process and Explore show the drawn status line.
   const vaultProgress=<>{queuedTask && <button type="button" className="fo-textbtn" onClick={()=>openProcess({ at: 'running',taskId: queuedTask.id,runId: queuedTask.lastRun!.runId })}>{queuedTask.name}: queued</button>}{vaultWork.searched && <span>{vaultWork.searched.total.embedded} of {vaultWork.searched.total.items} searchable by meaning</span>}{vaultWork.view?.running && <button type="button" className="fo-textbtn" onClick={()=>openProcess({ at: 'running',taskId: vaultWork.view!.running!.task.id,runId: vaultWork.view!.running!.run.runId })}>{vaultWork.view.running.task.name}: {vaultWork.view.running.run.done} of {vaultWork.view.running.of}</button>}</>;
   const vaultStatus=<VaultStatus session={session} work={vaultWork} onWork={openProcess} />;
   /** Where the next vault opens: Models, right after New vault saved starter tasks. */
   const openOn=useRef<Place|null>(null);
-  useEffect(() => { setPlace(openOn.current??'files'); setProcessView(WORKLIST); openOn.current=null; },[openedId]);
+  useEffect(() => { setPlace(openOn.current??'files'); setProcessView(WORKLIST); setScopeAsk(null); openOn.current=null; },[openedId]);
   const inVault=app.view==='folder'&&!app.atStart&&!creating&&app.panel!=='get-started'&&!!session.current;
   /** The three places of an open vault, as commands (View menu and palette), keyless by default. */
   // Accept, Reject and Next, offered by the triage view while it shows and can act.
@@ -337,9 +344,9 @@ export default function MediaWellApp() {
     ...(place==='models'? triageCommands:[]),
     { id: 'place-files',label: 'Show Files',shortcut: '',run: () => setPlace('files') },
     { id: 'place-process',label: 'Show Process and triage',shortcut: '',run: () => openProcess() },
-    { id: 'place-explore',label: 'Show Explore',shortcut: '',run: () => { setFindQuery(''); setPlace('find'); } },
+    { id: 'place-explore',label: 'Show Explore',shortcut: '',run: () => { setFindQuery(''); setFindMethod('meaning'); setPlace('find'); } },
   ]:[];
-  const commands=[...app.commands.map(command => command.id==='browse-open'&&exampleOpen? { ...command,run: () => { const gate=leaveExample();
+  const commands=[...app.commands.map(command => command.id==='browse-process-selected'&&inVault? { ...command,run: () => chooseFiles({ purpose: 'catalogue',items: [...app.browse.selection],from: 'files' }) }:command.id==='browse-open'&&exampleOpen? { ...command,run: () => { const gate=leaveExample();
         if(gate===true)
           command.run();
         else
@@ -356,7 +363,7 @@ export default function MediaWellApp() {
     else if(kind==='image')
       app.browse.openPicture(item.id);
     else if(isReadableDocument(item))
-      app.browse.openDocument(item.id,hit?.place.page);
+      app.browse.openDocument(item.id,hit?.place.page??hit?.place.slide);
     else
       app.browse.select(item.id,true);
   };
@@ -461,10 +468,11 @@ export default function MediaWellApp() {
     </div>;
   if(app.view==='folder'&&app.panel!=='get-started'&&session.current&&place!=='files') {
     const here={ ...shell,findInput: app.queryInput };
-    const selectedProcessing=() => {const captured=[...app.browse.selection];setPlace('files');app.browse.registration.close();void app.browse.task.open(captured);};
+    // The catalogue route (transcription and image indexing) keeps its panels; Choose files comes first.
+    const selectedProcessing=() => chooseFiles({ purpose: 'catalogue',items: [...app.browse.selection],from: 'process' });
     const processing=() => {
       const captured=session.current!.view.folders.flatMap(folder=>folder.location ? app.browse.state.collections[folder.location.locationId]?.items ?? [] : []).filter(item=>item.kind==='audio'||item.kind==='video');
-      setPlace('files');app.browse.registration.close();void app.browse.task.open(captured);
+      chooseFiles({ purpose: 'catalogue',items: captured,from: 'process' });
     };
     return <div className="mw-app mw-view-folder">
       {place==='models'&&<ModelsScreen
@@ -474,7 +482,8 @@ export default function MediaWellApp() {
         selectedCount={app.browse.selection.length}
         onSelected={selectedProcessing}
         status={vaultStatus}
-        onExplore={() => { setFindQuery(''); setPlace('find'); }}
+        onExplore={() => { setFindQuery(''); setFindMethod('meaning'); setPlace('find'); }}
+        onExploreWords={() => { setFindQuery(''); setFindMethod('words'); setPlace('find'); }}
         key={session.current.view.vaultId}
         session={session}
         shell={here}
@@ -487,6 +496,7 @@ export default function MediaWellApp() {
         onShelf={id => { setShelfFocus(id??null); setPlace('shelf'); }}
         onProcessing={processing}
         onCommands={setTriageCommands}
+        onScope={route => chooseFiles({ purpose: 'task',items: [],paths: route.edits?.scope.type==='selection'&&Array.isArray(route.edits.scope.paths)? route.edits.scope.paths as string[]:[],from: 'process',route })}
         original={path => { const item=locate(app.browse,session.current!.view as never,path);
           return item? { name: item.name,previewUrl: item.previewUrl,open: () => showItem(item,null) }:null; }} />}
       {place==='shelf'&&<ShelfScreen shell={here} focusId={shelfFocus} onBack={() => setPlace('models')} onProcessing={processing} />}
@@ -495,13 +505,46 @@ export default function MediaWellApp() {
         browse={app.browse}
         shell={here}
         initial={findQuery}
+        initialMethod={findMethod}
         status={vaultStatus}
-        onBack={() => setPlace('files')}
+        itemsLine={vaultItemsLine(app.browse)}
+        onVaults={toVaults}
+        onNew={() => setCreating(true)}
+        onSwitch={id => void session.enter(id)}
+        onFiles={() => setPlace('files')}
+        onModels={() => openProcess()}
         onOpenHere={showItem}
         onOpenElsewhere={(id,hit) => { pendingHit.current={ vaultId: id,hit,until: Date.now()+30000 };
           void session.enter(id).then(done => { if(!done)
             pendingHit.current=null; }); }}
         onMakeSearchable={() => openProcess({ at: 'searchable' })} />}
+      {overlays}
+    </div>;
+  }
+  if(app.view==='folder'&&app.panel!=='get-started'&&session.current&&scopeAsk) {
+    const ask=scopeAsk;
+    return <div className="mw-app mw-view-folder">
+      <ScopeReview
+        key={session.current.view.vaultId}
+        session={session}
+        browse={app.browse}
+        shell={{ ...shell,findInput: app.queryInput }}
+        ask={ask}
+        status={vaultStatus}
+        onVaults={toVaults}
+        onNew={() => setCreating(true)}
+        onSwitch={id => void session.enter(id)}
+        onConfirm={({ paths,items }) => {
+          setScopeAsk(null);
+          if(ask.purpose==='task')
+            openProcess({ ...(ask.route??{ at: 'task' }),at: 'task',scope: { type: 'selection',paths } });
+          else { app.browse.registration.close(); void app.browse.task.open(items); }
+        }}
+        onCancel={() => { setScopeAsk(null); if(ask.from==='process')
+          openProcess(ask.route??processView); }}
+        onFiles={() => setScopeAsk(null)}
+        onProcess={() => openProcess()}
+        onExplore={() => { setFindQuery(''); setFindMethod('meaning'); setPlace('find'); }} />
       {overlays}
     </div>;
   }
@@ -516,7 +559,8 @@ export default function MediaWellApp() {
         onSwitch={id => void session.enter(id)}
         status={vaultProgress}
         onModels={() => openProcess()}
-        onFind={query => { setFindQuery(query); setPlace('find'); }}
+        files={{ running: vaultWork.view?.running ? { name: vaultWork.view.running.task.name, done: vaultWork.view.running.run.done, of: vaultWork.view.running.of } : null, onProcessSelected: () => chooseFiles({ purpose: 'task', items: [...app.browse.selection], from: 'files' }), onProcess: () => openProcess() }}
+        onFind={query => { setFindQuery(query); setFindMethod('meaning'); setPlace('find'); }}
         onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }}
         banners={banners}
         aside={<SetupPanel

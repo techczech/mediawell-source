@@ -296,6 +296,16 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
     record: { ...described(vault.record.path), ...stateOf(checks[vault.folders.length]) },
   });
   const stored = vault => [...vault.folders, vault.record];
+  // An open vault's checked record folder, the folders that are here now (possibly none) and the ids of all its stored folders, or null.
+  const placeOf = async id => {
+    const vault = vaultIn(await file.read(), vaultId(id));
+    if (!grants.has(id)) return null;
+    const checks = await Promise.all(stored(vault).map(entry => inspect(entry, { probe: true })));
+    const place = (entry, check) => ({ path: entry.path, device: check.device, inode: entry.inode });
+    const record = checks[vault.folders.length];
+    const folders = vault.folders.flatMap((folder, index) => checks[index].state === 'available' ? [{ id: folder.id, ...place(folder, checks[index]) }] : []);
+    return record.state === 'available' ? { epoch: workEpoch, record: place(vault.record, record), folders, members: vault.folders.map(folder => folder.id) } : null;
+  };
 
   // A device number found stale (same volume, same inode) replaces the stored one.
   function refreshed(vault, checks) {
@@ -801,14 +811,14 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
     // as it does on open. Null when the vault is not open or its record folder is away: a task has
     // nowhere to write.
     workPlace: id => serial(async () => {
-      const vault = vaultIn(await file.read(), vaultId(id));
-      if (!grants.has(id)) return null;
-      const checks = await Promise.all(stored(vault).map(entry => inspect(entry, { probe: true })));
-      const place = (entry, check) => ({ path: entry.path, device: check.device, inode: entry.inode });
-      const record = checks[vault.folders.length];
-      const folders = vault.folders.flatMap((folder, index) => checks[index].state === 'available' ? [{ id: folder.id, ...place(folder, checks[index]) }] : []);
-      return record.state === 'available' && folders.length ? { epoch: workEpoch, record: place(vault.record, record), folders } : null;
+      const { members, ...found } = await placeOf(id) ?? {};
+      return found.folders?.length ? found : null;
     }),
+
+    // Where an open vault's records are, for reading one item's record (main process only): the workPlace, plus
+    // `members`, the ids of every folder stored in the vault, away or not. A record of an away folder stays readable
+    // from the record folder; its original is not reached. Null when the vault is not open or its record folder is away.
+    recordPlace: id => serial(() => placeOf(id)),
 
     // Whether what was looked up at `epoch` still stands. Not queued, and it reads no file: it is the
     // last step before a search's results reach the window, so a release before it wins.
