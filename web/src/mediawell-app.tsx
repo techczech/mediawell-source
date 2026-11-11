@@ -27,6 +27,7 @@ import { vaultItemsLine } from './vault-frame';
 import { isReadableDocument } from './document-screen';
 import type { CollectionItem } from './mediawell-browse-state';
 import { STARTERS,type FindHit } from './tasks-api';
+import type { SourceRoutes } from './source-record';
 import { ScopeReview,type ScopeAsk } from './files-scope-review';
 import './mediawell-views.css';
 import logo from './assets/mediawell-logo';
@@ -355,7 +356,18 @@ export default function MediaWellApp() {
   const overlays=<Overlays app={app} commands={commands} />;
   /** A result of a vault that was not open: waits for that vault's folders to be listed, then opens it at its moment or page. */
   const pendingHit=useRef<{ vaultId: string; hit: FindHit; until: number }|null>(null);
-  const showItem=(item: CollectionItem,hit: FindHit|null) => {
+  // An item opened from Explore or triage: its record panel offers the way back there. Back in the gallery forgets it.
+  const [cameFrom,setCameFrom]=useState<'find'|'models'|null>(null);
+  useEffect(() => { if(app.browse.mode==='gallery') setCameFrom(null); },[app.browse.mode]);
+  useEffect(() => setCameFrom(null),[openedId]);
+  const waitingTasks=(vaultWork.view?.lines??[]).filter(line => line.task.review&&line.waitingCount>0);
+  const sourceRoutes: SourceRoutes={
+    // At the task the item's waiting results came from; a record that does not say (an older engine) opens at the only task waiting, if one.
+    onReview: taskId => openProcess({ at: 'triage',taskId: taskId??(waitingTasks.length===1? waitingTasks[0].task.id:undefined) }),
+    returnTo: !cameFrom? null:{ label: cameFrom==='find'? 'Back to Explore':'Back to Process and triage',go: () => { app.browse.setMode('gallery'); setPlace(cameFrom); } },
+  };
+  const showItem=(item: CollectionItem,hit: FindHit|null,from: 'find'|'models'|null=null) => {
+    setCameFrom(from);
     setPlace('files');
     const kind=item.kind;
     if(kind==='audio'||kind==='video')
@@ -400,7 +412,7 @@ export default function MediaWellApp() {
     const item=locate(app.browse,open.view as never,wait.hit.path);
     if(item) {
       pendingHit.current=null;
-      showItem(item,wait.hit);
+      showItem(item,wait.hit,'find');
     }
     else if(Date.now()>wait.until)
       pendingHit.current=null;
@@ -498,7 +510,7 @@ export default function MediaWellApp() {
         onCommands={setTriageCommands}
         onScope={route => chooseFiles({ purpose: 'task',items: [],paths: route.edits?.scope.type==='selection'&&Array.isArray(route.edits.scope.paths)? route.edits.scope.paths as string[]:[],from: 'process',route })}
         original={path => { const item=locate(app.browse,session.current!.view as never,path);
-          return item? { name: item.name,previewUrl: item.previewUrl,open: () => showItem(item,null) }:null; }} />}
+          return item? { name: item.name,previewUrl: item.previewUrl,open: () => showItem(item,null,'models') }:null; }} />}
       {place==='shelf'&&<ShelfScreen shell={here} focusId={shelfFocus} onBack={() => setPlace('models')} onProcessing={processing} />}
       {place==='find'&&<FindScreen
         session={session}
@@ -513,7 +525,7 @@ export default function MediaWellApp() {
         onSwitch={id => void session.enter(id)}
         onFiles={() => setPlace('files')}
         onModels={() => openProcess()}
-        onOpenHere={showItem}
+        onOpenHere={(item,hit,searched) => { if(searched) { setFindQuery(searched.query); setFindMethod(searched.method); } showItem(item,hit,'find'); }}
         onOpenElsewhere={(id,hit) => { pendingHit.current={ vaultId: id,hit,until: Date.now()+30000 };
           void session.enter(id).then(done => { if(!done)
             pendingHit.current=null; }); }}
@@ -561,6 +573,7 @@ export default function MediaWellApp() {
         onModels={() => openProcess()}
         files={{ running: vaultWork.view?.running ? { name: vaultWork.view.running.task.name, done: vaultWork.view.running.run.done, of: vaultWork.view.running.of } : null, onProcessSelected: () => chooseFiles({ purpose: 'task', items: [...app.browse.selection], from: 'files' }), onProcess: () => openProcess() }}
         onFind={query => { setFindQuery(query); setFindMethod('meaning'); setPlace('find'); }}
+        routes={sourceRoutes}
         onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }}
         banners={banners}
         aside={<SetupPanel

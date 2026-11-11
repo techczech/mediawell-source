@@ -8,6 +8,7 @@ import type { PreviewQueue } from './mediawell-browse-previews';
 import { folderSummary, groupCollection, type CollectionItem } from './mediawell-browse-state';
 import { FilesEmpty, FilesInspector, type FilesWork } from './files-record';
 import { useItemRecord, useRecordCaptions } from './files-record-reads';
+import type { SourceEvidence, SourceRoutes } from './source-record';
 import type { VaultSession } from './vault-session';
 import { awayWords, foldersLine, plural, vaultAwayShort, vaultPath, type VaultFolder } from './vault-api';
 import './vault-screens.css';
@@ -34,6 +35,8 @@ export type VaultFrame = {
   /** A tile's caption from its record, or null to keep the tile's own line; `onShown` names the tiles in view. */
   caption?: (item: CollectionItem) => string | null;
   onShown?: (items: CollectionItem[]) => void;
+  /** The picture, document and recording screens: the record of the item in view, beside its evidence. Null for any other item. */
+  source?: (item: CollectionItem) => SourceEvidence | null;
 };
 
 /** Closes a popover on a click outside it or Escape. */
@@ -189,11 +192,13 @@ function RecordBar({ session }: { session: VaultSession }) {
 }
 
 /** Everything the folder screen takes from a vault. A vault is the session's `current`; the group is its open folders. */
-export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onModels, onFind, heading, files }: {
+export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onModels, onFind, heading, files, routes }: {
   session: VaultSession; browse: BrowseController; onVaults: () => void; onNew: () => void; onSwitch: (id: string) => void; onModels?: () => void; onFind?: (query: string) => void;
   heading: RefObject<HTMLHeadingElement | null>;
   /** Where Files hands over to work, and the job running now. */
   files?: FilesWork;
+  /** Where the record panel of an open item leads: triage, and back to where it was opened from. */
+  routes?: SourceRoutes;
 }): VaultFrame {
   const [which, setWhich] = useState<'rename' | 'remove' | null>(null);
   const dialogs = { which, set: setWhich };
@@ -218,8 +223,13 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
     away={disconnected && home ? { folderId: home.folderId, folderName: home.name } : null} work={files ?? null}
     canOpen={!!single && canOpen(single.id)} onOpen={() => single && openOriginal(single.id)} onReconnect={id => void session.relocate(id)} reconnecting={!!session.opening}
     onClose={browse.clearSelection} />;
+  // The viewers show the same read: in a viewer the one item in view is the selection.
+  const source: VaultFrame['source'] = item => single && item.id === single.id ? {
+    read, onReview: routes?.onReview, returnTo: routes?.returnTo ?? null,
+    away: disconnected && home ? { folderName: home.name, onReconnect: () => void session.relocate(home.folderId), reconnecting: !!session.opening } : null,
+  } : null;
   return {
-    inspect, caption: captions.caption, onShown: captions.want,
+    inspect, source, caption: captions.caption, onShown: captions.want,
     emptyGallery: away.length < open.view.folders.length ? <FilesEmpty busy={!!session.opening} onChoose={() => void session.addFolder()} /> : undefined,
     back: { label: 'Your vaults', onBack: onVaults },
     location: <>

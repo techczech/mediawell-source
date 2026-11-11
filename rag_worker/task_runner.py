@@ -23,6 +23,7 @@ main what will leave, with a one-use nonce that goes no further than main, and `
 answer. The confirmation covers one launch of one run, so a run that stops short asks again for
 what is left, and a schedule can never give one.
 """
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
@@ -1181,9 +1182,14 @@ class TaskRuns:
                              'provider': capped(active['provider'], 200) if isinstance(active.get('provider'), str) else None,
                              'instructionVersion': capped(active.get('instruction_version'), 200), 'generatedAt': capped(active.get('generated_at'), 40)})
         machine_tags = dict.fromkeys(tag for entry in entries.values() for tag in (((entry or {}).get('active') or {}).get('tags') or ()))
+        # Which tasks the waiting proposals came from, most first, so a link to review can open the right queue.
+        # A proposal with no task is counted in `pending` only.
+        pending = record.pending_proposals() if record else []
+        by_task = Counter(p['task'] for p in pending if isinstance(p.get('task'), str) and 0 < len(p['task']) <= 200)
+        pending_tasks = [{'taskId': task, 'count': n} for task, n in by_task.most_common(ITEM_FIELDS)]
         original, checked = self._original_state(path, parts, record)
         return {'path': path, 'kind': record.meta['kind'] if record else kind_for(parts[-1]), 'original': original, 'checked': checked,
-                'accepted': accepted, 'pending': len(record.pending_proposals()) if record else 0,
+                'accepted': accepted, 'pending': len(pending), 'pendingTasks': pending_tasks,
                 'tags': {'person': tag_list(record.tags if record else ()), 'machine': tag_list(machine_tags)},
                 'notes': capped(record.notes if record else ''), 'revision': record._base if record else None, 'shortened': cut[0]}
 
