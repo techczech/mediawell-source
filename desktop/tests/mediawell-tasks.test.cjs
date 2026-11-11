@@ -5,6 +5,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 
 const tasks = () => import('../mediawell-tasks.mjs');
+const MEMBERS = ['1'.repeat(32), '2'.repeat(32)];
 const PLACE = { record: { path: '/made-up/record', device: '1', inode: '2' }, folders: [{ id: '1'.repeat(32), path: '/made-up/one', device: '1', inode: '3' }] };
 
 function fixture({ started = {}, places = {}, opened = ['a', 'b'] } = {}) {
@@ -14,7 +15,7 @@ function fixture({ started = {}, places = {}, opened = ['a', 'b'] } = {}) {
     if (body.verb === 'tick') return Response.json({ started: started[body.vaultId] ?? null });
     return Response.json({ ok: true });
   } };
-  const vaults = { workPlace: async id => (id in places ? places[id] : PLACE), opened: () => opened, stillHeld: () => true };
+  const vaults = { workPlace: async id => (id in places ? places[id] : PLACE), recordPlace: async id => (id in places ? places[id] && { ...places[id], members: MEMBERS } : { ...PLACE, members: MEMBERS }), opened: () => opened, stillHeld: () => true };
   return { calls, runtime, vaults };
 }
 
@@ -98,7 +99,7 @@ for (const verb of ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecor
           controller.close();
         } }));
       } };
-      const vaults = { workPlace: async () => ({ ...PLACE, epoch: 7 }), stillHeld: (id, epoch) => id === 'a' && epoch === 7 && held };
+      const vaults = { workPlace: async () => ({ ...PLACE, epoch: 7 }), recordPlace: async () => ({ ...PLACE, epoch: 7, members: MEMBERS }), stillHeld: (id, epoch) => id === 'a' && epoch === 7 && held };
       const authority = createTaskAuthority({runtime, vaults});
       const values = { reviewItems: ['task'], itemRecord: ['1'.repeat(32) + '/Canal-01.jpg'], recordStates: [['1'.repeat(32) + '/Canal-01.jpg']] }[verb] ?? [];
       const pending = authority[verb]('a', ...values);
@@ -148,6 +149,23 @@ test('Files record reads carry only a vault path and accept no extra arguments',
   assert.throws(() => handlers.get('mediawell:task-recordStates')('trusted', 'a', [path], 'more'), /Invalid task request/);
   assert.throws(() => handlers.get('mediawell:task-itemRecord')('untrusted', 'a', path), /Untrusted frame/);
   assert.equal(calls.length, 2);
+});
+
+test('a record read goes with the stored folders from main, so an away folder keeps its records; other verbs do not', async () => {
+  const { createTaskAuthority } = await tasks();
+  const awayPlace = { ...PLACE, folders: [], members: MEMBERS };
+  const { calls, runtime, vaults } = fixture({ places: {} });
+  vaults.workPlace = async () => null;            // every folder away: no work can be placed
+  vaults.recordPlace = async () => awayPlace;     // the record folder is here
+  const authority = createTaskAuthority({ runtime, vaults });
+  const path = '2'.repeat(32) + '/Canal-01.jpg';
+  await authority.itemRecord('a', path);
+  await authority.recordStates('a', [path]);
+  assert.deepEqual(calls.map(([, body]) => body), [
+    { vaultId: 'a', verb: 'itemRecord', args: { path }, ...awayPlace },
+    { vaultId: 'a', verb: 'recordStates', args: { paths: [path] }, ...awayPlace }]);
+  await assert.rejects(authority.list('a'), /not open/);
+  assert.equal(calls.length, 2, 'a verb that needs the folders sends nothing');
 });
 
 test('the preload exposes the Files record reads as task verbs', async () => {

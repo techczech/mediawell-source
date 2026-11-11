@@ -396,8 +396,10 @@ export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; 
  *  characters; `shortened` says when anything was. Read only: nothing here can change the record. */
 export type AcceptedEntry = { field: string; text: string; model: string; provider: string | null; instructionVersion: string; generatedAt: string };
 export type ItemRecord = {
-  path: string; kind: Kind; original: 'available' | 'missing' | 'changed'; accepted: AcceptedEntry[]; pending: number;
+  path: string; kind: Kind; original: 'available' | 'missing' | 'changed' | 'away'; accepted: AcceptedEntry[]; pending: number;
   tags: { person: string[]; machine: string[] }; notes: string; revision: string | null; shortened?: boolean;
+  /** False when the original was found but not compared with its record in full: too large, or it changed while read. */
+  checked?: boolean;
 };
 /** A tile's caption (`recordStates`, at most 120 paths a call): the accepted fields and waiting results. An item whose record could not be read is absent. */
 export type RecordState = { fields: string[]; pending: number };

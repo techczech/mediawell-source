@@ -33,6 +33,7 @@ const VERBS = {
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
   itemRecord: ['path'], recordStates: ['paths'],
 };
+const RECORD_READS = ['itemRecord', 'recordStates'];
 const FIND_FIELDS = ['query', 'picture', 'kinds', 'limit', 'method'];
 
 
@@ -83,7 +84,9 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
   // The reply and the grant it was asked under. `before` is the last check before the engine is asked: nothing is
   // awaited between it and the request.
   async function send(id, verb, args, before = null) {
-    const place = await vaults.workPlace(id);
+    // A record read goes where the vault's records are, with the ids of all its stored folders: the record of an
+    // original whose folder is away stays readable. Every other verb needs the folders that are here.
+    const place = await (RECORD_READS.includes(verb) ? vaults.recordPlace(id) : vaults.workPlace(id));
     if (!place) throw new BrowseRefused(AWAY);
     before?.();
     const epoch = place.epoch;

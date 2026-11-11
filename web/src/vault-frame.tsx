@@ -6,7 +6,8 @@ import { Check, ChevronDown, Layers, HardDrive, Plus, TriangleAlert, X } from 'l
 import type { BrowseController } from './mediawell-browse-controller';
 import type { PreviewQueue } from './mediawell-browse-previews';
 import { folderSummary, groupCollection, type CollectionItem } from './mediawell-browse-state';
-import { FilesEmpty, FilesInspector, useItemRecord, useRecordCaptions, type FilesWork } from './files-record';
+import { FilesEmpty, FilesInspector, type FilesWork } from './files-record';
+import { useItemRecord, useRecordCaptions } from './files-record-reads';
 import type { VaultSession } from './vault-session';
 import { awayWords, foldersLine, plural, vaultAwayShort, vaultPath, type VaultFolder } from './vault-api';
 import './vault-screens.css';
@@ -214,7 +215,7 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
   const disconnected = !!single && (home?.state === 'away' || (single.locationId ? browse.state.collections[single.locationId]?.root === 'unavailable' : false) || single.availability === 'offline');
   const silent = open.view.folders.filter(entry => entry.state === 'available' && entry.location && browse.state.collections[entry.location.locationId]?.root === 'unavailable');
   const inspect: VaultFrame['inspect'] = ({ queue, canOpen, open: openOriginal }) => <FilesInspector items={browse.selection} item={single} queue={queue} read={read}
-    away={disconnected && home ? { folderId: home.folderId, folderName: home.name } : null} recordName={open.view.record.name} work={files ?? null}
+    away={disconnected && home ? { folderId: home.folderId, folderName: home.name } : null} work={files ?? null}
     canOpen={!!single && canOpen(single.id)} onOpen={() => single && openOriginal(single.id)} onReconnect={id => void session.relocate(id)} reconnecting={!!session.opening}
     onClose={browse.clearSelection} />;
   return {

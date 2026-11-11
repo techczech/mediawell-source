@@ -152,7 +152,6 @@ const described = (path: string): ItemRecord => ({ ...bare(path), revision: 'f'.
     { field: 'tags', text: 'bridge, canal', model: 'Qwen2.5-VL 3B', provider: null, instructionVersion: 'list-topics.1', generatedAt: '2026-11-10T09:01:00Z' }],
   tags: { person: ['my walk'], machine: ['bridge', 'canal'] }, notes: 'Taken on the towpath.' });
 const picsSpec = (items = PICS_NAMES.length): Spec => ({ id: PICS, name: 'My pics', used: 0, folders: [{ name: 'Pictures', path: '~/Pictures/My pics', disk: null, items, names: PICS_NAMES }], record: { name: 'My pics record', path: '~/Pictures/My pics record', disk: null } });
-const awayRefusal = () => refuse("This item is not in this vault's folders.");
 const runningTask = { id: 'describe-pictures', name: 'Describe pictures', instruction: 'Describe it.', scope: { type: 'kind', kinds: ['image'] }, schedule: 'manual', review: true, created_at: '2026-11-10', version: 1,
   model: { source: 'multiwell', id: 'generation' }, output: { kind: 'description', field: 'description' },
   lastRun: { runId: 'run1', taskId: 'describe-pictures', mode: 'run', state: 'running', reason: null, review: true, total: 65, done: 12, skipped: 0, failed: 0, remaining: 53, sent: null, createdAt: '2026-11-10', finishedAt: null } };
@@ -164,10 +163,10 @@ const tasksFake = {
   searchCoverage: async () => noSearch(),
   searchPlan: async () => ({ blocked: null, model: { name: 'Recording search', status: 'ready', sizeBytes: 0, downloadBytes: 0 }, items: 6, toDo: {}, coverage: noSearch(), time: { measured: false, items: 6 }, runs: 'this-mac', leaves: false, rebuild: { needed: false, vectors: 0, cost: '' } }),
   searchReadiness: async () => ({ blocked: null, model: { name: 'Recording search', status: 'ready', sizeBytes: 0, downloadBytes: 0 } }),
-  itemRecord: async (_vault: string, path: string) => { files.calls.push(`itemRecord:${path.split('/').pop()}`); if (files.away.size) throw awayRefusal(); return files.records[path] ?? bare(path); },
+  // As the engine answers once main sends the stored folders: an away folder's record is read, its original is not reached.
+  itemRecord: async (_vault: string, path: string) => { files.calls.push(`itemRecord:${path.split('/').pop()}`); const found = files.records[path] ?? bare(path); return files.away.size ? { ...found, original: 'away', checked: false } : { ...found, checked: true }; },
   recordStates: async (_vault: string, paths: string[]) => {
     files.calls.push(`recordStates:${paths.length}`);
-    if (files.away.size) throw awayRefusal();
     return Object.fromEntries(paths.map(path => [path, files.records[path] ? { fields: files.records[path].accepted.map(entry => entry.field), pending: files.records[path].pending } : { fields: [], pending: 0 }]));
   },
 } as unknown as TaskBridge;
@@ -529,6 +528,17 @@ async function checks() {
     await until(() => q('.fr-notice[data-state=away]'), 'the disconnected notice', 20000);
     check(text('.fr-notice[data-state=away]').includes('Pictures folder is disconnected.'), 'the notice names the folder');
     check(text('.fr-inspector').includes('A footbridge crosses a canal.') && text('.fr-inspector').includes('original in a disconnected folder'), 'the record already read stays readable');
+    // A record not read before the folder went away is read now, from the record folder.
+    files.records[picsPath('Street-02.jpg')] = described(picsPath('Street-02.jpg'));
+    await pick('Canal-01.jpg');   // deselect
+    await pick('Street-02.jpg');
+    await until(() => text('.fr-inspector').includes('Street-02.jpg') && text('.fr-inspector').includes('A footbridge'), 'an uncached record after disconnection');
+    check(text('.fr-inspector').includes('original in a disconnected folder') && !text('.fr-inspector').includes('read again when'), 'the record is read while the folder is away, with no fallback words');
+    // Leaving Files and coming back: the inspector is new, and still reads the record.
+    await click('.vf-places button', 'Process and triage');
+    await until(() => q('.vf-places button[aria-pressed=true]')?.textContent === 'Process and triage', 'Process and triage');
+    await click('.vf-places button', 'Files');
+    await until(() => q('.fr-inspector') && text('.fr-inspector').includes('A footbridge'), 'the record after leaving and returning to Files');
     check(!q('.vf-note.banner') && !all('.mw-banner').some(banner => banner.textContent!.includes('Folder unavailable')), 'the notice is in the inspector, not a banner');
     check(text('.aw-status').includes('Pictures folder is disconnected.') && (byText('.fr-actions button', 'Open original', false) as HTMLButtonElement).disabled, 'the bottom status says so too, and the original cannot be opened while away');
     await click('.fr-notice button', 'Reconnect source');

@@ -20,7 +20,7 @@ import threading
 from fastapi import APIRouter, HTTPException, Path, Query, Request
 from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, model_validator
 
@@ -180,7 +180,8 @@ class TaskRequest(BaseModel):
     verb: StrictStr = Field(max_length=32)
     args: dict
     record: TaskFolder
-    folders: list[TaskFolder] = Field(min_length=1, max_length=64)
+    folders: list[TaskFolder] = Field(max_length=64)    # at least one, except for a record read
+    members: list[Annotated[StrictStr, Field(pattern=ID)]] | None = Field(default=None, min_length=1, max_length=64)  # record reads only
 
 
 # A task verb from main, which re-checked the vault's folders just now and sends where they are.
@@ -189,11 +190,13 @@ class TaskRequest(BaseModel):
 async def task(request: Request):
     _authorised(request)
     body = await _body(request, TaskRequest, MAX_TASK_BYTES)
-    if any(folder.id is None for folder in body.folders):
+    from .task_runner import READ_ONLY_VERBS, RECORD_VERBS, Place, handle
+    # A record read carries the vault's stored folder ids, and may have no folder here; every other verb needs one.
+    record_read = body.verb in RECORD_VERBS
+    if any(folder.id is None for folder in body.folders) or (body.members is not None) != record_read or not (record_read or body.folders):
         raise HTTPException(422, 'Invalid request. Check the selected values and retry.')
     from .desktop_api import manager, safe_control
-    from .task_runner import READ_ONLY_VERBS, Place, handle
-    place = Place(body.vaultId, body.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in body.folders), body.epoch)
+    place = Place(body.vaultId, body.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in body.folders), body.epoch, tuple(body.members or ()))
     if body.verb in READ_ONLY_VERBS:
         return await run_in_threadpool(_unlocked, lambda: handle(manager, place, body.verb, body.args))
     return await run_in_threadpool(safe_control, lambda: handle(manager, place, body.verb, body.args))

@@ -4,6 +4,7 @@ Most tests call the runner's own loop. `test_through_job_manager` starts the rea
 JobManager, with the fake model planted by a temporary `sitecustomize`, since nothing in the app
 may offer a way to name one.
 """
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -1199,6 +1200,13 @@ class RouteTests(unittest.TestCase):
                 body['verb'] = 'nonsense'
                 assert client.post('/api/browse-control/task', json=body, headers=allowed).status_code == 409
                 assert client.post('/api/browse-control/task', json=dict(body, folders=[where(folder)]), headers=allowed).status_code == 422
+                # A record read carries the stored folder ids and may have no folder here; nothing else may.
+                read = dict(body, verb='itemRecord', args=dict(path='2' * 32 + '/away.jpg'), folders=[], members=['1' * 32, '2' * 32])
+                away = client.post('/api/browse-control/task', json=read, headers=allowed)
+                assert away.status_code == 200 and away.json()['original'] == 'away', away.text
+                assert client.post('/api/browse-control/task', json=dict(read, members=None), headers=allowed).status_code == 422
+                assert client.post('/api/browse-control/task', json=dict(body, verb='list', args={}, folders=[]), headers=allowed).status_code == 422
+                assert client.post('/api/browse-control/task', json=dict(body, verb='list', args={}, members=['1' * 32]), headers=allowed).status_code == 422
             print('passed')
         ''')
         with tempfile.TemporaryDirectory() as directory:
@@ -1325,6 +1333,11 @@ class ProcessTriageTests(Base):
 class FilesRecordTests(Base):
     """What Files reads of a record: itemRecord and recordStates, read only, bounded and fenced to the folders."""
 
+    def verb(self, verb, here=(ONE, TWO), **args):
+        """A record read as main sends it: the folders that are here, and the ids of every stored folder."""
+        place = self.place()
+        return handle(self.manager, Place(place.vault_id, place.record, tuple(f for f in place.folders if f['id'] in here), place.epoch, (ONE, TWO)), verb, args)
+
     def recorded(self, rel='Canal-01.jpg', data='synthetic picture bytes'):
         write(self.one, rel, data)
         path = f'{ONE}/{rel}'
@@ -1348,7 +1361,7 @@ class FilesRecordTests(Base):
                                                'instructionVersion': 'describe.1', 'generatedAt': '2026-11-10T09:00:00Z'})
         self.assertNotIn('NO ENTRY', json.dumps(seen['accepted']))
         self.assertEqual(seen['pending'], 1)
-        self.assertEqual((seen['kind'], seen['original'], seen['shortened']), ('image', 'available', False))
+        self.assertEqual((seen['kind'], seen['original'], seen['checked'], seen['shortened']), ('image', 'available', True, False))
         self.assertEqual(seen['revision'], self.store().load(path)._base)
         self.assertEqual(self.verb('recordStates', paths=[path, f'{ONE}/none.jpg']), {path: {'fields': ['description', 'tags'], 'pending': 1}, f'{ONE}/none.jpg': {'fields': [], 'pending': 0}})
 
@@ -1398,6 +1411,53 @@ class FilesRecordTests(Base):
         self.assertEqual(seen['original'], 'missing')
         self.assertEqual(seen['accepted'][0]['text'], 'A footbridge crosses a canal.')
         self.assertEqual(self.verb('recordStates', paths=[path])[path]['fields'], ['description', 'tags'])
+
+    def test_a_record_stays_readable_when_its_folder_is_away(self):
+        path = self.recorded()
+        before = self.tree()
+        for here in ((TWO,), ()):     # one folder away, then every folder away
+            seen = self.verb('itemRecord', here=here, path=path)
+            self.assertEqual((seen['original'], seen['checked']), ('away', False))
+            self.assertEqual(seen['accepted'][0]['text'], 'A footbridge crosses a canal.')
+            self.assertEqual(self.verb('recordStates', here=here, paths=[path])[path], {'fields': ['description', 'tags'], 'pending': 1})
+        self.assertEqual(self.tree(), before)
+        with self.assertRaises(TaskError):
+            self.verb('itemRecord', here=(), path=f'{"3" * 32}/Canal-01.jpg')
+
+    def test_only_record_reads_take_the_stored_folders(self):
+        place = self.place()
+        with self.assertRaises(TaskError):
+            handle(self.manager, place, 'itemRecord', {'path': f'{ONE}/Canal-01.jpg'})
+        with self.assertRaises(TaskError):
+            handle(self.manager, Place(place.vault_id, place.record, place.folders, place.epoch, (ONE, TWO)), 'list', {})
+        with self.assertRaises(TaskError):   # a folder here that main did not name as stored
+            handle(self.manager, Place(place.vault_id, place.record, place.folders, place.epoch, (ONE,)), 'itemRecord', {'path': f'{ONE}/Canal-01.jpg'})
+
+    def test_the_comparison_reads_at_most_the_budget_and_says_when_it_did_not_check(self):
+        path = self.recorded(data='x' * 64)
+        with mock.patch.object(runner, 'FINGERPRINT_LIMIT', 16):
+            self.assertEqual([self.verb('itemRecord', path=path)[key] for key in ('original', 'checked')], ['available', False])
+        real = RecordStore.opened
+        reads, opened = [], []
+
+        @contextmanager
+        def growing(store, rel):
+            with real(store, rel) as found:
+                opened.append(found[0])
+                with open(self.one / 'Canal-01.jpg', 'ab') as grow:    # grows after it was opened and measured
+                    grow.write(b'y' * 4096)
+                yield found
+        original_read = os.read
+        def counted(fd, size):
+            data = original_read(fd, size)
+            if fd in opened:
+                reads.append(len(data))
+            return data
+        with mock.patch.object(runner, 'FINGERPRINT_LIMIT', 1024), mock.patch.object(RecordStore, 'opened', growing), mock.patch.object(runner.os, 'read', counted):
+            seen = self.verb('itemRecord', path=path)
+        self.assertEqual((seen['original'], seen['checked']), ('available', False), 'a file that grows is not called changed')
+        self.assertTrue(opened and reads, 'the original was read on the descriptor that was opened')
+        self.assertLessEqual(sum(reads), 1025, 'the read stops at the budget')
 
     def test_reads_take_no_control_lock_and_write_nothing(self):
         self.assertLessEqual({'itemRecord', 'recordStates'}, runner.READ_ONLY_VERBS)
