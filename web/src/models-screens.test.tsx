@@ -162,8 +162,9 @@ let removeFails = false;
 
 // Processing setup (desktop/mediawell-runtime-setup.mjs) for one vault task: a synthetic plan with exact bytes, a
 // preparation that becomes verified, and an activation that makes the generation packages ready. No package exists.
-const PREPARE = { listeners: new Set<(state: SetupState) => void>(), jobs: [] as JobProgress[], slow: false };
-const setupState = (): SetupState => ({ active: { kind: 'bundled-base', groups: ['base'], identity: null }, running: null, jobs: structuredClone(PREPARE.jobs), lastOutcome: null, receipts: [], pendingActivation: false });
+// `lose`: the step whose reply is lost after main did it (a begin that left a paused stage, or a finished activation).
+const PREPARE = { listeners: new Set<(state: SetupState) => void>(), jobs: [] as JobProgress[], slow: false, lose: null as null | 'begin' | 'activate', outcome: null as SetupState['lastOutcome'] };
+const setupState = (): SetupState => ({ active: { kind: 'bundled-base', groups: ['base'], identity: null }, running: null, jobs: structuredClone(PREPARE.jobs), lastOutcome: structuredClone(PREPARE.outcome), receipts: [], pendingActivation: false });
 const changedSetup = () => { for (const listener of PREPARE.listeners) listener(setupState()); };
 const preparePlan = (taskId: string): PlanView => ({ vaultTask: { vaultId: here.vaultId, taskId, version: 1, label: `${taskId}.1`, roles: ['generation'] }, plan: hex(77), review: 'a'.repeat(64), state: 'unqualified', ready: false,
   canBegin: true, nothingToPrepare: false, alreadyActive: false, groups: ['base', 'local_generation'], active: { kind: 'bundled-base', groups: ['base'] }, roles: { generation: { provider: 'local', state: 'planned', group: 'local_generation' } },
@@ -183,6 +184,7 @@ const runtimeSetup = {
     calls.push(`setup:begin:${acknowledge.join(',')}`);
     const plan = preparePlan('describe-pictures');
     if ([...acknowledge].sort().join() !== plan.acknowledge.join()) return { refused: { code: 'acknowledge', message: 'Confirm each listed uncertainty before preparation starts.' } };
+    if (PREPARE.lose === 'begin') { PREPARE.jobs = [prepareJob(plan, 'paused', 1)]; throw new Error('Error invoking remote method: reply lost'); }
     PREPARE.jobs = [prepareJob(plan, 'downloading', 1)];
     if (!PREPARE.slow) setTimeout(() => { PREPARE.jobs = [prepareJob(plan, 'verified', 2)]; changedSetup(); }, 120);
     return structuredClone(PREPARE.jobs[0]);
@@ -195,7 +197,9 @@ const runtimeSetup = {
     calls.push('setup:activate');
     W.models = W.models.map(m => m.id === 'generation' ? { ...m, packages_ready: true, package_detail: undefined } : m);
     PREPARE.jobs[0].state = 'active';
-    return { outcome: 'activated' as const, running: { kind: 'staged' as const, id: job }, detail: 'The prepared runtime is running.', at: '2026-11-11T10:00:00Z', job };
+    PREPARE.outcome = { outcome: 'activated' as const, running: { kind: 'staged' as const, id: job }, detail: 'The prepared runtime is running.', at: '2026-11-11T10:00:00Z', job };
+    if (PREPARE.lose === 'activate') throw new Error('Error invoking remote method: reply lost');
+    return structuredClone(PREPARE.outcome);
   },
   onChanged: (listener: (state: SetupState) => void) => { PREPARE.listeners.add(listener); return () => { PREPARE.listeners.delete(listener); }; },
 };
@@ -293,7 +297,7 @@ function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: ()
 let root: ReturnType<typeof createRoot> | null = null;
 function draw(scene: string) {
   W = world(scene);
-  PREPARE.jobs = []; PREPARE.listeners.clear(); PREPARE.slow = scene === 'task-prepare-running';
+  PREPARE.jobs = []; PREPARE.listeners.clear(); PREPARE.slow = scene === 'task-prepare-running'; PREPARE.lose = null; PREPARE.outcome = null;
   here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('triage-') || scene.startsWith('task-') || scene.startsWith('blocker-') ? 'My pics' : 'Housing histories');
   offered = [];
   FOUND = found(scene);
@@ -459,6 +463,23 @@ async function checks() {
   check(!calls.some(c => /^(run|sample):/.test(c)), 'task prepare: no run after activation until the person presses Run');
   await click('Run on reviewed pictures');
   check(calls.includes('run:describe-pictures'), 'task prepare: Run runs that task');
+  // Lost replies are resolved from the setup state, never by asking again.
+  const reviewAndTick = async () => { await until(() => buttons('Review what this task needs').length > 0); await click('Review what this task needs'); await until(() => boxes().length === 3); for (const box of boxes()) box.click(); await delay(60); };
+  const count = (prefix: string) => calls.filter(c => c.startsWith(prefix)).length;
+  await scene('task-prepare', 'Define the work'); PREPARE.lose = 'begin';
+  await reviewAndTick(); await click('Download and install for this task');
+  check(await until(() => /reply was lost/.test(aside())) && !on('Download and install for this task'), 'lost begin: says the reply was lost and offers no second begin');
+  await click('Check the preparation');
+  check(await until(() => buttons('Resume').length === 1), 'lost begin: checking finds the begun preparation and shows its own controls');
+  check(!buttons('Download and install for this task').length && !document.querySelector('.pt-prepare-ack') && count('setup:begin') === 1, 'lost begin: the old plan and acknowledgements are retired, so the preparation cannot be begun twice');
+  await scene('task-prepare', 'Define the work');
+  await reviewAndTick(); PREPARE.lose = 'activate'; await click('Download and install for this task');
+  await until(() => on('Use the prepared packages')); await click('Use the prepared packages');
+  check(await until(() => /reply was lost/.test(aside())) && !on('Use the prepared packages'), 'lost activation: says the reply was lost and offers no second Use');
+  await click('Check the preparation');
+  check(await until(() => /nothing runs on its own/.test(aside())) && !buttons('Use the prepared packages').length, 'lost activation: checking completes the activation from the state');
+  check(await until(() => on('Run on reviewed pictures')), 'lost activation: readiness is read again, so Run is offered');
+  check(count('setup:activate') === 1 && !calls.some(c => /^(run|sample):/.test(c)), 'lost activation: activation is not asked again, and nothing runs');
   // A run of this task that waited for what it needs carries on through Run, which the person presses.
   await scene('task-waiting', 'Define the work');
   check(await until(() => !!document.querySelector('[data-waiting]') && on('Run on reviewed pictures')), 'task waiting: the waiting run is named and Run is offered');

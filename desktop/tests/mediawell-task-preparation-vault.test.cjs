@@ -47,6 +47,10 @@ async function fixture(t) {
     },
   };
   const authority = createTaskAuthority({ runtime: engine, vaults });
+  // One-shot hooks inside the slow steps after the task was read: measuring, creating and saving the stage, its
+  // verification and the activation intent. Each runs once, the way a task edit lands while setup awaits.
+  const hooks = {};
+  const hook = async name => { const fn = hooks[name]; if (fn) { delete hooks[name]; await fn(); } };
 
   const { RuntimeEnvironments } = require('../mediawell-runtime-environments.cjs');
   const environments = new RuntimeEnvironments({ resources, support, spawnProcess: () => { throw new Error('No Python or package process in this fixture.'); } });
@@ -56,26 +60,26 @@ async function fixture(t) {
   setup = await createRuntimeSetup({ runtime, support, teaching: { guard: work => work(), exclusive: work => work() },
     catalogue: { manifest, models: { embedding: { repo: 'fixture/embedding', revision: 'e'.repeat(40), files: ['model.safetensors'], licence: 'CC0-1.0' } } },
     settings: () => ({ inference_mode: 'local' }), vaultTasks: authority,
-    measure: { computer: async () => ({ os: 'darwin', architecture: 'arm64', osVersion: '26.5', pythonAbi: 'cp312', backends: ['cpu', 'mlx'], memoryBytes: 17179869184, memoryPressure: 'normal', libraryAvailable: true }), destination: async () => ({ destinationRootId: 'fixture', writable: true, freeBytes: 1e12 }) } });
+    measure: { computer: async () => ({ os: 'darwin', architecture: 'arm64', osVersion: '26.5', pythonAbi: 'cp312', backends: ['cpu', 'mlx'], memoryBytes: 17179869184, memoryPressure: 'normal', libraryAvailable: true }), destination: async () => { await hook('measure'); return { destinationRootId: 'fixture', writable: true, freeBytes: 1e12 }; } } });
 
   // The preparation at its record boundary: what begin creates, and how many runs were launched.
   const records = new Map();
   let runs = 0, activations = 0;
   const { environmentIdentity } = require('../mediawell-runtime-environments.cjs');
-  setup.preparation.create = async args => { const record = { id: JOB, format: 'x', identity: environmentIdentity(args), state: 'queued', phase: '', groups: args.groups, artifacts: args.artifacts.map(a => ({ ...a })), verified: {} }; records.set(record.id, record); return record; };
-  setup.preparation.save = async () => {};
+  setup.preparation.create = async args => { await hook('create'); const record = { id: JOB, format: 'x', identity: environmentIdentity(args), state: 'queued', phase: '', groups: args.groups, artifacts: args.artifacts.map(a => ({ ...a })), verified: {} }; records.set(record.id, record); return record; };
+  setup.preparation.save = async () => { await hook('save'); };
   setup.preparation.load = async id => { if (!records.has(id)) throw new Error('unknown'); return records.get(id); };
   setup.preparation.list = async () => [];
   setup.preparation.run = async () => { runs++; };
-  environments.staged = async id => ({ id, kind: 'staged', identity: records.get(id).identity });
+  environments.staged = async id => { await hook('staged'); return { id, kind: 'staged', identity: records.get(id).identity }; };
   environments.readRecord = async () => null;
-  environments.writeRecord = async () => {};
+  environments.writeRecord = async () => { await hook('intent'); };
   runtime.activateEnvironment = async () => { activations++; };
 
   const call = request => setup.respond(request);
   const inspect = (ref = { vaultId: VAULT, taskId: TASK }) => call({ operation: 'inspect', vaultTask: ref });
   const begin = (plan, acknowledge = plan.acknowledge) => call({ operation: 'begin', plan: plan.plan, review: plan.review, acknowledge });
-  return { setup, runtime, tasks, grants, asked, records, call, inspect, begin, runs: () => runs, activations: () => activations, afterReply: fn => { afterReply = fn; }, support };
+  return { setup, runtime, tasks, grants, asked, records, call, inspect, begin, hooks, runs: () => runs, activations: () => activations, afterReply: fn => { afterReply = fn; }, support };
 }
 
 test('a vault task is read by main, its roles come from its model, and its identity is part of the review', async t => {
@@ -189,3 +193,37 @@ test('the window names only a vault and a task, and main\'s task read is not a w
   const channels = installTaskIpc({ ipcMain: { handle() {} }, validateMain() {}, authority: {} });
   assert.ok(channels.length > 0 && !channels.some(channel => /prepar/i.test(channel)));
 });
+
+// A task edit goes through the engine's own task route, which does not wait for runtime setup. Whatever slow step it
+// lands in after the task was read, the last read before the side effect sees it, and nothing launches or switches.
+const edit = f => () => { const task = f.tasks.get(TASK); f.tasks.set(TASK, { ...task, version: task.version + 1, model: { source: 'multiwell', id: 'generation' } }); };
+const remove = f => () => { f.tasks.delete(TASK); };
+for (const [step, change, code] of [['measure', edit, 'taskChanged'], ['create', edit, 'taskChanged'], ['save', edit, 'taskChanged'], ['save', remove, 'vaultTask']])
+  test(`begin: a task ${change === edit ? 'edited' : 'deleted'} during ${step} launches nothing`, async t => {
+    const f = await fixture(t);
+    const plan = await f.inspect();
+    f.hooks[step] = change(f);
+    assert.equal((await f.begin(plan)).refused?.code, code);
+    assert.equal(f.runs(), 0);
+    if (f.records.has(JOB)) assert.equal(f.records.get(JOB).state, 'paused', 'a created stage is kept, paused');
+  });
+
+test('resume: a task edited while the queued state is saved launches nothing', async t => {
+  const f = await fixture(t);
+  await f.begin(await f.inspect());
+  f.records.get(JOB).state = 'paused';
+  f.hooks.save = edit(f);
+  assert.equal((await f.call({ operation: 'resume', job: JOB })).refused?.code, 'taskChanged');
+  assert.equal(f.runs(), 1);
+  assert.equal(f.records.get(JOB).state, 'paused');
+});
+
+for (const [step, change, code] of [['staged', edit, 'taskChanged'], ['intent', edit, 'taskChanged'], ['intent', remove, 'vaultTask']])
+  test(`activate: a task ${change === edit ? 'edited' : 'deleted'} during ${step === 'staged' ? 'verification of the prepared runtime' : 'the activation intent write'} switches nothing`, async t => {
+    const f = await fixture(t);
+    await f.begin(await f.inspect());
+    f.records.get(JOB).state = 'verified';
+    f.hooks[step] = change(f);
+    assert.equal((await f.call({ operation: 'activate', job: JOB })).refused?.code, code);
+    assert.equal(f.activations(), 0);
+  });

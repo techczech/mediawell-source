@@ -59,14 +59,27 @@ export function TaskPreparation({ vault, taskId, needed, changed, save, onActiva
   const [plan, setPlan] = useState<PlanView | null>(null), [ack, setAck] = useState<string[]>([]);
   const [job, setJob] = useState<JobProgress | null>(null), [done, setDone] = useState('');
   const [busy, setBusy] = useState(false), [message, setMessage] = useState(''), [uncertain, setUncertain] = useState(false);
-  const alive = useRef(true), lock = useRef(false), bound = useRef(taskId);
-  bound.current = taskId;
+  const alive = useRef(true), lock = useRef(false), bound = useRef(taskId), followed = useRef<string | null>(null), finished = useRef(new Set<string>());
+  bound.current = taskId; followed.current = job?.job ?? null;
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   const mine = (value: JobProgress) => value.vaultTask?.vaultId === vault && value.vaultTask.taskId === bound.current;
-  /** This task's latest preparation that is still its way forward, if any. */
-  const adopt = (state: SetupState, id?: string) => {
+  /** An activation of this task's preparation finished: the job is done with, Run is offered, readiness is read again. */
+  const complete = (id: string, outcome: SetupState['lastOutcome'] | ActivationOutcome | null) => {
+    setJob(null); setPlan(null); setAck([]);
+    if (finished.current.has(id)) return;
+    finished.current.add(id);
+    setDone(`The prepared packages are in use.${outcome?.outcome === 'activated-unrecorded' ? ` ${outcome.detail}` : ''} Run the task when you are ready; nothing runs on its own.`);
+    onActivated();
+  };
+  /** The page's state, from the setup state alone: this task's preparation (the followed one, or its latest still
+   * going) replaces any plan it was begun from, so only that preparation's own controls are offered; one that became
+   * active completes the activation. Returns the preparation found, if any. */
+  const reconcile = (state: SetupState, id: string | null = followed.current) => {
     const found = id ? state.jobs.find(value => value.job === id) : state.jobs.find(value => mine(value) && !OVER.includes(value.state));
-    if (found && mine(found)) setJob(found);
+    if (!found || !mine(found)) return null;
+    setPlan(null); setAck([]);
+    if (found.state === 'active') complete(found.job, state.lastOutcome?.job === found.job ? state.lastOutcome : null);
+    else setJob(found);
     return found;
   };
 
@@ -74,8 +87,8 @@ export function TaskPreparation({ vault, taskId, needed, changed, save, onActiva
   useEffect(() => {
     if (!bridge || !taskId) return;
     let current = true;
-    void bridge.state().then(state => { if (current && alive.current && !refused(state)) adopt(state); }, () => {});
-    const stop = bridge.onChanged(state => { if (current && alive.current) setJob(previous => previous ? state.jobs.find(value => value.job === previous.job) ?? previous : state.jobs.find(value => mine(value) && PREPARING.includes(value.state)) ?? null); });
+    void bridge.state().then(state => { if (current && alive.current && !refused(state)) reconcile(state); }, () => {});
+    const stop = bridge.onChanged(state => { if (current && alive.current && (followed.current || state.jobs.some(value => mine(value) && PREPARING.includes(value.state)))) reconcile(state); });
     return () => { current = false; stop(); };
   }, [bridge, vault, taskId]); // eslint-disable-line react-hooks/exhaustive-deps
   // A review is of the saved task as it was: editing the form drops it.
@@ -118,28 +131,29 @@ export function TaskPreparation({ vault, taskId, needed, changed, save, onActiva
     if (!mine(next)) throw new Error('The preparation is not for this task.');
     setJob(next); setPlan(null);
   });
+  // After a lost reply: what happened is read from the state, and nothing is asked again.
   const check = () => step(async () => {
     const state = await api.state();
     if (!alive.current) return;
     if (refused(state)) throw new Error(state.refused.message);
-    adopt(state, job?.job); setUncertain(false);
+    if (state.pendingActivation) throw new Error('MultiWell is still switching to the prepared packages. Check again in a moment.');
+    const found = reconcile(state);
+    setUncertain(false);
+    if (!found && !job) { setPlan(null); setAck([]); setMessage('No preparation of this task was started. Review what it needs again before starting.'); }
   });
   const lifecycle = (action: 'pause' | 'resume' | 'cancel') => step(async () => {
     if (!job) return;
     await changing<unknown>(() => api[action](job.job));
     const state = await api.state();
-    if (alive.current && !refused(state)) { const found = adopt(state, job.job); if (action === 'cancel' || found && OVER.includes(found.state)) setJob(null); }
+    if (alive.current && !refused(state)) { const found = reconcile(state, job.job); if (action === 'cancel' || found && OVER.includes(found.state) && found.state !== 'active') setJob(null); }
     if (alive.current && action === 'cancel') setMessage('Preparation cancelled. What was downloaded is kept, so a new review can use it. Nothing ran.');
   });
   const activate = () => step(async () => {
     if (!job) return;
     const outcome = await changing<ActivationOutcome>(() => api.activate(job.job));
     if (!alive.current || !outcome) return;
-    if (outcome.outcome === 'activated' || outcome.outcome === 'activated-unrecorded') {
-      setJob(null);
-      setDone(`The prepared packages are in use.${outcome.outcome === 'activated-unrecorded' ? ` ${outcome.detail}` : ''} Run the task when you are ready; nothing runs on its own.`);
-      onActivated();
-    } else setMessage(outcome.detail);
+    if (outcome.outcome === 'activated' || outcome.outcome === 'activated-unrecorded') complete(job.job, outcome);
+    else setMessage(outcome.detail);
   });
 
   const missing = plan ? plan.acknowledge.filter(code => !ack.includes(code)) : [];
@@ -151,7 +165,7 @@ export function TaskPreparation({ vault, taskId, needed, changed, save, onActiva
       <button type="button" className="vs-btn" disabled={busy || uncertain} onClick={() => void review()}>Review what this task needs</button>
       {changed && <small>Reviewing saves the task as shown first. Saving runs nothing.</small>}
     </>}
-    {plan && <section className="pt-prepare-plan" aria-label="What preparing this task downloads">
+    {plan && !job && <section className="pt-prepare-plan" aria-label="What preparing this task downloads">
       <h4>Packages for this task</h4>
       {plan.nothingToPrepare || plan.alreadyActive
         ? <p>{plan.alreadyActive ? 'The running engine already has these packages.' : 'This task needs no packages beyond what MultiWell already has.'} What remains is in Settings → Models.</p>

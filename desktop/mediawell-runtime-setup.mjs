@@ -243,28 +243,35 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
   // A task in a vault, read through main's own task authority under that vault's grant: never from the renderer.
   // The binding is what the person reviewed ({vaultId, taskId, version, label, roles}, with the engine instance);
   // `held` is the grant it was read under, checked again before anything starts or switches.
-  async function vaultTaskBinding(ref) {
-    if (!ref) return null;
+  // The read itself, without the lease: the activation fence runs inside the exclusive boundary.
+  async function readVaultTask(ref) {
     if (!vaultTasks) refuse('unavailable');
     const instance = runtimeBinding();
-    return lease.guard(async () => {
-      let read;
-      try { read = await vaultTasks.preparationTask(ref.vaultId, ref.taskId); }
-      catch { throw new RuntimeSetupRefused('vaultTask', VAULT_TASK_GONE); }
-      requireRuntime(instance);
-      const task = read?.task;
-      if (!task || task.id !== ref.taskId || !Number.isSafeInteger(task.version) || task.version < 1 || typeof task.label !== 'string' || !task.label || task.label.length > 200 || typeof read.held !== 'function' || !read.held()) throw new RuntimeSetupRefused('vaultTask', VAULT_TASK_GONE);
-      const roles = rolesOfModel(task.model);
-      if (!roles) throw new RuntimeSetupRefused('taskRoles', VAULT_TASK_MODEL);
-      return { binding: { runtimeBinding: instance, vaultId: ref.vaultId, taskId: task.id, version: task.version, label: task.label, roles }, held: read.held };
-    });
+    let read;
+    try { read = await vaultTasks.preparationTask(ref.vaultId, ref.taskId); }
+    catch { throw new RuntimeSetupRefused('vaultTask', VAULT_TASK_GONE); }
+    requireRuntime(instance);
+    const task = read?.task;
+    if (!task || task.id !== ref.taskId || !Number.isSafeInteger(task.version) || task.version < 1 || typeof task.label !== 'string' || !task.label || task.label.length > 200 || typeof read.held !== 'function' || !read.held()) throw new RuntimeSetupRefused('vaultTask', VAULT_TASK_GONE);
+    const roles = rolesOfModel(task.model);
+    if (!roles) throw new RuntimeSetupRefused('taskRoles', VAULT_TASK_MODEL);
+    return { binding: { runtimeBinding: instance, vaultId: ref.vaultId, taskId: task.id, version: task.version, label: task.label, roles }, held: read.held };
+  }
+  async function vaultTaskBinding(ref) {
+    if (!ref) return null;
+    return lease.guard(() => readVaultTask(ref));
   }
   const refOf = binding => ({ vaultId: binding.vaultId, taskId: binding.taskId });
   const publicVaultTask = binding => ({ vaultId: binding.vaultId, taskId: binding.taskId, version: binding.version, label: binding.label, roles: [...binding.roles] });
   const stillHeld = held => { if (held && !held()) throw new RuntimeSetupRefused('vaultTask', VAULT_TASK_GONE); };
-  // The recorded vault task read again: the same task, version, label and roles, under a grant that still stands.
-  async function sameVaultTask(recorded) {
-    const fresh = await vaultTaskBinding(refOf(recorded));
+  // The task revision fence. Task edits reach the engine through its own task route, which never waits for runtime
+  // setup, so a task read before a slow step (measuring, creating or saving a stage, verifying a prepared runtime,
+  // writing the activation intent) can be stale by the time of the side effect. The fence reads the recorded task
+  // again through main's task authority and refuses any difference or removal; every caller runs its side effect
+  // (launch, or the switch) right after it, with only synchronous checks and no await between them.
+  async function fence(recorded, { guarded = true } = {}) {
+    const ref = refOf(recorded);
+    const fresh = guarded ? await vaultTaskBinding(ref) : await readVaultTask(ref);
     if (JSON.stringify(fresh.binding) !== JSON.stringify(recorded)) throw new RuntimeSetupRefused('taskChanged', VAULT_TASK_CHANGED);
     return fresh.held;
   }
@@ -392,7 +399,8 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     }
     const bound = fresh.task ?? fresh.vaultTask;
     if (bound) {
-      try { requireRuntime(bound.runtimeBinding); stillHeld(fresh.held); }
+      // The fence, then only synchronous checks before launch.
+      try { const held = fresh.vaultTask ? await fence(fresh.vaultTask) : null; open(); requireRuntime(bound.runtimeBinding); stillHeld(held); }
       catch (error) { record.state = 'paused'; await preparation.save(record); throw error; }
     }
     plans.delete(plan);
@@ -410,7 +418,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
       const fresh = await taskBinding(record.selectedTask.operationId);
       if(JSON.stringify(fresh) !== JSON.stringify(record.selectedTask)) throw new RuntimeSetupRefused('taskChanged', 'The captured task changed. Review the same sources again.');
     }
-    const held = record.vaultTask ? await sameVaultTask(record.vaultTask) : null;
+    if (record.vaultTask) await fence(record.vaultTask);
     const bound = record.selectedTask ?? record.vaultTask;
     if (!['paused', 'interrupted', 'failed'].includes(record.state)) refuse('notResumable');
     const busy = await runningJob();
@@ -427,6 +435,9 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
       record.state = 'queued'; record.reason = null; record.code = null;
       await preparation.save(record);
       try {
+        open();
+        // The fence after the queued state was saved, then only synchronous checks before launch.
+        const held = record.vaultTask ? await fence(record.vaultTask) : null;
         open();
         if (bound) { requireRuntime(bound.runtimeBinding); stillHeld(held); }
         launch(id, bound);
@@ -486,13 +497,13 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
       const fresh = await taskBinding(record.selectedTask.operationId);
       if (JSON.stringify(fresh) !== JSON.stringify(record.selectedTask)) refuse('planChanged');
     }
-    const held = record.vaultTask ? await sameVaultTask(record.vaultTask) : null;
+    const early = record.vaultTask ? await fence(record.vaultTask) : null;
     const bound = record.selectedTask ?? record.vaultTask;
     const target = await environments.staged(id, { full: true });
     if (target.problem || target.identity !== record.identity) refuse('changed');
     const outcome = await lease.exclusive(async () => {
       open();
-      if (bound) { requireRuntime(bound.runtimeBinding); stillHeld(held); }
+      if (bound) { requireRuntime(bound.runtimeBinding); stillHeld(early); }
       activating = true;
       try {
         const previous = runtime.selection;
@@ -501,11 +512,19 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
         const startedAt = new Date().toISOString();
         // Intent first: until confirmed, the recorded active environment stays the current one.
         await environments.writeRecord({ ...base, active: reference(previous), previous: base.previous ?? null, pending: { target: reference(target), at: startedAt } });
-        try { open(); if (bound) { requireRuntime(bound.runtimeBinding); stillHeld(held); } await runtime.activateEnvironment(target, { beforeSwitch }); }
+        try {
+          // The fence after verification and the intent write (inside the exclusive boundary, so not leased again),
+          // then only synchronous checks before the switch.
+          const held = record.vaultTask ? await fence(record.vaultTask, { guarded: false }) : null;
+          open(); if (bound) { requireRuntime(bound.runtimeBinding); stillHeld(held); }
+          await runtime.activateEnvironment(target, { beforeSwitch });
+        }
         catch (error) {
-          const reason = error?.code === 'ENGINE_STOP_FAILED' ? 'engine-stop' : error?.code === 'closed' ? 'closing' : 'busy';
+          const taskChanged = error instanceof RuntimeSetupRefused && ['taskChanged', 'vaultTask', 'taskRoles'].includes(error.code);
+          const reason = taskChanged ? 'task-changed' : error?.code === 'ENGINE_STOP_FAILED' ? 'engine-stop' : error?.code === 'closed' ? 'closing' : 'busy';
           const after = await environments.readRecord().catch(() => null);
           await environments.writeRecord({ ...(after && !after.damaged ? after : base), pending: null, receipts: [...(after?.receipts || []), { at: new Date().toISOString(), event: 'activation-refused', target: reference(target), reason }] }).catch(() => {});
+          if (taskChanged) throw error;
           if (reason === 'engine-stop') refuse('engineStop');
           refuse(reason === 'closing' ? 'closed' : 'busy');
         }
