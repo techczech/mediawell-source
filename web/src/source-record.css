@@ -1,0 +1,36 @@
+/* The readable record beside a viewer's evidence (contracts: source). A light column on the right of every viewer; model content and the person's own are told apart by label and edge colour. */
+.sr{width:340px;flex:none;display:flex;flex-direction:column;min-height:0;background:var(--surface);color:var(--text);border-left:1px solid var(--line)}
+.sr-head{flex:none;padding:12px 16px 10px;border-bottom:1px solid var(--line);background:var(--soft)}
+.sr-head h2{font-size:11.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.sr-kind{font-size:13px;font-weight:600;margin-top:4px}
+.sr-body{flex:1;min-height:0;overflow-y:auto;padding:12px 16px 16px;display:flex;flex-direction:column;gap:14px}
+.sr-part{display:flex;flex-direction:column;gap:8px}
+.sr-part h3{font-size:12.5px;font-weight:650;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sr-by{font-size:10.5px;font-weight:650;border-radius:999px;padding:1px 8px;border:1px solid;white-space:nowrap}
+.sr-by.machine{color:var(--muted);border-color:var(--line);background:var(--soft)}
+.sr-by.person{color:var(--green);border-color:var(--green);background:var(--surface)}
+.sr-entry{border-left:3px solid var(--line);padding-left:10px}
+.sr-entry h4{font-size:12px;color:var(--muted);font-weight:650;margin:0}
+.sr-entry p{font-size:13.5px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;margin:3px 0}
+.sr-entry small{font-size:11.5px;color:var(--muted);overflow-wrap:anywhere}
+.sr-none{font-size:13px;color:var(--muted);line-height:1.5}
+.sr-waiting{background:#f4ebd7;border-left:3px solid #b39149;padding:9px 11px;border-radius:0 6px 6px 0;font-size:13px;line-height:1.5}
+:root[data-theme=dark] .sr-waiting{background:#3a2b22;border-color:#7a5a3a;color:#f0c9ad}
+.sr-person{border-left:3px solid var(--green);padding-left:10px}
+.sr-note{font-size:13.5px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere}
+.sr-cats{display:grid;grid-template-columns:auto 1fr;gap:5px 12px;margin:0;font-size:13px}
+.sr-cats dt{color:var(--muted)}
+.sr-cats dd{margin:0;overflow-wrap:anywhere}
+.sr-details{border-top:1px solid var(--line);padding-top:10px;font-size:12.5px}
+.sr-details summary{cursor:pointer;color:var(--muted);font-weight:600}
+.sr-details pre{margin:8px 0 0;padding:8px 10px;background:var(--soft);border:1px solid var(--line);border-radius:6px;font:11.5px/1.5 ui-monospace,"SF Mono",Menlo,monospace;white-space:pre-wrap;overflow-wrap:anywhere}
+.sr-foot{flex:none;padding:10px 16px;border-top:1px solid var(--line);display:flex;gap:8px}
+.mw-app .sr-btn{display:inline-flex;align-items:center;justify-content:center;gap:7px;height:28px;padding:0 12px;border:1px solid var(--line);border-radius:6px;background:var(--surface);font-size:13px;font-weight:500;white-space:nowrap;align-self:flex-start;color:var(--text)}
+.mw-app .sr-btn:hover:not(:disabled){border-color:var(--green)}
+.mw-app .sr-btn.pri{background:var(--green);border-color:var(--green);color:var(--surface);font-weight:600}
+.sr-away{max-width:380px;margin:auto;display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center;padding:26px 24px;background:var(--surface);color:var(--text);border:2px dashed var(--line);border-radius:10px}
+.sr-away svg{color:var(--muted)}
+.sr-away b{font-size:15px;font-weight:650}
+.sr-awayname{font-size:13px;color:var(--muted)}
+.mw-app .sr-away .sr-btn{align-self:center;margin-top:4px}
+@media (max-width:1150px){.sr{width:290px}}

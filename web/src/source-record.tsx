@@ -1,0 +1,126 @@
+// Opening an item (contracts: source picture, document, audio, away; C3, C5, C6): the evidence beside its readable
+// record. The record is ticket 03's read (`tasks.itemRecord`, files-record-reads.ts), held by the vault frame for the
+// one item in view; this file only says what it holds. Accepted model content keeps its provenance (model, this Mac or
+// the company it ran at, instruction version, day); a result waiting for review is counted and leads to triage; the
+// person's note and categories are drawn apart from the models'. When the original's folder is away, the evidence area
+// says so and offers Reconnect, with no stand-in preview, and the record stays readable. Nothing here writes.
+import type { ReactNode } from 'react';
+import { ArrowLeft, ListChecks, PlugZap } from 'lucide-react';
+import type { CollectionItem } from './mediawell-browse-state';
+import type { AcceptedEntry, ItemRecord } from './tasks-api';
+import { fieldWords, waitingWords, type RecordRead } from './files-record-reads';
+import { originalWords } from './files-record';
+import './source-record.css';
+
+/** Where the record panel leads, given by the app: triage for a waiting result, and back to where the item was opened from. */
+export type SourceRoutes = {
+  /** Review proposal: Process and triage, at the task whose proposals wait when that is known. */
+  onReview?: () => void;
+  /** Back to the place the item was opened from (Explore, or triage), when it was not Files. */
+  returnTo?: { label: string; go: () => void } | null;
+};
+
+/** What a viewer shows beside its evidence: the record of the item in view, and whether its original can be reached. */
+export type SourceEvidence = SourceRoutes & {
+  read: RecordRead;
+  /** The original's folder is disconnected: the evidence area says so instead of showing the original. */
+  away: { folderName: string; onReconnect: () => void; reconnecting: boolean } | null;
+  /** Reserved for tickets 14 and 15: the galleries and playlists that include this item, and its links. Not drawn until they exist. */
+  organisation?: ReactNode;
+};
+
+// ---- words ----
+const day = (stamp: string) => { const at = new Date(stamp); return Number.isNaN(at.getTime()) ? '' : at.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }); };
+/** Where an accepted entry came from: the model, where it ran (this Mac, or the company), the instruction version and the day. */
+export function sourceProvenance(entry: AcceptedEntry): string {
+  return [entry.model || 'Unnamed model', entry.provider ? `via ${entry.provider}` : 'on this Mac', entry.instructionVersion && `instruction ${entry.instructionVersion}`, day(entry.generatedAt)].filter(Boolean).join(' · ');
+}
+const heading = (field: string) => { const words = fieldWords(field); return words.charAt(0).toUpperCase() + words.slice(1); };
+const yamlList = (values: string[]) => `[${values.map(value => JSON.stringify(value)).join(', ')}]`;
+
+/** The shape of the record file, as Details shows it: its front matter by part, with counts for what is long. Raw path and revision belong here, not in the main record. */
+export function recordStructure(record: ItemRecord): string {
+  const lines = ['---', `path: ${record.path}`, `kind: ${record.kind}`, 'person:', `  tags: ${yamlList(record.tags.person)}`, `  notes: ${record.notes ? `${record.notes.length.toLocaleString('en-GB')} characters` : 'none'}`, 'machine:', '  entries:'];
+  if (!record.accepted.length) lines.push('    none accepted');
+  for (const entry of record.accepted) lines.push(`    ${entry.field}:`, `      model: ${entry.model}${entry.provider ? ` (${entry.provider})` : ''}`, `      instruction_version: ${entry.instructionVersion || 'not recorded'}`, `      generated_at: ${entry.generatedAt || 'not recorded'}`);
+  lines.push(`proposals: ${record.pending.toLocaleString('en-GB')} pending`, '---', `revision: ${record.revision ?? 'no record file yet'}`);
+  return lines.join('\n');
+}
+
+// ---- the panel ----
+function Machine({ record }: { record: ItemRecord }) {
+  return <section className="sr-part" data-part="machine" aria-label="Accepted from models">
+    <h3>Accepted from models <span className="sr-by machine">Made by a model</span></h3>
+    {record.accepted.length === 0
+      ? <p className="sr-none">No accepted description. No model result has been added.</p>
+      : record.accepted.map(entry => <div key={entry.field} className="sr-entry">
+        <h4>{heading(entry.field)}</h4>
+        {/* Plain text: rendered as a text node, never as markup. */}
+        <p>{entry.text}</p>
+        <small data-part="provenance">{sourceProvenance(entry)}</small>
+      </div>)}
+  </section>;
+}
+
+function Waiting({ pending, onReview }: { pending: number; onReview?: () => void }) {
+  if (!pending) return null;
+  return <section className="sr-part sr-waiting" data-part="pending" aria-label="Waiting for review">
+    <p><b>{waitingWords(pending)}.</b> It is not part of the record until you accept it.</p>
+    {onReview && <button type="button" className="sr-btn" onClick={onReview}><ListChecks size={14} aria-hidden="true" />Review proposal</button>}
+  </section>;
+}
+
+function Person({ record }: { record: ItemRecord }) {
+  return <section className="sr-part sr-person" data-part="note" aria-label="Your note">
+    <h3>Your note{record.notes && <span className="sr-by person">Written by you</span>}</h3>
+    {record.notes ? <p className="sr-note">{record.notes}</p> : <p className="sr-none">You have not written a note.</p>}
+  </section>;
+}
+
+function Categories({ record }: { record: ItemRecord }) {
+  const { person, machine } = record.tags;
+  return <section className="sr-part" data-part="categories" aria-label="Categories">
+    <h3>Categories</h3>
+    {!person.length && !machine.length ? <p className="sr-none">No categories yet.</p> : <dl className="sr-cats">
+      <dt>Yours</dt><dd data-part="person-categories">{person.length ? person.join(' · ') : 'None'}</dd>
+      <dt>From models</dt><dd data-part="machine-categories">{machine.length ? machine.join(' · ') : 'None'}</dd>
+    </dl>}
+  </section>;
+}
+
+/** The readable record beside the evidence. The item's kind names it on the first line, before the record is read too. */
+export function SourceRecord({ item, evidence }: { item: CollectionItem; evidence: SourceEvidence }) {
+  const { read, away, onReview, returnTo, organisation } = evidence;
+  const record = read.state === 'ready' ? read.record : null;
+  return <aside className="sr" aria-label="Readable record" data-part="record">
+    <header className="sr-head"><h2>Readable record</h2><p className="sr-kind">{originalWords(item.kind, record, !!away)}</p></header>
+    <div className="sr-body">
+      {read.state === 'loading' && <p className="sr-none" role="status">Reading its record…</p>}
+      {read.state === 'refused' && <p className="sr-none" role="alert">{read.message}</p>}
+      {read.state === 'none' && <p className="sr-none">This item is not in a folder of this vault, so it has no record here.</p>}
+      {record && <>
+        <Machine record={record} />
+        <Waiting pending={record.pending} onReview={onReview} />
+        <Person record={record} />
+        <Categories record={record} />
+        {organisation}
+        {record.shortened && <p className="sr-none">Shortened for display; the record holds the full text.</p>}
+        <details className="sr-details" data-part="details">
+          <summary>Details: record structure</summary>
+          <pre>{recordStructure(record)}</pre>
+        </details>
+      </>}
+    </div>
+    {returnTo && <footer className="sr-foot"><button type="button" className="sr-btn" onClick={returnTo.go}><ArrowLeft size={14} aria-hidden="true" />{returnTo.label}</button></footer>}
+  </aside>;
+}
+
+/** The evidence area while the original's folder is disconnected: what is true, and Reconnect. No preview stands in for the original. */
+export function SourceAway({ away }: { away: NonNullable<SourceEvidence['away']> }) {
+  return <div className="sr-away" role="status" data-state="away">
+    <PlugZap size={28} aria-hidden="true" />
+    <p><b>Original not connected; record remains readable.</b></p>
+    <p className="sr-awayname">{away.folderName} folder is disconnected.</p>
+    <button type="button" className="sr-btn pri" disabled={away.reconnecting} onClick={away.onReconnect}>Reconnect</button>
+  </div>;
+}

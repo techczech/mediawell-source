@@ -3,6 +3,8 @@
 // Selection screen exists). It works from what the folder listing already holds, so it is the same for a
 // picture that was never processed; text the app read is shown, labelled, only when the library holds it.
 // The folder controller still owns the one ordering, selection and gallery position; this file is its view.
+// Inside a vault the picture's readable record sits beside it (source-record.tsx), and a picture whose folder is
+// disconnected shows that notice in place of the picture, never a stand-in preview.
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { ChevronLeft, ChevronRight, ListPlus, ScanText, Info } from 'lucide-react';
 import type { BrowseController } from './mediawell-browse-controller';
@@ -13,6 +15,7 @@ import { availabilityText } from './mediawell-source-inspector';
 import { kindLabel, usePreview } from './mediawell-source-grid';
 import { Picture, Strip } from './mediawell-picture-strip';
 import { AppWindow } from './app-window';
+import { SourceAway, SourceRecord, type SourceEvidence } from './source-record';
 import './photo-screen.css';
 
 export type PhotoShell = {
@@ -29,7 +32,7 @@ export const factsLine = (item: CollectionItem) => [item.name, item.width && ite
 
 type Panel = 'closed' | 'details' | 'text';
 
-export function PhotoScreen({ browse, shell, queue, pictures, active, title, path, rootUnavailable, notices, status }: {
+export function PhotoScreen({ browse, shell, queue, pictures, active, title, path, rootUnavailable, notices, status, evidence }: {
   browse: BrowseController;
   shell: PhotoShell;
   queue: PreviewQueue;
@@ -44,6 +47,8 @@ export function PhotoScreen({ browse, shell, queue, pictures, active, title, pat
   notices?: ReactNode;
   /** The screen's own note at the bottom left. */
   status?: ReactNode;
+  /** Inside a vault: the picture's readable record, and whether its folder is away. */
+  evidence?: SourceEvidence | null;
 }) {
   const view: RefObject<HTMLDivElement | null> = useRef(null);
   const [panel, setPanel] = useState<Panel>('closed');
@@ -73,28 +78,32 @@ export function PhotoScreen({ browse, shell, queue, pictures, active, title, pat
     bindings={shell.bindings} onPalette={shell.onPalette} onCheat={shell.onCheat} onSettings={shell.onSettings} status={status}>
     <div ref={view} className="ph" tabIndex={-1} onKeyDown={key} role="group" aria-label="Photo">
       {notices}
-      <div className="ph-stage" data-part="picture">
-        <button type="button" className="ph-nav l" aria-label="Previous picture" onClick={() => go(index - 1)} disabled={index <= 0}><ChevronLeft size={22} aria-hidden="true" /></button>
-        <div className="ph-pic"><Picture item={active} queue={queue} rootUnavailable={rootUnavailable} onReopen={browse.canOpen ? () => void browse.openFolder() : undefined} /></div>
-        <button type="button" className="ph-nav r" aria-label="Next picture" onClick={() => go(index + 1)} disabled={index < 0 || index >= pictures.length - 1}><ChevronRight size={22} aria-hidden="true" /></button>
-        {shown === 'details' && <aside className="ph-det" aria-label="Details">
-          <h2>Details</h2>
-          <dl>
-            <dt>Name</dt><dd>{active.name}</dd>
-            <dt>Kind</dt><dd>{kindLabel[active.kind]}</dd>
-            <dt>Size</dt><dd>{fileSize(active.sizeBytes)}</dd>
-            {active.width && active.height && <><dt>Dimensions</dt><dd>{count(active.width)} × {count(active.height)} pixels</dd></>}
-            <dt>Location</dt><dd>{where}</dd>
-            <dt>Original</dt><dd>{availabilityText(active, rootUnavailable, refusal)}</dd>
-          </dl>
-        </aside>}
-        {shown === 'text' && read && <aside className="ph-det ph-text" aria-label="Text the app read">
-          <h2>Text the app read</h2>
-          <p><span className="ph-madeby">Made by the app</span> {ORIGIN_LABEL[read.origin]} · {read.method}</p>
-          {/* Plain text only: rendered as a text node, so markup in it is shown, never interpreted. */}
-          <pre>{read.body}</pre>
-          {read.truncated && <p className="ph-note">Shortened for display; the library holds the full text.</p>}
-        </aside>}
+      <div className="ph-row">
+        <div className="ph-stage" data-part="picture">
+          <button type="button" className="ph-nav l" aria-label="Previous picture" onClick={() => go(index - 1)} disabled={index <= 0}><ChevronLeft size={22} aria-hidden="true" /></button>
+          <div className="ph-pic">{evidence?.away ? <SourceAway away={evidence.away} />
+            : <Picture item={active} queue={queue} rootUnavailable={rootUnavailable} onReopen={browse.canOpen ? () => void browse.openFolder() : undefined} />}</div>
+          <button type="button" className="ph-nav r" aria-label="Next picture" onClick={() => go(index + 1)} disabled={index < 0 || index >= pictures.length - 1}><ChevronRight size={22} aria-hidden="true" /></button>
+          {shown === 'details' && <aside className="ph-det" aria-label="Details">
+            <h2>Details</h2>
+            <dl>
+              <dt>Name</dt><dd>{active.name}</dd>
+              <dt>Kind</dt><dd>{kindLabel[active.kind]}</dd>
+              <dt>Size</dt><dd>{fileSize(active.sizeBytes)}</dd>
+              {active.width && active.height && <><dt>Dimensions</dt><dd>{count(active.width)} × {count(active.height)} pixels</dd></>}
+              <dt>Location</dt><dd>{where}</dd>
+              <dt>Original</dt><dd>{availabilityText(active, rootUnavailable, refusal)}</dd>
+            </dl>
+          </aside>}
+          {shown === 'text' && read && <aside className="ph-det ph-text" aria-label="Text the app read">
+            <h2>Text the app read</h2>
+            <p><span className="ph-madeby">Made by the app</span> {ORIGIN_LABEL[read.origin]} · {read.method}</p>
+            {/* Plain text only: rendered as a text node, so markup in it is shown, never interpreted. */}
+            <pre>{read.body}</pre>
+            {read.truncated && <p className="ph-note">Shortened for display; the library holds the full text.</p>}
+          </aside>}
+        </div>
+        {evidence && <SourceRecord item={active} evidence={evidence} />}
       </div>
       {read && <div className="ph-read" data-state="enriched">
         <ScanText size={16} aria-hidden="true" />

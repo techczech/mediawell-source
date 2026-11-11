@@ -27,6 +27,7 @@ import { vaultItemsLine } from './vault-frame';
 import { isReadableDocument } from './document-screen';
 import type { CollectionItem } from './mediawell-browse-state';
 import { STARTERS,type FindHit } from './tasks-api';
+import type { SourceRoutes } from './source-record';
 import './mediawell-views.css';
 import logo from './assets/mediawell-logo';
 function LibraryTable({ app }: {
@@ -348,7 +349,18 @@ export default function MediaWellApp() {
   const overlays=<Overlays app={app} commands={commands} />;
   /** A result of a vault that was not open: waits for that vault's folders to be listed, then opens it at its moment or page. */
   const pendingHit=useRef<{ vaultId: string; hit: FindHit; until: number }|null>(null);
-  const showItem=(item: CollectionItem,hit: FindHit|null) => {
+  // An item opened from Explore or triage: its record panel offers the way back there. Back in the gallery forgets it.
+  const [cameFrom,setCameFrom]=useState<'find'|'models'|null>(null);
+  useEffect(() => { if(app.browse.mode==='gallery') setCameFrom(null); },[app.browse.mode]);
+  useEffect(() => setCameFrom(null),[openedId]);
+  const waitingTasks=(vaultWork.view?.lines??[]).filter(line => line.task.review&&line.waitingCount>0);
+  const sourceRoutes: SourceRoutes={
+    // The record counts what waits, not which task it belongs to: with one task waiting, triage opens at it.
+    onReview: () => openProcess({ at: 'triage',taskId: waitingTasks.length===1? waitingTasks[0].task.id:undefined }),
+    returnTo: !cameFrom? null:{ label: cameFrom==='find'? 'Back to Explore':'Back to Process and triage',go: () => { app.browse.setMode('gallery'); setPlace(cameFrom); } },
+  };
+  const showItem=(item: CollectionItem,hit: FindHit|null,from: 'find'|'models'|null=null) => {
+    setCameFrom(from);
     setPlace('files');
     const kind=item.kind;
     if(kind==='audio'||kind==='video')
@@ -393,7 +405,7 @@ export default function MediaWellApp() {
     const item=locate(app.browse,open.view as never,wait.hit.path);
     if(item) {
       pendingHit.current=null;
-      showItem(item,wait.hit);
+      showItem(item,wait.hit,'find');
     }
     else if(Date.now()>wait.until)
       pendingHit.current=null;
@@ -488,7 +500,7 @@ export default function MediaWellApp() {
         onProcessing={processing}
         onCommands={setTriageCommands}
         original={path => { const item=locate(app.browse,session.current!.view as never,path);
-          return item? { name: item.name,previewUrl: item.previewUrl,open: () => showItem(item,null) }:null; }} />}
+          return item? { name: item.name,previewUrl: item.previewUrl,open: () => showItem(item,null,'models') }:null; }} />}
       {place==='shelf'&&<ShelfScreen shell={here} focusId={shelfFocus} onBack={() => setPlace('models')} onProcessing={processing} />}
       {place==='find'&&<FindScreen
         session={session}
@@ -497,7 +509,7 @@ export default function MediaWellApp() {
         initial={findQuery}
         status={vaultStatus}
         onBack={() => setPlace('files')}
-        onOpenHere={showItem}
+        onOpenHere={(item,hit) => { setFindQuery(app.queryInput.current?.value??''); showItem(item,hit,'find'); }}
         onOpenElsewhere={(id,hit) => { pendingHit.current={ vaultId: id,hit,until: Date.now()+30000 };
           void session.enter(id).then(done => { if(!done)
             pendingHit.current=null; }); }}
@@ -518,6 +530,7 @@ export default function MediaWellApp() {
         onModels={() => openProcess()}
         files={{ running: vaultWork.view?.running ? { name: vaultWork.view.running.task.name, done: vaultWork.view.running.run.done, of: vaultWork.view.running.of } : null, onProcessSelected: () => openProcess(), onProcess: () => openProcess() }}
         onFind={query => { setFindQuery(query); setPlace('find'); }}
+        routes={sourceRoutes}
         onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }}
         banners={banners}
         aside={<SetupPanel

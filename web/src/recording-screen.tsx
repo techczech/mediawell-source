@@ -2,6 +2,8 @@
 // read-only path, with its transcript beside it when there is one. Nothing is registered or processed to play it.
 // The player is the app's one Playback (recording-player), which outlives this screen, so going back to the folder
 // does not stop the sound. Controls the contract does not show (a mini-player in the folder) are not drawn.
+// Inside a vault the recording's readable record sits beside the transcript (source-record.tsx); a recording whose
+// folder is disconnected shows that notice in place of the player, and a moment asked for is kept for when it is back.
 import { useEffect, useMemo, useRef, type ReactNode } from 'react';
 import { AudioLines, FileWarning, ListPlus, MessageSquareText, Pause, Play, Replace, RotateCcw, RotateCw, Sparkles, Volume2 } from 'lucide-react';
 import type { BrowseController } from './mediawell-browse-controller';
@@ -11,12 +13,13 @@ import { AppWindow } from './app-window';
 import { mediaUrl, usePlayback, type Playback } from './recording-player';
 import { currentLine, parseTranscript } from './transcript-lines';
 import type { PhotoShell } from './photo-screen';
+import { SourceAway, SourceRecord, type SourceEvidence } from './source-record';
 import './recording-screen.css';
 
 const count = (value: number) => value.toLocaleString('en-GB');
 const clock = (seconds: number) => stamp(seconds) || '00:00';
 
-export function RecordingScreen({ browse, shell, player, recordings, active, title, rootUnavailable, notices, status }: {
+export function RecordingScreen({ browse, shell, player, recordings, active, title, rootUnavailable, notices, status, evidence }: {
   browse: BrowseController;
   shell: PhotoShell;
   player: Playback;
@@ -28,13 +31,16 @@ export function RecordingScreen({ browse, shell, player, recordings, active, tit
   notices?: ReactNode;
   /** The screen's own note at the bottom left. */
   status?: ReactNode;
+  /** Inside a vault: the recording's readable record, and whether its folder is away. */
+  evidence?: SourceEvidence | null;
 }) {
   const stage = useRef<HTMLDivElement>(null);
   const list = useRef<HTMLDivElement>(null);
   const state = usePlayback(player);
   const key = `${active.source}:${active.id}:${active.revision ?? ''}`;
   const url = mediaUrl(active);
-  const unreadable = active.availability !== 'available' || rootUnavailable;
+  const away = evidence?.away ?? null;
+  const unreadable = active.availability !== 'available' || rootUnavailable || !!away;
   const moment = browse.moment?.id === active.id ? browse.moment : null;
   const mine = state.key === key;
   const index = recordings.findIndex(item => item.id === active.id);
@@ -82,7 +88,9 @@ export function RecordingScreen({ browse, shell, player, recordings, active, tit
         <section className="rc-main">
           <div className="rc-pl" data-part="player">
             <h2 className="rc-title">{active.name}{duration > 0 && <>, <span className="rc-mut">{clock(duration)}</span></>}</h2>
-            {moved
+            {away
+              ? <div className="rc-vid moved" data-state="away"><SourceAway away={away} /></div>
+              : moved
               ? <div className="rc-vid moved" data-state="moved"><div className="rc-moved" role="alert">
                   <span className="rc-big"><FileWarning size={34} aria-hidden="true" /></span>
                   <b>This recording has moved.</b>
@@ -134,6 +142,7 @@ export function RecordingScreen({ browse, shell, player, recordings, active, tit
                 </div>}
           {has && <p className="rc-note"><MessageSquareText size={14} aria-hidden="true" /><span>Transcripts are made by a model and can contain mistakes.</span></p>}
         </aside>
+        {evidence && <SourceRecord item={active} evidence={evidence} />}
       </div>
     </div>
   </AppWindow>;
