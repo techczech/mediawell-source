@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -87,6 +88,20 @@ def write(folder, rel, data=None, age=600):
     when = time.time() - age
     os.utime(path, (when, when))
     return path
+
+
+def heic(png=None):
+    """A real HEIC picture, made by macOS's sips from a tiny PNG in a temporary folder."""
+    from PIL import Image
+    with tempfile.TemporaryDirectory() as folder:
+        Image.new('RGB', (16, 12), 'navy').save(f'{folder}/a.png')
+        subprocess.run(['/usr/bin/sips', '-s', 'format', 'heic', f'{folder}/a.png', '--out', f'{folder}/a.heic'], check=True, capture_output=True)
+        data = Path(f'{folder}/a.heic').read_bytes()
+    assert data[4:12] == b'ftypheic', 'sips made a HEIC'
+    return data
+
+
+HAS_SIPS = os.path.isfile(task_models.SIPS)
 
 
 def spec(**changes):
@@ -510,14 +525,56 @@ class RunnerTests(Base):
     def test_a_picture_the_local_model_cannot_decode_is_cannot_read_before_any_call(self):
         write(self.one, 'a.heic', b'not a picture')
         write(self.one, 'b.png', b'a picture')
+        write(self.one, 'c.heif', b'not a picture either')   # a HEIF stays an item without sips, refused plainly
+        answered = self.own_model()
+        sips = mock.patch.object(task_models, 'SIPS', str(self.base_path / 'no-sips'))    # a Mac without sips
+        sips.start()
+        self.addCleanup(sips.stop)
+        task = self.task(model={'source': 'multiwell', 'id': 'generation'})
+        self.verb('run', taskId=task['id'])
+        status = self.work()
+        self.assertEqual((status['state'], status['done'], status['failed']), ('finished', 1, 2))
+        self.assertEqual(sorted(self.verb('failures', runId=status['runId'])['failures'], key=lambda row: row['path']),
+                         [{'path': f'{ONE}/a.heic', 'reason': task_models.CANNOT_READ},
+                          {'path': f'{ONE}/c.heif', 'reason': task_models.CANNOT_READ}])
+        self.assertEqual(answered.call_count, 1)    # the .png only
+        self.assertEqual(vault_record.kind_for('c.heif'), 'image', 'what an item is does not depend on sips')
+
+    @unittest.skipUnless(HAS_SIPS, 'needs macOS sips')
+    def test_a_heic_picture_reaches_the_local_model_as_a_private_jpeg_and_the_original_is_untouched(self):
+        original = write(self.one, 'photo.heic', heic())
+        before = (original.read_bytes(), os.stat(original).st_mtime_ns)
+        answered = self.own_model()
+        seen = []
+
+        def generate(prompt, images):
+            seen.extend((path, Path(path).read_bytes()[:2]) for path in images)
+            return {'text': 'A navy picture.', 'truncated': False}
+        answered.side_effect = generate
+        task = self.task(model={'source': 'multiwell', 'id': 'generation'})
+        self.verb('run', taskId=task['id'])
+        status = self.work()
+        self.assertEqual((status['state'], status['done'], status['failed']), ('finished', 1, 0))
+        [(path, head)] = seen
+        self.assertEqual((Path(path).suffix, head), ('.jpg', b'\xff\xd8'))
+        self.assertTrue(Path(path).is_relative_to(self.base_path) and not Path(path).is_relative_to(self.one))
+        self.assertFalse(Path(path).parent.exists(), 'the private copies are removed')
+        self.assertEqual((original.read_bytes(), os.stat(original).st_mtime_ns), before)
+        self.assertEqual(sorted(p.name for p in self.one.iterdir()), ['photo.heic'])
+        entries = json.dumps(self.verb('failures', runId=status['runId'])) + json.dumps(status)
+        self.assertNotIn('.jpg', entries)
+
+    @unittest.skipUnless(HAS_SIPS, 'needs macOS sips')
+    def test_a_heic_that_cannot_be_converted_fails_with_the_fixed_sentence(self):
+        write(self.one, 'broken.heic', b'not a picture at all')
         answered = self.own_model()
         task = self.task(model={'source': 'multiwell', 'id': 'generation'})
         self.verb('run', taskId=task['id'])
         status = self.work()
-        self.assertEqual((status['state'], status['done'], status['failed']), ('finished', 1, 1))
+        self.assertEqual((status['state'], status['failed']), ('finished', 1))
         self.assertEqual(self.verb('failures', runId=status['runId'])['failures'],
-                         [{'path': f'{ONE}/a.heic', 'reason': task_models.CANNOT_READ}])
-        self.assertEqual(answered.call_count, 1)    # the .png only
+                         [{'path': f'{ONE}/broken.heic', 'reason': task_models.CANNOT_CONVERT}])
+        self.assertEqual(answered.call_count, 0)
 
     def test_an_unrecognised_error_gives_its_category_and_never_its_message(self):
         class Strange(Exception):
@@ -604,6 +661,195 @@ class RunnerTests(Base):
         self.one.mkdir()
         with self.assertRaises(DesktopError):
             handle(self.manager, place, 'list', {})
+
+
+@unittest.skipUnless(HAS_SIPS, 'needs macOS sips')
+class ConversionBoundsTests(unittest.TestCase):
+    """What sips is asked to decode, and what its JPEG must be before anything uses it. A stand-in
+    `sips` answers the size question as told and converts with the real one, or hands back a given file."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.base = Path(folder.name).resolve()
+        self.source = self.base / 'item-0.heic'
+        self.source.write_bytes(heic())
+        self.target = self.base / 'item-0.jpg'
+        patch = mock.patch('rag_worker.storage.DATA', self.base)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def fake_sips(self, probe, code=0, hand_back=None):
+        script, said = self.base / 'sips', self.base / 'said.txt'
+        said.write_text(probe)
+        convert = f'cp {hand_back} "$last"' if hand_back else 'exec /usr/bin/sips "$@"'
+        script.write_text(textwrap.dedent(f"""\
+            #!/bin/sh
+            if [ "$1" = "-g" ]; then cat {said}; exit {code}; fi
+            for last; do :; done
+            {convert}
+            """))
+        script.chmod(0o700)
+        patch = mock.patch.object(task_models, 'SIPS', str(script))
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def refused(self, reason):
+        with self.assertRaises(ItemFailed) as caught:
+            task_models.as_jpeg(self.source, self.target)
+        self.assertEqual(str(caught.exception), reason)
+
+    def test_a_picture_declaring_too_many_pixels_is_never_converted(self):
+        for width, height in ((12000, 9000), (16385, 8)):     # 108 megapixels; one side past 16384
+            self.fake_sips(f'{self.source}\n  pixelWidth: {width}\n  pixelHeight: {height}\n')
+            self.refused(task_models.TOO_LARGE_TO_CONVERT)
+        self.fake_sips(f'{self.source}\n  pixelWidth: 8064\n  pixelHeight: 6048\n')   # a 48-megapixel iPhone photo
+        task_models.as_jpeg(self.source, self.target)
+
+    def test_a_size_field_given_twice_is_refused_even_when_one_reads_well(self):
+        for probe in ('  pixelWidth: 16\n  pixelWidth: lots\n  pixelHeight: 12\n',
+                      '  pixelWidth: 16\n  pixelHeight: 12\n  pixelHeight: -3\n',
+                      '  pixelWidth: 16\n  pixelHeight: 12\n  pixelWidth:16\n'):
+            self.fake_sips(probe)
+            self.refused(task_models.CANNOT_CONVERT)
+
+    def test_a_size_that_cannot_be_read_or_a_jpeg_out_of_bounds_is_refused(self):
+        from PIL import Image
+        for probe, code in (('pixelWidth: 16\n  pixelHeight: 12\n', 1), ('  pixelWidth: <nil>\n', 0), ('', 0),
+                            ('  pixelWidth: 16\n  pixelHeight: 0\n', 0)):
+            self.fake_sips(probe, code)
+            self.refused(task_models.CANNOT_CONVERT)
+        wide = self.base / 'wide.jpg'
+        Image.new('RGB', (5000, 4), 'navy').save(wide)
+        self.fake_sips('  pixelWidth: 16\n  pixelHeight: 12\n', hand_back=wide)
+        self.refused(task_models.CANNOT_CONVERT)
+        with self.assertRaises(ItemFailed):
+            task_models.picture_as_jpeg(self.source.read_bytes(), '.heic')
+        (self.base / 'not.jpg').write_bytes(b'\xff\xd8 but nothing a decoder takes')
+        self.fake_sips('  pixelWidth: 16\n  pixelHeight: 12\n', hand_back=self.base / 'not.jpg')
+        self.refused(task_models.CANNOT_CONVERT)
+
+
+class PrivateCopySweepTests(unittest.TestCase):
+    def folders(self):
+        """(data, outside, a dead process's number), each folder removed afterwards."""
+        made = []
+        for _ in range(2):
+            folder = tempfile.TemporaryDirectory()
+            self.addCleanup(folder.cleanup)
+            made.append(Path(folder.name).resolve())
+        ended = subprocess.Popen(['/usr/bin/true'])
+        ended.wait()
+        return made[0], made[1], ended.pid
+
+    def test_a_data_folder_that_is_a_symlink_is_not_swept(self):
+        data, outside, dead = self.folders()
+        eligible = outside / f'.task-{dead}-abcdefgh'
+        eligible.mkdir()
+        (eligible / 'keep').write_text('x')
+        link = data / 'linked-data'
+        link.symlink_to(outside)
+        self.assertFalse(task_models.sweep_private_copies(link))
+        self.assertEqual((eligible / 'keep').read_text(), 'x')
+        (data / 'file-data').write_text('not a folder')
+        self.assertFalse(task_models.sweep_private_copies(data / 'file-data'))
+
+    def test_a_folder_above_data_swapped_before_the_open_leaves_the_outside_alone(self):
+        import shutil as _shutil
+        from rag_worker import task_models
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(_shutil.rmtree, root, True)
+        app, outside = root / 'app', root / 'outside'
+        (app / 'data').mkdir(parents=True)
+        victim = outside / 'data' / '.task-999999999-abcdefgh'
+        victim.mkdir(parents=True)
+        (victim / 'keep').write_text('keep')
+        real_open = os.open
+        def swap_then_open(path, *args, **kwargs):
+            if str(path) == str(app / 'data'):
+                app.rename(root / 'app-moved')
+                app.symlink_to(outside, target_is_directory=True)
+            return real_open(path, *args, **kwargs)
+        with mock.patch.object(task_models.os, 'open', swap_then_open):
+            swept = task_models.sweep_private_copies(str(app / 'data'))
+        self.assertFalse(swept)
+        self.assertTrue((victim / 'keep').exists())
+
+    def test_a_data_folder_swapped_for_a_symlink_after_listing_leaves_the_outside_alone(self):
+        base, outside, dead = self.folders()
+        data, moved = base / 'data', base / 'moved'
+        data.mkdir()
+        name = f'.task-{dead}-abcdefgh'
+        (data / name).mkdir()
+        (data / name / 'item-0.heic').write_bytes(b'x')
+        (outside / name).mkdir()
+        (outside / name / 'keep').write_text('x')
+        real = os.scandir
+
+        def listed_then_swapped(where):
+            if moved.exists():          # rmtree's own listings, after the sweep's
+                return real(where)
+            with real(where) as listing:
+                entries = list(listing)
+            data.rename(moved)          # between the listing and the removal, DATA becomes a symlink outside
+            data.symlink_to(outside)
+            return iter(entries)
+        with mock.patch('os.scandir', listed_then_swapped):
+            task_models.sweep_private_copies(data)
+        self.assertEqual((outside / name / 'keep').read_text(), 'x')
+        self.assertFalse((moved / name).exists(), 'the folder that was listed is the one removed')
+
+    def test_a_name_with_a_trailing_newline_is_not_ours(self):
+        data, _outside, dead = self.folders()
+        for name in (f'.task-{dead}-abcdefgh\n', '.convert-abcdefgh\n'):
+            (data / name).mkdir()
+        task_models.sweep_private_copies(data, earlier_versions=True)
+        self.assertEqual(sorted(path.name for path in data.iterdir()), sorted([f'.task-{dead}-abcdefgh\n', '.convert-abcdefgh\n']))
+
+    def test_copies_left_by_a_killed_worker_are_swept_and_nothing_else(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        data = Path(folder.name).resolve()
+        ended = subprocess.Popen(['/usr/bin/true'])
+        ended.wait()
+        dead, alive = ended.pid, os.getpid()
+        outside = data.parent / f'{data.name}-outside'
+        outside.mkdir()
+        self.addCleanup(shutil.rmtree, outside, ignore_errors=True)
+        (outside / 'keep').write_text('x')
+        made = {name: data / name for name in (f'.task-{dead}-abcd_123', f'.convert-{dead}-zz9_zz9z', f'.task-{alive}-abcdefgh',
+                                               f'.convert-{alive}-abcdefgh', '.task-abcdefgh', '.convert-notours', 'task-1-abcdefgh')}
+        for path in made.values():
+            path.mkdir()
+            (path / 'item-0.heic').write_bytes(b'x')
+        (data / f'.task-{dead}-linkedxx').symlink_to(outside)
+        task_models.sweep_private_copies(data)
+        left = sorted(path.name for path in data.iterdir())
+        self.assertEqual(left, sorted([f'.task-{alive}-abcdefgh', f'.convert-{alive}-abcdefgh', '.task-abcdefgh',
+                                       '.convert-notours', 'task-1-abcdefgh', f'.task-{dead}-linkedxx']))
+        task_models.sweep_private_copies(data, earlier_versions=True)   # at engine start, before any worker
+        self.assertNotIn('.task-abcdefgh', [path.name for path in data.iterdir()])
+        self.assertEqual((outside / 'keep').read_text(), 'x')
+
+    def test_private_copies_carry_their_owner_and_the_engine_sweeps_at_start_and_after_a_stop(self):
+        from rag_worker import desktop_jobs
+        with tempfile.TemporaryDirectory() as folder, mock.patch('rag_worker.storage.DATA', Path(folder)):
+            seen = []
+            real = task_models.as_jpeg
+            with mock.patch.object(task_models, 'as_jpeg', lambda source, target: seen.append(Path(source).parent.name) or real(source, target)):
+                with self.assertRaises(ItemFailed):
+                    task_models.picture_as_jpeg(b'not a picture', '.heic')
+            self.assertRegex(seen[0], rf'^\.convert-{os.getpid()}-')
+        manager = desktop_jobs.JobManager.__new__(desktop_jobs.JobManager)
+        manager.lock, manager.operation = __import__('threading').RLock(), 'task'
+        manager.process = mock.Mock(stdin=None, **{'poll.return_value': 0})
+        with mock.patch.object(task_models, 'sweep_private_copies') as sweep, \
+             mock.patch.object(desktop_jobs, 'read_json', return_value={}), mock.patch('rag_worker.desktop_import.cleanup_extractions'):
+            manager.reap()
+            sweep.assert_called_once_with(desktop_jobs.DATA)
+            manager.job = lambda: {'state': 'idle'}
+            manager.recover()
+            sweep.assert_called_with(desktop_jobs.DATA, earlier_versions=True)
 
 
 class CheckTests(Base):

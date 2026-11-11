@@ -33,8 +33,9 @@ import sys
 import time
 
 from .desktop_config import DesktopError
+from .exact_text import record_says
 from .index_places import held as held_places
-from .task_embedding import REBUILD_COST, EmbedWork, coverage as search_coverage, plan as search_plan, blocked as search_blocked, readiness as search_readiness, still_reachable, task_spec as search_task
+from .task_embedding import REBUILD_COST, EmbedWork, coverage as search_coverage, plan as search_plan, blocked as search_blocked, readiness as search_readiness, same_original, still_reachable, still_said, task_spec as search_task
 from .embedding_space import ask_rebuild, makes_vectors, places_status, rebuild_places
 from .task_input import DEFAULT_FRAME_SECONDS, check_size, item_parts
 from .task_models import (CANNOT_READ, LEAVES, NOT_CONFIRMED, ItemFailed, ModelRef, ModelRefused, ModelRequest, ModelUnavailable, NeedsConfirmation, call_model,
@@ -186,6 +187,34 @@ def vault_store(place):
 def find_places(places, query=None, picture=None, *, kinds=None, limit=8):
     """A search from main, across the places it re-checked just now. The folders named there are the grant: an item
     outside them is not found, and a vault whose place has been fenced since gives nothing. It holds no lock."""
+    return _guarded(places, lambda store, hit, paths: still_reachable(store, hit, paths),
+                    lambda guards: indexes.find(guards, query, picture, kinds=kinds, limit=limit))
+
+
+def find_words(places, query, *, kinds=None, limit=8):
+    """Exact words, with the same grant as `find_places`. Each vault's records are brought up to date first, and a
+    result goes back only while what it was found in still stands (`_words_reachable`)."""
+    return _guarded(places, _words_reachable, lambda guards: indexes.find_words(guards, query, kinds=kinds, limit=limit), prepare=indexes.sync_records)
+
+
+def _words_reachable(store, hit, paths):
+    """A catalogue's passage as `find` holds it. A place also while its transcript still says it. A record's text
+    while its record says it about the original as it is now: a replaced original is not what the record describes."""
+    source = hit['match']['source']
+    try:
+        if source == 'passage':
+            return still_reachable(store, hit, paths)
+        if source == 'place':
+            return still_reachable(store, hit, paths) and still_said(store, hit)
+        if not (hit['path'].split('/')[0] in store.folders and readable(hit['path'])):
+            return False
+        record = store.load(hit['path'])
+        return record is not None and record_says(record, hit) and same_original(store, hit['path'], record.meta['fingerprint'])
+    except (OSError, RecordError):
+        return False
+
+
+def _guarded(places, reachable, search, prepare=None):
     stores, away = {}, []
     guards = []
     try:
@@ -195,11 +224,13 @@ def find_places(places, query=None, picture=None, *, kinds=None, limit=8):
             except (DesktopError, RecordError, OSError):
                 away.append({'vault_id': place.vault_id, 'searched': False, 'message': 'The folders of this vault are not available.'})
                 continue
+            if prepare is not None:
+                prepare(place.vault_id, store)
             paths = tuple(folder['path'] for folder in place.folders)
             guards.append(SearchGuard(place.vault_id, tuple(folder['id'] for folder in place.folders),
-                                      lambda hit, store=store, paths=paths: still_reachable(store, hit, paths),
+                                      lambda hit, store=store, paths=paths: reachable(store, hit, paths),
                                       lambda place=place: place.epoch >= _fences.get(place.vault_id, 0)))
-        found = indexes.find(guards, query, picture, kinds=kinds, limit=limit)
+        found = search(guards)
     finally:
         for store in stores.values():
             store.close()
@@ -813,6 +844,7 @@ class TaskRuns:
         if record is None or not record.reask(task['id']):
             raise TaskError('This task has no rejected result for this item.')
         self.store.save(record)
+        indexes.refresh_record_item(self.place.vault_id, self.store, path)
         return {'taskId': task['id'], 'path': path}
 
     def sample(self, taskId, candidates=None):
@@ -1024,6 +1056,7 @@ class TaskRuns:
             if self.store.identify(path).fingerprint != identity.fingerprint:
                 raise TaskError('The original changed during review. Refresh the results.')
         self.store.save(record, still_current)
+        indexes.refresh_record_item(self.place.vault_id, self.store, path)    # what was accepted is found at once
         return {'saved': True}
 
     def coverage(self):

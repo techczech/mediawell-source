@@ -32,7 +32,7 @@ const VERBS = {
   status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset'], sampleResults: ['runId'], coverage: [], reask: ['taskId', 'path'],
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
 };
-const FIND_FIELDS = ['query', 'picture', 'kinds', 'limit'];
+const FIND_FIELDS = ['query', 'picture', 'kinds', 'limit', 'method'];
 
 
 const joined = values => values.length > 1 ? `${values.slice(0, -1).join(', ')} and ${values.at(-1)}` : values[0];
