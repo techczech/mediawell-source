@@ -435,6 +435,8 @@ export type ItemRecord = {
   tags: { person: string[]; machine: string[] }; notes: string; revision: string | null; shortened?: boolean;
   /** False when the original was found but not compared with its record in full: too large, or it changed while read. */
   checked?: boolean;
+  /** The fingerprint the record knows its original by, or null without a record; a saved anchor names the one it was made on. Absent from older engines. */
+  fingerprint?: string | null;
 };
 /** A tile's caption (`recordStates`, at most 120 paths a call): the accepted fields and waiting results. An item whose record could not be read is absent. */
 export type RecordState = { fields: string[]; pending: number };

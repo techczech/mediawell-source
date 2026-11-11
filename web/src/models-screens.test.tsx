@@ -1096,7 +1096,7 @@ async function organiseChecks(scene: (name: string, ready: string) => Promise<vo
   await click('Review suggested categories');
   check(calls.includes('triage:suggest-categories'), 'organise categories: Review suggested categories opens triage for the tags task');
   await click('Playlist');
-  check(text().includes('Adding moments to a playlist is not available yet.'), 'organise playlist: the place for playlists says what is not built');
+  check(text().includes('No playlist yet.') && !text().includes('not available yet'), 'organise playlist: an empty vault says there is no playlist yet and how to add one');
 
   // Gallery (contract `organise:gallery`): a name keeps category, kind and layout; an empty name cannot be saved.
   await click('Gallery');

@@ -22,7 +22,8 @@ import { ModelsScreen } from './models-screen';
 import { VaultStatus, WORKLIST, type ProcessView } from './process-worklist';
 import { WorkLine } from './process-work-line';
 import { ShelfScreen } from './model-shelf';
-import { FindScreen, locate, type SearchMethod } from './find-screen';
+import { FindScreen, locate, type FindStart, type SearchMethod } from './find-screen';
+import { PlaylistStatus, openSaved, type Anchor } from './playlists';
 import { useModelWork } from './models-session';
 import { vaultItemsLine } from './vault-frame';
 import { isReadableDocument } from './document-screen';
@@ -321,6 +322,8 @@ export default function MediaWellApp() {
   const [findQuery,setFindQuery]=useState('');
   /** The method Explore opens with: Exact words from Make searchable, otherwise by meaning. */
   const [findMethod,setFindMethod]=useState<SearchMethod>('meaning');
+  /** A playlist or gallery Explore opens with, from an item's record panel; forgotten once Explore is left. */
+  const [findStart,setFindStart]=useState<FindStart|null>(null);
   const openedId=session.current?.view.vaultId;
   // Keep task progress alive while moving among vault screens.
   const vaultWork=useModelWork(openedId ?? '');
@@ -334,8 +337,11 @@ export default function MediaWellApp() {
   // Another vault's Process, where the job holding the worker is shown (the global work line's Show job).
   const openVaultProcess=(id: string) => { openOn.current='models'; void session.enter(id).then(done => { if(!done) openOn.current=null; }); };
   // Files keeps its own record bar (ticket 03); Process and Explore show the drawn status line. Both carry the work line.
-  const vaultProgress=<>{vaultWork.searched && <span>{vaultWork.searched.total.embedded} of {vaultWork.searched.total.items} searchable by meaning</span>}{session.current && <WorkLine vaultId={session.current.view.vaultId} vaultName={session.current.view.name} work={vaultWork} onWork={openProcess} onOpenVault={openVaultProcess} />}</>;
-  const vaultStatus=<VaultStatus session={session} work={vaultWork} onWork={openProcess} onOpenVault={openVaultProcess} />;
+  // Play in order, a link waiting for its second place, and an original that changed since it was saved: the bottom status only.
+  const findHere=(path: string) => session.current? locate(app.browse,session.current.view as never,path):null;
+  const playing=<PlaylistStatus vault={openedId} find={findHere} show={(item,hit) => showItem(item,hit,'find')} />;
+  const vaultProgress=<>{vaultWork.searched && <span>{vaultWork.searched.total.embedded} of {vaultWork.searched.total.items} searchable by meaning</span>}{session.current && <WorkLine vaultId={session.current.view.vaultId} vaultName={session.current.view.name} work={vaultWork} onWork={openProcess} onOpenVault={openVaultProcess} />}{playing}</>;
+  const vaultStatus=<><VaultStatus session={session} work={vaultWork} onWork={openProcess} onOpenVault={openVaultProcess} />{playing}</>;
   /** Where the next vault opens: Models, right after New vault saved starter tasks. */
   const openOn=useRef<Place|null>(null);
   useEffect(() => { setPlace(openOn.current??'files'); setProcessView(WORKLIST); setScopeAsk(null); openOn.current=null; },[openedId]);
@@ -367,7 +373,11 @@ export default function MediaWellApp() {
     // At the task the item's waiting results came from; a record that does not say (an older engine) opens at the only task waiting, if one.
     onReview: taskId => openProcess({ at: 'triage',taskId: taskId??(waitingTasks.length===1? waitingTasks[0].task.id:undefined) }),
     returnTo: !cameFrom? null:{ label: cameFrom==='find'? 'Back to Explore':'Back to Process and triage',go: () => { app.browse.setMode('gallery'); setPlace(cameFrom); } },
+    // A link's other end opens at its place, keeping the way back the item in view had.
+    onOpenAnchor: (anchor: Anchor) => { if(openedId) void openSaved(openedId,anchor,findHere,(item,hit) => showItem(item,hit,cameFrom)); },
+    onOpenOrganisation: entry => { setFindQuery(''); setFindMethod('meaning'); setFindStart(entry.type==='gallery'? { gallery: entry }:{ playlist: entry.id }); app.browse.setMode('gallery'); setPlace('find'); },
   };
+  useEffect(() => { if(place!=='find') setFindStart(null); },[place]);
   const showItem=(item: CollectionItem,hit: FindHit|null,from: 'find'|'models'|null=null) => {
     setCameFrom(from);
     setPlace('files');
@@ -521,6 +531,7 @@ export default function MediaWellApp() {
         shell={here}
         initial={findQuery}
         initialMethod={findMethod}
+        start={findStart}
         status={vaultStatus}
         itemsLine={vaultItemsLine(app.browse)}
         onVaults={toVaults}

@@ -1349,7 +1349,10 @@ class TaskRuns:
         return {'path': path, 'kind': record.meta['kind'] if record else kind_for(parts[-1]), 'original': original, 'checked': checked,
                 'accepted': accepted, 'pending': len(pending), 'pendingTasks': pending_tasks,
                 'tags': {'person': tag_list(record.tags if record else ()), 'machine': tag_list(machine_tags)},
-                'notes': capped(record.notes if record else ''), 'revision': record._base if record else None, 'shortened': cut[0]}
+                'notes': capped(record.notes if record else ''), 'revision': record._base if record else None, 'shortened': cut[0],
+                # What the record knows the original by: a saved playlist moment or link names the same fingerprint, so
+                # the window can tell an anchor made on other bytes from one made on these (organisation_store.py).
+                'fingerprint': record.meta['fingerprint'] if record else None}
 
     def recordStates(self, paths=None):
         """For gallery captions: which fields each item's record has accepted, and how many results wait.

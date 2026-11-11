@@ -117,7 +117,8 @@ export function PhotoScreen({ browse, shell, queue, pictures, active, title, pat
         <span className="ph-facts" data-part="facts">{factsLine(active)}</span>
         <span className="ph-sp" />
         <div className="ph-acts" data-part="actions">
-          <button type="button" className="ph-btn pri" disabled title="Selections arrive with the Selection screen."><ListPlus size={15} aria-hidden="true" /><span>Add to a selection</span></button>
+          {evidence?.actions ? evidence.actions(undefined, { className: 'ph-btn', up: true })
+            : <button type="button" className="ph-btn pri" disabled title="Selections arrive with the Selection screen."><ListPlus size={15} aria-hidden="true" /><span>Add to a selection</span></button>}
           <button type="button" className="ph-btn" aria-pressed={shown === 'details'} onClick={() => toggle('details')}><Info size={15} aria-hidden="true" /><span>Details</span></button>
         </div>
       </div>

@@ -58,6 +58,8 @@ export function RecordingScreen({ browse, shell, player, recordings, active, tit
   }, [player, active.kind, key, moved]);
 
   const time = mine ? state.time : 0;
+  /** The moment a playlist or link keeps: where playback is, or the moment asked for until the recording is loaded. */
+  const position = mine ? state.time : moment?.at ?? 0;
   const duration = mine && state.duration ? state.duration : active.duration ?? 0;
 
   const source = browse.text.text;
@@ -117,7 +119,9 @@ export function RecordingScreen({ browse, shell, player, recordings, active, tit
             </div>
           </div>
           <div className="rc-acts" data-part="actions">
-            <button type="button" className="rc-btn pri" disabled title="Selections arrive with the Selection screen."><ListPlus size={15} aria-hidden="true" /><span>Add this moment to a selection</span></button>
+            {/* Inside a vault: Add to playlist… and Link to… at the position now, in whole seconds (playlists.tsx). */}
+            {evidence?.actions ? evidence.actions({ start: Math.floor(position), end: Math.floor(position) }, { className: 'rc-btn', up: true, start: true })
+              : <button type="button" className="rc-btn pri" disabled title="Selections arrive with the Selection screen."><ListPlus size={15} aria-hidden="true" /><span>Add this moment to a selection</span></button>}
             <button type="button" className="rc-btn" disabled title="Answers arrive with the Answer screen."><Sparkles size={15} aria-hidden="true" /><span>Summarise this recording</span></button>
           </div>
         </section>

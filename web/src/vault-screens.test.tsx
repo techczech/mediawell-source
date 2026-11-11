@@ -10,12 +10,14 @@
 //         files-raw, files-away, files-empty (Files with a fake `archiveDesktop.tasks`: record reads, captions, the way into work),
 //         source-picture, source-document, source-audio, source-away (an opened item beside its readable record; ticket 16),
 //         scope-selected, scope-changed (Choose files: five captured originals; one changed since they were chosen)
+//         playlist-add, organise-playlist, playlist-playing, playlist-changed, source-links (playlists and links; ticket 15)
 import { createRoot } from 'react-dom/client';
 import App from './session-app';
 import type { SettingsState } from '@app-patterns/settings';
 import type { VaultBridge, VaultView, VaultFolder, VaultOpened, Pick, AwayReason } from './vault-api';
 import { usedWords, vaultAwayLine, awayWords, vaultPath } from './vault-api';
-import type { ItemRecord, TaskBridge } from './tasks-api';
+import type { ItemRecord, Organisation, OrganisationDraft, TaskBridge } from './tasks-api';
+import { forgetShared } from './playlists';
 import { newVaultHint } from './new-vault-screen';
 import { scopeEntries } from './files-scope-review';
 import './session-styles.css';
@@ -152,7 +154,7 @@ const PICS_NAMES = ['Canal-01.jpg', 'Street-02.jpg', 'Interview-01.wav', 'Notes.
 const picsPath = (name: string) => `${PICS_FOLDER}/${name}`;
 const files = { away: new Set<string>(), running: false, items: PICS_NAMES.length, records: {} as Record<string, ItemRecord>, calls: [] as string[] };
 const bare = (path: string): ItemRecord => ({ path, kind: 'image', original: 'available', accepted: [], pending: 0, tags: { person: [], machine: [] }, notes: '', revision: null });
-const described = (path: string): ItemRecord => ({ ...bare(path), revision: 'f'.repeat(64), pending: 1, pendingTasks: [{ taskId: 'describe-pictures', count: 1 }],
+const described = (path: string): ItemRecord => ({ ...bare(path), revision: 'f'.repeat(64), fingerprint: 'a'.repeat(64), pending: 1, pendingTasks: [{ taskId: 'describe-pictures', count: 1 }],
   accepted: [{ field: 'description', text: 'A footbridge crosses a canal. Writing is too small to read.', model: 'Qwen2.5-VL 3B', provider: null, instructionVersion: 'describe-pictures.1', generatedAt: '2026-11-10T09:00:00Z' },
     { field: 'tags', text: 'bridge, canal', model: 'Qwen2.5-VL 3B', provider: null, instructionVersion: 'list-topics.1', generatedAt: '2026-11-10T09:01:00Z' }],
   tags: { person: ['my walk'], machine: ['bridge', 'canal'] }, notes: 'Taken on the towpath.' });
@@ -179,7 +181,37 @@ const tasksFake = {
   },
 } as unknown as TaskBridge;
 const withTasks = (on: boolean) => { const desk = window.archiveDesktop as unknown as { tasks?: TaskBridge }; if (on) desk.tasks = tasksFake; else delete desk.tasks; };
-const resetFiles = () => { files.away.clear(); files.running = false; files.items = PICS_NAMES.length; files.records = {}; files.calls.length = 0; };
+const resetFiles = () => { files.away.clear(); files.running = false; files.items = PICS_NAMES.length; files.records = {}; files.calls.length = 0; Object.assign(org, { entries: [], revision: null, n: 0 }); org.saves.length = 0; forgetShared(); };
+
+// ---- Playlists and links (ticket 15): the vault's saved organisation, answered as the engine answers it ----
+const org = { entries: [] as Organisation[], revision: null as string | null, n: 0, saves: [] as { entry: OrganisationDraft; revision: string | null }[] };
+const STALE_ORG = 'Your saved organisation changed since it was shown, so nothing was saved. Reload it and try again.';
+const orgRefused = (verb: string, why: string) => new Error(`Error invoking remote method 'mediawell:task-${verb}': BrowseRefused: ${why}`);
+Object.assign(tasksFake, {
+  organisations: async () => { files.calls.push('organisations'); return { entries: structuredClone(org.entries), revision: org.revision }; },
+  saveOrganisation: async (_vault: string, entry: OrganisationDraft, revision: string | null) => {
+    org.saves.push({ entry: structuredClone(entry), revision }); await delay(20);
+    if (revision !== org.revision) throw orgRefused('saveOrganisation', STALE_ORG);
+    // As the engine does: an item without a fingerprint takes its record's; one with no record is refused.
+    const items = entry.items?.map(item => {
+      if (item.fingerprint) return item;
+      const fingerprint = files.records[item.path]?.fingerprint;
+      if (!fingerprint) throw orgRefused('saveOrganisation', `${item.path.split('/').pop()} has no record yet, so it cannot be kept here.`);
+      return { path: item.path, fingerprint, ...(item.place ? { place: item.place } : {}) };
+    });
+    if (entry.type === 'link' && items?.length !== 2) throw orgRefused('saveOrganisation', 'A link joins two places in the sources.');
+    const at = entry.id ? org.entries.findIndex(old => old.id === entry.id) : -1;
+    const made = { ...entry, ...(items ? { items } : {}), id: entry.id ?? hex(org.entries.length + 1, 16), created_at: at >= 0 ? org.entries[at].created_at : '2026-11-11T09:00:00Z', updated_at: `2026-11-11T09:${String(org.n).padStart(2, '0')}:00Z` } as Organisation;
+    if (at >= 0) org.entries[at] = made; else org.entries.push(made);
+    org.revision = `r${++org.n}`;
+    return { entries: structuredClone(org.entries), revision: org.revision, entry: structuredClone(made) };
+  },
+  removeOrganisation: async (_vault: string, id: string, revision: string | null) => {
+    if (revision !== org.revision) throw orgRefused('removeOrganisation', STALE_ORG);
+    org.entries = org.entries.filter(entry => entry.id !== id); org.revision = `r${++org.n}`;
+    return { entries: structuredClone(org.entries), revision: org.revision };
+  },
+});
 const intoPics = async (items = PICS_NAMES.length) => { withTasks(true); files.items = items; specs.push(picsSpec(items)); await refreshHome(); await home(); await until(() => byText('.vs-card b', 'My pics'), 'My pics card'); await click('.vs-card', 'My pics', false); await until(() => q('.vf-namebtn'), 'the vault screen'); };
 const tile = (name: string) => byText('.mw-tile strong', name)?.closest('button') as HTMLElement | undefined;
 /** Command-click: selects without opening the original, so the inspector shows it. */
@@ -255,10 +287,10 @@ const sourceHits = (vaults: string[], method?: string) => ({ ...(method === 'wor
   vaults: vaults.map(vault_id => ({ vault_id, searched: true, kinds: { pdf: { items: 1, places: 5 }, audio: { items: 1, places: 3 } }, ...(method === 'words' ? { words: { records: 3, fields: { 'record:description': 1 }, places: 5, passages: 3 } } : {}) })),
   hits: [{ id: 'h1', vault_id: hex(PICS), path: picsPath('Notes.pdf'), name: 'Notes.pdf', kind: 'pdf', text: 'Made-up words on page 3 of five.', place: { page: PAGE }, score: 0.8 },
     { id: 'h2', vault_id: hex(PICS), path: picsPath('Interview-01.wav'), name: 'Interview-01.wav', kind: 'audio', text: 'Near the second lock, I think, but I am not sure.', place: { start: MOMENT, end: MOMENT + 20 }, score: 0.7 }] });
-const audioRecord = (path: string): ItemRecord => ({ ...bare(path), kind: 'audio', revision: 'e'.repeat(64),
+const audioRecord = (path: string): ItemRecord => ({ ...bare(path), kind: 'audio', revision: 'e'.repeat(64), fingerprint: 'c'.repeat(64),
   accepted: [{ field: 'summary', text: 'Two people talk about a canal walk and where a footbridge was.', model: 'Gemma 3 4B', provider: null, instructionVersion: 'summarise-recordings.2', generatedAt: '2026-11-09T15:00:00Z' }],
   tags: { person: ['oral history'], machine: ['canal', 'interview'] }, notes: '' });
-const docRecord = (path: string): ItemRecord => ({ ...bare(path), kind: 'pdf', revision: 'd'.repeat(64), pending: 2, pendingTasks: [{ taskId: 'read-scans', count: 2 }],
+const docRecord = (path: string): ItemRecord => ({ ...bare(path), kind: 'pdf', revision: 'd'.repeat(64), fingerprint: 'b'.repeat(64), pending: 2, pendingTasks: [{ taskId: 'read-scans', count: 2 }],
   accepted: [{ field: 'scanned-text', text: 'Field notes. Made-up words on five pages.', model: 'GPT-4.1 mini', provider: 'OpenAI', instructionVersion: 'read-scans.1', generatedAt: '2026-11-08T12:00:00Z' }],
   tags: { person: [], machine: ['notes'] }, notes: 'Page 3 has the lock numbers.' });
 const plantSources = () => {
@@ -282,6 +314,32 @@ const openHit = async (name: string, method?: string) => {
   const hit = await until(() => all('.mx-hit').find(row => row.querySelector('.mx-hit-body b')?.textContent!.startsWith(name))?.querySelector<HTMLElement>('[data-anchor]'), `the ${name} result`);
   hit.click(); await delay(40);
 };
+
+// ---- Playlists and links (ticket 15): a saved playlist, link and gallery, and the ways into them ----
+const INTERVIEW = picsPath('Interview-01.wav'), NOTES = picsPath('Notes.pdf'), CANAL = picsPath('Canal-01.jpg');
+const FP = { [CANAL]: 'a'.repeat(64), [NOTES]: 'b'.repeat(64), [INTERVIEW]: 'c'.repeat(64) };
+const savedAt = { created_at: '2026-11-10T10:00:00Z', updated_at: '2026-11-10T10:00:00Z' };
+const seedPlaylist = () => {
+  org.entries = [
+    { id: hex(1, 16), type: 'playlist', name: 'Voices about the canal', ...savedAt, items: [{ path: INTERVIEW, fingerprint: FP[INTERVIEW], place: { start: MOMENT, end: MOMENT + 45 } }, { path: NOTES, fingerprint: FP[NOTES], place: { page: PAGE } }, { path: CANAL, fingerprint: FP[CANAL] }] },
+    { id: hex(2, 16), type: 'link', name: 'Bridge in the interview', ...savedAt, items: [{ path: CANAL, fingerprint: FP[CANAL] }, { path: INTERVIEW, fingerprint: FP[INTERVIEW], place: { start: MOMENT, end: MOMENT } }] },
+    { id: hex(3, 16), type: 'gallery', name: 'Canals and bridges', ...savedAt, filter: { category: 'canal', kinds: ['image'] }, layout: 'gallery' },
+  ];
+  org.revision = 'r0';
+};
+/** From a viewer back to the gallery of Files. */
+const leaveViewer = async () => { if (!q('.vf-places')) { q('.aw-back')!.click(); await until(() => q('.vf-places'), 'the gallery'); await delay(40); } };
+/** Explore, Organise, the Playlist tab. */
+const intoPlaylists = async () => {
+  await leaveViewer();
+  await click('.vf-places button', 'Explore');
+  await click('button', 'Organise accepted records');
+  await until(() => text().includes('Organise — reusable ways into the archive'), 'Organise');
+  (await until(() => all('[role=tab]').find(tab => tab.textContent === 'Playlist'), 'the Playlist tab')).click();
+  await until(() => q('[data-state=playlist]'), 'the Playlist tab');
+};
+const moments = () => all('.pl-items li').map(li => `${li.querySelector('.pl-it b')?.textContent} ${li.querySelector('.pl-it .mx-mut')?.textContent}`);
+const momentButton = (index: number, label: string) => [...all('.pl-items li')[index]?.querySelectorAll<HTMLButtonElement>('button') ?? []].find(button => button.textContent === label);
 
 // ---- Driving the real app ----
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -342,6 +400,22 @@ const scenes: Record<string, () => Promise<void>> = {
     plantSources(); await intoPics(); await openTile('Canal-01.jpg'); await until(() => text('.sr').includes('A footbridge'), 'the record');
     files.away.add(PICS_KEY); await until(() => q('.sr-away'), 'the disconnected notice', 20000);
   },
+  'playlist-add': async () => {
+    plantSources(); seedPlaylist(); await intoPics(); await openHit('Interview-01.wav');
+    await until(() => text('.rc-time').startsWith('12:40') && text('.sr').includes('canal walk'), 'the moment', 20000);
+    await click('.rc-acts button', 'Add to playlist…'); await until(() => q('[data-part=add-to-playlist] .pl-choice'), 'the playlists');
+  },
+  'organise-playlist': async () => { plantSources(); seedPlaylist(); await intoPics(); await intoPlaylists(); await until(() => moments().length === 3, 'the moments'); },
+  'playlist-playing': async () => {
+    plantSources(); seedPlaylist(); await intoPics(); await intoPlaylists(); await until(() => moments().length === 3, 'the moments');
+    await click('button', 'Play in order'); await until(() => text('.rc-time').startsWith('12:40') && q('[data-part=playing]') && text('.sr').includes('canal walk'), 'the first moment playing in order', 20000);
+  },
+  'playlist-changed': async () => {
+    plantSources(); seedPlaylist(); files.records[CANAL] = { ...files.records[CANAL], original: 'changed' };
+    await intoPics(); await intoPlaylists(); await until(() => moments().length === 3, 'the moments');
+    momentButton(2, 'Open')!.click(); await until(() => q('[data-part=anchor-notice]'), 'the changed notice');
+  },
+  'source-links': async () => { plantSources(); seedPlaylist(); await intoPics(); await openTile('Canal-01.jpg'); await until(() => q('[data-part=organisation] [data-link]') && q('.ph-pic img'), 'the picture with what includes it'); },
   'scope-selected': () => intoScope(),
   'scope-changed': async () => { await intoScope(); files.away.add(PICS_KEY); await until(() => q('[data-state=changed]'), 'the changed notice', 20000); },
 };
@@ -785,6 +859,108 @@ async function checks() {
     check(q('.rc-body > .sr') && q('.rc-body > .rc-tr'), 'the record is a column beside the transcript');
     check(text('[data-part=note]').includes('You have not written a note.') && !q('[data-part=pending]'), 'no note and nothing waiting are said plainly');
     check(text('.sr-foot') === 'Back to Explore', 'the way back to Explore is offered');
+  });
+
+  // ---- Playlists of source moments and links across media (ticket 15) ----
+  await sourceSection('playlists: add a moment, a page and a picture; link two places', async () => {
+    await intoPics();
+    await openHit('Interview-01.wav');
+    await until(() => text('.rc-time').startsWith('12:40') && text('.sr').includes('canal walk'), 'the recording at its moment', 20000);
+    check(!byText('.rc-acts button', 'Add this moment to a selection'), 'in a vault the recording offers Add to playlist… instead of the disabled selection');
+    await click('.rc-acts button', 'Add to playlist…');
+    await until(() => q('[data-part=add-to-playlist]'), 'the playlist chooser');
+    check(text('[data-part=add-to-playlist]').includes('Add Interview-01.wav · at 12:40') && text('[data-part=add-to-playlist]').includes('No playlist yet.'), 'the chooser says which moment and that there is no playlist yet');
+    await typeInto(q('[data-part=add-to-playlist] input[aria-label="New playlist name"]') as HTMLInputElement, 'Voices about the canal');
+    await click('[data-part=add-to-playlist] button', 'Create and add');
+    await until(() => text('.rc-acts .pl-said') === 'Added to Voices about the canal.', 'the moment is added');
+    same(org.saves[0], { entry: { type: 'playlist', name: 'Voices about the canal', items: [{ path: INTERVIEW, place: { start: MOMENT, end: MOMENT } }] }, revision: null }, 'a recording moment: a new playlist with the position now, no fingerprint from the window');
+    check(org.entries[0].items![0].fingerprint === FP[INTERVIEW], 'the engine keeps the record\'s fingerprint with the moment');
+
+    await leaveViewer(); await openHit('Notes.pdf');
+    await until(() => text('.do-cap') === `Notes.pdf, page ${PAGE} of 5`, 'the document at its page', 20000);
+    await click('.do-acts button', 'Add to playlist…');
+    await click('[data-part=add-to-playlist] .pl-choice', 'Voices about the canal1 moment');
+    await until(() => org.saves.length === 2 && text('.do-acts .pl-said').startsWith('Added'), 'the page is added');
+    same(org.saves[1], { entry: { id: org.entries[0].id, type: 'playlist', name: 'Voices about the canal', items: [{ path: INTERVIEW, fingerprint: FP[INTERVIEW], place: { start: MOMENT, end: MOMENT } }, { path: NOTES, place: { page: PAGE } }] }, revision: 'r1' },
+      'a document page: appended to the chosen playlist, earlier anchors keep their fingerprint, the revision shown is named');
+
+    await leaveViewer(); await openTile('Canal-01.jpg');
+    await until(() => text('.sr').includes('A footbridge'), 'the picture');
+    await click('.ph-acts button', 'Add to playlist…');
+    await click('[data-part=add-to-playlist] .pl-choice', 'Voices about the canal2 moments');
+    await until(() => org.saves.length === 3, 'the picture is added');
+    same(org.saves[2].entry.items![2], { path: CANAL }, 'a picture: the whole item, with no place');
+    same(org.saves[2].revision, 'r2', 'the picture is added with the revision shown');
+    await click('.ph-acts button', 'Add to playlist…');
+    await click('[data-part=add-to-playlist] .pl-choice', 'Voices about the canal3 moments');
+    check(await until(() => text('[data-part=add-to-playlist] .pl-warn').includes('Canal-01.jpg is already in Voices about the canal.'), 'the refusal') && org.saves.length === 3, 'the same place twice is said, not saved');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); await delay(30);
+
+    // Link to…: this picture is held; at the interview's moment, Link here saves the pair.
+    await click('.ph-acts button', 'Link to…');
+    await until(() => text('[data-part=linking]').includes('Linking from Canal-01.jpg. Open the other place and choose Link here.'), 'the bottom status says a link waits for its other place');
+    check(q('.aw-status [data-part=linking]') && all('.aw-bar').length === 1, 'the waiting link is in the bottom status, not another bar');
+    check(byText('.ph-acts button', 'Linking from here')?.getAttribute('aria-pressed') === 'true', 'the place held is marked');
+    await leaveViewer(); await openHit('Interview-01.wav');
+    await until(() => text('.rc-time').startsWith('12:40'), 'the moment', 20000);
+    await click('.rc-acts button', 'Link here');
+    const linkName = await until(() => q('[data-part=link-here] input') as HTMLInputElement | null, 'the link name');
+    check(linkName.value === 'Canal-01.jpg and Interview-01.wav · at 12:40', `the link is named after both places (${linkName.value})`);
+    await click('[data-part=link-here] button', 'Save link');
+    await until(() => org.saves.length === 4 && !q('[data-part=linking]'), 'the link is saved');
+    same(org.saves[3], { entry: { type: 'link', name: 'Canal-01.jpg and Interview-01.wav · at 12:40', items: [{ path: CANAL }, { path: INTERVIEW, place: { start: MOMENT, end: MOMENT } }] }, revision: 'r3' }, 'Link to saves a type:link pair of anchors');
+
+    // The record panel lists what includes this item, and each opens there.
+    await until(() => q('[data-part=organisation] [data-link]'), 'the record lists the link');
+    check(text('[data-part=organisation] [data-playlist]').includes('Voices about the canal') && text('[data-part=organisation] [data-playlist]').includes('Playlist · 1 of 3, at 12:40'), 'the record panel names the playlist and the place of this item in it');
+    check(text('[data-part=organisation] [data-link]').includes('Canal-01.jpg') && text('[data-part=organisation] [data-link]').includes('linked to this recording'), 'the record panel lists its link with the other place');
+    await click('[data-part=organisation] [data-link] button', 'Open Canal-01.jpg');
+    await until(() => q('.ph-pic') && text('.sr').includes('A footbridge'), 'the link opens the picture');
+    await until(() => text('[data-part=organisation] [data-link]').includes('Interview-01.wav · at 12:40') && text('[data-part=organisation] [data-link]').includes('linked to this picture'), 'the picture\'s record lists the same link from its side');
+    await click('[data-part=organisation] [data-link] button', 'Open at 12:40');
+    await until(() => text('.rc-time').startsWith('12:40'), 'the link opens the recording at its moment', 20000);
+    await click('[data-part=organisation] [data-playlist] button', 'Open playlist');
+    await until(() => q('[data-state=playlist]') && moments().length === 3, 'Open playlist shows it in Organise');
+  });
+
+  await sourceSection('playlists: reorder, play in order, a changed original', async () => {
+    seedPlaylist();
+    await intoPics();
+    await intoPlaylists();
+    await until(() => moments().length === 3, 'the moments');
+    same(moments(), ['Interview-01.wav 12:40–13:25', `Notes.pdf page ${PAGE}`, 'Canal-01.jpg whole item'], 'the Playlist tab lists the moments in their saved order');
+    check(momentButton(0, 'Move up')?.disabled && momentButton(2, 'Move down')?.disabled, 'the first cannot move up nor the last down');
+    momentButton(0, 'Move down')!.click();
+    await until(() => moments()[0].startsWith('Notes.pdf'), 'the order after Move down');
+    same(org.saves.map(save => [save.revision, save.entry.items!.map(item => item.path.split('/').pop())]), [['r0', ['Notes.pdf', 'Interview-01.wav', 'Canal-01.jpg']]], 'Move down: one save, the new order, the revision shown');
+    same(org.entries[0].items!.map(item => item.fingerprint), [FP[NOTES], FP[INTERVIEW], FP[CANAL]], 'each moment keeps its fingerprint when it moves');
+    // Changed elsewhere since it was shown: refused in words, nothing reordered, Reload, then the move is saved.
+    org.revision = 'r-elsewhere';
+    momentButton(1, 'Move up')!.click();
+    await until(() => text('[data-org-status]').includes(STALE_ORG), 'the conflict is said');
+    check(byText('button', 'Reload saved organisation') && moments()[0].startsWith('Notes.pdf'), 'a conflict offers Reload and changes nothing');
+    await click('button', 'Reload saved organisation');
+    await until(() => files.calls.filter(call => call === 'organisations').length >= 2, 'the saved organisation is read again');
+    await delay(60);
+    momentButton(1, 'Move up')!.click();
+    await until(() => moments()[0].startsWith('Interview-01.wav'), 'the order after Move up');
+    same(org.saves.map(save => save.revision), ['r0', 'r1', 'r-elsewhere'], 'Move up: one save per move, the last with the revision read again');
+
+    // Play in order: the first moment opens at its start, Next the page, and a changed original is said, not opened.
+    files.records[CANAL] = { ...files.records[CANAL], original: 'changed' };
+    await click('button', 'Play in order');
+    await until(() => text('.rc-time').startsWith('12:40'), 'Play in order opens the first moment at its start', 20000);
+    check(text('[data-part=playing]').startsWith('Playing Voices about the canal in order · 1 of 3') && q('.aw-status [data-part=playing]'), 'the bottom status says which playlist plays and where');
+    await click('[data-part=playing] button', 'Next');
+    await until(() => text('.do-cap') === `Notes.pdf, page ${PAGE} of 5`, 'Next opens the page', 20000);
+    await click('[data-part=playing] button', 'Next');
+    await until(() => q('[data-part=anchor-notice]'), 'the changed original is reported');
+    check(text('[data-part=anchor-notice]').includes('Canal-01.jpg has changed since this was saved.') && text('.do-cap').startsWith('Notes.pdf'), 'a changed original is reported and not opened');
+    await click('[data-part=anchor-notice] button', 'Open anyway');
+    await until(() => q('.ph-pic') && text('.sr').includes('A footbridge'), 'Open anyway opens it');
+    check(text('[data-part=playing]').includes('3 of 3') && byText('[data-part=playing] button', 'Next')?.hasAttribute('disabled'), 'the last moment has no Next');
+    await click('[data-part=playing] button', 'Stop');
+    check(!q('[data-part=playlist-status]'), 'Stop ends playing in order');
   });
 
   await sourceSection('source: original unavailable', async () => {

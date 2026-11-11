@@ -9,6 +9,8 @@ import { folderSummary, groupCollection, type CollectionItem } from './mediawell
 import { FilesEmpty, FilesInspector, type FilesWork } from './files-record';
 import { useItemRecord, useRecordCaptions } from './files-record-reads';
 import type { SourceEvidence, SourceRoutes } from './source-record';
+import { useOrganisations } from './organise-state';
+import { RecordOrganisation, SourceActions, locate } from './playlists';
 import type { VaultSession } from './vault-session';
 import { awayWords, foldersLine, plural, vaultAwayShort, vaultPath, type VaultFolder } from './vault-api';
 import './vault-screens.css';
@@ -223,10 +225,18 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
     away={disconnected && home ? { folderId: home.folderId, folderName: home.name } : null} work={files ?? null}
     canOpen={!!single && canOpen(single.id)} onOpen={() => single && openOriginal(single.id)} onReconnect={id => void session.relocate(id)} reconnecting={!!session.opening}
     onClose={browse.clearSelection} />;
-  // The viewers show the same read: in a viewer the one item in view is the selection.
+  // The viewers show the same read: in a viewer the one item in view is the selection. Inside a vault each also offers
+  // Add to playlist… and Link to… for the place in view, and its record lists what includes it (playlists.tsx).
+  const organised = useOrganisations(open.view.vaultId);
+  const find = (path: string) => locate(browse, open.view as never, path);
+  const itemPath = single ? vaultPath(open.view, single) : null;
   const source: VaultFrame['source'] = item => single && item.id === single.id ? {
     read, onReview: routes?.onReview, returnTo: routes?.returnTo ?? null,
     away: disconnected && home ? { folderName: home.name, onReconnect: () => void session.relocate(home.folderId), reconnecting: !!session.opening } : null,
+    ...(itemPath && organised.available ? {
+      actions: (place, look) => <SourceActions vault={open.view.vaultId} organised={organised} anchor={{ path: itemPath, ...(place ? { place } : {}) }} find={find} look={look} />,
+      organisation: <RecordOrganisation organised={organised} path={itemPath} record={read.state === 'ready' ? read.record : null} find={find} onOpenAnchor={routes?.onOpenAnchor} onOpenEntry={routes?.onOpenOrganisation} />,
+    } : {}),
   } : null;
   return {
     inspect, source, caption: captions.caption, onShown: captions.want,

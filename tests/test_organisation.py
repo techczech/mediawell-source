@@ -71,6 +71,63 @@ class OrganisationTests(fixtures.Base):
         with self.assertRaises(TaskError):   # an item with neither a fingerprint nor a record
             self.verb('saveOrganisation', entry={'type': 'playlist', 'name': 'No record', 'items': [{'path': f'{ONE}/never.jpg'}]}, revision=link['revision'])
 
+    # ---- ticket 15: playlists of source moments, in order, and links across media ----
+
+    def playlist(self):
+        """Three originals with records, and a playlist of a moment, a page and a picture in that order."""
+        moment, page, picture = (self.recorded(rel) for rel in ('Interview-01.wav', 'Notes.pdf', 'Canal-01.jpg'))
+        items = [{'path': moment, 'place': {'start': 760, 'end': 805}}, {'path': page, 'place': {'page': 3}}, {'path': picture}]
+        return self.verb('saveOrganisation', entry={'type': 'playlist', 'name': 'Voices about the canal', 'items': items}, revision=None)
+
+    def test_moving_a_moment_reorders_the_saved_playlist_and_keeps_each_anchor_and_fingerprint(self):
+        saved = self.playlist()
+        entry = saved['entry']
+        fingerprints = {item['path']: item['fingerprint'] for item in entry['items']}
+        self.assertEqual(fingerprints, {path: self.store().load(path).meta['fingerprint'] for path in fingerprints}, 'each anchor takes its record\'s fingerprint')
+        # Move down the first, as the window sends it: the whole entry, items in their new order, the revision shown.
+        moved = entry | {'items': [entry['items'][1], entry['items'][0], entry['items'][2]]}
+        after = self.verb('saveOrganisation', entry=moved, revision=saved['revision'])
+        again = self.verb('organisations')
+        self.assertEqual(again['revision'], after['revision'])
+        stored = again['entries'][0]
+        self.assertEqual((stored['id'], stored['created_at']), (entry['id'], entry['created_at']))
+        self.assertEqual([item.get('place') for item in stored['items']], [{'page': 3}, {'start': 760, 'end': 805}, None])
+        self.assertEqual({item['path']: item['fingerprint'] for item in stored['items']}, fingerprints, 'a move keeps each fingerprint')
+        self.assertIn('1. ' + entry['items'][1]['path'] + ', page 3', self.file.read_text(), 'the readable list follows the new order')
+        # A second move named with the revision shown before the first is refused, and the order stays as saved.
+        with self.assertRaises(TaskError) as refused:
+            self.verb('saveOrganisation', entry=entry, revision=saved['revision'])
+        self.assertEqual(str(refused.exception), CHANGED)
+        self.assertEqual(self.verb('organisations')['entries'][0]['items'], stored['items'])
+
+    def test_a_link_joins_exactly_two_anchors_across_media(self):
+        picture, moment = self.recorded('Canal-01.jpg'), self.recorded('Interview-01.wav')
+        pair = [{'path': picture}, {'path': moment, 'place': {'start': 760, 'end': 760}}]
+        link = self.verb('saveOrganisation', entry={'type': 'link', 'name': 'Bridge in the interview', 'items': pair}, revision=None)['entry']
+        self.assertEqual([(item['path'], item.get('place')) for item in link['items']], [(picture, None), (moment, {'start': 760, 'end': 760})])
+        self.assertEqual([item['fingerprint'] for item in link['items']], [self.store().load(p).meta['fingerprint'] for p in (picture, moment)])
+        revision = self.verb('organisations')['revision']
+        for items in ([pair[0]], pair + [pair[0]], []):
+            with self.assertRaisesRegex(TaskError, 'joins two places', msg=len(items)):
+                self.verb('saveOrganisation', entry={'type': 'link', 'name': f'Link {len(items)}', 'items': items}, revision=revision)
+        with self.assertRaisesRegex(TaskError, 'joins two places'):
+            self.verb('saveOrganisation', entry={'type': 'link', 'name': 'No items'}, revision=revision)
+
+    def test_a_moment_whose_original_changed_is_reported_not_rekeyed(self):
+        """What the engine does: the playlist keeps the fingerprint it was made with, the record keeps the one it was made
+        with, and itemRecord compares the original's bytes now with the record's and says `changed`. Nothing is re-keyed
+        or dropped, so the window can tell the person before opening a moment that may no longer be at its place."""
+        saved = self.playlist()
+        moment = saved['entry']['items'][0]
+        write(self.one, 'Interview-01.wav', 'synthetic Interview-01.wav, edited and shorter')
+        seen = self.verb('itemRecord', path=moment['path'])
+        self.assertEqual((seen['original'], seen['checked']), ('changed', True))
+        self.assertEqual(seen['fingerprint'], moment['fingerprint'], 'the record still names the bytes the moment was made on')
+        self.assertEqual(self.verb('organisations')['entries'][0]['items'][0], moment, 'the saved moment is kept as it was')
+        # An unchanged original reads as available, with the same fingerprint as its anchor.
+        same = self.verb('itemRecord', path=saved['entry']['items'][1]['path'])
+        self.assertEqual((same['original'], same['fingerprint']), ('available', saved['entry']['items'][1]['fingerprint']))
+
     def test_an_empty_or_unusable_name_is_refused(self):
         for name in ('', '   ', None, 7, 'x' * 121, 'two\nlines'):
             with self.assertRaises(TaskError, msg=repr(name)):
