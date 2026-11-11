@@ -9,11 +9,12 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { FileText, Film, Image as ImageIcon, Plus, Check } from 'lucide-react';
 import { AppWindow } from './app-window';
+import { PlaceSwitch, Switcher } from './vault-frame';
 import type { FolderShell } from './folder-screen';
 import type { BrowseController } from './mediawell-browse-controller';
 import type { CollectionItem } from './mediawell-browse-state';
 import type { VaultSession } from './vault-session';
-import { plural, vaultRefusal, type VaultView } from './vault-api';
+import { pathIn, plural, vaultRefusal, type VaultView } from './vault-api';
 import { taskBridge, type EmbedCover, type FindAnswer, type FindHit } from './tasks-api';
 import { FILTERS, METHODS, anchorLabel, coverLine, fieldWords, filterOf, inFilter, placeWords, type Filter, type SearchMethod } from './search-coverage';
 import './folder-screen.css';
@@ -30,7 +31,7 @@ export function locate(browse: BrowseController, view: VaultView & { folders: (V
   for (const folder of view.folders) {
     const key = folder.location?.locationId;
     const held = key ? browse.state.collections[key] : null;
-    const found = held?.items.find(item => `${folder.folderId}/${item.folder ? `${item.folder}/` : ''}${item.name}` === path);
+    const found = held?.items.find(item => pathIn(folder.folderId, item) === path);
     if (found) return found;
   }
   return null;
@@ -69,11 +70,12 @@ function ArchiveOrganisation({vault,browse,view,onOpen}: {vault:string; browse:B
   </section>;
 }
 
-export function FindScreen({ session, browse, shell, initial, initialMethod = 'meaning', onBack, onOpenHere, onOpenElsewhere, onMakeSearchable, status }: {
+export function FindScreen({ session, browse, shell, initial, initialMethod = 'meaning', itemsLine = null, onVaults, onNew, onSwitch, onFiles, onModels, onOpenHere, onOpenElsewhere, onMakeSearchable, status }: {
   session: VaultSession; browse: BrowseController; shell: FolderShell; initial: string;
   /** The method Explore opens with: Make searchable's Explore exact words opens it on Exact words. */
   initialMethod?: SearchMethod;
-  onBack: () => void;
+  /** The window bar and toolbar are the vault's, as in Files and Process and triage: its name, its item count and the three places. */
+  itemsLine?: string | null; onVaults: () => void; onNew: () => void; onSwitch: (id: string) => void; onFiles: () => void; onModels: () => void;
   /** Opens a result of the open vault: the folder screen shows it, a moment or page given. */
   onOpenHere: (item: CollectionItem, hit: FindHit | null) => void;
   /** Opens a result of another vault: that vault is opened first. */
@@ -161,15 +163,20 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
   const open = (hit: FindHit, item: CollectionItem | null) => item ? onOpenHere(item, hit) : onOpenElsewhere(hit.vault_id, hit);
 
   return <AppWindow
-    back={{ label: `Back to ${current.name}`, onBack }}
-    location={<h1 ref={shell.heading} tabIndex={-1} className="fo-name vf-h1">Explore</h1>}
-    find={{ value: query, onChange: value => setQuery(value), label: 'Find', placeholder: method === 'names' || mode === 'this' ? 'Find in this vault' : mode === 'all' ? 'Find across all vaults' : 'Find in the chosen vaults', inputRef: shell.findInput, onSubmit: () => void search(query, scope, filter) }}
+    back={{ label: 'Your vaults', onBack: onVaults }}
+    location={<><h1 ref={shell.heading} tabIndex={-1} className="fo-name vf-h1"><Switcher name={current.name} session={session} onVaults={onVaults} onNew={onNew} onSwitch={onSwitch} /></h1>{itemsLine && <span className="fo-count">{itemsLine}</span>}</>}
+    find={null}
     bindings={shell.bindings} onPalette={shell.onPalette} onCheat={shell.onCheat} onSettings={shell.onSettings}
-    status={<>{status}{busy ? <span role="status">Searching…</span> : <span>{method === 'meaning' ? 'By meaning · processed content' : method === 'words' ? 'Exact words · records and transcripts' : 'File names only · this vault'}</span>}</>}>
+    status={<>{status}{busy && <span role="status"> · Searching…</span>}</>}>
+    <div className="mx-fbar"><PlaceSwitch place="explore" onFiles={onFiles} onModels={onModels} onExplore={() => {}} /><span className="mx-sp" /><label><input type="checkbox" checked={current.localOnly} disabled={!!session.opening} onChange={() => void session.setLocalOnly(!current.localOnly)} /> Local only</label></div>
     <div className="mx-stage">
       <div className="mx-explore">
         <section className="mx-ex-side" aria-label="Search this archive">
           <h2>Search this archive</h2>
+          <form className="mx-ex-find" role="search" onSubmit={event => { event.preventDefault(); void search(query, scope, filter); }}>
+            <label>Find <input ref={shell.findInput} type="search" aria-label="Find" maxLength={200} value={query} placeholder={method === 'names' || mode === 'this' ? 'Find in this vault' : mode === 'all' ? 'Find across all vaults' : 'Find in the chosen vaults'} onChange={event => setQuery(event.target.value)} /></label>
+            <button type="submit" className="vs-btn">Search</button>
+          </form>
           <div className="fo-seg" role="group" aria-label="Search method" data-part="method">
             {METHODS.map(entry => <button key={entry.id} type="button" aria-pressed={method === entry.id} onClick={() => pick(entry.id)}>{entry.label}</button>)}
           </div>

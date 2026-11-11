@@ -1,0 +1,23 @@
+/* Files inspector and empty gallery (contracts: files). The inspector sits beside the gallery, as in the drawing's split; notices are inside it, never another bar. */
+.mw-browse-inspector.fr-inspector{width:360px}
+.fr-preview{background:var(--surface);border:1px solid var(--line);border-radius:6px;min-height:120px;display:grid;place-items:center;overflow:hidden}
+.fr-preview img{width:100%;max-height:200px;object-fit:contain;display:block}
+.fr-preview p{color:var(--muted);font-size:12px;padding:20px;text-align:center}
+.fr-kind{font-size:13px;font-weight:600}
+.fr-line{font-size:13px;line-height:1.5}
+.fr-note{font-size:12px;color:var(--muted);line-height:1.5}
+.fr-accepted{display:flex;flex-direction:column;gap:10px}
+.fr-entry{border-left:3px solid var(--line);padding-left:9px}
+.fr-entry h4{font-size:12px;color:var(--muted);font-weight:650}
+.fr-entry p{font-size:13px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;margin:2px 0}
+.fr-entry small{font-size:11px;color:var(--muted);overflow-wrap:anywhere}
+.fr-person{background:var(--surface);border:1px solid var(--line);border-radius:6px;padding:8px 10px;display:flex;flex-direction:column;gap:4px}
+.fr-tags,.fr-notes{font-size:12px;line-height:1.5;overflow-wrap:anywhere;white-space:pre-wrap}
+.fr-tags b,.fr-notes b{color:var(--muted);font-weight:650;margin-right:4px}
+.fr-actions{display:flex;flex-direction:column;gap:6px;margin-top:4px}
+.fr-notice{background:#f4ebd7;border-left:3px solid #b39149;padding:9px 11px;font-size:13px;line-height:1.5;border-radius:0 5px 5px 0}
+.fr-notice span{margin-right:6px}
+:root[data-theme=dark] .fr-notice{background:#3a2b22;border-color:#7a5a3a;color:#f0c9ad}
+@media (max-width:1050px){.mw-browse-inspector.fr-inspector{width:280px}}
+.mw-app .fr-actions .mw-inspector-action.primary{background:var(--green);border-color:var(--green);color:var(--surface);font-weight:600}
+.mw-app .fr-actions .mw-inspector-action.primary:hover{filter:brightness(.92)}

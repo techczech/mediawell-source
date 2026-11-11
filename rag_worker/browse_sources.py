@@ -26,6 +26,7 @@ from .browse_documents import CONVERT_FORMATS, CONVERT_INPUT_MAX, HEAD_BYTES, RE
 from .browse_locations import BrowseError, refusal
 from .media_sources import IMAGE_FORMATS, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS
 from .source_handles import SourceRefused, probe_media
+from .task_models import CONVERTED_PICTURES, picture_as_jpeg
 
 PREVIEW_EDGE = 1024
 PREVIEW_MAX_BYTES = 512 * 1024
@@ -115,6 +116,9 @@ class BrowseSources:
                         item.preview = 'failed'
                     raise refusal(error.reason) from None
                 try:
+                    suffix = os.path.splitext(item.name)[1].lower()
+                    if suffix in CONVERTED_PICTURES:
+                        content = picture_as_jpeg(content, suffix)     # a private copy; Pillow has no HEIF decoder. No sips: no preview
                     data, (width, height) = _render(content)
                 except Exception:
                     item.preview = 'failed'

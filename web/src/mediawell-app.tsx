@@ -500,7 +500,12 @@ export default function MediaWellApp() {
         initial={findQuery}
         initialMethod={findMethod}
         status={vaultStatus}
-        onBack={() => setPlace('files')}
+        itemsLine={vaultItemsLine(app.browse)}
+        onVaults={toVaults}
+        onNew={() => setCreating(true)}
+        onSwitch={id => void session.enter(id)}
+        onFiles={() => setPlace('files')}
+        onModels={() => openProcess()}
         onOpenHere={showItem}
         onOpenElsewhere={(id,hit) => { pendingHit.current={ vaultId: id,hit,until: Date.now()+30000 };
           void session.enter(id).then(done => { if(!done)
@@ -520,6 +525,7 @@ export default function MediaWellApp() {
         onSwitch={id => void session.enter(id)}
         status={vaultProgress}
         onModels={() => openProcess()}
+        files={{ running: vaultWork.view?.running ? { name: vaultWork.view.running.task.name, done: vaultWork.view.running.run.done, of: vaultWork.view.running.of } : null, onProcessSelected: () => openProcess(), onProcess: () => openProcess() }}
         onFind={query => { setFindQuery(query); setFindMethod('meaning'); setPlace('find'); }}
         onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }}
         banners={banners}

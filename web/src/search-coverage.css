@@ -4,6 +4,9 @@
 .mx-ex-side{display:flex;flex-direction:column;gap:12px;position:sticky;top:0;background:var(--soft);border:1px solid var(--line);border-radius:10px;padding:14px 16px}
 .mx-ex-side h2,.mx-ex-main h2{font-size:16px;margin:0}
 .mx-ex-side .fo-seg{align-self:flex-start}
+.mx-ex-find{display:flex;gap:8px;align-items:center}
+.mx-ex-find label{flex:1;display:flex;align-items:center;gap:8px;font-size:13px}
+.mw-app .mx-ex-find input{flex:1;min-width:0;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);padding:5px 8px;font:inherit}
 .mx-ex-media{display:flex;align-items:center;gap:8px;font-size:13px}
 .mw-app .mx-ex-media select{border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text);padding:4px 8px;font:inherit}
 .mx-ex-side>p.mx-mut{margin:0;line-height:1.45}

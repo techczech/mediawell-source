@@ -723,6 +723,60 @@ class PreviewTests(BrowseFixture):
         inspected = self.sources.inspect(item['locationId'], item['itemId'], item['revision'])
         self.assertEqual((inspected['width'], inspected['height'], inspected['previewState']), (3000, 1000, 'available'))
 
+    def heic_pair(self):
+        """A HEIC and a HEIF made by sips from a JPEG whose EXIF says to turn it a quarter, as a phone's."""
+        from PIL import Image
+        made = self.base / 'made'
+        made.mkdir()
+        image = Image.new('RGB', (40, 20), 'red')
+        exif = Image.Exif()
+        exif[0x0112] = 6
+        image.save(made / 'r.jpg', exif=exif)
+        subprocess.run(['/usr/bin/sips', '-s', 'format', 'heic', str(made / 'r.jpg'), '--out', str(made / 'r.heic')], check=True, capture_output=True)
+        data = (made / 'r.heic').read_bytes()
+        shutil.rmtree(made)
+        for name in ('phone.HEIC', 'phone.heif'):
+            (self.root / name).write_bytes(data)
+        return data
+
+    @unittest.skipUnless(os.path.isfile('/usr/bin/sips'), 'needs macOS sips')
+    def test_iphone_pictures_are_listed_as_pictures_and_previewed_as_jpeg(self):
+        from PIL import Image
+        data = self.heic_pair()
+        with patch('rag_worker.storage.DATA', self.base):
+            location = self.grant()['locationId']
+            self.complete(location)
+            found = self.by_name(location)
+            for name in ('phone.HEIC', 'phone.heif'):
+                item = found[name]
+                self.assertEqual((item['kind'], item['previewState']), ('image', 'not-prepared'))
+                preview, mime = self.sources.preview(item['locationId'], item['itemId'], item['revision'])
+                with Image.open(io.BytesIO(preview)) as result:
+                    self.assertEqual((mime, result.format, result.size), ('image/jpeg', 'JPEG', (20, 40)), 'turned as the phone said')
+                inspected = self.sources.inspect(item['locationId'], item['itemId'], item['revision'])
+                self.assertEqual((inspected['width'], inspected['height'], inspected['previewState']), (20, 40, 'available'))
+                self.assertEqual((self.root / name).read_bytes(), data)
+        self.assertEqual(list(self.base.glob('.convert-*')), [], 'the private copies are removed')
+
+    def test_without_sips_iphone_pictures_are_listed_and_their_previews_fail_plainly(self):
+        from rag_worker import task_models
+        from rag_worker.browse_locations import BrowseError
+        from rag_worker.vault_record import kind_for
+        for name in ('phone.HEIC', 'phone.heif'):
+            (self.root / name).write_bytes(b'\x00\x00\x00\x18ftypheic')
+        with patch.object(task_models, 'SIPS', str(self.base / 'no-sips')), patch('rag_worker.storage.DATA', self.base):
+            location = self.grant()['locationId']
+            self.complete(location)
+            found = self.by_name(location)
+            for name in ('phone.HEIC', 'phone.heif'):
+                item = found[name]
+                self.assertEqual((item['kind'], item['previewState']), ('image', 'not-prepared'), 'a picture is a picture, with or without sips')
+                with self.assertRaises(BrowseError) as caught:
+                    self.sources.preview(item['locationId'], item['itemId'], item['revision'])
+                self.assertEqual((caught.exception.status, caught.exception.detail), (422, 'This picture could not be previewed. Its original is unchanged.'))
+                self.assertEqual(self.sources.inspect(item['locationId'], item['itemId'], item['revision'])['previewState'], 'failed')
+            self.assertEqual((kind_for('a.heic'), kind_for('a.heif')), ('image', 'image'))
+
     def test_decompression_bomb_and_unsupported_raster_refuse(self):
         from rag_worker.browse_locations import BrowseError
         from PIL import Image
