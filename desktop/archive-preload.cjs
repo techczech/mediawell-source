@@ -22,6 +22,7 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
   runtimeSetup: Object.freeze({
     state: () => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'state' }),
     inspect: (roles, taskOperationId) => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'inspect', roles, ...(taskOperationId ? {taskOperationId} : {}) }),
+    inspectVaultTask: (vaultId, taskId) => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'inspect', vaultTask: { vaultId, taskId } }),
     recheck: plan => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'recheck', plan }),
     begin: (plan, review, acknowledge) => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'begin', plan, review, acknowledge }),
     pause: job => ipcRenderer.invoke('mediawell:runtime-setup', { operation: 'pause', job }),

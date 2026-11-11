@@ -11,6 +11,7 @@
 //         blocker-order-1 blocker-order-2 blocker-order-3   (a part-vault embedding task beside the whole-vault one, in each order)
 //         triage-pending triage-conflict triage-decided triage-empty      (contract `triage`, its four states)
 //         task-ready task-needs task-saved (task-packages)                   (contract `task`, its three states)
+//         task-prepare task-prepare-review task-prepare-running task-prepare-done task-waiting   (task:needs prepared for this task only)
 //         models-available models-missing models-lmoff                     (contract `models`: Settings · Models)
 //         shelf-usual shelf-fresh shelf-downloading shelf-confirm shelf-packages shelf-failed shelf-lmoff shelf-keyadded shelf-addkey shelf-keyfailed
 //         find-this find-all find-some find-none
@@ -25,6 +26,7 @@ import { VaultStatus, WORKLIST, type ProcessView } from './process-worklist';
 import type { VaultSession } from './vault-session';
 import type { BrowseController } from './mediawell-browse-controller';
 import type { Command } from './session-types';
+import type { JobProgress, PlanView, SetupState } from '../../desktop/mediawell-runtime-setup.mjs';
 import { GENERIC_REASON, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type OfferedModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
 import './session-styles.css';
 import './archive-desktop.css';
@@ -95,7 +97,8 @@ function world(name: string): World {
     w.plan = { ...w.plan, items: w.emb.total.items, coverage: w.emb, model: { ...w.plan.model, name: 'EmbeddingGemma 2' },
       blocked: name === 'process-attention' || mixed ? 'Another job is using the worker. MultiWell will check again.' : null };
     if (name === 'task-needs') w.models[2] = own('generation', 'Grounded answers', 3.1, 'absent');
-    if (name === 'task-packages') w.models[2] = own('generation', 'Grounded answers', 3.1, 'ready', { packages_ready: false, package_detail: 'local_generation (mlx_vlm, mlx)' });
+    if (name === 'task-packages' || name.startsWith('task-prepare')) w.models[2] = own('generation', 'Grounded answers', 3.1, 'ready', { packages_ready: false, package_detail: 'local_generation (mlx_vlm, mlx)' });
+    if (name === 'task-waiting') w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('waiting', 12, 53, { reason: 'Grounded answers could not run on this Mac yet.' }) })];
     if (name === 'process-attention') w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('finished', 0, 0, { failed: 65, total: 65 }) })];
     if (name === 'process-review') {
       w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('stopped', 12, 53) })];
@@ -157,8 +160,49 @@ const searchAnswer = () => { const whole = W.tasks.find(t => t.output.kind === '
   return { ...structuredClone(W.plan), searchRun: whole?.lastRun ? { taskId: whole.id, runId: whole.lastRun.runId, state: whole.lastRun.state } : null }; };
 let removeFails = false;
 
+// Processing setup (desktop/mediawell-runtime-setup.mjs) for one vault task: a synthetic plan with exact bytes, a
+// preparation that becomes verified, and an activation that makes the generation packages ready. No package exists.
+const PREPARE = { listeners: new Set<(state: SetupState) => void>(), jobs: [] as JobProgress[], slow: false };
+const setupState = (): SetupState => ({ active: { kind: 'bundled-base', groups: ['base'], identity: null }, running: null, jobs: structuredClone(PREPARE.jobs), lastOutcome: null, receipts: [], pendingActivation: false });
+const changedSetup = () => { for (const listener of PREPARE.listeners) listener(setupState()); };
+const preparePlan = (taskId: string): PlanView => ({ vaultTask: { vaultId: here.vaultId, taskId, version: 1, label: `${taskId}.1`, roles: ['generation'] }, plan: hex(77), review: 'a'.repeat(64), state: 'unqualified', ready: false,
+  canBegin: true, nothingToPrepare: false, alreadyActive: false, groups: ['base', 'local_generation'], active: { kind: 'bundled-base', groups: ['base'] }, roles: { generation: { provider: 'local', state: 'planned', group: 'local_generation' } },
+  packages: { count: 2, downloadBytes: 412_345_678, reusedBytes: 0, archiveBytes: { exact: 412_345_678, knownLowerBound: 412_345_678 }, installedBytes: { exact: null, knownLowerBound: 0 },
+    components: [{ name: 'mlx', version: '0.0.1', purpose: 'Generate answers from evidence', bytes: 312_345_678, state: 'missing', reused: false }, { name: 'mlx-vlm', version: '0.0.1', purpose: 'Generate answers from evidence', bytes: 100_000_000, state: 'missing', reused: false }] },
+  models: {}, totals: { networkBytes: { exact: 412_345_678, knownLowerBound: 412_345_678 }, additionalInstalledBytes: { exact: null, knownLowerBound: 0 }, peakAdditionalBytes: { exact: null, knownLowerBound: 412_345_678 } },
+  destination: { label: 'MultiWell application support', writable: true }, memory: { physicalBytes: null, pressure: null, qualification: 'unknown' },
+  reasons: [{ code: 'memory-unqualified', severity: 'uncertainty', detail: 'synthetic' }, { code: 'installed-size-unknown', severity: 'uncertainty', detail: 'synthetic' }], acknowledge: ['installed-size-unknown', 'memory-unqualified', 'prepare-for-task'] });
+const prepareJob = (plan: PlanView, state: JobProgress['state'], verified: number): JobProgress => ({ vaultTask: plan.vaultTask, job: hex(78), state, phase: state, code: null, reason: null, groups: plan.groups, planId: null, identity: null,
+  packages: { total: 2, verified, bytes: 412_345_678, verifiedBytes: verified === 2 ? 412_345_678 : verified ? 312_345_678 : 0 }, components: [], measured: null, installed: null, health: null, retained: [], updatedAt: null });
+const runtimeSetup = {
+  state: async () => { calls.push('setup:state'); return setupState(); },
+  inspect: async () => { throw new Error('A vault task never sends roles.'); },
+  inspectVaultTask: async (vault: string, taskId: string) => { calls.push(`setup:inspect:${vault === here.vaultId ? 'here' : vault}:${taskId}`); return preparePlan(taskId); },
+  recheck: async () => { throw new Error('unused'); },
+  begin: async (_plan: string, _review: string, acknowledge: string[]) => {
+    calls.push(`setup:begin:${acknowledge.join(',')}`);
+    const plan = preparePlan('describe-pictures');
+    if ([...acknowledge].sort().join() !== plan.acknowledge.join()) return { refused: { code: 'acknowledge', message: 'Confirm each listed uncertainty before preparation starts.' } };
+    PREPARE.jobs = [prepareJob(plan, 'downloading', 1)];
+    if (!PREPARE.slow) setTimeout(() => { PREPARE.jobs = [prepareJob(plan, 'verified', 2)]; changedSetup(); }, 120);
+    return structuredClone(PREPARE.jobs[0]);
+  },
+  pause: async () => { calls.push('setup:pause'); PREPARE.jobs[0].state = 'paused'; return structuredClone(PREPARE.jobs[0]); },
+  resume: async () => { calls.push('setup:resume'); PREPARE.jobs[0].state = 'downloading'; return structuredClone(PREPARE.jobs[0]); },
+  cancel: async () => { calls.push('setup:cancel'); PREPARE.jobs[0].state = 'cancelled'; return { removed: false, retained: ['downloaded packages'] }; },
+  discard: async () => ({ removed: true, retained: [] }),
+  activate: async (job: string) => {
+    calls.push('setup:activate');
+    W.models = W.models.map(m => m.id === 'generation' ? { ...m, packages_ready: true, package_detail: undefined } : m);
+    PREPARE.jobs[0].state = 'active';
+    return { outcome: 'activated' as const, running: { kind: 'staged' as const, id: job }, detail: 'The prepared runtime is running.', at: '2026-11-11T10:00:00Z', job };
+  },
+  onChanged: (listener: (state: SetupState) => void) => { PREPARE.listeners.add(listener); return () => { PREPARE.listeners.delete(listener); }; },
+};
+
 window.archiveDesktop = {
   version: 'synthetic-renderer',
+  runtimeSetup,
   openSettings: async (section?: string) => { calls.push(`settings:${section ?? ''}`); return true; },
   tasks: {
     list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async () => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(); }, searchReadiness: async () => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(); },
@@ -249,6 +293,7 @@ function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: ()
 let root: ReturnType<typeof createRoot> | null = null;
 function draw(scene: string) {
   W = world(scene);
+  PREPARE.jobs = []; PREPARE.listeners.clear(); PREPARE.slow = scene === 'task-prepare-running';
   here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('triage-') || scene.startsWith('task-') || scene.startsWith('blocker-') ? 'My pics' : 'Housing histories');
   offered = [];
   FOUND = found(scene);
@@ -260,7 +305,7 @@ function draw(scene: string) {
   const wrap = (child: React.ReactNode) => root!.render(<div className="mw-app mw-view-folder" style={{ height: '100vh' }}>{child}</div>);
   if (scene.startsWith('triage-')) wrap(<ModelsHarness start={{ at: 'triage', taskId: 'describe-pictures' }} onShelf={() => {}} onProcessing={() => {}} />);
   else if (scene.startsWith('models-')) wrap(<ModelsSettingsPage />);
-  else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
+  else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : scene === 'task-waiting' ? { at: 'task', taskId: 'describe-pictures' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
   else if (scene.startsWith('shelf-')) wrap(<ShelfScreen shell={shellOf()} focusId={null} onBack={() => { calls.push('back'); }} onProcessing={() => { calls.push('processing'); }} />);
   else wrap(<FindScreen session={sessionOf()} browse={browseOf()} shell={shellOf()} initial={scene === 'find-this' ? 'interview' : 'attention and memory'} onBack={() => {}} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}:${h?.place.start ?? h?.place.page ?? ''}`); }}
     onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${id.slice(-1)}:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
@@ -388,6 +433,38 @@ async function checks() {
   check(calls.filter(c => c.startsWith('settings:')).join() === 'settings:models' && !calls.some(changes), 'task needs: Review requirement opens Settings models and changes nothing');
   await scene('task-packages', 'Define the work');
   check(await until(() => aside().includes('Qwen2.5-VL 3B is on this Mac, but the processing packages that run it are not ready: local_generation (mlx_vlm, mlx).')), 'task needs: model files and runnable processing are told apart');
+  // Needs packages: prepare exactly those for this task, with the plan's bytes and consent, then Run is offered.
+  await scene('task-prepare', 'Define the work');
+  check(await until(() => buttons('Review what this task needs').length === 1), 'task prepare: the needs state offers to prepare for this task');
+  check(!/\d[\d.,]*\s?(GB|MB|KB|bytes)\b|\b(minutes?|hours?|seconds?)\b/i.test(aside()), 'task prepare: before a review, no size or time is shown');
+  check(!on('Run on reviewed pictures') && !on('Try on 5 pictures'), 'task prepare: Run and sample wait for the packages');
+  await click('Review what this task needs');
+  check(await until(() => /412,345,678 bytes/.test(aside())), 'task prepare: the review shows the plan\'s exact download bytes');
+  check(calls.indexOf('create:Describe pictures') >= 0 && calls.indexOf('create:Describe pictures') < calls.indexOf('setup:inspect:here:describe-pictures'), 'task prepare: the task is saved, then its own preparation is planned by vault and task only');
+  check(/not known until they are installed/.test(aside()) && !/\b(minutes?|hours?)\b/i.test(aside()), 'task prepare: unknown space stays unknown; no time is invented');
+  const boxes = () => [...document.querySelectorAll<HTMLInputElement>('.pt-prepare-ack input[type=checkbox]')];
+  check(boxes().length === 3 && !on('Download and install for this task'), 'task prepare: three acknowledgements, and nothing can begin before them');
+  boxes()[0].click(); boxes()[1].click(); await delay(60);
+  check(!on('Download and install for this task'), 'task prepare: one acknowledgement missing still begins nothing');
+  boxes()[2].click(); await delay(60);
+  check(on('Download and install for this task') && !calls.some(c => c.startsWith('setup:begin')), 'task prepare: acknowledged, the person still chooses to begin');
+  await click('Download and install for this task');
+  check(calls.includes('setup:begin:installed-size-unknown,memory-unqualified,prepare-for-task'), 'task prepare: begin carries exactly the acknowledged codes');
+  check(await until(() => on('Use the prepared packages')), 'task prepare: a verified preparation offers Use');
+  check(!calls.some(c => /^(run|sample):/.test(c)), 'task prepare: preparing runs nothing');
+  await click('Use the prepared packages');
+  check(calls.includes('setup:activate') && await until(() => /nothing runs on its own/.test(aside())), 'task prepare: activation says the task does not run by itself');
+  check(await until(() => on('Run on reviewed pictures')), 'task prepare: after activation, Run is offered');
+  await delay(300);
+  check(!calls.some(c => /^(run|sample):/.test(c)), 'task prepare: no run after activation until the person presses Run');
+  await click('Run on reviewed pictures');
+  check(calls.includes('run:describe-pictures'), 'task prepare: Run runs that task');
+  // A run of this task that waited for what it needs carries on through Run, which the person presses.
+  await scene('task-waiting', 'Define the work');
+  check(await until(() => !!document.querySelector('[data-waiting]') && on('Run on reviewed pictures')), 'task waiting: the waiting run is named and Run is offered');
+  check(!buttons('Review what this task needs').length && !calls.some(c => /^(run|sample|setup:begin|setup:activate)/.test(c)), 'task waiting: a ready task offers no preparation and runs nothing by itself');
+  await click('Run on reviewed pictures');
+  check(calls.includes('run:describe-pictures'), 'task waiting: Run resumes through the task\'s own run');
   await scene('task-saved', 'Define the work');
   check(await until(() => on('Save for later')), 'task saved: Save is offered');
   await click('Save for later');
@@ -602,4 +679,13 @@ else {
   if (scene === 'triage-conflict' || scene === 'triage-decided') void until(() => !!box()).then(() => { box()!.click(); return delay(60); }).then(() => buttons('Accept this proposal')[0]?.click());
   if (scene === 'triage-pending') void until(() => !!box()).then(() => box()!.click());
   if (scene === 'task-saved') void until(() => buttons('Save for later').some(b => !b.disabled)).then(() => buttons('Save for later')[0].click());
+  if (scene.startsWith('task-prepare-')) void (async () => {
+    await until(() => buttons('Review what this task needs').length > 0); await click('Review what this task needs');
+    await until(() => !!document.querySelector('.pt-prepare-ack'));
+    if (scene === 'task-prepare-review') { document.querySelector<HTMLInputElement>('.pt-prepare-ack input')?.click(); return; }
+    for (const box of document.querySelectorAll<HTMLInputElement>('.pt-prepare-ack input')) box.click();
+    await delay(60); await click('Download and install for this task');
+    if (scene === 'task-prepare-running') return;
+    await until(() => buttons('Use the prepared packages').length > 0); await click('Use the prepared packages');
+  })();
 }

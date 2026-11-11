@@ -5,7 +5,8 @@ import type { FolderShell } from './folder-screen';
 import type { VaultSession } from './vault-session';
 import { PlaceSwitch, Switcher } from './vault-frame';
 import type { ModelWork } from './models-session';
-import { timeWords } from './tasks-api';
+import { taskBridge, timeWords } from './tasks-api';
+import { SEARCH_TASK, TaskPreparation, preparationAvailable } from './task-preparation';
 import { TaskView } from './process-task-view';
 import { FailuresView, surfaceOf, Worklist, WORKLIST, type ProcessCalls, type ProcessView } from './process-worklist';
 import { BlockerView } from './process-blocker';
@@ -28,6 +29,11 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
 }) {
   const vault = session.current!.view;
   const back = () => onView(WORKLIST);
+  // Make searchable whose search model's packages are missing (`searchable:setup`): prepared for the vault's own
+  // whole-vault search task, which is saved first if it has never been (saving runs nothing).
+  const searchTask = work.tasks.find(entry => entry.output.kind === 'embedding' && entry.scope.type === 'vault');
+  const searchPackages = work.models.find(entry => entry.id === 'embedding')?.packages_ready === false && preparationAvailable();
+  const saveSearchTask = async () => { if (searchTask) return searchTask; const created = await taskBridge()!.create(vault.vaultId, SEARCH_TASK); void work.reload(); return created; };
   const surface = surfaceOf(view);
   const calls: ProcessCalls = {
     run: id => {const task = work.tasks.find(entry => entry.id === id); if(task) void work.run(task);},
@@ -45,7 +51,7 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
       {surface === 'blocker' && <BlockerView vault={vault.vaultId} vaultName={vault.name} work={work} go={onView} back={back} onOpenVault={onOpenProcess}/>}
       {surface === 'triage' && <TriageView vault={vault.vaultId} work={work} view={view} go={onView} back={back} original={original} onCommands={onCommands} onOrganise={onExplore}/>}
       {surface === 'failures' && <FailuresView key={view.runId} vault={vault.vaultId} work={work} view={view} back={back}/>}
-      {surface === 'searchable' && <div className="pt-view"><section className="pt-panel" aria-label="Make searchable by meaning"><div className="pt-actions"><h2>Make searchable by meaning</h2><button onClick={back}>Back to worklist</button></div>{work.plan ? <><p>Scope: every supported item in all connected folders of this vault. {work.plan.coverage.total.embedded} of {work.plan.coverage.total.items} searchable.</p><p>{work.plan.model.name} · runs on this Mac. Nothing leaves it.</p><p>Time: {timeWords(work.plan.time)}.</p><p>{work.plan.model.status === 'ready' ? 'Model files are on this Mac.' : `Model download: ${(work.plan.model.downloadBytes/1e9).toFixed(1)} GB. Not ready yet.`}</p>{work.plan.blocked && <p role="alert">{work.plan.blocked}</p>}{work.plan.blocker && <button className="vs-btn" onClick={()=>onView({at:'blocker'})}>Show which job</button>}<button className="vs-btn" disabled={!!work.busy || !!work.plan.blocked || work.plan.model.status !== 'ready'} onClick={()=>void work.makeSearchable()}>Run on this vault</button></> : <p role="status">{work.planError || 'Reading the search plan…'}</p>}</section></div>}
+      {surface === 'searchable' && <div className="pt-view"><section className="pt-panel" aria-label="Make searchable by meaning"><div className="pt-actions"><h2>Make searchable by meaning</h2><button onClick={back}>Back to worklist</button></div>{work.plan ? <><p>Scope: every supported item in all connected folders of this vault. {work.plan.coverage.total.embedded} of {work.plan.coverage.total.items} searchable.</p><p>{work.plan.model.name} · runs on this Mac. Nothing leaves it.</p><p>Time: {timeWords(work.plan.time)}.</p><p>{work.plan.model.status === 'ready' ? 'Model files are on this Mac.' : `Model download: ${(work.plan.model.downloadBytes/1e9).toFixed(1)} GB. Not ready yet.`}</p>{work.plan.blocked && <p role="alert">{work.plan.blocked}</p>}<TaskPreparation vault={vault.vaultId} taskId={searchTask?.id ?? null} needed={searchPackages} changed={false} save={saveSearchTask} onActivated={() => void work.reload()}/>{work.plan.blocker && <button className="vs-btn" onClick={()=>onView({at:'blocker'})}>Show which job</button>}<button className="vs-btn" disabled={!!work.busy || !!work.plan.blocked || work.plan.model.status !== 'ready'} onClick={()=>void work.makeSearchable()}>Run on this vault</button></> : <p role="status">{work.planError || 'Reading the search plan…'}</p>}</section></div>}
     </div></div>
   </AppWindow>;
 }

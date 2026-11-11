@@ -47,7 +47,10 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   let runtimeSetup = null;
   try {
     const { createRuntimeSetup } = await import('./mediawell-runtime-setup.mjs');
-    runtimeSetup = await createRuntimeSetup({ runtime, support, settings: () => values(store.view()), teaching, beforeSwitch: () => beforeProjectSwitch() });
+    // A vault task's preparation reads that task through main's task authority below (`tasks`, created once the
+    // vaults are); nothing reaches setup before then, because the window and content broker start later.
+    runtimeSetup = await createRuntimeSetup({ runtime, support, settings: () => values(store.view()), teaching, beforeSwitch: () => beforeProjectSwitch(),
+      vaultTasks: { preparationTask: (vaultId, taskId) => tasks.preparationTask(vaultId, taskId) } });
     runtimeSetup.on('changed', state => { if (!mainWindow.isDestroyed()) mainWindow.webContents.send('mediawell:runtime-setup-changed', state); });
   } catch { process.stderr.write('MultiWell: runtime preparation is unavailable.\n'); }
   // Dialogs, saves and content commands hold the active-project lease; with runtime setup
