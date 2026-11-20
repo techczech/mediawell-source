@@ -1396,7 +1396,25 @@ class TaskRuns:
             raise TaskError('Make searchable says what it covered in its own check.')
         key = ('receipt', self.place.vault_id, task['id'], scope_digest(task['scope']), self.place.epoch, tuple(sorted(self.store.folders)))
         within, state = _coalesced(key, lambda: self._receipt_states(task))
-        seen = ledger.receipt_reads(task['id'], task['label'])
+        seen = ledger.receipt_reads({task['id']: task['label']})
+        return self._receipt(task, within, state, seen[task['id']])
+
+    def receipts(self):
+        """Read all record-writing tasks' receipts from one inventory and one read-only ledger snapshot."""
+        tasks = [task for task in self.tasks.list() if OUTPUTS[task['output']['kind']] == 'record']
+        self._watch()
+        if not tasks:
+            return {'receipts': {}}
+        items, tagged, states = self._receipt_inventory(tasks)
+        from_ledger = ledger.receipt_reads({task['id']: task['label'] for task in tasks})
+        receipts = {}
+        for task in tasks:
+            within = self._receipt_scope(task, items, tagged)
+            task_id = task['id']
+            receipts[task_id] = self._receipt(task, within, states[task_id], from_ledger[task_id])
+        return {'receipts': receipts}
+
+    def _receipt(self, task, within, state, seen):
         latest = seen['latest']
         tally = dict.fromkeys(('awaiting', 'accepted', 'rejected', 'failed', 'remaining'), 0)
         for path in within:
@@ -1410,18 +1428,33 @@ class TaskRuns:
                 'sampleOnly': latest is None and seen['sampled'], 'everRan': latest is not None or completed > 0}
 
     def _receipt_states(self, task):
-        """The receipt's costly part: the scope's items now, and what the record holds of this task for each."""
+        items, tagged, states = self._receipt_inventory([task])
+        return self._receipt_scope(task, items, tagged), states[task['id']]
+
+    def _receipt_scope(self, task, items, tagged):
+        scope = task['scope']
+        return {entry.path for entry in resolve(self.store, scope, items=items, tagged=tagged.get(scope.get('tag')))}
+
+    def _receipt_inventory(self, tasks):
+        """Walk originals and records once, retaining only scope and result information the receipts need."""
         self._watch()
-        within = {entry.path for entry in resolve(self.store, task['scope'])}
+        items = listed(self.store, watch=self._watch)
         self._watch()
-        mine = lambda pairs: any(task_id == task['id'] and number for task_id, number in pairs)  # noqa: E731
-        state = {}
+        tagged = {task['scope']['tag']: set() for task in tasks if task['scope']['type'] == 'tag'}
+        states = {task['id']: {} for task in tasks}
         for row in self.store.rebuild():
             self._watch()
-            if isinstance(row, IndexRow) and row.path in within:
-                state[row.path] = ('awaiting' if mine(row.pending_tasks) else 'accepted' if mine(row.accepted_by)
-                                   else 'rejected' if mine(row.rejected_by) else None)
-        return within, state
+            if not isinstance(row, IndexRow):
+                continue
+            if tagged:
+                for tag in (*row.tags, *row.machine_tags):
+                    if tag in tagged:
+                        tagged[tag].add(row.path)
+            for status, entries in (('awaiting', row.pending_tasks), ('accepted', row.accepted_by), ('rejected', row.rejected_by)):
+                for task_id, count in entries:
+                    if count and task_id in states:
+                        states[task_id].setdefault(row.path, status)
+        return items, tagged, states
 
     # -- saved organisation (organisation_store.py): galleries, playlists and links, and a person's categories
     def _organisation(self):
@@ -1673,14 +1706,14 @@ class TaskRuns:
 VERBS = {'archiveItems': ('offset', 'tag', 'kinds'), 'reviewItems': ('taskId', 'offset'), 'decideProposal': ('taskId', 'path', 'proposalId', 'action', 'revision', 'text'), 'list': (), 'get': ('taskId',), 'create': ('spec',), 'edit': ('taskId', 'changes'), 'run': ('taskId', 'runId'),
          'sample': ('taskId', 'candidates'), 'status': ('runId',), 'pause': ('runId',), 'stop': ('runId',),
          'failures': ('runId', 'offset', 'reason'), 'failureReasons': ('runId',), 'outstandingFailures': ('taskId', 'offset', 'reason'), 'outstandingReasons': ('taskId',), 'retryItems': ('taskId', 'runId', 'paths'), 'askRetry': ('taskId', 'runId', 'paths'),
-         'runItems': ('runId', 'offset'), 'runSummary': ('runId',), 'sampleResults': ('runId',), 'coverage': (), 'receipt': ('taskId',), 'reask': ('taskId', 'path'),
+         'runItems': ('runId', 'offset'), 'runSummary': ('runId',), 'sampleResults': ('runId',), 'coverage': (), 'receipt': ('taskId',), 'receipts': (), 'reask': ('taskId', 'path'),
          'timeRange': ('taskId', 'scope', 'model'), 'tick': ('idleSeconds',), 'models': ('kind',),
          'askRun': ('taskId', 'runId'), 'askSample': ('taskId', 'candidates'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',),
          'searchPlan': (), 'searchReadiness': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',),
          'itemRecord': ('path',), 'recordStates': ('paths',),
          'organisations': (), 'saveOrganisation': ('entry', 'revision'), 'removeOrganisation': ('id', 'revision'), 'setCategories': ('path', 'tags', 'revision')}
 # These reads do not admit work. Folder walks and readiness hold no control lock (browse_api).
-READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt'})
+READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt', 'receipts'})
 
 
 def handle(manager, place, verb, args):
