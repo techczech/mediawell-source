@@ -291,7 +291,10 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     const active = runtime.environmentState();
     const retained = runtime.selection?.kind === 'staged' ? runtime.selection.regularBytes ?? null : 0;
     const [computer, disk, { root, snapshot }] = await Promise.all([computerOf(), destinationOf(retained), inventory()]);
-    const plan = planMediaWellRuntime({ catalog, roles: local, destinations: Object.fromEntries(local.map(role => [role, { provider: 'local' }])), inventory: snapshot, computer, disk });
+    // Compose the requested packages with the groups already in use. A new
+    // task can add a capability without taking the previous ones away.
+    const retainedGroups = current(active) ? active.groups : [];
+    const plan = planMediaWellRuntime({ catalog, roles: local, destinations: Object.fromEntries(local.map(role => [role, { provider: 'local' }])), retainedGroups, inventory: snapshot, computer, disk });
     const settingsRevision = identity(Object.fromEntries(['inference_mode', ...ROLES.map(role => role + '_route')].map(key => [key, values?.[key] ?? null])));
     // What the person reviewed: every decision-relevant input, but not volatile readings.
     // Free space and memory pressure count only through the reasons they produce (a plan
@@ -320,7 +323,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     const packages = wheels(plan);
     const uncertainties = [...new Set([...plan.reasons.filter(r => r.severity !== 'blocking').map(r => r.code), ...(vaultTask ? [TASK_CONSENT] : [])])].sort();
     const blocked = plan.reasons.filter(r => r.severity === 'blocking');
-    const nothing = plan.groups.length === 1;
+    const nothing = Object.keys(plan.roles).length === 0;
     const coveredNow = covers(active, plan.groups);
     return {
       ...(task ? {task:{operationId:task.operationId,catalogueIds:task.catalogueIds,destinations:task.destinations,requirements:task.requirements}} : {}), ...(vaultTask ? { vaultTask: publicVaultTask(vaultTask) } : {}), plan: handle, review, state: plan.state, ready: false,
@@ -505,6 +508,9 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     const outcome = await lease.exclusive(async () => {
       open();
       if (bound) { requireRuntime(bound.runtimeBinding); stillHeld(early); }
+      // An older prepared job must not displace capabilities activated since its review.
+      const active = runtime.environmentState();
+      if (current(active) && !covers(target, active.groups)) refuse('requirementsChanged');
       activating = true;
       try {
         const previous = runtime.selection;
