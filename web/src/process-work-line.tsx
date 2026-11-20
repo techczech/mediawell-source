@@ -16,8 +16,10 @@ export const jobName = (blocker: Blocker) => blocker.taskName || (blocker.operat
 export function showJob(blocker: Blocker | null | undefined, vaultId: string, tasks: TaskRow[], go: (view: ProcessView) => void, onOpenVault?: (vaultId: string) => void): (() => void) | null {
   if (!blocker) return null;
   if (blocker.vaultId === vaultId) {
-    const task = tasks.find(entry => entry.lastRun?.runId === blocker.runId);
-    return blocker.runId || task ? () => go({ at: 'running', taskId: task?.id, runId: blocker.runId ?? undefined }) : null;
+    const runId = blocker.runId;
+    if (!runId) return null;
+    const task = tasks.find(entry => entry.lastRun?.runId === runId || entry.pausedRetry?.runId === runId);
+    return () => go({ at: 'running', taskId: task?.id, runId });
   }
   if (blocker.vaultId) return onOpenVault ? () => onOpenVault(blocker.vaultId!) : null;
   if (blocker.operation === 'download') return () => void window.archiveDesktop?.openSettings?.('models');
@@ -27,7 +29,7 @@ export function showJob(blocker: Blocker | null | undefined, vaultId: string, ta
 export type WorkEntry = { id: string; text: string; open: (() => void) | null; action?: string };
 
 /** The entries of the line, in the order they are said: this vault's running run, its queued runs, another vault's job
- * holding the worker, then the first paused run, whose results are kept. A failed worker read shows no other job. */
+ * holding the worker, then paused retries and the first ordinary paused run. A failed worker read shows no other job. */
 export function workEntries({ vaultId, work, onWork, onOpenVault }: { vaultId: string; work: Pick<ModelWork, 'view' | 'tasks' | 'plan' | 'planError'>; onWork: (view: ProcessView) => void; onOpenVault?: (vaultId: string) => void }): WorkEntry[] {
   const entries: WorkEntry[] = [];
   const blocker = work.planError ? null : work.plan?.blocker ?? null;
@@ -47,7 +49,13 @@ export function workEntries({ vaultId, work, onWork, onOpenVault }: { vaultId: s
     const progress = elsewhere.queued > 0 ? ` · ${count(elsewhere.completed)} of ${count(elsewhere.queued)} complete` : '';
     entries.push({ id: 'elsewhere', text: `${queued.length ? 'behind ' : ''}${jobName(elsewhere)}${where}${progress}`, open: showJob(elsewhere, vaultId, work.tasks, onWork, onOpenVault), action: 'Show job' });
   }
-  const paused = work.tasks.find(entry => entry.lastRun?.state === 'paused');
+  for (const task of work.tasks) {
+    const retry = task.pausedRetry;
+    if (!retry) continue;
+    entries.push({ id: `paused:${retry.runId}`, text: `${task.name} · retry paused · ${count(retry.done)} of ${count(retry.total)} kept`,
+      open: () => onWork({ at: 'recovery', taskId: task.id, runId: retry.runId }) });
+  }
+  const paused = work.tasks.find(entry => entry.lastRun?.state === 'paused' && entry.lastRun.runId !== entry.pausedRetry?.runId);
   if (paused && !running) entries.push({ id: `paused:${paused.lastRun!.runId}`, text: `${paused.name} · paused · ${count(paused.lastRun!.done)} of ${count(paused.lastRun!.total)} kept`,
     open: () => onWork({ at: 'recovery', taskId: paused.id, runId: paused.lastRun!.runId }) });
   return entries;

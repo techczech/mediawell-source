@@ -1,4 +1,5 @@
 """Mixed-media behaviour over real synthetic sources and isolated databases."""
+import os
 import unittest
 import textwrap
 import test_desktop_engine
@@ -116,6 +117,93 @@ class MixedMediaTests(unittest.TestCase):
             with database() as db:
                 assert db.execute('SELECT duration FROM recordings').fetchone()[0] is None
                 assert not db.execute('SELECT 1 FROM passages WHERE text_vector IS NOT NULL').fetchone()
+        ''')
+
+    @unittest.skipUnless(os.path.isfile('/usr/bin/sips'), 'macOS HEIC conversion unavailable')
+    def test_rotated_heic_uses_original_portrait_dimensions_in_the_catalogue(self):
+        self.run_engine('''
+            import io, subprocess
+            from PIL import Image
+            from fastapi.testclient import TestClient
+            from rag_worker.api import app
+            from rag_worker.desktop_import import import_sources
+
+            unencoded = DATA / 'landscape-with-rotation.jpg'
+            orientation = Image.Exif()
+            orientation[274] = 6
+            Image.new('RGB', (4200, 3000), 'red').save(unencoded, exif=orientation)
+            portrait = DATA / 'portrait.heic'
+            subprocess.run(['/usr/bin/sips', '-s', 'format', 'heic', str(unencoded), '--out', str(portrait)], check=True, capture_output=True)
+            original = portrait.read_bytes()
+            assert original[4:12] == b'ftypheic' and b'irot' in original
+            assert import_sources([str(portrait)])['imported'] == 1
+            with TestClient(app, base_url='http://127.0.0.1:19876', headers={'Authorization': 'Bearer synthetic-launch-token'}) as client:
+                row = client.get('/api/recordings').json()[0]
+                assert (row['width'], row['height']) == (3000, 4200), (row['width'], row['height'])
+                preview = client.get('/api/images/' + row['id'])
+                assert preview.status_code == 200, preview.status_code
+                with Image.open(io.BytesIO(preview.content)) as image:
+                    assert image.format == 'JPEG' and image.height == 2048 and image.width < image.height, image.size
+            assert portrait.read_bytes() == original
+        ''')
+
+    @unittest.skipUnless(os.path.isfile('/usr/bin/sips'), 'macOS HEIC conversion unavailable')
+    def test_heic_import_confirmation_keeps_the_original_and_indexes_a_jpeg(self):
+        self.run_engine('''
+            import hashlib, io, subprocess, time
+            import numpy as np
+            from PIL import Image
+            from unittest.mock import patch
+            from fastapi.testclient import TestClient
+            from rag_worker.api import app
+            from rag_worker.desktop_api import manager
+            from rag_worker.desktop_jobs import run_processing
+
+            png = DATA / 'same.png'
+            Image.new('RGB', (32, 24), 'red').save(png)
+            source = DATA / 'phone.HEIC'
+            subprocess.run(['/usr/bin/sips', '-s', 'format', 'heic', str(png), '--out', str(source)], check=True, capture_output=True)
+            impostor = DATA / 'wrong.heic'
+            impostor.write_bytes(png.read_bytes())
+            original = source.read_bytes()
+            paths = {'paths': [str(source), str(impostor)]}
+            root = 'http://127.0.0.1:19876'
+            headers = {'Authorization': 'Bearer synthetic-launch-token', 'Origin': root}
+            with TestClient(app, base_url=root, headers=headers) as client:
+                result = client.post('/api/desktop/import/analyse', json=paths)
+                assert result.status_code == 200 and result.json()['counts']['image'] == 2, result.text
+                review = client.post('/api/desktop/import/preview', json=paths)
+                assert review.status_code == 200, review.text
+                plan = review.json()
+                assert (plan['imported'], plan['rejected']) == (1, 1), (plan['imported'], plan['rejected'], plan['errors'])
+                with database() as db:
+                    assert db.execute('SELECT count(*) FROM recordings').fetchone()[0] == 0
+                started = client.post('/api/desktop/import', json={'confirmation_id': plan['confirmation_id']})
+                assert started.status_code == 200, started.text
+                deadline = time.monotonic() + 10
+                while manager.busy() and time.monotonic() < deadline:
+                    time.sleep(.05)
+                assert not manager.busy() and manager.job()['import_report']['imported'] == 1, manager.job()
+                with database() as db:
+                    row = dict(db.execute('SELECT * FROM recordings').fetchone())
+                assert (row['media_kind'], row['mime_type'], row['width'], row['height']) == ('image', 'image/heic', 32, 24), row
+                assert row['sha256'] == hashlib.sha256(original).hexdigest()
+                served = client.get('/api/media/' + row['id'])
+                assert served.headers['content-type'] == 'image/heic' and served.content == original
+                preview = client.get('/api/images/' + row['id'])
+                assert preview.status_code == 200 and Image.open(io.BytesIO(preview.content)).format == 'JPEG', preview.status_code
+
+                def encode(inputs, query=False, batch_size=8):
+                    assert Image.open(io.BytesIO(inputs[0]['image'])).format == 'JPEG'
+                    return np.ones((1, 768), dtype=np.float32)
+
+                with patch('rag_worker.desktop_inference.local_encode', side_effect=encode) as model:
+                    run_processing(lambda: False, lambda **_: None)
+                    assert model.call_count == 1
+                with database() as db:
+                    assert db.execute('SELECT status FROM recordings').fetchone()[0] == 'indexed'
+            assert source.read_bytes() == original
+            assert not list(DATA.glob('.convert-*'))
         ''')
 
     def test_authenticated_bounded_immutable_image_reads(self):

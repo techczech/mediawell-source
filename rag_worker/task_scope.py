@@ -41,22 +41,25 @@ def _unlisted(path):
     return Original(path, kind_for(path.rsplit('/', 1)[-1]) or 'unknown', 0, 0)
 
 
-def resolve(store, scope):
+def resolve(store, scope, *, items=None, tagged=None):
     """The items a scope covers, in path order. Items a person named one by one are always included:
-    one that is missing or never readable fails on its own, with its reason, and says so."""
+    one that is missing or never readable fails on its own, with its reason, and says so.
+    A caller resolving several scopes can supply their shared inventory and this tag's paths."""
     kind = scope['type']
+    if items is None:
+        items = listed(store)
     if kind in ('item', 'selection'):
         named = [scope['path']] if kind == 'item' else scope['paths']
-        found = {entry.path: entry for entry in listed(store)}
+        found = {entry.path: entry for entry in items}
         return sorted((found.get(path, _unlisted(path)) for path in named), key=lambda entry: entry.path)
-    items = listed(store)
     if kind == 'folder':
         prefix = scope['path'] + '/'
         return [entry for entry in items if entry.path.startswith(prefix)]
     if kind == 'kind':
         return [entry for entry in items if entry.kind in scope['kinds']]
     if kind == 'tag':
-        tagged = {row.path for row in store.rebuild_all()[0] if scope['tag'] in row.tags or scope['tag'] in row.machine_tags}
+        if tagged is None:
+            tagged = {row.path for row in store.rebuild_all()[0] if scope['tag'] in row.tags or scope['tag'] in row.machine_tags}
         return [entry for entry in items if entry.path in tagged]
     return items
 

@@ -15,6 +15,7 @@ async function main() {
     for (const [name, args] of [
       ['synthetic-video.webm', ['-f', 'lavfi', '-i', 'color=c=0x16334a:s=480x320:d=8', '-c:v', 'libvpx', '-an']],
       ['synthetic-audio.wav', ['-f', 'lavfi', '-i', 'anullsrc=r=8000:cl=mono', '-t', '8', '-c:a', 'pcm_s16le']],
+      ['synthetic-image.jpg', ['-f', 'lavfi', '-i', 'color=c=0x286758:s=480x320', '-frames:v', '1', '-c:v', 'mjpeg']],
     ]) {
       const result = spawnSync('/opt/homebrew/bin/ffmpeg', ['-nostdin', '-loglevel', 'error', ...args, path.join(scratch, name)], { encoding: 'utf8' });
       if (result.status !== 0) throw new Error('Synthetic media preparation failed: ' + result.stderr);

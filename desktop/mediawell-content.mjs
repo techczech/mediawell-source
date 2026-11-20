@@ -31,7 +31,24 @@ const SETUP=['runtime-setup'];
 // grant; every other browse operation takes issued references only.
 export const CONTENT_ACTIONS=[...RESEARCH,...DESKTOP,...SETUP,...BROWSE_ACTIONS];
 const MEDIA_KINDS=['audio','video','image'], MODES=['text','frame','combined'], PROCESS=['start','pause','resume','reindex'], MODELS=['embedding','transcription','generation'];
-export const IMPORT_EXTENSIONS=['mp4','mov','mkv','webm','m4v','avi','mp3','wav','m4a','flac','ogg','aac','jpg','jpeg','png','webp','gif','bmp','tif','tiff','zip'];
+const MEDIA_EXTENSIONS=['mp4','mov','mkv','webm','m4v','avi','mp3','wav','m4a','flac','ogg','aac','jpg','jpeg','png','webp','gif','bmp','tif','tiff','heic','heif'];
+export const IMPORT_EXTENSIONS=[...MEDIA_EXTENSIONS,'zip'];
+
+export async function chooseImportSources(dialog, window, kind) {
+  const properties = kind === 'folder' ? ['openDirectory'] : ['openFile', ...(kind === 'files' ? ['multiSelections'] : [])];
+  const filters = kind === 'folder' ? [] : kind === 'archive' ? [{ name: 'ZIP archive', extensions: ['zip'] }] : [{ name: 'Audio, video and images', extensions: MEDIA_EXTENSIONS }];
+  const result = await dialog.showOpenDialog(window, { title: kind === 'folder' ? 'Choose media folder' : kind === 'archive' ? 'Choose media archive' : 'Choose media', properties, filters });
+  if (result.canceled) return [];
+  if (result.filePaths.length > 10_000) throw new Error('Choose fewer recordings at once.');
+  for (const filename of result.filePaths) {
+    if (!path.isAbsolute(filename) || filename.includes('\0')) throw new Error('The selected path is invalid.');
+    const stat = await fs.stat(filename);
+    if (kind === 'folder' ? !stat.isDirectory() : !stat.isFile()) throw new Error('Select a supported recording or folder.');
+    if (kind !== 'folder' && !filters[0].extensions.includes(path.extname(filename).slice(1).toLowerCase())) throw new Error('Select a supported media file or ZIP archive.');
+  }
+  return result.filePaths;
+}
+
 const CONFIRMATION=/^[a-f0-9]{48}$/;
 const agentName=value=>value===undefined||typeof value==='string'&&value.length>0&&value.length<=120&&!/[\u0000-\u001f\u007f]/.test(value);
 const only=(value,keys)=>value===undefined||value&&typeof value==='object'&&!Array.isArray(value)&&Object.keys(value).every(k=>keys.includes(k));

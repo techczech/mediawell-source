@@ -1916,9 +1916,47 @@ class ReceiptReviewFixTests(Base):
         task = self.verb('create', spec=spec(name='Saved only'))
         before = self.ledger_objects()
         seen = self.receipt(task)
+        self.assertEqual(self.verb('receipts'), {'receipts': {task['id']: seen}})
         self.assertEqual((seen['everRan'], seen['sampleOnly'], seen['latestRun'], seen['remaining']), (False, False, None, 1))
         self.assertEqual(self.ledger_objects(), before)
         self.assertEqual(before, 0, 'nothing had made the ledger yet')
+
+    def test_batch_receipts_match_single_receipts_with_one_walk_and_ledger_read(self):
+        write(self.one, 'a.txt')
+        write(self.two, 'bad.txt')
+        self.model.fail = {b'bad.txt'}
+        whole = self.verb('create', spec=spec())
+        self.verb('run', taskId=whole['id'])
+        self.work()
+        store = self.store()
+        record = store.load(f'{ONE}/a.txt')
+        record.set_tags(['kept'])
+        store.save(record)
+        tagged = self.verb('create', spec=spec(name='Tagged only', scope={'type': 'tag', 'tag': 'kept'}))
+        self.verb('sample', taskId=tagged['id'])
+        self.work()
+        selected = self.verb('create', spec=spec(name='Missing item', scope={'type': 'item', 'path': f'{ONE}/missing.txt'}))
+        expected = {task['id']: self.receipt(task) for task in (whole, tagged, selected)}
+        self.assertEqual((expected[whole['id']]['awaiting'], expected[whole['id']]['failed']), (1, 1))
+        self.assertEqual((expected[tagged['id']]['scope'], expected[tagged['id']]['sampleOnly']), (1, True))
+        self.assertEqual(expected[selected['id']]['remaining'], 1)
+        original_walks, record_walks = [], []
+        originals, rebuild = RecordStore.originals, RecordStore.rebuild
+
+        def walk_originals(store):
+            original_walks.append(1)
+            return originals(store)
+
+        def walk_records(store):
+            record_walks.append(1)
+            return rebuild(store)
+
+        with (mock.patch.object(RecordStore, 'originals', walk_originals),
+              mock.patch.object(RecordStore, 'rebuild', walk_records),
+              mock.patch.object(sqlite3, 'connect', wraps=sqlite3.connect) as connections):
+            self.assertEqual(self.verb('receipts'), {'receipts': expected})
+        self.assertEqual((len(original_walks), len(record_walks), connections.call_count), (1, 1, 1))
+        self.assertIn('receipts', runner.READ_ONLY_VERBS)
 
     def test_failed_is_the_outstanding_failures_so_a_retry_that_works_clears_them(self):
         for name in ('a', 'b', 'c'):

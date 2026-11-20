@@ -1,6 +1,6 @@
 import { useEffect,useState } from 'react';
 import { ArrowUpRight,Copy,Image as ImageIcon,Play,Radio,Video } from 'lucide-react';
-import { stamp,type Passage } from './session-types';
+import { framePreviewUrl,imagePreviewUrl,stamp,type Passage } from './session-types';
 import type { MediaWellController } from './mediawell-controller';
 export function MediaIcon({ kind }: {
   kind: string;
@@ -15,24 +15,27 @@ export function EvidenceList({ app,items=app.results }: {
   items?: Passage[];
 }) {
   return <div className="mw-evidence-list">
-    {items.map(p => <button
-      key={p.id}
-      className={`mw-evidence-row ${p.id===app.selected?.id? 'selected':''}`}
-      onClick={() => app.choose(p)}>
+    {items.map(p => {
+      const preview = framePreviewUrl(p);
+      return <button
+        key={p.id}
+        className={`mw-evidence-row ${p.id===app.selected?.id? 'selected':''}`}
+        onClick={() => app.choose(p)}>
 
-      {p.frame_url? <img src={p.frame_url} alt="" loading="lazy" />:<MediaIcon kind={p.media_kind} />}
-      <span>
-        <strong>
-          {p.title}
-        </strong>
-        <small>
-          {p.media_kind==='image'? `Image · ${p.width??'Unknown'} × ${p.height??'Unknown'}`:`${stamp(p.start)}–${stamp(p.end)}`}
-        </small>
+        {preview? <img src={preview} alt="" loading="lazy" />:<MediaIcon kind={p.media_kind} />}
         <span>
-          {p.text||(p.media_kind==='image'? 'Visual image evidence':'Sampled visual evidence; no transcript in this interval.')}
+          <strong>
+            {p.title}
+          </strong>
+          <small>
+            {p.media_kind==='image'? `Image · ${p.width??'Unknown'} × ${p.height??'Unknown'}`:`${stamp(p.start)}–${stamp(p.end)}`}
+          </small>
+          <span>
+            {p.text||(p.media_kind==='image'? 'Visual image evidence':'Sampled visual evidence; no transcript in this interval.')}
+          </span>
         </span>
-      </span>
-    </button>)}
+      </button>;
+    })}
   </div>;
 }
 export function SourceInspection({ app,large=false }: {
@@ -85,7 +88,7 @@ export function SourceInspection({ app,large=false }: {
 
       {image? <img
         className="source-image"
-        src={p.image_url||p.media_url}
+        src={imagePreviewUrl(p, p.recording_id, p.media_url)}
         alt={p.title}
         onError={() => setMediaError(true)} />:p.media_kind==='audio'? <audio
           ref={el => { app.player.current=el; }}

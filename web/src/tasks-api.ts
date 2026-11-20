@@ -18,6 +18,8 @@ export type RunView = {
 export type TaskRow = Omit<TaskSpec, 'output' | 'model'> & {
   id: string; created_at: string; version: number; model: { source: string; id: string }; output: { kind: string; field: string; name?: string };
   lastRun: RunView | null;
+  /** Latest paused retry, even when a newer full run is the task's last run. */
+  pausedRetry?: RunView | null;
   /** Items whose latest attempt by this task, at its current instruction version, failed: over every run, retries
    * included. Absent from an engine that does not count them; then the last run's failures stand in. */
   outstandingFailed?: number;
@@ -84,6 +86,7 @@ export type TaskBridge = {
   runSummary?(vault: string, run: string): Promise<RunSummary>;
   /** What a task's latest work left, for returning later (ticket 17). Read only. */
   receipt?(vault: string, task: string): Promise<Receipt>;
+  receipts?(vault: string): Promise<{ receipts: Record<string, Receipt> }>;
   pause(vault: string, run: string): Promise<RunView>;
   stop(vault: string, run: string): Promise<RunView>;
   coverage(vault: string): Promise<Coverage>;

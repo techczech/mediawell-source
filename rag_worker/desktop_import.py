@@ -183,7 +183,7 @@ def _import_sources(paths, update, cancelled, preview, expected):
             sha = digest.hexdigest()
             update(state="importing", phase="validating", completed=n, queued=len(candidates), import_report=report)
             if path.suffix.lower() in IMAGE_SUFFIXES:
-                info = image_info(path)
+                info = image_info(path, expected_sha=sha)
             else:
                 duration, video, audio = probe(path)
                 if not (video or audio):

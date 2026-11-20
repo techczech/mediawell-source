@@ -4,7 +4,7 @@ import { registrationReview, registrationOutcome } from '../../shared/mediawell-
 // take issued references, never a path. The window's session supplies engine authentication.
 import type { BrowseAvailability, BrowseItemRef, BrowseLocationState, BrowseConvert, BrowsePage, BrowsePrepared, BrowseRead, BrowseText, LinkedText, TextLink, TextLinkState } from './mediawell-browse-types';
 import { CATALOGUE_KEY, type CollectionItem } from './mediawell-browse-state';
-import type { Recording } from './session-types';
+import { imagePreviewUrl, type Recording } from './session-types';
 
 export class BrowseRequestError extends Error {
   constructor(message: string, readonly status: number) { super(message); this.name = 'BrowseRequestError'; }
@@ -78,7 +78,7 @@ export function catalogueItems(rows: Recording[]): CollectionItem[] {
     kind: row.media_kind, availability: row.source_available === false ? 'missing' : 'available',
     sizeBytes: row.size_bytes ?? null, width: row.width, height: row.height, duration: row.duration, catalogueId: row.id,
     previewState: row.media_kind === 'image' && row.source_available !== false ? 'available' : 'unsupported',
-    previewUrl: row.media_kind === 'image' && row.source_available !== false ? row.image_url || `/api/images/${encodeURIComponent(row.id)}` : null,
+    previewUrl: row.media_kind === 'image' && row.source_available !== false ? imagePreviewUrl(row, row.id) : null,
     status: row.status,
   }));
 }
