@@ -159,7 +159,7 @@ export type Ability = 'yes' | 'later' | 'no';
 export type OwnModel = { id: string; label: string; sub: string; kinds: Record<'audio' | 'video' | 'image' | 'pdf' | 'text', Ability> };
 export const OWN_MODELS: OwnModel[] = [
   { id: 'transcription', label: 'Speech transcription', sub: 'Parakeet TDT 0.6B v3. Audio to timestamped text.', kinds: { audio: 'yes', video: 'yes', image: 'no', pdf: 'no', text: 'no' } },
-  { id: 'embedding', label: 'Recording search', sub: 'EmbeddingGemma 2. Finds by meaning; writes nothing.', kinds: { audio: 'yes', video: 'yes', image: 'yes', pdf: 'no', text: 'yes' } },
+  { id: 'embedding', label: 'EmbeddingGemma 2', sub: 'Finds by meaning in pictures, documents and recordings.', kinds: { audio: 'yes', video: 'yes', image: 'yes', pdf: 'yes', text: 'yes' } },
   { id: 'generation', label: 'Grounded answers', sub: 'Qwen2.5-VL 3B, 4-bit. Reads pictures and text.', kinds: { audio: 'no', video: 'yes', image: 'yes', pdf: 'later', text: 'yes' } },
 ];
 export const CANDIDATES = [
@@ -421,15 +421,25 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
     const sample: ProcessAction = { do: 'sample', label: 'Try a sample', starter: starter.id };
     outcomes.push({ id: `starter:${starter.id}`, name: starter.name, model: onMac(starter.modelId, starter.model), scope: noun(total, one, many), status: 'Not run yet', counts: null, open: { do: 'task', label: `Open ${starter.name}`, starter: starter.id }, actions: [sample] });
   }
+  const searchAction: ProcessAction = plan?.blocker || plan?.searchRun?.state === 'queued'
+    ? { do: 'blocker', label: 'Show blocker' }
+    : { do: 'searchable', label: plan?.blocked ? 'Review search setup' : 'Check and run' };
+  const searchLocation = plan?.runs === 'this-mac'
+    ? plan.model.status === 'ready' ? 'on this Mac' : 'not on this Mac yet'
+    : plan?.runs;
   const searchRow: Outcome = !plan
     ? { id: 'searchable', name: 'Make searchable by meaning', model: '', scope: 'Coverage not read yet', status: 'Reading the search plan', counts: null, open: null, actions: [{ do: 'searchable', label: 'Check and run' }] }
-    : { id: 'searchable', name: 'Make searchable by meaning', model: `${plan.model.name} · ${plan.runs === 'this-mac' ? 'on this Mac' : plan.runs}`, scope: noun(plan.coverage.total.items, 'item'),
+    : { id: 'searchable', name: 'Make searchable by meaning', model: `${plan.model.name} · ${searchLocation}`, scope: noun(plan.coverage.total.items, 'item'),
       status: `${count(plan.coverage.total.embedded)} searchable${plan.blocked ? ' · blocked' : plan.coverage.total.waiting ? ` · ${count(plan.coverage.total.waiting)} to do` : ''}`, counts: null, open: null,
-      actions: [plan.blocked ? { do: 'blocker', label: 'Show blocker' } : { do: 'searchable', label: 'Check and run' }] };
+      actions: [searchAction] };
   // Make searchable sits after the picture and document outcomes and before speech, as the drawing orders them.
   const speech = outcomes.findIndex(row => row.id === 'starter:transcribe');
   outcomes.splice(speech < 0 ? outcomes.length : speech, 0, searchRow);
-  for (const line of lines.filter(entry => !taken.has(entry.task.id) || bound.topics === entry.task.id)) outcomes.push(taskOutcome(line, cover));
+  for (const line of lines) {
+    const { task } = line;
+    if (task.output.kind === 'embedding' && task.scope.type === 'vault') continue; // already shown by the search row
+    if (!taken.has(task.id) || bound.topics === task.id) outcomes.push(taskOutcome(line, cover));
+  }
 
   const attention: Attention[] = [];
   for (const line of lines) {
@@ -441,7 +451,7 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
         : `${line.task.name}: ${noun(failed, one, many)} failed and ${failed === 1 ? 'has' : 'have'} not been done since.`,
       action: failuresAction(line.task, failed) });
   }
-  if (plan?.blocked) attention.push({ id: 'blocked:search', kind: 'blocked', failed: 0, text: `Make searchable by meaning cannot start. ${plan.blocked}`, action: { do: 'blocker', label: 'Show blocker' } });
+  if (plan?.blocked) attention.push({ id: 'blocked:search', kind: 'blocked', failed: 0, text: `Make searchable by meaning cannot start. ${plan.blocked}`, action: searchAction });
 
   const waiting = lines.find(entry => entry.counts?.review);
   const ready = waiting ? { taskId: waiting.task.id, text: `${count(waiting.counts!.review)} proposed ${MADE[waiting.task.output.kind] ?? 'results'} ${waiting.counts!.review === 1 ? 'is' : 'are'} ready.` } : null;
@@ -452,7 +462,7 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
     [unfinished(['image'], lineOf('describe')?.task.output.field ?? 'description'), { says: 'Describe what is in the pictures.', why: 'Try instructions on a few examples before choosing a full run.', action: { do: 'sample', label: 'Try a picture task', starter: 'describe', taskId: bound.describe } }],
     [unfinished(['pdf'], lineOf('scans')?.task.output.field ?? 'scanned-text'), { says: 'Type out the words on scanned pages.', why: 'Try instructions on a few pages before choosing a full run.', action: { do: 'sample', label: 'Try a scanned-text task', starter: 'scans', taskId: bound.scans } }],
     [unfinished(['audio', 'video'], 'transcript'), { says: 'Turn what people say into text with times.', why: 'Choose the recordings first. Nothing runs until you start it.', action: { do: 'processing', label: 'Choose recordings' } }],
-    [!!plan && plan.coverage.total.embedded < plan.coverage.total.items, { says: 'Make this vault searchable by meaning.', why: 'See what will be covered before anything runs.', action: plan?.blocked ? { do: 'blocker', label: 'Show blocker' } : { do: 'searchable', label: 'Check and run' } }],
+    [!!plan && plan.coverage.total.embedded < plan.coverage.total.items, { says: 'Make this vault searchable by meaning.', why: 'See what will be covered before anything runs.', action: searchAction }],
   ];
   const next = steps.find(([open]) => open)?.[1] ?? { says: 'Everything listed here is in the record.', why: 'New files, or a task of your own, will show here.', action: { do: 'new', label: 'New task' } };
   return { outcomes, attention, next, ready, bound };

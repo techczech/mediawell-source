@@ -8,7 +8,7 @@ from .desktop_config import DesktopError, private_json, read_json
 from .storage import DATA
 
 CATALOGUE = {
-    "embedding": {"name": "Recording search", "purpose": "Search speech and sampled images", "size_bytes": 1525810123,
+    "embedding": {"name": "EmbeddingGemma 2", "purpose": "Search pictures, documents and recordings by meaning", "size_bytes": 1525810123,
                   "repo": "google/embeddinggemma-2", "revision": "914f7f89142e33e77833254d9c9b90c3cef7303b",
                   "licence": "Apache-2.0", "licence_url": "https://huggingface.co/google/embeddinggemma-2",
                   "files": ["1_Pooling/config.json", "2_Normalize/config.json", "chat_template.jinja", "config.json", "config_sentence_transformers.json", "model.safetensors", "modules.json", "preprocessor_config.json", "processor_config.json", "sentence_bert_config.json", "tokenizer.json", "tokenizer.model", "tokenizer_config.json"]},

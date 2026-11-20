@@ -7,7 +7,7 @@
 import { useState } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
-import { count, noun, taskBridge, timeWords, type SearchPlan } from './tasks-api';
+import { count, gigabytes, noun, taskBridge, timeWords, type SearchPlan } from './tasks-api';
 import { SEARCH_TASK, TaskPreparation, preparationAvailable } from './task-preparation';
 import { missingWords, wordsHeld } from './search-coverage';
 import './search-coverage.css';
@@ -51,7 +51,7 @@ export function SearchableView({ vault, vaultName, localOnly, work, go, back, on
   const meaning = finding === 'meaning';
   const ready = plan?.model.status === 'ready';
   const leaves = meaning ? staysOnMac(localOnly, plan) : true;   // exact words are read by the engine on this Mac, with no model
-  const scope = `${vaultName}${items !== undefined ? ` · ${noun(items, 'item')} to check` : ''}${missing.length ? `; ${missing.join('; ')}` : ''}`;
+  const scope = `${vaultName}${items !== undefined ? ` · ${noun(items, 'item')} to check` : ''}${!meaning && missing.length ? `; ${missing.join('; ')}` : ''}`;
 
   return <section className="pt-view pt-searchable" aria-label="Make searchable" data-finding={finding}>
     <div className="pt-actions"><h2>Make searchable — words or meaning</h2><button type="button" onClick={back}>Back to worklist</button></div>
@@ -66,7 +66,7 @@ export function SearchableView({ vault, vaultName, localOnly, work, go, back, on
           <article className="pt-search-card" data-card="meaning" aria-current={meaning}>
             <small>By meaning</small>
             <b>Find related ideas across media</b>
-            <span>Uses extracted documents, accepted picture descriptions and recording transcripts. A recording without a transcript, or a picture without a description, cannot be found by meaning.</span>
+            <span>Uses extracted document text, pictures, sampled video frames and transcripts. Finding spoken words requires a transcript.</span>
             <span data-coverage>{total ? `Current coverage: ${count(total.embedded)} of ${noun(total.items, 'item')}.` : 'Current coverage: not read yet.'}</span>
           </article>
           <article className="pt-search-card" data-card="text" aria-current={!meaning}>
@@ -82,14 +82,20 @@ export function SearchableView({ vault, vaultName, localOnly, work, go, back, on
         <h3>Run review</h3>
         <dl>
           <dt>Scope</dt><dd data-review="scope">{scope}</dd>
-          <dt>Model</dt><dd data-review="model">{!meaning ? 'None: exact words need no model' : plan ? `${plan.model.name} · ${plan.runs !== 'this-mac' ? plan.runs : ready ? 'on this Mac' : 'not on this Mac yet'}` : 'Not read yet'}</dd>
+          <dt>Model</dt><dd data-review="model">
+            {!meaning ? 'None: exact words need no model' : plan ? `${plan.model.name} · ${plan.runs !== 'this-mac' ? plan.runs : ready ? 'on this Mac' : 'not on this Mac yet'}` : 'Not read yet'}
+            {meaning && plan && plan.model.downloadBytes > 0 && <> · About {gigabytes(plan.model.downloadBytes)} to download</>}
+          </dd>
           <dt>Time</dt><dd data-review="time">{meaning ? capital(timeWords(plan?.time)) : 'Nothing to run: the words are read as the records hold them now'}</dd>
           <dt>Content leaves this Mac</dt><dd data-review="leaves">{leaves ? 'No' : 'Not confirmed: a run that would send anything asks first'}</dd>
         </dl>
         {meaning ? <>
           {gate.loading && <p role="status">Reading the search plan…</p>}
           {gate.claimed && <div className="pt-notice warn" data-gate="blocked"><p>A job claims the worker. {plan?.blocked ?? ''}</p><button type="button" className="vs-btn" onClick={() => go({ at: 'blocker' })}>Show which job</button></div>}
-          {gate.setup && <div className="pt-notice warn" data-gate="setup"><p>Required processing is unavailable. {plan?.blocked}</p><button type="button" className="vs-btn" onClick={review}>Review requirement</button>
+          {gate.setup && <div className="pt-notice warn" data-gate="setup"><p>Required processing is unavailable. {plan?.blocked}</p>
+            {!ready && plan?.model.status !== 'downloading'
+              ? <button type="button" className="vs-btn" onClick={() => void window.archiveDesktop?.openSettings?.('models')}>Get the search model in Settings…</button>
+              : !packages && <button type="button" className="vs-btn" onClick={review}>Review requirement</button>}
             <TaskPreparation vault={vault} taskId={searchTask ?? null} needed={packages} changed={false} save={saveSearchTask} onActivated={() => void work.reload()} /></div>}
           {gate.unknown && <div className="pt-notice warn" data-gate="unknown"><p role="alert">{work.planError}</p><button type="button" className="vs-btn" onClick={() => go({ at: 'blocker' })}>Check current worker status</button></div>}
           <div className="pt-actions">
