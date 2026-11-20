@@ -365,16 +365,26 @@ class VaultIndexes:
                 gone(vault_id)
         return self._page(guards, places.fuse(found, 'text' if picture is None else 'picture'), limit, vaults, gone, live)
 
-    def _page(self, guards, ranked, limit, vaults, gone, live):
+    def _page(self, guards, ranked, limit, vaults, gone, live, *, dedupe_transcripts=False):
         """The hits returned, walking down `ranked` until a page is reachable, then a last look at every vault."""
         by_vault = {guard.vault_id: guard for guard in guards}
-        kept = []
+        kept, timed = [], set()
         for hit in ranked:
             if len(kept) >= limit:
                 break
             try:
                 with self.using(hit['vault_id']):
                     if by_vault[hit['vault_id']].reachable(hit):
+                        if dedupe_transcripts:
+                            # A place can replace its record's transcript only once it passes reachability.
+                            source = hit['match']['source']
+                            key = (hit['vault_id'], hit['path'])
+                            if source == 'record:transcript' and key in timed:
+                                continue
+                            if source == 'place' and key not in timed:
+                                timed.add(key)
+                                kept = [row for row in kept if not (row['match']['source'] == 'record:transcript'
+                                        and (row['vault_id'], row['path']) == key)]
                         kept.append(hit)
                     else:
                         vaults[hit['vault_id']]['dropped'] = vaults[hit['vault_id']].get('dropped', 0) + 1
@@ -448,12 +458,8 @@ class VaultIndexes:
             except VaultNotOpen:
                 gone(vault_id)
         found.sort(key=lambda pair: (-pair[1]['score'], pair[0], pair[1]['id']))
-        answer = self._page(guards, [hit for _, hit in found], limit, vaults, gone, live)
-        # A record's transcript is the same words as the item's passages: once a passage of it is returned, the one with
-        # a place in the item is shown. Only after reachability, so a place that no longer answers hides nothing.
-        timed = {(hit['vault_id'], hit['path']) for hit in answer['hits'] if hit['match']['source'] == 'place'}
-        hits = [hit for hit in answer['hits'] if not (hit['match']['source'] == 'record:transcript' and (hit['vault_id'], hit['path']) in timed)]
-        return answer | {'hits': hits, 'method': 'words', 'terms': terms}
+        answer = self._page(guards, [hit for _, hit in found], limit, vaults, gone, live, dedupe_transcripts=True)
+        return answer | {'method': 'words', 'terms': terms}
 
 indexes = VaultIndexes()
 

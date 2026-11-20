@@ -972,6 +972,16 @@ class ExactWordsTests(SearchBase):
         hits = self.words('herring')['hits']
         self.assertEqual([(hit['match']['source'], hit['place']) for hit in hits], [('place', {'passage': 1})])
 
+    def test_a_deduplicated_transcript_leaves_room_for_the_next_ranked_hit(self):
+        write(self.one, 'a-talk.mp3', b'ID3 not really audio')
+        self.say(f'{ONE}/a-talk.mp3', transcript='herring')
+        write(self.one, 'z-notes.txt', 'a herring near the harbour wall')
+        self.searchable()
+
+        hits = self.words('herring', limit=2)['hits']
+        self.assertEqual([(hit['path'], hit['match']['source']) for hit in hits],
+                         [(f'{ONE}/a-talk.mp3', 'place'), (f'{ONE}/z-notes.txt', 'place')])
+
     def test_a_long_text_comes_back_as_a_window_around_the_words(self):
         write(self.one, 'a.txt', 'words')
         self.say(f'{ONE}/a.txt', notes=('filler ' * 150) + 'the harbour lantern ' + ('more ' * 150))
