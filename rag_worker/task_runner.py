@@ -1078,7 +1078,7 @@ class TaskRuns:
         """A page of a run's failed items, each with its kind and reason. `reason` keeps only one reason, or any of a
         short list of them; None is the rows with no reason."""
         self._run_of(runId)
-        if type(offset) is not int or offset < 0:
+        if type(offset) is not int or not 0 <= offset <= MAX_OFFSET:
             raise TaskError('Choose a page of the list.')
         return {'failures': ledger.failures(runId, PAGE, offset, _reasons_of(reason))}
 

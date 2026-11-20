@@ -171,6 +171,13 @@ class ReasonTests(Failed, Base):
         with self.assertRaisesRegex(TaskError, 'no longer exists'):
             self.verb('failureReasons', runId='0' * 32)
 
+    def test_per_run_failure_offset_is_bounded_before_querying_sqlite(self):
+        _, run_id = self.failed_run()
+        last = (1 << 63) - 1
+        self.assertEqual(self.verb('failures', runId=run_id, offset=last), {'failures': []})
+        with self.assertRaisesRegex(TaskError, 'Choose a page'):
+            self.verb('failures', runId=run_id, offset=last + 1)
+
 
 class OutstandingTests(Failed, Base):
     """A task's outstanding failures: items whose latest attempt by the task, at its current instructions, failed."""
