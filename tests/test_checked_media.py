@@ -20,7 +20,9 @@ FF = str(ROOT / 'desktop/resources/runtime/bin/ffmpeg')
 
 class CheckedMediaTests(unittest.TestCase):
     def setUp(self):
-        self.base = Path(tempfile.mkdtemp(dir=ROOT / '.build/ticket05/checked-media')).resolve()
+        scratch = ROOT / '.build'
+        scratch.mkdir(exist_ok=True)
+        self.base = Path(tempfile.mkdtemp(prefix='checked-media-', dir=scratch))
         self.addCleanup(shutil.rmtree, self.base)
         self.source = self.base / 'source'
         self.source.mkdir()

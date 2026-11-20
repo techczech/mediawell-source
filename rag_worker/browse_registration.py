@@ -6,18 +6,17 @@ before work starts. No job-status file is authoritative for this operation's out
 from contextlib import contextmanager
 import hashlib
 import hmac
-import io
 import json
+from pathlib import Path
 import secrets
 import threading
 import time
-import warnings
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from .browse_locations import BrowseError
 from .browse_workspaces import SavedRef
 from .source_handles import SourceRefused, probe_media
-from .media_sources import IMAGE_FORMATS, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS
+from .media_sources import MAX_IMAGE_BYTES, image_details
 
 
 class RegistrationReviewRequest(BaseModel):
@@ -74,23 +73,8 @@ class RegistrationOperations:
             cancelled = getattr(self._local, "cancelled", lambda: False)
             digest = handle.sha256(cancelled)
             if item.kind == 'image':
-                from PIL import Image, ImageOps
                 content = handle.read_all(MAX_IMAGE_BYTES)
-                with warnings.catch_warnings():
-                    warnings.simplefilter('error', Image.DecompressionBombWarning)
-                    with Image.open(io.BytesIO(content)) as image:
-                        if image.format not in IMAGE_FORMATS or image.width * image.height > MAX_IMAGE_PIXELS:
-                            raise SourceRefused('unsupported')
-                        mime = IMAGE_FORMATS[image.format]
-                        with ImageOps.exif_transpose(image) as oriented:
-                            width, height = oriented.size
-                    try:
-                        with Image.open(io.BytesIO(content)) as image:
-                            image.verify()
-                    except SyntaxError as error:
-                        raise SourceRefused('unsupported') from error
-                info = dict(duration=None, has_video=0, has_audio=0, media_kind='image',
-                            width=width, height=height, mime_type=mime, size_bytes=handle.size)
+                info = image_details(content, suffix=Path(item.name).suffix.lower())
             else:
                 result = probe_media(handle, self.ffprobe, cancelled=lambda: location.revoked or cancelled())
                 duration = result['duration']

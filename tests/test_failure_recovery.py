@@ -171,6 +171,13 @@ class ReasonTests(Failed, Base):
         with self.assertRaisesRegex(TaskError, 'no longer exists'):
             self.verb('failureReasons', runId='0' * 32)
 
+    def test_per_run_failure_offset_is_bounded_before_querying_sqlite(self):
+        _, run_id = self.failed_run()
+        last = (1 << 63) - 1
+        self.assertEqual(self.verb('failures', runId=run_id, offset=last), {'failures': []})
+        with self.assertRaisesRegex(TaskError, 'Choose a page'):
+            self.verb('failures', runId=run_id, offset=last + 1)
+
 
 class OutstandingTests(Failed, Base):
     """A task's outstanding failures: items whose latest attempt by the task, at its current instructions, failed."""
@@ -267,6 +274,13 @@ class OutstandingTests(Failed, Base):
             with self.assertRaises(TaskError):
                 self.verb('outstandingFailures', taskId=task['id'], **bad)
 
+    def test_outstanding_failure_offset_is_bounded_before_querying_sqlite(self):
+        task, _ = self.failed_run()
+        last = (1 << 63) - 1
+        self.assertEqual(self.verb('outstandingFailures', taskId=task['id'], offset=last), {'failures': []})
+        with self.assertRaisesRegex(TaskError, 'Choose a page'):
+            self.verb('outstandingFailures', taskId=task['id'], offset=last + 1)
+
 
 class RunTheWholeScopeTests(Failed, Base):
     """Run is the task's whole scope; a retry resumes only from its own run (a recovery view's Resume)."""
@@ -299,6 +313,26 @@ class RunTheWholeScopeTests(Failed, Base):
             self.verb('run', taskId=task['id'], runId=retry)
         with self.assertRaisesRegex(TaskError, 'cannot be resumed'):
             self.verb('run', taskId=task['id'], runId=run_id)
+
+    def test_recovery_can_find_the_paused_retry_after_a_new_full_run(self):
+        task, _, retry = self.paused_retry()
+        self.model.fail = {b'b.txt'}
+        full = self.verb('run', taskId=task['id'])['runId']
+        current = self.verb('list')[0]
+        self.assertEqual(current['lastRun']['runId'], full)
+        self.assertEqual(current.get('pausedRetry', {}).get('runId'), retry)
+        self.work(full)
+
+        row = self.verb('list')[0]
+        self.assertEqual(row['lastRun']['runId'], full)
+        recovered = row['pausedRetry']['runId']
+        self.assertEqual(recovered, retry)
+        self.assertEqual(self.verb('runSummary', runId=recovered)['pausedBy'], 'person')
+        self.model.fail = set()
+        self.assertEqual(self.verb('run', taskId=task['id'], runId=recovered)['runId'], retry)
+        finished = self.work(recovered)
+        self.assertEqual((finished['total'], finished['done']), (1, 1))
+        self.assertIsNone(self.verb('list')[0]['pausedRetry'])
 
     def test_resume_refuses_a_run_that_is_not_this_tasks(self):
         task, run_id, retry = self.paused_retry()

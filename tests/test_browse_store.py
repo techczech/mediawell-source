@@ -9,7 +9,9 @@ from rag_worker.browse_locations import BrowseError
 
 class BrowseStoreTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory(dir='.build/ticket04')
+        scratch = Path(__file__).resolve().parents[1] / '.build'
+        scratch.mkdir(exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(prefix='browse-store-', dir=scratch)
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name).absolute()
         os.chmod(self.root, 0o700)

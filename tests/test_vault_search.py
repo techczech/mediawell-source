@@ -972,6 +972,16 @@ class ExactWordsTests(SearchBase):
         hits = self.words('herring')['hits']
         self.assertEqual([(hit['match']['source'], hit['place']) for hit in hits], [('place', {'passage': 1})])
 
+    def test_a_deduplicated_transcript_leaves_room_for_the_next_ranked_hit(self):
+        write(self.one, 'a-talk.mp3', b'ID3 not really audio')
+        self.say(f'{ONE}/a-talk.mp3', transcript='herring')
+        write(self.one, 'z-notes.txt', 'a herring near the harbour wall')
+        self.searchable()
+
+        hits = self.words('herring', limit=2)['hits']
+        self.assertEqual([(hit['path'], hit['match']['source']) for hit in hits],
+                         [(f'{ONE}/a-talk.mp3', 'place'), (f'{ONE}/z-notes.txt', 'place')])
+
     def test_a_long_text_comes_back_as_a_window_around_the_words(self):
         write(self.one, 'a.txt', 'words')
         self.say(f'{ONE}/a.txt', notes=('filler ' * 150) + 'the harbour lantern ' + ('more ' * 150))
@@ -1168,6 +1178,74 @@ class ExactWordsTests(SearchBase):
         self.assertLess(waited, 3, 'a search does not wait out the index\'s own 30-second timeout')
         self.assertEqual((busy['hits'], busy['vaults'][0].get('stale')), ([], True))
         self.assertEqual(len(self.words('lantern')['hits']), 1, 'the next search does the rewrite it could not do then')
+
+    def test_a_record_folder_that_cannot_be_listed_leaves_the_search_stale(self):
+        write(self.one, 'a.txt', 'words')
+        write(self.two, 'b.txt', 'words')
+        self.say(f'{ONE}/a.txt', notes='a lantern in the hold')
+        self.say(f'{TWO}/b.txt', notes='a lantern on the quay')
+        self.refresh()
+        self.say(f'{ONE}/a.txt', notes='herring in the hold')
+        hidden = (self.record / ONE).stat()
+        real_scandir = os.scandir
+
+        def scandir(path):
+            if isinstance(path, int):
+                opened = os.fstat(path)
+                if (opened.st_dev, opened.st_ino) == (hidden.st_dev, hidden.st_ino):
+                    raise OSError(5, 'Input/output error')
+            return real_scandir(path)
+
+        with mock.patch.object(os, 'scandir', scandir):
+            partial = self.words('lantern')
+        self.assertEqual([hit['path'] for hit in partial['hits']], [f'{TWO}/b.txt'])
+        self.assertEqual((partial['vaults'][0]['searched'], partial['vaults'][0].get('stale')), (True, True))
+        self.assertEqual(len(indexes.record_items(VAULT)), 2, 'unseen is not removed')
+        recovered = self.words('herring')
+        self.assertEqual([hit['path'] for hit in recovered['hits']], [f'{ONE}/a.txt'])
+        self.assertFalse(recovered['vaults'][0].get('stale'))
+
+    def test_the_first_sync_is_stale_until_its_unreadable_record_can_be_read(self):
+        from rag_worker import vault_record
+        write(self.one, 'a.txt', 'words')
+        write(self.one, 'b.txt', 'words')
+        self.say(f'{ONE}/a.txt', notes='a lantern in the hold')
+        self.say(f'{ONE}/b.txt', notes='a lantern on the quay')
+        real_read = vault_record._read_at
+
+        def read(fd, name):
+            if name == 'a.txt.md':
+                raise OSError(5, 'Input/output error')
+            return real_read(fd, name)
+
+        with mock.patch.object(vault_record, '_read_at', read):
+            partial = self.words('lantern')
+        self.assertEqual([hit['path'] for hit in partial['hits']], [f'{ONE}/b.txt'])
+        self.assertEqual((partial['vaults'][0]['searched'], partial['vaults'][0].get('stale')), (True, True))
+        recovered = self.words('lantern')
+        self.assertEqual({hit['path'] for hit in recovered['hits']}, {f'{ONE}/a.txt', f'{ONE}/b.txt'})
+        self.assertFalse(recovered['vaults'][0].get('stale'))
+
+    def test_the_first_sync_is_current_when_the_locked_reread_succeeds(self):
+        from rag_worker import vault_record
+        write(self.one, 'a.txt', 'words')
+        self.say(f'{ONE}/a.txt', notes='a lantern in the hold')
+        real_read = vault_record._read_at
+        attempts = []
+
+        def read(fd, name):
+            if name == 'a.txt.md':
+                attempts.append(name)
+                if len(attempts) == 1:
+                    raise OSError(5, 'Transient input/output error')
+            return real_read(fd, name)
+
+        with mock.patch.object(vault_record, '_read_at', read):
+            found = self.words('lantern')
+        self.assertGreaterEqual(len(attempts), 2)
+        self.assertEqual([hit['path'] for hit in found['hits']], [f'{ONE}/a.txt'])
+        self.assertTrue(found['vaults'][0]['searched'])
+        self.assertFalse(found['vaults'][0].get('stale'))
 
     def test_the_first_search_rewrites_an_index_once_and_then_only_what_changed(self):
         write(self.one, 'a.txt', 'words')

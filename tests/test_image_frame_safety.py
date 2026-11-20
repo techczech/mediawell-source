@@ -16,7 +16,9 @@ from rag_worker.source_handles import RootBinding
 
 class ImageFrameSafetyTests(unittest.TestCase):
     def setUp(self):
-        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        scratch = Path(__file__).resolve().parents[1] / '.build'
+        scratch.mkdir(exist_ok=True)
+        self.tmp=tempfile.TemporaryDirectory(prefix='image-frame-', dir=scratch);self.addCleanup(self.tmp.cleanup)
         self.base=Path(self.tmp.name);self.data=self.base/'data';self.data.mkdir()
         self.source=self.base/'source';self.source.mkdir();self.image=self.source/'image.png'
         Image.new('RGB',(32,24),'red').save(self.image)

@@ -85,6 +85,7 @@ class SearchGuard:
     folders: tuple              # the ids of the vault's folders now
     reachable: Callable         # (hit) -> may this result still be returned?
     live: Callable              # () -> does main's word on this vault still stand?
+    records_current: bool = True
 
 
 class VaultIndexes:
@@ -92,7 +93,6 @@ class VaultIndexes:
         self._base = base
         self._open = {}
         self._generations = {}      # counts each close: a search that spans one answers from nothing
-        self._stale = set()         # vaults whose records could not all be brought into the index before a search
         self._lock = threading.Lock()
 
     def _root(self, vault_id):
@@ -192,7 +192,7 @@ class VaultIndexes:
             db.executemany('INSERT INTO record_seen VALUES(?,?,?,?)', [(record, *seen) for record, seen in now.items() if not _under(record, failed)])
             db.executemany('INSERT OR IGNORE INTO record_seen VALUES(?,?,?,?)', kept_seen)
             refresh_exact_text(db)
-        return {'items': len(rows), 'problems': len(problems)}
+        return {'items': len(rows), 'problems': len(failed)}
 
     def refresh_record_item(self, vault_id, store, path):
         """One item's row of `record_items` and its exact words, from its record as it is now: after a person's
@@ -249,10 +249,9 @@ class VaultIndexes:
         again, whoever changed it and whatever stopped the index hearing of it then. Nothing is read when nothing
         differs. Many changes at once, or an index that has never been through this (no `record_seen` yet), are one
         whole rewrite; after it `record_seen` holds every record, so that happens once and not on every search. Writes
-        wait at most REFRESH_WAIT_MS for another writer. Never raises: if anything is left, the vault's next search
-        answers from what is there, marked stale, and the mismatch with the record files is still there to retry."""
+        wait at most REFRESH_WAIT_MS for another writer. False if anything was left: this search answers from what
+        is there, marked stale, and the mismatch with the record files is still there to retry."""
         import sqlite3
-        done = False
         try:
             now, unseen = store.record_stats()
             with self.using(vault_id), database() as db:
@@ -260,22 +259,13 @@ class VaultIndexes:
                 seen = {row[0]: tuple(row[1:]) for row in db.execute('SELECT record,size,mtime_ns,inode FROM record_seen')} if held else {}
             changed = sorted(record for record in now.keys() | seen.keys() if now.get(record) != seen.get(record) and not _under(record, unseen))
             if not changed and held:
-                done = True
-                return 0
+                return not unseen
             if not held or len(changed) > SYNC_LIMIT:
-                self.replace_record_items(vault_id, store, wait_ms=REFRESH_WAIT_MS)
-                done = True
-            else:
-                done = self.refresh_records(vault_id, store, changed)
-            return len(changed)
+                result = self.replace_record_items(vault_id, store, wait_ms=REFRESH_WAIT_MS)
+                return result['problems'] == 0
+            return self.refresh_records(vault_id, store, changed) and not unseen
         except (VaultNotOpen, OSError, RecordError, sqlite3.OperationalError):
-            return 0
-        finally:
-            with self._lock:
-                if done:
-                    self._stale.discard(vault_id)
-                else:
-                    self._stale.add(vault_id)
+            return False
 
     def record_items(self, vault_id):
         with self.using(vault_id), database() as db:
@@ -365,16 +355,26 @@ class VaultIndexes:
                 gone(vault_id)
         return self._page(guards, places.fuse(found, 'text' if picture is None else 'picture'), limit, vaults, gone, live)
 
-    def _page(self, guards, ranked, limit, vaults, gone, live):
+    def _page(self, guards, ranked, limit, vaults, gone, live, *, dedupe_transcripts=False):
         """The hits returned, walking down `ranked` until a page is reachable, then a last look at every vault."""
         by_vault = {guard.vault_id: guard for guard in guards}
-        kept = []
+        kept, timed = [], set()
         for hit in ranked:
             if len(kept) >= limit:
                 break
             try:
                 with self.using(hit['vault_id']):
                     if by_vault[hit['vault_id']].reachable(hit):
+                        if dedupe_transcripts:
+                            # A place can replace its record's transcript only once it passes reachability.
+                            source = hit['match']['source']
+                            key = (hit['vault_id'], hit['path'])
+                            if source == 'record:transcript' and key in timed:
+                                continue
+                            if source == 'place' and key not in timed:
+                                timed.add(key)
+                                kept = [row for row in kept if not (row['match']['source'] == 'record:transcript'
+                                        and (row['vault_id'], row['path']) == key)]
                         kept.append(hit)
                     else:
                         vaults[hit['vault_id']]['dropped'] = vaults[hit['vault_id']].get('dropped', 0) + 1
@@ -436,9 +436,8 @@ class VaultIndexes:
                         exact_text.refresh_exact_text(db, force=False)
                     except sqlite3.OperationalError:
                         line['stale'] = True
-                    with self._lock:
-                        if vault_id in self._stale:
-                            line['stale'] = True
+                    if not guard.records_current:
+                        line['stale'] = True
                     db.execute('PRAGMA busy_timeout=30000')
                     line['words'] = exact_text.coverage(db, kinds, folders)
                     if not terms:
@@ -448,12 +447,8 @@ class VaultIndexes:
             except VaultNotOpen:
                 gone(vault_id)
         found.sort(key=lambda pair: (-pair[1]['score'], pair[0], pair[1]['id']))
-        answer = self._page(guards, [hit for _, hit in found], limit, vaults, gone, live)
-        # A record's transcript is the same words as the item's passages: once a passage of it is returned, the one with
-        # a place in the item is shown. Only after reachability, so a place that no longer answers hides nothing.
-        timed = {(hit['vault_id'], hit['path']) for hit in answer['hits'] if hit['match']['source'] == 'place'}
-        hits = [hit for hit in answer['hits'] if not (hit['match']['source'] == 'record:transcript' and (hit['vault_id'], hit['path']) in timed)]
-        return answer | {'hits': hits, 'method': 'words', 'terms': terms}
+        answer = self._page(guards, [hit for _, hit in found], limit, vaults, gone, live, dedupe_transcripts=True)
+        return answer | {'method': 'words', 'terms': terms}
 
 indexes = VaultIndexes()
 

@@ -85,7 +85,7 @@ test('review decisions carry the shown revision and fail before engine access fo
   assert.equal(calls.length,1);
 });
 
-for (const verb of ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'receipt']) {
+for (const verb of ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'receipt', 'receipts', 'status']) {
   for (const during of ['reply', 'decode']) {
     test(`${verb} refuses revocation during ${during}`, async () => {
       const { createTaskAuthority } = await tasks();
@@ -101,7 +101,7 @@ for (const verb of ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecor
       } };
       const vaults = { workPlace: async () => ({ ...PLACE, epoch: 7 }), recordPlace: async () => ({ ...PLACE, epoch: 7, members: MEMBERS }), stillHeld: (id, epoch) => id === 'a' && epoch === 7 && held };
       const authority = createTaskAuthority({runtime, vaults});
-      const values = { reviewItems: ['task'], itemRecord: ['1'.repeat(32) + '/Canal-01.jpg'], recordStates: [['1'.repeat(32) + '/Canal-01.jpg']], runItems: ['run'], runSummary: ['run'], receipt: ['task'] }[verb] ?? [];
+      const values = { reviewItems: ['task'], itemRecord: ['1'.repeat(32) + '/Canal-01.jpg'], recordStates: [['1'.repeat(32) + '/Canal-01.jpg']], runItems: ['run'], runSummary: ['run'], receipt: ['task'], status: ['run'] }[verb] ?? [];
       const pending = authority[verb]('a', ...values);
       await new Promise(resolve => setImmediate(resolve));
       held = false; release();
@@ -109,6 +109,27 @@ for (const verb of ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecor
     });
   }
 }
+
+test('preload sends one batch receipt request through the main authority', async () => {
+  const { createTaskAuthority, installTaskIpc } = await tasks();
+  const { runtime, vaults } = fixture();
+  const requests = [];
+  const batch = { receipts: { a: { taskId: 'a' }, b: { taskId: 'b' } } };
+  runtime.browseControl = async (route, body) => { requests.push([route, body]); return Response.json(batch); };
+  const handlers = new Map();
+  installTaskIpc({ ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) },
+    validateMain: event => assert.equal(event, 'trusted'), authority: createTaskAuthority({ runtime, vaults }) });
+  const modules = require('node:fs').readFileSync(require.resolve('../archive-preload.cjs'), 'utf8');
+  let bridge;
+  require('node:vm').runInNewContext(modules, { process: { argv: [] }, require: name => {
+    assert.equal(name, 'electron');
+    return { contextBridge: { exposeInMainWorld: (key, value) => { if (key === 'archiveDesktop') bridge = value; } },
+      ipcRenderer: { invoke: (channel, ...args) => handlers.get(channel)('trusted', ...args) } };
+  } });
+  assert.deepEqual(await bridge.tasks.receipts('a'), batch);
+  assert.deepEqual(requests, [['task', { vaultId: 'a', verb: 'receipts', args: {}, ...PLACE }]]);
+  assert.throws(() => handlers.get('mediawell:task-receipts')('trusted', 'a', 'task'), /Invalid task request/);
+});
 
 test('record reads carry typed cursor and mutations keep their existing completion semantics', async () => {
   const { createTaskAuthority } = await tasks();
@@ -309,5 +330,5 @@ test('a task\'s receipt is a window verb that carries only the task, is fenced t
   assert.throws(() => handlers.get('mediawell:task-receipt')('trusted'), /Invalid task request/);
   assert.equal(calls.length, 1, 'a refused call reaches no engine');
   const preload = require('node:fs').readFileSync(require('node:path').join(__dirname, '../archive-preload.cjs'), 'utf8');
-  assert.match(preload, /'coverage', 'receipt', 'reask'/);
+  assert.match(preload, /'receipt'/);
 });

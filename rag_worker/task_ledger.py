@@ -273,33 +273,36 @@ _LATEST = """WITH attempts AS (
   SELECT path, kind, reason FROM attempts WHERE n=1 AND state='failed'"""
 
 
-def receipt_reads(task_id, label):
-    """What a task's receipt needs from the ledger, in one look that creates, migrates and writes nothing: the
+def receipt_reads(tasks):
+    """What the receipts for {task id: instruction label} need from one read-only ledger snapshot: the
     index is opened read only, and an index with no ledger yet (no file, or no task tables) reads as empty, so a
     vault where nothing ran keeps no trace of being asked. A ledger from before attempts were numbered has no
-    outstanding failures to read until a run opens it the usual way. Returns {latest: the latest full run with its
+    outstanding failures to read until a run opens it the usual way. Each task gets {latest: its latest run with its
     `counts` and `sent`, or None; sampled: whether a sample ran; outstanding: paths whose latest attempt at this
     instruction version failed}."""
-    empty = {'latest': None, 'sampled': False, 'outstanding': set()}
+    receipts = {task_id: {'latest': None, 'sampled': False, 'outstanding': set()} for task_id in tasks}
     path = index_root() / CATALOGUE
     if not path.is_file():
-        return empty
+        return receipts
     con = sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=30)
     con.row_factory = sqlite3.Row
     try:
+        con.execute('BEGIN')
         tables = {row['name'] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {'task_runs', 'task_run_items', 'task_send_items'} <= tables:
-            return empty
-        row = con.execute("SELECT * FROM task_runs WHERE task_id=? AND mode='run' ORDER BY rowid DESC LIMIT 1", (task_id,)).fetchone()
-        latest = None
-        if row is not None:
-            found = {item['state']: item['n'] for item in con.execute('SELECT state,count(*) n FROM task_run_items WHERE run_id=? GROUP BY state', (row['id'],))}
-            latest = _run(row) | {'counts': {state: found.get(state, 0) for state in ('pending', 'done', 'skipped', 'failed')},
-                                  'sent': con.execute('SELECT COUNT(*) AS n FROM task_send_items WHERE run_id=? AND sent=1', (row['id'],)).fetchone()['n']}
-        sampled = con.execute("SELECT 1 FROM task_runs WHERE task_id=? AND mode='sample' LIMIT 1", (task_id,)).fetchone() is not None
+            return receipts
         numbered = any(column['name'] == 'attempt' for column in con.execute('PRAGMA table_info(task_run_items)'))
-        outstanding = {item['path'] for item in con.execute(_LATEST, (task_id, label))} if numbered and latest else set()
-        return {'latest': latest, 'sampled': sampled, 'outstanding': outstanding}
+        for task_id, label in tasks.items():
+            receipt = receipts[task_id]
+            row = con.execute("SELECT * FROM task_runs WHERE task_id=? AND mode='run' ORDER BY rowid DESC LIMIT 1", (task_id,)).fetchone()
+            if row is not None:
+                found = {item['state']: item['n'] for item in con.execute('SELECT state,count(*) n FROM task_run_items WHERE run_id=? GROUP BY state', (row['id'],))}
+                receipt['latest'] = _run(row) | {'counts': {state: found.get(state, 0) for state in ('pending', 'done', 'skipped', 'failed')},
+                                                 'sent': con.execute('SELECT COUNT(*) AS n FROM task_send_items WHERE run_id=? AND sent=1', (row['id'],)).fetchone()['n']}
+                if numbered:
+                    receipt['outstanding'] = {item['path'] for item in con.execute(_LATEST, (task_id, label))}
+            receipt['sampled'] = con.execute("SELECT 1 FROM task_runs WHERE task_id=? AND mode='sample' LIMIT 1", (task_id,)).fetchone() is not None
+        return receipts
     finally:
         con.close()
 

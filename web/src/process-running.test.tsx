@@ -19,7 +19,7 @@ import { VaultStatus, type ProcessView } from './process-worklist';
 import type { VaultSession } from './vault-session';
 import { scopeEntries } from './files-scope-review';
 import type { ChangedFilesAsk } from './process-running';
-import type { Blocker, Coverage, EmbedCover, RunItem, RunSummary, SearchPlan, TaskRow } from './tasks-api';
+import type { Blocker, Coverage, EmbedCover, RunItem, RunSummary, RunView, SearchPlan, TaskRow } from './tasks-api';
 import './session-styles.css';
 import './archive-desktop.css';
 import './mediawell-views.css';
@@ -30,6 +30,7 @@ const hex = (n: number) => n.toString(16).padStart(32, '0');
 const calls: string[] = [];
 
 type World = { tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; items: RunItem[]; summary: RunSummary | null; away: boolean;
+  resumedRetry?: RunView;
   /** Review fixes: what the next summaries do after the first one (`hang`: never answer; `slow`: answer after 6 s). */
   later?: { summary?: RunSummary; run?: TaskRow['lastRun']; reply?: 'hang' | 'slow' } };
 const run = (state: string, done: number, remaining: number, over: Record<string, unknown> = {}) => ({ runId: 'run-pics', taskId: 'describe-pictures', mode: 'run' as const, state, reason: null, review: true,
@@ -75,6 +76,12 @@ function world(name: string): World {
     if (name === 'recovery-changed') { w.summary!.changedProposals = 2; w.summary!.changedPaths = [`${hex(10)}/Canal-01.jpg`, `${hex(10)}/Street-02.jpg`]; }
     if (name === 'recovery-changed-unnamed') { w.summary!.changedProposals = 2; w.summary!.changedPaths = null; }
     if (name === 'recovery-retry') { w.tasks[0].lastRun = run('paused', 0, 2, { runId: 'run-retry' }); w.summary = summary({ kept: 0, pending: 2, pausedBy: 'person' }); w.items = w.items.slice(2, 4).map(item => ({ ...item, state: 'pending' })); }
+    if (name === 'recovery-older-retry') {
+      w.tasks[0].lastRun = run('running', 12, 53, { runId: 'run-newer' });
+      w.tasks[0].pausedRetry = run('paused', 0, 2, { runId: 'run-retry' });
+      w.summary = summary({ kept: 0, pending: 2, pausedBy: 'person' });
+      w.items = w.items.slice(2, 4).map(item => ({ ...item, state: 'pending' }));
+    }
     if (name === 'recovery-unchecked') { w.summary!.changedProposals = null; w.summary!.changedPaths = null; }
     if (name === 'recovery-incompatible') w.summary!.compatible = false;
     if (name === 'recovery-summary-fails') w.summary = null;
@@ -107,12 +114,22 @@ window.archiveDesktop = {
       try { if (later?.reply === 'slow') await delay(6000); return answer; } finally { inFlight--; }
     },
     pause: async (_vault: string, id: string) => { calls.push(`pause:${id}`); W.tasks[0].lastRun = run('paused', 12, 53); W.summary = { ...W.summary!, pausedBy: 'person' }; return W.tasks[0].lastRun; },
-    run: async (_vault: string, id: string, runId?: string) => { calls.push(runId === undefined ? `run:${id}` : `run:${id}:${runId}`); W.tasks[0].lastRun = runId === 'run-retry' ? run('running', 0, 2, { runId }) : run('running', 12, 53); return W.tasks[0].lastRun; },
+    run: async (_vault: string, id: string, runId?: string) => {
+      calls.push(runId === undefined ? `run:${id}` : `run:${id}:${runId}`);
+      if (runId === W.tasks[0].pausedRetry?.runId && runId) {
+        W.tasks[0].pausedRetry = null;
+        W.summary = { ...W.summary!, pausedBy: null };
+        return W.resumedRetry = run('running', 0, 2, { runId });
+      }
+      W.tasks[0].lastRun = runId === 'run-retry' ? run('running', 0, 2, { runId }) : run('running', 12, 53);
+      return W.tasks[0].lastRun;
+    },
     stop: async (_vault: string, id: string) => { calls.push(`stop:${id}`); return run('stopped', 12, 53); },
     failures: async () => ({ failures: [] }), reviewItems: async () => ({ items: [], nextOffset: null, unreadable: 0 }), archiveItems: async () => ({ items: [], categories: [], nextOffset: null, unreadable: 0 }),
     // The worker is free after the pause, so the next read has no blocker.
     pauseBlocking: async () => { calls.push('pauseBlocking'); W.plan = { ...W.plan, blocker: null, blocked: null, queueable: false }; return { paused: true, vaultName: 'Research archive', state: 'paused' }; },
-    status: async () => run('running', 12, 53), makeSearchable: async () => ({ state: 'queued' }),
+    status: async (_vault: string, id: string) => { calls.push(`status:${id}`); return W.resumedRetry?.runId === id ? W.resumedRetry : run('running', 12, 53); },
+    makeSearchable: async () => ({ state: 'queued' }),
   },
 } as unknown as typeof window.archiveDesktop;
 window.fetch = (async (input: RequestInfo | URL) => {
@@ -136,6 +153,7 @@ const START: Record<string, ProcessView> = {
   'running-blocking': { at: 'running', taskId: 'describe-pictures', runId: 'run-pics' }, 'blocker-pause': { at: 'blocker' },
   'running-interrupt-later': { at: 'running', taskId: 'describe-pictures', runId: 'run-pics' },
   'recovery-retry': { at: 'recovery', taskId: 'describe-pictures', runId: 'run-retry' },
+  'recovery-older-retry': { at: 'worklist' },
   'recovery-blocking': { at: 'recovery', job: { name: 'Read scanned text', vaultName: 'Research archive', completed: 18, queued: 120, paused: true } },
 };
 function Harness({ start }: { start: ProcessView }) {
@@ -237,6 +255,20 @@ async function checks() {
   await scene('recovery-retry', () => recoveryState() === 'paused' && enabled('Resume unchanged work'), 'paused retry, resumable');
   await click('Resume unchanged work');
   check(calls.includes('run:describe-pictures:run-retry') && !calls.includes('run:describe-pictures') && await until(() => runningState() === 'active'), `retry: Resume names the retry run, not the task's whole scope (${calls.filter(c => c.startsWith('run:')).join(',')})`);
+  await scene('recovery-older-retry', () => status().includes('12 of 65 complete'), 'newer full run is going');
+  const olderRetry = 'Describe pictures · retry paused · 0 of 2 kept';
+  check(enabled(olderRetry), 'older retry: the work line still links to it while the newer run is going');
+  if (enabled(olderRetry)) {
+    await click(olderRetry);
+    check(await until(() => recoveryState() === 'paused') && calls.includes('runSummary:run-retry') && !calls.includes('runSummary:run-newer'),
+      'older retry: Recovery reads the retry and shows its remaining work');
+    W.tasks[0].lastRun = run('finished', 65, 0, { runId: 'run-newer' });
+    window.dispatchEvent(new Event('focus'));
+    await click('Resume unchanged work');
+    check(await until(() => runningState() === 'active' && calls.includes('runItems:run-retry:0')) &&
+      calls.includes('run:describe-pictures:run-retry') && calls.includes('status:run-retry') && text().includes('0 of 2 complete'),
+    'older retry: Resume and the running view follow the retry after it leaves pausedRetry');
+  }
   await scene('recovery-interrupted', () => recoveryState() === 'interrupted', 'interrupted state');
   check(text().includes('Work was interrupted') && text().includes('Resume checks the remaining 53 against their originals before reading them; the 12 kept are not redone.') && enabled('Resume unchanged work'), 'interrupted: explains and resumes only the remaining work');
   await scene('recovery-changed', () => recoveryState() === 'changed', 'changed state');

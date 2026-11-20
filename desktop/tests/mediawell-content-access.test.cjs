@@ -106,3 +106,22 @@ test('read-only import analysis uses the same typed content path', async () => {
     assert.deepEqual(calls,[{route:'/api/desktop/import/analyse',options:{method:'POST',body:{paths:[source]}}}]);
   } finally {await fs.rm(root,{recursive:true,force:true});}
 });
+
+test('HEIC and HEIF pass the native file selection and the typed import allowlist', async () => fixture(async dir => {
+  const { chooseImportSources, contentDispatch } = await import('../mediawell-content.mjs');
+  const files = [path.join(dir, 'phone.HEIC'), path.join(dir, 'second.heif')];
+  for (const file of files) await fs.writeFile(file, 'synthetic media selection');
+  const window = {};
+  const chosen = await chooseImportSources({ async showOpenDialog(parent, options) {
+    assert.equal(parent, window);
+    assert.deepEqual(options.properties, ['openFile', 'multiSelections']);
+    assert.ok(options.filters[0].extensions.includes('heic'));
+    assert.ok(options.filters[0].extensions.includes('heif'));
+    assert.ok(!options.filters[0].extensions.includes('zip'));
+    return { canceled: false, filePaths: files };
+  } }, window, 'files');
+  assert.deepEqual(chosen, files);
+  const { runtime, seen } = recorder();
+  await contentDispatch(runtime, dir, { action: 'import-analyse', input: { paths: chosen } });
+  assert.deepEqual(seen, [{ route: '/api/desktop/import/analyse', options: { method: 'POST', body: { paths: files } } }]);
+}));
