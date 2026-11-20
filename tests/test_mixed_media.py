@@ -120,6 +120,34 @@ class MixedMediaTests(unittest.TestCase):
         ''')
 
     @unittest.skipUnless(os.path.isfile('/usr/bin/sips'), 'macOS HEIC conversion unavailable')
+    def test_rotated_heic_uses_original_portrait_dimensions_in_the_catalogue(self):
+        self.run_engine('''
+            import io, subprocess
+            from PIL import Image
+            from fastapi.testclient import TestClient
+            from rag_worker.api import app
+            from rag_worker.desktop_import import import_sources
+
+            unencoded = DATA / 'landscape-with-rotation.jpg'
+            orientation = Image.Exif()
+            orientation[274] = 6
+            Image.new('RGB', (4200, 3000), 'red').save(unencoded, exif=orientation)
+            portrait = DATA / 'portrait.heic'
+            subprocess.run(['/usr/bin/sips', '-s', 'format', 'heic', str(unencoded), '--out', str(portrait)], check=True, capture_output=True)
+            original = portrait.read_bytes()
+            assert original[4:12] == b'ftypheic' and b'irot' in original
+            assert import_sources([str(portrait)])['imported'] == 1
+            with TestClient(app, base_url='http://127.0.0.1:19876', headers={'Authorization': 'Bearer synthetic-launch-token'}) as client:
+                row = client.get('/api/recordings').json()[0]
+                assert (row['width'], row['height']) == (3000, 4200), (row['width'], row['height'])
+                preview = client.get('/api/images/' + row['id'])
+                assert preview.status_code == 200, preview.status_code
+                with Image.open(io.BytesIO(preview.content)) as image:
+                    assert image.format == 'JPEG' and image.height == 2048 and image.width < image.height, image.size
+            assert portrait.read_bytes() == original
+        ''')
+
+    @unittest.skipUnless(os.path.isfile('/usr/bin/sips'), 'macOS HEIC conversion unavailable')
     def test_heic_import_confirmation_keeps_the_original_and_indexes_a_jpeg(self):
         self.run_engine('''
             import hashlib, io, subprocess, time

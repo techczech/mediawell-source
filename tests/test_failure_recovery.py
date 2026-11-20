@@ -274,6 +274,13 @@ class OutstandingTests(Failed, Base):
             with self.assertRaises(TaskError):
                 self.verb('outstandingFailures', taskId=task['id'], **bad)
 
+    def test_outstanding_failure_offset_is_bounded_before_querying_sqlite(self):
+        task, _ = self.failed_run()
+        last = (1 << 63) - 1
+        self.assertEqual(self.verb('outstandingFailures', taskId=task['id'], offset=last), {'failures': []})
+        with self.assertRaisesRegex(TaskError, 'Choose a page'):
+            self.verb('outstandingFailures', taskId=task['id'], offset=last + 1)
+
 
 class RunTheWholeScopeTests(Failed, Base):
     """Run is the task's whole scope; a retry resumes only from its own run (a recovery view's Resume)."""

@@ -6,7 +6,7 @@ from pathlib import Path
 import stat
 import warnings
 
-from PIL import Image, ImageOps
+from PIL import ExifTags, Image, ImageOps
 
 from .browse_content import heif_type
 from .task_models import CONVERTED_PICTURES, ItemFailed, converted_picture
@@ -85,6 +85,11 @@ def image_details(content, *, suffix=''):
             if image.format not in IMAGE_FORMATS or width * height > MAX_IMAGE_PIXELS:
                 raise ValueError('Unsupported or oversized raster image')
             mime = IMAGE_FORMATS[image.format]
+            if heif is not None:
+                # sips reports the stored dimensions and carries axis-swapping orientation into its JPEG.
+                orientation = image.getexif().get(ExifTags.Base.Orientation)
+                if orientation in (5, 6, 7, 8):
+                    original_size = original_size[::-1]
             # Use the renderer's orientation handling. Pillow already applies
             # TIFF orientation during loading; a manual EXIF swap applies it twice.
             with ImageOps.exif_transpose(image) as oriented:

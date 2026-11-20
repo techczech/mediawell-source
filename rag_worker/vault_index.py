@@ -192,7 +192,7 @@ class VaultIndexes:
             db.executemany('INSERT INTO record_seen VALUES(?,?,?,?)', [(record, *seen) for record, seen in now.items() if not _under(record, failed)])
             db.executemany('INSERT OR IGNORE INTO record_seen VALUES(?,?,?,?)', kept_seen)
             refresh_exact_text(db)
-        return {'items': len(rows), 'problems': len(failed | {problem.record for problem in problems})}
+        return {'items': len(rows), 'problems': len(failed)}
 
     def refresh_record_item(self, vault_id, store, path):
         """One item's row of `record_items` and its exact words, from its record as it is now: after a person's

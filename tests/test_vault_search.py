@@ -1226,6 +1226,27 @@ class ExactWordsTests(SearchBase):
         self.assertEqual({hit['path'] for hit in recovered['hits']}, {f'{ONE}/a.txt', f'{ONE}/b.txt'})
         self.assertFalse(recovered['vaults'][0].get('stale'))
 
+    def test_the_first_sync_is_current_when_the_locked_reread_succeeds(self):
+        from rag_worker import vault_record
+        write(self.one, 'a.txt', 'words')
+        self.say(f'{ONE}/a.txt', notes='a lantern in the hold')
+        real_read = vault_record._read_at
+        attempts = []
+
+        def read(fd, name):
+            if name == 'a.txt.md':
+                attempts.append(name)
+                if len(attempts) == 1:
+                    raise OSError(5, 'Transient input/output error')
+            return real_read(fd, name)
+
+        with mock.patch.object(vault_record, '_read_at', read):
+            found = self.words('lantern')
+        self.assertGreaterEqual(len(attempts), 2)
+        self.assertEqual([hit['path'] for hit in found['hits']], [f'{ONE}/a.txt'])
+        self.assertTrue(found['vaults'][0]['searched'])
+        self.assertFalse(found['vaults'][0].get('stale'))
+
     def test_the_first_search_rewrites_an_index_once_and_then_only_what_changed(self):
         write(self.one, 'a.txt', 'words')
         write(self.one, 'b.txt', 'words')

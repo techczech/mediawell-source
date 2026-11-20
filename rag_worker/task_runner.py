@@ -1100,7 +1100,7 @@ class TaskRuns:
         """A page of the task's outstanding failures: items whose latest attempt by this task, at its current
         instruction version, failed. A later run that did or skipped an item clears it. Read only."""
         task = self.tasks.get(taskId)
-        if type(offset) is not int or offset < 0:
+        if type(offset) is not int or not 0 <= offset <= MAX_OFFSET:
             raise TaskError('Choose a page of the list.')
         return {'failures': ledger.outstanding_failures(task['id'], task['label'], PAGE, offset, _reasons_of(reason))}
 
