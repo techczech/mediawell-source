@@ -21,9 +21,9 @@ async function waitFor(check, name = 'condition') {
 app.whenReady().then(async () => {
   app.dock?.hide();
   server = http.createServer(async (req, res) => {
-    if (/^\/api\/images\/(image|pending)$/.test(req.url)) {
-      res.setHeader('Content-Type', 'image/svg+xml');
-      res.end('<svg xmlns="http://www.w3.org/2000/svg" width="480" height="320"><rect width="480" height="320" fill="#eee6d4"/><circle cx="240" cy="160" r="110" fill="#286758"/><circle cx="240" cy="160" r="80" fill="#eee6d4"/><circle cx="240" cy="160" r="55" fill="#24456a"/><circle cx="240" cy="160" r="30" fill="#bc5739"/></svg>');
+    if (/^\/api\/images\/(image|pending)(?:\?vault=1{32})?$/.test(req.url)) {
+      res.setHeader('Content-Type', 'image/jpeg');
+      res.end(await fs.readFile(path.join(scratch, 'synthetic-image.jpg')));
       return;
     }
     const file = req.url.split('?')[0].slice(1) || 'index.html';
@@ -59,6 +59,8 @@ app.whenReady().then(async () => {
   await input('[aria-label="Search question"]', 'circles of colour');
   await click('.query-box button[type=submit]');
   await waitFor(() => js(`document.querySelectorAll('.mw-row-hits button').length===3`), 'mixed results');
+  const scopedPicture = '/api/images/image?vault=' + '1'.repeat(32);
+  await waitFor(() => js(`Array.from(document.querySelectorAll('.mw-row-hits img')).some(img => img.getAttribute('src') === ${JSON.stringify(scopedPicture)} && img.naturalWidth === 480)`), 'scoped HEIC library-match JPEG');
   await click('[aria-label="Select Synthetic artwork photograph for summary"]');
   await click('.recording-row[title="Synthetic radio discussion"]');
   await waitFor(() => js(`document.querySelector('.source-panel audio')?.readyState>=1`), 'real synthetic audio metadata');
@@ -76,6 +78,7 @@ app.whenReady().then(async () => {
   await waitFor(() => js(`document.querySelector('audio').currentTime===4`), 'audio interval seek');
   assert.equal(await js(`document.querySelector('.mw-transcript-side button:nth-child(2)').getAttribute('aria-pressed')`), 'true');
   passed.push('one library, question, scope, summary selection and source survive all three views; actual synthetic audio metadata, interval seek and aligned transcript work');
+  await waitFor(() => js(`Array.from(document.querySelectorAll('.mw-evidence-row img')).some(img => img.getAttribute('src') === ${JSON.stringify(scopedPicture)} && img.naturalWidth === 480)`), 'scoped HEIC evidence JPEG');
   await click('.mw-evidence-row:nth-child(2)');
   await waitFor(() => js(`document.querySelector('video')?.readyState>=1`), 'real synthetic video metadata');
   assert.equal(await js(`document.querySelector('video').videoWidth`), 480);
@@ -90,10 +93,11 @@ app.whenReady().then(async () => {
   assert((await js(`document.querySelector('.mw-contact-sheet img').getAttribute('src')`)).startsWith('/api/images/'));
   await click('.mw-contact-sheet button:first-child');
   await waitFor(() => js(`document.querySelector('.mw-media-stage .source-image')?.naturalWidth===480`), 'full image');
+  assert.equal(await js(`document.querySelector('.mw-media-stage .source-image').getAttribute('src')`), scopedPicture);
   assert.equal(await js(`!!document.querySelector('audio,video,.mw-timeline')`), false);
   assert((await text('.mw-media-stage')).includes('480 × 320'));
   await capture('image-inspection');
-  passed.push('video uses its real media element, sampled-frame interval navigation works, and still images show full inspection with dimensions and no player or artificial time');
+  passed.push('scoped HEIC match and evidence thumbnails, catalogue contact sheet and full inspection decode the JPEG preview with correct dimensions; video and sampled-frame seeking still work');
   await view('Library');
   assert.equal(await js(`document.querySelector('[aria-label="Select Synthetic artwork photograph for summary"]').checked`), true);
   await input('[aria-label="Media type"]', 'audio');
@@ -163,6 +167,7 @@ app.whenReady().then(async () => {
   await waitFor(() => js(`document.querySelector('.mw-evidence')?.textContent.includes('unavailable or changed')`));
   await click('.recording-row[title="Synthetic pending photograph"]');
   await waitFor(() => js(`document.querySelector('.mw-evidence .source-image')?.naturalWidth===480`));
+  assert.equal(await js(`document.querySelector('.mw-evidence .source-image').getAttribute('src')`), '/api/images/pending?vault=' + '1'.repeat(32));
   assert.equal(await js(`!!document.querySelector('.mw-evidence video,.mw-evidence audio')`), false);
   await js('window.mediaWellFixture.update({sourceFailure:true})');
   await click('.recording-row[title="Synthetic unsupported source"]');
@@ -179,9 +184,10 @@ app.whenReady().then(async () => {
   await input('[aria-label="Find a command"]', 'Refresh archive coverage');
   await click('.command-row button:first-child');
   await waitFor(() => js(`document.querySelector('.mw-primary [role=alert]')?.textContent.includes('library could not be loaded')`));
-  passed.push('pending still inspection, missing-original recovery, unsupported/source error, empty library and connection-error states remain truthful');
-  await click('.mw-title-actions button:first-child');
-  await waitFor(() => js(`!!document.querySelector('.mw-teaching')`));
+  passed.push('pending HEIF JPEG inspection, missing-original recovery, unsupported/source error, empty library and connection-error states remain truthful');
+  const teachingAction = label => js(`Array.from(document.querySelectorAll('.mw-title-actions button')).find(b => b.textContent === ${JSON.stringify(label)}).click()`);
+  await teachingAction('Get started');
+  await waitFor(() => js(`!!document.querySelector('.mw-teaching')`), 'Get started opens teaching');
   assert.equal(await js(`Array.from(document.querySelectorAll('.mw-example button')).find(b=>b.textContent==='Open example').disabled`), true);
   assert.equal(await js(`document.querySelectorAll('.mw-chapters section').length`), 6);
   assert((await text('#mw-how')).includes('How this app works'));
@@ -204,8 +210,8 @@ app.whenReady().then(async () => {
   await click('.mw-example button');
   await waitFor(() => js(`document.querySelector('.mw-titlebar')?.textContent.includes('Remove example')`));
   assert((await text('.mw-titlebar')).includes('Synthetic teaching example'));
-  await click('.mw-title-actions button:first-child');
-  await waitFor(() => js(`!document.querySelector('.mw-titlebar')?.textContent.includes('Remove example')`));
+  await teachingAction('Remove example');
+  await waitFor(() => js(`!document.querySelector('.mw-titlebar')?.textContent.includes('Remove example')`), 'Remove example closes the teaching example');
   assert.equal(await js(`Array.from(document.querySelectorAll('.mw-title-actions button')).some(b=>b.textContent==='Get started')`), false);
   passed.push('teaching is separate from work surfaces, includes six chapters and literal app explanation, disables absent native example operation, hides without opening, reopens through palette and exercises explicit open/remove lifecycle through the typed synthetic adapter');
   const getStarted = () => js(`Array.from(document.querySelectorAll('.mw-title-actions button')).some(b=>b.textContent==='Get started')`);

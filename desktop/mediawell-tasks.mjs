@@ -29,7 +29,7 @@ const VERBS = {
   archiveItems: ['offset', 'tag', 'kinds'],
   reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
   list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId', 'runId'], sample: ['taskId', 'candidates'],
-  status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset', 'reason'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], receipt: ['taskId'], reask: ['taskId', 'path'],
+  status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset', 'reason'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], receipt: ['taskId'], receipts: [], reask: ['taskId', 'path'],
   failureReasons: ['runId'], retryItems: ['taskId', 'runId', 'paths'], outstandingFailures: ['taskId', 'offset', 'reason'], outstandingReasons: ['taskId'],
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
   itemRecord: ['path'], recordStates: ['paths'],
@@ -39,9 +39,9 @@ const RECORD_READS = ['itemRecord', 'recordStates'];
 // Saved organisation lives in the record folder (rag_worker/organisation_store.py), so these go where a record read
 // goes: a gallery stays readable, and changeable, while one of the vault's folders is away.
 const RECORD_PLACE = [...RECORD_READS, 'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories'];
-// Record content read under the captured grant: checked again after the reply and its body are in.
+// Replies tied to the captured grant are checked again after decoding.
 export const STILL_HELD = ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations',
-  'failures', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt'];
+  'failures', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt', 'receipts', 'status'];
 const MAX_RETRY = 512;
 const MAX_PATH = 4096;
 
@@ -110,8 +110,7 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     before?.();
     const epoch = place.epoch;
     const result = await engineJson(await runtime.browseControl('task', { vaultId: id, verb, args, ...place }));
-    // Record content must still belong to this captured grant after reply AND body decoding.
-    // Mutations retain their existing committed-result semantics.
+    // Read results must still belong to this grant after the reply is decoded.
     if (STILL_HELD.includes(verb) && !vaults.stillHeld(id, epoch)) throw new BrowseRefused(AWAY);
     return { result, epoch };
   }

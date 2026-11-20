@@ -16,11 +16,46 @@ import './process-running.css';
 const PAGE = 200;
 const name = (path: string) => path.split('/').pop() || path;
 
-/** The run a view is about: the exact run when the task list still has it as the task's latest, else the task's latest. */
+/** Resolve an explicit run only by its ID, even when the task has since started another run. */
 export function lineOf(work: Pick<ModelWork, 'view'>, view: ProcessView): { line: TaskLine | null; run: RunView | null } {
-  const lines = work.view?.lines ?? [];
-  const line = lines.find(entry => !!view.runId && entry.task.lastRun?.runId === view.runId) ?? lines.find(entry => entry.task.id === view.taskId) ?? null;
-  return { line, run: line?.task.lastRun ?? null };
+  for (const line of work.view?.lines ?? []) {
+    const { task } = line;
+    if (view.taskId && view.taskId !== task.id) continue;
+    if (!view.runId) return view.taskId ? { line, run: task.lastRun } : { line: null, run: null };
+    const run = [task.lastRun, task.pausedRetry].find(run => run?.runId === view.runId);
+    if (run) return { line, run };
+  }
+  return { line: null, run: null };
+}
+
+/** A resumed older retry leaves the paused slot without becoming the latest run. Follow its exact ID in that case. */
+function useRunLine(vault: string, work: ModelWork, view: ProcessView) {
+  const listed = lineOf(work, view);
+  const runId = work.loaded && !view.job && !listed.run ? view.runId : undefined;
+  const key = runId ? `${vault}|${runId}|${view.taskId ?? ''}` : '';
+  const [held, setHeld] = useState<{ key: string; run: RunView | null } | null>(null);
+  useEffect(() => {
+    const bridge = taskBridge();
+    if (!runId || !bridge?.status) return;
+    let current = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const read = async () => {
+      const found = await bridge.status(vault, runId).catch(() => null);
+      if (!current) return;
+      const run = found?.runId === runId ? found : null;
+      setHeld({ key, run });
+      if (run && [...ACTIVE, 'queued', 'waiting'].includes(run.state)) timer = setTimeout(read, SUMMARY_EVERY_MS);
+    };
+    void read();
+    return () => { current = false; clearTimeout(timer); };
+  }, [vault, runId, key]);
+  if (!runId || !taskBridge()?.status) return { ...listed, loaded: work.loaded };
+  const lookup = held?.key === key ? held : null;
+  const run = lookup?.run ?? null;
+  const line = run && (!view.taskId || view.taskId === run.taskId)
+    ? work.view?.lines.find(entry => entry.task.id === run.taskId) ?? null
+    : null;
+  return { line, run: line ? run : null, loaded: !!lookup };
 }
 
 export type RunPhase = 'loading' | 'missing' | 'active' | 'interrupted' | 'queued' | 'paused' | 'waiting' | 'done';
@@ -146,10 +181,10 @@ const where = (line: TaskLine) => `${line.modelName} · ${line.leaves ?? 'this M
 type Props = { vault: string; vaultName: string; work: ModelWork; view: ProcessView; go: (view: ProcessView) => void; back: () => void; calls: ProcessCalls; onOpenVault?: (vaultId: string) => void };
 
 export function RunningView({ vault, vaultName, work, view, go, back, calls, onOpenVault }: Props) {
-  const { line, run } = lineOf(work, view);
-  const runId = run?.runId;   // asked only once the task list has the run, so each summary is of a known run
+  const { line, run, loaded } = useRunLine(vault, work, view);
+  const runId = run?.runId;
   const reads = useRunReads(vault, runId, `${run?.state}:${run?.done}:${run?.failed}:${run?.remaining}:${taskRevision(line)}`, true, !!run && ACTIVE.includes(run.state));
-  const phase = runPhase(run, reads.summary, work.loaded);
+  const phase = runPhase(run, reads.summary, loaded);
   const acting = !!work.busy;
   const blocker = work.planError ? null : work.plan?.blocker ?? null;
   const elsewhere = blocker && blocker.vaultId !== vault ? blocker : null;
@@ -237,11 +272,11 @@ export function RecoveryView({ vault, vaultName, work, view, go, back, calls, fo
   /** Choose files (ticket 04), over the originals that changed under this run's proposals. */
   onChooseFiles?: (ask: ChangedFilesAsk) => void;
 }) {
-  const { line, run } = lineOf(work, view);
+  const { line, run, loaded } = useRunLine(vault, work, view);
   const runId = view.job ? undefined : run?.runId;
   const reads = useRunReads(vault, runId, `${run?.state}:${run?.done}:${run?.remaining}:${taskRevision(line)}`, false, !!run && ACTIVE.includes(run.state));
   const away = folders.filter(folder => folder.state === 'away');
-  const state = recoveryState({ view, run, summary: reads.summary, summaryError: reads.summaryError, away: away.length, loaded: work.loaded });
+  const state = recoveryState({ view, run, summary: reads.summary, summaryError: reads.summaryError, away: away.length, loaded });
   const s = reads.summary;
   const kept = s?.kept ?? run?.done ?? 0, pending = s?.pending ?? run?.remaining ?? 0, failed = s?.failed ?? run?.failed ?? 0;
   const acting = !!work.busy;

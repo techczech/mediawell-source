@@ -60,9 +60,9 @@ window.archiveDesktop = {
     list: async () => structuredClone(W.tasks), coverage: async () => cover(),
     searchPlan: async () => structuredClone(plan), searchReadiness: async () => structuredClone(plan), searchCoverage: async () => structuredClone(emb),
     models: async () => ({ models: [], states: { lmstudio: 'not-running' } }),
-    receipt: async (_vault: string, id: string) => {
-      calls.push(`receipt:${id}`); inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
-      try { await delay(60); if (!W.receipts[id]) throw new Error('This task no longer exists.'); return structuredClone(W.receipts[id]); } finally { inFlight--; }
+    receipts: async (vault: string) => {
+      calls.push(`receipts:${vault}`); inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
+      try { await delay(60); return { receipts: structuredClone(W.receipts) }; } finally { inFlight--; }
     },
     organisations: async () => ({ entries: structuredClone(W.galleries), revision: 'r1' }), saveOrganisation: async () => { throw new Error('not in this fixture'); },
     run: async (_vault: string, id: string) => { calls.push(`run:${id}`); return run('running', 12, 53); },
@@ -134,10 +134,11 @@ async function checks() {
   const lastLine = () => (document.querySelector('[data-last-work]')?.textContent ?? '').replace(/\s+/g, ' ');
   // Reopened partial run: 12 complete = 3 accepted + 9 pending; 53 remain; no failures.
   // The first showing of Process in the session opens on the summary: a task that ran has work waiting and remaining.
-  await scene('complete-reopen', () => !!card('reopen'), 'the first showing lands on Return later');
+  await scene('complete-reopen', () => !!card('reopen') && !!card('saved'), 'one reply fills both cards and the first showing lands on Return later');
+  if (!card('reopen')) throw new Error('The receipt batch did not fill the summary.');
   check(calls.includes('view:complete') && text().includes('Return later — done and remaining') && enabled('Back to worklist') && !document.querySelector('.pt-work'), 'reopen: its own view, not a block above the worklist');
   const reopen = card('reopen')!;
-  check(await until(() => !!card('saved')) && maxInFlight === 1 && calls.filter(c => c.startsWith('receipt:')).length === 2, `reopen: receipts are asked one at a time (${maxInFlight} at once)`);
+  check(!!card('saved') && maxInFlight === 1 && calls.filter(c => c.startsWith('receipts:')).join() === `receipts:${hex(1)}`, 'reopen: both tasks use one request for this vault');
   check(text().includes('Last work on My pics') && (reopen.textContent ?? '').includes('Describe places and visible writing'), 'reopen: names the vault and the task');
   const n = addsUp('reopen', reopen);
   check(n.completed === 12 && n.scope === 65 && n.accepted === 3 && n.awaiting === 9 && n.remaining === 53 && n.failed === 0, `reopen: the synthetic counts (${JSON.stringify(n.rows)})`);
@@ -190,7 +191,7 @@ async function checks() {
   check(d.accepted === 65 && d.remaining === 0 && d.awaiting === 0, `done: all 65 accepted (${JSON.stringify(d.rows)})`);
   check((done.textContent ?? '').includes('65 descriptions accepted') && (done.textContent ?? '').includes('Search coverage is checked separately.'), 'done: description completion does not claim search coverage');
   check(!buttons('Resume remaining 0').length && !/Review \d+ proposal/.test(done.textContent ?? ''), 'done: nothing to review or resume');
-  check(!document.querySelector('[data-receipts] [data-task="make-searchable"]') && !calls.includes('receipt:make-searchable'), 'done: Make searchable has no receipt; it has its own check');
+  check(!document.querySelector('[data-receipts] [data-task="make-searchable"]'), 'done: Make searchable has no receipt; it has its own check');
   twoBars('done');
   await click('Check search coverage');
   check(calls.includes('view:searchable'), 'done: Check search coverage opens Make searchable');

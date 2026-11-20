@@ -308,18 +308,8 @@ async function launch() {
 async function chooseSources(kind, ...extra) {
   noArguments(extra);
   chooseKind(kind);
-  const properties = kind === 'folder' ? ['openDirectory'] : ['openFile', ...(kind === 'files' ? ['multiSelections'] : [])];
-  const filters = kind === 'folder' ? [] : kind === 'archive' ? [{ name: 'ZIP archive', extensions: ['zip'] }] : [{ name: 'Audio, video and images', extensions: ['mp4', 'mov', 'mkv', 'webm', 'm4v', 'avi', 'mp3', 'wav', 'm4a', 'flac', 'ogg', 'aac', 'jpg', 'jpeg', 'png', 'webp', 'gif', 'bmp', 'tif', 'tiff'] }];
-  const result = await dialog.showOpenDialog(window, { title: kind === 'folder' ? 'Choose media folder' : kind === 'archive' ? 'Choose media archive' : 'Choose media', properties, filters });
-  if (result.canceled) return [];
-  if (result.filePaths.length > 10_000) throw new Error('Choose fewer recordings at once.');
-  for (const filename of result.filePaths) {
-    if (!path.isAbsolute(filename) || filename.includes('\0')) throw new Error('The selected path is invalid.');
-    const stat = await fs.stat(filename);
-    if (kind === 'folder' ? !stat.isDirectory() : !stat.isFile()) throw new Error('Select a supported recording or folder.');
-    if (kind !== 'folder' && !filters[0].extensions.includes(path.extname(filename).slice(1).toLowerCase())) throw new Error('Select a supported video or ZIP archive.');
-  }
-  return result.filePaths;
+  const { chooseImportSources } = await import('./mediawell-content.mjs');
+  return chooseImportSources(dialog, window, kind);
 }
 
 async function saveExport() {

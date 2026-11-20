@@ -4,7 +4,7 @@ import { registry } from '../../shared/mediawell-shell.mjs';
 import { DesktopPanel } from './archive-desktop';
 import { CommandPanel } from './session-commands';
 import { ResearchPanel } from './mediawell-research';
-import { stamp,type Command,type MediaKind } from './session-types';
+import { framePreviewUrl,imagePreviewUrl,stamp,type Command,type MediaKind } from './session-types';
 import { useMediaWell,type MediaWellController } from './mediawell-controller';
 import { EvidenceList,MediaIcon,SourceInspection } from './mediawell-evidence';
 import { TeachingPage,useTeaching } from './mediawell-onboarding';
@@ -89,17 +89,20 @@ function LibraryTable({ app }: {
                 </span>
               </button>
               {hits.length>0&&<div className="mw-row-hits">
-                {hits.map(p => <button key={p.id} aria-pressed={p.id===app.selected?.id} onClick={() => app.choose(p)}>
-                  {p.frame_url&&<img src={p.frame_url} alt="" />}
-                  <span>
-                    <strong>
-                      {p.media_kind==='image'? 'Image match':`${stamp(p.start)}–${stamp(p.end)}`}
-                    </strong>
+                {hits.map(p => {
+                  const preview = framePreviewUrl(p);
+                  return <button key={p.id} aria-pressed={p.id===app.selected?.id} onClick={() => app.choose(p)}>
+                    {preview&&<img src={preview} alt="" />}
                     <span>
-                      {p.text||'Visual match'}
+                      <strong>
+                        {p.media_kind==='image'? 'Image match':`${stamp(p.start)}–${stamp(p.end)}`}
+                      </strong>
+                      <span>
+                        {p.text||'Visual match'}
+                      </span>
                     </span>
-                  </span>
-                </button>)}
+                  </button>;
+                })}
               </div>}
             </td>
             <td>
@@ -768,7 +771,7 @@ function EarlierPages({ app,teaching,bindings,overlays }: {
               </div>
               <section className="mw-contact-sheet" aria-label="Image contact sheet">
                 {app.recordings.filter(r => r.media_kind==='image'&&(!app.mediaKind||app.mediaKind==='image')).map(r => <button key={r.id} onClick={() => void app.selectSource(r.id)}>
-                  {r.source_available !== false ? <img src={r.image_url || `/api/images/${encodeURIComponent(r.id)}`} alt={r.title} loading="lazy" /> : <MediaIcon kind="image" />}
+                  {r.source_available !== false ? <img src={imagePreviewUrl(r, r.id)} alt={r.title} loading="lazy" /> : <MediaIcon kind="image" />}
                   <span>
                     {r.title}
                   </span>

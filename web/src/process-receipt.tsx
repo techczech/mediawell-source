@@ -1,5 +1,5 @@
 // Returning later (contract `complete`, states reopen, saved and done; ticket 17): the Process view "Return later —
-// done and remaining", a receipt for each task's latest work read from the engine's `receipt` (what is accepted,
+// done and remaining", a receipt for each task's latest work read from the engine's `receipts` (what is accepted,
 // awaiting review, failed and remaining, counted once per item so the numbers add up), beside the direct ways back
 // into the work: Review, Resume remaining, Reopen saved gallery and Browse originals. The worklist carries one line
 // that leads here. There is no "since last visit": it is always the latest work. The first time Process is shown for
@@ -20,7 +20,7 @@ const recorded = (tasks: TaskRow[]) => tasks.filter(task => task.output.kind !==
 const latestFirst = (tasks: TaskRow[]) => [...tasks].sort((a, b) => (b.lastRun?.createdAt ?? '').localeCompare(a.lastRun?.createdAt ?? ''));
 
 export type Receipts = { available: boolean; tasks: TaskRow[]; read: Record<string, Receipt | string>; settled: boolean };
-/** One receipt request in flight per vault: each walks the task's scope and reads its records, so they queue. */
+/** One batch in flight per vault, since it walks the vault and reads its records. */
 const lanes = new Map<string, Promise<unknown>>();
 function inTurn<T>(vault: string, ask: () => Promise<T>): Promise<T> {
   const mine = (lanes.get(vault) ?? Promise.resolve()).catch(() => undefined).then(ask);
@@ -31,25 +31,28 @@ function inTurn<T>(vault: string, ask: () => Promise<T>): Promise<T> {
 }
 /** Each recorded task's receipt, read only while `wanted` (the worklist or this view is showing), again when a run
  *  starts, changes state or ends, and on every full read of the vault's work (focus, a finished run). Not on every
- *  progress poll. One at a time, latest work first, each card filled as its answer comes; a newer read drops what an
- *  older one has not asked yet. `settled` once every task has an answer. */
+ *  progress poll. One response fills every card, and a superseded read drops its response. */
 export function useReceipts(vault: string, work: ModelWork, wanted: boolean): Receipts {
   const bridge = taskBridge();
   const tasks = useMemo(() => latestFirst(recorded(work.tasks)), [work.tasks]);
-  const [read, setRead] = useState<Record<string, Receipt | string>>({});
+  const [held, setHeld] = useState<{ vault: string; read: Receipts['read'] } | null>(null);
   const key = tasks.map(task => `${task.id}:${task.version}:${task.lastRun?.runId ?? ''}:${task.lastRun?.state ?? ''}`).join(',');
   const turn = useRef(0);
   useEffect(() => {
-    if (!bridge?.receipt || !work.loaded || !wanted) return;
+    if (!bridge?.receipts || !work.loaded || !wanted || !tasks.length) return;
     const mine = ++turn.current;
-    for (const task of tasks) void inTurn(vault, async () => {
+    void inTurn(vault, async () => {
       if (mine !== turn.current) return;
-      const found = await bridge.receipt!(vault, task.id).catch(failure => vaultRefusal(failure, 'MultiWell could not read what this task left.'));
-      if (mine === turn.current) setRead(held => ({ ...held, [task.id]: found }));
+      const unread = 'MultiWell could not read what this task left.';
+      const result = await bridge.receipts!(vault).then(answer => answer.receipts, failure => vaultRefusal(failure, unread));
+      if (mine !== turn.current) return;
+      const read = Object.fromEntries(tasks.map(task => [task.id, typeof result === 'string' ? result : result[task.id] ?? unread]));
+      setHeld({ vault, read });
     });
-    return () => { if (mine === turn.current) turn.current++; };   // hidden or replaced: reads not yet asked are dropped
+    return () => { if (mine === turn.current) turn.current++; };
   }, [vault, key, work.cover, work.loaded, wanted]); // eslint-disable-line react-hooks/exhaustive-deps
-  return { available: !!bridge?.receipt, tasks, read, settled: work.loaded && tasks.every(task => read[task.id] !== undefined) };
+  const read = held?.vault === vault ? held.read : {};
+  return { available: !!bridge?.receipts, tasks, read, settled: work.loaded && tasks.every(task => read[task.id] !== undefined) };
 }
 
 const receiptOf = (receipts: Receipts, task: TaskRow) => { const found = receipts.read[task.id]; return found && typeof found !== 'string' ? found : null; };
