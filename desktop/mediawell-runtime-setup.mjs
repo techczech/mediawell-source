@@ -293,7 +293,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     const [computer, disk, { root, snapshot }] = await Promise.all([computerOf(), destinationOf(retained), inventory()]);
     // Compose the requested packages with the groups already in use. A new
     // task can add a capability without taking the previous ones away.
-    const retainedGroups = current(active) ? active.groups : [];
+    const retainedGroups = local.length && current(active) ? active.groups : [];
     const plan = planMediaWellRuntime({ catalog, roles: local, destinations: Object.fromEntries(local.map(role => [role, { provider: 'local' }])), retainedGroups, inventory: snapshot, computer, disk });
     const settingsRevision = identity(Object.fromEntries(['inference_mode', ...ROLES.map(role => role + '_route')].map(key => [key, values?.[key] ?? null])));
     // What the person reviewed: every decision-relevant input, but not volatile readings.
