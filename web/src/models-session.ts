@@ -30,13 +30,13 @@ export function useModelWork(vaultId: string) {
   const currentVault = useRef(vaultId); currentVault.current = vaultId;
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
-  /** Full reads list the folders; polls read only task states and current admission gates. */
-  const load = useCallback(async (full = true) => {
+  /** Full reads list the folders; polls read task states, admission gates and active downloads. */
+  const load = useCallback(async (full = true, checkDownload = false) => {
     if (!bridge || !vaultId) return;
     const turn = ++loadId.current;
     if (full) fullLoads.current++;
     const [list, covered, state, offers, searchedNow, planned] = await Promise.allSettled([
-      bridge.list(vaultId), full ? bridge.coverage(vaultId) : Promise.resolve(null), full ? desktopApi.state() : Promise.resolve(null), full ? bridge.models(vaultId) : Promise.resolve(null),
+      bridge.list(vaultId), full ? bridge.coverage(vaultId) : Promise.resolve(null), full || checkDownload ? desktopApi.state() : Promise.resolve(null), full ? bridge.models(vaultId) : Promise.resolve(null),
       full ? bridge.searchCoverage(vaultId) : Promise.resolve(null), full ? bridge.searchPlan(vaultId) : bridge.searchReadiness(vaultId)]);
     if (full) fullLoads.current--;
     if (!alive.current || currentVault.current !== vaultId || turn !== loadId.current) return;
@@ -56,20 +56,24 @@ export function useModelWork(vaultId: string) {
 
   useEffect(() => { setCover(null); setTasks([]); setSearched(null); setPlan(null); setPlanError(''); setNote(''); setError(''); setReadError(''); setOffered([]); setBusy(null); actionLock.current=false; void load(true); }, [load]);
 
+  useEffect(() => window.archiveDesktop?.onModelsChanged?.(() => void load(true)), [load]);
+
   const view: WorkView | null = cover ? workView({ cover: cover ?? EMPTY, searched, tasks, models, offered, plan }) : null;
   const running = tasks.some(task => task.lastRun && [...ACTIVE, 'queued'].includes(task.lastRun.state));
   const wasRunning = useRef(false);
   useEffect(() => {const finished = wasRunning.current && !running;wasRunning.current=running;if(finished)void load(true);},[running,load]);
+  // Settings can close while a model is arriving. Keep reading that download until it settles.
+  const downloading = models.some(model => model.status === 'downloading');
   useEffect(() => {
-    if (!running && !plan?.blocked && !planError) return;
+    if (!running && !downloading && !plan?.blocked && !planError) return;
     let pending = false;
     const timer = setInterval(() => {
       if (pending || fullLoads.current) return;
       pending = true;
-      void load(!plan).finally(() => { pending = false; });
+      void load(!plan, downloading).finally(() => { pending = false; });
     }, POLL_MS);
     return () => clearInterval(timer);
-  }, [running, !!plan?.blocked, !!planError, load]);
+  }, [running, downloading, !!plan?.blocked, !!planError, load]);
 
   useEffect(() => {
     const focus = () => { if (!fullLoads.current) void load(!plan); };

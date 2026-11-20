@@ -10,6 +10,11 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
   frameCommand: id => ipcRenderer.invoke('mediawell:frame-command', id),
   commandContext: context => ipcRenderer.invoke('mediawell:command-context', context),
   onShellChanged: listener => { const receive = (_event, state) => listener(state); ipcRenderer.on('mediawell:shell-changed', receive); return () => ipcRenderer.removeListener('mediawell:shell-changed', receive); },
+  onModelsChanged: listener => {
+    const receive = () => listener();
+    ipcRenderer.on('mediawell:models-changed', receive);
+    return () => ipcRenderer.removeListener('mediawell:models-changed', receive);
+  },
   onCommand: listener => { const receive = (_event, id) => listener(id); ipcRenderer.on('mediawell:command', receive); return () => ipcRenderer.removeListener('mediawell:command', receive); },
   chooseSources: (kind) => ipcRenderer.invoke('archive:choose-sources', kind),
   saveResearch: id => ipcRenderer.invoke('mediawell:save-research', id),
