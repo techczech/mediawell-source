@@ -90,6 +90,32 @@ class RegistrationTests(unittest.TestCase):
         self.assertEqual(self.ops.outcome(review['operationId'])['state'], 'reviewed')
         self.assertEqual(self.count('recordings'), 0)
 
+    @unittest.skipUnless(os.path.isfile('/usr/bin/sips'), 'macOS HEIC conversion unavailable')
+    def test_heic_with_heif_extension_registers_under_its_checked_original_binding(self):
+        from test_task_runner import heic
+        source = self.root / 'phone.heif'
+        original = heic()
+        source.write_bytes(original)
+        granted = self.root.stat()
+        location = self.registry.grant(str(self.root), str(granted.st_dev), str(granted.st_ino))['locationId']
+        deadline = time.monotonic() + 5
+        while self.registry.state(location)['discovery'] != 'complete':
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(.01)
+        item = next(row for row in self.registry.page(location)['items'] if row['name'] == source.name)
+        ref = {key: item[key] for key in ('locationId', 'itemId', 'revision')}
+        with patch('rag_worker.storage.DATA', self.base):
+            reviewed = self.ops.review([ref])
+            self.assertEqual(reviewed['ready'], 1, reviewed['failures'])
+            added = self.ops.confirm(reviewed['operationId'], reviewed['confirmation'])
+        self.assertEqual(added['counts']['added'], 1)
+        with self.database() as db:
+            row = db.execute('SELECT mime_type,width,height,size_bytes FROM recordings').fetchone()
+            self.assertEqual(tuple(row), ('image/heic', 16, 12, len(original)))
+        self.assertEqual(self.count('canonical_source_bindings'), 1)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertFalse(list(self.base.glob('.convert-*')))
+
     def test_confirm_replay_restart_and_duplicate_identity(self):
         r=self.review()
         result=self.ops.confirm(r['operationId'],r['confirmation'])

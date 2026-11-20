@@ -430,7 +430,7 @@ def _checked_jpeg(target):
         return False
 
 
-def as_jpeg(source, target):
+def _convert_jpeg(source, target):
     """A JPEG copy of the picture at `source`, written to `target`, by macOS's `sips`. `source` is
     only read. The picture's size is read from its header first, and one too large for the Mac to
     decode safely is never converted; a larger side than CONVERTED_SIDE is brought down to it. The
@@ -452,11 +452,28 @@ def as_jpeg(source, target):
         made = False
     if not made:
         raise ItemFailed(CANNOT_CONVERT)
+    return width, height
+
+
+def as_jpeg(source, target):
+    """Create the bounded JPEG copy and return its path."""
+    _convert_jpeg(source, target)
     return target
 
 
 def picture_as_jpeg(data, suffix):
-    """`as_jpeg` for bytes: the converted JPEG's bytes, made in a private folder that is then removed."""
+    """The converted JPEG's bytes, made in a private folder that is then removed."""
+    return _picture_copy(data, suffix, as_jpeg)[0]
+
+
+def converted_picture(data, suffix):
+    """The bounded JPEG copy's bytes and the original dimensions reported by the converter."""
+    return _picture_copy(data, suffix, _convert_jpeg)
+
+
+def _picture_copy(data, suffix, convert):
+    if suffix not in CONVERTED_PICTURES:
+        raise ItemFailed(CANNOT_READ)
     if not converts_pictures():
         raise ItemFailed(CANNOT_READ)
     folder = _private_folder('convert')
@@ -464,11 +481,13 @@ def picture_as_jpeg(data, suffix):
         source = os.path.join(folder, f'picture{suffix}')
         with open(source, 'wb') as stream:
             stream.write(data)
-        with open(as_jpeg(source, os.path.join(folder, 'picture.jpg')), 'rb') as stream:
+        target = os.path.join(folder, 'picture.jpg')
+        result = convert(source, target)
+        with open(target, 'rb') as stream:
             made = stream.read(MAX_READ_BYTES + 1)
         if len(made) > MAX_READ_BYTES:
             raise ItemFailed(CANNOT_CONVERT)
-        return made
+        return made, result
     finally:
         shutil.rmtree(folder, ignore_errors=True)
 

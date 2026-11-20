@@ -33,7 +33,9 @@ from .source_handles import SourceRefused
 HEADER_BYTES = 4096
 PDF_HEADER_BYTES = 1024
 ID3_FOLLOW_BYTES = 16
-IMAGE_BRANDS = {b'heic', b'heix', b'hevc', b'hevx', b'heim', b'heis', b'mif1', b'msf1', b'avif', b'avis', b'jpgs'}
+HEIC_BRANDS = {b'heic', b'heix', b'hevc', b'hevx', b'heim', b'heis'}
+HEIF_BRANDS = {b'mif1', b'msf1'}
+IMAGE_BRANDS = HEIC_BRANDS | HEIF_BRANDS | {b'avif', b'avis', b'jpgs'}
 QUICKTIME_ATOMS = {b'moov', b'mdat', b'wide', b'free', b'skip', b'pnot'}
 BMP_HEADERS = {12, 16, 40, 52, 56, 64, 108, 124}
 # Mixed containers: the kinds a name may list them as, and the probe's format name for each.
@@ -123,6 +125,16 @@ def _iso(head, size):
         return head[8:12]
     if box in QUICKTIME_ATOMS and (length in (0, 1) or 8 <= length <= size):
         return b''
+    return None
+
+
+def heif_type(content):
+    """HEIC or HEIF identified by a bounded file-type box before invoking the converter."""
+    brand = _iso(content[:HEADER_BYTES], len(content))
+    if brand in HEIC_BRANDS:
+        return 'image/heic'
+    if brand in HEIF_BRANDS:
+        return 'image/heif'
     return None
 
 

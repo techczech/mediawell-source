@@ -8,7 +8,10 @@ import warnings
 
 from PIL import Image, ImageOps
 
-IMAGE_SUFFIXES = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff'}
+from .browse_content import heif_type
+from .task_models import CONVERTED_PICTURES, ItemFailed, converted_picture
+
+IMAGE_SUFFIXES = {'.jpg', '.jpeg', '.png', '.webp', '.gif', '.bmp', '.tif', '.tiff'} | CONVERTED_PICTURES
 IMAGE_FORMATS = {'JPEG': 'image/jpeg', 'PNG': 'image/png', 'WEBP': 'image/webp',
                  'GIF': 'image/gif', 'BMP': 'image/bmp', 'TIFF': 'image/tiff'}
 MAX_IMAGE_BYTES = 32 * 1024 * 1024
@@ -53,8 +56,28 @@ def read_image(path, expected_sha=None, *, recording_id=None):
     return content
 
 
-def image_info(path):
-    content = read_image(path)
+def _heif_copy(content, mime):
+    if len(content) > MAX_IMAGE_BYTES:
+        raise ValueError('Image exceeds inspection limits')
+    try:
+        return converted_picture(content, '.heic' if mime == 'image/heic' else '.heif')
+    except (OSError, ItemFailed) as error:
+        raise ValueError('This HEIC or HEIF picture could not be decoded') from error
+
+
+def image_info(path, *, expected_sha=None):
+    return image_details(read_image(path, expected_sha), suffix=Path(path).suffix.lower())
+
+
+def image_details(content, *, suffix=''):
+    """Catalogue metadata for already checked bytes, including the original size of HEIC/HEIF."""
+    size_bytes = len(content)
+    heif = None
+    if suffix in CONVERTED_PICTURES:
+        heif = heif_type(content)
+        if heif is None:
+            raise ValueError('This file is not a HEIC or HEIF picture')
+        content, original_size = _heif_copy(content, heif)
     with warnings.catch_warnings():
         warnings.simplefilter('error', Image.DecompressionBombWarning)
         with Image.open(io.BytesIO(content)) as image:
@@ -66,11 +89,17 @@ def image_info(path):
             # TIFF orientation during loading; a manual EXIF swap applies it twice.
             with ImageOps.exif_transpose(image) as oriented:
                 width, height = oriented.size
-        with Image.open(io.BytesIO(content)) as verified:
-            verified.verify()
+        try:
+            with Image.open(io.BytesIO(content)) as verified:
+                verified.verify()
+        except SyntaxError as error:
+            raise ValueError('Image decode verification failed') from error
+    if heif is not None:
+        width, height = original_size
+        mime = heif
     return {'duration': None, 'has_video': False, 'has_audio': False,
             'media_kind': 'image', 'width': width, 'height': height,
-            'mime_type': mime, 'size_bytes': len(content)}
+            'mime_type': mime, 'size_bytes': size_bytes}
 
 
 def image_jpeg(content, max_edge=2048):
@@ -78,6 +107,8 @@ def image_jpeg(content, max_edge=2048):
 
     Use the same background for inspection and indexing. Original bytes stay unchanged.
     """
+    if (mime := heif_type(content)) is not None:
+        content, _ = _heif_copy(content, mime)
     with Image.open(io.BytesIO(content)) as source:
         if source.width * source.height > MAX_IMAGE_PIXELS or source.format not in IMAGE_FORMATS:
             raise ValueError('Unsupported or oversized raster image')
