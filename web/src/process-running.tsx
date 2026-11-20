@@ -214,7 +214,7 @@ export function RunningView({ vault, vaultName, work, view, go, back, calls, onO
             <p>{blocker ? `Waits for ${jobName(blocker)}${elsewhere ? ` in ${elsewhere.vaultName ?? 'another vault'}` : ''}.` : 'Waits for the worker. It starts when the worker is free.'}</p>
             {blocker && <button type="button" className="vs-btn" disabled={!show} onClick={() => show?.()}>Show blocking job</button>}
           </> : <>
-            <p className="pt-big">{count(run.done)} of {count(run.total)} complete</p>
+            <p className="pt-big">{phase === 'active' && run.total === 0 ? 'Checking items…' : `${count(run.done)} of ${count(run.total)} complete`}</p>
             {run.total > 0 && <progress value={run.done} max={run.total} />}
             <p>{where(line)} · duration not measured{run.failed ? ` · ${noun(run.failed, 'item')} failed` : ''}</p>
             {phase === 'active' && run.done === 0 && <p>Checking supported content. No completion time is known.</p>}

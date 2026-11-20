@@ -540,7 +540,7 @@ async function checks() {
   check(await until(() => /Previous run of Describe pictures: 65 pictures failed, 0 results\. Cause not reported\./.test(text())), 'attention: the pane lists the failed run and says the cause was not reported');
   check(/Make searchable by meaning cannot start\. Another job is using the worker/.test(text()), 'attention: the pane lists the blocked search plan');
   check(text().includes('Describe what is in the pictures.') && buttons('Try a picture task').length === 1, 'attention: the next useful step is named');
-  check(status() === 'My pics · 0 of 70 searchable by meaning · Records: My pics record', `attention: bottom status reads vault, coverage and record (${status()})`);
+  check(status() === 'My pics · 0 of 70 searchable by meaning · Records: My pics record · Describe pictures · Another vault · 18 of 65 complete', `attention: bottom status reads vault, coverage, record and the confirmed blocking job (${status()})`);
   check(document.querySelectorAll('.aw-bar').length === 1 && document.querySelectorAll('.mx-fbar').length === 1 && !document.querySelector('.mx-ban,.mw-banner'), 'attention: two top bars, no banner');
   await act('starter:describe', 'See 65 failures');
   check(await until(() => text().includes('Failed items · Describe pictures') && document.querySelectorAll('.pt-failures li').length === 65), '"See 65 failures" switches to the list of failed items');

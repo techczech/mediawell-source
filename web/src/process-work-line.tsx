@@ -35,7 +35,7 @@ export function workEntries({ vaultId, work, onWork, onOpenVault }: { vaultId: s
   const blocker = work.planError ? null : work.plan?.blocker ?? null;
   const elsewhere = blocker && blocker.vaultId !== vaultId ? blocker : null;
   const running = work.view?.running;
-  if (running) entries.push({ id: `running:${running.run.runId}`, text: `${running.task.name} · ${count(running.run.done)} of ${count(running.of)} complete`,
+  if (running) entries.push({ id: `running:${running.run.runId}`, text: `${running.task.name} · ${running.of > 0 ? `${count(running.run.done)} of ${count(running.of)} complete` : 'checking items…'}`,
     open: () => onWork({ at: 'running', taskId: running.task.id, runId: running.run.runId }) });
   // Queued work waits behind the job holding the worker. Another vault's job follows as its own entry, so the line
   // says "behind" once, there, and stays short enough for Show job to fit.
