@@ -2,8 +2,8 @@
 // two outcome cards, By meaning and Exact words, each saying what it reads and how much of the vault it covers now,
 // beside the run review: scope, what is missing before search can find it, the model and where it runs, the time and
 // whether content leaves this Mac. A job holding the worker goes to the blocker view; a missing requirement goes to
-// the task view's needs. Every number is the engine's (`searchPlan`, `searchCoverage`, `coverage`); what it does not
-// count is said to be not counted. Exact words need no run: they read what records and transcripts hold now.
+// the model shelf or package preparation. Every number comes from `searchPlan`, `searchCoverage` or `coverage`.
+// Exact words need no run: they read what records and transcripts hold now.
 import { useState } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';

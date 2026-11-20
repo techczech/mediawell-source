@@ -104,7 +104,8 @@ function world(name: string): World {
     w.emb = mixed ? { kinds: { audio: embed(5), image: embed(1480), pdf: embed(2181), document: embed(795) }, total: embed(4461), removed: 0, compatible: true }
       : { kinds: { image: embed(65), document: embed(5) }, total: embed(70), removed: 0, compatible: true };
     w.plan = { ...w.plan, items: w.emb.total.items, coverage: w.emb, model: { ...w.plan.model, name: 'EmbeddingGemma 2' },
-      blocked: name === 'process-attention' || mixed ? 'Another job is using the worker. MultiWell will check again.' : null };
+      blocked: name === 'process-attention' || mixed ? 'Another job is using the worker. MultiWell will check again.' : null,
+      blocker: name === 'process-attention' || mixed ? { operation: 'task', vaultId: hex(4), vaultName: 'Another vault', taskName: 'Describe pictures', state: 'processing', phase: 'task', completed: 18, queued: 65 } : null };
     if (name === 'task-needs') w.models[2] = own('generation', 'Grounded answers', 3.1, 'absent');
     if (name === 'task-packages' || name.startsWith('task-prepare')) w.models[2] = own('generation', 'Grounded answers', 3.1, 'ready', { packages_ready: false, package_detail: 'local_generation (mlx_vlm, mlx)' });
     if (name === 'task-waiting') w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('waiting', 12, 53, { reason: 'Grounded answers could not run on this Mac yet.' }) })];
@@ -995,7 +996,7 @@ function searchWorld(w: World, name: string): World {
   }
   if (name === 'searchable-setup') {
     w.models[1] = own('embedding', 'EmbeddingGemma 2', 1.5, 'absent');
-    w.plan.model = { ...w.plan.model, status: 'absent' }; w.plan.blocked = 'Download EmbeddingGemma 2 first.';
+    w.plan.model = { ...w.plan.model, status: 'absent', downloadBytes: 1.5 * GB }; w.plan.blocked = 'Download EmbeddingGemma 2 first.';
     w.tasks = [task('Make searchable', ['image'], { source: 'multiwell', id: 'embedding' }, { id: 'make-searchable', scope: { type: 'vault' }, review: false, output: { kind: 'embedding', field: 'embedding' } })];
   }
   if (name === 'searchable-packages') {
@@ -1047,8 +1048,8 @@ async function searchChecks(scene: (name: string, ready: string) => Promise<void
   // Make searchable — by meaning (contract `searchable:meaning`).
   await scene('searchable-meaning', 'Run review');
   check(await until(() => text().includes('Current coverage: 0 of 70 items.')), 'searchable meaning: the meaning card says its coverage from the engine');
-  check(/Uses extracted documents, accepted picture descriptions and recording transcripts/.test(text()) && /Literal text inside readable records and transcripts/.test(text()), 'searchable: both cards say what they read');
-  check(review('scope') === 'My pics · 70 items to check; 65 pictures need usable descriptions', `searchable meaning: scope names the missing descriptions (${review('scope')})`);
+  check(/Uses extracted document text, pictures, sampled video frames and transcripts/.test(text()) && /Literal text inside readable records and transcripts/.test(text()), 'searchable: both cards say what they read');
+  check(review('scope') === 'My pics · 70 items to check', `searchable meaning: scope includes pictures without prior descriptions (${review('scope')})`);
   check(review('model') === 'EmbeddingGemma 2 · on this Mac' && /^Not measured on this Mac yet/.test(review('time')) && review('leaves') === 'No', 'searchable meaning: model on this Mac, time not promised, nothing leaves');
   check(await until(() => enabled('Run reviewed work')) && !buttons('Show which job').length && !buttons('Review requirement').length, 'searchable meaning: Run is offered and no gate shows');
   await click('Run reviewed work');
@@ -1069,10 +1070,10 @@ async function searchChecks(scene: (name: string, ready: string) => Promise<void
   check(calls.includes('view:blocker'), 'searchable blocked: Show which job opens the blocker view');
   // Setup: the search model is missing (contract `searchable:setup`).
   await scene('searchable-setup', 'Run review');
-  check(await until(() => buttons('Review requirement').length === 1) && /Required processing is unavailable\. Download EmbeddingGemma 2 first\./.test(text()), 'searchable setup: the requirement is named in the engine\'s words');
-  check(!buttons('Show which job').length && buttons('Run reviewed work').every(b => b.disabled) && review('model') === 'EmbeddingGemma 2 · not on this Mac yet', 'searchable setup: no job is claimed and nothing can run');
-  await click('Review requirement');
-  check(calls.includes('view:task') && await until(() => !!document.querySelector('[aria-label="Define the work"]')), 'searchable setup: Review requirement opens the task view of Make searchable');
+  check(await until(() => buttons('Get the search model in Settings…').length === 1) && /Required processing is unavailable\. Download EmbeddingGemma 2 first\./.test(text()), 'searchable setup: the requirement is named in the engine\'s words');
+  check(!buttons('Show which job').length && buttons('Run reviewed work').every(b => b.disabled) && review('model') === 'EmbeddingGemma 2 · not on this Mac yet · About 1.5 GB to download', 'searchable setup: no job is claimed and the weight download is shown');
+  await click('Get the search model in Settings…');
+  check(calls.includes('settings:models'), 'searchable setup: the missing model opens Settings Models');
   // searchable:setup with the search packages missing: prepared for this vault's own search task, from the gate.
   await scene('searchable-packages', 'Run review');
   check(await until(() => buttons('Review what this task needs').length === 1) && !!document.querySelector('[data-gate="setup"] .pt-prepare'), 'searchable packages: the setup gate offers to prepare the search task\'s packages');
