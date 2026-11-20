@@ -939,7 +939,7 @@ class EngineRouteTests(unittest.TestCase):
         env = {key: value for key, value in os.environ.items() if not key.startswith('SESSION_SEARCH_')}
         env.update(SESSION_SEARCH_DESKTOP='1', SESSION_SEARCH_DATA=str(data or base / 'data'), SESSION_SEARCH_PORT='19876',
                    SESSION_SEARCH_TOKEN='synthetic-launch-token', SESSION_SEARCH_VERSION='test-version',
-                   HF_HOME=str(base / 'models'), PYTHONPATH=os.pathsep.join(filter(None, [str(ROOT), os.environ.get('PYTHONPATH', '')])), PYTHONDONTWRITEBYTECODE='1',
+                   HF_HOME=str(base / 'models'), PYTHONPATH=os.pathsep.join(filter(None, [str(ROOT), str(ROOT / 'tests'), os.environ.get('PYTHONPATH', '')])), PYTHONDONTWRITEBYTECODE='1',
                    TEST_BASE=str(base), TEST_CONTROL=control if control is not None else '')
         if control is not None:
             env['SESSION_SEARCH_BROWSE_CONTROL'] = control
