@@ -15,8 +15,9 @@ from rag_worker.browse_locations import LocationRegistry, BrowseError
 class RegistrationTests(unittest.TestCase):
     def setUp(self):
         from rag_worker.browse_registration import RegistrationOperations
-        root = Path(__file__).resolve().parents[1] / '.build/ticket05/engine'
-        self.base = Path(tempfile.mkdtemp(dir=root)).resolve()
+        root = Path(__file__).resolve().parents[1] / '.build'
+        root.mkdir(exist_ok=True)
+        self.base = Path(tempfile.mkdtemp(prefix='registration-', dir=root))
         self.addCleanup(shutil.rmtree, self.base)
         self.root = self.base / 'sources'
         self.root.mkdir()
