@@ -300,6 +300,26 @@ class RunTheWholeScopeTests(Failed, Base):
         with self.assertRaisesRegex(TaskError, 'cannot be resumed'):
             self.verb('run', taskId=task['id'], runId=run_id)
 
+    def test_recovery_can_find_the_paused_retry_after_a_new_full_run(self):
+        task, _, retry = self.paused_retry()
+        self.model.fail = {b'b.txt'}
+        full = self.verb('run', taskId=task['id'])['runId']
+        current = self.verb('list')[0]
+        self.assertEqual(current['lastRun']['runId'], full)
+        self.assertEqual(current.get('pausedRetry', {}).get('runId'), retry)
+        self.work(full)
+
+        row = self.verb('list')[0]
+        self.assertEqual(row['lastRun']['runId'], full)
+        recovered = row['pausedRetry']['runId']
+        self.assertEqual(recovered, retry)
+        self.assertEqual(self.verb('runSummary', runId=recovered)['pausedBy'], 'person')
+        self.model.fail = set()
+        self.assertEqual(self.verb('run', taskId=task['id'], runId=recovered)['runId'], retry)
+        finished = self.work(recovered)
+        self.assertEqual((finished['total'], finished['done']), (1, 1))
+        self.assertIsNone(self.verb('list')[0]['pausedRetry'])
+
     def test_resume_refuses_a_run_that_is_not_this_tasks(self):
         task, run_id, retry = self.paused_retry()
         other = self.verb('create', spec=spec(name='Other'))

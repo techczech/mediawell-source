@@ -948,11 +948,22 @@ class TaskRuns:
 
     # -- verbs
     def list(self):
-        latest = {}
+        latest, paused_retries = {}, {}
         for run in ledger.runs(mode='run'):
-            latest[run['task_id']] = run
-        return [task | {'lastRun': self._view(latest[task['id']]) if task['id'] in latest else None,
-                        'outstandingFailed': sum(row['count'] for row in ledger.outstanding_reasons(task['id'], task['label']))} for task in self.tasks.list()]
+            task_id = run['task_id']
+            latest[task_id] = run
+            # A newer full run can become lastRun while this retry still awaits its own Resume.
+            if run['state'] == 'paused' and is_retry(run) and run['plan'].get('vault_id') == self.place.vault_id:
+                paused_retries[task_id] = run
+        tasks = []
+        for task in self.tasks.list():
+            task_id = task['id']
+            last, retry = latest.get(task_id), paused_retries.get(task_id)
+            last_view = self._view(last) if last is not None else None
+            retry_view = last_view if retry is last else self._view(retry) if retry is not None else None
+            tasks.append(task | {'lastRun': last_view, 'pausedRetry': retry_view,
+                                 'outstandingFailed': sum(row['count'] for row in ledger.outstanding_reasons(task_id, task['label']))})
+        return tasks
 
     def get(self, taskId):
         return self.tasks.get(taskId)
