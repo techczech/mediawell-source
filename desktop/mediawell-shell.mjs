@@ -144,7 +144,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     const state = await engineJson(await runtime.request(action === 'list' ? '/api/desktop/state' : `/api/desktop/models/${action}`, action === 'list' ? {} : { method: 'POST', body: { id } }));
     // The Settings window and the vault renderer have separate model state. Tell the vault
     // when availability changes, without broadcasting every progress tick.
-    const availability = JSON.stringify(state.models.map(model => [model.id, model.status, model.packages_ready]));
+    const availability = JSON.stringify((state.models ?? []).map(model => [model.id, model.status, model.packages_ready]));
     if (availability !== lastModelAvailability && !mainWindow.isDestroyed()) {
       lastModelAvailability = availability;
       mainWindow.webContents.send('mediawell:models-changed');

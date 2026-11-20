@@ -21,7 +21,7 @@ const tools = { python: path.join(bundled, 'python/bin/python3'), uv: path.join(
 const computer = async () => ({ os: 'darwin', architecture: 'arm64', osVersion: '26.5', pythonAbi: 'cp312', backends: ['cpu', 'mlx'], memoryBytes: 17179869184, memoryPressure: 'normal', libraryAvailable: true });
 const models = { embedding: { repo: 'fixture/embedding', revision: 'a'.repeat(40), licence: 'CC0-1.0', files: ['model.safetensors'] } };
 
-async function harness(t, { refuse = () => false, engineState = () => ({ job: { state: 'idle' }, models: [] }), settings = { inference_mode: 'local' }, vaultTasks = null } = {}) {
+async function harness(t, { refuse = () => false, engineState = () => ({ job: { state: 'idle' }, models: [] }), settings = { inference_mode: 'local' }, vaultTasks = null, includeGeneration = false } = {}) {
   const dir = await scratch(t, 'rs-');
   const resources = path.join(dir, 'resources'), support = path.join(dir, 'support');
   // Runtime records are written by the bundled interpreter: the repository's, linked.
@@ -36,8 +36,10 @@ async function harness(t, { refuse = () => false, engineState = () => ({ job: { 
   const wheels = path.join(dir, 'wheels');
   const base = await buildWheel(wheels, { name: 'mw-fixture-base', module: 'mw_fixture_base' });
   const search = await buildWheel(wheels, { name: 'mw-fixture-search', module: 'mw_fixture_search' });
-  const manifest = manifestOf({ base: [base], local_search: [search] });
-  await writeCatalogue(resources, manifest, models);
+  const generation = includeGeneration ? await buildWheel(wheels, { name: 'mw-fixture-generation', module: 'mw_fixture_generation' }) : null;
+  const manifest = manifestOf({ base: [base], local_search: [search], ...(generation ? { local_generation: [generation] } : {}) });
+  const catalogueModels = generation ? { ...models, generation: { repo: 'fixture/generation', revision: 'b'.repeat(40), files: ['model.safetensors'] } } : models;
+  await writeCatalogue(resources, manifest, catalogueModels);
   // The bundled basic engine: a synthetic folder with a real manifest.
   const { pythonIdentity } = require('../mediawell-runtime-environments.cjs');
   const python = await pythonIdentity(resources);
@@ -66,10 +68,10 @@ async function harness(t, { refuse = () => false, engineState = () => ({ job: { 
   await runtime.initialise();
   await runtime.start();
   const values = { ...settings };
-  const transport = transportOf([base, search]);
+  const transport = transportOf(generation ? [base, search, generation] : [base, search]);
   const { createRuntimeSetup } = await import('../mediawell-runtime-setup.mjs');
-  const setup = await createRuntimeSetup({ runtime, support, resources, settings: () => values, catalogue: { manifest, models }, transport, measure: { computer },
-    preparation: { ...tools, groupImports: { base: ['mw_fixture_base'], local_search: ['mw_fixture_search'] } }, ...(vaultTasks ? { vaultTasks } : {}) });
+  const setup = await createRuntimeSetup({ runtime, support, resources, settings: () => values, catalogue: { manifest, models: catalogueModels }, transport, measure: { computer },
+    preparation: { ...tools, groupImports: { base: ['mw_fixture_base'], local_search: ['mw_fixture_search'], local_generation: ['mw_fixture_generation'] } }, ...(vaultTasks ? { vaultTasks } : {}) });
   t.after(() => setup.close());
   const call = request => setup.dispatch(request);
   const settle = async job => {
@@ -80,8 +82,8 @@ async function harness(t, { refuse = () => false, engineState = () => ({ job: { 
     }
     throw new Error('preparation did not settle');
   };
-  const prepared = async () => {
-    const plan = await call({ operation: 'inspect', roles: ['embedding'] });
+  const prepared = async (roles = ['embedding']) => {
+    const plan = await call({ operation: 'inspect', roles });
     const progress = await call({ operation: 'begin', plan: plan.plan, review: plan.review, acknowledge: plan.acknowledge });
     assert.equal((await settle(progress.job)).state, 'verified');
     return { plan, job: progress.job };
@@ -144,6 +146,30 @@ test('a prepared environment activates at an idle boundary; the previous one is 
   const again = await h.call({ operation: 'inspect', roles: ['embedding'] });
   assert.equal(again.alreadyActive, true);
   assert.equal(again.packages.reusedBytes, h.base.download_bytes + h.search.download_bytes, 'verified owned wheels are planned as reuse');
+});
+
+test('preparing a new capability keeps active groups and an older stage cannot drop them', async t => {
+  const h = await harness(t, { includeGeneration: true });
+  const older = await h.prepared(['generation']);
+  assert.deepEqual(older.plan.groups, ['base', 'local_generation']);
+  const search = await h.prepared();
+  assert.equal((await h.call({ operation: 'activate', job: search.job })).outcome, 'activated');
+
+  const before = await h.environments.readRecord();
+  const engineCount = h.engines().length;
+  await assert.rejects(h.call({ operation: 'activate', job: older.job }), { code: 'requirementsChanged' });
+  assert.deepEqual(await h.environments.readRecord(), before, 'the activation record is untouched');
+  assert.equal(h.engines().length, engineCount, 'no engine was replaced');
+  assert.equal(h.runtime.environmentState().environment, search.job);
+
+  const plan = await h.call({ operation: 'inspect', roles: ['generation'] });
+  assert.deepEqual(plan.groups, ['base', 'local_generation', 'local_search']);
+  assert.deepEqual(Object.keys(plan.roles), ['generation']);
+  assert.ok(plan.packages.components.some(component => component.name === h.search.name && component.reused), 'the installed search wheel is kept as verified reuse');
+  const combined = await h.call({ operation: 'begin', plan: plan.plan, review: plan.review, acknowledge: plan.acknowledge });
+  assert.equal((await h.settle(combined.job)).state, 'verified');
+  assert.equal((await h.call({ operation: 'activate', job: combined.job })).outcome, 'activated');
+  assert.deepEqual(h.runtime.environmentState().groups, plan.groups);
 });
 
 test('a vault task prepares its own packages: the record keeps the task, a new version stops activation, cancel keeps downloads', async t => {
