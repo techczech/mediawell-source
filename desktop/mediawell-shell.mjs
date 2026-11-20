@@ -137,10 +137,19 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   handles.push(...installVaultIpc({ ipcMain, validateMain, authority: vaults }));
   handles.push(...installTaskIpc({ ipcMain, validateMain, authority: tasks }));
   const validateModels = event => { if (!host.isSettingsWindowSender(event)) validateMain(event); };
+  let lastModelAvailability;
   handle('mediawell:settings-models', event => { if (!host.isSettingsWindowSender(event)) throw new Error('Open Models in Settings.'); }, async (action, id, ...args) => {
     noArgs(args);
     if (!['list', 'download', 'cancel', 'remove'].includes(action) || action !== 'list' && !['transcription', 'embedding', 'generation'].includes(id) || action === 'list' && id !== undefined) throw new TypeError('Invalid model action.');
-    return engineJson(await runtime.request(action === 'list' ? '/api/desktop/state' : `/api/desktop/models/${action}`, action === 'list' ? {} : { method: 'POST', body: { id } }));
+    const state = await engineJson(await runtime.request(action === 'list' ? '/api/desktop/state' : `/api/desktop/models/${action}`, action === 'list' ? {} : { method: 'POST', body: { id } }));
+    // The Settings window and the vault renderer have separate model state. Tell the vault
+    // when availability changes, without broadcasting every progress tick.
+    const availability = JSON.stringify((state.models ?? []).map(model => [model.id, model.status, model.packages_ready]));
+    if (availability !== lastModelAvailability && !mainWindow.isDestroyed()) {
+      lastModelAvailability = availability;
+      mainWindow.webContents.send('mediawell:models-changed');
+    }
+    return state;
   });
   handles.push(...installModelIpc({ ipcMain, validateMain: validateModels, keys: modelKeys, shelf: async () => ({ services: await modelKeys.list(), ...await engineJson(await runtime.browseControl('model-offers', {})) }) }));
   handle('mediawell:save-research', validateMain, (id, ...args) => {

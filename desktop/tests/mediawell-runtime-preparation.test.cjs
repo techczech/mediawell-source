@@ -85,6 +85,51 @@ test('a wrong hash, a short, a long or a mislabelled download never reaches the 
   }
 });
 
+test('a cut HTTPS wheel is resumed only with the exact range and verified against its pinned hash', async t => {
+  for (const [name, status, wrongRange, wrongHash, state, code] of [
+    ['valid 206', 206, false, false, 'verified', null],
+    ['wrong Content-Range', 206, true, false, 'interrupted', 'download-failed'],
+    ['200 to a Range request', 200, false, false, 'interrupted', 'download-failed'],
+    ['wrong final hash', 206, false, true, 'failed', 'artifact-mismatch'],
+  ]) await t.test(name, async t => {
+    const s = await setup(t, { transport: () => httpsTransport });
+    const base = await fs.readFile(s.base.file), search = await fs.readFile(s.search.file);
+    const offset = Math.floor(search.length / 2), last = search.length - 1;
+    const requests = [];
+    const tail = Buffer.from(search.subarray(offset));
+    if (wrongHash) tail[0] ^= 1;
+    t.mock.method(globalThis, 'fetch', async (url, { headers }) => {
+      requests.push([url.href, headers.Range ?? null]);
+      if (url.href === s.base.source) return new Response(base);
+      if (headers.Range) return new Response(tail, { status, headers: {
+        'Content-Range': `bytes ${wrongRange ? offset - 1 : offset}-${last}/${search.length}`,
+      } });
+      let sent = false;
+      return new Response(new ReadableStream({
+        pull(controller) {
+          if (sent) controller.error(new Error('fixture connection cut'));
+          else { sent = true; controller.enqueue(search.subarray(0, offset)); }
+        },
+      }, { highWaterMark: 0 }), { headers: { 'Content-Length': String(search.length) } });
+    });
+
+    const stage = await s.create();
+    const result = await s.preparation.run(stage.id);
+    assert.deepEqual(requests, [[s.base.source, null], [s.search.source, null], [s.search.source, `bytes=${offset}-${last}`]]);
+    assert.equal(result.state, state);
+    assert.equal(result.code ?? null, code);
+    const folder = s.preparation.folder(stage.id);
+    if (state === 'verified') {
+      assert.deepEqual(await fs.readFile(path.join(folder, 'wheels', s.search.filename)), search);
+      assert.equal((await s.environments.staged(stage.id, { full: true })).problem, null);
+    } else {
+      assert.match(result.reason, wrongHash ? /pinned hash/ : /could not resume/);
+      assert.deepEqual(await fs.readdir(path.join(folder, 'wheels')), [s.base.filename]);
+      await assert.rejects(fs.access(path.join(folder, 'environment.json')));
+    }
+  });
+});
+
 test('resume after an interrupted download reuses only re-verified wheels', async t => {
   let fail = true;
   const s = await setup(t, { transport: all => transportOf(all, { mutate: { [all[1].source]: data => fail ? { length: null, body: [data.subarray(0, 5)] } : { length: data.length, body: [data] } } }) });

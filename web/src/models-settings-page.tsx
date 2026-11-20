@@ -25,7 +25,7 @@ export function modelLines(models:DesktopModelRow[], offered:OfferedModel[]): Mo
     const usable = row.status==='ready' && row.packages_ready!==false;
     const says = usable ? 'Available on this Mac'
       : row.status==='ready' ? `Model files are on this Mac; the processing packages that run it are not ready${row.package_detail ? `: ${row.package_detail}` : ''}`
-      : row.status==='downloading' ? `Downloading: ${gigabytes(row.downloaded_bytes??0)} of ${gigabytes(row.size_bytes)}`
+      : row.status==='downloading' ? `Downloading · ${gigabytes(row.downloaded_bytes??0)} transferred so far`
       : row.status==='error' ? 'Download failed. Check the network and free space, then try again.'
       : 'Not on this Mac yet';
     return {key:`multiwell:${row.id}`, purpose:OWN_PURPOSE[row.id] ?? 'pictures', name, usable, says, own:row};
@@ -50,7 +50,14 @@ export function ModelsSettingsPage() {
     {lmOff&&<p className="mw-model-note" role="status">LM Studio not running: built-in models remain available.</p>}
     {PURPOSES.map(purpose=>{const rows=lines.filter(line=>line.purpose===purpose.id).sort((a,b)=>Number(b.usable)-Number(a.usable));
       return rows.length>0&&<section className="mw-model-purpose" key={purpose.id} data-purpose={purpose.id}><h3>{purpose.title}</h3><p>{purpose.says}</p>
-        {rows.map(line=><article className="mw-model-setting" key={line.key} data-usable={line.usable}><div><b>{line.name}</b><small>{line.offer ? 'LM Studio · ' : 'MultiWell · '}{line.says}</small></div>{line.own&&ownAction(line.own)}</article>)}
+        {rows.map(line=><article className="mw-model-setting" key={line.key} data-usable={line.usable}>
+          <div>
+            <b>{line.name}</b>
+            <small>{line.offer ? 'LM Studio · ' : 'MultiWell · '}{line.says}</small>
+            {line.own?.licence && <small>Licence {line.own.licence}.{['absent','error'].includes(line.own.status) && ' Choosing Get accepts this licence.'}</small>}
+          </div>
+          {line.own && ownAction(line.own)}
+        </article>)}
       </section>;})}
     <h3>External services</h3><p>Local only is on by default for each vault. Adding a key does not authorise sending items; each external run asks separately.</p>{shelf?.services.map(service=><article className="mw-model-setting" key={service.id}><b>{service.company}</b><span>{service.key?'Key saved in macOS Keychain':'No key saved'}</span>{service.key?<button disabled={busy} onClick={()=>void act(async()=>{const answer=await shelfBridge()!.removeKey(service.id);if(!answer.ok)throw Error(answer.error??'Key could not be removed.');})}>Remove key</button>:<button disabled={busy} onClick={()=>setAdding(service)}>Add key…</button>}</article>)}
     {adding&&<KeyDialog service={adding} onClose={()=>setAdding(null)} onSaved={()=>{setAdding(null);void act(load);}}/>}

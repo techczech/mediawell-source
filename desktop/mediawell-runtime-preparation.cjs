@@ -127,13 +127,39 @@ async function freeBytes(folder) {
 
 // Production download: the artifact's own HTTPS URL on an allowlisted host, no redirects,
 // no credentials. Returns an async iterable of chunks plus the declared length.
-async function httpsTransport(url, { signal, allowedHosts = ALLOWED_HOSTS }) {
+async function httpsTransport(url, { signal, expectedBytes, allowedHosts = ALLOWED_HOSTS }) {
   const target = new URL(url);
   if (target.protocol !== 'https:' || target.username || target.password || !allowedHosts.includes(target.hostname)) throw new PreparationFailed('source-refused', 'The package source is not an approved pinned location.');
-  const response = await fetch(target, { redirect: 'error', signal, headers: { 'Accept-Encoding': 'identity' } });
+  const request = (headers = {}) => fetch(target, { redirect: 'error', signal, headers: { 'Accept-Encoding': 'identity', ...headers } });
+  const response = await request();
   if (!response.ok || !response.body) throw new PreparationFailed('download-failed', 'The package server did not provide the file.');
   const declared = response.headers.get('content-length');
-  return { length: declared === null ? null : Number(declared), body: response.body };
+  return { length: declared === null ? null : Number(declared), body: expectedBytes ? completeBody() : response.body };
+
+  // Keep the verified stream in order across a short connection. The caller still
+  // checks the length and SHA-256 of all bytes before making the wheel available.
+  async function* completeBody() {
+    let reply = response;
+    let received = 0;
+    for (let resumes = 0; ; resumes++) {
+      const start = received;
+      try {
+        for await (const chunk of reply.body) {
+          received += chunk.length;
+          yield chunk;
+        }
+      } catch (error) {
+        if (signal.aborted || received === start || received >= expectedBytes || resumes === 2) throw error;
+      }
+      if (signal.aborted || received === start || received >= expectedBytes || resumes === 2) return;
+      const end = expectedBytes - 1;
+      reply = await request({ Range: `bytes=${received}-${end}` });
+      if (reply.status !== 206 || !reply.body || reply.headers.get('content-range') !== `bytes ${received}-${end}/${expectedBytes}`) {
+        await reply.body?.cancel().catch(() => {});
+        throw new PreparationFailed('download-failed', 'The package server could not resume the interrupted download. Resume to try again.');
+      }
+    }
+  }
 }
 
 // Exact uncompressed payload of a local wheel from its ZIP central directory (no
@@ -434,7 +460,7 @@ class RuntimePreparation extends EventEmitter {
 
   async fetchVerified(artifact, partial, signal, ident) {
     let source;
-    try { source = await this.transport(artifact.source, { signal, allowedHosts: this.allowedHosts }); }
+    try { source = await this.transport(artifact.source, { signal, expectedBytes: artifact.downloadBytes, allowedHosts: this.allowedHosts }); }
     catch (error) {
       if (signal.aborted) throw new PreparationStopped(signal.reason);
       throw error instanceof PreparationFailed ? error : new PreparationFailed('download-failed', 'A package download failed. Check the connection and resume.');

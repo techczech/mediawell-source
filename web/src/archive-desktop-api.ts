@@ -66,6 +66,7 @@ export type ArchiveDesktopBridge = {
   frameCommand?(id: string): Promise<void>;
   commandContext?(context: { selected: boolean; available: string[] }): Promise<void>;
   onShellChanged?(listener: (state: SettingsState) => void): () => void;
+  onModelsChanged?(listener: () => void): () => void;
   onCommand?(listener: (id: string) => void): () => void;
   chooseSources(kind: SourceKind): Promise<string[]>;
   saveResearch?(id: string): Promise<{saved: boolean}>;

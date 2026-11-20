@@ -303,6 +303,7 @@ export default function MediaWellApp() {
   const teaching=useTeaching(app);
   const bindings=registry.bindingsOf(app.preferences.prefs.bindings);
   const exampleOpen=teaching.state.example==='open';
+  const exampleActive=teaching.state.project==='example';
   /** Choosing a real folder leaves the example first: remove it, wait for the engine, then carry on. False when removal failed. */
   function leaveExample(): Promise<boolean>|true {
     if(!exampleOpen)
@@ -432,12 +433,8 @@ export default function MediaWellApp() {
     else if(Date.now()>wait.until)
       pendingHit.current=null;
   });
-  // The example opens through the teaching verbs; Start is left once the example reports itself open.
-  const exampleAsked=useRef(false);
-  useEffect(() => { if(exampleAsked.current&&teaching.state.example==='open') {
-    exampleAsked.current=false;
-    app.setAtStart(false);
-  } },[teaching.state.example]);
+  // Switching engines reloads this renderer. The active project survives the reload.
+  useEffect(() => { if(exampleActive) app.setAtStart(false); },[exampleActive]);
   const shell={ bindings,onPalette: () => app.setPanel('commands'),onCheat: () => app.setPanel('help'),onSettings: () => void app.desktop.bridge?.openSettings?.(),heading: app.heading };
   const banners=<>
     {app.error&&<div className="error-message" role="alert">
@@ -486,9 +483,8 @@ export default function MediaWellApp() {
               setCreating(true); }); }}
         onOpen={openVault}
         example={{ disabled: !teaching.available||teaching.pending,isOpen: exampleOpen,onRemove: removeExample,onOpen: () => {
-          if(exampleOpen)
+          if(exampleActive)
             return app.setAtStart(false);
-          exampleAsked.current=true;
           void teaching.change({ action: 'open' });
         } }} />
       {overlays}
