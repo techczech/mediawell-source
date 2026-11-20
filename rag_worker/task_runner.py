@@ -349,12 +349,12 @@ def _guarded(places, reachable, search, prepare=None):
             except (DesktopError, RecordError, OSError):
                 away.append({'vault_id': place.vault_id, 'searched': False, 'message': 'The folders of this vault are not available.'})
                 continue
-            if prepare is not None:
-                prepare(place.vault_id, store)
+            records_current = prepare is None or prepare(place.vault_id, store)
             paths = tuple(folder['path'] for folder in place.folders)
             guards.append(SearchGuard(place.vault_id, tuple(folder['id'] for folder in place.folders),
                                       lambda hit, store=store, paths=paths: reachable(store, hit, paths),
-                                      lambda place=place: place.epoch >= _fences.get(place.vault_id, 0)))
+                                      lambda place=place: place.epoch >= _fences.get(place.vault_id, 0),
+                                      records_current=records_current))
         found = search(guards)
     finally:
         for store in stores.values():
