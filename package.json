@@ -8,6 +8,7 @@
   "main": "desktop/archive-main.cjs",
   "scripts": {
     "test": "node --test desktop/tests/*.test.cjs",
+    "test:renderer": "node desktop/tools/test-renderer.mjs",
     "desktop:electron": "node desktop/tools/install-archive-electron.cjs",
     "desktop:start": "npm run desktop:build-shell && electron .",
     "desktop:smoke": "node desktop/tools/smoke-archive-desktop.cjs",

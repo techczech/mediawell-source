@@ -65,7 +65,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   bindBrowseOwner({ contents: mainWindow.webContents, authority: vaults });
   // Tasks in an open vault, and the schedules that start them. The window names a vault; main says where it is.
   const tasks = createTaskAuthority({ runtime, vaults, dialog: electron.dialog, window: mainWindow, idleSeconds: () => electron.powerMonitor.getSystemIdleTime() });
-  tasks.start();
+  tasks.startSchedule();
   // Keys for the external services, in the Keychain. Hidden tests never reach the Keychain.
   const modelKeys = createModelKeys({ keychain: hidden ? noKeychain : createKeychain(), runtime });
   broker.serveModels(modelAccess({ keys: modelKeys, vaults }));
@@ -226,7 +226,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   return { store, host, broker, slots, snapshot, sendCommand, teaching, leased, runtimeSetup, vaults, contentAccess: () => ({ ...contentAccess }),
     close: async (step = () => {}) => {
       host.settingsWindow()?.destroy(); host.dispose();
-      tasks.stop();
+      tasks.stopSchedule();
       for (const channel of handles) ipcMain.removeHandler(channel);
       ipcMain.removeListener('mediawell:settings-key', settingsKey);
       await contentBroker?.close(); step('content-closed');

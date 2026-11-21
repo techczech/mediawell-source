@@ -354,7 +354,7 @@ class CatalogueCopy(unittest.TestCase):
             db.execute("INSERT INTO recordings VALUES('only-in-wal','/made-up/external.wav','b')")
             os._exit(0)
             """)
-        subprocess.run([sys.executable, '-I', '-c', code], check=True)
+        subprocess.run([sys.executable, '-I', '-B', '-c', code], check=True)
         self.assertGreater(os.path.getsize(self.source + '-wal'), 0)
 
     def compare(self):
@@ -544,7 +544,7 @@ class CatalogueCopy(unittest.TestCase):
             from rag_worker import catalogue_copy, desktop_relocation
             source, target, old, new = {self.source!r}, {self.target!r}, {str(self.old)!r}, {str(self.new)!r}
             """) + textwrap.dedent(body)
-        self.assertEqual(subprocess.run([sys.executable, '-I', '-c', code], timeout=60).returncode, 9)
+        self.assertEqual(subprocess.run([sys.executable, '-I', '-B', '-c', code], timeout=60).returncode, 9)
 
     def test_a_process_killed_inside_the_backup_leaves_nothing_a_rerun_trips_on(self):
         self.kill_during("""

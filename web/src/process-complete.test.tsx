@@ -2,8 +2,7 @@
 // and triage, with a fake `archiveDesktop.tasks`. Never imported by the application entry. Open with a hash:
 //   #check            runs every assertion below and writes PASS or the failures into #result
 //   #<scene>          draws one state and stops, for a screenshot
-// Build: in web/, `MW_FIXTURE_OUT=<dir> npx vite build --config vite.fixture.config.ts`, then open
-//   file://<dir>/src/process-complete.test.html#check in chrome-headless-shell with --allow-file-access-from-files.
+// Run from the repo root with `~/.local/bin/agent-run -- npm run test:renderer`.
 // Scenes: complete-reopen complete-saved complete-done worklist-line (the reopen world, Process shown before this session)
 // Names and counts are the walkthrough's synthetic My pics example: 12 complete = 3 accepted + 9 pending; 53 remain.
 import { createRef, useState } from 'react';

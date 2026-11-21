@@ -15,6 +15,9 @@ async function waitFor(check, timeout = 30_000) {
 const MODES = ['bootstrap', 'engine', 'recovery', 'journeys', 'restart', 'migration', 'migrated-engine', 'models', 'runtime-setup', 'runtime-setup-restart'];
 // The exact bridge the renderer may hold (archive-preload.cjs); any other name is a failure.
 const BRIDGE = ['browse', 'chooseSources', 'commandContext', 'frameCommand', 'modelShelf', 'onCommand', 'onModelsChanged', 'onShellChanged', 'openSettings', 'prepareRuntime', 'rebindCommand', 'retryRuntime', 'runtimeSetup', 'runtimeStatus', 'saveExport', 'saveResearch', 'shellState', 'tasks', 'teaching', 'vaults', 'version'];
+const TASK_BRIDGE = Object.entries(require('./mediawell-task-bridge-contract.json'))
+  .filter(([, { surface }]) => surface === 'shared' || surface === 'bridge')
+  .map(([verb]) => verb).sort();
 const SETUP_BRIDGE = ['activate', 'begin', 'cancel', 'discard', 'inspect', 'inspectVaultTask', 'onChanged', 'pause', 'recheck', 'resume', 'state'];
 // Approved browsing, workspace recovery and selected-task operations; no renderer path grant.
 const BROWSE_BRIDGE = ['close', 'openFolder', 'reconnect', 'recoverPage', 'taskAction', 'taskPlan'];
@@ -149,6 +152,7 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
     node: typeof require,
     process: typeof process,
     bridge: Object.keys(window.archiveDesktop).sort(),
+    taskBridge: Object.keys(window.archiveDesktop.tasks || {}).sort(),
     version: window.archiveDesktop.version,
     setupBridge: Object.keys(window.archiveDesktop.runtimeSetup || {}).sort(),
     browseBridge: Object.keys(window.archiveDesktop.browse || {}).sort(),
@@ -162,6 +166,7 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
   assert.equal(result.process, 'undefined');
   assert.equal(result.version, runtime.version);
   assert.deepEqual(result.bridge, BRIDGE);
+  assert.deepEqual(result.taskBridge, TASK_BRIDGE, 'The tasks bridge is exactly the approved renderer task verbs.');
   assert.deepEqual(result.setupBridge, SETUP_BRIDGE, 'The processing setup bridge is exactly the typed operations.');
   assert.deepEqual(result.browseBridge, BROWSE_BRIDGE, 'The browsing bridge is exactly the approved folder, workspace and selected-task operations.');
   assert.equal(result.setupButton, true);
@@ -288,4 +293,4 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
   return { mode, packaged, hidden: true, sandbox: true, bridge: true, runtime: runtime.state.status, base, network, authenticatedAPI: true, rejectsUnauthenticated: true, rejectsExternalOrigin: true, ...(mode === 'recovery' ? { rendererRecovery: true, durablePreferences: true, authenticatedMediaOpening: true } : {}), ...(journey ? { journey } : {}), migration: migration?.outcome, childPids };
 }
 
-module.exports = { smokeArchiveWindow, MODES, BRIDGE, SETUP_BRIDGE, BROWSE_BRIDGE, NETWORK_PROFILE };
+module.exports = { smokeArchiveWindow, MODES, BRIDGE, TASK_BRIDGE, SETUP_BRIDGE, BROWSE_BRIDGE, NETWORK_PROFILE };

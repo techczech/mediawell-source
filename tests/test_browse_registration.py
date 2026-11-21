@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from test_browse_access import png
 from rag_worker.browse_locations import LocationRegistry, BrowseError
+from tests.engine_test_tools import require_tool
 
 class RegistrationTests(unittest.TestCase):
     def setUp(self):
@@ -255,8 +256,7 @@ class RegistrationTests(unittest.TestCase):
 
     def test_bundled_descriptor_probe_registers_synthetic_wav(self):
         from test_browse_access import wav_bytes,BUNDLED_FFPROBE
-        self.assertTrue(BUNDLED_FFPROBE.is_file())
-        self.ops.ffprobe=str(BUNDLED_FFPROBE)
+        self.ops.ffprobe = require_tool(self, 'bundled ffprobe', BUNDLED_FFPROBE)
         (self.root/'tone.wav').write_bytes(wav_bytes())
         st=self.root.stat()
         lid=self.registry.grant(str(self.root),str(st.st_dev),str(st.st_ino))['locationId']

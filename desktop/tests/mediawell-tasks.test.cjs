@@ -52,9 +52,9 @@ test('a tick does nothing until the engine is ready, and the timer stops', async
   await authority.tick();
   assert.deepEqual(calls, []);
   runtime.state.status = 'ready';
-  authority.start();
+  authority.startSchedule();
   await new Promise(resolve => setTimeout(resolve, 30));
-  authority.stop();
+  authority.stopSchedule();
   const seen = calls.length;
   assert.ok(seen > 0);
   await new Promise(resolve => setTimeout(resolve, 20));

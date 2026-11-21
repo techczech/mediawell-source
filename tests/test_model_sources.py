@@ -10,7 +10,6 @@ import logging
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-import shutil
 import socket
 import subprocess
 import sys
@@ -848,15 +847,20 @@ class LMStudioTests(Sources):
 class BrokerContract(unittest.TestCase):
     """The real broker in Node, with a fake keychain and vault store, against the real client."""
 
-    @unittest.skipUnless(shutil.which('node'), 'node is not available')
     def test_the_engine_and_main_agree(self):
+        from tests.engine_test_tools import COMMAND, require_tool
+
+        node = require_tool(self, 'node')
         env = {key: value for key, value in os.environ.items() if key != 'ELECTRON_RUN_AS_NODE'}
-        broker = subprocess.Popen(['node', str(ROOT / 'desktop/tests/fixtures/model-broker.mjs'), VAULT, MARKER], env=env, cwd=ROOT,
+        broker = subprocess.Popen([node, str(ROOT / 'desktop/tests/fixtures/model-broker.mjs'), VAULT, MARKER], env=env, cwd=ROOT,
                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
         self.addCleanup(broker.stdout.close)
         self.addCleanup(broker.wait)
         self.addCleanup(broker.stdin.close)
-        origin, token = broker.stdout.readline().split()
+        address = broker.stdout.readline().split()
+        if len(address) != 2:
+            self.fail(f'Node broker fixture failed to start. Run {COMMAND}.')
+        origin, token = address
         with mock.patch.dict(os.environ, SESSION_SEARCH_SETTINGS_ORIGIN=origin, SESSION_SEARCH_SETTINGS_TOKEN=token):
             access = task_models.vault_access(VAULT, 'openai')
             self.assertEqual((access.local_only, access.key, access.services), (False, MARKER, frozenset({'openai'})))

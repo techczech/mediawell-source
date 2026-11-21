@@ -28,4 +28,5 @@
 .pt-work-sep{flex:none}
 .pt-work-name{flex:0 1 auto;min-width:1.5em;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .mw-app .pt-work-name.fo-textbtn,.mw-app .pt-work-act.fo-textbtn{margin-left:0;padding:0}
+.pt-work-name > span{display:block;overflow:hidden;text-overflow:ellipsis}
 .pt-work-act{flex:none}

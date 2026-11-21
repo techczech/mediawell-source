@@ -10,6 +10,7 @@ from unittest.mock import patch
 import test_checked_media as checked_tests
 from rag_worker import checked_transcription as ct
 from rag_worker import desktop_inference as di
+from tests.engine_test_tools import bundled_tool, require_tool
 
 
 class CheckedTranscriptionTests(checked_tests.CheckedMediaTests):
@@ -119,6 +120,8 @@ class CheckedQueueTests(unittest.TestCase):
     run_engine = RoleInferenceTests.run_engine
 
     def test_repaired_legacy_and_audible_silent_video_actual_queue(self):
+        require_tool(self, 'bundled ffmpeg', bundled_tool('ffmpeg'))
+        require_tool(self, 'bundled ffprobe', bundled_tool('ffprobe'))
         self.run_engine('''
             import wave, struct, hashlib, time, subprocess, numpy as np
             from unittest.mock import patch
@@ -127,11 +130,12 @@ class CheckedQueueTests(unittest.TestCase):
             from rag_worker.browse_registration import RegistrationOperations
             from rag_worker.desktop_jobs import run_processing
             from rag_worker import desktop_inference as di
+            from tests.engine_test_tools import bundled_tool
             sources=DATA/'sources';sources.mkdir()
             wav=sources/'tone.wav'
             with wave.open(str(wav),'wb') as stream:
                 stream.setparams((1,2,16000,0,'NONE','not compressed'));stream.writeframes(struct.pack('<h',1000)*32000)
-            ff=str(Path.cwd()/'desktop/resources/runtime/bin/ffmpeg')
+            ff=str(bundled_tool('ffmpeg'))
             silent=sources/'silent.mp4'
             subprocess.run([ff,'-v','error','-f','rawvideo','-pix_fmt','rgb24','-s','64x48','-r','10','-i','pipe:0','-c:v','mpeg4',str(silent)],input=bytes([255,0,0])*64*48*20,check=True,timeout=20)
             subprocess.run([ff,'-v','error','-i',str(silent),'-i',str(wav),'-c:v','copy','-c:a','aac',str(sources/'audible.mp4')],check=True,timeout=20)
@@ -145,7 +149,7 @@ class CheckedQueueTests(unittest.TestCase):
                 while registry.state(lid)['discovery']!='complete':
                     assert time.monotonic()<deadline;time.sleep(.01)
                 refs=[{k:item[k] for k in ('locationId','itemId','revision')} for item in registry.page(lid)['items']]
-                ops=RegistrationOperations(registry,database=database,ffprobe=str(Path.cwd()/'desktop/resources/runtime/bin/ffprobe'))
+                ops=RegistrationOperations(registry,database=database,ffprobe=str(bundled_tool('ffprobe')))
                 review=ops.review(refs); result=ops.confirm(review['operationId'],review['confirmation'])
                 assert any(m['catalogueId']=='legacy' and m['action']=='repaired' for m in result['mapping']),result
                 decoded=[]
