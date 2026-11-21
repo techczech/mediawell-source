@@ -581,11 +581,13 @@ def require_current_envelope(root, name, envelope):
         raise CopyError('A kept folder moved while MultiWell was reading it.')
 
 
-def purge_envelope(root, name, envelope, marker_id):
+def purge_envelope(root, name, envelope, marker_id, *, require_marker=False):
     device = os.fstat(root).st_dev
     require_current_envelope(root, name, envelope)
     _storage_walk(envelope, device, deleting=True)
     keep_marker = marked(envelope, marker_id)
+    if require_marker and not keep_marker:
+        raise CopyError('The kept folder ownership marker changed during cleanup.')
     _storage_walk(envelope, device, deleting=True, remove=True, keep_marker=keep_marker)
     require_current_envelope(root, name, envelope)
     if keep_marker:
@@ -606,7 +608,10 @@ def clear_stage(root, pending):
         return
     try:
         require_private(os.fstat(stage))
-        purge_envelope(root, pending, stage, pending.removeprefix('.pending-'))
+        identifier = pending.removeprefix('.pending-')
+        if pending.startswith('.pending-') and not marked(stage, identifier):
+            return
+        purge_envelope(root, pending, stage, identifier, require_marker=pending.startswith('.pending-'))
     finally:
         os.close(stage)
 
@@ -669,7 +674,7 @@ def sweep_unregistered(support, registered):
                     require_private(os.fstat(envelope))
                     if not marked(envelope, identifier):
                         continue
-                    purge_envelope(root, name, envelope, identifier)
+                    purge_envelope(root, name, envelope, identifier, require_marker=True)
                     removed.append(name)
                 except (OSError, RecordError, CopyError):
                     continue  # a refused envelope stays visible to Storage
@@ -690,9 +695,13 @@ def storage_folders(support):
                 for identifier in sorted(os.listdir(root)):
                     if identifier == 'library-records':
                         continue
+                    info = stat_at(root, identifier)
+                    if info is None or not stat.S_ISDIR(info.st_mode):
+                        continue
                     try:
                         envelope = _open_dir(identifier, root, False)
                     except (OSError, RecordError):
+                        result.append({'id': identifier, 'bytes': None, 'device': None, 'inode': None, 'marked': False})
                         continue
                     try:
                         bytes_used = info = None
