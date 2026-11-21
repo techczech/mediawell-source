@@ -131,7 +131,7 @@ class VaultFile {
     if (!seen.isDirectory() || seen.isSymbolicLink() || seen.uid !== process.getuid() || (seen.mode & 0o022)) throw new BrowseRefused(UNREADABLE);
   }
 
-  async read() {
+  async read({ requireStore = false } = {}) {
     let file;
     try {
       await this.#directory();
@@ -142,7 +142,7 @@ class VaultFile {
       if (!validStore(value, this.support)) throw new Error('schema');
       return value;
     } catch (error) {
-      if (missing(error)) return { schemaVersion: SCHEMA_VERSION, vaults: [] };
+      if (missing(error)) return requireStore ? null : { schemaVersion: SCHEMA_VERSION, vaults: [] };
       throw new BrowseRefused(UNREADABLE);
     } finally { await file?.close(); }
   }
@@ -662,15 +662,21 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
     return { vault, entry, source: { path: entry.path, device: check.device, inode: entry.inode } };
   }
 
-  async function registeredCopy(id, folder, snapshot) {
+  function keptRegistration(id, folder, snapshot) {
     vaultId(id); folderId(folder);
     ready();
-    if (runtime.project?.importRoot || !grants.get(id)?.has(folder)) throw new BrowseRefused('Open the kept folder in its vault first.');
+    if (runtime.project?.importRoot || !grants.has(id)) throw new BrowseRefused('Open the vault that holds the kept copy first.');
     const vault = vaultIn(snapshot, id);
     const kept = vault.folders.find(entry => entry.id === folder && entry.placement === 'beside');
     if (!kept) throw new BrowseRefused('Choose a kept copy.');
-    if ((await inspect(kept, { probe: true })).state !== 'available') throw new BrowseRefused('The kept folder is no longer available.');
     return { vault, kept };
+  }
+
+  async function registeredCopy(id, folder, snapshot) {
+    const current = keptRegistration(id, folder, snapshot);
+    if (!grants.get(id)?.has(folder)) throw new BrowseRefused('Open the kept folder in its vault first.');
+    if ((await inspect(current.kept, { probe: true })).state !== 'available') throw new BrowseRefused('The kept folder is no longer available.');
+    return current;
   }
 
   async function updateSource(vault, kept, snapshot) {
@@ -738,8 +744,9 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
     if (runtime.state?.status !== 'ready') return;
     if (startupSweep && sweptToken === runtime.token) return startupSweep;
     sweptToken = runtime.token;
-    startupSweep = (async () => {
-      const snapshot = await file.read();
+    startupSweep = serial(async () => {
+      const snapshot = await file.read({ requireStore: true });
+      if (!snapshot) return;
       const registered = snapshot.vaults.flatMap(vault => vault.folders.filter(folder => folder.placement === 'beside').map(folder => folder.id));
       const { removed } = await copies.sweep(registered);
       for (const identifier of removed) {
@@ -747,7 +754,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
           process.stderr.write(`MultiWell: removed unregistered kept-copy storage ${identifier}.\n`);
         }
       }
-    })().catch(() => {
+    }).catch(() => {
       process.stderr.write('MultiWell: could not check for leftover kept copies.\n');
     });
     return startupSweep;
@@ -770,7 +777,6 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
       return copies.plan(source);
     })),
     keepCopyStart: (id, folder, destination) => leased(() => serial(async () => {
-      await startupSweep;
       const page = ownerEpoch;
       const { vault, entry, source } = await copySource(id, folder);
       const snapshot = await file.read();
@@ -817,38 +823,54 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
     keepCopyCancelPlan(id, folder) {
       return cancelPlans(vaultId(id), folderId(folder));
     },
-    keepCopyUpdate: (id, folder) => leased(() => serial(async () => {
-      await startupSweep;
+    keepCopyUpdate: (id, folder, checkEveryFile = false) => leased(() => serial(async () => {
+      if (typeof checkEveryFile !== 'boolean') throw new BrowseRefused('Choose how MultiWell checks the copy.');
       const page = ownerEpoch;
       const snapshot = await file.read();
       const { vault, kept } = await registeredCopy(id, folder, snapshot);
       const source = await updateSource(vault, kept, snapshot);
       if (page !== ownerEpoch) throw new BrowseRefused('Open the kept folder in its vault first.');
       cancelPlans(id, folder);
-      return copies.update(source, id, kept);
+      return copies.update(source, id, kept, checkEveryFile);
     })),
     keepCopyRemove: (id, folder) => leased(async () => {
       const page = ownerEpoch;
-      const { kept } = await serial(async () => registeredCopy(id, folder, await file.read()));
+      const { kept, willDelete } = await serial(async () => {
+        const { kept } = keptRegistration(id, folder, await file.read());
+        const willDelete = (await inspect(kept, { probe: true })).state === 'available';
+        if (willDelete && !grants.get(id)?.has(folder)) throw new BrowseRefused('Open the kept folder in its vault first.');
+        return { kept, willDelete };
+      });
       if (!dialog) throw new BrowseRefused(NO_DIALOG);
       const answer = await dialog.showMessageBox(window, {
         type: 'warning', message: `Remove the copy of ${kept.keptName}?`, noLink: true,
-        detail: 'This removes the entire kept folder from MultiWell storage, including any files you added and the records beside them. Your original files stay where they are.',
+        detail: willDelete
+          ? 'This removes the entire kept folder from MultiWell storage, including any files you added and the records beside them. Your original files stay where they are.'
+          : 'MultiWell could not verify the kept folder. This only removes it from the vault. No files will be deleted.',
         buttons: ['Cancel', 'Remove the copy'], defaultId: 0, cancelId: 0,
       });
       if (answer.response !== 1) return { removed: false };
       return serial(async () => {
         await settle();
         const snapshot = await file.read();
-        const current = await registeredCopy(id, folder, snapshot);
+        const current = keptRegistration(id, folder, snapshot);
         if (page !== ownerEpoch || !sameIdentity(current.kept, kept)) throw new BrowseRefused('The copy changed. Open its vault again.');
         if (copies.busy()) throw new BrowseRefused('A copy is in progress. Wait for it to finish before removing this copy.');
+        let canDelete = willDelete && grants.get(id)?.has(folder) &&
+          (await inspect(current.kept, { probe: true })).state === 'available';
         // Verify storage before saving, and revoke this folder using the existing task and browse fences.
-        await copies.checkRemoval(current.kept);
+        if (canDelete) {
+          try { await copies.checkRemoval(current.kept); }
+          catch (error) {
+            if ((await inspect(current.kept, { probe: true })).state === 'available') throw error;
+            canDelete = false;
+          }
+        }
         if (!await releaseFolder(id, folder)) throw new BrowseRefused(NOT_RELEASED);
         current.vault.folders = current.vault.folders.filter(entry => entry.id !== folder);
         if (!current.vault.folders.length) current.vault.emptyAfterRemovingCopy = true;
         const saved = await file.write(snapshot);
+        if (!canDelete) return { removed: true, detachedOnly: true, ...unconfirmed(saved) };
         // If directory durability is unconfirmed, the old store can reappear after a crash.
         // Leave the bytes available in that case, or when safe cleanup is refused.
         const cleaned = saved.durable && await copies.remove(current.kept).then(() => true, () => false);
@@ -1151,7 +1173,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
 // validated as coming from the trusted main frame first. There is no path argument, and these
 // verbs are not in BROWSE_ACTIONS, so the headless content broker does not reach them.
 const VERBS = [['list', 0], ['chooseFolders', 0], ['chooseRecordFolder', 0], ['suggestRecordFolder', 2], ['create', 3], ['rename', 2], ['addFolders', 2],
-  ['relocateFolder', 2], ['removeFolder', 2], ['remove', 1], ['setRecordFolder', 2], ['setLocalOnly', 2], ['open', 1], ['close', 1], ['keepCopyPlan', 2], ['keepCopyStart', 3], ['keepCopyStatus', 1], ['keepCopyPause', 1], ['keepCopyUpdatePlan', 2], ['keepCopyCancelPlan', 2], ['keepCopyUpdate', 2], ['keepCopyRemove', 2]];
+  ['relocateFolder', 2], ['removeFolder', 2], ['remove', 1], ['setRecordFolder', 2], ['setLocalOnly', 2], ['open', 1], ['close', 1], ['keepCopyPlan', 2], ['keepCopyStart', 3], ['keepCopyStatus', 1], ['keepCopyPause', 1], ['keepCopyUpdatePlan', 2], ['keepCopyCancelPlan', 2], ['keepCopyUpdate', 3], ['keepCopyRemove', 2]];
 
 export function installVaultIpc({ ipcMain, validateMain, authority }) {
   return VERBS.map(([verb, count]) => {

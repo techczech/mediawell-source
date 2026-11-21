@@ -23,7 +23,7 @@ from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, ValidationError, model_validator
 
 from .browse_workspaces import WorkspaceOperations, RememberRequest, ViewRequest
 from .storage import DATA
@@ -185,13 +185,13 @@ class KeptCopyIdentity(BaseModel):
 
 class KeptCopyRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    operation: Literal['plan', 'start', 'status', 'pause', 'discard', 'library-records',
+    operation: Literal['plan', 'start', 'status', 'pause', 'library-records',
                        'update-plan', 'update', 'remove-check', 'remove', 'storage', 'sweep']
     source: RecordPlace | None = None
     support: RecordPlace | None = None
     id: StrictStr | None = Field(default=None, pattern=ID)
-    identity: dict[str, StrictStr] | None = None
     kept: KeptCopyIdentity | None = None
+    checkEveryFile: StrictBool = False
     registered: list[Annotated[StrictStr, Field(pattern=ID)]] | None = Field(default=None, max_length=256 * 64)
 
 
@@ -214,9 +214,6 @@ async def kept_copy(request: Request):
             return {'paused': True}
         if body.operation == 'library-records' and body.support:
             return copies.library_records(body.support.model_dump())
-        if body.operation == 'discard' and body.id and body.support and body.identity:
-            copies.discard(body.support.model_dump(), body.id, body.identity)
-            return {'discarded': True}
         if body.source and body.support:
             if body.operation == 'plan':
                 return copies.plan(body.source.model_dump(), body.support.model_dump())
@@ -239,7 +236,8 @@ async def kept_copy(request: Request):
                     if body.operation == 'update-plan':
                         return copies.update_plan(source, support, body.kept.id, identity, watch)
                     if body.operation == 'update' and body.id:
-                        copies.jobs.start(source, support, body.id, kept=(body.kept.id, identity))
+                        copies.jobs.start(source, support, body.id, kept=(body.kept.id, identity),
+                                          check_every_file=body.checkEveryFile)
                         return {'started': True}
         raise HTTPException(422, 'Invalid request. Check the selected values and retry.')
 

@@ -19,7 +19,7 @@ type Saved = { durabilityUnconfirmed?: true };
 export type CopyProgress =
   | { state: 'copying'; total: number; files: number; bytes: number; needed: number }
   | { state: 'failed'; detail: string }
-  | { state: 'complete'; vaultId: string; keptAside?: string[] };
+  | { state: 'complete'; vaultId: string; keptAside?: string[]; checkMode?: 'quick' | 'every-file' };
 
 export type VaultBridge = {
   list(): Promise<{ vaults: VaultView[] }>;
@@ -29,8 +29,8 @@ export type VaultBridge = {
   keepCopyPause?(id: string): Promise<void>;
   keepCopyUpdatePlan?(vault: string, folder: string): Promise<{ total: number; needed: number; free: number; keptBytes: number; needsReceiptRepair?: true }>;
   keepCopyCancelPlan?(vault: string, folder: string): Promise<boolean>;
-  keepCopyUpdate?(vault: string, folder: string): Promise<{ id: string }>;
-  keepCopyRemove?(vault: string, folder: string): Promise<{ removed: false } | ({ removed: true; cleanupPending?: true } & Saved)>;
+  keepCopyUpdate?(vault: string, folder: string, checkEveryFile?: boolean): Promise<{ id: string }>;
+  keepCopyRemove?(vault: string, folder: string): Promise<{ removed: false } | ({ removed: true; cleanupPending?: true; detachedOnly?: true } & Saved)>;
   chooseFolders(): Promise<{ chosen: boolean; picks: Pick[] }>;
   chooseRecordFolder(): Promise<{ chosen: false } | ({ chosen: true } & Pick)>;
   suggestRecordFolder(name: string, picks: string[]): Promise<Suggestion>;

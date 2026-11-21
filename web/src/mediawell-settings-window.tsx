@@ -9,7 +9,7 @@ import './mediawell-settings-window.css';
 import { formatBytes } from './mediawell-setup-model';
 import { plural } from './vault-api';
 import { ModelsSettingsPage } from './models-settings-page';
-type StorageSummary = { bytes: number; folders: { id: string; name: string; vault: string | null; sizeUnavailable?: true }[] };
+type StorageSummary = { bytes: number; folders: { id: string; name: string; vault: string | null; sizeUnavailable?: true; cleanupBlocked?: 'shared-file' }[] };
 declare global {
   interface Window {
     bridleSettings: SettingsBridge;
@@ -35,7 +35,7 @@ function StoragePage() {
         : 'Checking the space kept copies use…'}</p>
     {summary?.folders.some(folder => folder.sizeUnavailable) && <p>The total excludes folders MultiWell could not measure.</p>}
     {!!summary?.folders.length && <details><summary>Show them</summary>
-      <ul>{summary.folders.map(folder => <li key={folder.id}>{folder.name}{folder.vault && ` · ${folder.vault}`}{folder.sizeUnavailable && ' · Size unavailable'}</li>)}</ul>
+      <ul>{summary.folders.map(folder => <li key={folder.id}>{folder.name}{folder.vault && ` · ${folder.vault}`}{folder.sizeUnavailable && ' · Size unavailable'}{folder.cleanupBlocked && ' · Contains a shared file. MultiWell left it in place.'}</li>)}</ul>
     </details>}
   </section>;
 }

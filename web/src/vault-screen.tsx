@@ -41,10 +41,11 @@ export function VaultScreen({ session, onVaults, onNew, onSwitch, onModels, onFi
     if (!progress) setCopy(null);
   };
   const finish = () => { setCopy(null); setShowCopy(false); setProgress(null); };
-  const removed = (cleanupPending?: true) => {
+  const removed = ({ cleanupPending, detachedOnly }: { cleanupPending?: true; detachedOnly?: true }) => {
     finish();
     void session.reopen().then(() => {
       void session.reload();
+      if (detachedOnly) session.say('The copy was removed from the vault. No files were deleted.');
       if (cleanupPending) session.say('The copy was removed from the vault, but MultiWell could not confirm cleanup of its files.');
     });
   };

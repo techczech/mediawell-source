@@ -10,7 +10,7 @@ import wave
 from PIL import Image
 
 from rag_worker import kept_copy
-from rag_worker.vault_record import RecordStore
+from rag_worker.vault_record import ItemIdentity, RecordStore
 from tests.test_task_runner import Base, ONE, TWO, spec, write
 
 
@@ -115,8 +115,10 @@ class KeptCopyTests(Base):
         self.assertEqual(progress[-1]['files'], 2)
         self.assertEqual(kept_copy.update_plan(source, support, TWO, kept)['total'], 0)
         self.assertEqual((copied / 'picture.png').stat().st_ino, before_inode)
-        self.assertEqual((copied / 'note.txt.md').read_bytes(), b'saved record')
-        self.assertEqual({k: v for k, v in digests(copied).items() if k != 'note.txt.md'}, before)
+        self.assertEqual((copied / 'note (previous copy).txt.md').read_bytes(), b'saved record')
+        self.assertEqual(hashlib.sha256((copied / 'note (previous copy).txt').read_bytes()).hexdigest(), self.before['note.txt'])
+        self.assertEqual({name: digests(copied)[name] for name in before}, before)
+        self.assertTrue((copied / 'nested/new.txt.md').is_file())
         self.assertEqual(digests(self.one), before)
 
     def test_remove_unlinks_only_the_kept_copy_and_storage_counts_regular_files(self):
@@ -146,7 +148,7 @@ class KeptCopyTests(Base):
         self.assertEqual((copied / name).read_bytes(), b'edited by the person')
         self.assertEqual((copied / 'note (edited copy).txt').read_bytes(), b'keep this too')
         self.assertEqual((copied / 'note.txt').read_bytes(), b'changed on original')
-        self.assertEqual((copied / 'note.txt.md').read_bytes(), b'record of earlier verified bytes')
+        self.assertEqual((copied / (name + '.md')).read_bytes(), b'record of earlier verified bytes')
         self.assertEqual(digests(self.one), snapshots)
 
 
@@ -195,11 +197,98 @@ class KeptCopyTests(Base):
         self.assertEqual(next(entry['bytes'] for entry in totals if entry['id'] == ONE), len(b'unregistered bytes'))
         self.assertTrue(Path(kept['path']).is_dir())
 
-    def test_startup_sweeps_only_unregistered_marked_envelopes(self):
+    def test_update_rebuilds_a_missing_receipt_and_preserves_an_unverified_difference(self):
+        source, support = identity(self.one), identity(self.support)
+        kept = kept_copy.copy_folder(source, support, TWO, lambda _: None)
+        copied = Path(kept['path'])
+        path = copied.parent / '.receipt.json'
+        path.unlink()
+        write(copied, 'note.txt', b'person edit without a receipt')
+        self.assertEqual(kept_copy.update_plan(source, support, TWO, kept)['total'], 1)
+        saved = kept_copy.update_copy(source, support, TWO, kept, lambda _: None)
+        self.assertEqual(saved, ['note (edited copy).txt'])
+        self.assertEqual((copied / saved[0]).read_bytes(), b'person edit without a receipt')
+        records = json.loads(path.read_text())
+        self.assertEqual(records['note.txt']['sha256'], self.before['note.txt'])
+        self.assertEqual(records['picture.png']['sha256'], self.before['picture.png'])
+        self.assertEqual(digests(self.one), self.before)
+
+    def test_update_moves_old_record_with_edit_and_writes_fresh_record(self):
+        source, support = identity(self.one), identity(self.support)
+        kept = kept_copy.copy_folder(source, support, TWO, lambda _: None)
+        copied = Path(kept['path'])
+        write(copied, 'note.txt', b'user edited the kept file')
+        copied_digest = hashlib.sha256((copied / 'note.txt').read_bytes()).hexdigest()
+        store = RecordStore.for_kept_reads({TWO: copied})
+        self.addCleanup(store.close)
+        note = store.create(ItemIdentity(copied_digest, f'{TWO}/note.txt', 'text', 25))
+        note.set_notes('Notes on the edited bytes')
+        store.save(note)
+        write(self.one, 'note.txt', b'new source content')
+        self.assertEqual(kept_copy.update_copy(source, support, TWO, kept, lambda _: None), ['note (edited copy).txt'])
+        old = store.load(f'{TWO}/note (edited copy).txt')
+        fresh = store.load(f'{TWO}/note.txt')
+        self.assertIsNotNone(old)
+        self.assertEqual((old.notes, old.meta['fingerprint']), ('Notes on the edited bytes', copied_digest))
+        self.assertEqual(fresh.meta['fingerprint'], hashlib.sha256(b'new source content').hexdigest())
+        self.assertEqual(fresh.notes, '')
+
+    def test_update_finishes_a_sidecar_write_interrupted_after_install(self):
+        source, support = identity(self.one), identity(self.support)
+        kept = kept_copy.copy_folder(source, support, TWO, lambda _: None)
+        copied = Path(kept['path'])
+        write(copied, 'note.txt', b'person edit')
+        write(copied, 'note.txt.md', b'old record bytes')
+        write(self.one, 'note.txt', b'new source bytes')
+        write_sidecar = kept_copy.write_sidecar
+
+        def interrupt(parent, name, raw, base):
+            if name == 'note.txt':
+                raise OSError('synthetic interrupted record write')
+            return write_sidecar(parent, name, raw, base)
+
+        with mock.patch.object(kept_copy, 'write_sidecar', side_effect=interrupt):
+            with self.assertRaisesRegex(OSError, 'interrupted record write'):
+                kept_copy.update_copy(source, support, TWO, kept, lambda _: None)
+        self.assertEqual((copied / 'note.txt').read_bytes(), b'new source bytes')
+        self.assertTrue(kept_copy.update_plan(source, support, TWO, kept)['needsReceiptRepair'])
+        self.assertEqual(kept_copy.update_copy(source, support, TWO, kept, lambda _: None), ['note (edited copy).txt'])
+        records = RecordStore.for_kept_reads({TWO: copied})
+        self.addCleanup(records.close)
+        self.assertEqual(records.load(f'{TWO}/note.txt').meta['fingerprint'], hashlib.sha256(b'new source bytes').hexdigest())
+        self.assertEqual((copied / 'note (edited copy).txt.md').read_bytes(), b'old record bytes')
+
+    def test_every_file_update_catches_same_size_same_time_edits(self):
+        source, support = identity(self.one), identity(self.support)
+        kept = kept_copy.copy_folder(source, support, TWO, lambda _: None)
+        file = self.one / 'note.txt'
+        meta = file.stat()
+        change = b'x' * meta.st_size
+        file.write_bytes(change)
+        kept_copy.os.utime(file, ns=(meta.st_atime_ns, meta.st_mtime_ns))
+        self.assertEqual(kept_copy.update_plan(source, support, TWO, kept)['total'], 0)
+        copied = Path(kept['path'])
+        kept_copy.update_copy(source, support, TWO, kept, lambda _: None, check_every_file=True)
+        self.assertEqual((copied / 'note.txt').read_bytes(), change)
+        self.assertEqual(file.read_bytes(), change)
+
+    def test_storage_reports_a_confirmed_removal_blocked_by_a_hard_link(self):
+        support = identity(self.support)
+        kept = kept_copy.copy_folder(identity(self.one), support, TWO, lambda _: None)
+        copied = Path(kept['path'])
+        kept_copy.remove_copy(support, TWO, kept, check_only=True)
+        (copied / 'linked.txt').hardlink_to(self.one / 'note.txt')
+        self.assertEqual(kept_copy.sweep_unregistered(support, set()), [])
+        self.assertEqual(kept_copy.storage_folders(support)[0]['cleanupBlocked'], 'shared-file')
+        self.assertTrue((copied / 'linked.txt').exists())
+        self.assertEqual(digests(self.one), self.before)
+
+    def test_startup_preserves_unregistered_complete_copies_and_only_cleans_owned_staging(self):
         source, support = identity(self.one), identity(self.support)
         orphan = kept_copy.copy_folder(source, support, TWO, lambda _: None)
         registered = kept_copy.copy_folder(source, support, ONE, lambda _: None)
         orphan_envelope = Path(orphan['path']).parent
+        write(Path(orphan['path']), 'added.txt', b'person-added bytes in a complete copy')
         (Path(orphan['path']) / 'outside').symlink_to(self.one, target_is_directory=True)
         loose_id = 'a' * 32
         loose = self.support / 'kept-copies' / loose_id
@@ -211,17 +300,41 @@ class KeptCopyTests(Base):
         forged.mkdir()
         write(forged, 'files/user.txt', b'copied marker is insufficient')
         marker = '.multiwell-kept-copy'
+        (orphan_envelope / '.multiwell-remove-copy').write_bytes((orphan_envelope / marker).read_bytes())
         if (orphan_envelope / marker).exists():
             (forged / marker).write_bytes((orphan_envelope / marker).read_bytes())
-        self.assertEqual(kept_copy.sweep_unregistered(support, {ONE}), [TWO])
-        self.assertFalse(orphan_envelope.exists())
+        stage_id = 'c' * 32
+        stage = self.support / 'kept-copies' / ('.pending-' + stage_id)
+        stage.mkdir(mode=0o700)
+        stage_fd = kept_copy.os.open(stage, kept_copy.os.O_RDONLY)
+        try:
+            kept_copy.mark(stage_fd, stage_id)
+        finally:
+            kept_copy.os.close(stage_fd)
+        self.assertEqual(kept_copy.sweep_unregistered(support, {ONE}), [stage.name])
+        self.assertEqual((Path(orphan['path']) / 'added.txt').read_bytes(), b'person-added bytes in a complete copy')
+        self.assertFalse(stage.exists())
         self.assertTrue(Path(registered['path']).is_dir())
         self.assertEqual((loose / 'files/user.txt').read_bytes(), b'user files stay')
         self.assertEqual((forged / 'files/user.txt').read_bytes(), b'copied marker is insufficient')
         inventory = {entry['id']: entry for entry in kept_copy.storage_folders(support)}
+        self.assertGreater(inventory[TWO]['bytes'], len(b'person-added bytes in a complete copy'))
+        self.assertTrue(inventory[TWO]['marked'])
         self.assertFalse(inventory[loose_id]['marked'])
         self.assertFalse(inventory[forged_id]['marked'])
         self.assertEqual(digests(self.one), self.before)
+
+    def test_startup_leaves_replacement_files_under_an_old_removal_note(self):
+        support = identity(self.support)
+        kept = kept_copy.copy_folder(identity(self.one), support, TWO, lambda _: None)
+        original_copy = Path(kept['path'])
+        kept_copy.remove_copy(support, TWO, kept, check_only=True)
+        moved = original_copy.rename(original_copy.with_name('files-moved'))
+        original_copy.mkdir()
+        write(original_copy, 'replacement.txt', b'person-added replacement bytes')
+        self.assertEqual(kept_copy.sweep_unregistered(support, set()), [])
+        self.assertEqual((original_copy / 'replacement.txt').read_bytes(), b'person-added replacement bytes')
+        self.assertEqual(digests(moved), self.before)
 
     def test_startup_retries_removal_after_the_registration_was_forgotten(self):
         support = identity(self.support)
@@ -240,7 +353,7 @@ class KeptCopyTests(Base):
         with mock.patch.object(kept_copy.os, 'unlink', side_effect=interrupt):
             with self.assertRaisesRegex(OSError, 'synthetic cleanup failure'):
                 kept_copy.remove_copy(support, TWO, kept)
-        self.assertTrue(kept_copy.storage_folders(support)[0]['marked'])
+        self.assertTrue((envelope / '.multiwell-remove-copy').is_file())
         self.assertEqual(kept_copy.sweep_unregistered(support, set()), [TWO])
         self.assertFalse(envelope.exists())
         self.assertEqual(digests(self.one), self.before)

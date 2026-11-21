@@ -23,9 +23,9 @@ export function keptCopies(runtime, support, register) {
     const token = runtime.token;
     const active = { id, view: { state: 'copying', files: 0, total: 0, bytes: 0, needed: 0 } };
     job = active;
-    const { kept, target, owner } = destination;
+    const { kept, target, owner, checkEveryFile } = destination;
     try {
-      await call(kept ? 'update' : 'start', { source, support: root, id, ...(kept ? { kept: identity(kept) } : {}) });
+      await call(kept ? 'update' : 'start', { source, support: root, id, ...(kept ? { kept: identity(kept), checkEveryFile } : {}) });
     } catch (error) {
       active.view = { state: 'failed', detail: 'MultiWell could not start the copy.' };
       throw error;
@@ -40,6 +40,7 @@ export function keptCopies(runtime, support, register) {
             published = reply.copy;
             const vault = kept ? target : await register({ id, copy: published, target, owner, token, name: owner.name, root });
             active.view = { state: 'complete', vaultId: vault,
+              ...(kept ? { checkMode: reply.checkMode } : {}),
               ...(kept && reply.keptAside?.length ? { keptAside: reply.keptAside } : {}) };
             return;
           }
@@ -48,10 +49,8 @@ export function keptCopies(runtime, support, register) {
         }
         throw new BrowseRefused('The copy stopped when MultiWell restarted its engine.');
       } catch (error) {
-        if (published && runtime.token === token && typeof published.inode === 'string' && typeof published.device === 'string') {
-          await call('discard', { id, support: root, identity: { device: published.device, inode: published.inode } }).catch(() => {});
-        }
-        active.view = { state: 'failed', detail: error instanceof BrowseRefused ? error.message : 'MultiWell could not keep this copy. Try again.' };
+        const detail = error instanceof BrowseRefused ? error.message : 'MultiWell could not keep this copy. Try again.';
+        active.view = { state: 'failed', detail: published ? `${detail} The verified copy remains in Storage.` : detail };
       }
     })();
     return { id };
@@ -62,7 +61,7 @@ export function keptCopies(runtime, support, register) {
     plan: async source => call('plan', { source, support: await store() }),
     start: (source, target, owner) => start(source, { target, owner }),
     updatePlan: async (source, kept, signal) => call('update-plan', { source, kept: identity(kept), support: await store() }, { signal }),
-    update: (source, target, kept) => start(source, { target, kept }),
+    update: (source, target, kept, checkEveryFile) => start(source, { target, kept, checkEveryFile }),
     sweep: async registered => call('sweep', { support: await store(), registered }),
     checkRemoval: async kept => call('remove-check', { kept: identity(kept), support: await store() }),
     remove: async kept => call('remove', { kept: identity(kept), support: await store() }),
@@ -76,11 +75,14 @@ export function keptCopies(runtime, support, register) {
       const { folders } = await call('storage', { support: await store() });
       return { bytes: folders.reduce((sum, folder) => sum + (folder.bytes ?? 0), 0), folders: folders.map(entry => {
         const known = registered.get(entry.id);
+        const details = {
+          ...(entry.bytes === null ? { sizeUnavailable: true } : {}),
+          ...(entry.cleanupBlocked === 'shared-file' ? { cleanupBlocked: 'shared-file' } : {}),
+        };
         if (known && known.folder.device === entry.device && known.folder.inode === entry.inode) {
-          return { id: entry.id, name: known.folder.keptName, vault: known.vault, ...(entry.bytes === null ? { sizeUnavailable: true } : {}) };
+          return { id: entry.id, name: known.folder.keptName, vault: known.vault, ...details };
         }
-        return { id: entry.id, name: entry.marked ? 'Unregistered kept folder' : 'Unmarked folder in copy storage', vault: null,
-          ...(entry.bytes === null ? { sizeUnavailable: true } : {}) };
+        return { id: entry.id, name: entry.marked ? 'Unregistered kept folder' : 'Unmarked folder in copy storage', vault: null, ...details };
       }) };
     },
     status(id) {
