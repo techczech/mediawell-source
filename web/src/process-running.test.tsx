@@ -34,6 +34,7 @@ const run = (state: string, done: number, remaining: number, over: Record<string
   total: done + remaining, done, skipped: 0, failed: 0, remaining, sent: null, createdAt: '2026-11-11', finishedAt: null, ...over });
 const task = (name: string, id: string, over: Partial<TaskRow> = {}): TaskRow => ({ id, name, instruction: 'Describe this picture.', scope: { type: 'kind', kinds: ['image'] } as TaskRow['scope'], schedule: 'manual', review: true,
   created_at: '2026-11-10', version: 1, model: { source: 'multiwell', id: 'generation' }, output: { kind: 'description', field: 'description' }, lastRun: null, ...over });
+const narrowTask = 'Describe people, buildings, street signs, objects, activities and the visible surroundings in these photographs';
 const FILES = ['Canal-01.jpg', 'Street-02.jpg', 'Canal-03.jpg', 'Market-04.jpg', 'Harbour-05.jpg'];
 const job: Blocker = { operation: 'task', vaultId: hex(4), vaultName: 'Research archive', taskName: 'Read scanned text', updatedAt: null, state: 'processing', phase: 'task', completed: 18, queued: 120 };
 
@@ -46,7 +47,11 @@ function world(name: string): World {
   const items: RunItem[] = FILES.map((file, n) => ({ path: `${hex(10)}/${file}`, state: n < 2 ? 'done' : 'pending', reason: null }));
   const w: World = { tasks: [task('Describe pictures', 'describe-pictures', { lastRun: run('running', 12, 53) })], cover, emb, plan, items, summary: null, away: false };
   const summary = (over: Partial<RunSummary>): RunSummary => ({ kept: 12, pending: 53, failed: 0, pausedBy: null, disconnected: 0, changedProposals: 0, changedPaths: [], compatible: true, ...over });
-  if (name === 'running-active') w.summary = summary({});
+  if (name === 'running-active' || name === 'running-narrow') w.summary = summary({});
+  if (name === 'running-narrow') {
+    w.tasks[0].name = narrowTask;
+    w.tasks[0].pausedRetry = run('paused', 0, 2, { runId: 'run-narrow-retry' });
+  }
   if (name === 'running-interrupt-later') { w.summary = summary({}); w.later = { summary: summary({ pausedBy: 'interrupted' }), reply: 'slow' }; }
   if (name === 'running-queued' || name === 'running-blocking' || name === 'blocker-pause') {
     const search = task('Make searchable', 'make-searchable', { scope: { type: 'vault' }, review: false, model: { source: 'multiwell', id: 'embedding' }, output: { kind: 'embedding', field: 'embedding' },
@@ -173,7 +178,7 @@ function draw(scene: string) {
   document.getElementById('root')!.innerHTML = '';
   root = createRoot(document.getElementById('root')!);
   const start = START[scene] ?? { at: 'recovery', taskId: 'describe-pictures', runId: 'run-pics' };
-  root.render(<div className="mw-app mw-view-folder" style={{ height: '100vh' }}><Harness start={start} /></div>);
+  root.render(<div className="mw-app mw-view-folder" style={{ height: '100vh', width: scene === 'running-narrow' ? 900 : undefined, maxWidth: '100%' }}><Harness start={start} /></div>);
 }
 
 // ---- checks ----
@@ -315,6 +320,22 @@ async function checks() {
   check(!calls.some(c => c.startsWith('runSummary')), 'blocking: another vault\'s run is never read from here');
   await click('Return to My pics task');
   check(calls.includes('view:searchable'), 'blocking: Return to the task opens Make searchable');
+  // Electron's minimum content width is 900 px. Constrain this scene without resizing the other fixtures.
+  await scene('running-narrow', () => !!document.querySelector('[data-work="running"] button'), 'the work entry is shown at 900 px');
+  const narrowed = document.querySelector<HTMLButtonElement>('[data-work="running"] button');
+  const label = narrowed?.querySelector('span');
+  const fullName = `${narrowTask} · 12 of 65 complete`;
+  check(!!label && getComputedStyle(label).textOverflow === 'ellipsis' && label.scrollWidth > label.clientWidth,
+    'narrow work line: the overflowing button label ends with an ellipsis');
+  check(!!narrowed && (narrowed.getAttribute('aria-label') ?? narrowed.textContent) === fullName &&
+    narrowed.title === fullName && !label?.closest('[aria-hidden="true"]'), 'narrow work line: the full button name remains available');
+  if (narrowed) {
+    const bounds = narrowed.getBoundingClientRect();
+    const hit = document.elementFromPoint(bounds.left + bounds.width / 2, bounds.top + bounds.height / 2);
+    check(!!hit && narrowed.contains(hit) && !narrowed.disabled, 'narrow work line: the button is reachable');
+    await click(fullName);
+    check(calls.includes('view:running'), 'narrow work line: clicking opens the running job');
+  }
   document.getElementById('result')!.textContent = failures.length ? `FAIL\n${failures.join('\n')}` : 'PASS';
 }
 
