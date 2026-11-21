@@ -21,37 +21,49 @@ export function captionWords(state: RecordState): string {
   return `Original · ${accepted}${state.pending ? ` · ${waitingWords(state.pending)}` : ''}`;
 }
 
-/** Tile captions for the tiles in view. Each path is asked once per refresh, at most 120 a call; an unanswered
- *  or refused one keeps the tile's own line, so a caption never claims what the record does not say. */
+/** Tile captions for the current viewport. Each path is asked once per refresh, at most 120 a call. */
 export function useRecordCaptions(vaultId: string, view: View, refresh: string) {
   const bridge = taskBridge();
   const [states, setStates] = useState<Record<string, RecordState>>({});
   const asked = useRef(new Set<string>());
   const shown = useRef<CollectionItem[]>([]);
   const turn = useRef(0);
+  const active = useRef(false);
+  const inFlight = useRef(false);
   const viewRef = useRef(view); viewRef.current = view;
+
+  // Each IPC rechecks the vault's folder grants in main. Keep one in flight; scrolling replaces the
+  // waiting viewport rather than queuing reads that would stand in front of the next vault action.
+  const read = useCallback(() => {
+    if (!bridge?.recordStates || !vaultId || !active.current || inFlight.current) return;
+    const paths = shown.current.map(item => vaultPath(viewRef.current, item))
+      .filter((path): path is string => !!path && !asked.current.has(path));
+    const batch = [...new Set(paths)].slice(0, BATCH);
+    if (!batch.length) return;
+    batch.forEach(path => asked.current.add(path));
+    const mine = turn.current;
+    inFlight.current = true;
+    void bridge.recordStates(vaultId, batch).then(found => {
+      if (turn.current === mine && found && typeof found === 'object') setStates(held => ({ ...held, ...found }));
+    }).catch(() => {}).finally(() => {
+      inFlight.current = false;
+      readLatest.current();
+    });
+  }, [bridge, vaultId]);
+  const readLatest = useRef(read); readLatest.current = read;
 
   const want = useCallback((items: CollectionItem[]) => {
     shown.current = items;
-    if (!bridge?.recordStates || !vaultId) return;
-    const paths = [...new Set(items.map(item => vaultPath(viewRef.current, item)).filter((path): path is string => !!path && !asked.current.has(path)))];
-    const mine = turn.current;
-    for (let start = 0; start < paths.length; start += BATCH) {
-      const batch = paths.slice(start, start + BATCH);
-      batch.forEach(path => asked.current.add(path));
-      void bridge.recordStates(vaultId, batch).then(found => {
-        if (turn.current === mine && found && typeof found === 'object') setStates(held => ({ ...held, ...found }));
-      }).catch(() => {});
-    }
-  }, [bridge, vaultId]);
+    read();
+  }, [read]);
 
-  // A new vault, or work that moved on, reads the tiles in view again.
   useEffect(() => {
-    turn.current++;
-    asked.current = new Set();
+    active.current = true;
+    asked.current.clear();
     setStates({});
-    want(shown.current);
-  }, [vaultId, refresh, want]);
+    read();
+    return () => { active.current = false; turn.current++; };
+  }, [refresh, read]);
 
   const caption = useCallback((item: CollectionItem) => {
     const path = vaultPath(viewRef.current, item);

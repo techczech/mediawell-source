@@ -10,7 +10,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
-import { ALL_KINDS, MW_NAMES, kindOfPath, kindsOfScope, noun, suffix, taskBridge, unitOf, type Coverage, type DesktopModelRow, type Kind, type OfferedModel, type TaskBridge, type TaskRow, type TaskSpec } from './tasks-api';
+import { ALL_KINDS, MW_NAMES, isSpeechModel, kindOfPath, kindsOfScope, noun, suffix, taskBridge, unitOf, type Coverage, type DesktopModelRow, type Kind, type OfferedModel, type TaskBridge, type TaskRow, type TaskSpec } from './tasks-api';
 import { TaskPreparation, preparationAvailable } from './task-preparation';
 import './process-task-view.css';
 
@@ -21,6 +21,7 @@ export const SAMPLE_SIZE = 5;
  * describable wherever /usr/bin/sips exists, which is every Mac. */
 const OWN_READS: Kind[] = ['text', 'document', 'pdf', 'image', 'video'];
 const OWN_PICTURES = ['.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.heic', '.heif'];
+const SPEECH_READS: Kind[] = ['audio', 'video'];
 const OUTPUT_WORDS: Record<string, string> = { description: 'Description', tags: 'Suggested category tags', transcript: 'Transcript', match: 'Matches', embedding: 'Search vectors' };
 const listWords = (words: string[]) => words.length < 2 ? words.join('') : `${words.slice(0, -1).join(', ')} and ${words[words.length - 1]}`;
 const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
@@ -57,7 +58,7 @@ export type Eligibility = { captured: number | null; eligible: number | null; ki
 export function eligibilityOf(spec: TaskSpec, cover: Coverage | null, offered: OfferedModel[]): Eligibility {
   const offer = offered.find(entry => entry.source === spec.model.source && entry.id === spec.model.id);
   const own = spec.model.source === 'multiwell';
-  const reads = offer?.reads ?? (own ? OWN_READS : ALL_KINDS);
+  const reads = offer?.reads ?? (isSpeechModel(spec.model) ? SPEECH_READS : own ? OWN_READS : ALL_KINDS);
   const scope = spec.scope as { type: string; paths?: unknown };
   const items = (kinds: Kind[]) => kinds.reduce((sum, kind) => sum + (cover?.kinds[kind]?.items ?? 0), 0);
   let captured: number | null = null, eligible: number | null = null, kinds: Kind[] = [];
@@ -115,11 +116,11 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
   const [sampleId, setSampleId] = useState<string | null>(null), [alternative, setAlternative] = useState('');
   const alive = useRef(true), locked = useRef(false);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
-  const act = async (fn: () => Promise<void>) => {
+  const act = async (fn: () => Promise<void>, refresh = true) => {
     if (locked.current) return;
     locked.current = true; setBusy(true); setError(''); setSaid('');
     try { await fn(); } catch (e) { if (alive.current) setError(e instanceof Error ? e.message : 'The task could not be changed.'); }
-    finally { locked.current = false; if (alive.current) { setBusy(false); void work.reload(); } }
+    finally { locked.current = false; if (alive.current) { setBusy(false); if (refresh) void work.reload(); } }
   };
   useEffect(() => {
     if (!sampleId || sample?.runId === sampleId && ['finished', 'stopped', 'refused'].includes(sample.state)) return;
@@ -146,7 +147,7 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
     try { return await persist(); } finally { locked.current = false; if (alive.current) { setBusy(false); void work.reload(); } }
   };
   const scope = eligibilityOf(spec, work.loaded ? work.cover : null, work.offered);
-  const blocked = need.state === 'needs';
+  const blocked = need.state === 'needs' || isSpeechModel(spec.model) && need.state === 'unknown';
   const nothing = scope.eligible === 0;
   const named = scope.eligible === null ? null : noun(scope.eligible, scope.one, scope.many);
   const tryLabel = `Try on ${scope.eligible ? noun(Math.min(SAMPLE_SIZE, scope.eligible), scope.one, scope.many) : SAMPLE_SIZE}`;
@@ -154,7 +155,9 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
   const waiting = saved ? scope.kinds.reduce((sum, kind) => sum + (work.cover.kinds[kind]?.waitingBy?.[saved.id] ?? 0), 0) : 0;
   const ready = !busy && !!spec.instruction.trim() && !!spec.name.trim();
   const candidates = alternative.trim() ? [{ model: spec.model, instruction: spec.instruction }, { model: spec.model, instruction: alternative }] : undefined;
-  const scopeValue = spec.scope.type === 'kind' ? String((spec.scope as { kinds: string[] }).kinds[0]) : spec.scope.type === 'vault' ? 'vault' : 'captured';
+  const speech = isSpeechModel(spec.model);
+  const scopeKinds = spec.scope.type === 'kind' ? spec.scope.kinds as Kind[] : [];
+  const scopeValue = speech && scopeKinds.length > 1 ? 'recordings' : scopeKinds[0] ?? (spec.scope.type === 'vault' ? 'vault' : 'captured');
   const outputKind = spec.output.kind;
 
   return <div className="pt-work pt-task">
@@ -162,26 +165,26 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
       <div className="pt-actions"><h2>Define the work — say what you need</h2><button type="button" onClick={back}>Back to worklist</button></div>
       <h3>{spec.name || 'New task'}</h3>
       <label>Task name<input name="name" value={spec.name} onChange={e => setSpec({ ...spec, name: e.target.value })} /></label>
-      <label>What should the model do?<textarea name="instruction" value={spec.instruction} onChange={e => setSpec({ ...spec, instruction: e.target.value })} /></label>
+      {speech ? <p>{spec.instruction}</p> : <label>What should the model do?<textarea name="instruction" value={spec.instruction} onChange={e => setSpec({ ...spec, instruction: e.target.value })} /></label>}
       <div className="pt-task-scope">
         <p>Works on: <b data-scope-summary>{named ? `${named} in ${vaultName}` : 'Part of this vault'}</b> <button type="button" className="vs-btn sm" aria-expanded={scoping} onClick={() => spec.scope.type === 'selection' && onScope ? onScope(spec) : setScoping(!scoping)}>Change scope</button></p>
         <small data-eligible>{scope.captured === null ? (work.loaded ? 'The originals in this scope are counted when it runs.' : 'Counting the originals in this scope…')
           : `${noun(scope.captured, 'captured original')}; ${scope.kinds.length ? `only supported ${listWords([...new Set(scope.kinds.map(kind => unitOf([kind])[1]))])} are eligible for this task.` : 'this model can read none of them.'}`}</small>
-        {scoping && <label>Works on<select value={scopeValue} onChange={e => setSpec({ ...spec, scope: e.target.value === 'vault' ? { type: 'vault' } : { type: 'kind', kinds: [e.target.value as Kind] } })}>
-          <option value="vault">Every item in this vault</option>
+        {scoping && <label>Works on<select value={scopeValue} onChange={e => setSpec({ ...spec, scope: e.target.value === 'vault' ? { type: 'vault' } : { type: 'kind', kinds: e.target.value === 'recordings' ? SPEECH_READS : [e.target.value as Kind] } })}>
+          {speech ? <option value="recordings">Audio and video recordings</option> : <option value="vault">Every item in this vault</option>}
           {!['vault', 'kind'].includes(spec.scope.type) && <option value="captured" disabled>Saved {spec.scope.type} scope</option>}
-          {[['image', 'Pictures'], ['pdf', 'PDFs'], ['text', 'Text files'], ['document', 'Documents'], ['audio', 'Audio'], ['video', 'Video']].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          {[['image', 'Pictures'], ['pdf', 'PDFs'], ['text', 'Text files'], ['document', 'Documents'], ['audio', 'Audio'], ['video', 'Video']].filter(([id]) => !speech || SPEECH_READS.includes(id as Kind)).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
         </select></label>}
       </div>
       {!saved && (outputKind === 'description' || outputKind === 'tags')
         ? <label>Output<select value={outputKind} onChange={e => setSpec({ ...spec, output: { kind: e.target.value as 'description' | 'tags' } })}><option value="description">Description</option><option value="tags">Suggested category tags</option></select></label>
         : <p>Output: <b>{spec.output.name ?? OUTPUT_WORDS[outputKind] ?? 'A field of the record'}</b></p>}
       <label className="pt-check"><input type="checkbox" checked={spec.review} onChange={e => setSpec({ ...spec, review: e.target.checked })} /> Wait for my review before adding to the record</label>
-      <details className="pt-task-alt"><summary>Compare another instruction</summary>
+      {!speech && <details className="pt-task-alt"><summary>Compare another instruction</summary>
         <label>Second instruction for a side-by-side sample, with the same model<textarea name="alternative" value={alternative} onChange={e => setAlternative(e.target.value)} placeholder="Optional" /></label>
-      </details>
+      </details>}
       <div className="pt-actions">
-        <button type="button" className="vs-btn pri" disabled={!ready || blocked || nothing} onClick={() => void act(async () => { const task = await persist(); if (!alive.current) return; setSample(null); const started = await bridge.sample(vault, task.id, candidates); if (alive.current && started.runId) setSampleId(started.runId); })}>{tryLabel}</button>
+        {!speech && <button type="button" className="vs-btn pri" disabled={!ready || blocked || nothing} onClick={() => void act(async () => { const task = await persist(); if (!alive.current) return; setSample(null); const started = await bridge.sample(vault, task.id, candidates); if (alive.current && started.runId) setSampleId(started.runId); })}>{tryLabel}</button>}
         <button type="button" className="vs-btn" disabled={!ready} onClick={() => void act(async () => { await persist(); if (alive.current) setSaid('Saved. Nothing has run.'); })}>Save for later</button>
       </div>
       {draft && !said && <div className="pt-notice warn" data-draft>{dirty ? `Candidate ${draft.label} from the sample comparison is in this draft: not saved. Save for later makes its model and instruction this task’s new instruction version. Nothing reaches the record.` : `Candidate ${draft.label} is this task as saved. Nothing to save.`}</div>}
@@ -209,14 +212,14 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
       </div>}
       <TaskPreparation vault={vault} taskId={saved?.id ?? null} needed={canPrepare} changed={dirty} save={saveForPreparation} onActivated={() => void work.reload()} />
       <p>{need.state === 'ready' && need.where === 'leaves' ? `Items leave this Mac for ${need.provider ?? 'an external service'}; each run asks first.` : 'Nothing leaves this Mac.'} Accepted output keeps model, instruction and date.</p>
-      <label>Model<select value={`${spec.model.source}:${spec.model.id}`} onChange={e => { const [source, ...id] = e.target.value.split(':'); setSpec({ ...spec, model: { source, id: id.join(':') } }); }}>
+      {!speech && <label>Model<select value={`${spec.model.source}:${spec.model.id}`} onChange={e => { const [source, ...id] = e.target.value.split(':'); setSpec({ ...spec, model: { source, id: id.join(':') } }); }}>
         <option value="multiwell:generation">{MW_NAMES.generation} · this Mac</option>
         {!(spec.model.source === 'multiwell' && spec.model.id === 'generation') && !work.offered.some(m => m.source === spec.model.source && m.id === spec.model.id) && <option value={`${spec.model.source}:${spec.model.id}`}>{need.name}</option>}
         {work.offered.filter(m => !(m.source === 'multiwell' && ['generation', 'embedding', 'transcription'].includes(m.id))).map(m => <option key={`${m.source}:${m.id}`} value={`${m.source}:${m.id}`}>{m.name} · {m.runs === 'this-mac' ? 'this Mac' : m.provider ?? m.runs}{m.issue ? ` · ${m.issue}` : ''}</option>)}
-      </select></label>
+      </select></label>}
       <p>Duration has not been measured.</p>
       {lastRun?.state === 'waiting' && <p data-waiting>{lastRun.reason ? `${lastRun.reason} ` : ''}This task’s run is waiting. Run carries on from where it got to.</p>}
-      <button type="button" className="vs-btn pri" disabled={!ready || blocked || nothing || !!work.busy} onClick={() => void act(async () => { const task = await persist(); if (!alive.current) return; await work.run(task); })}>{runLabel}</button>
+      <button type="button" className="vs-btn pri" disabled={!ready || blocked || nothing || !!work.busy} onClick={() => void act(async () => { const task = await persist(); if (!alive.current) return; await work.run(task); if (speech && alive.current) go({ at: 'running', taskId: task.id }); }, false)}>{runLabel}</button>
       {nothing && <p>No {scope.many} in this scope. Change the scope or choose files.</p>}
     </aside>
   </div>;

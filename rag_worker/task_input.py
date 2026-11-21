@@ -158,8 +158,11 @@ def slide_pages(store, identity, keep):
 class Video:
     """One recording, open on a checked descriptor. Duration and tracks are from the bundled probe."""
 
-    def __init__(self, handle, duration, has_video):
-        self.handle, self.duration, self.has_video = handle, duration, has_video
+    def __init__(self, handle, duration, has_video, has_audio):
+        self.handle = handle
+        self.duration = duration
+        self.has_video = has_video
+        self.has_audio = has_audio
 
     def frame(self, seconds):
         """The frame at that time, or None past the last one: a container's length can run past its pictures."""
@@ -182,7 +185,7 @@ def open_video(store, identity):
             found = probe_media(handle, os.environ.get('SESSION_SEARCH_FFPROBE') or str(Path(bundled_ffmpeg()).with_name('ffprobe')))
             if not found['duration']:
                 raise SourceRefused('unsupported')
-            yield Video(handle, found['duration'], found['has_video'])
+            yield Video(handle, found['duration'], found['has_video'], found['has_audio'])
     except SourceRefused:
         raise ItemFailed(NOT_PLAYABLE) from None
 

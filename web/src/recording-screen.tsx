@@ -63,8 +63,10 @@ export function RecordingScreen({ browse, shell, player, recordings, active, tit
   const duration = mine && state.duration ? state.duration : active.duration ?? 0;
 
   const source = browse.text.text;
-  const lines = useMemo(() => source.state === 'ready' ? parseTranscript(source.body) : [], [source]);
-  const loading = source.state === 'idle' || source.state === 'loading';
+  const recorded = evidence?.read.state === 'ready' ? evidence.read.record.transcript : null;
+  const body = source.state === 'ready' ? source.body : recorded?.text;
+  const lines = useMemo(() => body ? parseTranscript(body) : [], [body]);
+  const loading = source.state === 'idle' || source.state === 'loading' || evidence?.read.state === 'loading';
   const has = lines.length > 0;
   const now = has && mine ? currentLine(lines, time) : -1;
   const followed = useRef(-1);

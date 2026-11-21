@@ -106,13 +106,18 @@ def waveform(recording_id, *, start=0, duration=120, rate=16000, cancelled=None,
 
     Provider integration may convert these bytes to an array; no filename API.
     """
+    with open_canonical(recording_id, database=database) as handle:
+        return waveform_at(handle, start=start, duration=duration, rate=rate, cancelled=cancelled, ffmpeg=ffmpeg)
+
+
+def waveform_at(handle, *, start, duration, rate=16000, cancelled=None, ffmpeg=None):
+    """Decode a bounded PCM window from a source descriptor the caller holds."""
     _interval(start, duration)
     if not isinstance(rate, int) or not 8000 <= rate <= MAX_RATE:
         raise SourceRefused('unsupported')
-    with open_canonical(recording_id, database=database) as handle:
-        return _decode(handle, ['-ss', str(start), '-t', str(duration), '-map', '0:a:0',
-            '-vn', '-ac', '1', '-ar', str(rate), '-f', 'f32le', '-c:a', 'pcm_f32le', 'pipe:1'],
-            math.ceil(duration * rate) * 4, cancelled=cancelled, ffmpeg=ffmpeg)
+    return _decode(handle, ['-ss', str(start), '-t', str(duration), '-map', '0:a:0',
+        '-vn', '-ac', '1', '-ar', str(rate), '-f', 'f32le', '-c:a', 'pcm_f32le', 'pipe:1'],
+        math.ceil(duration * rate) * 4, cancelled=cancelled, ffmpeg=ffmpeg)
 
 
 def frame_jpeg(recording_id, sample_time, *, cancelled=None, database=None, ffmpeg=None):

@@ -176,13 +176,16 @@ export const MW_NAMES: Record<string, string> = { generation: 'Qwen2.5-VL 3B', t
 export type Starter = {
   id: 'transcribe' | 'describe' | 'scans' | 'topics' | 'faces';
   name: string; says: string; works: string; kinds: Kind[]; model: string; modelId: string;
-  /** Nothing the engine can run as a task today: faces need a model MultiWell does not have; speech goes through processing. */
-  unavailable?: string; viaProcessing?: true;
+  /** Nothing the engine can run as a task today: faces need a model MultiWell does not have. */
+  unavailable?: string;
   spec?: TaskSpec;
 };
 const generation = { source: 'multiwell', id: 'generation' };
+export const isSpeechModel = (model: TaskSpec['model']) => model.source === 'multiwell' && model.id === 'transcription';
 export const STARTERS: Starter[] = [
-  { id: 'transcribe', name: 'Transcribe speech', says: 'Turn what people say into text with times.', works: 'Audio and video', kinds: ['audio', 'video'], model: 'Parakeet TDT 0.6B v3', modelId: 'transcription', viaProcessing: true },
+  { id: 'transcribe', name: 'Transcribe speech', says: 'Turn what people say into text with times.', works: 'Audio and video', kinds: ['audio', 'video'], model: 'Parakeet TDT 0.6B v3', modelId: 'transcription',
+    spec: { name: 'Transcribe speech', instruction: 'Turn speech into text with timestamps.', model: { source: 'multiwell', id: 'transcription' },
+      output: { kind: 'transcript' }, scope: { type: 'kind', kinds: ['audio', 'video'] }, review: false, schedule: 'manual' } },
   { id: 'describe', name: 'Describe pictures', says: 'Write a short description of each picture.', works: 'Pictures', kinds: ['image'], model: 'Qwen2.5-VL 3B', modelId: 'generation',
     spec: { name: 'Describe pictures', instruction: 'Describe this picture in one short paragraph: who or what is in it, where it seems to be, and any words you can read. Say only what you can see.', model: generation, output: { kind: 'description' }, scope: { type: 'kind', kinds: ['image'] }, review: true, schedule: 'manual' } },
   { id: 'scans', name: 'Read scanned text', says: 'Type out the words on scanned pages.', works: 'PDFs', kinds: ['pdf'], model: 'Qwen2.5-VL 3B', modelId: 'generation',
@@ -359,7 +362,9 @@ function taskOutcome(line: TaskLine, cover: Coverage, open: ProcessAction | null
     actions = items === 0 ? [{ do: 'files', label: 'Choose files' }]
       : counts?.review ? [{ do: 'review', label: `Review ${noun(counts.review, 'proposal')}`, taskId: task.id }]
       : counts?.failed && run ? [failuresAction(task, counts.failed)]
-      : !run ? [{ do: 'sample', label: 'Try a sample', taskId: task.id }]
+      : !run ? [isSpeechModel(task.model)
+        ? { do: 'task', label: 'Review task', taskId: task.id }
+        : { do: 'sample', label: 'Try a sample', taskId: task.id }]
       : counts?.remaining ? [{ do: 'run', label: 'Run', taskId: task.id }]
       : [{ do: 'task', label: 'Review task', taskId: task.id }];
   }
@@ -401,8 +406,9 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
   const free = (entry: TaskLine) => !taken.has(entry.task.id);
   const named = (entries: TaskLine[], starter: Starter) => entries.find(entry => entry.task.name === starter.name) ?? entries[0];
   for (const starter of STARTERS.filter(entry => entry.id !== 'faces')) {
-    const fit = (how: 'kinds' | 'chosen') => lines.filter(entry => free(entry) && doesStarter(starter, entry.task, how));
-    const line = named(fit('kinds'), starter) ?? named(fit('chosen'), starter) ?? lines.find(entry => free(entry) && entry.task.name === starter.name && mediaFits(starter, entry.task));
+    const available = lines.filter(entry => free(entry) && (starter.id !== 'transcribe' || isSpeechModel(entry.task.model)));
+    const fit = (how: 'kinds' | 'chosen') => available.filter(entry => doesStarter(starter, entry.task, how));
+    const line = named(fit('kinds'), starter) ?? named(fit('chosen'), starter) ?? available.find(entry => entry.task.name === starter.name && mediaFits(starter, entry.task));
     if (line) { bound[starter.id] = line.task.id; taken.add(line.task.id); }
   }
   const lineOf = (id: Starter['id']) => lines.find(entry => entry.task.id === bound[id]) ?? null;
@@ -412,11 +418,11 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
   for (const starter of (['describe', 'scans', 'transcribe'] as const).map(id => STARTERS.find(entry => entry.id === id)!)) {
     const line = lineOf(starter.id), total = items(starter.kinds), [one, many] = unitOf(starter.kinds);
     if (line) { outcomes.push({ ...taskOutcome(line, cover), id: `starter:${starter.id}` }); continue; }
-    if (starter.viaProcessing) {
+    if (starter.id === 'transcribe') {
       const done = kindSum(cover, starter.kinds, field('transcript'));
       outcomes.push(total === 0
         ? { id: `starter:${starter.id}`, name: starter.name, model: '', scope: `No ${many} in this scope`, status: `Choose ${many} in Files`, counts: null, open: null, actions: [{ do: 'files', label: 'Choose files' }] }
-        : { id: `starter:${starter.id}`, name: starter.name, model: onMac(starter.modelId, starter.model), scope: noun(total, one, many), status: done ? `${count(done)} transcribed · ${count(total - done)} remaining` : 'Not transcribed yet', counts: null, open: null, actions: [{ do: 'processing', label: 'Choose scope' }] });
+        : { id: `starter:${starter.id}`, name: starter.name, model: onMac(starter.modelId, starter.model), scope: noun(total, one, many), status: done ? `${count(done)} transcribed · ${count(total - done)} remaining` : 'Not transcribed yet', counts: null, open: null, actions: [{ do: 'task', label: 'Choose scope', starter: 'transcribe' }] });
       continue;
     }
     // A starter shows when there is something for it to work on; Transcribe speech always shows, to say where recordings come from.
@@ -464,7 +470,7 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
   const steps: [boolean, NextStep][] = [
     [unfinished(['image'], lineOf('describe')?.task.output.field ?? 'description'), { says: 'Describe what is in the pictures.', why: 'Try instructions on a few examples before choosing a full run.', action: { do: 'sample', label: 'Try a picture task', starter: 'describe', taskId: bound.describe } }],
     [unfinished(['pdf'], lineOf('scans')?.task.output.field ?? 'scanned-text'), { says: 'Type out the words on scanned pages.', why: 'Try instructions on a few pages before choosing a full run.', action: { do: 'sample', label: 'Try a scanned-text task', starter: 'scans', taskId: bound.scans } }],
-    [unfinished(['audio', 'video'], 'transcript'), { says: 'Turn what people say into text with times.', why: 'Choose the recordings first. Nothing runs until you start it.', action: { do: 'processing', label: 'Choose recordings' } }],
+    [unfinished(['audio', 'video'], 'transcript'), { says: 'Turn what people say into text with times.', why: 'Choose the recordings first. Nothing runs until you start it.', action: { do: 'task', label: 'Choose recordings', starter: 'transcribe', taskId: bound.transcribe } }],
     [!!plan && plan.coverage.total.embedded < plan.coverage.total.items, { says: 'Make this vault searchable by meaning.', why: 'See what will be covered before anything runs.', action: searchAction }],
   ];
   const next = steps.find(([open]) => open)?.[1] ?? { says: 'Everything listed here is in the record.', why: 'New files, or a task of your own, will show here.', action: { do: 'new', label: 'New task' } };
@@ -505,6 +511,7 @@ export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; 
  *  characters; `shortened` says when anything was. Read only: nothing here can change the record. */
 export type AcceptedEntry = { field: string; text: string; model: string; provider: string | null; instructionVersion: string; generatedAt: string };
 export type ItemRecord = {
+  transcript?: { text: string; model: string } | null;
   path: string; kind: Kind; original: 'available' | 'missing' | 'changed' | 'away'; accepted: AcceptedEntry[]; pending: number;
   /** The tasks the waiting results came from, most first. A result with no task is counted in `pending` only. Absent from older engines. */
   pendingTasks?: { taskId: string; count: number }[];

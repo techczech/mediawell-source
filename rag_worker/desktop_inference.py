@@ -166,17 +166,21 @@ def local_transcribe(path):
         return [{"start": float(t.start), "end": float(t.end), "text": t.text} for t in result.tokens]
 
 
-def local_checked_transcribe(recording, cancelled=None):
-    from .checked_transcription import transcribe as checked, pcm_tokens
+def local_pcm_cues(pcm):
+    from .checked_transcription import pcm_tokens
     require_packages("transcription")
     with _lock:
         if "transcription" not in _loaded:
             from parakeet_mlx import from_pretrained
             os.environ["HF_HUB_OFFLINE"] = "1"
             _loaded["transcription"] = from_pretrained(model_path("transcription"))
-        model = _loaded["transcription"]
-        return checked(recording, lambda pcm: [dict(start=float(t.start), end=float(t.end), text=t.text)
-                       for t in pcm_tokens(model, pcm)], cancelled=cancelled)
+        return [dict(start=float(t.start), end=float(t.end), text=t.text)
+                for t in pcm_tokens(_loaded["transcription"], pcm)]
+
+
+def local_checked_transcribe(recording, cancelled=None):
+    from .checked_transcription import transcribe as checked
+    return checked(recording, local_pcm_cues, cancelled=cancelled)
 
 
 def transcribe(recording, cancelled=None):

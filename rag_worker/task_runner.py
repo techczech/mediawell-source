@@ -535,11 +535,15 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False):
         check_size(kind_for(row['path'].rsplit('/', 1)[-1]), row['path'], store.size_of(row['path']))
     started = time.monotonic()
     seen = store.seen(row['path'])
+    speech = candidate['model'] == {'source': 'multiwell', 'id': 'transcription'}
+    before = store.file_key(row['path']) if speech else None
     identity = store.identify(row['path'])
     work = WORK[OUTPUTS[candidate['output']['kind']]]
     def still_ours():
         if revoked():
             raise _Revoked
+        if speech and before != store.file_key(row['path']):
+            raise ItemFailed('This recording changed during transcription. Nothing was written.')
 
     def between():
         still_ours()
@@ -564,7 +568,13 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False):
             if leaves:      # before anything is built from it, and before its place in the confirmation is taken
                 send.counted(identity.kind, parts[0].digest)
         return parts[0]
-    request = ModelRequest(candidate['instruction'], candidate['output']['kind'], identity.kind, suffix, lambda: content().words, pictures=lambda: content().pictures)
+    speak = None
+    if speech:
+        from .timed_transcript import transcribe
+        def speak(decoder):
+            return transcribe(job, decoder)
+    request = ModelRequest(candidate['instruction'], candidate['output']['kind'], identity.kind, suffix,
+                           lambda: content().words, pictures=lambda: content().pictures, speech=speak)
     outcome = call_model(ref, request, vault_id=run['plan']['vault_id'], send=send)
     still_ours()
     work.accept(outcome)
@@ -1547,7 +1557,15 @@ class TaskRuns:
         by_task = Counter(p['task'] for p in pending if isinstance(p.get('task'), str) and 0 < len(p['task']) <= 200)
         pending_tasks = [{'taskId': task, 'count': n} for task, n in by_task.most_common(ITEM_FIELDS)]
         original, checked = self._original_state(path, parts, record)
-        return {'path': path, 'kind': record.meta['kind'] if record else kind_for(parts[-1]), 'original': original, 'checked': checked,
+        active = (entries.get('transcript') or {}).get('active') or {}
+        transcript = active.get('text')
+        from .timed_transcript import MAX_TEXT, cues_of
+        timed = (record is not None and record.meta['kind'] in ('audio', 'video')
+                 and active.get('input_digest') == record.meta['fingerprint']
+                 and original != 'changed' and (checked or original in ('away', 'missing'))
+                 and isinstance(transcript, str) and len(transcript) <= MAX_TEXT and cues_of(transcript))
+        return {'transcript': {'text': transcript, 'model': capped(active.get('model'), 200)} if timed else None,
+                'path': path, 'kind': record.meta['kind'] if record else kind_for(parts[-1]), 'original': original, 'checked': checked,
                 'accepted': accepted, 'pending': len(pending), 'pendingTasks': pending_tasks,
                 'tags': {'person': tag_list(record.tags if record else ()), 'machine': tag_list(machine_tags)},
                 'notes': capped(record.notes if record else ''), 'revision': record._base if record else None, 'shortened': cut[0],

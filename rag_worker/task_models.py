@@ -126,6 +126,7 @@ class ModelRequest:
     read: Callable[[], bytes]       # the item's content (task_input), read only if the model wants it
     permit: Callable[[], str] | None = None     # from call_model alone: the last step before an item leaves
     pictures: Callable[[], tuple] = tuple       # the `Picture`s of a PDF or a video (task_input)
+    speech: Callable | None = None             # run the local decoder on a checked recording
 
 
 @dataclass(frozen=True)
@@ -493,16 +494,16 @@ def _picture_copy(data, suffix, convert):
 
 
 class MultiWellSource:
-    """MultiWell's own models. It calls `local_generate` and the embedding space's own encoder, never
-    `generate` or `encode`: those follow Settings to another computer, so a task could leave this Mac
-    without the check seeing it. The embedding model is not on the list of what can read an item:
-    it is not a model to give an instruction to, and only a task that makes vectors names it."""
+    """MultiWell's own models use explicit local inference. The embedding and speech models
+    have fixed outputs, so only the generation model is offered for general instructions."""
 
     def info(self, ref):
         from .desktop_models import CATALOGUE
         if ref.id == 'embedding':
             from .embedding_space import space_for
             return ModelInfo(CATALOGUE['embedding']['repo'], READS_PICTURES | {'audio'}, THIS_MAC, space=space_for(ref.key).id)
+        if ref.id == 'transcription':
+            return ModelInfo(CATALOGUE['transcription']['repo'], frozenset({'audio', 'video'}), THIS_MAC)
         if ref.id != 'generation':
             raise ModelRefused('This model is not one MultiWell can use for tasks.')
         return ModelInfo(CATALOGUE['generation']['repo'], READS_PICTURES, THIS_MAC, pictures=local_pictures())
@@ -528,6 +529,11 @@ class MultiWellSource:
                 raise ModelRefused('This model only makes search vectors.')
             from .embedding_space import space_for
             return ModelResult(payload=space_for(ref.key).encode(request.read()))
+        if ref.id == 'transcription':
+            if request.output != 'transcript' or request.speech is None:
+                raise ModelRefused('This model only transcribes recordings.')
+            from .desktop_inference import local_pcm_cues
+            return ModelResult(text=request.speech(local_pcm_cues))
         from .desktop_inference import local_generate
         prompt, picture = item_prompt(request)
         if not picture:

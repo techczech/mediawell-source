@@ -58,7 +58,8 @@ window.archiveDesktop = {
   version: 'synthetic-renderer',
   tasks: {
     list: async () => structuredClone(W.tasks), coverage: async () => cover(),
-    searchPlan: async () => structuredClone(plan), searchReadiness: async () => structuredClone(plan), searchCoverage: async () => structuredClone(emb),
+    searchPlan: async () => { calls.push('searchPlan'); return structuredClone(plan); },
+    searchReadiness: async () => structuredClone(plan), searchCoverage: async () => { calls.push('searchCoverage'); return structuredClone(emb); },
     models: async () => ({ models: [], states: { lmstudio: 'not-running' } }),
     receipts: async (vault: string) => {
       calls.push(`receipts:${vault}`); inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
@@ -139,6 +140,7 @@ async function checks() {
   check(calls.includes('view:complete') && text().includes('Return later — done and remaining') && enabled('Back to worklist') && !document.querySelector('.pt-work'), 'reopen: its own view, not a block above the worklist');
   const reopen = card('reopen')!;
   check(!!card('saved') && maxInFlight === 1 && calls.filter(c => c.startsWith('receipts:')).join() === `receipts:${hex(1)}`, 'reopen: both tasks use one request for this vault');
+  check(calls.filter(c => c === 'searchPlan').length === 1 && !calls.includes('searchCoverage'), 'reopen: the search plan supplies coverage without another inventory walk');
   check(text().includes('Last work on My pics') && (reopen.textContent ?? '').includes('Describe places and visible writing'), 'reopen: names the vault and the task');
   const n = addsUp('reopen', reopen);
   check(n.completed === 12 && n.scope === 65 && n.accepted === 3 && n.awaiting === 9 && n.remaining === 53 && n.failed === 0, `reopen: the synthetic counts (${JSON.stringify(n.rows)})`);

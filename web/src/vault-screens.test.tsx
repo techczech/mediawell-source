@@ -276,6 +276,7 @@ const silentWav = () => {
 const mediaSrc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src')!;
 Object.defineProperty(HTMLMediaElement.prototype, 'src', { configurable: true, get() { return mediaSrc.get!.call(this); }, set(value: string) { mediaSrc.set!.call(this, /\/api\/browse\/items\/.+\/content/.test(value) ? silentWav() : value); } });
 const picsItem = (url: string) => { const m = url.match(/^\/api\/browse\/items\/([0-9a-f]{32})\/([0-9a-f]{32})\//); const held = m && locations.get(m[1]); return held ? { locationId: m![1], itemId: m![2], revision: hex(Number(BigInt('0x' + m![2]) - BigInt(held.serial * 1000)) + 1, 64), name: held.names?.[Number(BigInt('0x' + m![2]) - BigInt(held.serial * 1000))] } : null; };
+let linkInterviewTranscript = true;
 const TRANSCRIPT = '[12:20] Interviewer: Where was the footbridge?\n[12:40] Speaker: Near the second lock, I think, but I am not sure.\n[13:05] Interviewer: And the boats?';
 /** A made-up picture of a canal and a footbridge, as the JPEG the engine's preview route sends. */
 let canal: Promise<Blob> | null = null;
@@ -299,7 +300,7 @@ async function sourceFetch(url: string): Promise<Response | null> {
     return respond({ ...ref, mime: 'application/pdf', offset, length: part.length, sizeBytes: madePdf.length, eof: offset + part.length >= madePdf.length, data: btoa(part) });
   }
   const link = { target: ref, text: { locationId: item.locationId, itemId: hex(1, 32), revision: hex(1, 64), name: 'Interview-01 transcript.txt', folder: null, locationName: 'Pictures' }, origin: 'associated-source-text', confirmedBy: 'person', remembered: true, linkedAt: '2026-11-10T09:00:00Z', availability: 'available' };
-  if (/\/association\?/.test(url)) return respond({ target: ref, association: item.name === 'Interview-01.wav' ? link : null });
+  if (/\/association\?/.test(url)) return respond({ target: ref, association: item.name === 'Interview-01.wav' && linkInterviewTranscript ? link : null });
   if (/\/associated-text\?/.test(url) && item.name === 'Interview-01.wav') return respond({ association: link, mime: 'text/plain', text: TRANSCRIPT });
   return null;
 }
@@ -898,6 +899,21 @@ async function checks() {
     check(q('.rc-body > .sr') && q('.rc-body > .rc-tr'), 'the record is a column beside the transcript');
     check(text('[data-part=note]').includes('You have not written a note.') && !q('[data-part=pending]'), 'no note and nothing waiting are said plainly');
     check(text('.sr-foot') === 'Back to Explore', 'the way back to Explore is offered');
+  });
+
+  await sourceSection('source: vault-generated transcript and timed playback', async () => {
+    linkInterviewTranscript = false;
+    files.records[INTERVIEW] = { ...audioRecord(INTERVIEW), transcript: {
+      model: 'Parakeet', text: 'WEBVTT\n\n00:12:20.840 --> 00:12:22.050\n2020\n\n00:12:40.000 --> 00:12:44.000\nNear the second lock.\n',
+    } };
+    try {
+      await intoPics();
+      await openHit('Interview-01.wav');
+      await until(() => text('.rc-ln.now').includes('Near the second lock.'), 'the vault transcript is open at the search moment');
+      await click('.rc-ln', '2020', false);
+      const position = () => Number((q('input[aria-label="Position in the recording"]') as HTMLInputElement)?.value);
+      await until(() => Math.abs(position() - 740.8) < .15, 'a transcript cue seeks with its fractional time');
+    } finally { linkInterviewTranscript = true; }
   });
 
   // ---- Playlists of source moments and links across media (ticket 15) ----

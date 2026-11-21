@@ -667,6 +667,71 @@ class RunnerTests(Base):
 
 
 @unittest.skipUnless(HAS_SIPS, 'needs macOS sips')
+class VaultSpeechTests(Base):
+    def test_speech_writes_a_timed_record_and_exact_words_find_its_moment(self):
+        fixture = ROOT / 'desktop/teaching-example/synthetic-harbour-briefing.m4a'
+        source = write(self.one, 'briefing.m4a', fixture.read_bytes())
+        write(self.one, 'broken.m4a', b'not a recording')
+        paths = [f'{ONE}/briefing.m4a', f'{ONE}/broken.m4a']
+        task = self.verb('create', spec=spec(name='Transcribe speech', model={'source': 'multiwell', 'id': 'transcription'},
+                                              output={'kind': 'transcript'}, scope={'type': 'selection', 'paths': paths}, review=False))
+        # The checked decoder opens and probes real originals. Only Parakeet's model call is replaced.
+        def infer(pcm):
+            self.assertGreater(len(pcm), 64000)
+            return [{'start': 4.0, 'end': 5.0, 'text': ' Green'}, {'start': 5.0, 'end': 6.0, 'text': ' lighthouse.'}]
+
+        before = self.tree()
+        with mock.patch('rag_worker.desktop_models.model_state', return_value={'status': 'ready', 'packages_ready': True}), \
+             mock.patch('rag_worker.desktop_inference.local_pcm_cues', side_effect=infer):
+            self.verb('run', taskId=task['id'])
+            self.assertEqual(len(self.manager.started), 1, 'the built-in speech model can admit a vault task')
+            run = self.work()
+        self.assertEqual((run['done'], run['failed']), (1, 1))
+        failure, = self.verb('failures', runId=run['runId'])['failures']
+        self.assertEqual(failure['path'], paths[1])
+        self.assertIn('recording could not be read', failure['reason'])
+        record = self.store().load(paths[0])
+        self.assertIn('Green lighthouse.', record.machine_entry('transcript')['active']['text'])
+        place = self.place()
+        read_place = Place(VAULT, place.record, place.folders, place.epoch, (ONE, TWO))
+        read = lambda: handle(self.manager, read_place, 'itemRecord', {'path': paths[0]})
+        self.assertIn('Green lighthouse.', read()['transcript']['text'])
+        self.assertEqual(self.verb('receipts')['receipts'][task['id']]['accepted'], 1)
+        hit, = runner.find_words([self.place()], 'green lighthouse')['hits']
+        self.assertEqual((hit['path'], hit['place']), (paths[0], {'start': 4.0, 'end': 6.0}))
+        self.assertEqual(self.tree(), before)
+        source.write_bytes(b'replacement')
+        self.assertEqual(runner.find_words([self.place()], 'green lighthouse')['hits'], [])
+        self.assertIsNone(read()['transcript'])
+
+
+    def test_long_original_keeps_late_word_times_across_pcm_windows(self):
+        from rag_worker.checked_media import bundled_ffmpeg
+        fixture = ROOT / 'desktop/teaching-example/synthetic-harbour-briefing.m4a'
+        recording = self.one / 'interview.m4a'
+        subprocess.run([bundled_ffmpeg(), '-v', 'error', '-stream_loop', '-1', '-i', str(fixture),
+                        '-t', '612', '-c', 'copy', str(recording)], check=True, capture_output=True)
+        path = f'{ONE}/interview.m4a'
+        task = self.verb('create', spec=spec(name='Transcribe speech', model={'source': 'multiwell', 'id': 'transcription'},
+                                              output={'kind': 'transcript'}, scope={'type': 'item', 'path': path}, review=False))
+        windows = []
+
+        def infer(pcm):
+            seconds = len(pcm) / 64000
+            windows.append(seconds)
+            if len(windows) == 6:
+                return [{'start': 80.0, 'end': 82.0, 'text': ' Silver lantern.'}]
+            return [{'start': 9.0, 'end': 11.0, 'text': ' Early words.'}]
+
+        with mock.patch('rag_worker.desktop_models.model_state', return_value={'status': 'ready', 'packages_ready': True}), \
+             mock.patch('rag_worker.desktop_inference.local_pcm_cues', side_effect=infer):
+            self.verb('run', taskId=task['id'])
+            state = self.work()
+        self.assertEqual((state['done'], state['failed'], len(windows)), (1, 0, 6))
+        hit, = runner.find_words([self.place()], 'silver lantern')['hits']
+        self.assertEqual((hit['path'], hit['place']), (path, {'start': 605.0, 'end': 607.0}))
+
+
 class ConversionBoundsTests(unittest.TestCase):
     """What sips is asked to decode, and what its JPEG must be before anything uses it. A stand-in
     `sips` answers the size question as told and converts with the real one, or hands back a given file."""
