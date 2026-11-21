@@ -1063,6 +1063,105 @@ class RouteTests(SearchBase):
         self.assertEqual(newer.status_code, 200, newer.text)
         self.assertEqual([hit['name'] for hit in newer.json()['hits']], ['Canal-3.txt'])
 
+    def test_a_stalled_file_name_listing_leaves_other_vaults_searchable(self):
+        import httpx
+        from fastapi import FastAPI
+        from rag_worker import browse_api, vault_index
+        from rag_worker.vault_record import RecordStore
+
+        write(self.one, 'Canal-held.txt')
+        other = self.base_path / 'other-originals'
+        other_record = self.base_path / 'other-records'
+        write(other, 'Canal-available.txt')
+        other_record.mkdir()
+        indexes.open(OTHER_VAULT)
+        self.addCleanup(indexes.close, OTHER_VAULT)
+
+        def checked(path):
+            info = path.stat()
+            return dict(path=str(path), device=str(info.st_dev), inode=str(info.st_ino))
+
+        first = self.place()
+        vault = dict(vaultId=VAULT, epoch=first.epoch, record=first.record, folders=list(first.folders))
+        available = dict(vaultId=OTHER_VAULT, epoch=1, record=checked(other_record),
+                         folders=[dict(id=ONE, **checked(other))])
+        app = FastAPI()
+        app.include_router(browse_api.control)
+        originals = RecordStore.originals
+        release = threading.Event()
+        walks = []
+
+        async def exercise():
+            loop = asyncio.get_running_loop()
+            stalled = asyncio.Event()
+            first_disconnect, waiting_disconnect = asyncio.Event(), asyncio.Event()
+            waiting_seen = asyncio.Event()
+
+            def held(store, **kwargs):
+                walks.append(store.root)
+                if store.root != other_record:
+                    loop.call_soon_threadsafe(stalled.set)
+                    if not release.wait(5):
+                        raise AssertionError('fixture directory was never released')
+                yield from originals(store, **kwargs)
+
+            def transport(disconnect, watched=None):
+                async def route(scope, receive, send):
+                    complete = False
+
+                    async def inbound():
+                        nonlocal complete
+                        if not complete:
+                            message = await receive()
+                            complete = not message.get('more_body', False)
+                            return message
+                        await disconnect.wait()
+                        if watched is not None:
+                            watched.set()
+                        return {'type': 'http.disconnect'}
+
+                    await app(scope, inbound, send)
+
+                return route
+
+            def client(asgi):
+                return httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url='http://fixture',
+                                         headers={browse_api.CONTROL_HEADER: 'made-up-control'})
+
+            body = {'method': 'names', 'vaults': [vault], 'query': 'canal'}
+            route = '/api/browse-control/find'
+            with mock.patch.object(RecordStore, 'originals', held):
+                async with (client(transport(first_disconnect)) as old_client,
+                            client(transport(waiting_disconnect, waiting_seen)) as waiting_client,
+                            client(app) as new_client):
+                    old = asyncio.create_task(old_client.post(route, json=body))
+                    try:
+                        await asyncio.wait_for(stalled.wait(), 2)
+                        first_disconnect.set()
+                        waiting = asyncio.create_task(waiting_client.post(route, json=body))
+                        waiting_disconnect.set()
+                        await asyncio.wait_for(waiting_seen.wait(), 1)
+                        done, _ = await asyncio.wait([waiting], timeout=.25)
+                        found = await asyncio.wait_for(new_client.post(route, json=body | {'vaults': [vault, available]}), 1.5)
+                        self.assertIn(waiting, done, 'a disconnected request must leave the gate queue promptly')
+                        self.assertEqual(waiting.result().json()['vaults'], [])
+                        self.assertEqual(found.status_code, 200, found.text)
+                        answer = found.json()
+                        self.assertEqual([hit['name'] for hit in answer['hits']], ['Canal-available.txt'])
+                        self.assertEqual(answer['vaults'][0], {
+                            'vault_id': VAULT, 'searched': False, 'message': 'An earlier listing of this vault is still running.',
+                        })
+                        self.assertTrue(answer['vaults'][1]['searched'])
+                        self.assertEqual(walks.count(other_record), 1)
+                        self.assertEqual(len(walks), 2, 'the stalled vault was walked only once')
+                    finally:
+                        release.set()
+                        await old
+
+        with (mock.patch.object(browse_api, 'CONTROL', 'made-up-control'),
+              mock.patch.object(vault_index, 'NAME_SEARCH_SECONDS', .5)):
+            asyncio.run(exercise())
+
     def test_file_name_page_round_robins_three_vaults_and_keeps_their_counts(self):
         def checked(path):
             info = path.stat()

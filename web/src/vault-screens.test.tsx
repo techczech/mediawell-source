@@ -188,6 +188,7 @@ const runningTask = { id: 'describe-pictures', name: 'Describe pictures', instru
 const failedTask = { ...runningTask, lastRun: { ...runningTask.lastRun, runId: 'run-failed', state: 'finished', total: 2, done: 0, failed: 2, remaining: 0, finishedAt: '2026-11-10T10:00:00Z' }, outstandingFailed: 2 };
 const FAILED = [{ path: picsPath('Canal-01.jpg'), kind: 'image', reason: 'The model could not read this one.' }, { path: picsPath('Street-02.jpg'), kind: 'image', reason: null }];
 const noSearch = () => ({ kinds: {}, total: { items: files.items, embedded: 0, changed: 0, waiting: files.items, places: 0, words: 0 }, removed: 0, compatible: true });
+const namesWalk = { holding: false, started: false, request: undefined as string | undefined, cancelled: [] as string[], finish: () => {} };
 const tasksFake = {
   list: async () => files.running ? [runningTask] : files.failed ? [failedTask] : [],
   failures: async (_vault: string, _run: string, offset = 0, reason?: string | null | (string | null)[]) => ({ failures: offset ? [] : FAILED.filter(row => reason === undefined || (Array.isArray(reason) ? reason : [reason]).includes(row.reason)) }),
@@ -204,7 +205,15 @@ const tasksFake = {
   itemRecord: async (_vault: string, path: string) => { files.calls.push(`itemRecord:${path.split('/').pop()}`); const found = files.records[path] ?? bare(path); return files.away.size ? { ...found, original: 'away', checked: false } : { ...found, checked: true }; },
   // Triage asks for the queue of one task: the fake answers an empty page and remembers which task it was.
   reviewItems: async (_vault: string, taskId: string) => { files.calls.push(`reviewItems:${taskId}`); return { items: [], nextOffset: null, unreadable: 0 }; },
-  find: async (vaults: string[], request: { query?: string; method?: string }) => { files.calls.push(`find:${request.query}:${request.method ?? 'meaning'}`); return sourceHits(vaults, request.method); },
+  find: async (vaults: string[], request: { query?: string; method?: string; searchId?: string }) => {
+    files.calls.push(`find:${request.query}:${request.method ?? 'meaning'}`);
+    if (request.method === 'names' && namesWalk.holding) {
+      namesWalk.request = request.searchId;
+      await new Promise<void>(resolve => { namesWalk.finish = resolve; namesWalk.started = true; });
+    }
+    return sourceHits(vaults, request.method);
+  },
+  cancelFind: async (id: string) => { namesWalk.cancelled.push(id); },
   recordStates: async (_vault: string, paths: string[]) => {
     files.calls.push(`recordStates:${paths.length}`);
     return Object.fromEntries(paths.map(path => [path, files.records[path] ? { fields: files.records[path].accepted.map(entry => entry.field), pending: files.records[path].pending } : { fields: [], pending: 0 }]));
@@ -889,6 +898,25 @@ async function checks() {
   /** Back out of a viewer, Explore or Process to Your vaults, whatever the section left open. */
   const outToHome = async () => { for (let step = 0; step < 4 && !q('.vs-name'); step++) { if (!q('.vf-places') && !q('.aw-back')) break; if (q('.vf-places button[aria-pressed=true]')?.textContent !== 'Files' && q('.vf-places')) byText('.vf-places button', 'Files')?.click(); else q('.aw-back')?.click(); await delay(80); } };
   const sourceSection = (name: string, run: () => Promise<void>) => filesSection(name, async () => { plantSources(); try { await run(); } finally { await outToHome(); } });
+
+  await sourceSection('leaving Explore cancels its pending File names search', async () => {
+    await intoPics();
+    await click('.vf-places button', 'Explore');
+    await click('button[aria-pressed]', 'File names');
+    const input = await until(() => q('.mx-ex-find input[aria-label=Find]') as HTMLInputElement | null, 'the Explore find box');
+    namesWalk.holding = true;
+    try {
+      await typeInto(input, 'canal');
+      input.form!.requestSubmit();
+      await until(() => namesWalk.started, 'the File names request starts');
+      await click('.vf-places button', 'Files');
+      same(namesWalk.cancelled, [namesWalk.request], 'leaving Explore cancels the pending search');
+      check(typeof namesWalk.request === 'string' && !!namesWalk.request, 'the cancellation names the pending search');
+    } finally {
+      namesWalk.holding = false;
+      namesWalk.finish();
+    }
+  });
 
   await sourceSection('source: picture', async () => {
     await intoPics();
