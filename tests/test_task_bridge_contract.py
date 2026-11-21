@@ -1,0 +1,21 @@
+import json
+from pathlib import Path
+import unittest
+
+from rag_worker.task_runner import READ_ONLY_VERBS, VERBS
+
+
+class TaskBridgeContractTests(unittest.TestCase):
+    def test_engine_verbs_and_lock_policy_match_the_bridge_contract(self):
+        path = Path(__file__).resolve().parents[1] / 'desktop' / 'mediawell-task-bridge-contract.json'
+        contract = json.loads(path.read_text(encoding='utf-8'))
+        self.assertSetEqual(
+            set(VERBS),
+            {verb for verb, entry in contract.items() if entry['surface'] in ('shared', 'engine')},
+            'Engine VERBS',
+        )
+        self.assertSetEqual(
+            set(READ_ONLY_VERBS),
+            {verb for verb, entry in contract.items() if entry['lockFree']},
+            'Engine READ_ONLY_VERBS',
+        )
