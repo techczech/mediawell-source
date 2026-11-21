@@ -237,7 +237,12 @@ test('staging, the app and the package inspector agree on native identities', { 
   const compare = files => compareResources({ packaged, staged: path.join(fixture.resources, 'runtime'), patterns: ['**/*'], manifest: runtimeManifest, native: { prefix: 'base-engine/', files } });
   const result = await compare(fixture.files);
   assert.equal(result.ok, true, JSON.stringify(result));
-  assert.equal(result.nativeVerified, 1, 'the re-signed extension matches its recorded identity (the library re-signs to the same bytes)');
+  const resigned = [];
+  for (const rel of NATIVES) {
+    if (sha(await fs.readFile(path.join(packaged, 'base-engine', rel))) !== fixture.files[rel].sha256) resigned.push(rel);
+  }
+  assert.ok(resigned.includes(SO), 'the extension needs the native identity check');
+  assert.equal(result.nativeVerified, resigned.length, 'every byte-changing signature was verified by native identity');
   // Without a recorded identity a re-signed base native is a difference, although the
   // generic comparison alone would call the two files the same native code.
   const withoutRecord = { ...fixture.files, [SO]: { sha256: fixture.files[SO].sha256, bytes: fixture.files[SO].bytes } };

@@ -21,11 +21,20 @@ def transcribe(recording, cancelled=None):
     return checked_transcription.transcribe(recording, lambda pcm: [dict(start=0,end=1.5,text='synthetic tone')], cancelled=cancelled)
 desktop_inference.local_checked_transcribe = transcribe
 
-# Fixture readiness follows the explicit restart only. Tiny wheels do not provide
-# real embedding packages or weights; inference remains the inherited synthetic adapter.
-if os.environ['SESSION_SEARCH_TOKEN'] == 'synthetic-preparation-two':
-    from rag_worker import desktop_models
-    _original_model_state = desktop_models.model_state
-    def _synthetic_model_state(key):
-        return {**_original_model_state(key), 'status': 'ready', 'packages_ready': True}
-    desktop_models.model_state = _synthetic_model_state
+# The test installs tiny wheels. The engine can report the fixture's search
+# capability ready only after the explicit restart, independent of local ML installs.
+from rag_worker import desktop_models
+
+_original_model_state = desktop_models.model_state
+
+
+def _synthetic_model_state(key):
+    state = _original_model_state(key)
+    if key != 'embedding':
+        return state
+    ready = os.environ['MEDIAWELL_FIXTURE_SEARCH_READY'] == '1'
+    return {**state, 'status': 'ready' if ready else 'absent', 'packages_ready': ready,
+            'package_detail': None if ready else 'The fixture search packages have not been prepared.'}
+
+
+desktop_models.model_state = _synthetic_model_state

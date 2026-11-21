@@ -71,33 +71,43 @@ def wav_bytes(pcm):
 
 def transcribe(recording, decode, *, overlap=15, cancelled=None):
     from .checked_media import waveform
-    duration = float(recording['duration'])
-    if not math.isfinite(duration) or duration <= 0:
-        raise SourceRefused('unsupported')
-    cues = []
     with source_check(recording, cancelled) as bound:
         if not bound:
             raise SourceRefused('unavailable')
-        start = 0.0
-        while start < duration:
-            poll(cancelled)
-            length = min(120, duration - start)
-            pcm = waveform(recording['id'], start=start, duration=length, rate=16000, cancelled=cancelled)
-            actual = len(pcm) / (16000 * 4)
-            rows = decode(pcm)
-            poll(cancelled)
-            # Midpoint ownership splits the overlap once, independent of punctuation
-            # or repeated words. Provider timestamps are local to each decoded window.
-            left = start + (overlap / 2 if start else 0)
-            right = start + length - (overlap / 2 if start + length < duration else 0)
-            for row in rows:
-                a, b, text = float(row['start']), float(row['end']), row['text']
-                if not math.isfinite(a) or not math.isfinite(b) or not 0 <= a <= b <= min(length, actual) + .001 or not isinstance(text, str):
-                    raise SourceRefused('unsupported')
-                midpoint = start + (a + b) / 2
-                if left <= midpoint and (midpoint < right or start + length >= duration):
-                    cues.append(dict(start=start+a, end=min(duration,start+b), text=text))
-            if start + length >= duration:
-                break
-            start += 120 - overlap
+        return windowed(float(recording['duration']), lambda **window: waveform(recording['id'], **window),
+                        decode, overlap=overlap, cancelled=cancelled)
+
+
+def windowed(duration, read, decode, *, overlap=15, cancelled=None):
+    """Decode overlapping PCM windows and keep each word in exactly one window."""
+    if not math.isfinite(duration) or duration <= 0:
+        raise SourceRefused('unsupported')
+    cues = []
+    start = 0.0
+    while start < duration:
+        poll(cancelled)
+        length = min(120, duration - start)
+        pcm = read(start=start, duration=length, cancelled=cancelled, allow_empty=True)
+        if not pcm:
+            if start == 0:
+                raise SourceRefused('unsupported')
+            # A container can outlast its audio track. Prior PCM has already been processed.
+            break
+        actual = len(pcm) / (16000 * 4)
+        rows = decode(pcm)
+        poll(cancelled)
+        # Midpoint ownership splits the overlap once, independent of punctuation
+        # or repeated words. Provider timestamps are local to each decoded window.
+        left = start + (overlap / 2 if start else 0)
+        right = start + length - (overlap / 2 if start + length < duration else 0)
+        for row in rows:
+            a, b, text = float(row['start']), float(row['end']), row['text']
+            if not math.isfinite(a) or not math.isfinite(b) or not 0 <= a <= b <= min(length, actual) + .001 or not isinstance(text, str):
+                raise SourceRefused('unsupported')
+            midpoint = start + (a + b) / 2
+            if left <= midpoint and (midpoint < right or start + length >= duration):
+                cues.append(dict(start=start+a, end=min(duration,start+b), text=text))
+        if start + length >= duration:
+            break
+        start += 120 - overlap
     return sorted(cues, key=lambda cue: (cue['start'], cue['end']))

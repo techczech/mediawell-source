@@ -104,6 +104,13 @@ function world(name: string): World {
     w.plan = { ...w.plan, items: w.emb.total.items, coverage: w.emb, model: { ...w.plan.model, name: 'EmbeddingGemma 2' },
       blocked: name === 'process-attention' || mixed ? 'Another job is using the worker. MultiWell will check again.' : null,
       blocker: name === 'process-attention' || mixed ? { operation: 'task', vaultId: hex(4), vaultName: 'Another vault', taskName: 'Describe pictures', state: 'processing', phase: 'task', completed: 18, queued: 65 } : null };
+    if (name.startsWith('process-speech')) {
+      w.cover = { kinds: kinds(5, 0, 0, 0, 0), unreadable_records: 0 };
+      w.emb = { kinds: { audio: embed(5) }, total: embed(5), removed: 0, compatible: true };
+      w.plan = { ...w.plan, items: 5, coverage: w.emb };
+      if (name === 'process-speech-saved') w.tasks = [task('Interview transcripts', ['audio', 'video'],
+        { source: 'multiwell', id: 'transcription' }, { output: { kind: 'transcript', field: 'transcript' } })];
+    }
     if (name === 'task-needs') w.models[2] = own('generation', 'Grounded answers', 3.1, 'absent');
     if (name === 'task-packages' || name.startsWith('task-prepare')) w.models[2] = own('generation', 'Grounded answers', 3.1, 'ready', { packages_ready: false, package_detail: 'local_generation (mlx_vlm, mlx)' });
     if (name === 'task-waiting') w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('waiting', 12, 53, { reason: 'Grounded answers could not run on this Mac yet.' }) })];
@@ -187,8 +194,9 @@ const CHANGED_REASON = 'This file has changed since its record was made. Nothing
 const failedOf = (id: string): FailedItem[] => W.failed ?? Array.from({ length: W.tasks.find(t => t.lastRun?.runId === id)?.lastRun?.failed ?? 0 }, (_, n) => ({ path: `${hex(10)}/Picture-${n + 1}.jpg`, kind: 'image' as const, reason: GENERIC_REASON }));
 const matches = (reason: string | null, filter: ReasonFilter) => (Array.isArray(filter) ? filter : [filter]).includes(reason);
 /** As the engine answers: the plan, and the run of the whole-vault embedding task that Make searchable uses (task_runner._search_run). */
-const searchAnswer = () => { const whole = W.tasks.find(t => t.output.kind === 'embedding' && t.scope.type === 'vault');
-  return { ...structuredClone(W.plan), searchRun: whole?.lastRun ? { taskId: whole.id, runId: whole.lastRun.runId, state: whole.lastRun.state } : null }; };
+const searchAnswer = (vault: string) => { const whole = W.tasks.find(t => t.output.kind === 'embedding' && t.scope.type === 'vault');
+  const coverage = structuredClone(FIND_COVER[vault] ?? W.plan.coverage);
+  return { ...structuredClone(W.plan), items: coverage.total.items, coverage, searchRun: whole?.lastRun ? { taskId: whole.id, runId: whole.lastRun.runId, state: whole.lastRun.state } : null }; };
 let removeFails = false;
 
 // ---- Organise (ticket 14): saved organisation and a person's categories, as the engine answers them ----
@@ -302,7 +310,7 @@ window.archiveDesktop = {
   runtimeSetup,
   openSettings: async (section?: string) => { calls.push(`settings:${section ?? ''}`); return true; },
   tasks: {
-    list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async () => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(); }, searchReadiness: async () => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(); },
+    list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async (vault: string) => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(vault); }, searchReadiness: async (vault: string) => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(vault); },
     pauseBlocking: async () => { calls.push('pauseBlocking'); if (W.pauseRefusal) throw new Error(`Error invoking remote method 'mediawell:task-pauseBlocking': BrowseRefused: ${W.pauseRefusal}`); return { paused: true, vaultName: 'Research archive', state: 'running' }; }, searchCoverage: async (vault: string) => structuredClone(FIND_COVER[vault] ?? W.emb),
     models: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm } }),
     create: async (_vault: string, spec: TaskSpec) => { calls.push(`create:${spec.name}`); const row = task(spec.name, (spec.scope as { kinds: string[] }).kinds, spec.model); W.tasks.push(row); return row; },
@@ -619,6 +627,16 @@ async function checks() {
   check(rowText('starter:describe').includes('1,480 pictures') && rowText('starter:scans').includes('2,181 PDFs') && rowText('searchable').includes('4,461 items') && rowText('starter:transcribe').includes('5 recordings'), 'mixed: the 4,461-item archive keeps readable, formatted counts');
   check(rowText('starter:describe').includes('Not run yet') && !!row('starter:describe')?.querySelector('button.vs-btn') && rowText('starter:transcribe').includes('Choose scope') && rowText('searchable').includes('Show blocker'), 'mixed: every row has its direct action');
   check(status().startsWith('Research archive · 0 of 4,461 searchable by meaning · Records: Research archive record'), 'mixed: bottom status uses formatted counts');
+  await act('starter:transcribe', 'Choose scope');
+  check(await until(() => text().includes('Parakeet TDT 0.6B v3') && text().includes('5 recordings in Research archive')
+    && text().includes('Output: Transcript') && !calls.includes('processing')), 'speech opens a vault task scoped to recordings');
+  await scene('process-speech', 'Work on this archive');
+  await click('Choose recordings');
+  check(await until(() => text().includes('Output: Transcript') && !calls.includes('processing')), 'speech recommendation opens the same vault task');
+  await scene('process-speech-saved', 'Work on this archive');
+  await click('Choose recordings');
+  check(await until(() => document.querySelector<HTMLInputElement>('[name=name]')?.value === 'Interview transcripts'),
+    'speech recommendation reopens the saved task after package preparation');
   await scene('process-review', 'Work on this archive');
   noPanelWords('review');
   check(rowText('starter:describe').includes('12 proposals awaiting review · 53 remaining') && !!buttons('Review 12 proposals').length, 'review: proposals and remaining work are counted, Review is direct');

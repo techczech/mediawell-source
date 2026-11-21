@@ -6,7 +6,9 @@ const path=require('node:path');
 const {spawn}=require('node:child_process');
 const root=path.resolve(__dirname,'../..');
 test('guided import in the actual hidden renderer', {timeout:90000},async()=>{
-  const scratch=await fs.mkdtemp(path.join(root,'.build/mediawell-guided-import/renderer-'));
+  const base=path.join(root,'.build/mediawell-guided-import');
+  await fs.mkdir(base,{recursive:true});
+  const scratch=await fs.mkdtemp(path.join(base,'renderer-'));
   try {
     const {build}=await import('../../web/node_modules/esbuild/lib/main.js');
     await build({entryPoints:[path.join(root,'web/src/mediawell-views.test.tsx')],outfile:path.join(scratch,'fixture.js'),bundle:true,platform:'browser',format:'iife',jsx:'automatic',conditions:['browser','style'],define:{'process.env.NODE_ENV':'"production"'}});

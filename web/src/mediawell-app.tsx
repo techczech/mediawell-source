@@ -399,7 +399,7 @@ export default function MediaWellApp() {
   // Your vaults is read again each time it is shown, and New vault reads the names already used.
   useEffect(() => { if(atHome||creating)
     void session.reload(); },[atHome,creating]); // eslint-disable-line react-hooks/exhaustive-deps
-  /** The starters ticked in New vault are saved as tasks of the new vault. Transcribe speech is not a task the engine can run, so it is not saved. */
+  /** The starters ticked in New vault are saved as tasks of the new vault. */
   const saveStarters=async (vaultId: string,ids: string[]) => {
     const bridge=window.archiveDesktop?.tasks;
     const failed: string[]=[];

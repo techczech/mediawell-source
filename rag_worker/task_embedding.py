@@ -226,7 +226,9 @@ def transcript_of(store, identity):
         return None
     active = (record.machine_entry('transcript') or {}).get('active') if record is not None else None
     if isinstance(active, dict) and active.get('input_digest') == identity.fingerprint and str(active.get('text', '')).strip():
-        return digest_of(active['text']), None, active['text']
+        from .timed_transcript import cues_of
+        chunks = cues_of(active['text'])
+        return (digest_of(active['text']), chunks, None) if chunks else (digest_of(active['text']), None, active['text'])
     return None
 
 

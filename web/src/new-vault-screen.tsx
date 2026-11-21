@@ -159,7 +159,7 @@ export function NewVaultScreen({ shell, existing, onBack, onCreated }: {
               <span className="nv-sub">Each is a starter task you can change later in Models. Counts appear there once the vault is open; nothing in your folders is read to make this choice.</span>
               {STARTERS.map(starter => {
                 const on = !skipping && ticked.includes(starter.id);
-                const note = starter.unavailable ?? (starter.viaProcessing ? `${starter.model}. Runs from Models, in processing.` : `${starter.model}.`);
+                const note = starter.unavailable ?? `${starter.model}.`;
                 return <button key={starter.id} type="button" role="checkbox" aria-checked={on} disabled={!!starter.unavailable || skipping} className={`mx-opt nv-opt-row${on ? ' on' : ''}`}
                   onClick={() => setTicked(held => held.includes(starter.id) ? held.filter(id => id !== starter.id) : [...held, starter.id])}>
                   <span className="mx-bx">{on && <Check size={12} strokeWidth={3.5} aria-hidden="true" />}</span><span className="nv-optt"><span>{starter.name}</span><small>{note}</small></span>

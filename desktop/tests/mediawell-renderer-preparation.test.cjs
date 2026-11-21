@@ -8,7 +8,7 @@ async function journey(mutation){
  const runtime={token:'synthetic-preparation-one',epoch:0,state:{status:'ready'},selection:{kind:'bundled-base',groups:['base']},gate:{close(){},open(){},cancelHeld(){},drain:async()=>true}};
  const runtimeEvents=new (require('node:events').EventEmitter)();runtime.on=runtimeEvents.on.bind(runtimeEvents);
  const data=path.join(dir,'data'),resources=path.join(dir,'resources'),support=path.join(dir,'support');
- const env={...process.env,SESSION_SEARCH_DESKTOP:'1',SESSION_SEARCH_DATA:data,SESSION_SEARCH_TOKEN:runtime.token,SESSION_SEARCH_PORT:'19891',SESSION_SEARCH_VERSION:'preparation-test',HOME:path.join(dir,'home'),TMPDIR:path.join(dir,'tmp'),PYTHONPYCACHEPREFIX:path.join(dir,'pycache'),PYTHONDONTWRITEBYTECODE:'1',PYTHONPATH:[path.join(__dirname,'fixtures/renderer-preparation-inference'),path.join(root,'tests'),root].join(':')};
+ const env={...process.env,MEDIAWELL_FIXTURE_SEARCH_READY:'0',SESSION_SEARCH_DESKTOP:'1',SESSION_SEARCH_DATA:data,SESSION_SEARCH_TOKEN:runtime.token,SESSION_SEARCH_PORT:'19891',SESSION_SEARCH_VERSION:'preparation-test',HOME:path.join(dir,'home'),TMPDIR:path.join(dir,'tmp'),PYTHONPYCACHEPREFIX:path.join(dir,'pycache'),PYTHONDONTWRITEBYTECODE:'1',PYTHONPATH:[path.join(__dirname,'fixtures/renderer-preparation-inference'),path.join(root,'tests'),root].join(':')};
  const python=path.join(root,'desktop/resources/runtime/python/bin/python3'),uv=path.join(root,'desktop/resources/runtime/bin/uv');
  const safeSpawn=(exe,args,options)=>{
    const safe={...options,env:{...options.env,...Object.fromEntries(Object.entries(env).filter(([k])=>k.startsWith('SESSION_SEARCH_')||['HOME','TMPDIR','PYTHONPYCACHEPREFIX','PYTHONDONTWRITEBYTECODE'].includes(k)))}};
@@ -20,7 +20,7 @@ async function journey(mutation){
  runtime.request=(route,options={})=>fetch('http://127.0.0.1:19891'+route,{method:options.method,headers:{Authorization:'Bearer '+runtime.token,Origin:'http://127.0.0.1:19891','Content-Type':'application/json'},...(options.body?{body:JSON.stringify(options.body)}:{})});
  runtime.environmentState=()=>({...runtime.selection,identity:runtime.selection.identity||'fixture-base'});
  runtime.stopEngine=stop;runtime.update=(status)=>{runtime.state={status};runtimeEvents.emit('state');};
- runtime.start=async()=>{runtime.token='synthetic-preparation-two';await boot();runtime.update('ready');};
+ runtime.start=async()=>{env.MEDIAWELL_FIXTURE_SEARCH_READY='1';runtime.token='synthetic-preparation-two';await boot();runtime.update('ready');};
  runtime.activateEnvironment=require('../archive-runtime.cjs').ArchiveRuntime.prototype.activateEnvironment;
  try{
  for(const p of [data,env.HOME,env.TMPDIR,path.join(resources,'runtime'),support])await fs.mkdir(p,{recursive:true,mode:0o700});
