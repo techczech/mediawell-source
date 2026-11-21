@@ -1480,7 +1480,7 @@ class ExactWordsTests(SearchBase):
         self.assertEqual(found['hits'], [])
         self.assertEqual((found['vaults'][0]['searched'], found['vaults'][0]['message']), (False, exact_text.UNAVAILABLE))
 
-    def test_words_through_the_route_take_no_inference_slot(self):
+    def test_words_and_file_names_through_the_route_take_no_inference_slot(self):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
         from rag_worker import api, browse_api
@@ -1506,7 +1506,12 @@ class ExactWordsTests(SearchBase):
             self.assertEqual((refused.status_code, refused.json()['detail']), (422, 'Invalid request. Check the selected values and retry.'))
             self.assertEqual(post(query='lantern').status_code, 429, 'meaning still needs the model')
             self.assertEqual(post(picture='eA==', method='words').status_code, 422)
-            self.assertEqual(post(query='lantern', method='names').status_code, 422)
+            names = post(query='a.txt', method='names')
+            self.assertEqual(names.status_code, 200, names.text)
+            self.assertEqual([hit['path'] for hit in names.json()['hits']], [f'{ONE}/a.txt'])
+            contents_only = post(query='lantern', method='names')
+            self.assertEqual(contents_only.status_code, 200, contents_only.text)
+            self.assertEqual(contents_only.json()['hits'], [])
         busy.acquire.assert_called_once()
 
 
