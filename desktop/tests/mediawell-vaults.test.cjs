@@ -14,6 +14,10 @@ const root = path.resolve(__dirname, '../..');
 const BUNDLED = path.join(root, 'desktop/resources/runtime');
 const skipReal = !require('node:fs').existsSync(path.join(BUNDLED, 'base-engine/manifest-base-engine.json')) && 'bundled base runtime is not staged';
 const vaults = () => import('../mediawell-vaults.mjs');
+const displayed = absolute => {
+  const relative = path.relative(os.homedir(), absolute);
+  return relative.startsWith('..') || path.isAbsolute(relative) ? absolute : path.join('~', relative);
+};
 const UUID = '11111111-2222-3333-4444-555555555555';
 const OTHER_UUID = 'AAAAAAAA-2222-3333-4444-555555555555';
 
@@ -702,7 +706,7 @@ test('the record folder is stored, re-checked and never inside a vault folder', 
   const { picks: [first] } = await authority.chooseFolders();
   const { suggestion } = await authority.suggestRecordFolder('Carer/study', [first.pick]);
   assert.equal(suggestion.name, 'Carer-study record');
-  assert.equal(suggestion.displayPath, path.join(base, 'home', 'Carer-study record'));
+  assert.equal(suggestion.displayPath, displayed(path.join(base, 'home', 'Carer-study record')));
   await assert.rejects(fs.lstat(path.join(base, 'home', 'Carer-study record')), { code: 'ENOENT' });
   // Inside a folder: refused with its message.
   const within = path.join(one, 'record');
@@ -746,7 +750,7 @@ test('a suggestion authorises only creating an absent folder in the parent it ve
   // Something is there: it is named, not tokenised. A link or a file at that name counts too.
   const answer = await authority.suggestRecordFolder('Taken', [one.pick]);
   assert.equal(answer.suggestion, null);
-  assert.deepEqual([answer.existing.name, answer.existing.displayPath], ['Taken record', existing]);
+  assert.deepEqual([answer.existing.name, answer.existing.displayPath], ['Taken record', displayed(existing)]);
   await fs.symlink(path.join(base, 'home'), path.join(base, 'home', 'Linked record'));
   assert.equal((await authority.suggestRecordFolder('Linked', [one.pick])).existing.name, 'Linked record');
   // Adopting it takes the native chooser.

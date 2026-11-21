@@ -38,7 +38,8 @@ test('a run with 65 failed says 65 could not be done, counts failed=65 and offer
 });
 
 test('mixed archive keeps formatted counts and a row per outcome it has material for', () => {
-  const v = view([], { image: line(1480), pdf: line(2181), audio: line(5), document: line(795) }, plan(4461, 'Another task is running.'));
+  const running = { ...plan(4461, 'Another task is running.'), blocker: { operation: 'task', taskName: 'Describe pictures', state: 'running' } };
+  const v = view([], { image: line(1480), pdf: line(2181), audio: line(5), document: line(795) }, running);
   assert.deepEqual(v.outcomes.map(row => [row.id, row.scope]), [['starter:describe', '1,480 pictures'], ['starter:scans', '2,181 PDFs'], ['searchable', '4,461 items'], ['starter:transcribe', '5 recordings']]);
   assert.equal(v.outcomes[2].actions[0].do, 'blocker');
   assert.equal(v.next.says, 'Describe what is in the pictures.');

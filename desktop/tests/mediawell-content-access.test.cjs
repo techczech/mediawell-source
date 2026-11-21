@@ -93,19 +93,16 @@ test('export images are synced, with their folder, before the Markdown that refe
   assert.deepEqual(await fs.readdir(path.join(dir,'research-one.assets')),[name]);
 }));
 
-test('read-only import analysis uses the same typed content path', async () => {
+test('read-only import analysis uses the same typed content path', async () => fixture(async dir => {
   const {parseContentArgs}=await import('../mediawell-content-cli.mjs');
   const {contentDispatch}=await import('../mediawell-content.mjs');
-  const root=await fs.mkdtemp(path.join(path.resolve(__dirname,'../..'),'.build/mediawell-guided-import/content-'));
-  try {
-    const source=path.join(root,'source.png');await fs.writeFile(source,'synthetic');
-    const request=parseContentArgs(['import-analyse','--path',source,'--json']);
-    const calls=[];
-    const runtime={state:{status:'ready'},request:async(route,options)=>{calls.push({route,options});return new Response(JSON.stringify({counts:{image:1}}));}};
-    assert.deepEqual(await contentDispatch(runtime,root,request),{counts:{image:1}});
-    assert.deepEqual(calls,[{route:'/api/desktop/import/analyse',options:{method:'POST',body:{paths:[source]}}}]);
-  } finally {await fs.rm(root,{recursive:true,force:true});}
-});
+  const source=path.join(dir,'source.png');await fs.writeFile(source,'synthetic');
+  const request=parseContentArgs(['import-analyse','--path',source,'--json']);
+  const calls=[];
+  const runtime={state:{status:'ready'},request:async(route,options)=>{calls.push({route,options});return new Response(JSON.stringify({counts:{image:1}}));}};
+  assert.deepEqual(await contentDispatch(runtime,dir,request),{counts:{image:1}});
+  assert.deepEqual(calls,[{route:'/api/desktop/import/analyse',options:{method:'POST',body:{paths:[source]}}}]);
+}));
 
 test('HEIC and HEIF pass the native file selection and the typed import allowlist', async () => fixture(async dir => {
   const { chooseImportSources, contentDispatch } = await import('../mediawell-content.mjs');
