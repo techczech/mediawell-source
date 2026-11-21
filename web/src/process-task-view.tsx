@@ -11,6 +11,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
 import { ALL_KINDS, MW_NAMES, kindOfPath, kindsOfScope, noun, suffix, taskBridge, unitOf, type Coverage, type DesktopModelRow, type Kind, type OfferedModel, type TaskBridge, type TaskRow, type TaskSpec } from './tasks-api';
+import { vaultRefusal } from './vault-api';
 import { TaskPreparation, preparationAvailable } from './task-preparation';
 import './process-task-view.css';
 
@@ -124,7 +125,7 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
   useEffect(() => {
     if (!sampleId || sample?.runId === sampleId && ['finished', 'stopped', 'refused'].includes(sample.state)) return;
     let current = true;
-    const load = async () => { try { const value = await bridge.sampleResults(vault, sampleId); if (current) setSample(value); } catch (e) { if (current) setError(String(e)); } };
+    const load = async () => { try { const value = await bridge.sampleResults(vault, sampleId); if (current) setSample(value); } catch (e) { if (current) setError(vaultRefusal(e, 'MultiWell could not read this sample.')); } };
     void load(); const timer = setInterval(() => void load(), 3000);
     return () => { current = false; clearInterval(timer); };
   }, [sampleId, vault, sample?.state]); // eslint-disable-line react-hooks/exhaustive-deps

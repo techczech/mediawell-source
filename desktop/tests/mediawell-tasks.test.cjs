@@ -72,6 +72,28 @@ test('the window has every verb but the tick, each checked as the main frame', a
   assert.throws(() => handlers.get('mediawell:task-run')('event', 'a', 'task', 'run', 'more'), /Invalid task request/);
 });
 
+test('the schedule keeps ticking after the window stops a run', async t => {
+  const { createTaskAuthority, installTaskIpc } = await tasks();
+  const { calls, runtime, vaults } = fixture({ opened: ['a'] });
+  t.mock.timers.enable({ apis: ['setInterval'] });
+  const authority = createTaskAuthority({ runtime, vaults, every: 5 });
+  t.after(() => authority.stopSchedule());
+  const handlers = new Map();
+  installTaskIpc({ authority, validateMain: event => assert.equal(event, 'trusted'),
+    ipcMain: { handle: (name, handler) => handlers.set(name, handler) } });
+  const advance = async () => {
+    t.mock.timers.tick(5);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  authority.startSchedule();
+  await advance();
+  assert.deepEqual(await handlers.get('mediawell:task-stop')('trusted', 'a', 'run'), { ok: true });
+  await advance();
+  assert.deepEqual(calls.map(([, { verb, args }]) => [verb, args]), [
+    ['tick', { idleSeconds: 0 }], ['stop', { runId: 'run' }], ['tick', { idleSeconds: 0 }],
+  ]);
+});
+
 
 test('review decisions carry the shown revision and fail before engine access for an untrusted frame', async () => {
   const {createTaskAuthority, installTaskIpc}=await tasks();

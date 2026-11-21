@@ -255,3 +255,39 @@ for (const { verb, during, reply, response } of revocationCases) {
     await assert.rejects(pending, { name: 'BrowseRefused', message: /vault is not open/ });
   });
 }
+
+for (const [response, verb] of [[1, 'grantSend'], [0, 'cancelSend']]) {
+  test(`a folder reconnect during the dialog still delivers the ${verb} reply`, async () => {
+    const { createTaskAuthority, installTaskIpc } = await import('../mediawell-tasks.mjs');
+    const requested = [];
+    const folder = { id: '1'.repeat(32), path: '/fixture/folder' };
+    const reconnected = { id: '2'.repeat(32), path: '/fixture/reconnected' };
+    let place = { record: { path: '/fixture/record' }, folders: [folder], epoch: 7 };
+    const vaults = {
+      workPlace: async () => place,
+      stillHeld: (id, epoch) => id === 'fixture' && epoch === place.epoch,
+    };
+    const runtime = {
+      async browseControl(route, body) {
+        assert.equal(route, 'task');
+        requested.push(body);
+        if (body.verb === 'askRun') return Response.json({
+          asks: true, runId: runView.runId, nonce: 'fixture-nonce', taskName: 'Fixture task', items: 1, leftOut: [],
+          sends: [{ company: 'Fixture provider', model: 'Fixture model', items: 1, kinds: ['text'] }],
+        });
+        return Response.json(runView);
+      },
+    };
+    const dialog = { async showMessageBox() {
+      place = { ...place, folders: [folder, reconnected], epoch: 8 };
+      return { response };
+    } };
+    const tasks = installTestingBridge(installTaskIpc, createTaskAuthority({ runtime, vaults, dialog }));
+    const reply = await tasks.run('fixture', 'fixture-task');
+    assert.deepEqual(requested.map(({ verb, epoch, folders }) => [verb, epoch, folders]), [
+      ['askRun', 7, [folder]],
+      [verb, 8, [folder, reconnected]],
+    ]);
+    assert.deepEqual(reply, response === 1 ? runView : { ...runView, cancelled: true });
+  });
+}
