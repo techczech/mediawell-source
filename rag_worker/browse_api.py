@@ -244,7 +244,7 @@ class TaskRequest(BaseModel):
     epoch: int = Field(ge=0)
     verb: StrictStr = Field(max_length=32)
     args: dict
-    record: TaskFolder
+    record: TaskFolder | None
     folders: list[TaskFolder] = Field(max_length=64)    # at least one, except for a record read
     members: list[Annotated[StrictStr, Field(pattern=ID)]] | None = Field(default=None, min_length=1, max_length=64)  # record reads only
 
@@ -255,13 +255,17 @@ class TaskRequest(BaseModel):
 async def task(request: Request):
     _authorised(request)
     body = await _body(request, TaskRequest, MAX_TASK_BYTES)
-    from .task_runner import READ_ONLY_VERBS, RECORD_VERBS, Place, handle
+    from .task_runner import ITEM_RECORD_VERBS, READ_ONLY_VERBS, RECORD_VERBS, Place, handle
     # A record read carries the vault's stored folder ids, and may have no folder here; every other verb needs one.
     record_read = body.verb in RECORD_VERBS
     if any(folder.id is None for folder in body.folders) or (body.members is not None) != record_read or not (record_read or body.folders):
         raise HTTPException(422, 'Invalid request. Check the selected values and retry.')
     from .desktop_api import manager, safe_control
-    place = Place(body.vaultId, body.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in body.folders), body.epoch, tuple(body.members or ()))
+    if body.record is None and (body.verb not in ITEM_RECORD_VERBS or not body.folders or
+                                any(folder.placement != 'beside' for folder in body.folders)):
+        raise HTTPException(422, 'Invalid request. Check the selected values and retry.')
+    record = body.record.model_dump(exclude={'id'}) if body.record is not None else None
+    place = Place(body.vaultId, record, tuple(folder.model_dump() for folder in body.folders), body.epoch, tuple(body.members or ()))
     if body.verb in READ_ONLY_VERBS:
         return await run_in_threadpool(_unlocked, lambda: handle(manager, place, body.verb, body.args))
     return await run_in_threadpool(safe_control, lambda: handle(manager, place, body.verb, body.args))

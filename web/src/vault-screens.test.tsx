@@ -1058,13 +1058,20 @@ async function checks() {
     check(!q('.mw-keep-window:not([hidden])'), 'Back leaves Working while the copy runs');
   });
 
-  await section('manage a kept copy with the disk away', async () => {
+  await filesSection('manage a kept copy with the disk away', async () => {
+    withTasks(true);
     specs[0].folders.push({ name: 'Kept Photos', path: '~/MultiWell/Photos', disk: null, items: 4, keptAt: ago(2) });
     family().folders[0].away = 'not-connected';
+    specs[0].record.away = 'not-connected';
+    const copiedPicture = 'Kept Photos picture 1.jpg';
+    const copiedPath = `${hex(1003)}/${copiedPicture}`;
+    files.records[copiedPath] = described(copiedPath);
     await intoVault('Family photos');
     check(text('.vf-namebtn').includes('Lecture archive'), 'opens the destination vault');
     check(all('.mw-tile').length === 4, 'focuses the kept folder');
     check(text('.mw-banner').includes('Disk not connected: Photo Disk. Opened from the kept copy.'), 'the window names the disconnected disk and the copy');
+    check(text('.vf-note.banner').includes('Records beside the kept copies can still be read.'), 'the record banner recognises the sidecars');
+    await until(() => tile(copiedPicture)?.textContent?.includes('description and tags accepted'), 'a kept sidecar caption with the record folder away');
     await click('button[aria-label="Folder menu"]', '', false);
     await click('[role=menuitem]', 'Kept copy of Kept Photos…');
     await until(() => text('[data-keep-copy]').includes('2 new or changed files'), 'the change count');

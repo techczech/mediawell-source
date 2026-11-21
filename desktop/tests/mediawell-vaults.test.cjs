@@ -205,6 +205,12 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
   assert.equal(fallback.vault.vaultId, library.id);
   assert.deepEqual(fallback.copyFallback, { folderId: kept.id, disk: null });
   assert.equal(await fs.readFile(sidecar, 'utf8'), 'synthetic kept record');
+  await fs.rename(library.record.path, library.record.path + '-offline');
+  assert.equal(await authority.workPlace(library.id), null);
+  assert.equal(await authority.recordPlace(library.id), null);
+  const reads = await authority.recordPlace(library.id, true);
+  assert.equal(reads.record, null);
+  assert.deepEqual(reads.folders.map(folder => folder.id), [kept.id]);
   await assert.rejects(authority.keepCopyUpdatePlan(library.id, kept.id), /not connected/);
   assert.deepEqual(await authority.keepCopyRemove(library.id, kept.id), { removed: false });
   dialog.answers.push(1);

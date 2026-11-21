@@ -967,7 +967,7 @@ def _open_root(path: Path) -> int:
 class RecordStore:
     """Where records live. Build with `in_folder` (default) or `beside` (explicit)."""
 
-    def __init__(self, root: Path, source_root: Path | None, beside: bool, folders: dict[str, Path] | None = None, beside_folders=()):
+    def __init__(self, root: Path | None, source_root: Path | None, beside: bool, folders: dict[str, Path] | None = None, beside_folders=()):
         self.root = root
         self.source_root = source_root
         self.beside = beside
@@ -975,7 +975,8 @@ class RecordStore:
         self._folders = tuple(folders or ())   # a vault's folder ids; each is an item path's first segment
         self._fds: dict[str, int] = {}
         self._receipt_stamps = None
-        self._fds['root'] = _open_root(root)
+        if root is not None:
+            self._fds['root'] = _open_root(root)
         try:
             for key, folder in (folders or {}).items():
                 self._fds['folder:' + key] = _open_root(folder)
@@ -1038,6 +1039,11 @@ class RecordStore:
         return cls(rec, None, False, resolved, beside_folders)
 
     @classmethod
+    def for_kept_reads(cls, folders: dict[str, Path]) -> 'RecordStore':
+        """Item reads from checked copy directories while a vault's record folder is away."""
+        return cls(None, None, False, folders, beside_folders=folders)
+
+    @classmethod
     def beside(cls, original_root: str | os.PathLike, *, confirm_write_beside_original: bool = False) -> 'RecordStore':
         """Records next to each original (`name.ext.md`). Writes into the source folder, so it must be asked for."""
         if confirm_write_beside_original is not True:
@@ -1052,7 +1058,10 @@ class RecordStore:
         """A fresh duplicate of the retained, verified root descriptor; the caller closes it."""
         if not self._fds:
             raise RecordError('store is closed')
-        return os.dup(self._fds['root' if which == 'root' else 'source'])
+        fd = self._fds.get('root' if which == 'root' else 'source')
+        if fd is None:
+            raise RecordError('the record root is not available')
+        return os.dup(fd)
 
     def identity_of(self, folder: str | None = None) -> tuple[int, int]:
         """(device, inode) of the record root, or of one vault folder, as actually opened."""

@@ -60,6 +60,19 @@ class KeptCopyTests(Base):
         self.assertTrue((copied / 'note.txt.md').is_file())
         self.assertFalse((self.record / TWO / 'note.txt.md').exists())
         self.assertEqual(digests(self.one), self.before)
+        # The record folder can be on the same missing disk as the original.
+        self.record.rename(self.record.with_name('away-record'))
+        reads = replace(place, record=None, folders=(copied_folder,), members=(ONE, TWO))
+        states = handle(self.manager, reads, 'recordStates', {'paths': [f'{ONE}/note.txt', f'{TWO}/note.txt']})
+        self.assertEqual(list(states), [f'{TWO}/note.txt'])
+        kept_record = handle(self.manager, reads, 'itemRecord', {'path': f'{TWO}/note.txt'})
+        self.assertTrue(kept_record['revision'])
+        from rag_worker.task_runner import TaskError
+        with self.assertRaisesRegex(TaskError, 'not connected'):
+            handle(self.manager, reads, 'saveOrganisation', {})
+        wrong = replace(reads, folders=(source,))
+        with self.assertRaisesRegex(TaskError, 'not connected'):
+            handle(self.manager, wrong, 'itemRecord', {'path': f'{ONE}/note.txt'})
 
     def test_space_and_interruption_leave_no_registered_or_complete_copy(self):
         with mock.patch.object(kept_copy, 'free_bytes', return_value=0):

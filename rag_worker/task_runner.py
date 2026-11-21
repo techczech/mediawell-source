@@ -112,7 +112,8 @@ HASH_CHUNK = 1024 * 1024
 # Saved organisation is kept in the record folder, so it goes the same way: a gallery stays readable, and can be
 # changed, while one of the vault's folders is away (organisation_store.py).
 ORGANISE_VERBS = frozenset({'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories'})
-RECORD_VERBS = frozenset({'itemRecord', 'recordStates'}) | ORGANISE_VERBS
+ITEM_RECORD_VERBS = frozenset({'itemRecord', 'recordStates'})
+RECORD_VERBS = ITEM_RECORD_VERBS | ORGANISE_VERBS
 REVIEW_TOO_LARGE = ('This candidate or its accepted comparison is too large to review here. '
                     'Reject it without accepting, or shorten it in the canonical record and refresh. '
                     'Nothing was truncated or accepted.')
@@ -163,7 +164,7 @@ class _Paused(Exception):
 class Place:
     """Where a vault's files are, as main re-checked them just now."""
     vault_id: str
-    record: dict                # path, device, inode
+    record: dict | None         # path, device, inode; absent only for kept item reads
     folders: tuple              # id, path, device, inode
     epoch: int = 0              # main's count of access changes, when it looked
     members: tuple = ()         # record reads only: the ids of every folder stored in the vault, away or not
@@ -281,7 +282,19 @@ def _checked_store(place):
 def record_store(place):
     """For a record read: the record folder main checked, and the vault folders that are here now, possibly none.
     With none, the store holds the record folder alone, so no original can be reached through it."""
-    if place.folders:
+    if place.record is None:
+        roots = {folder['id']: Path(folder['path']) for folder in place.folders}
+        try:
+            store = RecordStore.for_kept_reads(roots)
+        except (OSError, RecordError):
+            raise DesktopError('A kept folder is not available.') from None
+        try:
+            for folder in place.folders:
+                _same(store, folder, folder['id'])
+        except BaseException:
+            store.close()
+            raise
+    elif place.folders:
         store = _checked_store(place)
     else:
         try:
@@ -1767,6 +1780,9 @@ def handle(manager, place, verb, args):
     record_read = verb in RECORD_VERBS
     if record_read != bool(place.members) or record_read and not {folder['id'] for folder in place.folders} <= set(place.members):
         raise TaskError('This is not something a task can do.')
+    if place.record is None and (verb not in ITEM_RECORD_VERBS or not place.folders or
+                                 any(folder.get('placement') != 'beside' for folder in place.folders)):
+        raise TaskError('The record folder is not connected.')
     try:
         with (record_store if record_read else vault_store)(place) as store:
             return getattr(TaskRuns(place, store, manager), verb)(**args)
