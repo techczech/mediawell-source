@@ -344,7 +344,23 @@ window.archiveDesktop = {
       for (const item of failedOf(W.tasks.find(t => t.id === id)?.lastRun?.runId ?? '')) counted.set(item.reason, (counted.get(item.reason) ?? 0) + 1);
       return [...counted].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count); },
     retryItems: async () => { throw new Error('The fixture retries through the onRetry of the view, not the bridge.'); },
-    status: async () => run('running', 1, 1), makeSearchable: async () => { calls.push('makeSearchable'); return { state: 'queued' }; }, find: async (vaults: string[], request: FindRequest) => { if (EXPLORE) { calls.push(`find:${request.method ?? 'meaning'}:${(request.kinds ?? []).join('+')}:${vaults.length}`); return EXPLORE(vaults, request); } if (request.method !== 'words') return FOUND; calls.push('find:words'); return WORDS; },
+    status: async () => run('running', 1, 1),
+    makeSearchable: async () => { calls.push('makeSearchable'); return { state: 'queued' }; },
+    find: async (vaults: string[], request: FindRequest) => {
+      if (EXPLORE) {
+        calls.push(`find:${request.method ?? 'meaning'}:${(request.kinds ?? []).join('+')}:${vaults.length}`);
+        return EXPLORE(vaults, request);
+      }
+      if (request.method === 'names') {
+        calls.push('find:names');
+        const names = FOUND.hits.filter(hit => hit.name.toLowerCase().includes(request.query?.toLowerCase() ?? ''));
+        return { hits: names.map(hit => ({ ...hit, text: null, place: {} })), method: 'names',
+          vaults: [{ vault_id: hex(1), searched: true, names: { checked: 1240, matched: names.length, incomplete: false } }] };
+      }
+      if (request.method !== 'words') return FOUND;
+      calls.push('find:words');
+      return WORDS;
+    },
   },
   modelShelf: {
     list: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm }, services: structuredClone(W.services) }),
@@ -938,7 +954,9 @@ async function checks() {
   await click('Add to selection'); check(calls.some(c => c.startsWith('select:')), 'find this: adds to a selection');
   check(!/in the name/.test(text()), 'find this: by meaning does not mix in file names');
   await click('File names');
-  check(await until(() => /2 files in Housing histories have “interview” in the name/.test(text())), 'find this: files with the words in their name are listed without any index');
+  check(await until(() => /File names of 1,240 items in Housing histories checked/.test(text())) &&
+    calls.includes('find:names') && [...document.querySelectorAll('[data-anchor]')].map(button => button.textContent).join('|') === 'Open recording|Open recording',
+    'find this: names use the engine listing and open files without a timed anchor');
   await scene('find-all', 'Searched');
   await click('All vaults');
   check(/Searched 1,028 items in 2 vaults\./.test(text()), 'find all: counts add up across searched vaults');
