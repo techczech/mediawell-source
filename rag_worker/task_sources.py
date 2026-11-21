@@ -302,7 +302,7 @@ class LMStudioSource:
     def info(self, ref):
         loopback_origin(LM_STUDIO_ORIGIN)
         reads = (self._listed() or {}).get(ref.id, READS_ALONE)
-        return ModelInfo(ref.id, reads, THIS_MAC, pictures=frozenset(PICTURES))
+        return ModelInfo(ref.id, reads, THIS_MAC, pictures=frozenset(PICTURES), record_name=f'{ref.id} (LM Studio)')
 
     def ready(self, ref):
         models = self._listed()

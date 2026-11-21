@@ -256,14 +256,14 @@ class FindRequest(BaseModel):
     vaults: list[FindVault] = Field(min_length=1, max_length=256)
     kinds: list[Literal['text', 'pdf', 'document', 'image', 'audio', 'video']] | None = Field(default=None, min_length=1, max_length=6)
     limit: int = Field(default=8, ge=1, le=50)
-    method: Literal['meaning', 'words'] = 'meaning'     # words: exact words in records and transcripts; no model
+    method: Literal['meaning', 'words', 'names'] = 'meaning'
 
     @model_validator(mode='after')
     def one_query(self):
         if bool((self.query or '').strip()) == bool(self.picture):
             raise ValueError('one query')
-        if self.method == 'words' and self.picture:
-            raise ValueError('words are found by words')
+        if self.method != 'meaning' and self.picture:
+            raise ValueError('This method needs a text query')
         return self
 
 
@@ -283,11 +283,14 @@ async def find(request: Request):
             prepared_inputs([{'image': picture}])
         except Exception:
             raise HTTPException(422, 'This picture could not be read.') from None
+    from .task_runner import Place, find_places, find_words
+    places = [Place(vault.vaultId, vault.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in vault.folders), vault.epoch) for vault in body.vaults]
+    if body.method == 'names':
+        return await run_in_threadpool(_unlocked, lambda: indexes.find_names(places, body.query.strip(), kinds=body.kinds, limit=body.limit))
+
     from .api import _inference_slots
     from .desktop_config import inference_activity
     from .storage import DESKTOP
-    from .task_runner import Place, find_places, find_words
-    places = [Place(vault.vaultId, vault.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in vault.folders), vault.epoch) for vault in body.vaults]
 
     def words():
         try:

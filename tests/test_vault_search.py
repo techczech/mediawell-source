@@ -912,6 +912,75 @@ class RouteTests(SearchBase):
         self.assertEqual(self.post().status_code, 422)
         self.assertEqual(self.post(query='x', picture='eA==').status_code, 422)
 
+    def test_file_names_search_two_real_vaults_with_no_indexed_items(self):
+        from rag_worker import task_runner, vault_index
+        from rag_worker.vault_record import RecordStore
+
+        write(self.one, 'Canal.jpg')
+        write(self.one, 'titles.sqlite', 'Canal')
+        write(self.one, 'draft.txt', 'Canal inside the file')
+        other = self.base_path / 'other-originals'
+        other_record = self.base_path / 'other-records'
+        write(other, 'Street-CANAL.txt')
+        other_record.mkdir()
+        outside = self.base_path / 'outside'
+        write(outside, 'Canal-private.txt')
+        (self.one / 'linked').symlink_to(outside)
+        (self.one / 'Canal-private.txt').symlink_to(outside / 'Canal-private.txt')
+        indexes.open(OTHER_VAULT)
+        self.addCleanup(indexes.close, OTHER_VAULT)
+
+        def where(path, **extra):
+            found = path.stat()
+            return dict(path=str(path), device=str(found.st_dev), inode=str(found.st_ino), **extra)
+
+        first = self.place()
+        vaults = [{'vaultId': VAULT, 'epoch': first.epoch, 'record': first.record, 'folders': list(first.folders)},
+                  {'vaultId': OTHER_VAULT, 'epoch': 1, 'record': where(other_record), 'folders': [where(other, id=ONE)]}]
+
+        with (mock.patch.object(RecordStore, '_original', side_effect=AssertionError('opened original')),
+              mock.patch.object(RecordStore, 'rebuild', side_effect=AssertionError('records')),
+              mock.patch.object(vault_index, 'database', side_effect=AssertionError('index'))):
+            answer = self.post(method='names', query='canal', vaults=vaults)
+            self.assertEqual(answer.status_code, 200, answer.text)
+            seen = answer.json()
+            self.assertEqual({(hit['vault_id'], hit['name']) for hit in seen['hits']},
+                             {(VAULT, 'Canal.jpg'), (OTHER_VAULT, 'Street-CANAL.txt')})
+            self.assertTrue(all(row['searched'] for row in seen['vaults']))
+            self.assertFalse(self.embedder.seen)
+
+            limited = self.post(method='names', query='canal', vaults=vaults, kinds=['image'], limit=1).json()
+            self.assertEqual([(hit['vault_id'], hit['kind']) for hit in limited['hits']], [(VAULT, 'image')])
+
+            first_page = self.post(method='names', query='canal', vaults=vaults, limit=1).json()
+            self.assertEqual(len(first_page['hits']), 1)
+            self.assertEqual(sum(line['names']['matched'] for line in first_page['vaults']), 2)
+
+            with mock.patch.object(vault_index, 'NAME_LIST_LIMIT', 1):
+                limited = self.post(method='names', query='canal', vaults=vaults, limit=1).json()
+            self.assertEqual(len(limited['hits']), 1)
+            self.assertTrue(limited['vaults'][0]['names']['incomplete'])
+
+            originals = RecordStore.originals
+            def released(store):
+                for original in originals(store):
+                    yield original
+                    if store.root == other_record:
+                        task_runner.revoke(self.manager, OTHER_VAULT, 2)
+            with mock.patch.dict(task_runner._fences), mock.patch.object(RecordStore, 'originals', released):
+                revoked = self.post(method='names', query='canal', vaults=vaults).json()
+            self.assertEqual([hit['vault_id'] for hit in revoked['hits']], [VAULT])
+            other_line = revoked['vaults'][1]
+            self.assertFalse(other_line['searched'])
+            self.assertNotIn('names', other_line)
+
+        other.rename(self.base_path / 'disconnected')
+        disconnected = self.post(method='names', query='canal', vaults=vaults).json()
+        self.assertEqual([hit['vault_id'] for hit in disconnected['hits']], [VAULT])
+        self.assertFalse(disconnected['vaults'][1]['searched'])
+        self.assertIn('not connected', disconnected['vaults'][1]['message'])
+        self.assertEqual(self.post(method='names', picture='eA==').status_code, 422)
+
     def test_there_is_no_route_to_places_that_does_not_go_through_main(self):
         from rag_worker.api import app
         self.assertNotIn('/api/find', {route.path for route in app.routes if hasattr(route, 'path')})

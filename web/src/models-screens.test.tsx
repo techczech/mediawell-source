@@ -344,7 +344,23 @@ window.archiveDesktop = {
       for (const item of failedOf(W.tasks.find(t => t.id === id)?.lastRun?.runId ?? '')) counted.set(item.reason, (counted.get(item.reason) ?? 0) + 1);
       return [...counted].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count); },
     retryItems: async () => { throw new Error('The fixture retries through the onRetry of the view, not the bridge.'); },
-    status: async () => run('running', 1, 1), makeSearchable: async () => { calls.push('makeSearchable'); return { state: 'queued' }; }, find: async (vaults: string[], request: FindRequest) => { if (EXPLORE) { calls.push(`find:${request.method ?? 'meaning'}:${(request.kinds ?? []).join('+')}:${vaults.length}`); return EXPLORE(vaults, request); } if (request.method !== 'words') return FOUND; calls.push('find:words'); return WORDS; },
+    status: async () => run('running', 1, 1),
+    makeSearchable: async () => { calls.push('makeSearchable'); return { state: 'queued' }; },
+    find: async (vaults: string[], request: FindRequest) => {
+      if (EXPLORE) {
+        calls.push(`find:${request.method ?? 'meaning'}:${(request.kinds ?? []).join('+')}:${vaults.length}`);
+        return EXPLORE(vaults, request);
+      }
+      if (request.method === 'names') {
+        calls.push('find:names');
+        const names = FOUND.hits.filter(hit => hit.name.toLowerCase().includes(request.query?.toLowerCase() ?? ''));
+        return { hits: names.map(hit => ({ ...hit, text: null, place: {} })), method: 'names',
+          vaults: [{ vault_id: hex(1), searched: true, names: { checked: 1240, matched: names.length, incomplete: false } }] };
+      }
+      if (request.method !== 'words') return FOUND;
+      calls.push('find:words');
+      return WORDS;
+    },
   },
   modelShelf: {
     list: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm }, services: structuredClone(W.services) }),
@@ -938,7 +954,9 @@ async function checks() {
   await click('Add to selection'); check(calls.some(c => c.startsWith('select:')), 'find this: adds to a selection');
   check(!/in the name/.test(text()), 'find this: by meaning does not mix in file names');
   await click('File names');
-  check(await until(() => /2 files in Housing histories have “interview” in the name/.test(text())), 'find this: files with the words in their name are listed without any index');
+  check(await until(() => /File names of 1,240 items in Housing histories checked/.test(text())) &&
+    calls.includes('find:names') && [...document.querySelectorAll('[data-anchor]')].map(button => button.textContent).join('|') === 'Open recording|Open recording',
+    'find this: names use the engine listing and open files without a timed anchor');
   await scene('find-all', 'Searched');
   await click('All vaults');
   check(/Searched 1,028 items in 2 vaults\./.test(text()), 'find all: counts add up across searched vaults');
@@ -1020,6 +1038,20 @@ let EXPLORE: ((vaults: string[], request: FindRequest) => FindAnswer) | null = n
 function exploreFind(name: string) {
   return (vaults: string[], request: FindRequest): FindAnswer => {
     const wanted = (kind: string) => !request.kinds || request.kinds.includes(kind as never);
+    if (request.method === 'names') {
+      const matches = [
+        hit('here-1', 'Canal-01.jpg', 1, { kind: 'image', place: {}, text: null }),
+        hit('here-2', 'Canal-02.jpg', 1, { kind: 'image', place: {}, text: null }),
+        hit('there-1', 'Canal-03.jpg', 2, { kind: 'image', place: {}, text: null }),
+      ].filter(entry => wanted(entry.kind) && vaults.includes(entry.vault_id));
+      return { hits: matches, method: 'names', vaults: vaults.map(id => id === hex(3)
+        ? { vault_id: id, searched: false, message: 'Its folders are not connected.' }
+        : { vault_id: id, searched: true, names: {
+          checked: request.kinds ? 1 : id === hex(1) ? 6 : 4,
+          matched: matches.filter(hit => hit.vault_id === id).length,
+          incomplete: id === hex(2),
+        } }) };
+    }
     const words = request.method === 'words';
     const none = name === 'explore-none' || request.query === 'zeppelin';
     // Exact words find the literal word only: "Bridges" on the slide is not "bridge".
@@ -1117,12 +1149,29 @@ async function searchChecks(scene: (name: string, ready: string) => Promise<void
   // File names (contract `explore:names`).
   await scene('explore-names', 'File names of');
   check(coverage().includes('File names · My pics · all media') && coverage().includes('File names of 6 items in My pics checked. No text inside records was searched.'), `explore names: coverage says only names were checked (${coverage()})`);
-  check(rows().length === 2 && anchors().join('|') === 'Open picture|Open picture' && /2 files in My pics have “canal” in the name/.test(text()), 'explore names: matching names with their anchors');
-  check(buttons('All vaults').every(b => b.disabled) && !calls.some(c => c.startsWith('find:')), 'explore names: this vault only, with no engine search');
+  check(rows().length === 2 && anchors().join('|') === 'Open picture|Open picture' && countLine() === '2 results.' &&
+    calls.includes('find:names::1'), 'explore names: This vault asks the engine for file names and shows its two matching names');
+  check(enabled('All vaults'), 'explore names: All vaults is enabled');
+  await click('All vaults');
+  check(await until(() => rows().length === 3) && calls.includes('find:names::3'), 'explore names: All vaults asks for every vault');
+  check([...document.querySelectorAll('[data-part=vaulttag]')].map(node => node.textContent).join('|') === 'My pics|My pics|AI talks 2026',
+    'explore names: every multi-vault result names its vault');
+  check(coverage().includes('Family photos is not searched: Its folders are not connected.') &&
+    coverage().includes('AI talks 2026: The file name listing did not finish.'), 'explore names: away and incomplete vaults have separate coverage');
+  if (anchors().length === 3) {
+    await click('Open picture', 2);
+    check(calls.includes('openElsewhere:Canal-03.jpg'), 'explore names: the other vault result opens there');
+  }
+  const target = [...document.querySelectorAll<HTMLLabelElement>('[data-part=scope] details label')].find(label => label.textContent === 'Family photos');
+  const checkbox = target?.querySelector('input');
+  check(!!checkbox && !checkbox.disabled, 'explore names: Choose vaults is enabled');
+  checkbox?.click();
+  check(await until(() => calls.includes('find:names::2') && !coverage().includes('Family photos')), 'explore names: the chosen scope asks for two vaults');
   await media('recording');
-  check(await until(() => !!document.querySelector('[data-part=none]')) && rows().length === 0 && coverage().includes('File names of 1 recording in My pics checked.'), 'explore names: Recordings leaves no rows and keeps coverage');
+  check(await until(() => !!document.querySelector('[data-part=none]')) && rows().length === 0 &&
+    coverage().includes('File names of 2 recordings in 2 vaults checked.'), 'explore names: Recordings leaves no rows and keeps coverage');
   await click('Broaden and search again');
-  check(await until(() => rows().length === 2) && document.querySelector<HTMLSelectElement>('select[aria-label="Media"]')!.value === 'all', 'explore names: Broaden returns to all media');
+  check(await until(() => rows().length === 3) && document.querySelector<HTMLSelectElement>('select[aria-label="Media"]')!.value === 'all', 'explore names: Broaden returns to all vaults and all media');
   // No results (contract `explore:none`).
   await scene('explore-none', 'No result within this scope');
   check(/Check coverage before concluding absence/.test(text()) && /Nothing found in the 12 items searched\. That does not show it is not there\./.test(text()), 'explore none: says so without claiming absence');

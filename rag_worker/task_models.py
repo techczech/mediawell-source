@@ -102,12 +102,13 @@ class ModelRef:
 
 @dataclass(frozen=True)
 class ModelInfo:
-    name: str                       # written into the record
+    name: str                       # display name and default name in records
     reads: frozenset                # the kinds of item it can read
     runs: str = UNKNOWN             # THIS_MAC or LEAVES is a claim the source must make; unknown is refused
     provider: str | None = None     # the company, for a model that does not run on this Mac
     pictures: frozenset | None = None   # the picture file types it can take, when not all of them
     space: str | None = None        # the embedding space it makes vectors in; none is an answering model (embedding_space)
+    record_name: str | None = None  # provenance label when a source has a separate display name
 
 
 @dataclass(frozen=True)
@@ -278,7 +279,10 @@ def call_model(ref, request, *, vault_id, send=None, clock=time.monotonic):
         request = replace(request, permit=lambda: _permit(use))
     started = clock()
     result = source.call(ref, request)
-    return ModelOutcome(result, info, clock() - started)
+    elapsed = clock() - started
+    if info.record_name is not None:
+        info = replace(info, name=info.record_name)
+    return ModelOutcome(result, info, elapsed)
 
 
 def offers(vault_id=None, kind=None):
