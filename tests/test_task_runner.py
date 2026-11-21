@@ -2080,6 +2080,59 @@ class ReceiptMomentTests(Base):
         self.assertEqual(len(changes), 2)
         self.assertEqual(answer['receipts'][task['id']]['remaining'], 2)
 
+    def test_running_vault_lists_originals_once_with_no_change_notice(self):
+        write(self.one, 'first.txt')
+        task = self.verb('create', spec=spec())
+        run_id = self.verb('run', taskId=task['id'])['runId']
+        self.work()
+        with indexes.using(VAULT):
+            ledger.set_state(run_id, 'running')
+        rebuild = RecordStore.rebuild
+        walks = []
+
+        def add_original(store):
+            walks.append(1)
+            write(self.one, f'new-{len(list(self.one.iterdir()))}.txt')
+            return rebuild(store)
+
+        with mock.patch.object(RecordStore, 'rebuild', add_original):
+            for verb, args in [('receipt', {'taskId': task['id']}), ('receipts', {})]:
+                with self.subTest(verb=verb):
+                    walks.clear()
+                    result = self.verb(verb, **args)
+                    card = result if verb == 'receipt' else result['receipts'][task['id']]
+                    self.assertEqual(card['latestRun']['state'], 'running')
+                    self.assertNotIn('changing', result)
+                    self.assertEqual(len(walks), 1)
+
+    def test_ledger_replacement_on_both_opens_leaves_cards_unreadable(self):
+        write(self.one, 'first.txt')
+        task = self.verb('create', spec=spec())
+        self.verb('run', taskId=task['id'])
+        self.work()
+        path = next(indexes._base.rglob('session-search.sqlite3'))
+        for verb, args in [('receipt', {'taskId': task['id']}), ('receipts', {})]:
+            with self.subTest(verb=verb):
+                # Keep the displaced inodes for both attempts so neither identity can be reused.
+                opens = []
+                def replace_on_open(*_args, **_kwargs):
+                    moved = self.base_path / f'{verb}-{len(opens)}.sqlite3'
+                    path.rename(moved)
+                    opens.append(moved)
+                    path.touch()
+                    raise sqlite3.OperationalError('unable to open database file')
+
+                with mock.patch.object(sqlite3, 'connect', replace_on_open):
+                    if verb == 'receipt':
+                        with self.assertRaisesRegex(TaskError, 'could not read what this task left'):
+                            self.verb(verb, **args)
+                    else:
+                        result = self.verb(verb, **args)
+                        self.assertEqual(result, {'receipts': {
+                            task['id']: {'error': 'MultiWell could not read what this task left.'},
+                        }})
+                self.assertEqual(len(opens), 2)
+
     def test_receipt_rechecks_a_record_changed_after_it_was_parsed(self):
         write(self.one, 'a.txt')
         task = self.verb('create', spec=spec())

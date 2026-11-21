@@ -48,7 +48,7 @@ function world(name: string): World {
     return { tasks: [task('Describe places and visible writing', describe, { lastRun: last }), search], galleries: [gallery('g-water', 'Waterways', '2026-11-09')], accepted: 65, waiting: 0,
       receipts: { [describe]: receipt({ latestRun: last, completed: 65, accepted: 65, remaining: 0, everRan: true }) } };
   }
-  const last = run('paused', 12, 53);
+  const last = run(name === 'complete-running' ? 'running' : 'paused', 12, 53);
   return { tasks: [task('Describe places and visible writing', describe, { lastRun: last }), task('List topics', 'list-topics', { scope: { type: 'kind', kinds: ['document', 'pdf', 'text'] } as TaskRow['scope'], output: { kind: 'tags', field: 'tags' } })], accepted: 3, waiting: 9,
     galleries: [gallery('g-old', 'Street signs', '2026-11-02'), gallery('g-water', 'Waterways', '2026-11-09')],
     receipts: { [describe]: receipt({ latestRun: last, completed: 12, accepted: 3, awaiting: 9, remaining: 53, everRan: true }), 'list-topics': receipt({ taskId: 'list-topics', scope: 5, remaining: 5 }) } };
@@ -68,21 +68,19 @@ window.archiveDesktop = {
     receipts: async (vault: string) => {
       calls.push(`receipts:${vault}`); inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
       const scene = sceneName;
-      const batch = ++batches;
+      batches++;
       const receipts: Record<string, Receipt | { error: string }> = structuredClone(W.receipts);
-      if (scene.startsWith('complete-changing') && batch === 1) {
-        receipts['describe-pictures'] = receipt({ ...W.receipts['describe-pictures'], scope: 64, remaining: 52 });
-      }
       try {
         await delay(60);
-        if (scene === 'complete-refused' && batch === 1) throw new Error(`BrowseRefused: ${refused}`);
-        if (scene === 'complete-unread') receipts['list-topics'] = { error: unread };
-        const changing = scene === 'complete-changing-still' || (scene === 'complete-changing' && batch === 1);
+        if (scene === 'complete-refused' && batches === 1) throw new Error(`BrowseRefused: ${refused}`);
+        if (scene === 'complete-unread' || scene === 'complete-retry-refused') receipts['list-topics'] = { error: unread };
+        const changing = scene === 'complete-changing';
         return { receipts, ...(changing ? { changing: true } : {}) };
       } finally { inFlight--; }
     },
     receipt: async (vault: string, id: string) => {
       calls.push(`receipt:${vault}:${id}`);
+      if (sceneName === 'complete-retry-refused') throw new Error(`BrowseRefused: ${refused}`);
       return structuredClone(W.receipts[id]);
     },
     organisations: async () => ({ entries: structuredClone(W.galleries), revision: 'r1' }), saveOrganisation: async () => { throw new Error('not in this fixture'); },
@@ -115,7 +113,7 @@ function Harness({ start }: { start: ProcessView }) {
 }
 let root: ReturnType<typeof createRoot> | null = null;
 /** `again`: Process was already shown for this vault in this session. `start`: the view the place opens on. */
-function draw(scene: string, { again = scene === 'worklist-line', start = ['complete-saved', 'complete-unread', 'complete-refused', 'complete-changing', 'complete-changing-still'].includes(scene) ? COMPLETE : WORKLIST }: { again?: boolean; start?: ProcessView } = {}) {
+function draw(scene: string, { again = scene === 'worklist-line', start = ['complete-saved', 'complete-unread', 'complete-retry-refused', 'complete-refused', 'complete-changing', 'complete-running'].includes(scene) ? COMPLETE : WORKLIST }: { again?: boolean; start?: ProcessView } = {}) {
   sceneName = scene; batches = 0;
   W = world(scene === 'worklist-line' ? 'complete-reopen' : scene);
   resetShownVaults(again ? [hex(1)] : []);
@@ -237,14 +235,18 @@ async function checks() {
     check(calls.filter(call => call.startsWith('receipt')).join() === `receipts:${hex(1)},receipts:${hex(1)}`,
       'refused: retry reads the batch again');
   }
+  await scene('complete-retry-refused', () => !!card('unread'), 'the unread task can retry');
+  await click('Try again');
+  check(await until(() => !!card('unread')?.textContent?.includes(refused)) && !!card('reopen'),
+    'single-task refusal: the card says why and other counts remain');
   const changing = 'This vault changed while MultiWell was reading these counts.';
-  await scene('complete-changing', () => !!card('reopen'), 'the retry fills the cards');
-  check(batches === 2 && !!card('reopen') && shown(card('reopen')!).remaining === 53 && !text().includes(changing),
-    'changing: one automatic re-read supplies the steady counts');
-  await scene('complete-changing-still', () => !!card('reopen'), 'the retry still supplies counts');
+  await scene('complete-changing', () => !!card('reopen'), 'the cards still show the returned counts');
   await delay(250);
-  check(batches === 2 && maxInFlight === 1 && !!card('reopen') && shown(card('reopen')!).remaining === 53 &&
-    text().split(changing).length === 2, 'still changing: show the second counts and one notice without a third read');
+  check(batches === 1 && !!card('reopen') && shown(card('reopen')!).remaining === 53 &&
+    text().split(changing).length === 2, 'changing: one notice and no renderer re-read');
+  await scene('complete-running', () => !!card('reopen'), 'the running task still has its receipt');
+  check(batches === 1 && !!card('reopen')?.textContent?.includes('running now') && !text().includes(changing),
+    'running: one request and the existing running state instead of a change notice');
   document.getElementById('result')!.textContent = failures.length ? `FAIL\n${failures.join('\n')}` : 'PASS';
 }
 

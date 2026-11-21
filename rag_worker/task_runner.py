@@ -54,6 +54,7 @@ from .vault_record import KIND_EXTENSIONS, MAX_TAG_CHARS, ConflictError, Contain
 IDLE_AFTER_SECONDS = 300
 MAX_CANDIDATES = 4
 PAGE = 200
+RECEIPT_UNREADABLE = 'MultiWell could not read what this task left.'
 GONE = "This file is no longer in the vault's folders."
 NOT_READ = 'MultiWell does not read this kind of file.'
 CHANGED = 'This file has changed since its record was made. Nothing was written.'
@@ -1398,10 +1399,13 @@ class TaskRuns:
 
         def read(con):
             within, state = self._receipt_states(task)
-            seen = ledger.receipt_reads({task['id']: task['label']}, con)
-            return self._receipt(task, within, state, seen[task['id']])
+            seen, running = ledger.receipt_reads({task['id']: task['label']}, con)
+            return self._receipt(task, within, state, seen[task['id']]), running
 
-        answer = _coalesced(key, lambda: self._receipt_snapshot(read))
+        try:
+            answer = _coalesced(key, lambda: self._receipt_snapshot(read))
+        except ledger.ReceiptLedgerChanged:
+            raise TaskError(RECEIPT_UNREADABLE) from None
         self._watch()
         return answer
 
@@ -1411,22 +1415,35 @@ class TaskRuns:
         self._watch()
         if not tasks:
             return {'receipts': {}}
-        return self._receipt_snapshot(lambda con: self._batch_receipts(tasks, con))
+        try:
+            return self._receipt_snapshot(lambda con: self._batch_receipts(tasks, con))
+        except ledger.ReceiptLedgerChanged:
+            return {'receipts': {task['id']: {'error': RECEIPT_UNREADABLE} for task in tasks}}
 
     def _receipt_snapshot(self, read):
-        for _ in range(2):
+        replaced = False
+        for attempt in range(2):
             self._watch()
-            with ledger.receipt_snapshot() as (con, ledger_unchanged), self.store.watch_receipt_files() as files_unchanged:
-                answer = read(con)
-                steady = files_unchanged(self._watch) and ledger_unchanged()
+            try:
+                with ledger.receipt_snapshot() as (con, ledger_unchanged), self.store.watch_receipt_files() as files_unchanged:
+                    if con is None and replaced:
+                        raise ledger.ReceiptLedgerChanged
+                    answer, running = read(con)
+                    # A running task keeps updating the ledger and its records. Show its latest acknowledged counts.
+                    steady = running or (files_unchanged(self._watch) and ledger_unchanged())
+                    self._watch()
+                    if steady:
+                        return answer
+            except ledger.ReceiptLedgerChanged:
                 self._watch()
-                if steady:
-                    return answer
+                if attempt:
+                    raise
+                replaced = True
         return answer | {'changing': True}
 
     def _batch_receipts(self, tasks, con):
         items, tagged, states = self._receipt_inventory(tasks)
-        from_ledger = ledger.receipt_reads({task['id']: task['label'] for task in tasks}, con)
+        from_ledger, running = ledger.receipt_reads({task['id']: task['label'] for task in tasks}, con)
         receipts = {}
         for task in tasks:
             task_id = task['id']
@@ -1434,9 +1451,9 @@ class TaskRuns:
                 within = self._receipt_scope(task, items, tagged)
                 receipts[task_id] = self._receipt(task, within, states[task_id], from_ledger[task_id])
             except (TaskError, RecordError, OSError):
-                receipts[task_id] = {'error': 'MultiWell could not read what this task left.'}
+                receipts[task_id] = {'error': RECEIPT_UNREADABLE}
         self._watch()  # A change of grant refuses the entire reply, including any receipts already read.
-        return {'receipts': receipts}
+        return {'receipts': receipts}, running
 
     def _receipt(self, task, within, state, seen):
         latest = seen['latest']

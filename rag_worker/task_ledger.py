@@ -274,6 +274,10 @@ _LATEST = """WITH attempts AS (
   SELECT path, kind, reason FROM attempts WHERE n=1 AND state='failed'"""
 
 
+class ReceiptLedgerChanged(Exception):
+    """The ledger was replaced while a receipt was trying to open it."""
+
+
 @contextmanager
 def receipt_snapshot():
     """One read-only connection to compare SQLite's change marker around the receipt walks."""
@@ -296,8 +300,7 @@ def receipt_snapshot():
     except sqlite3.OperationalError:
         if identity() == before_file:
             raise
-        yield None, lambda: False
-        return
+        raise ReceiptLedgerChanged from None
 
     con.row_factory = sqlite3.Row
     try:
@@ -313,15 +316,15 @@ def receipt_snapshot():
 def receipt_reads(tasks, con):
     """Latest run, sample existence and outstanding failures per task, in one read transaction.
     Missing task tables read as empty. A ledger from before attempts were numbered has no outstanding failures
-    to read until a run opens it the usual way."""
+    to read until a run opens it the usual way. Also report whether this vault has an active run."""
     receipts = {task_id: {'latest': None, 'sampled': False, 'outstanding': set()} for task_id in tasks}
     if con is None:
-        return receipts
+        return receipts, False
     try:
         con.execute('BEGIN')
         tables = {row['name'] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {'task_runs', 'task_run_items', 'task_send_items'} <= tables:
-            return receipts
+            return receipts, False
         numbered = any(column['name'] == 'attempt' for column in con.execute('PRAGMA table_info(task_run_items)'))
         for task_id, label in tasks.items():
             receipt = receipts[task_id]
@@ -333,7 +336,8 @@ def receipt_reads(tasks, con):
                 if numbered:
                     receipt['outstanding'] = {item['path'] for item in con.execute(_LATEST, (task_id, label))}
             receipt['sampled'] = con.execute("SELECT 1 FROM task_runs WHERE task_id=? AND mode='sample' LIMIT 1", (task_id,)).fetchone() is not None
-        return receipts
+        running = con.execute('SELECT 1 FROM task_runs WHERE state IN (?,?,?) LIMIT 1', ACTIVE).fetchone() is not None
+        return receipts, running
     finally:
         con.rollback()
 

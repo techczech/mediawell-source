@@ -38,11 +38,6 @@ function wasChanging(answer: object) {
   return 'changing' in answer && answer.changing === true;
 }
 
-async function readAgainIfChanging<T extends object>(ask: () => Promise<T>, current: () => boolean): Promise<T> {
-  const answer = await ask();
-  return wasChanging(answer) && current() ? ask() : answer;
-}
-
 /** Each recorded task's receipt, read only while `wanted` (the worklist or this view is showing), again when a run
  *  starts, changes state or ends, and on every full read of the vault's work (focus, a finished run). Not on every
  *  progress poll. One response fills every card, and a superseded read drops its response. */
@@ -59,7 +54,7 @@ export function useReceipts(vault: string, work: ModelWork, wanted: boolean): Re
     void inTurn(vault, async () => {
       if (mine !== turn.current) return;
       try {
-        const answer = await readAgainIfChanging(() => bridge.receipts!(vault), () => mine === turn.current);
+        const answer = await bridge.receipts!(vault);
         const { receipts } = answer;
         if (mine !== turn.current) return;
         const read = Object.fromEntries(tasks.map(task => {
@@ -89,7 +84,7 @@ export function useReceipts(vault: string, work: ModelWork, wanted: boolean): Re
     update(undefined);
     void inTurn(vault, async () => {
       if (mine !== turn.current) return;
-      const result = await readAgainIfChanging(() => bridge.receipt!(vault, id), () => mine === turn.current).catch(() => unread);
+      const result = await bridge.receipt!(vault, id).catch(failure => vaultRefusal(failure, unread));
       if (mine === turn.current) update(result);
     });
   } : undefined;
