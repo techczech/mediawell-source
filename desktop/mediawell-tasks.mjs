@@ -179,11 +179,11 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
   async function question(id, asked) {
     const answer = await (dialog ? Promise.resolve().then(() => dialog.showMessageBox(window, sendQuestion(asked))).catch(() => null) : null);
     if (answer?.response !== 1) {
-      const view = await call(id, 'cancelSend', { runId: asked.runId });
+      const { result, epoch } = await send(id, 'cancelSend', { runId: asked.runId });
       if (!dialog) throw new BrowseRefused(NO_QUESTION);
-      return { ...view, cancelled: true };
+      return { result: { ...result, cancelled: true }, epoch };
     }
-    return call(id, 'grantSend', { runId: asked.runId, nonce: asked.nonce });
+    return send(id, 'grantSend', { runId: asked.runId, nonce: asked.nonce });
   }
 
   // A worker is reading what would leave, which can take a while, so the window has its answer
@@ -217,9 +217,9 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
       stillAsking(id, epoch);
       if (asked?.preparing === true) { follow(id, asked.runId); return { ...asked.view, preparing: true }; }
       if (asked?.asks !== true) return asked?.view ?? go();
-      const view = await question(id, asked);
-      stillAsking(id, epoch);
-      return view;
+      const { result, epoch: answerEpoch } = await question(id, asked);
+      stillAsking(id, answerEpoch);
+      return result;
     } finally { asking = false; }
   }
 

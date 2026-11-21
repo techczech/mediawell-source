@@ -45,7 +45,7 @@ const calls: string[] = [];
 /** What `sample` was asked to try and what `edit` was asked to change, in order. */
 const sampled: unknown[][] = [], edits: { id: string; changes: Partial<TaskSpec> }[] = [];
 type SampleAnswer = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; sample?: SampleAnswer; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
+type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; sample?: SampleAnswer; sampleRefusal?: string; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
 const kinds = (a: number, v: number, i: number, p: number, d: number): Coverage['kinds'] => ({
   audio: { items: a, recorded: 0, fields: {}, waiting: 0 }, video: { items: v, recorded: 0, fields: {}, waiting: 0 }, image: { items: i, recorded: 0, fields: {}, waiting: 0 },
@@ -311,7 +311,10 @@ window.archiveDesktop = {
       // The engine keeps the same sample items across tries: a new try answers with the candidates it was given.
       if (W.sample && candidates) W.sample = { ...W.sample, candidates: structuredClone(candidates) as SampleAnswer['candidates'], items: W.sample.items.filter(item => item.candidate < candidates.length).map(item => ({ ...item, state: 'done', reason: null, result: item.result ?? { text: 'A new candidate description.' } })) };
       return {...run('finished',2,0),runId:'sample-one'};},
-    sampleResults: async () => W.sample ? structuredClone(W.sample) : ({...run('finished',2,0),runId:'sample-one',candidates:[{model:{source:'multiwell',id:'generation'},instruction:'First instructions'},{model:{source:'multiwell',id:'generation'},instruction:'Second instructions'}],items:[{path:'synthetic/picture.jpg',candidate:0,state:'done',reason:null,result:{text:'First candidate description'}},{path:'synthetic/picture.jpg',candidate:1,state:'done',reason:null,result:{text:'Second candidate description'}}]}),
+    sampleResults: async () => {
+      if (W.sampleRefusal) throw new Error(`Error invoking remote method 'mediawell:task-sampleResults': BrowseRefused: ${W.sampleRefusal}`);
+      return W.sample ? structuredClone(W.sample) : ({...run('finished',2,0),runId:'sample-one',candidates:[{model:{source:'multiwell',id:'generation'},instruction:'First instructions'},{model:{source:'multiwell',id:'generation'},instruction:'Second instructions'}],items:[{path:'synthetic/picture.jpg',candidate:0,state:'done',reason:null,result:{text:'First candidate description'}},{path:'synthetic/picture.jpg',candidate:1,state:'done',reason:null,result:{text:'Second candidate description'}}]});
+    },
     reviewItems: async (_vault:string,id:string) => W.queue ? (() => { calls.push(`review:${id}`); const items = id === 'describe-pictures' ? structuredClone(W.queue!) : [];
       // Someone else changes the first record after it was read: the next decision on it is refused.
       if (W.changeAfterRead && W.queue!.length) { W.changeAfterRead = false; W.queue![0].revision += '-changed'; W.queue![0].notes = 'Check bridge location against the map. The 1930 photograph shows it too.'; }
@@ -634,6 +637,11 @@ async function checks() {
   check(!document.querySelector('[data-requirement]') && !buttons('Review requirement').length && !/set ?up|download|prepar|GB\b/i.test(aside()), 'task ready: a ready model shows no setup step');
   check(!calls.some(changes), 'task ready: opening the task changes and runs nothing');
   await click('Change scope'); check(!!document.querySelector('.pt-task-scope select'), 'task ready: Change scope offers the scope');
+  const sampleRefusal = 'This vault is not open, or its record folder is not connected.';
+  W.sampleRefusal = sampleRefusal;
+  await click('Try on 5 pictures');
+  const sampleAlert = () => document.querySelector('.pt-task-main [role=alert]')?.textContent;
+  check(await until(() => !!sampleAlert()) && sampleAlert() === sampleRefusal, 'task sample: shows the vault refusal without the IPC error text');
   await scene('task-needs', 'Define the work');
   check(await until(() => aside().includes('Qwen2.5-VL 3B is not on this Mac yet.')), 'task needs: names the concrete requirement');
   check(!on('Try on 5 pictures') && !on('Run on reviewed pictures') && on('Save for later'), 'task needs: sample and run wait for the requirement; saving does not');
