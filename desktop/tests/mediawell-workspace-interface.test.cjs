@@ -3,9 +3,12 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs/promises');
 const path=require('node:path');
 const W='a'.repeat(32), L='b'.repeat(32);
-test('workspace native choice cancellation grants nothing; failed recovery revokes its fresh grant',async()=>{
+test('workspace native choice cancellation grants nothing; failed recovery revokes its fresh grant',async t=>{
  const {createBrowseAuthority}=await import('../mediawell-browse.mjs');
- const root=path.resolve('.build/ticket04/interface');
+ const base=path.resolve('.build');
+ await fs.mkdir(base,{recursive:true});
+ const root=await fs.mkdtemp(path.join(base,'workspace-interface-'));
+ t.after(()=>fs.rm(root,{recursive:true,force:true}));
  const calls=[];let canceled=true;
  const runtime={state:{status:'ready'},browseControl:async(op,body)=>{
   calls.push([op,body]);

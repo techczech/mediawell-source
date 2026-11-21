@@ -221,7 +221,7 @@ export function RunningView({ vault, vaultName, work, view, go, back, calls, onO
             {phase === 'interrupted' && <p className="pt-notice warn" role="status">This run was interrupted: no worker is on it now. {count(run.done)} complete are kept.</p>}
             {phase === 'paused' && <p className="pt-notice" role="status">Paused · {count(run.done)} of {count(run.total)} kept.</p>}
             {phase === 'waiting' && <p className="pt-notice warn" role="status">Waiting: {run.reason ?? 'the reason was not reported'}</p>}
-            {phase === 'done' && <p className="pt-notice" role="status">{run.state === 'finished' ? 'Finished' : 'Stopped with results kept'}: {count(run.done)} complete{run.remaining ? `, ${count(run.remaining)} remaining` : ''}; kept output is not accepted output.{run.reason ? ` ${run.reason}` : ''}</p>}
+            {phase === 'done' && <p className="pt-notice" role="status">{run.state === 'finished' ? 'Finished' : 'Stopped with results kept'}: {count(run.done)} complete{run.remaining ? `, ${count(run.remaining)} remaining` : ''}{line.task.review ? '; kept output is not accepted output.' : '.'}{run.reason ? ` ${run.reason}` : ''}</p>}
             <p className="pt-accept">{acceptanceWords(line)}</p>
           </>}
           {reads.itemsError && <p role="alert">{reads.itemsError}</p>}
@@ -248,7 +248,7 @@ export function RunningView({ vault, vaultName, work, view, go, back, calls, onO
           <button type="button" className="vs-btn pri" onClick={calls.files}>Continue in Files</button>
           {line && review > 0 && <button type="button" className="vs-btn" onClick={() => go({ at: 'triage', taskId: line.task.id })}>Review {noun(review, 'proposal')}</button>}
         </div>
-        <p>Completed outputs are kept if you pause. Acceptance is a separate decision.</p>
+        <p>Completed outputs are kept if you pause.{line?.task.review ? ' Acceptance is a separate decision.' : ''}</p>
         <details><summary>Details</summary>
           {run ? <dl><dt>Run</dt><dd>{run.runId}</dd><dt>State</dt><dd>{run.state}</dd>{run.reason && <><dt>Reason</dt><dd>{run.reason}</dd></>}</dl> : <p>No run details.</p>}
         </details>

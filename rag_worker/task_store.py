@@ -119,6 +119,8 @@ def _paired(model, output):
     """A model that makes vectors makes nothing else, and nothing else makes vectors."""
     if makes_vectors(model) != (output['kind'] == 'embedding'):
         raise TaskError('Search needs MultiWell\'s own search model, and that model does nothing else.')
+    if model == {'source': 'multiwell', 'id': 'transcription'} and output['kind'] != 'transcript':
+        raise TaskError('Parakeet only transcribes recordings.')
 
 
 def view(task):

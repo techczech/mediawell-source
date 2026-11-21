@@ -10,7 +10,7 @@ const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind
 const flush = async () => { for (let i = 0; i < 16; i++) await Promise.resolve(); };
 const record = (name, original = 'available') => ({ path: `v1/${name}`, kind: 'image', original, checked: original === 'available', accepted: [{ field: 'description', text: `About ${name}`, model: 'm', provider: null, instructionVersion: 'd.1', generatedAt: '' }], pending: 0, tags: { person: [], machine: [] }, notes: '', revision: null });
 
-function harness(answer = name => Promise.resolve(record(name))) {
+function harness(answer = name => Promise.resolve(record(name)), captions = async () => ({})) {
   let slots = [], cursor = 0, pending = [];
   const calls = [];
   const react = {
@@ -19,11 +19,14 @@ function harness(answer = name => Promise.resolve(record(name))) {
     useCallback(fn, deps) { const i = cursor++; if (!slots[i] || deps.some((d, n) => d !== slots[i].deps[n])) slots[i] = { fn, deps }; return slots[i].fn; },
     useEffect(fn, deps) { const i = cursor++; if (!slots[i] || deps.some((d, n) => d !== slots[i].deps[n])) pending.push(() => { slots[i]?.clean?.(); slots[i] = { deps, clean: fn() }; }); },
   };
-  const bridge = { itemRecord: (vault, at) => { calls.push(`${vault}:${at}`); return answer(at.split('/').pop()); } };
+  const bridge = {
+    itemRecord: (vault, at) => { calls.push(`${vault}:${at}`); return answer(at.split('/').pop()); },
+    recordStates: captions,
+  };
   const context = { exports: {}, require(name) {
     if (name === 'react') return react;
     if (name === './tasks-api') return { taskBridge: () => bridge };
-    if (name === './vault-api') return { plural: (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`, vaultPath: () => null, vaultRefusal: (_e, fallback) => fallback };
+    if (name === './vault-api') return { plural: (n, one) => `${n} ${one}${n === 1 ? '' : 's'}`, vaultPath: (_view, item) => item.path, vaultRefusal: (_e, fallback) => fallback };
     throw Error(name);
   } };
   vm.runInNewContext(js, context);
@@ -33,7 +36,13 @@ function harness(answer = name => Promise.resolve(record(name))) {
   /** Render, run its effects, let answers arrive, and render again. */
   const settle = async (vault, at) => { render(vault, at); for (const fn of pending.splice(0)) fn(); await flush(); return render(vault, at); };
   const unmount = () => { for (const slot of slots) slot?.clean?.(); slots = []; pending = []; };
-  return { render, settle, unmount, calls };
+  const visibleCaptions = () => {
+    cursor = 0;
+    const result = hooks.useRecordCaptions('v1', { folders: [] }, '');
+    for (const fn of pending.splice(0)) fn();
+    return result;
+  };
+  return { render, settle, unmount, calls, visibleCaptions };
 }
 
 test('the first render after choosing another original is Reading, never the previous record under the new name', async () => {
@@ -76,4 +85,21 @@ test('no selection is no read', async () => {
   const h = harness();
   assert.equal((await h.settle('v1', null)).state, 'none');
   assert.equal(h.calls.length, 0);
+});
+
+
+test('rapidly scrolling captions sends only the current viewport after the in-flight read', async () => {
+  const pending = [];
+  const h = harness(undefined, (_vault, paths) => new Promise(resolve => pending.push({ paths: [...paths], resolve })));
+  const captions = h.visibleCaptions();
+  for (let row = 0; row < 100; row++) captions.want([{ path: `v1/Archive-${row}.png` }]);
+  assert.equal(pending.length, 1, 'an in-flight IPC allows no queue of obsolete viewports');
+  pending.shift().resolve({});
+  await flush();
+  assert.deepEqual(pending[0].paths, ['v1/Archive-99.png']);
+  captions.want([{ path: 'v1/Archive-after-scroll.png' }]);
+  h.unmount();
+  pending.shift().resolve({});
+  await flush();
+  assert.equal(pending.length, 0, 'leaving the vault drops unsent caption reads');
 });

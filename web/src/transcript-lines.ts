@@ -5,7 +5,7 @@ export type TranscriptLine = { at: number | null; speaker: string | null; text: 
 
 const MAX_SECONDS = 31_536_000;
 const seconds = (hours: string | undefined, minutes: string, whole: string) => Number(hours ?? 0) * 3600 + Number(minutes) * 60 + Number(whole);
-const CUE = /^(?:(\d{1,3}):)?(\d{1,2}):(\d{2})(?:[.,]\d{1,3})?\s+-->\s+/;
+const CUE = /^(?:(\d{1,3}):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?\s+-->\s+/;
 const BRACKET = /^\[(?:(\d{1,3}):)?(\d{1,2}):(\d{2})\]\s*(.*)$/;
 const PLAIN = /^(?:(\d{1,3}):)?(\d{1,2}):(\d{2})\s+(\S.*)$/;
 const SPEAKER = /^([A-Z][\p{L}\p{N} .'’-]{0,30}):\s+(\S.*)$/u;
@@ -18,6 +18,7 @@ function line(at: number | null, raw: string): TranscriptLine | null {
 }
 
 export function parseTranscript(body: string): TranscriptLine[] {
+  const webvtt = /^WEBVTT(?:\s|$)/.test(body);
   const rows = body.replace(/\r\n?/g, '\n').split('\n');
   const out: TranscriptLine[] = [];
   let timed = false, cue: { at: number; text: string[] } | null = null;
@@ -25,8 +26,8 @@ export function parseTranscript(body: string): TranscriptLine[] {
   for (const raw of rows) {
     const row = raw.trim();
     const timing = CUE.exec(row);
-    if (timing) { flush(); timed = true; cue = { at: seconds(timing[1], timing[2], timing[3]), text: [] }; continue; }
-    if (cue) { if (!row) flush(); else if (!/^\d+$/.test(row) || cue.text.length) cue.text.push(row); continue; }
+    if (timing) { flush(); timed = true; cue = { at: seconds(timing[1], timing[2], timing[3]) + Number((timing[4] ?? '').padEnd(3, '0')) / 1000, text: [] }; continue; }
+    if (cue) { if (!row) flush(); else if (webvtt || !/^\d+$/.test(row) || cue.text.length) cue.text.push(row); continue; }
     if (/^(WEBVTT|NOTE|STYLE|REGION)\b/.test(row)) continue;
     const mark = BRACKET.exec(row) ?? PLAIN.exec(row);
     if (mark) { timed = true; const made = line(seconds(mark[1], mark[2], mark[3]), mark[4]); if (made) out.push(made); continue; }

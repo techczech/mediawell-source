@@ -35,16 +35,19 @@ export function useModelWork(vaultId: string) {
     if (!bridge || !vaultId) return;
     const turn = ++loadId.current;
     if (full) fullLoads.current++;
-    const [list, covered, state, offers, searchedNow, planned] = await Promise.allSettled([
+    const [list, covered, state, offers, planned] = await Promise.allSettled([
       bridge.list(vaultId), full ? bridge.coverage(vaultId) : Promise.resolve(null), full || checkDownload ? desktopApi.state() : Promise.resolve(null), full ? bridge.models(vaultId) : Promise.resolve(null),
-      full ? bridge.searchCoverage(vaultId) : Promise.resolve(null), full ? bridge.searchPlan(vaultId) : bridge.searchReadiness(vaultId)]);
+      full ? bridge.searchPlan(vaultId) : bridge.searchReadiness(vaultId)]);
+    // A full plan already counted this exact scope. Keep the standalone read as a fallback if the plan fails.
+    const planCoverage = full && planned.status === 'fulfilled' ? (planned.value as SearchPlan).coverage : null;
+    const coverage = full ? planCoverage ?? await bridge.searchCoverage(vaultId).catch(() => null) : null;
     if (full) fullLoads.current--;
     if (!alive.current || currentVault.current !== vaultId || turn !== loadId.current) return;
     if (list.status === 'fulfilled' && covered.status === 'fulfilled') { setTasks(list.value); if (covered.value) setCover(covered.value); setReadError(''); }
     else setReadError(vaultRefusal(list.status === 'rejected' ? list.reason : covered.status === 'rejected' ? covered.reason : null, 'MultiWell could not read the model work of this vault.'));
     if (state.status === 'fulfilled' && state.value) setModels(state.value.models as DesktopModelRow[]);
     if (offers.status === 'fulfilled' && offers.value) setOffered(offers.value.models);
-    if (searchedNow.status === 'fulfilled' && searchedNow.value) setSearched(searchedNow.value);
+    if (coverage) setSearched(coverage);
     if (planned.status === 'fulfilled' && planned.value) { setPlan(previous => full ? planned.value as SearchPlan : previous ? { ...previous, ...planned.value } : null); setPlanError(''); }
     else if (planned.status === 'rejected') {
       const message = vaultRefusal(planned.reason, 'MultiWell could not check search readiness. It will check again automatically.');
