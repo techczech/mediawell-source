@@ -1,7 +1,23 @@
-.mw-keep-window:not([hidden]){display:flex;flex:1;min-height:0;flex-direction:column}
-.mw-keep-copy{max-width:640px;width:100%;margin:0 auto;padding:32px 24px;overflow:auto;display:grid;gap:16px}
-.mw-keep-copy h2{font-size:20px}
-.mw-keep-copy p{line-height:1.5}
-.mw-keep-copy progress{width:100%;accent-color:var(--accent)}
-.mw-keep-copy label{display:flex;align-items:center;gap:10px}
-.mw-keep-copy select{max-width:100%;font:inherit}
+.mw-keep-window:not([hidden]) { display: flex; flex: 1; min-height: 0; flex-direction: column; }
+.mw-keep-copy { width: 100%; max-width: 1060px; margin: 0 auto; padding: 32px 24px; overflow: auto; }
+.mw-keep-copy h2 { margin: 0; font-size: 24px; }
+.mw-keep-copy h3 { margin: 0; font-size: 15px; }
+.mw-keep-copy p { line-height: 1.5; margin: 0; }
+.mw-keep-copy progress { width: 100%; accent-color: var(--accent); }
+.mw-keep-copy label { display: flex; align-items: center; gap: 10px; }
+.mw-keep-copy select { max-width: 100%; font: inherit; }
+.kc-setup { display: grid; grid-template-columns: 1.4fr 1fr; gap: 28px; align-items: start; }
+.kc-source, .kc-space, .kc-work { display: grid; gap: 16px; padding: 20px; border: 1px solid var(--line, #d8dedb); border-radius: 10px; }
+.kc-flow { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 12px; }
+.kc-flow > div { display: flex; align-items: start; gap: 10px; background: color-mix(in srgb, currentColor 4%, transparent); padding: 12px; border-radius: 8px; }
+.kc-flow > div span span { display: block; margin-top: 4px; }
+.kc-flow svg { flex: 0 0 auto; width: 18px; height: 18px; }
+.kc-meta { opacity: .75; }
+.kc-capacity { display: grid; gap: 10px; }
+.kc-low > p { padding: 10px; border-radius: 6px; background: color-mix(in srgb, #cd6815 17%, transparent); }
+.kc-bar { display: grid; grid-template-columns: 44px minmax(44px, 1fr) 74px; align-items: center; gap: 8px; font-variant-numeric: tabular-nums; }
+.kc-track { height: 7px; border-radius: 6px; background: color-mix(in srgb, currentColor 12%, transparent); }
+.kc-track span { display: block; height: 100%; border-radius: inherit; background: #528278; }
+.kc-low .kc-bar:last-child .kc-track span { background: #b55d1a; }
+.kc-work { max-width: 620px; }
+@media (max-width: 720px) { .kc-setup { grid-template-columns: 1fr; gap: 16px; } }

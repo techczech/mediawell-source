@@ -27,7 +27,7 @@ export type VaultBridge = {
   keepCopyStart?(vault: string, folder: string, target: string | null): Promise<{ id: string }>;
   keepCopyStatus?(id: string): Promise<CopyProgress>;
   keepCopyPause?(id: string): Promise<void>;
-  keepCopyUpdatePlan?(vault: string, folder: string): Promise<{ total: number; needed: number; free: number }>;
+  keepCopyUpdatePlan?(vault: string, folder: string): Promise<{ total: number; needed: number; free: number; keptBytes: number }>;
   keepCopyUpdate?(vault: string, folder: string): Promise<{ id: string }>;
   keepCopyRemove?(vault: string, folder: string): Promise<{ removed: false } | ({ removed: true; cleanupPending?: true } & Saved)>;
   chooseFolders(): Promise<{ chosen: boolean; picks: Pick[] }>;

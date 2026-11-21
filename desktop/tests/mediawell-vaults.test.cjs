@@ -133,7 +133,7 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
     if (body.operation === 'update-plan') {
       assert.deepEqual(body.source, request.source);
       assert.equal(body.kept.id, request.id);
-      return Response.json({ needed: 9, free: 4096, total: 2 });
+      return Response.json({ needed: 9, free: 4096, total: 2, keptBytes: 21 });
     }
     if (body.operation === 'update') {
       assert.deepEqual(body.source, request.source);
@@ -185,7 +185,7 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
   const kept = library.folders[0];
   runtime.copyLocation = view.vault.folders[0].location.locationId;
   await authority.close(source.vaultId);
-  assert.deepEqual(await authority.keepCopyUpdatePlan(library.id, kept.id), { needed: 9, free: 4096, total: 2 });
+  assert.deepEqual(await authority.keepCopyUpdatePlan(library.id, kept.id), { needed: 9, free: 4096, total: 2, keptBytes: 21 });
   const grants = runtime.grants.length;
   const updated = await authority.keepCopyUpdate(library.id, kept.id);
   let updateResult;
@@ -196,7 +196,7 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
   }
   assert.deepEqual(updateResult, { state: 'complete', vaultId: library.id });
   assert.equal(runtime.grants.length, grants, 'update never grants the original vault');
-  assert.deepEqual(await authority.keptStorage(), { bytes: 21 });
+  assert.deepEqual(await authority.keptStorage(), { bytes: 21, folders: [{ id: kept.id, name: 'Originals', vault: 'My library' }] });
   const sidecar = path.join(kept.path, 'one.txt.md');
   await fs.writeFile(sidecar, 'synthetic kept record');
   const relocated = original + '-offline';

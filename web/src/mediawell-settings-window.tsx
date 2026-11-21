@@ -7,24 +7,35 @@ import type { SettingsBridge, SettingsView, SectionRequest } from '@app-patterns
 import type { ImportPreview } from '@app-patterns/settings';
 import './mediawell-settings-window.css';
 import { formatBytes } from './mediawell-setup-model';
+import { plural } from './vault-api';
 import { ModelsSettingsPage } from './models-settings-page';
-declare global { interface Window { bridleSettings: SettingsBridge; mediawellConnection: { test(): Promise<{ ok: boolean; detail: string }> }; mediawellStorage: { summary(): Promise<{ bytes: number }> } } }
+type StorageSummary = { bytes: number; folders: { id: string; name: string; vault: string }[] };
+declare global {
+  interface Window {
+    bridleSettings: SettingsBridge;
+    mediawellConnection: { test(): Promise<{ ok: boolean; detail: string }> };
+    mediawellStorage: { summary(): Promise<StorageSummary> };
+  }
+}
 function StoragePage() {
-  const [used, setUsed] = useState<number | null>(null);
+  const [summary, setSummary] = useState<StorageSummary | null>(null);
   const [failed, setFailed] = useState(false);
   useEffect(() => {
     let open = true;
     void window.mediawellStorage.summary().then(
-      ({ bytes }) => { if (open) setUsed(bytes); },
+      answer => { if (open) setSummary(answer); },
       () => { if (open) setFailed(true); },
     );
     return () => { open = false; };
   }, []);
   return <section className="mediawell-connection" data-part="kept-storage">
-    <h2>Kept copies</h2>
-    <p>Saved in MultiWell storage on this Mac.</p>
+    <h2>Copies kept in MultiWell</h2>
     <p role="status">{failed ? 'MultiWell could not read how much space kept copies use.'
-      : used === null ? 'Checking the space kept copies use…' : `Kept copies use ${formatBytes(used)}.`}</p>
+      : summary ? `${plural(summary.folders.length, 'folder')}, ${formatBytes(summary.bytes)}, in MultiWell storage on this Mac.`
+        : 'Checking the space kept copies use…'}</p>
+    {!!summary?.folders.length && <details><summary>Show them</summary>
+      <ul>{summary.folders.map(folder => <li key={folder.id}>{folder.name} · {folder.vault}</li>)}</ul>
+    </details>}
   </section>;
 }
 function App() {

@@ -366,11 +366,12 @@ def changed_items(start, files, items, watch):
 
 def update_plan(source, support, identifier, expected):
     separate(source, support)
-    with checked_root(source) as start, verified_files(support, identifier, expected) as (_, _, files):
+    with checked_root(source) as start, verified_files(support, identifier, expected) as (root, envelope, files):
         items = inventory(start)
         check_names(items)
         selected = changed_items(start, files, items, lambda: None)
-        return {'needed': sum(item[2] for item in selected.values()), 'free': free_bytes(files), 'total': len(selected)}
+        return {'needed': sum(item[2] for item in selected.values()), 'free': free_bytes(files),
+                'total': len(selected), 'keptBytes': _storage_walk(envelope, os.fstat(root).st_dev)}
 
 
 def update_copy(source, support, identifier, expected, progress, watch=lambda: None):
@@ -513,7 +514,7 @@ class CopyJobs:
 
         def watch():
             if cancelled.is_set():
-                raise CopyError('The copy was paused. Keep a copy to start again.')
+                raise CopyError('The copy was paused. Resume to start the copy again.')
 
         def work():
             try:

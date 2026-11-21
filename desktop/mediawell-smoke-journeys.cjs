@@ -101,7 +101,7 @@ async function journeys({ window, runtime, sharedShell, support, root }) {
   const settings = await waitFor(() => sharedShell.host.settingsWindow(), 30_000, 'Settings window');
   sharedShell.host.openSettingsWindow('storage');
   await waitFor(() => settings.webContents.executeJavaScript(
-    "document.querySelector('[data-part=kept-storage] [role=status]')?.textContent === 'Kept copies use 0 bytes.'"
+    "document.querySelector('[data-part=kept-storage] [role=status]')?.textContent === '0 folders, 0 bytes, in MultiWell storage on this Mac.'"
   ), 30_000, 'Storage in Settings');
   sharedShell.host.openSettingsWindow('shortcuts');
   await delay(1000);

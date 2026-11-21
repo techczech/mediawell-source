@@ -66,12 +66,15 @@ export function keptCopies(runtime, support, register) {
     remove: async kept => call('remove', { kept: identity(kept), support: await store() }),
     async storage(vaults) {
       let bytes = 0;
+      const folders = [];
       const root = await store();
       for (const vault of vaults) {
-        const entries = vault.folders.filter(folder => folder.placement === 'beside').map(identity);
-        if (entries.length) bytes += (await call('storage', { entries, support: root })).bytes;
+        const kept = vault.folders.filter(folder => folder.placement === 'beside');
+        if (!kept.length) continue;
+        bytes += (await call('storage', { entries: kept.map(identity), support: root })).bytes;
+        folders.push(...kept.map(folder => ({ id: folder.id, name: folder.keptName, vault: vault.name })));
       }
-      return { bytes };
+      return { bytes, folders };
     },
     status(id) {
       if (!job || job.id !== id) throw new BrowseRefused('This copy is no longer in progress.');

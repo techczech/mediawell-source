@@ -70,13 +70,16 @@ const refuse = (text: string) => new Error(`Error invoking remote method 'mediaw
 
 let copyMode: 'fits' | 'full' = 'fits';
 let copied = 0;
+let copyPaused = false;
+let copyJob = 0;
 const vaults: VaultBridge = {
   keepCopyPlan: async () => ({ total: 4, needed: 8000, free: copyMode === 'full' ? 4000 : 16000 }),
-  keepCopyStart: async (_vault, _folder, target) => { calls.push(`keepCopy:${target ?? 'library'}`); copied = 0; return { id: 'copy-job' }; },
-  keepCopyStatus: async () => ({ state: 'copying', files: Math.min(++copied, 4), total: 4, needed: 8000, bytes: Math.min(copied, 4) * 2000 }),
-  keepCopyPause: async () => { calls.push('pauseCopy'); },
-  keepCopyUpdatePlan: async () => ({ total: 2, needed: 4000, free: 16000 }),
-  keepCopyUpdate: async () => { calls.push('updateCopy'); copied = 0; return { id: 'update-job' }; },
+  keepCopyStart: async (_vault, _folder, target) => { calls.push(`keepCopy:${target ?? 'library'}`); copied = 0; copyPaused = false; return { id: `copy-job-${++copyJob}` }; },
+  keepCopyStatus: async () => copyPaused ? { state: 'failed', detail: 'The copy was paused. Resume to start the copy again.' }
+    : { state: 'copying', files: Math.min(++copied, 4), total: 4, needed: 8000, bytes: Math.min(copied, 4) * 2000 },
+  keepCopyPause: async () => { calls.push('pauseCopy'); copyPaused = true; },
+  keepCopyUpdatePlan: async () => ({ total: 2, needed: 4000, free: 16000, keptBytes: 8000 }),
+  keepCopyUpdate: async () => { calls.push('updateCopy'); copied = 0; copyPaused = false; return { id: `update-job-${++copyJob}` }; },
   keepCopyRemove: async () => {
     calls.push('removeCopy');
     specs[0].folders = specs[0].folders.filter(folder => !folder.keptAt);
@@ -406,7 +409,24 @@ async function fillNewVault(kind: 'empty' | 'ready' | 'changed' | 'inside' | 'ta
   if (kind === 'inside') { nextRecordChoice = issue('record', '/Volumes/example/private-path Disk/Interviews/record', 'Archive Disk'); await click('.vs-btn', 'Change…'); await until(() => q('.nv-rec.bad'), 'the refused record folder'); }
 }
 
+const copyScene = async (space: 'fits' | 'full', working = false) => {
+  await intoVault('AI talks 2026');
+  copyMode = space;
+  await click('.vf-folderpop button', 'Talks', false);
+  await click('button[aria-label="Folder menu"]', '', false);
+  await click('[role=menuitem]', 'Keep a copy…');
+  await until(() => q('[data-part=space]'), 'the space panel');
+  if (working) {
+    await click('[data-keep-copy] button', 'Keep a copy');
+    await until(() => q('[data-keep-copy] progress'), 'copy progress');
+  }
+};
+
 const scenes: Record<string, () => Promise<void>> = {
+  'copy-fits': () => copyScene('fits'),
+  'copy-full': () => copyScene('full'),
+  'copy-working': () => copyScene('fits', true),
+  'copy-paused': async () => { await copyScene('fits', true); await click('[data-keep-copy] button', 'Pause'); await until(() => byText('[data-keep-copy] button', 'Resume'), 'Resume'); },
   first: async () => { specs = []; await home(); await until(() => q('.vs-first'), 'the first-time card'); },
   normal: async () => { await home(); await until(() => all('.vs-card').length === 3, 'three cards'); },
   missing: async () => { family().folders[0].away = 'not-connected'; await refreshHome(); await until(() => all('.vs-card').length === 3, 'three cards'); },
@@ -1054,6 +1074,9 @@ async function checks() {
     check(calls.includes('keepCopy:library') && q('[data-keep-copy] progress'), 'working reports the default vault and verified file progress');
     await click('[data-keep-copy] button', 'Pause');
     check(calls.includes('pauseCopy'), 'Pause reaches the copy');
+    await click('[data-keep-copy] button', 'Resume');
+    await until(() => q('[data-keep-copy] progress'), 'restarted progress');
+    check(calls.filter(call => call === 'keepCopy:library').length === 2, 'Resume starts a fresh copy after cleanup');
     await click('[data-keep-copy] button', 'Back to the folder');
     check(!q('.mw-keep-window:not([hidden])'), 'Back leaves Working while the copy runs');
   });
