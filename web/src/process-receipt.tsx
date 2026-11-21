@@ -22,7 +22,7 @@ const latestFirst = (tasks: TaskRow[]) => [...tasks].sort((a, b) => (b.lastRun?.
 type ReadCards = Record<string, Receipt | string | undefined>;
 export type Receipts = {
   available: boolean; tasks: TaskRow[]; read: ReadCards; settled: boolean;
-  error?: string; retryBatch: () => void; retryTask?: (id: string) => void;
+  error?: string; changing: boolean; retryBatch: () => void; retryTask?: (id: string) => void;
 };
 const unread = 'MultiWell could not read what this task left.';
 /** One batch in flight per vault, since it walks the vault and reads its records. */
@@ -34,13 +34,22 @@ function inTurn<T>(vault: string, ask: () => Promise<T>): Promise<T> {
   void settled.then(() => { if (lanes.get(vault) === settled) lanes.delete(vault); });
   return mine;
 }
+function wasChanging(answer: object) {
+  return 'changing' in answer && answer.changing === true;
+}
+
+async function readAgainIfChanging<T extends object>(ask: () => Promise<T>, current: () => boolean): Promise<T> {
+  const answer = await ask();
+  return wasChanging(answer) && current() ? ask() : answer;
+}
+
 /** Each recorded task's receipt, read only while `wanted` (the worklist or this view is showing), again when a run
  *  starts, changes state or ends, and on every full read of the vault's work (focus, a finished run). Not on every
  *  progress poll. One response fills every card, and a superseded read drops its response. */
 export function useReceipts(vault: string, work: ModelWork, wanted: boolean): Receipts {
   const bridge = taskBridge();
   const tasks = useMemo(() => latestFirst(recorded(work.tasks)), [work.tasks]);
-  const [held, setHeld] = useState<{ vault: string; read: ReadCards; error?: string } | null>(null);
+  const [held, setHeld] = useState<{ vault: string; read: ReadCards; error?: string; changing?: boolean } | null>(null);
   const [attempt, setAttempt] = useState(0);
   const key = tasks.map(task => `${task.id}:${task.version}:${task.lastRun?.runId ?? ''}:${task.lastRun?.state ?? ''}`).join(',');
   const turn = useRef(0);
@@ -50,13 +59,14 @@ export function useReceipts(vault: string, work: ModelWork, wanted: boolean): Re
     void inTurn(vault, async () => {
       if (mine !== turn.current) return;
       try {
-        const { receipts } = await bridge.receipts!(vault);
+        const answer = await readAgainIfChanging(() => bridge.receipts!(vault), () => mine === turn.current);
+        const { receipts } = answer;
         if (mine !== turn.current) return;
         const read = Object.fromEntries(tasks.map(task => {
           const entry = receipts[task.id];
           return [task.id, entry && 'error' in entry ? entry.error : entry ?? unread];
         }));
-        setHeld({ vault, read });
+        setHeld({ vault, read, changing: wasChanging(answer) });
       } catch (failure) {
         if (mine === turn.current) setHeld({ vault, read: {}, error: vaultRefusal(failure, 'MultiWell could not read what the tasks left.') });
       }
@@ -75,15 +85,19 @@ export function useReceipts(vault: string, work: ModelWork, wanted: boolean): Re
     if (typeof read[id] !== 'string') return;
     const mine = turn.current;
     const update = (value: ReadCards[string]) => setHeld(latest =>
-      latest?.vault === vault && !latest.error ? { vault, read: { ...latest.read, [id]: value } } : latest);
+      latest?.vault === vault && !latest.error ? { ...latest, read: { ...latest.read, [id]: value } } : latest);
     update(undefined);
     void inTurn(vault, async () => {
       if (mine !== turn.current) return;
-      const result = await bridge.receipt!(vault, id).catch(() => unread);
+      const result = await readAgainIfChanging(() => bridge.receipt!(vault, id), () => mine === turn.current).catch(() => unread);
       if (mine === turn.current) update(result);
     });
   } : undefined;
-  return { available: !!bridge?.receipts, tasks, read, error, retryBatch, retryTask,
+  const changing = !!current?.changing || tasks.some(task => {
+    const receipt = read[task.id];
+    return !!receipt && typeof receipt !== 'string' && wasChanging(receipt);
+  });
+  return { available: !!bridge?.receipts, tasks, read, error, changing, retryBatch, retryTask,
     settled: work.loaded && (!!error || tasks.every(task => read[task.id] !== undefined)) };
 }
 
@@ -162,6 +176,7 @@ export function CompleteView({ vault, vaultName, receipts, work, go, back, calls
         {receipts.available && !receipts.tasks.length && <p>No task has been saved in this vault yet.</p>}
         {receipts.error && <div role="status"><p>{receipts.error}</p>
           <button type="button" className="vs-btn" onClick={receipts.retryBatch}>Try again</button></div>}
+        {receipts.changing && <p role="status">This vault changed while MultiWell was reading these counts.</p>}
         {!receipts.error && <div className="pt-rc-cards">{receipts.tasks.map(task => {
           const found = receipts.read[task.id];
           if (found === undefined) return <article key={task.id} className="pt-rc" data-task={task.id}><h4>{task.name}</h4><p role="status">Reading what this task left…</p></article>;

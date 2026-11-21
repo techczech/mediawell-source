@@ -70,11 +70,15 @@ window.archiveDesktop = {
       const scene = sceneName;
       const batch = ++batches;
       const receipts: Record<string, Receipt | { error: string }> = structuredClone(W.receipts);
+      if (scene.startsWith('complete-changing') && batch === 1) {
+        receipts['describe-pictures'] = receipt({ ...W.receipts['describe-pictures'], scope: 64, remaining: 52 });
+      }
       try {
         await delay(60);
         if (scene === 'complete-refused' && batch === 1) throw new Error(`BrowseRefused: ${refused}`);
         if (scene === 'complete-unread') receipts['list-topics'] = { error: unread };
-        return { receipts };
+        const changing = scene === 'complete-changing-still' || (scene === 'complete-changing' && batch === 1);
+        return { receipts, ...(changing ? { changing: true } : {}) };
       } finally { inFlight--; }
     },
     receipt: async (vault: string, id: string) => {
@@ -111,7 +115,7 @@ function Harness({ start }: { start: ProcessView }) {
 }
 let root: ReturnType<typeof createRoot> | null = null;
 /** `again`: Process was already shown for this vault in this session. `start`: the view the place opens on. */
-function draw(scene: string, { again = scene === 'worklist-line', start = ['complete-saved', 'complete-unread', 'complete-refused'].includes(scene) ? COMPLETE : WORKLIST }: { again?: boolean; start?: ProcessView } = {}) {
+function draw(scene: string, { again = scene === 'worklist-line', start = ['complete-saved', 'complete-unread', 'complete-refused', 'complete-changing', 'complete-changing-still'].includes(scene) ? COMPLETE : WORKLIST }: { again?: boolean; start?: ProcessView } = {}) {
   sceneName = scene; batches = 0;
   W = world(scene === 'worklist-line' ? 'complete-reopen' : scene);
   resetShownVaults(again ? [hex(1)] : []);
@@ -233,6 +237,14 @@ async function checks() {
     check(calls.filter(call => call.startsWith('receipt')).join() === `receipts:${hex(1)},receipts:${hex(1)}`,
       'refused: retry reads the batch again');
   }
+  const changing = 'This vault changed while MultiWell was reading these counts.';
+  await scene('complete-changing', () => !!card('reopen'), 'the retry fills the cards');
+  check(batches === 2 && !!card('reopen') && shown(card('reopen')!).remaining === 53 && !text().includes(changing),
+    'changing: one automatic re-read supplies the steady counts');
+  await scene('complete-changing-still', () => !!card('reopen'), 'the retry still supplies counts');
+  await delay(250);
+  check(batches === 2 && maxInFlight === 1 && !!card('reopen') && shown(card('reopen')!).remaining === 53 &&
+    text().split(changing).length === 2, 'still changing: show the second counts and one notice without a third read');
   document.getElementById('result')!.textContent = failures.length ? `FAIL\n${failures.join('\n')}` : 'PASS';
 }
 

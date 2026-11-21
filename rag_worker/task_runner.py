@@ -1394,10 +1394,16 @@ class TaskRuns:
         task = self.tasks.get(taskId)
         if OUTPUTS[task['output']['kind']] != 'record':
             raise TaskError('Make searchable says what it covered in its own check.')
-        key = ('receipt', self.place.vault_id, task['id'], scope_digest(task['scope']), self.place.epoch, tuple(sorted(self.store.folders)))
-        within, state = _coalesced(key, lambda: self._receipt_states(task))
-        seen = ledger.receipt_reads({task['id']: task['label']})
-        return self._receipt(task, within, state, seen[task['id']])
+        key = ('receipt', self.place.vault_id, task['label'], scope_digest(task['scope']), self.place.epoch, tuple(sorted(self.store.folders)))
+
+        def read(con):
+            within, state = self._receipt_states(task)
+            seen = ledger.receipt_reads({task['id']: task['label']}, con)
+            return self._receipt(task, within, state, seen[task['id']])
+
+        answer = _coalesced(key, lambda: self._receipt_snapshot(read))
+        self._watch()
+        return answer
 
     def receipts(self):
         """Read all record-writing tasks' receipts from one inventory and one read-only ledger snapshot."""
@@ -1405,8 +1411,22 @@ class TaskRuns:
         self._watch()
         if not tasks:
             return {'receipts': {}}
+        return self._receipt_snapshot(lambda con: self._batch_receipts(tasks, con))
+
+    def _receipt_snapshot(self, read):
+        for _ in range(2):
+            self._watch()
+            with ledger.receipt_snapshot() as (con, ledger_unchanged), self.store.watch_receipt_files() as files_unchanged:
+                answer = read(con)
+                steady = files_unchanged(self._watch) and ledger_unchanged()
+                self._watch()
+                if steady:
+                    return answer
+        return answer | {'changing': True}
+
+    def _batch_receipts(self, tasks, con):
         items, tagged, states = self._receipt_inventory(tasks)
-        from_ledger = ledger.receipt_reads({task['id']: task['label'] for task in tasks})
+        from_ledger = ledger.receipt_reads({task['id']: task['label'] for task in tasks}, con)
         receipts = {}
         for task in tasks:
             task_id = task['id']
