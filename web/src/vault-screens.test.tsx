@@ -71,19 +71,23 @@ const refuse = (text: string) => new Error(`Error invoking remote method 'mediaw
 let copyMode: 'fits' | 'full' = 'fits';
 let copied = 0;
 let copyPaused = false;
+let fullCheck = false;
 let copyJob = 0;
 const vaults: VaultBridge = {
   keepCopyPlan: async () => ({ total: 4, needed: 8000, free: copyMode === 'full' ? 4000 : 16000 }),
   keepCopyStart: async (_vault, _folder, target) => { calls.push(`keepCopy:${target ?? 'library'}`); copied = 0; copyPaused = false; return { id: `copy-job-${++copyJob}` }; },
-  keepCopyStatus: async () => copyPaused ? { state: 'failed', detail: 'The copy was paused. Resume to start the copy again.' }
+  keepCopyStatus: async id => id.startsWith('update-job-') && copied > 0
+    ? { state: 'complete', vaultId: hex(1), keptAside: ['Kept Photos picture 1 (edited copy).jpg'], checkMode: fullCheck ? 'every-file' : 'quick' }
+    : copyPaused ? { state: 'failed', detail: 'The copy was paused. Resume to start the copy again.' }
     : { state: 'copying', files: Math.min(++copied, 4), total: 4, needed: 8000, bytes: Math.min(copied, 4) * 2000 },
   keepCopyPause: async () => { calls.push('pauseCopy'); copyPaused = true; },
   keepCopyUpdatePlan: async () => ({ total: 2, needed: 4000, free: 16000, keptBytes: 8000 }),
-  keepCopyUpdate: async () => { calls.push('updateCopy'); copied = 0; copyPaused = false; return { id: `update-job-${++copyJob}` }; },
+  keepCopyUpdate: async (_vault, _folder, checkEveryFile) => { fullCheck = !!checkEveryFile; calls.push('updateCopy'); copied = 0; copyPaused = false; return { id: `update-job-${++copyJob}` }; },
   keepCopyRemove: async () => {
     calls.push('removeCopy');
+    const detached = specs[0].folders.some(folder => folder.keptAt && folder.away);
     specs[0].folders = specs[0].folders.filter(folder => !folder.keptAt);
-    return { removed: true };
+    return detached ? { removed: true, detachedOnly: true } : { removed: true };
   },
   list: async () => { calls.push('list'); if (faults.listFails) throw refuse('Your saved vaults could not be read. MultiWell has not changed them.'); return { vaults: [...specs].sort((a, b) => (a.used ?? 1e9) - (b.used ?? 1e9)).map(view) }; },
   chooseFolders: async () => { calls.push('chooseFolders'); const found = nextFolderChoice; nextFolderChoice = []; return { chosen: found.length > 0, picks: found }; },
@@ -1099,10 +1103,14 @@ async function checks() {
     await click('[role=menuitem]', 'Kept copy of Kept Photos…');
     await until(() => text('[data-keep-copy]').includes('2 new or changed files'), 'the change count');
     check(text('[data-keep-copy]').includes('A copy was kept on'), 'the stored date is shown');
+    q('[data-keep-copy] input[type=checkbox]')!.click();
     await click('[data-keep-copy] button', 'Update the copy');
     await until(() => text('[data-keep-copy]').includes('files copied and verified'), 'update progress');
     check(calls.includes('updateCopy'), 'Update uses the kept copy verb');
-    await click('[data-keep-copy] button', 'Back to the folder');
+    await until(() => byText('[data-keep-copy] li', 'Kept Photos picture 1 (edited copy).jpg'), 'the preserved edit in the result');
+    check(text('[data-keep-copy]').includes('kept earlier versions'), 'the result tells the person where their edit went');
+    check(text('[data-keep-copy]').includes('Checked every file.'), 'the result states which check ran');
+    await click('[data-keep-copy] button', 'Open the vault');
   });
 
   await section('remove a kept copy', async () => {
@@ -1113,6 +1121,17 @@ async function checks() {
     await click('[data-keep-copy] button', 'Remove the copy');
     await until(() => !q('[data-keep-copy]') && q('.vf-namebtn'), 'the vault without the copy');
     check(calls.includes('removeCopy') && !text().includes('Kept Photos'), 'Remove returns to the vault without the copy');
+  });
+
+
+  await section('detach an unavailable kept copy', async () => {
+    specs[0].folders.push({ name: 'Away copy', path: '~/MultiWell/Away', disk: null, items: 4, keptAt: ago(2), away: 'replaced' });
+    await intoVault('Lecture archive');
+    await click('button[aria-label="Folder menu"]', '', false);
+    await click('[role=menuitem]', 'Kept copy of Away copy…');
+    await click('[data-keep-copy] button', 'Remove the copy');
+    await until(() => text('.mw-banner').includes('No files were deleted.'), 'the detachment notice');
+    check(calls.includes('removeCopy'), 'an unavailable copy can be detached from the vault');
   });
 
 }

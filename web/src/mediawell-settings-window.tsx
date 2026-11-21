@@ -7,19 +7,21 @@ import type { SettingsBridge, SettingsView, SectionRequest } from '@app-patterns
 import type { ImportPreview } from '@app-patterns/settings';
 import './mediawell-settings-window.css';
 import { formatBytes } from './mediawell-setup-model';
-import { plural } from './vault-api';
+import { plural, vaultRefusal } from './vault-api';
 import { ModelsSettingsPage } from './models-settings-page';
-type StorageSummary = { bytes: number; folders: { id: string; name: string; vault: string }[] };
+type StorageSummary = { bytes: number; folders: { id: string; name: string; vault: string | null; sizeUnavailable?: true; cleanupBlocked?: 'shared-file'; canRemove?: true }[] };
 declare global {
   interface Window {
     bridleSettings: SettingsBridge;
     mediawellConnection: { test(): Promise<{ ok: boolean; detail: string }> };
-    mediawellStorage: { summary(): Promise<StorageSummary> };
+    mediawellStorage: { summary(): Promise<StorageSummary>; remove(id: string): Promise<{ removed: boolean }> };
   }
 }
 function StoragePage() {
   const [summary, setSummary] = useState<StorageSummary | null>(null);
   const [failed, setFailed] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [notice, setNotice] = useState('');
   useEffect(() => {
     let open = true;
     void window.mediawellStorage.summary().then(
@@ -28,13 +30,33 @@ function StoragePage() {
     );
     return () => { open = false; };
   }, []);
+  async function remove(id: string) {
+    setRemoving(true);
+    setNotice('');
+    try {
+      const reply = await window.mediawellStorage.remove(id);
+      if (reply.removed) {
+        setNotice('The kept copy was removed.');
+        try { setSummary(await window.mediawellStorage.summary()); }
+        catch { setFailed(true); }
+      }
+    } catch (error) {
+      setNotice(vaultRefusal(error, 'MultiWell could not remove this copy. Try again.'));
+    } finally {
+      setRemoving(false);
+    }
+  }
   return <section className="mediawell-connection" data-part="kept-storage">
     <h2>Copies kept in MultiWell</h2>
     <p role="status">{failed ? 'MultiWell could not read how much space kept copies use.'
       : summary ? `${plural(summary.folders.length, 'folder')}, ${formatBytes(summary.bytes)}, in MultiWell storage on this Mac.`
         : 'Checking the space kept copies use…'}</p>
+    {notice && <p role="status">{notice}</p>}
+    {summary?.folders.some(folder => folder.sizeUnavailable) && <p>The total excludes folders MultiWell could not measure.</p>}
     {!!summary?.folders.length && <details><summary>Show them</summary>
-      <ul>{summary.folders.map(folder => <li key={folder.id}>{folder.name} · {folder.vault}</li>)}</ul>
+      <ul>{summary.folders.map(folder => <li key={folder.id}>{folder.name}{folder.vault && ` · ${folder.vault}`}{folder.sizeUnavailable && ' · Size unavailable'}{folder.cleanupBlocked && ' · Contains a shared file. MultiWell left it in place.'}
+        {folder.canRemove && <button type="button" disabled={removing} onClick={() => void remove(folder.id)}>Remove this copy</button>}
+      </li>)}</ul>
     </details>}
   </section>;
 }

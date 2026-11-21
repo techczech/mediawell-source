@@ -78,7 +78,8 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
     keepCopyStatus: id => ipcRenderer.invoke('mediawell:vault-keepCopyStatus', id),
     keepCopyPause: id => ipcRenderer.invoke('mediawell:vault-keepCopyPause', id),
     keepCopyUpdatePlan: (vault, folder) => ipcRenderer.invoke('mediawell:vault-keepCopyUpdatePlan', vault, folder),
-    keepCopyUpdate: (vault, folder) => ipcRenderer.invoke('mediawell:vault-keepCopyUpdate', vault, folder),
+    keepCopyCancelPlan: (vault, folder) => ipcRenderer.invoke('mediawell:vault-keepCopyCancelPlan', vault, folder),
+    keepCopyUpdate: (vault, folder, checkEveryFile = false) => ipcRenderer.invoke('mediawell:vault-keepCopyUpdate', vault, folder, checkEveryFile),
     keepCopyRemove: (vault, folder) => ipcRenderer.invoke('mediawell:vault-keepCopyRemove', vault, folder),
   }),
   // Get started lifecycle. Requests carry only an action and chapter; results are the

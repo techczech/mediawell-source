@@ -14,6 +14,12 @@ const root = path.resolve(__dirname, '../..');
 const BUNDLED = path.join(root, 'desktop/resources/runtime');
 const skipReal = !require('node:fs').existsSync(path.join(BUNDLED, 'base-engine/manifest-base-engine.json')) && 'bundled base runtime is not staged';
 const vaults = () => import('../mediawell-vaults.mjs');
+// The runner can place its synthetic folders inside or outside the home directory.
+function displayedPath(absolute) {
+  const relative = path.relative(os.homedir(), absolute);
+  return relative && relative !== '..' && !relative.startsWith('..' + path.sep) ? path.join('~', relative) : absolute;
+}
+
 const UUID = '11111111-2222-3333-4444-555555555555';
 const OTHER_UUID = 'AAAAAAAA-2222-3333-4444-555555555555';
 
@@ -106,14 +112,144 @@ const tree = async folder => {
   return found.sort();
 };
 
+test('startup sweep skips a missing or unreadable vault file even with a complete copy on disk', async t => {
+  const { authority, make, support, runtime, storeFile } = await fixture(t);
+  const complete = path.join(support, 'kept-copies', 'a'.repeat(32), 'files');
+  await fs.mkdir(complete, { recursive: true });
+  await fs.writeFile(path.join(complete, 'added.txt'), 'person-added bytes');
+  await fs.writeFile(path.join(path.dirname(complete), '.multiwell-kept-copy'), 'synthetic ownership marker');
+  const control = runtime.browseControl.bind(runtime);
+  let sweeps = 0;
+  runtime.browseControl = async (route, body) => {
+    if (route !== 'kept-copy' || body.operation !== 'sweep') return control(route, body);
+    sweeps++;
+    return Response.json({ removed: [] });
+  };
+  await authority.sweepKeptCopies();
+  await fs.mkdir(path.dirname(storeFile), { mode: 0o700 });
+  await make().sweepKeptCopies(); // directory exists, store file is absent
+  await fs.writeFile(storeFile, 'damaged store');
+  await make().sweepKeptCopies();
+  assert.equal(sweeps, 0);
+  assert.equal(await fs.readFile(path.join(complete, 'added.txt'), 'utf8'), 'person-added bytes');
+});
+
+test('Remove the copy detaches an unavailable kept folder and leaves all bytes alone', async t => {
+  for (const replaced of [false, true]) {
+    await t.test(replaced ? 'identity changed' : 'folder missing', async test => {
+      const { authority, folder, newVault, support, stored, storeFile, dialog } = await fixture(test);
+      const original = await folder('Source');
+      const vault = await newVault('Vault', [original]);
+      const snapshot = await stored();
+      const entry = snapshot.vaults[0];
+      const id = 'c'.repeat(32);
+      const kept = path.join(support, 'kept-copies', id, 'files');
+      await fs.mkdir(kept, { recursive: true });
+      await fs.writeFile(path.join(kept, 'saved.txt'), 'person-added bytes');
+      const found = await fs.stat(kept, { bigint: true });
+      entry.folders.push({ id, path: kept, device: String(found.dev), inode: String(found.ino), volume: null,
+        placement: 'beside', keptFrom: { vaultId: entry.id, folderId: entry.folders[0].id },
+        keptAt: new Date().toISOString(), keptName: 'Saved copy' });
+      await fs.writeFile(storeFile, JSON.stringify(snapshot));
+      await fs.rename(kept, kept + '-moved');
+      if (replaced) {
+        await fs.mkdir(kept);
+        await fs.writeFile(path.join(kept, 'replacement.txt'), 'replacement bytes');
+      }
+      await authority.open(vault.vaultId);
+      dialog.answers.push(1);
+      assert.deepEqual(await authority.keepCopyRemove(vault.vaultId, id), { removed: true, detachedOnly: true });
+      assert.match(dialog.asked.at(-1).detail, /No files will be deleted/);
+      assert.equal((await stored()).vaults[0].folders.length, 1);
+      assert.equal(await fs.readFile(path.join(kept + '-moved', 'saved.txt'), 'utf8'), 'person-added bytes');
+      if (replaced) assert.equal(await fs.readFile(path.join(kept, 'replacement.txt'), 'utf8'), 'replacement bytes');
+      assert.equal(await fs.readFile(path.join(original, 'one.txt'), 'utf8'), 'kept');
+    });
+  }
+});
+
+test('a verified copy stays on disk when registration is refused', async t => {
+  const { authority, newVault, folder, support, runtime } = await fixture(t);
+  const original = await folder('Original');
+  const vault = await newVault('Source', [original]);
+  await authority.open(vault.vaultId);
+  const control = runtime.browseControl.bind(runtime);
+  let published, discardCalls = 0;
+  runtime.browseControl = async (route, body) => {
+    if (route !== 'kept-copy') return control(route, body);
+    if (body.operation === 'start') return Response.json({ started: true });
+    if (body.operation === 'library-records') return Response.json({ detail: 'Refused for this fixture.' }, { status: 409 });
+    if (body.operation === 'discard') {
+      discardCalls++;
+      return Response.json({ discarded: true });
+    }
+    assert.equal(body.operation, 'status');
+    published = path.join(support, 'kept-copies', body.id, 'files');
+    await fs.mkdir(published, { recursive: true });
+    await fs.writeFile(path.join(published, 'one.txt'), 'complete bytes');
+    const found = await fs.stat(published, { bigint: true });
+    return Response.json({ state: 'complete', copy: { path: published, device: String(found.dev), inode: String(found.ino) } });
+  };
+  const { id } = await authority.keepCopyStart(vault.vaultId, vault.folders[0].folderId, null);
+  for (let n = 0; authority.keepCopyStatus(id).state === 'copying' && n < 100; n++) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.equal(discardCalls, 0);
+  assert.match(authority.keepCopyStatus(id).detail, /verified copy remains in Storage/);
+  assert.equal(await fs.readFile(path.join(published, 'one.txt'), 'utf8'), 'complete bytes');
+});
+
+test('Storage removes only a confirmed unregistered kept copy', async t => {
+  const { authority, support, runtime, dialog, folder, newVault, storeFile } = await fixture(t);
+  const id = 'e'.repeat(32);
+  const envelope = path.join(support, 'kept-copies', id);
+  const files = path.join(envelope, 'files');
+  await fs.mkdir(files, { recursive: true });
+  await fs.writeFile(path.join(files, 'added.txt'), 'person-added bytes');
+  const found = await fs.stat(files, { bigint: true });
+  const entry = { id, device: String(found.dev), inode: String(found.ino), marked: true, bytes: 18 };
+  const original = await folder('Original');
+  await newVault('Source', [original]);
+  const call = runtime.browseControl.bind(runtime);
+  const operations = [];
+  runtime.browseControl = async (route, body) => {
+    if (route !== 'kept-copy') return call(route, body);
+    if (body.operation === 'storage') return Response.json({ folders: [entry] });
+    operations.push(body.operation);
+    assert.deepEqual(body.kept, { id, device: entry.device, inode: entry.inode });
+    return Response.json({ ok: true });
+  };
+  assert.equal((await authority.keptStorage()).folders[0].canRemove, true);
+  assert.deepEqual(await authority.removeUnregisteredCopy(id), { removed: false });
+  assert.equal(dialog.asked.at(-1).defaultId, 0);
+  assert.match(dialog.asked.at(-1).detail, /files you added/);
+  assert.deepEqual(operations, []);
+  dialog.answers.push(1);
+  assert.deepEqual(await authority.removeUnregisteredCopy(id), { removed: true });
+  assert.deepEqual(operations, ['remove-check', 'remove']);
+  assert.equal(await fs.readFile(path.join(original, 'one.txt'), 'utf8'), 'kept');
+  entry.marked = false;
+  assert.equal((await authority.keptStorage()).folders[0].canRemove, undefined);
+  await assert.rejects(authority.removeUnregisteredCopy(id), /verified unregistered kept copy/);
+  entry.marked = true;
+  await fs.rename(storeFile, storeFile + '.saved');
+  assert.equal((await authority.keptStorage()).folders[0].canRemove, undefined);
+  await assert.rejects(authority.removeUnregisteredCopy(id), /Restore the vault list/);
+});
+
 test('Keep a copy registers only the verified folder in the selected vault', async t => {
-  const { authority, folder, newVault, runtime, support, stored, dialog } = await fixture(t);
+  const { authority, make, folder, newVault, runtime, support, stored, storeFile, dialog } = await fixture(t);
   const original = await folder('Originals');
   const source = await newVault('Source', [original]);
   await authority.open(source.vaultId);
-  let request;
+  const olderStore = await fs.readFile(storeFile);
+  let beginRegistration, finishRegistration;
+  const registering = new Promise(resolve => { beginRegistration = resolve; });
+  const registrationGate = new Promise(resolve => { finishRegistration = resolve; });
+  let request, slowPlan;
+  const sweeps = [];
   const control = runtime.browseControl.bind(runtime);
-  runtime.browseControl = async (route, body) => {
+  runtime.browseControl = async (route, body, options) => {
     if (route !== 'kept-copy') return control(route, body);
     if (body.operation === 'plan') {
       assert.equal(body.source.path, original);
@@ -125,6 +261,8 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
       return Response.json({ started: true });
     }
     if (body.operation === 'library-records') {
+      beginRegistration();
+      await registrationGate;
       const record = path.join(support, 'kept-copies', 'library-records');
       await fs.mkdir(record, { recursive: true });
       const info = await fs.stat(record, { bigint: true });
@@ -133,17 +271,30 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
     if (body.operation === 'update-plan') {
       assert.deepEqual(body.source, request.source);
       assert.equal(body.kept.id, request.id);
+      if (slowPlan) await new Promise(resolve => {
+        slowPlan.release = resolve;
+        options?.signal?.addEventListener('abort', resolve, { once: true });
+        slowPlan.entered();
+      });
       return Response.json({ needed: 9, free: 4096, total: 2, keptBytes: 21 });
     }
     if (body.operation === 'update') {
       assert.deepEqual(body.source, request.source);
       assert.equal(body.kept.id, request.id);
+      assert.equal(body.checkEveryFile, true);
       runtime.updateJob = body.id;
       return Response.json({ started: true });
     }
+    if (body.operation === 'sweep') {
+      sweeps.push(body.registered);
+      return Response.json({ removed: [] });
+    }
     if (body.operation === 'storage') {
-      assert.deepEqual(body.entries.map(entry => entry.id), [request.id]);
-      return Response.json({ bytes: 21 });
+      const loc = await fs.stat(path.join(support, 'kept-copies', request.id, 'files'), { bigint: true });
+      return Response.json({ folders: [
+        { id: request.id, bytes: 21, device: String(loc.dev), inode: String(loc.ino), marked: true },
+        { id: '0'.repeat(32), bytes: 5, device: '9', inode: '9', marked: false },
+      ] });
     }
     if (body.operation === 'remove-check' || body.operation === 'remove') {
       assert.equal(body.kept.id, request.id);
@@ -155,7 +306,7 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
       return Response.json({ ok: true });
     }
     assert.equal(body.operation, 'status');
-    if (body.id === runtime.updateJob) return Response.json({ state: 'complete' });
+    if (body.id === runtime.updateJob) return Response.json({ state: 'complete', keptAside: ['one (edited copy).txt'], checkMode: 'every-file' });
     assert.equal(body.id, request.id);
     const copied = path.join(support, 'kept-copies', body.id, 'files');
     await fs.mkdir(copied, { recursive: true });
@@ -166,6 +317,22 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
   const sourceId = source.folders[0].folderId;
   assert.deepEqual(await authority.keepCopyPlan(source.vaultId, sourceId), { needed: 4, free: 4096, total: 1 });
   const { id } = await authority.keepCopyStart(source.vaultId, sourceId, null);
+  await registering;
+  const completePath = path.join(support, 'kept-copies', id, 'files');
+  await fs.writeFile(path.join(completePath, 'added.txt'), 'person-added bytes');
+  const sweepDuringRegistration = authority.sweepKeptCopies();
+  finishRegistration();
+  await sweepDuringRegistration;
+  assert.deepEqual(sweeps, [[id]], 'a sweep waits for the registration commit');
+  assert.equal(await fs.readFile(path.join(completePath, 'added.txt'), 'utf8'), 'person-added bytes');
+  const newerStore = await fs.readFile(storeFile);
+  await fs.writeFile(storeFile, olderStore);
+  const restored = make();
+  await restored.sweepKeptCopies();
+  assert.deepEqual(sweeps.at(-1), []);
+  assert.ok((await restored.keptStorage()).folders.some(folder => folder.id === id && folder.vault === null));
+  assert.equal(await fs.readFile(path.join(completePath, 'added.txt'), 'utf8'), 'person-added bytes');
+  await fs.writeFile(storeFile, newerStore);
   let result;
   for (let n = 0; n < 50; n++) {
     result = authority.keepCopyStatus(id);
@@ -184,19 +351,43 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
   assert.equal(runtime.grants.at(-1).sidecars, true);
   const kept = library.folders[0];
   runtime.copyLocation = view.vault.folders[0].location.locationId;
+  await authority.sweepKeptCopies();
+  await assert.rejects(authority.removeFolder(library.id, kept.id), /Remove the copy/);
+  await assert.rejects(authority.remove(library.id), /Remove the copy/);
+  assert.equal((await stored()).vaults.find(vault => vault.id === library.id).folders[0].id, kept.id);
+  assert.equal(await fs.readFile(path.join(kept.path, 'one.txt'), 'utf8'), 'kept');
   await authority.close(source.vaultId);
   assert.deepEqual(await authority.keepCopyUpdatePlan(library.id, kept.id), { needed: 9, free: 4096, total: 2, keptBytes: 21 });
+  const entered = new Promise(resolve => { slowPlan = { entered: resolve }; });
+  const planning = authority.keepCopyUpdatePlan(library.id, kept.id);
+  const cancelled = assert.rejects(planning, /cancelled/);
+  await entered;
+  try {
+    const timeout = setTimeout(() => slowPlan.release(), 2_000);
+    const listed = await authority.list();
+    assert.ok(listed.vaults.some(vault => vault.vaultId === library.id));
+    assert.equal((await authority.open(source.vaultId)).opened, true);
+    clearTimeout(timeout);
+    assert.ok(await authority.keepCopyCancelPlan(library.id, kept.id), 'the plan is still running after list');
+    await cancelled;
+  } finally {
+    slowPlan?.release?.();
+    slowPlan = null;
+  }
   const grants = runtime.grants.length;
-  const updated = await authority.keepCopyUpdate(library.id, kept.id);
+  const updated = await authority.keepCopyUpdate(library.id, kept.id, true);
   let updateResult;
   for (let n = 0; n < 50; n++) {
     updateResult = authority.keepCopyStatus(updated.id);
     if (updateResult.state !== 'copying') break;
     await new Promise(resolve => setTimeout(resolve, 10));
   }
-  assert.deepEqual(updateResult, { state: 'complete', vaultId: library.id });
+  assert.deepEqual(updateResult, { state: 'complete', vaultId: library.id, keptAside: ['one (edited copy).txt'], checkMode: 'every-file' });
   assert.equal(runtime.grants.length, grants, 'update never grants the original vault');
-  assert.deepEqual(await authority.keptStorage(), { bytes: 21, folders: [{ id: kept.id, name: 'Originals', vault: 'My library' }] });
+  assert.deepEqual(await authority.keptStorage(), { bytes: 26, folders: [
+    { id: kept.id, name: 'Originals', vault: 'My library' },
+    { id: '0'.repeat(32), name: 'Unmarked folder in copy storage', vault: null },
+  ] });
   const sidecar = path.join(kept.path, 'one.txt.md');
   await fs.writeFile(sidecar, 'synthetic kept record');
   const relocated = original + '-offline';
@@ -213,6 +404,27 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
   assert.deepEqual(reads.folders.map(folder => folder.id), [kept.id]);
   await assert.rejects(authority.keepCopyUpdatePlan(library.id, kept.id), /not connected/);
   assert.deepEqual(await authority.keepCopyRemove(library.id, kept.id), { removed: false });
+  const rename = fs.rename;
+  const failSave = t.mock.method(fs, 'rename', async (from, to) => {
+    if (to === storeFile) throw Object.assign(new Error('synthetic vault save failed'), { code: 'EIO' });
+    return rename(from, to);
+  });
+  dialog.answers.push(1);
+  try {
+    await assert.rejects(authority.keepCopyRemove(library.id, kept.id), /vault could not be saved/);
+    assert.equal((await stored()).vaults.find(vault => vault.id === library.id).folders[0].id, kept.id);
+    assert.equal(await fs.readFile(path.join(kept.path, 'added.txt'), 'utf8'), 'person-added bytes');
+  } finally {
+    failSave.mock.restore();
+  }
+  const retainedStore = await fs.readFile(storeFile);
+  await fs.writeFile(storeFile, olderStore);
+  await make().sweepKeptCopies();
+  assert.deepEqual(sweeps.at(-1), []);
+  assert.equal(await fs.readFile(path.join(kept.path, 'added.txt'), 'utf8'), 'person-added bytes');
+  await fs.writeFile(storeFile, retainedStore);
+  await authority.open(library.id);
+
   dialog.answers.push(1);
   assert.deepEqual(await authority.keepCopyRemove(library.id, kept.id), { removed: true });
   assert.equal((await authority.open(library.id)).vault.folders.length, 0);
@@ -852,7 +1064,7 @@ test('the record folder is stored, re-checked and never inside a vault folder', 
   const { picks: [first] } = await authority.chooseFolders();
   const { suggestion } = await authority.suggestRecordFolder('Carer/study', [first.pick]);
   assert.equal(suggestion.name, 'Carer-study record');
-  assert.equal(suggestion.displayPath, path.join(base, 'home', 'Carer-study record'));
+  assert.equal(suggestion.displayPath, displayedPath(path.join(base, 'home', 'Carer-study record')));
   await assert.rejects(fs.lstat(path.join(base, 'home', 'Carer-study record')), { code: 'ENOENT' });
   // Inside a folder: refused with its message.
   const within = path.join(one, 'record');
@@ -896,7 +1108,7 @@ test('a suggestion authorises only creating an absent folder in the parent it ve
   // Something is there: it is named, not tokenised. A link or a file at that name counts too.
   const answer = await authority.suggestRecordFolder('Taken', [one.pick]);
   assert.equal(answer.suggestion, null);
-  assert.deepEqual([answer.existing.name, answer.existing.displayPath], ['Taken record', existing]);
+  assert.deepEqual([answer.existing.name, answer.existing.displayPath], ['Taken record', displayedPath(existing)]);
   await fs.symlink(path.join(base, 'home'), path.join(base, 'home', 'Linked record'));
   assert.equal((await authority.suggestRecordFolder('Linked', [one.pick])).existing.name, 'Linked record');
   // Adopting it takes the native chooser.

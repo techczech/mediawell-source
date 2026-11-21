@@ -441,7 +441,7 @@ class ArchiveRuntime extends EventEmitter {
 
   // The enumerated main-process browse control request (mediawell-browse.mjs): admit, revoke or
   // cancel a native folder grant on the current engine. No caller-chosen route or header.
-  async browseControl(operation, body) {
+  async browseControl(operation, body, { signal } = {}) {
     if (!BROWSE_CONTROL.includes(operation)) throw new TypeError('Unknown folder access operation.');
     const capability = this.#browseControl;
     if (!this.origin || !capability) throw new Error('Folder browsing is unavailable until the archive engine is ready.');
@@ -455,7 +455,7 @@ class ArchiveRuntime extends EventEmitter {
     return this.fetchURL(`${this.origin}/api/browse-control/${route}`, {
       method: 'POST', body: JSON.stringify(body),
       headers: { Authorization: `Bearer ${this.token}`, Origin: this.origin, 'Content-Type': 'application/json', 'X-MediaWell-Browse-Control': capability },
-      redirect: 'error', signal: AbortSignal.timeout(30_000),
+      redirect: 'error', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
     });
   }
 

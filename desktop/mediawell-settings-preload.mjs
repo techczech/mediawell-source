@@ -2,7 +2,10 @@ import { exposeSettingsBridge } from '@app-patterns/settings-electron/preload';
 import { contextBridge, ipcRenderer } from 'electron';
 import { chordFromEvent } from '@app-patterns/commands';
 exposeSettingsBridge();
-contextBridge.exposeInMainWorld('mediawellStorage', Object.freeze({ summary: () => ipcRenderer.invoke('mediawell:kept-storage') }));
+contextBridge.exposeInMainWorld('mediawellStorage', Object.freeze({
+  summary: () => ipcRenderer.invoke('mediawell:kept-storage'),
+  remove: id => ipcRenderer.invoke('mediawell:kept-storage-remove', id),
+}));
 contextBridge.exposeInMainWorld('mediawellConnection', Object.freeze({ test: () => ipcRenderer.invoke('mediawell:test-inference') }));
 
 // Settings receives model management only; vault tasks and run consent stay in main.

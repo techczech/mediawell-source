@@ -255,7 +255,7 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
     </>,
     tools: <VaultMenu session={session} onRename={() => dialogs.set('rename')} onRemove={() => dialogs.set('remove')}
       onKeepCopy={vaultBridge()?.keepCopyPlan ? onKeepCopy : undefined}
-      copies={(focused ? [focused] : open.view.folders).filter(folder => folder.state === 'available')} />,
+      copies={(focused ? [focused] : open.view.folders).filter(folder => folder.state === 'available' || folder.keptAt)} />,
     findLabel: 'Find in this vault',
     onFind,
     above: null,

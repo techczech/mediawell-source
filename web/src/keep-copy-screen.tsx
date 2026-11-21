@@ -10,12 +10,13 @@ const number = (value: number) => value.toLocaleString('en-GB');
 
 export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, hidden, onProgress, onRemoved }: {
   source: string; folder: VaultFolder; vaults: VaultView[]; shell: FolderShell; onBack: () => void;
-  onOpen: (vault: string) => void; hidden: boolean; onProgress: (progress: CopyProgress | null) => void; onRemoved: (cleanupPending?: true) => void;
+  onOpen: (vault: string) => void; hidden: boolean; onProgress: (progress: CopyProgress | null) => void; onRemoved: (result: { cleanupPending?: true; detachedOnly?: true }) => void;
 }) {
   const bridge = vaultBridge();
   const kept = !!folder.keptAt;
+  const [checkEveryFile, setCheckEveryFile] = useState(false);
   const [removing, setRemoving] = useState(false);
-  const [plan, setPlan] = useState<{ total: number; needed: number; free: number; keptBytes?: number } | null>(null);
+  const [plan, setPlan] = useState<{ total: number; needed: number; free: number; keptBytes?: number; needsReceiptRepair?: true } | null>(null);
   const [target, setTarget] = useState('');
   const [job, setJob] = useState<string | null>(null);
   const [progress, setProgress] = useState<CopyProgress | null>(null);
@@ -29,7 +30,10 @@ export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, 
       answer => { if (live) setPlan(answer); },
       failure => { if (live) setError(vaultRefusal(failure, 'MultiWell could not read the source folder.')); },
     );
-    return () => { live = false; };
+    return () => {
+      live = false;
+      if (kept) void bridge?.keepCopyCancelPlan?.(source, folder.folderId).catch(() => {});
+    };
   }, [bridge, source, folder.folderId, kept]);
   useEffect(() => {
     if (!job) return;
@@ -51,13 +55,13 @@ export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, 
     return () => { live = false; clearTimeout(timer); };
   }, [bridge, job, onProgress]);
   useEffect(() => {
-    if (!hidden && progress?.state === 'complete') onOpen(progress.vaultId);
-  }, [hidden, onOpen, progress]);
+    if (!kept && !hidden && progress?.state === 'complete') onOpen(progress.vaultId);
+  }, [hidden, kept, onOpen, progress]);
   const start = async () => {
     if (!bridge?.keepCopyStart || (kept && !bridge.keepCopyUpdate)) return;
     setError(''); setStarting(true); setPaused(false);
     try {
-      const started = kept ? await bridge.keepCopyUpdate!(source, folder.folderId) : await bridge.keepCopyStart(source, folder.folderId, target || null);
+      const started = kept ? await bridge.keepCopyUpdate!(source, folder.folderId, checkEveryFile) : await bridge.keepCopyStart(source, folder.folderId, target || null);
       setJob(started.id);
       const initial: CopyProgress = { state: 'copying', files: 0, total: plan?.total ?? 0, bytes: 0, needed: plan?.needed ?? 0 };
       setProgress(initial); onProgress(initial);
@@ -74,12 +78,14 @@ export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, 
     setError(''); setRemoving(true);
     try {
       const result = await bridge.keepCopyRemove(source, folder.folderId);
-      if (result.removed) onRemoved(result.cleanupPending);
+      if (result.removed) onRemoved(result);
     } catch (failure) { setError(vaultRefusal(failure, 'MultiWell could not remove the copy.')); }
     finally { setRemoving(false); }
   };
   const insufficient = !!plan && plan.needed > plan.free;
   const action = kept ? 'Update the copy' : 'Keep a copy';
+  const repairOnly = !!plan?.needsReceiptRepair && !plan.total && !checkEveryFile;
+  const canUpdate = !!plan && (plan.total > 0 || repairOnly || (kept && checkEveryFile));
   const title = kept ? `${job ? 'Updating the' : 'Kept'} copy of ${folder.name}`
     : job ? `Keeping a copy of ${folder.name}` : `Keep a copy of ${folder.name} in MultiWell?`;
   const keptDate = folder.keptAt && new Date(folder.keptAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
@@ -95,14 +101,17 @@ export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, 
           space={<>
             {kept && <p>A copy was kept on {keptDate}.</p>}
             {kept && plan?.keptBytes !== undefined && <p>The copy takes {copySize(plan.keptBytes)}.</p>}
-            {kept && plan && <p role="status">{plan.total === 0 ? 'No new or changed files.' : `${plural(plan.total, 'new or changed file')} to update.`}</p>}
+            {kept && plan && <p role="status">{plan.total === 0 ? (repairOnly ? 'An interrupted update needs to be finished.' : 'No new or changed files.') : `${plural(plan.total, 'new or changed file')} to update.`}</p>}
             {plan ? <CopySpace needed={plan.needed} free={plan.free} verb={action} /> : !error && <p role="status">Checking the space this folder needs…</p>}
             {!kept && plan?.total === 0 && <p role="status">There are no supported files to copy.</p>}
           </>}
           actions={<>
+            {kept && <label><input type="checkbox" checked={checkEveryFile} onChange={event => setCheckEveryFile(event.target.checked)} />Check every file</label>}
             <div className="pt-actions">
               {!kept && <button type="button" className="vs-btn" onClick={onBack}>Not now</button>}
-              <button type="button" className="vs-btn pri" disabled={!plan?.total || insufficient || starting || removing} onClick={() => void start()}>{action}</button>
+              {kept && !plan && !error && bridge?.keepCopyCancelPlan && <button type="button" className="vs-btn"
+                onClick={() => void bridge.keepCopyCancelPlan!(source, folder.folderId).catch(() => {})}>Cancel check</button>}
+              <button type="button" className="vs-btn pri" disabled={!canUpdate || insufficient || starting || removing} onClick={() => void start()}>{repairOnly ? 'Finish the update' : action}</button>
               {kept && <button type="button" className="vs-btn" disabled={starting || removing} onClick={() => void remove()}>Remove the copy</button>}
             </div>
             {kept && <p className="kc-meta">Removing the copy leaves the originals where they are.</p>}
@@ -124,7 +133,15 @@ export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, 
             <button type="button" className="vs-btn" onClick={onBack}>Back to the folder</button>
           </div>
         </>}
-        {progress?.state === 'complete' && <p role="status">The copy was verified and kept.</p>}
+        {progress?.state === 'complete' && <>
+          <p role="status">{kept ? 'The copy was checked.' : 'The copy was verified and kept.'}</p>
+          {kept && <p>{progress.checkMode === 'every-file' ? 'Checked every file.' : 'Used the quick check for unchanged files.'}</p>}
+          {!!progress.keptAside?.length && <>
+            <p>MultiWell kept earlier versions under these names.</p>
+            <ul>{progress.keptAside.map(name => <li key={name}>{name}</li>)}</ul>
+          </>}
+          {kept && <div className="pt-actions"><button className="vs-btn pri" onClick={() => onOpen(progress.vaultId)}>Open the vault</button></div>}
+        </>}
         </div>}
         {error && <p role="alert">{error}</p>}
       </section>
