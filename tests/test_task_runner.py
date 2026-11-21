@@ -1863,6 +1863,7 @@ class RunOwnershipTests(Base):
         before = {run_id: self.read(self.place(), run_id) for run_id in foreign.values()}
         self.assertIsNone(self.verb('list')[0]['lastRun'], "another vault's run is not this task's last run")
         self.assertEqual(self.verb('tick', idleSeconds=10 ** 6), {'started': None}, 'nothing of its is settled or started')
+        self.assertEqual(self.read(self.place(), foreign['running'])[:2], ('running', None), 'its orphaned running row is not settled here')
         self.assertEqual(self.manager.started, [])
         started = self.verb('run', taskId=task['id'])
         self.assertNotIn(started['runId'], foreign.values(), 'Run starts its own run rather than resuming that one')
@@ -1880,6 +1881,45 @@ class RunOwnershipTests(Base):
         sample = self.verb('sample', taskId=task['id'])['runId']
         self.work(sample)
         self.assertEqual([row['path'] for row in self.verb('sampleResults', runId=sample)['items']], [f'{ONE}/a.txt'])
+
+    def test_another_vaults_failure_is_not_in_this_vaults_failures_receipts_or_retry(self):
+        write(self.one, 'a.txt')
+        task = self.verb('create', spec=spec())
+        path = f'{ONE}/a.txt'
+        with vault_store(self.place()):
+            plan = runner._plan_of(self.OTHER, task, [runner._current(task)])
+            elsewhere = ledger.new_run(task['id'], 'run', plan, 'finished')
+            ledger.plan_items(elsewhere, [runner.Original(path, 'text', 0, 0)], 1)
+            ledger.finish_item({'run_id': elsewhere, 'seq': 0, 'candidate': 0}, 'failed', 'Gone.')
+            ledger.new_run(task['id'], 'sample', plan, 'finished')
+            ledger.new_run(task['id'], 'run', plan, 'running')
+        self.assertEqual(self.verb('outstandingFailures', taskId=task['id']), {'failures': []})
+        self.assertEqual(self.verb('outstandingReasons', taskId=task['id']), [])
+        self.assertEqual(self.verb('list')[0]['outstandingFailed'], 0)
+        receipt = self.verb('receipt', taskId=task['id'])
+        self.assertEqual((receipt['failed'], receipt['remaining'], receipt['everRan'], receipt['sampleOnly']), (0, 1, False, False))
+        self.assertEqual(self.verb('receipts'), {'receipts': {task['id']: receipt}})
+        with self.assertRaisesRegex(TaskError, runner.RETRY_NOT_OUTSTANDING):
+            self.verb('retryItems', taskId=task['id'], runId=None, paths=[path])
+        with self.assertRaisesRegex(TaskError, runner.RETRY_NOT_OUTSTANDING):
+            self.verb('askRetry', taskId=task['id'], runId=None, paths=[path])
+        self.assertEqual(self.manager.started, [], 'nothing was queued from it')
+
+    def test_a_valid_send_grant_for_another_vaults_run_is_refused(self):
+        write(self.one, 'a.txt')
+        task = self.verb('create', spec=spec())
+        nonce = 'n' * 64
+        with vault_store(self.place()):
+            plan = runner._plan_of(self.OTHER, task, [runner._current(task)])
+            asking = ledger.new_run(task['id'], 'run', plan, 'asking')
+            ledger.prepared_send(asking, [], [])
+            ledger.ask_send(asking, TaskRuns._digest(nonce), runner._binding(ledger.run(asking), []))
+        before = self.read(self.place(), asking)
+        self.assertEqual(before[2], 'asked')
+        with self.assertRaisesRegex(TaskError, runner.RUN_GONE):
+            self.verb('grantSend', runId=asking, nonce=nonce)
+        self.assertEqual(self.read(self.place(), asking), before, 'the grant is not taken')
+        self.assertEqual(self.manager.started, [])
 
     def test_another_vaults_own_run_answers_under_its_grant_and_not_under_this_one(self):
         write(self.three, 'a.txt')

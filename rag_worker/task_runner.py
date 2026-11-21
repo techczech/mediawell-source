@@ -614,7 +614,7 @@ def _embedded(work, job, ref, run, send, sample, still_ours):
 def _runs_of(vault_id, task_id=None, states=None, mode=None):
     """The ledger's runs whose plan names this vault. A vault's ledger is its own index, so a run naming another vault
     is there only if the index was copied or carried over; it is never listed, settled, resumed or scheduled here."""
-    return [run for run in ledger.runs(task_id, states, mode) if run['plan'].get('vault_id') == vault_id]
+    return ledger.runs(task_id, states, mode, vault_id=vault_id)
 
 
 def _planned_entries(store, run):
@@ -987,7 +987,7 @@ class TaskRuns:
             last_view = self._view(last) if last is not None else None
             retry_view = last_view if retry is last else self._view(retry) if retry is not None else None
             tasks.append(task | {'lastRun': last_view, 'pausedRetry': retry_view,
-                                 'outstandingFailed': sum(row['count'] for row in ledger.outstanding_reasons(task_id, task['label']))})
+                                 'outstandingFailed': sum(row['count'] for row in ledger.outstanding_reasons(self.place.vault_id, task_id, task['label']))})
         return tasks
 
     def get(self, taskId):
@@ -1123,12 +1123,12 @@ class TaskRuns:
         task = self.tasks.get(taskId)
         if type(offset) is not int or not 0 <= offset <= MAX_OFFSET:
             raise TaskError('Choose a page of the list.')
-        return {'failures': ledger.outstanding_failures(task['id'], task['label'], PAGE, offset, _reasons_of(reason))}
+        return {'failures': ledger.outstanding_failures(self.place.vault_id, task['id'], task['label'], PAGE, offset, _reasons_of(reason))}
 
     def outstandingReasons(self, taskId):
         """Each reason the task's outstanding failures gave, with its count. Read only."""
         task = self.tasks.get(taskId)
-        return ledger.outstanding_reasons(task['id'], task['label'])
+        return ledger.outstanding_reasons(self.place.vault_id, task['id'], task['label'])
 
     def _retry(self, taskId, runId, paths):
         """The task and the items of a retry, refused unless nothing of this task is going or waiting to go, and the
@@ -1141,7 +1141,7 @@ class TaskRuns:
             raise TaskError(RETRY_CHOOSE)
         if run is not None and ledger.failed_among(run['id'], paths) != set(paths):
             raise TaskError(RETRY_NOT_FAILED)
-        if run is None and ledger.outstanding_among(task['id'], task['label'], paths) != set(paths):
+        if run is None and ledger.outstanding_among(self.place.vault_id, task['id'], task['label'], paths) != set(paths):
             raise TaskError(RETRY_NOT_OUTSTANDING)
         if any(self._settled(other)['state'] in (*ledger.ACTIVE, 'asking', 'queued') for other in self._runs(task['id'])):
             raise TaskError(RETRY_BUSY)
@@ -1421,7 +1421,7 @@ class TaskRuns:
 
         def read(con):
             within, state = self._receipt_states(task)
-            seen, running = ledger.receipt_reads({task['id']: task['label']}, con)
+            seen, running = ledger.receipt_reads(self.place.vault_id, {task['id']: task['label']}, con)
             return self._receipt(task, within, state, seen[task['id']]), running
 
         try:
@@ -1465,7 +1465,7 @@ class TaskRuns:
 
     def _batch_receipts(self, tasks, con):
         items, tagged, states = self._receipt_inventory(tasks)
-        from_ledger, running = ledger.receipt_reads({task['id']: task['label'] for task in tasks}, con)
+        from_ledger, running = ledger.receipt_reads(self.place.vault_id, {task['id']: task['label'] for task in tasks}, con)
         receipts = {}
         for task in tasks:
             task_id = task['id']
