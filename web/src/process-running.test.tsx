@@ -2,14 +2,11 @@
 // with a fake `archiveDesktop.tasks`. Never imported by the application entry. Open with a hash:
 //   #check            runs every assertion below and writes PASS or the failures into #result
 //   #<scene>          draws one state and stops, for a screenshot
-// Build: in web/, `MW_FIXTURE_OUT=<dir> npx vite build --config vite.fixture.config.ts`, then open
-//   file://<dir>/src/process-running.test.html#check in chrome-headless-shell with --allow-file-access-from-files and
-//   --window-size=1440,900 (the work line is checked to fit Show job at that width).
+// Run from the repo root with `~/.local/bin/agent-run -- npm run test:renderer`.
 // Scenes: running-active running-queued running-done running-blocking running-search
 //         recovery-paused recovery-interrupted recovery-changed recovery-away recovery-blocking recovery-unchecked blocker-pause recovery-changed-unnamed recovery-task-edited
 //         recovery-incompatible recovery-summary-fails recovery-stale running-interrupt-later   (review fixes, 6239381)
 //         recovery-retry   (ticket 05: a paused retry of two failed items resumes as itself)
-// The interval checks need --virtual-time-budget=120000.
 // Names, counts and files are the walkthrough's synthetic My pics example.
 import { createRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
