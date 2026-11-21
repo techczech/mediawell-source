@@ -1959,6 +1959,38 @@ class ReceiptReviewFixTests(Base):
         self.assertEqual((len(original_walks), len(record_walks), connections.call_count), (1, 1, 1))
         self.assertIn('receipts', runner.READ_ONLY_VERBS)
 
+    def test_batch_keeps_other_receipts_when_one_scope_cannot_be_read(self):
+        write(self.one, 'a.txt')
+        healthy = self.verb('create', spec=spec())
+        unread = self.verb('create', spec=spec(name='Tagged', scope={'type': 'tag', 'tag': 'read later'}))
+        expected = self.receipt(healthy)
+        resolve = runner.resolve
+
+        def unread_tag(store, scope, **kwargs):
+            if scope['type'] == 'tag':
+                raise TaskError('Synthetic unreadable scope')
+            return resolve(store, scope, **kwargs)
+
+        with mock.patch.object(runner, 'resolve', unread_tag):
+            self.assertEqual(self.verb('receipts'), {'receipts': {
+                healthy['id']: expected,
+                unread['id']: {'error': 'MultiWell could not read what this task left.'},
+            }})
+            with self.assertRaisesRegex(TaskError, 'Synthetic unreadable scope'):
+                self.receipt(unread)
+
+    def test_batch_refuses_if_access_changes_while_a_task_is_read(self):
+        self.verb('create', spec=spec())
+        place = self.place()
+
+        def access_changed(*args, **kwargs):
+            runner._fences[VAULT] = place.epoch + 1
+            raise TaskError('Synthetic unreadable scope')
+
+        with mock.patch.dict(runner._fences), mock.patch.object(runner, 'resolve', access_changed):
+            with self.assertRaisesRegex(TaskError, "This vault's folders changed"):
+                handle(self.manager, place, 'receipts', {})
+
     def test_failed_is_the_outstanding_failures_so_a_retry_that_works_clears_them(self):
         for name in ('a', 'b', 'c'):
             write(self.one, f'{name}.txt')

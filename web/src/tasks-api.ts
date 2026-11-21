@@ -86,7 +86,7 @@ export type TaskBridge = {
   runSummary?(vault: string, run: string): Promise<RunSummary>;
   /** What a task's latest work left, for returning later (ticket 17). Read only. */
   receipt?(vault: string, task: string): Promise<Receipt>;
-  receipts?(vault: string): Promise<{ receipts: Record<string, Receipt> }>;
+  receipts?(vault: string): Promise<{ receipts: Record<string, Receipt | { error: string }> }>;
   pause(vault: string, run: string): Promise<RunView>;
   stop(vault: string, run: string): Promise<RunView>;
   coverage(vault: string): Promise<Coverage>;
