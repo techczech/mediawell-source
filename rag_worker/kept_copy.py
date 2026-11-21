@@ -173,6 +173,22 @@ def checked_id(value):
     return value
 
 
+def check_names(items):
+    # Two names that differ only by case or normalisation can collide on the copy's disk.
+    def folded(parts):
+        return tuple(unicodedata.normalize('NFC', name).casefold() for name in parts)
+
+    seen = {}
+    for parts in items:
+        for i in range(1, len(parts) + 1):
+            rel = parts[:i]
+            unique = folded(rel)
+            if seen.setdefault(unique, rel) != rel:
+                raise CopyError('Some names in this folder collide in MultiWell storage.')
+    if any(folded((*parts[:-1], parts[-1] + '.md')) in seen for parts in items):
+        raise CopyError('A source folder has a name reserved for records beside copied files.')
+
+
 def copy_folder(source, support, identifier, progress, watch=lambda: None):
     """Publish only a complete, fsynced, SHA-verified directory. The caller registers its identity."""
     identifier = checked_id(identifier)
@@ -185,19 +201,7 @@ def copy_folder(source, support, identifier, progress, watch=lambda: None):
         needed = sum(value[2] for value in items.values())
         if needed > free_bytes(target):
             raise CopyError('There is not enough space to keep this copy.')
-        # Two names that differ only by case or normalisation can collide on the copy's disk.
-        def folded(parts):
-            return tuple(unicodedata.normalize('NFC', name).casefold() for name in parts)
-
-        seen = {}
-        for parts in items:
-            for i in range(1, len(parts) + 1):
-                rel = parts[:i]
-                unique = folded(rel)
-                if seen.setdefault(unique, rel) != rel:
-                    raise CopyError('Some names in this folder collide in MultiWell storage.')
-        if any(folded((*parts[:-1], parts[-1] + '.md')) in seen for parts in items):
-            raise CopyError('A source folder has a name reserved for records beside copied files.')
+        check_names(items)
         with storage(support, create=True) as root:
             if not shutil.rmtree.avoids_symlink_attacks:
                 raise CopyError('This computer cannot safely clean up an interrupted copy.')
@@ -286,6 +290,208 @@ def discard(support, identifier, expected):
         _fsync(root)
 
 
+@contextmanager
+def verified_files(support, identifier, expected):
+    with storage(support) as root:
+        envelope = _open_dir(checked_id(identifier), root, False)
+        try:
+            require_private(os.fstat(envelope))
+            files = _open_dir('files', envelope, False)
+            try:
+                info = os.fstat(files)
+                require_private(info)
+                if (str(info.st_dev), str(info.st_ino)) != (expected.get('device'), expected.get('inode')):
+                    raise CopyError('The copy changed. Open its vault again.')
+                if info.st_dev != os.fstat(root).st_dev or info.st_dev != os.fstat(envelope).st_dev:
+                    raise CopyError('The copy is on a different disk from MultiWell storage.')
+                yield root, envelope, files
+            finally:
+                os.close(files)
+        finally:
+            os.close(envelope)
+
+
+def storage_walk(root, parts, create=False):
+    device = os.fstat(root).st_dev
+    fd = os.dup(root)
+    try:
+        for name in parts:
+            child = _open_dir(name, fd, create)
+            os.close(fd)
+            fd = child
+            if os.fstat(fd).st_dev != device:
+                raise CopyError('A kept folder is on a different disk from MultiWell storage.')
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def changed_items(start, files, items, watch):
+    changed = {}
+    for parts, expected in items.items():
+        watch()
+        name = parts[-1]
+        parent = _walk(start, parts[:-1])
+        try:
+            if signature(os.stat(name, dir_fd=parent, follow_symlinks=False)) != expected:
+                raise CopyError('A file changed while MultiWell was reading it.')
+            try:
+                dest = storage_walk(files, parts[:-1])
+            except FileNotFoundError:
+                changed[parts] = expected
+                continue
+            try:
+                try:
+                    info = os.stat(name, dir_fd=dest, follow_symlinks=False)
+                except FileNotFoundError:
+                    info = None
+                if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+                    raise CopyError('A kept file was replaced. MultiWell could not update it.')
+                try:
+                    beside = os.stat(name + '.md', dir_fd=dest, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    if not stat.S_ISREG(beside.st_mode):
+                        raise CopyError('A record location was replaced. MultiWell could not update the copy.')
+                if info is None or info.st_size != expected[2] or digest_at(parent, name) != digest_at(dest, name):
+                    changed[parts] = expected
+            finally:
+                os.close(dest)
+        finally:
+            os.close(parent)
+    return changed
+
+
+def update_plan(source, support, identifier, expected):
+    separate(source, support)
+    with checked_root(source) as start, verified_files(support, identifier, expected) as (root, envelope, files):
+        items = inventory(start)
+        check_names(items)
+        selected = changed_items(start, files, items, lambda: None)
+        return {'needed': sum(item[2] for item in selected.values()), 'free': free_bytes(files),
+                'total': len(selected), 'keptBytes': _storage_walk(envelope, os.fstat(root).st_dev)}
+
+
+def update_copy(source, support, identifier, expected, progress, watch=lambda: None):
+    """Stage changes first. Each installed path always holds its old file or a verified replacement."""
+    separate(source, support)
+    pending = '.pending-' + checked_id(identifier)
+    with checked_root(source) as start, verified_files(support, identifier, expected) as (root, envelope, files):
+        items = inventory(start)
+        check_names(items)
+        selected = changed_items(start, files, items, watch)
+        needed = sum(item[2] for item in selected.values())
+        if needed > free_bytes(files):
+            raise CopyError('There is not enough space to update this copy.')
+        progress({'files': 0, 'total': len(selected), 'bytes': 0, 'needed': needed})
+        if not selected:
+            return
+        clear_stage(root, pending)
+        os.mkdir(pending, 0o700, dir_fd=root)
+        try:
+            stage = _open_dir(pending, root, False)
+            try:
+                # The receipt carries verification for files already kept as well as for this update.
+                receipt_fd = os.open('.receipt.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=envelope)
+                with os.fdopen(receipt_fd) as saved:
+                    info = os.fstat(saved.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > 128 * 1024 * 1024:
+                        raise CopyError('The copy receipt could not be read.')
+                    records = json.load(saved)
+                bytes_done = 0
+                for count, (parts, original) in enumerate(selected.items(), 1):
+                    watch()
+                    result = copy_one(start, stage, parts, original, watch)
+                    records['/'.join(parts)] = result
+                    bytes_done += result['bytes']
+                    progress({'files': count, 'total': len(selected), 'bytes': bytes_done, 'needed': needed})
+                if inventory(start) != items:
+                    raise CopyError('Files changed during the update. Try again.')
+                with checked_root(source), verified_files(support, identifier, expected):
+                    write_receipt(stage, records)
+                    watch()
+                    for parts in selected:
+                        src = _walk(stage, parts[:-1])
+                        try:
+                            dest = storage_walk(files, parts[:-1], create=True)
+                            try:
+                                os.replace(parts[-1], parts[-1], src_dir_fd=src, dst_dir_fd=dest)
+                                _fsync(dest)
+                            finally:
+                                os.close(dest)
+                        finally:
+                            os.close(src)
+                    os.replace('.receipt.json', '.receipt.json', src_dir_fd=stage, dst_dir_fd=envelope)
+                    _fsync(envelope)
+            finally:
+                os.close(stage)
+        finally:
+            clear_stage(root, pending)
+            _fsync(root)
+
+
+def clear_stage(root, pending):
+    try:
+        stage = _open_dir(pending, root, False)
+    except FileNotFoundError:
+        return
+    try:
+        require_private(os.fstat(stage))
+        device = os.fstat(root).st_dev
+        _storage_walk(stage, device, deleting=True)
+        _storage_walk(stage, device, deleting=True, remove=True)
+    finally:
+        os.close(stage)
+    os.rmdir(pending, dir_fd=root)
+
+
+def _storage_walk(fd, device, *, deleting=False, remove=False, depth=0):
+    """Stay on the storage device, opening only real directories. Links are leaves."""
+    if depth > MAX_DEPTH + 3 or os.fstat(fd).st_dev != device:
+        raise CopyError('A kept folder could not be verified inside MultiWell storage.')
+    total = 0
+    for name in os.listdir(fd):
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            child = _open_dir(name, fd, False)
+            try:
+                if signature(os.fstat(child))[:2] != signature(info)[:2]:
+                    raise CopyError('A kept folder moved while MultiWell was reading it.')
+                total += _storage_walk(child, device, deleting=deleting, remove=remove, depth=depth + 1)
+            finally:
+                os.close(child)
+            if remove:
+                os.rmdir(name, dir_fd=fd)
+        else:
+            if stat.S_ISREG(info.st_mode):
+                if deleting and info.st_nlink != 1:
+                    raise CopyError('A kept file is shared with another path. MultiWell could not remove it safely.')
+                total += info.st_size
+            if remove:
+                os.unlink(name, dir_fd=fd)
+    return total
+
+
+def remove_copy(support, identifier, expected, *, check_only=False):
+    with verified_files(support, identifier, expected) as (root, envelope, _):
+        device = os.fstat(root).st_dev
+        _storage_walk(envelope, device, deleting=True)
+        if not check_only:
+            _storage_walk(envelope, device, deleting=True, remove=True)
+            os.rmdir(identifier, dir_fd=root)
+            _fsync(root)
+
+
+def storage_bytes(support, copies):
+    total = 0
+    for identifier, expected in copies:
+        with verified_files(support, identifier, expected) as (root, envelope, _):
+            total += _storage_walk(envelope, os.fstat(root).st_dev)
+    return total
+
+
 class CopyJobs:
     """At most one owned copy in the engine. Polling never admits a new path."""
 
@@ -294,7 +500,7 @@ class CopyJobs:
         self.id = None
         self.reply = {}
 
-    def start(self, source, support, identifier):
+    def start(self, source, support, identifier, kept=None):
         with self.lock:
             if self.reply.get('state') == 'copying':
                 raise CopyError('A copy is already in progress.')
@@ -312,8 +518,13 @@ class CopyJobs:
 
         def work():
             try:
-                result = copy_folder(source, support, identifier, update, watch)
-                update({'state': 'complete', 'copy': result})
+                if kept is None:
+                    result = copy_folder(source, support, identifier, update, watch)
+                    update({'state': 'complete', 'copy': result})
+                else:
+                    copy_id, expected = kept
+                    update_copy(source, support, copy_id, expected, update, watch)
+                    update({'state': 'complete'})
             except CopyError as error:
                 update({'state': 'failed', 'detail': str(error)})
             except Exception:

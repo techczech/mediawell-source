@@ -65,8 +65,14 @@ export function useVaultSession(browse: BrowseController) {
       if (!alive.current) return null;
       setNotes([]); // what was said about the last screen is not said again on this one
       browse.leaveGroup();
-      browse.openGroup(`vault:${id}`, opened.vault.name, opened.vault.folders.flatMap(folder => folder.location ? [folder.location] : []));
+      browse.openGroup(`vault:${opened.vault.vaultId}`, opened.vault.name, opened.vault.folders.flatMap(folder => folder.location ? [folder.location] : []));
       setCurrent({ view: opened.vault, searchable: opened.searchable });
+      if (opened.copyFallback) {
+        const { folderId, disk } = opened.copyFallback;
+        const copy = opened.vault.folders.find(folder => folder.folderId === folderId);
+        if (copy?.location) browse.focusGroup(copy.location.locationId);
+        say(`Disk not connected${disk ? `: ${disk}` : ''}. Opened from the kept copy. Connect it or choose where it moved.`);
+      }
       const names = opened.released.map(other => known.current.find(entry => entry.vaultId === other)?.name).filter(Boolean);
       say(opened.released.length > 0 && `To make room, MultiWell let go of the folder access of ${names.length ? names.join(', ') : 'another vault'}. Opening it again asks for nothing.`);
       return opened;
@@ -158,6 +164,6 @@ export function useVaultSession(browse: BrowseController) {
     return () => clearInterval(timer);
   }, [bridge, waiting, id, reload, enter]);
 
-  return { available: !!bridge, vaults, listError, reload, current, opening, error, clearError: () => setError(''), notes, say, dismiss, enter, leave, addFolder, relocate, chooseRecord, rename, removeVault, setLocalOnly };
+  return { available: !!bridge, vaults, listError, reload, current, opening, error, clearError: () => setError(''), notes, say, dismiss, enter, reopen, leave, addFolder, relocate, chooseRecord, rename, removeVault, setLocalOnly };
 }
 export type VaultSession = ReturnType<typeof useVaultSession>;

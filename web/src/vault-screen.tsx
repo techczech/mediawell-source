@@ -40,6 +40,14 @@ export function VaultScreen({ session, onVaults, onNew, onSwitch, onModels, onFi
     setShowCopy(false);
     if (!progress) setCopy(null);
   };
+  const finish = () => { setCopy(null); setShowCopy(false); setProgress(null); };
+  const removed = (cleanupPending?: true) => {
+    finish();
+    void session.reopen().then(() => {
+      void session.reload();
+      if (cleanupPending) session.say('The copy was removed from the vault, but MultiWell could not confirm cleanup of its files.');
+    });
+  };
   const frame = useVaultFrame({ session, browse: screen.browse, onVaults, onNew, onSwitch, onModels, onFind, heading: screen.shell.heading, files, routes, onKeepCopy: openCopy });
   if (copy && !showCopy && progress) {
     const label = progress.state === 'copying' ? `Copying ${copy.folder.name} · ${progress.files} of ${progress.total} files verified`
@@ -48,7 +56,7 @@ export function VaultScreen({ session, onVaults, onNew, onSwitch, onModels, onFi
   }
   return <>
     {!showCopy && <FolderScreen {...screen} vault={frame} />}
-    {copy && <KeepCopyScreen source={copy.source} folder={copy.folder} vaults={session.vaults ?? []} shell={screen.shell} hidden={!showCopy}
-      onBack={back} onProgress={setProgress} onOpen={id => { setCopy(null); setShowCopy(false); setProgress(null); onSwitch(id); }} />}
+    {copy && <KeepCopyScreen key={`${copy.source}/${copy.folder.folderId}`} source={copy.source} folder={copy.folder} vaults={session.vaults ?? []} shell={screen.shell} hidden={!showCopy}
+      onBack={back} onProgress={setProgress} onOpen={id => { finish(); onSwitch(id); }} onRemoved={removed} />}
   </>;
 }

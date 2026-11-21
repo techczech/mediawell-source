@@ -107,7 +107,7 @@ const tree = async folder => {
 };
 
 test('Keep a copy registers only the verified folder in the selected vault', async t => {
-  const { authority, folder, newVault, runtime, support, stored } = await fixture(t);
+  const { authority, folder, newVault, runtime, support, stored, dialog } = await fixture(t);
   const original = await folder('Originals');
   const source = await newVault('Source', [original]);
   await authority.open(source.vaultId);
@@ -130,7 +130,32 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
       const info = await fs.stat(record, { bigint: true });
       return Response.json({ path: record, device: String(info.dev), inode: String(info.ino) });
     }
+    if (body.operation === 'update-plan') {
+      assert.deepEqual(body.source, request.source);
+      assert.equal(body.kept.id, request.id);
+      return Response.json({ needed: 9, free: 4096, total: 2, keptBytes: 21 });
+    }
+    if (body.operation === 'update') {
+      assert.deepEqual(body.source, request.source);
+      assert.equal(body.kept.id, request.id);
+      runtime.updateJob = body.id;
+      return Response.json({ started: true });
+    }
+    if (body.operation === 'storage') {
+      assert.deepEqual(body.entries.map(entry => entry.id), [request.id]);
+      return Response.json({ bytes: 21 });
+    }
+    if (body.operation === 'remove-check' || body.operation === 'remove') {
+      assert.equal(body.kept.id, request.id);
+      if (body.operation === 'remove') {
+        assert.ok(runtime.revoked.includes(runtime.copyLocation));
+        const current = (await stored()).vaults.find(vault => vault.name === 'My library');
+        assert.equal(current.folders.length, 0, 'the record is saved before purging');
+      }
+      return Response.json({ ok: true });
+    }
     assert.equal(body.operation, 'status');
+    if (body.id === runtime.updateJob) return Response.json({ state: 'complete' });
     assert.equal(body.id, request.id);
     const copied = path.join(support, 'kept-copies', body.id, 'files');
     await fs.mkdir(copied, { recursive: true });
@@ -154,10 +179,45 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
   assert.equal(library.name, 'My library');
   assert.equal(library.folders[0].placement, 'beside');
   assert.deepEqual(library.folders[0].keptFrom, { vaultId: source.vaultId, folderId: sourceId });
-  await authority.open(library.id);
+  const view = await authority.open(library.id);
   assert.equal((await authority.workPlace(library.id)).folders[0].placement, 'beside');
   assert.equal(runtime.grants.at(-1).sidecars, true);
-  assert.equal(await fs.readFile(path.join(original, 'one.txt'), 'utf8'), 'kept');
+  const kept = library.folders[0];
+  runtime.copyLocation = view.vault.folders[0].location.locationId;
+  await authority.close(source.vaultId);
+  assert.deepEqual(await authority.keepCopyUpdatePlan(library.id, kept.id), { needed: 9, free: 4096, total: 2, keptBytes: 21 });
+  const grants = runtime.grants.length;
+  const updated = await authority.keepCopyUpdate(library.id, kept.id);
+  let updateResult;
+  for (let n = 0; n < 50; n++) {
+    updateResult = authority.keepCopyStatus(updated.id);
+    if (updateResult.state !== 'copying') break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(updateResult, { state: 'complete', vaultId: library.id });
+  assert.equal(runtime.grants.length, grants, 'update never grants the original vault');
+  assert.deepEqual(await authority.keptStorage(), { bytes: 21, folders: [{ id: kept.id, name: 'Originals', vault: 'My library' }] });
+  const sidecar = path.join(kept.path, 'one.txt.md');
+  await fs.writeFile(sidecar, 'synthetic kept record');
+  const relocated = original + '-offline';
+  await fs.rename(original, relocated);
+  const fallback = await authority.open(source.vaultId);
+  assert.equal(fallback.vault.vaultId, library.id);
+  assert.deepEqual(fallback.copyFallback, { folderId: kept.id, disk: null });
+  assert.equal(await fs.readFile(sidecar, 'utf8'), 'synthetic kept record');
+  await fs.rename(library.record.path, library.record.path + '-offline');
+  assert.equal(await authority.workPlace(library.id), null);
+  assert.equal(await authority.recordPlace(library.id), null);
+  const reads = await authority.recordPlace(library.id, true);
+  assert.equal(reads.record, null);
+  assert.deepEqual(reads.folders.map(folder => folder.id), [kept.id]);
+  await assert.rejects(authority.keepCopyUpdatePlan(library.id, kept.id), /not connected/);
+  assert.deepEqual(await authority.keepCopyRemove(library.id, kept.id), { removed: false });
+  dialog.answers.push(1);
+  assert.deepEqual(await authority.keepCopyRemove(library.id, kept.id), { removed: true });
+  assert.equal((await authority.open(library.id)).vault.folders.length, 0);
+  assert.equal((await stored()).vaults.find(entry => entry.id === source.vaultId).folders[0].id, sourceId);
+  assert.equal(await fs.readFile(path.join(relocated, 'one.txt'), 'utf8'), 'kept');
 });
 
 test('file name search checks saved grants and omits a vault released during the read', async t => {

@@ -115,7 +115,7 @@ function VaultMenu({ session, onRename, onRemove, copies, onKeepCopy }: { sessio
     {open && <div className="fo-pop" role="menu">
       <button type="button" role="menuitem" disabled={!!session.opening} onClick={run(() => void session.addFolder())}><span>Add a folder…</span></button>
       {onKeepCopy && copies.map(folder => <button key={folder.folderId} type="button" role="menuitem" onClick={run(() => onKeepCopy(folder))}>
-        <span>{copies.length === 1 ? 'Keep a copy…' : `Keep a copy of ${folder.name}…`}</span></button>)}
+        <span>{folder.keptAt ? `Kept copy of ${folder.name}…` : copies.length === 1 ? 'Keep a copy…' : `Keep a copy of ${folder.name}…`}</span></button>)}
       <button type="button" role="menuitem" onClick={run(onRename)}><span>Rename vault…</span></button>
       <button type="button" role="menuitem" onClick={run(onRemove)}><span>Remove vault…</span></button>
     </div>}
@@ -180,7 +180,8 @@ function FolderNote({ folder, session }: { folder: VaultFolder; session: VaultSe
 }
 
 function RecordBar({ session }: { session: VaultSession }) {
-  const { record } = session.current!.view;
+  const { record, folders } = session.current!.view;
+  const keptRecordsHere = folders.some(folder => folder.keptAt && folder.location);
   const away = record.state === 'away';
   return <>
     <div className="vf-record" data-part="record">
@@ -191,7 +192,7 @@ function RecordBar({ session }: { session: VaultSession }) {
     </div>
     {away && record.state === 'away' && <div className="vf-note warn banner" role="status">
       <TriangleAlert size={15} aria-hidden="true" />
-      <span>{record.reason === 'not-connected' ? `The record is on ${record.disk ?? 'a disk'}, which is not connected.` : awayWords('The record folder', record)} Items still open, but tags and transcripts cannot be read or saved until it is.</span>
+      <span>{record.reason === 'not-connected' ? `The record is on ${record.disk ?? 'a disk'}, which is not connected.` : awayWords('The record folder', record)} {keptRecordsHere ? 'Records beside the kept copies can still be read.' : 'Items still open, but tags and transcripts cannot be read or saved until it is.'}</span>
     </div>}
   </>;
 }
@@ -244,7 +245,7 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
   } : null;
   return {
     inspect, source, caption: captions.caption, onShown: captions.want,
-    emptyGallery: away.length < open.view.folders.length ? <FilesEmpty busy={!!session.opening} onChoose={() => void session.addFolder()} /> : undefined,
+    emptyGallery: !away.length || away.length < open.view.folders.length ? <FilesEmpty busy={!!session.opening} onChoose={() => void session.addFolder()} /> : undefined,
     back: { label: 'Your vaults', onBack: onVaults },
     location: <>
       <h1 ref={heading} tabIndex={-1} className="fo-name vf-h1">
@@ -254,7 +255,7 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
     </>,
     tools: <VaultMenu session={session} onRename={() => dialogs.set('rename')} onRemove={() => dialogs.set('remove')}
       onKeepCopy={vaultBridge()?.keepCopyPlan ? onKeepCopy : undefined}
-      copies={(focused ? [focused] : open.view.folders).filter(folder => folder.state === 'available' && !folder.keptAt)} />,
+      copies={(focused ? [focused] : open.view.folders).filter(folder => folder.state === 'available')} />,
     findLabel: 'Find in this vault',
     onFind,
     above: null,
@@ -274,6 +275,6 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
       <Dialogs session={session} which={dialogs.which} close={() => dialogs.set(null)} onRemoved={onVaults} />
     </>,
     status: <><RecordBar session={session} />{silent.map(entry => <span key={entry.folderId} className="fo-note">{entry.name} folder is disconnected. <button type="button" className="vf-link" disabled={!!session.opening} onClick={() => void session.relocate(entry.folderId)}>Reconnect source</button></span>)}{open.searchable ? null : <span className="fo-note">This vault's search could not be opened. File names can still be searched.</span>}</>,
-    empty: away.length === open.view.folders.length ? 'Every folder in this vault is away, so there is nothing to show yet.' : 'No pictures, recordings or documents here.',
+    empty: away.length > 0 && away.length === open.view.folders.length ? 'Every folder in this vault is away, so there is nothing to show yet.' : 'No pictures, recordings or documents here.',
   };
 }

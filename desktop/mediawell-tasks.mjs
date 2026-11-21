@@ -106,7 +106,7 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
   async function send(id, verb, args, before = null) {
     // A record read goes where the vault's records are, with the ids of all its stored folders: the record of an
     // original whose folder is away stays readable. Every other verb needs the folders that are here.
-    const place = await (RECORD_PLACE.includes(verb) ? vaults.recordPlace(id) : vaults.workPlace(id));
+    const place = await (RECORD_PLACE.includes(verb) ? vaults.recordPlace(id, RECORD_READS.includes(verb)) : vaults.workPlace(id));
     if (!place) throw new BrowseRefused(AWAY);
     before?.();
     const epoch = place.epoch;
