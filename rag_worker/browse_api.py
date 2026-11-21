@@ -335,7 +335,7 @@ async def find(request: Request):
     from .task_runner import Place, find_places, find_words
     places = [Place(vault.vaultId, vault.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in vault.folders), vault.epoch) for vault in body.vaults]
     if body.method == 'names':
-        return await run_in_threadpool(_unlocked, lambda: indexes.find_names(places, body.query.strip(), kinds=body.kinds, limit=body.limit))
+        return await _find_names(request, body, places)
 
     from .api import _inference_slots
     from .desktop_config import inference_activity
@@ -360,6 +360,23 @@ async def find(request: Request):
         finally:
             _inference_slots.release()
     return await run_in_threadpool(_unlocked, search)
+
+
+async def _find_names(request, body, places):
+    cancelled = threading.Event()
+
+    async def disconnected():
+        while (await request.receive())['type'] != 'http.disconnect':
+            pass
+        cancelled.set()
+
+    monitor = asyncio.create_task(disconnected())
+    try:
+        return await run_in_threadpool(_unlocked, lambda: indexes.find_names(
+            places, body.query.strip(), kinds=body.kinds, limit=body.limit, cancelled=cancelled.is_set))
+    finally:
+        cancelled.set()
+        monitor.cancel()
 
 
 def _unlocked(operation):

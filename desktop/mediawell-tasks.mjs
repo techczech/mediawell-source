@@ -97,6 +97,7 @@ export function rebuildQuestion({ vaultName, needed, items, vectors, time, cost 
 
 export function createTaskAuthority({ runtime, vaults, dialog = null, window = null, idleSeconds = () => 0, every = TICK_MS, pollMs = PREPARE_POLL_MS }) {
   let timer = null, ticking = null, asking = false;
+  let nameSearch = null;
   const following = new Set();
   // Vaults with a rebuild question open. Nothing is scheduled there until it is answered.
   const rebuilding = new Set();
@@ -250,24 +251,44 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
   async function find(ids, request) {
     if (!Array.isArray(ids) || !ids.length || request === null || typeof request !== 'object') throw new TypeError('Invalid search request.');
     const asked = Object.fromEntries(FIND_FIELDS.filter(name => request[name] !== undefined).map(name => [name, request[name]]));
-    const names = asked.method === 'names';
-    const unavailable = id => ({ vault_id: id, searched: false,
-      message: names ? 'This vault is not open, or its folders or record folder are not connected.' : AWAY });
-    // recordPlace supplies the same checked roots as workPlace, plus the count of folders that are away.
-    const looked = await Promise.all([...new Set(ids)].map(async id => [id,
-      await (names ? vaults.recordPlace(id) : vaults.workPlace(id)).catch(() => null)]));
-    const placed = new Map(looked.filter(([, place]) => place?.folders?.length));
-    const away = looked.filter(([id]) => !placed.has(id)).map(([id]) => unavailable(id));
-    if (!placed.size) return { hits: [], vaults: away };
-    const found = await engineJson(await runtime.browseControl('find', { ...asked, vaults: [...placed].map(([vaultId, { members, ...place }]) => ({ vaultId, ...place })) }));
-    const held = id => placed.has(id) && vaults.stillHeld(id, placed.get(id).epoch);
-    const coverage = found.vaults.map(line => {
-      if (!held(line.vault_id)) return unavailable(line.vault_id);
-      if (!names || !line.names) return line;
-      const place = placed.get(line.vault_id);
-      return { ...line, names: { ...line.names, unlistedFolders: place.members.length - place.folders.length } };
-    });
-    return { ...found, hits: found.hits.filter(hit => held(hit.vault_id)), vaults: [...coverage, ...away] };
+    // A search of any method supersedes the file-name walk in this window.
+    nameSearch?.controller.abort();
+    const search = asked.method === 'names' ? { id: request.searchId, controller: new AbortController() } : null;
+    nameSearch = search;
+    const signal = search?.controller.signal;
+    const empty = { hits: [], vaults: [] };
+    try {
+      const names = asked.method === 'names';
+      const unavailable = id => ({ vault_id: id, searched: false,
+        message: names ? 'This vault is not open, or its folders or record folder are not connected.' : AWAY });
+      // recordPlace supplies the same checked roots as workPlace, plus the count of folders that are away.
+      const looked = await Promise.all([...new Set(ids)].map(async id => [id,
+        await (names ? vaults.recordPlace(id) : vaults.workPlace(id)).catch(() => null)]));
+      signal?.throwIfAborted();
+      const placed = new Map(looked.filter(([, place]) => place?.folders?.length));
+      const away = looked.filter(([id]) => !placed.has(id)).map(([id]) => unavailable(id));
+      if (!placed.size) return { hits: [], vaults: away };
+      const target = [...placed].map(([vaultId, { members, ...place }]) => ({ vaultId, ...place }));
+      const found = await engineJson(await runtime.browseControl('find', { ...asked, vaults: target }, { signal }));
+      signal?.throwIfAborted();
+      const held = id => placed.has(id) && vaults.stillHeld(id, placed.get(id).epoch);
+      const coverage = found.vaults.map(line => {
+        if (!held(line.vault_id)) return unavailable(line.vault_id);
+        if (!names || !line.names) return line;
+        const place = placed.get(line.vault_id);
+        return { ...line, names: { ...line.names, unlistedFolders: place.members.length - place.folders.length } };
+      });
+      return { ...found, hits: found.hits.filter(hit => held(hit.vault_id)), vaults: [...coverage, ...away] };
+    } catch (error) {
+      if (signal?.aborted) return empty;
+      throw error;
+    } finally {
+      if (nameSearch === search) nameSearch = null;
+    }
+  }
+
+  function cancelFind(id) {
+    if (typeof id === 'string' && id === nameSearch?.id) nameSearch.controller.abort();
   }
 
   return {
@@ -278,6 +299,7 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     preparationTask,
     rebuildIndex,
     find,
+    cancelFind,
     // With a run id, Resume of that run (a recovery view); without, Run of the task's whole scope.
     run: (id, taskId, runId) => confirmed(id, 'askRun', runId === undefined ? { taskId } : { taskId, runId }, () => verbs.run(id, taskId, runId)),
     sample: (id, taskId, candidates) => confirmed(id, 'askSample', candidates === undefined ? { taskId } : { taskId, candidates }, () => verbs.sample(id, taskId, candidates)),
@@ -289,11 +311,11 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
   };
 }
 
-// The window's verbs. Each carries a vault id first; every call is validated as coming from the
+// The window's verbs. Most carry a vault id first; every call is validated as coming from the
 // trusted main frame. The tick is not one of them, and these are not in BROWSE_ACTIONS, so the
 // headless content broker does not reach them.
 export function installTaskIpc({ ipcMain, validateMain, authority }) {
-  const channels = [['rebuildIndex', []], ['pauseBlocking', []], ['find', ['request']], ...Object.entries(VERBS)];
+  const channels = [['rebuildIndex', []], ['pauseBlocking', []], ['find', ['request']], ['cancelFind', []], ...Object.entries(VERBS)];
   return channels.map(([verb, names]) => {
     const channel = `mediawell:task-${verb}`;
     ipcMain.handle(channel, (event, ...args) => {

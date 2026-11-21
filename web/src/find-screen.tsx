@@ -102,6 +102,7 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const turn = useRef(0);
+  const pendingNameSearch = useRef<string | null>(null);
   /** Organise, a view of this place, or a saved gallery reopened here by its name. */
   const organised = useOrganisations(current.vaultId);
   const [organising, setOrganising] = useState<{ start: Organisation | null; playlist?: string } | null>(() => start && 'playlist' in start ? { start: null, playlist: start.playlist } : null);
@@ -128,18 +129,30 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
     const mine = ++turn.current;
     if (how === 'names') setAnswer(null);
     if (!bridge) return;
+    const searchId = how === 'names' ? crypto.randomUUID() : null;
+    if (searchId) pendingNameSearch.current = searchId;
     setBusy(true); setError(''); setAsked(words);
     try {
       const kinds = filterOf(which).kinds;
-      const found = await bridge.find(vaults, { query: words, ...(kinds ? { kinds } : {}), limit: 30, ...(how !== 'meaning' ? { method: how } : {}) });
+      const found = await bridge.find(vaults, { query: words, ...(kinds ? { kinds } : {}), limit: 30,
+        ...(how !== 'meaning' ? { method: how } : {}), ...(searchId ? { searchId } : {}) });
       // Exact words bring their own coverage, counted under the filter; meaning reads what each vault has made searchable.
       const held = how !== 'meaning' ? [] : await Promise.all(found.vaults.filter(line => line.searched).map(async line => [line.vault_id, await bridge.searchCoverage(line.vault_id).catch(() => null)] as const));
       if (mine === turn.current) { setCovers(Object.fromEntries(held)); setRan({ method: how, filter: which }); setAnswer(found); }
     } catch (failure) { if (mine === turn.current) { setAnswer(null); setError(vaultRefusal(failure, 'MultiWell could not search. Nothing was changed.')); } }
-    finally { if (mine === turn.current) setBusy(false); }
+    finally {
+      if (pendingNameSearch.current === searchId) pendingNameSearch.current = null;
+      if (mine === turn.current) setBusy(false);
+    }
   };
-  const first = useRef(true);
-  useEffect(() => { if (first.current && initial.trim()) void search(initial, scope, filter); first.current = false; }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    if (initial.trim()) void search(initial, scope, filter);
+    return () => {
+      ++turn.current;
+      const id = pendingNameSearch.current;
+      if (id) void bridge?.cancelFind?.(id).catch(() => {});
+    };
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const rerun = (vaults: string[], which: Filter, how: SearchMethod = method) => { if (asked) void search(query || asked, vaults, which, how); };
   const toggle = (id: string) => { const next = scope.includes(id) ? scope.filter(other => other !== id) : [...scope, id]; if (!next.length) return; setScope(next); rerun(next, filter); };
   const choose = (vaults: string[]) => { setScope(vaults); rerun(vaults, filter); };
