@@ -565,10 +565,12 @@ def require_current_envelope(root, name, envelope):
         raise CopyError('A kept folder moved while MultiWell was reading it.')
 
 
-def purge_envelope(root, name, envelope, marker_id, *, required_marker=None):
+def purge_envelope(root, name, envelope, marker_id, *, required_marker=None, confirmed_removal=False):
     device = os.fstat(root).st_dev
     require_current_envelope(root, name, envelope)
     _storage_walk(envelope, device, deleting=True)
+    if confirmed_removal:
+        mark(envelope, marker_id, REMOVAL)
     markers = {marker: marker_contents(envelope, marker_id, marker)
                for marker in (MARKER, REMOVAL) if marked(envelope, marker_id, marker)}
     if required_marker and required_marker not in markers:
@@ -640,18 +642,39 @@ def remove_copy(support, identifier, expected, *, check_only=False):
     with verified_files(support, identifier, expected) as (root, envelope, _):
         if check_only:
             _storage_walk(envelope, os.fstat(root).st_dev, deleting=True)
-            # This check is after native confirmation and before the saved detachment.
-            # The ownership marker alone never authorises deletion of a complete copy.
-            mark(envelope, identifier, REMOVAL)
         else:
-            purge_envelope(root, identifier, envelope, identifier)
+            purge_envelope(root, identifier, envelope, identifier, confirmed_removal=True)
+
+
+def clear_registered_notes(root, registered):
+    cleared = []
+    for identifier in sorted(registered):
+        if not ID.fullmatch(identifier):
+            continue
+        try:
+            envelope = _open_dir(identifier, root, False)
+        except (OSError, RecordError):
+            continue
+        try:
+            require_private(os.fstat(envelope))
+            if fd_identity(envelope)[0] != fd_identity(root)[0]:
+                continue
+            os.unlink(REMOVAL, dir_fd=envelope)
+            _fsync(envelope)
+            cleared.append(identifier)
+        except (OSError, CopyError):
+            continue
+        finally:
+            os.close(envelope)
+    return cleared
 
 
 def sweep_unregistered(support, registered):
-    removed = []
+    removed, cleared = [], []
     # A valid store and an absent registration are necessary, but do not prove a complete copy can be deleted.
     try:
         with storage(support) as root:
+            cleared = clear_registered_notes(root, registered)
             for name in sorted(os.listdir(root)):
                 identifier = name.removeprefix('.pending-')
                 if not ID.fullmatch(identifier) or identifier in registered:
@@ -673,7 +696,7 @@ def sweep_unregistered(support, registered):
                     os.close(envelope)
     except FileNotFoundError:
         pass
-    return removed
+    return {'removed': removed, 'cleared': cleared}
 
 
 def storage_folders(support):

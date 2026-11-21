@@ -192,6 +192,9 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   handle('mediawell:kept-storage', event => {
     if (!host.isSettingsWindowSender(event)) throw new Error('Open MultiWell Settings to read kept copy storage.');
   }, (...args) => { noArgs(args); return vaults.keptStorage(); });
+  handle('mediawell:kept-storage-remove', event => {
+    if (!host.isSettingsWindowSender(event)) throw new Error('Open MultiWell Settings to remove an unregistered kept copy.');
+  }, (id, ...args) => { noArgs(args); return vaults.removeUnregisteredCopy(id, host.settingsWindow()); });
   handle('mediawell:test-inference', event => { if (!host.isSettingsWindowSender(event)) throw new Error('Open MultiWell Settings to test the worker.'); }, async (...args) => {
     noArgs(args);
     if (runtime.state.status !== 'ready') return { ok: false, detail: 'Prepare the runtime before testing inference.' };

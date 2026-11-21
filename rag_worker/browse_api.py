@@ -223,7 +223,7 @@ async def kept_copy(request: Request):
         if body.support:
             support = body.support.model_dump()
             if body.operation == 'sweep' and body.registered is not None:
-                return {'removed': copies.sweep_unregistered(support, set(body.registered))}
+                return copies.sweep_unregistered(support, set(body.registered))
             if body.operation == 'storage':
                 return {'folders': copies.storage_folders(support)}
             if body.kept:

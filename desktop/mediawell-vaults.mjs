@@ -739,6 +739,22 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
     return vault.id;
   }));
 
+  const removeDetail = 'This removes the entire kept folder from MultiWell storage, including any files you added and the records beside them. Your original files stay where they are.';
+  async function confirmCopyRemoval(message, detail = removeDetail, owner = window) {
+    if (!dialog) throw new BrowseRefused(NO_DIALOG);
+    const answer = await dialog.showMessageBox(owner, {
+      type: 'warning', message, detail, noLink: true,
+      buttons: ['Cancel', 'Remove the copy'], defaultId: 0, cancelId: 0,
+    });
+    return answer.response === 1;
+  }
+
+  async function unregisteredCopy(id) {
+    const snapshot = await file.read({ requireStore: true });
+    if (!snapshot) throw new BrowseRefused('Restore the vault list before removing a kept copy from Storage.');
+    return copies.unregistered(id, snapshot.vaults);
+  }
+
   let startupSweep, sweptToken;
   function sweepKeptCopies() {
     if (runtime.state?.status !== 'ready') return;
@@ -748,7 +764,10 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
       const snapshot = await file.read({ requireStore: true });
       if (!snapshot) return;
       const registered = snapshot.vaults.flatMap(vault => vault.folders.filter(folder => folder.placement === 'beside').map(folder => folder.id));
-      const { removed } = await copies.sweep(registered);
+      const { removed, cleared = [] } = await copies.sweep(registered);
+      for (const identifier of cleared) {
+        if (ID.test(identifier)) process.stderr.write(`MultiWell: cleared the removal note for registered kept copy ${identifier}.\n`);
+      }
       for (const identifier of removed) {
         if (/^(?:\.pending-)?[0-9a-f]{32}$/.test(identifier)) {
           process.stderr.write(`MultiWell: removed unregistered kept-copy storage ${identifier}.\n`);
@@ -841,15 +860,9 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
         if (willDelete && !grants.get(id)?.has(folder)) throw new BrowseRefused('Open the kept folder in its vault first.');
         return { kept, willDelete };
       });
-      if (!dialog) throw new BrowseRefused(NO_DIALOG);
-      const answer = await dialog.showMessageBox(window, {
-        type: 'warning', message: `Remove the copy of ${kept.keptName}?`, noLink: true,
-        detail: willDelete
-          ? 'This removes the entire kept folder from MultiWell storage, including any files you added and the records beside them. Your original files stay where they are.'
-          : 'MultiWell could not verify the kept folder. This only removes it from the vault. No files will be deleted.',
-        buttons: ['Cancel', 'Remove the copy'], defaultId: 0, cancelId: 0,
-      });
-      if (answer.response !== 1) return { removed: false };
+      const accepted = await confirmCopyRemoval(`Remove the copy of ${kept.keptName}?`, willDelete ? removeDetail
+        : 'MultiWell could not verify the kept folder. This only removes it from the vault. No files will be deleted.');
+      if (!accepted) return { removed: false };
       return serial(async () => {
         await settle();
         const snapshot = await file.read();
@@ -872,14 +885,30 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
         const saved = await file.write(snapshot);
         if (!canDelete) return { removed: true, detachedOnly: true, ...unconfirmed(saved) };
         // If directory durability is unconfirmed, the old store can reappear after a crash.
-        // Leave the bytes available in that case, or when safe cleanup is refused.
+        // Only remove writes the cleanup note, after the vault save is confirmed durable.
         const cleaned = saved.durable && await copies.remove(current.kept).then(() => true, () => false);
         return { removed: true, ...(cleaned ? {} : { cleanupPending: true }), ...unconfirmed(saved) };
       });
     }),
+    removeUnregisteredCopy: (id, owner) => leased(async () => {
+      folderId(id);
+      ready();
+      const kept = await serial(() => unregisteredCopy(id));
+      if (!await confirmCopyRemoval('Remove this unregistered kept copy?', removeDetail, owner)) return { removed: false };
+      return serial(async () => {
+        ready();
+        if (copies.busy()) throw new BrowseRefused('A copy is in progress. Wait for it to finish before removing this copy.');
+        const current = await unregisteredCopy(id);
+        if (!sameIdentity(kept, current)) throw new BrowseRefused('The copy changed. Open Storage again.');
+        await copies.checkRemoval(current);
+        await copies.remove(current);
+        return { removed: true };
+      });
+    }),
     keptStorage: () => leased(async () => {
       await startupSweep;
-      return copies.storage((await file.read()).vaults);
+      const snapshot = await file.read({ requireStore: true });
+      return copies.storage(snapshot?.vaults ?? [], { allowRemoval: !!snapshot });
     }),
 
     // New vault's Add a folder…: native dialog, one or more folders.

@@ -24,6 +24,14 @@ def digests(folder):
             for item in folder.rglob('*') if item.is_file() and not item.is_symlink()}
 
 
+def mark_removal(copied, identifier):
+    envelope = kept_copy.os.open(copied.parent, kept_copy.os.O_RDONLY)
+    try:
+        kept_copy.mark(envelope, identifier, kept_copy.REMOVAL)
+    finally:
+        kept_copy.os.close(envelope)
+
+
 class KeptCopyTests(Base):
     def setUp(self):
         super().setUp()
@@ -276,9 +284,9 @@ class KeptCopyTests(Base):
         support = identity(self.support)
         kept = kept_copy.copy_folder(identity(self.one), support, TWO, lambda _: None)
         copied = Path(kept['path'])
-        kept_copy.remove_copy(support, TWO, kept, check_only=True)
+        mark_removal(copied, TWO)
         (copied / 'linked.txt').hardlink_to(self.one / 'note.txt')
-        self.assertEqual(kept_copy.sweep_unregistered(support, set()), [])
+        self.assertEqual(kept_copy.sweep_unregistered(support, set())['removed'], [])
         self.assertEqual(kept_copy.storage_folders(support)[0]['cleanupBlocked'], 'shared-file')
         self.assertTrue((copied / 'linked.txt').exists())
         self.assertEqual(digests(self.one), self.before)
@@ -311,7 +319,7 @@ class KeptCopyTests(Base):
             kept_copy.mark(stage_fd, stage_id)
         finally:
             kept_copy.os.close(stage_fd)
-        self.assertEqual(kept_copy.sweep_unregistered(support, {ONE}), [stage.name])
+        self.assertEqual(kept_copy.sweep_unregistered(support, {ONE})['removed'], [stage.name])
         self.assertEqual((Path(orphan['path']) / 'added.txt').read_bytes(), b'person-added bytes in a complete copy')
         self.assertFalse(stage.exists())
         self.assertTrue(Path(registered['path']).is_dir())
@@ -324,15 +332,37 @@ class KeptCopyTests(Base):
         self.assertFalse(inventory[forged_id]['marked'])
         self.assertEqual(digests(self.one), self.before)
 
+    def test_remove_preflight_cannot_authorise_sweeping_after_a_failed_vault_save(self):
+        support = identity(self.support)
+        kept = kept_copy.copy_folder(identity(self.one), support, TWO, lambda _: None)
+        copied = Path(kept['path'])
+        write(copied, 'added.txt', b'person added this')
+        kept_copy.remove_copy(support, TWO, kept, check_only=True)
+        # The vault save failed, then an older vault store was restored.
+        kept_copy.sweep_unregistered(support, set())
+        self.assertEqual((copied / 'added.txt').read_bytes(), b'person added this')
+        self.assertFalse((copied.parent / kept_copy.REMOVAL).exists())
+
+    def test_startup_clears_a_removal_note_while_the_copy_is_still_registered(self):
+        support = identity(self.support)
+        kept = kept_copy.copy_folder(identity(self.one), support, TWO, lambda _: None)
+        copied = Path(kept['path'])
+        write(copied, 'added.txt', b'person added this')
+        mark_removal(copied, TWO)
+        self.assertEqual(kept_copy.sweep_unregistered(support, {TWO}), {'removed': [], 'cleared': [TWO]})
+        self.assertFalse((copied.parent / kept_copy.REMOVAL).exists())
+        kept_copy.sweep_unregistered(support, set())
+        self.assertEqual((copied / 'added.txt').read_bytes(), b'person added this')
+
     def test_startup_leaves_replacement_files_under_an_old_removal_note(self):
         support = identity(self.support)
         kept = kept_copy.copy_folder(identity(self.one), support, TWO, lambda _: None)
         original_copy = Path(kept['path'])
-        kept_copy.remove_copy(support, TWO, kept, check_only=True)
+        mark_removal(original_copy, TWO)
         moved = original_copy.rename(original_copy.with_name('files-moved'))
         original_copy.mkdir()
         write(original_copy, 'replacement.txt', b'person-added replacement bytes')
-        self.assertEqual(kept_copy.sweep_unregistered(support, set()), [])
+        self.assertEqual(kept_copy.sweep_unregistered(support, set())['removed'], [])
         self.assertEqual((original_copy / 'replacement.txt').read_bytes(), b'person-added replacement bytes')
         self.assertEqual(digests(moved), self.before)
 
@@ -354,7 +384,7 @@ class KeptCopyTests(Base):
             with self.assertRaisesRegex(OSError, 'synthetic cleanup failure'):
                 kept_copy.remove_copy(support, TWO, kept)
         self.assertTrue((envelope / '.multiwell-remove-copy').is_file())
-        self.assertEqual(kept_copy.sweep_unregistered(support, set()), [TWO])
+        self.assertEqual(kept_copy.sweep_unregistered(support, set())['removed'], [TWO])
         self.assertFalse(envelope.exists())
         self.assertEqual(digests(self.one), self.before)
 

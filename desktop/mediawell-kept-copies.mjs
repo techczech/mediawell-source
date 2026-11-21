@@ -16,6 +16,15 @@ export function keptCopies(runtime, support, register) {
   };
 
   const busy = () => job?.view.state === 'copying';
+  const scan = async () => (await call('storage', { support: await store() })).folders;
+  function removable(entry, vaults) {
+    if (!entry?.marked || !/^[0-9a-f]{32}$/.test(entry.id) ||
+        typeof entry.device !== 'string' || typeof entry.inode !== 'string') return false;
+    const envelope = path.dirname(keptPath(support, entry.id));
+    const inside = item => item.path === envelope || item.path.startsWith(envelope + path.sep);
+    return !vaults.some(vault => inside(vault.record) ||
+      vault.folders.some(folder => folder.id === entry.id || inside(folder)));
+  }
   async function start(source, destination) {
     if (busy()) throw new BrowseRefused('A copy is already in progress.');
     const id = randomBytes(16).toString('hex');
@@ -65,14 +74,19 @@ export function keptCopies(runtime, support, register) {
     sweep: async registered => call('sweep', { support: await store(), registered }),
     checkRemoval: async kept => call('remove-check', { kept: identity(kept), support: await store() }),
     remove: async kept => call('remove', { kept: identity(kept), support: await store() }),
-    async storage(vaults) {
+    async unregistered(id, vaults) {
+      const entry = (await scan()).find(folder => folder.id === id);
+      if (!removable(entry, vaults)) throw new BrowseRefused('Choose a verified unregistered kept copy from Storage.');
+      return identity(entry);
+    },
+    async storage(vaults, { allowRemoval = true } = {}) {
       const registered = new Map();
       for (const vault of vaults) {
         for (const folder of vault.folders) {
           if (folder.placement === 'beside') registered.set(folder.id, { folder, vault: vault.name });
         }
       }
-      const { folders } = await call('storage', { support: await store() });
+      const folders = await scan();
       return { bytes: folders.reduce((sum, folder) => sum + (folder.bytes ?? 0), 0), folders: folders.map(entry => {
         const known = registered.get(entry.id);
         const details = {
@@ -82,7 +96,8 @@ export function keptCopies(runtime, support, register) {
         if (known && known.folder.device === entry.device && known.folder.inode === entry.inode) {
           return { id: entry.id, name: known.folder.keptName, vault: known.vault, ...details };
         }
-        return { id: entry.id, name: entry.marked ? 'Unregistered kept folder' : 'Unmarked folder in copy storage', vault: null, ...details };
+        return { id: entry.id, name: entry.marked ? 'Unregistered kept folder' : 'Unmarked folder in copy storage', vault: null,
+          ...(allowRemoval && removable(entry, vaults) ? { canRemove: true } : {}), ...details };
       }) };
     },
     status(id) {
