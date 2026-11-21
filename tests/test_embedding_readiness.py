@@ -9,6 +9,10 @@ from rag_worker import desktop_jobs, task_embedding
 
 
 class ReadinessTests(SearchBase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.object(desktop_jobs, 'DATA', self.base_path))
+
     def test_other_vault_blocker_is_identified_and_completion_is_rechecked(self):
         activity = {'operation': 'task', 'vaultId': 'b' * 32, 'runId': 'c' * 32,
                     'state': 'processing', 'phase': 'items', 'completed': 2, 'queued': 5}
