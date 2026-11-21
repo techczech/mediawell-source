@@ -67,7 +67,7 @@ export function WorkLine(props: { vaultId: string; vaultName: string; work: Mode
   const entries = workEntries(props);
   return <>{entries.map(entry => <span key={entry.id} className={`pt-work-entry${entry.action ? ' acts' : ''}`} data-work={entry.id.split(':')[0]}>
     <span className="pt-work-sep" aria-hidden="true">&nbsp;·&nbsp;</span>
-    {!entry.action && entry.open ? <button type="button" className="fo-textbtn pt-work-name" title={entry.text} onClick={entry.open}>{entry.text}</button> : <span className="pt-work-name" title={entry.text}>{entry.text}</span>}
+    {!entry.action && entry.open ? <button type="button" className="fo-textbtn pt-work-name" title={entry.text} onClick={entry.open}><span>{entry.text}</span></button> : <span className="pt-work-name" title={entry.text}>{entry.text}</span>}
     {entry.action && entry.open && <><span className="pt-work-sep" aria-hidden="true">&nbsp;·&nbsp;</span><button type="button" className="fo-textbtn pt-work-act" onClick={entry.open}>{entry.action}</button></>}
   </span>)}</>;
 }
