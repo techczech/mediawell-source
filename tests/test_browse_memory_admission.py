@@ -34,13 +34,14 @@ from unittest.mock import patch
 
 from tests import test_browse_access as access
 from tests.test_browse_access import BUNDLED_FFPROBE, BrowseFixture, png
+from tests.engine_test_tools import require_tool
 
 ROOT = Path(__file__).resolve().parents[1]
 TEACHING = ROOT / 'desktop' / 'teaching-example'
 BUNDLED_FFMPEG = BUNDLED_FFPROBE.with_name('ffmpeg')
 WALK = TEACHING / 'synthetic-lighthouse-walkthrough.mp4'
 BRIEF = TEACHING / 'synthetic-harbour-briefing.m4a'
-HAVE_PROBE = BUNDLED_FFPROBE.is_file() and WALK.is_file() and BRIEF.is_file()
+HAVE_TEACHING_MEDIA = WALK.is_file() and BRIEF.is_file()
 MAGIC = b'mediawell-preview-receipts 1\n'
 CACHE_NAMES = ('browse-cache', 'receipts-', '.q-', '.p-', 'p-')
 
@@ -370,7 +371,7 @@ def make_media(folder):
     shutil.copyfile(folder / 'tone.ogg', folder / 'tone-named.mkv')
 
 
-@unittest.skipUnless(HAVE_PROBE and BUNDLED_FFMPEG.is_file(), 'bundled ffprobe/ffmpeg or teaching media not staged')
+@unittest.skipUnless(HAVE_TEACHING_MEDIA, 'teaching media not present')
 class StreamKindTests(BrowseFixture):
     """Finding 4: mixed containers are admitted by their streams, never by their name."""
 
@@ -379,10 +380,12 @@ class StreamKindTests(BrowseFixture):
     WRONG_KIND = ('video.m4a', 'audio.mp4', 'cover.mp4', 'sound.mkv', 'sound.webm', 'sound.avi')
 
     def setUp(self):
+        require_tool(self, 'bundled ffmpeg', BUNDLED_FFMPEG)
+        probe = require_tool(self, 'bundled ffprobe', BUNDLED_FFPROBE)
         super().setUp()
         make_media(self.root / 'media')
         from rag_worker.browse_sources import BrowseSources
-        self.sources = BrowseSources(self.registry, ffprobe=str(BUNDLED_FFPROBE))
+        self.sources = BrowseSources(self.registry, ffprobe=probe)
         self.location = self.grant()['locationId']
         self.complete(self.location)
         self.found = {item['name']: item for item in self.items(self.location) if item['folder'] == 'media'}
@@ -474,11 +477,12 @@ def access_wav():
     return wav()
 
 
-@unittest.skipUnless(HAVE_PROBE, 'bundled ffprobe or teaching media not staged')
+@unittest.skipUnless(HAVE_TEACHING_MEDIA, 'teaching media not present')
 class EngineStreamKindTests(unittest.TestCase):
     """Finding 4 through the real engine route with its configured bundled ffprobe."""
 
     def test_engine_read_route_admits_media_by_streams(self):
+        probe = require_tool(self, 'bundled ffprobe', BUNDLED_FFPROBE)
         run = access.EngineRouteTests.run_engine
         base, output = run(self, '''
             import shutil
@@ -496,7 +500,7 @@ class EngineStreamKindTests(unittest.TestCase):
                 response = get(f"/api/browse/items/{location}/{rows[name]['itemId']}/read", revision=rows[name]['revision'], offset=16, length=64)
                 outcome[name] = [response.status_code, response.json().get('mime')]
             print(json.dumps(outcome))
-        ''', extra={'SESSION_SEARCH_FFPROBE': str(BUNDLED_FFPROBE), 'TEST_WALK': str(WALK), 'TEST_BRIEF': str(BRIEF)})
+        ''', extra={'SESSION_SEARCH_FFPROBE': probe, 'TEST_WALK': str(WALK), 'TEST_BRIEF': str(BRIEF)})
         outcome = json.loads(output.strip().splitlines()[-1])
         self.assertEqual(outcome, {'walk.mp4': [200, 'video/mp4'], 'brief.m4a': [200, 'audio/mp4'],
                                    'video.m4a': [415, None], 'audio.mp4': [415, None]})

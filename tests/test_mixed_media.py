@@ -3,6 +3,7 @@ import os
 import unittest
 import textwrap
 import test_desktop_engine
+from tests.engine_test_tools import require_tool
 
 
 class MixedMediaTests(unittest.TestCase):
@@ -49,6 +50,8 @@ class MixedMediaTests(unittest.TestCase):
         ''')
 
     def test_real_mixed_import_deduplication_repair_and_typed_catalogue(self):
+        require_tool(self, 'ffmpeg')
+        require_tool(self, 'ffprobe')
         self.run_engine('''
             import hashlib, subprocess, wave
             from PIL import Image

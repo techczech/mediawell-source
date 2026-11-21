@@ -1258,7 +1258,8 @@ class ReviewFixTests(Base):
         self.assertEqual(self.verb('coverage')['kinds']['document']['items'], 4)
         task = self.task(scope={'type': 'kind', 'kinds': ['document']})
         self.verb('run', taskId=task['id'])
-        status = self.work()
+        with mock.patch('rag_worker.document_derived.DATA', self.base_path):
+            status = self.work()
         self.assertEqual((status['done'], status['failed']), (2, 2), self.verb('failures', runId=status['runId']))
         given = b' '.join(self.model.seen)
         self.assertIn(b'Rent arrears in the paper.', given)
