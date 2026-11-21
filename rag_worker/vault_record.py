@@ -77,8 +77,9 @@ import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import takewhile
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 import yaml  # PyYAML, declared in pyproject.toml; safe_load only, and anchors/aliases are refused
 
@@ -1186,27 +1187,32 @@ class RecordStore:
                 chunks.append(chunk)
         raise TooLarge('original is too large to read here')
 
-    def originals(self) -> Iterator[Original | RebuildProblem]:
+    def originals(self, *, cancelled: Callable[[], bool] | None = None) -> Iterator[Original | RebuildProblem]:
         """Every file of a supported kind in the vault's folders, listed and never opened. Dot-files, symlinks
         and `.sql` names are left out; a folder that cannot be listed is a RebuildProblem and the rest go on."""
         for key in self._folders or ('',):
+            if cancelled is not None and cancelled():
+                return
             fd, prefix = (self._root_fd('source'), ()) if not key else (os.dup(self._fds['folder:' + key]), (key,))
             try:
-                yield from self._list(fd, prefix)
+                yield from self._list(fd, prefix, cancelled)
             finally:
                 os.close(fd)
 
-    def _list(self, fd: int, prefix: tuple[str, ...]) -> Iterator[Original | RebuildProblem]:
+    def _list(self, fd: int, prefix: tuple[str, ...], cancelled) -> Iterator[Original | RebuildProblem]:
         if self._receipt_stamps is not None:
             root, parts = ('folder:' + prefix[0], prefix[1:]) if self._folders else ('source', prefix)
             self._note_receipt_directory(root, parts, fd)
         try:
             with os.scandir(fd) as it:
-                children = sorted(it, key=lambda e: e.name)
+                entries = it if cancelled is None else takewhile(lambda _: not cancelled(), it)
+                children = sorted(entries, key=lambda e: e.name)
         except OSError as exc:
             yield RebuildProblem('/'.join(prefix) or '.', f'cannot list folder: {exc.strerror}')
             return
         for entry in children:
+            if cancelled is not None and cancelled():
+                return
             name = entry.name
             where = prefix + (name,)
             # The reserved name is refused at the top of each folder, which is one segment down in a vault.
@@ -1218,7 +1224,7 @@ class RecordStore:
                 if entry.is_dir(follow_symlinks=False):
                     sub = _open_dir(name, fd, False)
                     try:
-                        yield from self._list(sub, where)
+                        yield from self._list(sub, where, cancelled)
                     finally:
                         os.close(sub)
                     continue

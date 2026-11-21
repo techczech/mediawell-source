@@ -335,7 +335,7 @@ async def find(request: Request):
     from .task_runner import Place, find_places, find_words
     places = [Place(vault.vaultId, vault.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in vault.folders), vault.epoch) for vault in body.vaults]
     if body.method == 'names':
-        return await run_in_threadpool(_unlocked, lambda: indexes.find_names(places, body.query.strip(), kinds=body.kinds, limit=body.limit))
+        return await _find_names(request, body, places)
 
     from .api import _inference_slots
     from .desktop_config import inference_activity
@@ -360,6 +360,31 @@ async def find(request: Request):
         finally:
             _inference_slots.release()
     return await run_in_threadpool(_unlocked, search)
+
+
+async def _find_names(request, body, places):
+    # One engine belongs to the main window. A replacement may arrive before the aborted
+    # request's worker has left the filesystem. Only the worker that holds this gate can walk.
+    gate = getattr(request.app.state, 'name_search_gate', None)
+    if gate is None:
+        gate = request.app.state.name_search_gate = asyncio.Lock()
+    cancelled = threading.Event()
+
+    async def disconnected():
+        while (await request.receive())['type'] != 'http.disconnect':
+            pass
+        cancelled.set()
+
+    monitor = asyncio.create_task(disconnected())
+    try:
+        async with gate:
+            if cancelled.is_set():
+                return {'hits': [], 'vaults': [], 'method': 'names'}
+            return await run_in_threadpool(_unlocked, lambda: indexes.find_names(
+                places, body.query.strip(), kinds=body.kinds, limit=body.limit, cancelled=cancelled.is_set))
+    finally:
+        cancelled.set()
+        monitor.cancel()
 
 
 def _unlocked(operation):

@@ -3,6 +3,7 @@
 No model runs and none is loaded: `local_encode` is replaced by a stable fake of the right shape.
 PDFs are made here and read by the real sandboxed reader; video by the bundled ffmpeg.
 """
+import asyncio
 import base64
 from contextlib import contextmanager
 from dataclasses import replace
@@ -17,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 from unittest import mock
@@ -962,8 +964,8 @@ class RouteTests(SearchBase):
             self.assertTrue(limited['vaults'][0]['names']['incomplete'])
 
             originals = RecordStore.originals
-            def released(store):
-                for original in originals(store):
+            def released(store, **kwargs):
+                for original in originals(store, **kwargs):
                     yield original
                     if store.root == other_record:
                         task_runner.revoke(self.manager, OTHER_VAULT, 2)
@@ -980,6 +982,115 @@ class RouteTests(SearchBase):
         self.assertFalse(disconnected['vaults'][1]['searched'])
         self.assertIn('not connected', disconnected['vaults'][1]['message'])
         self.assertEqual(self.post(method='names', picture='eA==').status_code, 422)
+
+    def test_disconnected_file_name_search_stops_the_walk_before_the_next_search(self):
+        import httpx
+        from fastapi import FastAPI
+        from rag_worker import browse_api
+        from rag_worker.vault_record import RecordStore
+
+        for i in range(4):
+            write(self.one, f'Canal-{i}.txt')
+        place = self.place()
+        vault = {'vaultId': place.vault_id, 'epoch': place.epoch, 'record': place.record, 'folders': list(place.folders)}
+        app = FastAPI()
+        app.include_router(browse_api.control)
+        originals = RecordStore.originals
+        visits, walks = [], []
+        release = threading.Event()
+
+        async def search():
+            reached = asyncio.Event()
+            disconnected = asyncio.Event()
+            watching = asyncio.Event()
+            loop = asyncio.get_running_loop()
+
+            def held(store, **kwargs):
+                attempt = len(walks)
+                walks.append(attempt)
+                for item in originals(store, **kwargs):
+                    visits.append((attempt, item.path))
+                    yield item
+                    if attempt == 0 and len(visits) == 1:
+                        loop.call_soon_threadsafe(reached.set)
+                        if not release.wait(5):
+                            raise AssertionError('fixture walk was never released')
+
+            async def with_disconnect(scope, receive, send):
+                complete = False
+
+                async def inbound():
+                    nonlocal complete
+                    if not complete:
+                        message = await receive()
+                        complete = not message.get('more_body', False)
+                        return message
+                    await disconnected.wait()
+                    watching.set()
+                    return {'type': 'http.disconnect'}
+
+                await app(scope, inbound, send)
+
+            def client(transport):
+                return httpx.AsyncClient(transport=httpx.ASGITransport(app=transport), base_url='http://fixture',
+                                         headers={browse_api.CONTROL_HEADER: 'made-up-control'})
+
+            async with client(with_disconnect) as old_client, client(app) as new_client:
+                body = {'method': 'names', 'vaults': [vault], 'query': 'canal'}
+                route = '/api/browse-control/find'
+                with mock.patch.object(RecordStore, 'originals', held):
+                    old = asyncio.create_task(old_client.post(route, json=body))
+                    try:
+                        await asyncio.wait_for(reached.wait(), 2)
+                        disconnected.set()
+                        newer = asyncio.create_task(new_client.post(route, json=body | {'query': 'canal-3'}))
+                        try:
+                            await asyncio.wait_for(watching.wait(), .25)
+                        except TimeoutError:  # The original route never read the disconnect.
+                            pass
+                        await asyncio.wait([newer], timeout=.05)
+                        self.assertEqual(walks, [0], 'the new request must not start a second walk while the first is held')
+                    finally:
+                        release.set()
+                    return await old, await newer
+
+        with mock.patch.object(browse_api, 'CONTROL', 'made-up-control'):
+            old, newer = asyncio.run(search())
+        self.assertEqual(old.status_code, 200, old.text)
+        self.assertEqual(old.json()['hits'], [])
+        self.assertEqual(old.json()['vaults'], [])
+        self.assertEqual(sum(attempt == 0 for attempt, _ in visits), 1)
+        self.assertEqual(newer.status_code, 200, newer.text)
+        self.assertEqual([hit['name'] for hit in newer.json()['hits']], ['Canal-3.txt'])
+
+    def test_file_name_page_round_robins_three_vaults_and_keeps_their_counts(self):
+        def checked(path):
+            info = path.stat()
+            return dict(path=str(path), device=str(info.st_dev), inode=str(info.st_ino))
+
+        vaults = []
+        for n, count in enumerate([7, 1, 3], 1):
+            ident = str(n) * 32
+            folder, record = self.base_path / f'sources-{n}', self.base_path / f'record-{n}'
+            record.mkdir()
+            for i in reversed(range(count)):
+                write(folder, f'Canal-{n}-{i}.txt')
+            indexes.open(ident)
+            self.addCleanup(indexes.close, ident)
+
+            vaults.append(dict(vaultId=ident, epoch=1, record=checked(record), folders=[dict(id=ONE, **checked(folder))]))
+
+        short = self.post(method='names', query='canal', vaults=vaults, limit=4)
+        self.assertEqual(short.status_code, 200, short.text)
+        found = short.json()
+        self.assertEqual([hit['name'] for hit in found['hits']],
+                         ['Canal-1-0.txt', 'Canal-2-0.txt', 'Canal-3-0.txt', 'Canal-1-1.txt'])
+        self.assertEqual([line['names']['matched'] for line in found['vaults']], [7, 1, 3])
+        longer = self.post(method='names', query='canal', vaults=vaults, limit=8).json()
+        self.assertEqual(longer['hits'][:4], found['hits'])
+        self.assertEqual([hit['name'] for hit in longer['hits'][4:]],
+                         ['Canal-3-1.txt', 'Canal-1-2.txt', 'Canal-3-2.txt', 'Canal-1-3.txt'])
+        self.assertEqual(longer['vaults'], found['vaults'])
 
     def test_there_is_no_route_to_places_that_does_not_go_through_main(self):
         from rag_worker.api import app

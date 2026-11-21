@@ -19,6 +19,7 @@ note-22-one-index-per-vault-obstacles.md).
 """
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import islice, zip_longest
 import os
 from pathlib import Path
 import re
@@ -77,15 +78,15 @@ def _record_row(r):
             json.dumps(r.machine, ensure_ascii=False, sort_keys=True), r.pending_proposals, r.record)
 
 
-def _find_names_in(store, vault_id, query, kinds, limit, deadline, live):
+def _find_names_in(store, vault_id, query, kinds, limit, deadline, live, cancelled):
     from .task_scope import readable
     from .vault_record import Original
 
     checked = matched = 0
     incomplete = False
     candidates = []
-    for visited, item in enumerate(store.originals()):
-        if not live() or visited >= NAME_LIST_LIMIT or time.monotonic() >= deadline:
+    for visited, item in enumerate(store.originals(cancelled=cancelled)):
+        if cancelled() or not live() or visited >= NAME_LIST_LIMIT or time.monotonic() >= deadline:
             incomplete = True
             break
         if not isinstance(item, Original):
@@ -108,6 +109,8 @@ def _find_names_in(store, vault_id, query, kinds, limit, deadline, live):
 
     hits = []
     for item in candidates:
+        if cancelled():
+            break
         # Re-stat this page through the same descriptors, refusing a replacement by a symlink or directory.
         if not _same_listed_name(store, item):
             incomplete = True
@@ -449,7 +452,7 @@ class VaultIndexes:
                 kept = [hit for hit in kept if hit['vault_id'] != guard.vault_id]
         return {'hits': [{key: value for key, value in hit.items() if not key.startswith('_')} for hit in kept], 'vaults': list(vaults.values())}
 
-    def find_names(self, places, query, kinds=None, limit=8):
+    def find_names(self, places, query, kinds=None, limit=8, *, cancelled=lambda: False):
         """List originals under main's checked grants. No model, records or index queries."""
         from .task_runner import _checked_store, _fences
 
@@ -469,6 +472,8 @@ class VaultIndexes:
         deadline = time.monotonic() + NAME_SEARCH_SECONDS
         results = {}
         for place in places:
+            if cancelled():
+                break
             if not live(place):
                 continue
             if time.monotonic() >= deadline:
@@ -478,20 +483,25 @@ class VaultIndexes:
                 store = _checked_store(place)
                 try:
                     results[place.vault_id] = _find_names_in(store, place.vault_id, query.casefold(), kinds, limit, deadline,
-                                                           lambda: live(place))
+                                                           lambda: live(place), cancelled)
                 finally:
                     store.close()
             except (DesktopError, RecordError, OSError):
                 results[place.vault_id] = [], unavailable(place, "This vault's folders or record folder are not connected.")
 
-        hits, vaults = [], []
+        if cancelled():
+            return {'hits': [], 'vaults': [], 'method': 'names'}
+
+        pages, vaults = [], []
         for place in places:
             if not live(place):
                 vaults.append(unavailable(place, 'Access to this vault changed, so it was not searched.'))
                 continue
             found, line = results[place.vault_id]
-            hits.extend(found[:limit - len(hits)])
+            pages.append(found)
             vaults.append(line)
+        interleaved = (hit for row in zip_longest(*pages) for hit in row if hit is not None)
+        hits = list(islice(interleaved, limit))
         return {'hits': hits, 'vaults': vaults, 'method': 'names'}
 
     def find_words(self, guards, query, kinds=None, limit=8):

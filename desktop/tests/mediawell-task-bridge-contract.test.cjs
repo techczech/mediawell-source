@@ -291,3 +291,48 @@ for (const [response, verb] of [[1, 'grantSend'], [0, 'cancelSend']]) {
     assert.deepEqual(reply, response === 1 ? runView : { ...runView, cancelled: true });
   });
 }
+
+test('new file-name searches and method changes abort the old walk and ignore its late reply', { timeout: 2000 }, async () => {
+  const { createTaskAuthority, installTaskIpc } = await import('../mediawell-tasks.mjs');
+  const started = Array.from({ length: 3 }, () => Promise.withResolvers());
+  const requests = [];
+  const folder = { id: '1'.repeat(32), path: '/fixture/folder' };
+  const place = { record: { path: '/fixture/record' }, folders: [folder], epoch: 7 };
+  const vaults = {
+    workPlace: async () => place,
+    recordPlace: async () => ({ ...place, members: [folder.id] }),
+    stillHeld: (id, epoch) => id === 'fixture' && epoch === place.epoch,
+  };
+  const runtime = {
+    async browseControl(route, body, { signal } = {}) {
+      assert.equal(route, 'find');
+      const answer = Promise.withResolvers();
+      const request = { body, signal, answer };
+      started[requests.length].resolve(request);
+      requests.push(request);
+      return answer.promise;
+    },
+  };
+  const tasks = installTestingBridge(installTaskIpc, createTaskAuthority({ runtime, vaults }));
+  const ids = ['fixture'], query = 'Canal';
+  const old = tasks.find(ids, { query, method: 'names' });
+  const oldRequest = await started[0].promise;
+  const recent = tasks.find(ids, { query, method: 'names', kinds: ['image'] });
+  const recentRequest = await started[1].promise;
+  assert.equal(oldRequest.signal.aborted, true);
+  assert.equal(recentRequest.signal.aborted, false);
+  assert.deepEqual(recentRequest.body.kinds, ['image']);
+  const exact = tasks.find(ids, { query, method: 'words' });
+  const exactRequest = await started[2].promise;
+  assert.equal(recentRequest.signal.aborted, true);
+  assert.equal(exactRequest.signal, undefined);
+
+  const hits = [{ vault_id: 'fixture', name: 'Canal.jpg' }];
+  const coverage = [{ vault_id: 'fixture', searched: true, names: { checked: 1, matched: 1, incomplete: false } }];
+  oldRequest.answer.resolve(Response.json({ hits, vaults: coverage }));
+  recentRequest.answer.reject(recentRequest.signal.reason);
+  exactRequest.answer.resolve(Response.json({ hits, vaults: [{ vault_id: 'fixture', searched: true }] }));
+  assert.deepEqual(await old, { hits: [], vaults: [] });
+  assert.deepEqual(await recent, { hits: [], vaults: [] });
+  assert.deepEqual(await exact, { hits, vaults: [{ vault_id: 'fixture', searched: true }] });
+});
