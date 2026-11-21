@@ -24,6 +24,7 @@ from pathlib import Path
 import re
 import stat
 import threading
+import time
 from typing import Callable
 from urllib.parse import parse_qs
 
@@ -36,6 +37,8 @@ MAX_OPEN = 256  # VAULT_LIMITS.vaults in desktop/mediawell-vaults.mjs
 CANDIDATES_PER_RESULT = 4   # ranked for each result asked for: some merge, and some have gone from the folders
 RECORD_SEEN_TABLE = 'CREATE TABLE IF NOT EXISTS record_seen (record TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, inode INTEGER NOT NULL)'
 SYNC_LIMIT = 256            # record files changed since the index read them that are read one by one; more is a whole rewrite
+NAME_LIST_LIMIT = 100_000
+NAME_SEARCH_SECONDS = 10
 REFRESH_WAIT_MS = 2000      # how long a search waits to bring exact words up to date while a worker writes the index
 # GET routes that read one catalogue row or its file. `?vault=` names the index they read, and
 # on any other route it is refused: a scope that was silently ignored would answer from the wrong
@@ -72,6 +75,65 @@ def _record_row(r):
     import json
     return (r.path, r.fingerprint, r.kind, r.work_id, json.dumps(list(r.tags), ensure_ascii=False), r.notes,
             json.dumps(r.machine, ensure_ascii=False, sort_keys=True), r.pending_proposals, r.record)
+
+
+def _find_names_in(store, vault_id, query, kinds, limit, deadline, live):
+    from .task_scope import readable
+    from .vault_record import Original
+
+    checked = matched = 0
+    incomplete = False
+    candidates = []
+    for visited, item in enumerate(store.originals()):
+        if not live() or visited >= NAME_LIST_LIMIT or time.monotonic() >= deadline:
+            incomplete = True
+            break
+        if not isinstance(item, Original):
+            incomplete = True
+            continue
+        if (kinds is not None and item.kind not in kinds) or not readable(item.path):
+            continue
+        # Finder may hold undecodable names that the renderer and its browse references cannot use.
+        try:
+            item.path.encode('utf-8')
+        except UnicodeEncodeError:
+            incomplete = True
+            continue
+        checked += 1
+        name = item.path.rsplit('/', 1)[-1]
+        if query in name.casefold():
+            matched += 1
+            if len(candidates) < limit:
+                candidates.append(item)
+
+    hits = []
+    for item in candidates:
+        # Re-stat this page through the same descriptors, refusing a replacement by a symlink or directory.
+        if not _same_listed_name(store, item):
+            incomplete = True
+            continue
+        hits.append({'id': item.path, 'vault_id': vault_id, 'path': item.path,
+                     'name': item.path.rsplit('/', 1)[-1], 'kind': item.kind, 'text': None, 'place': {}, 'score': 1})
+    return hits, {'vault_id': vault_id, 'searched': True, 'names': {'checked': checked, 'matched': matched, 'incomplete': incomplete}}
+
+
+def _same_listed_name(store, item):
+    """Recheck a listed path by stat only. Neither this check nor the walk opens an original."""
+    from .vault_record import _walk, check_rel
+
+    try:
+        root, inside = store._source(check_rel(item.path))
+        try:
+            fd = _walk(root, inside[:-1])
+            try:
+                found = os.stat(inside[-1], dir_fd=fd, follow_symlinks=False)
+            finally:
+                os.close(fd)
+        finally:
+            os.close(root)
+    except (OSError, RecordError):
+        return False
+    return stat.S_ISREG(found.st_mode) and (found.st_size, found.st_mtime) == (item.size, item.mtime)
 
 
 class VaultNotOpen(Exception):
@@ -386,6 +448,51 @@ class VaultIndexes:
                 gone(guard.vault_id)
                 kept = [hit for hit in kept if hit['vault_id'] != guard.vault_id]
         return {'hits': [{key: value for key, value in hit.items() if not key.startswith('_')} for hit in kept], 'vaults': list(vaults.values())}
+
+    def find_names(self, places, query, kinds=None, limit=8):
+        """List originals under main's checked grants. No model, records or index queries."""
+        from .task_runner import _checked_store, _fences
+
+        places = list({place.vault_id: place for place in places}.values())
+        with self._lock:
+            generations = {place.vault_id: self._generations.get(place.vault_id, 0) for place in places if place.vault_id in self._open}
+
+        def live(place):
+            with self._lock:
+                return (place.vault_id in self._open
+                        and generations.get(place.vault_id) == self._generations.get(place.vault_id, 0)
+                        and place.epoch >= _fences.get(place.vault_id, 0))
+
+        def unavailable(place, message):
+            return {'vault_id': place.vault_id, 'searched': False, 'message': message}
+
+        deadline = time.monotonic() + NAME_SEARCH_SECONDS
+        results = {}
+        for place in places:
+            if not live(place):
+                continue
+            if time.monotonic() >= deadline:
+                results[place.vault_id] = [], unavailable(place, 'File name listing stopped before reaching this vault.')
+                continue
+            try:
+                store = _checked_store(place)
+                try:
+                    results[place.vault_id] = _find_names_in(store, place.vault_id, query.casefold(), kinds, limit, deadline,
+                                                           lambda: live(place))
+                finally:
+                    store.close()
+            except (DesktopError, RecordError, OSError):
+                results[place.vault_id] = [], unavailable(place, "This vault's folders or record folder are not connected.")
+
+        hits, vaults = [], []
+        for place in places:
+            if not live(place):
+                vaults.append(unavailable(place, 'Access to this vault changed, so it was not searched.'))
+                continue
+            found, line = results[place.vault_id]
+            hits.extend(found[:limit - len(hits)])
+            vaults.append(line)
+        return {'hits': hits, 'vaults': vaults, 'method': 'names'}
 
     def find_words(self, guards, query, kinds=None, limit=8):
         """Exact words across vaults, with `find`'s guards: the same generations, folders, reachability and last look.

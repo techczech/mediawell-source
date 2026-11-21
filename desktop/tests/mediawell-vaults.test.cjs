@@ -106,6 +106,42 @@ const tree = async folder => {
   return found.sort();
 };
 
+test('file name search checks saved grants and omits a vault released during the read', async t => {
+  const { createTaskAuthority } = await import('../mediawell-tasks.mjs');
+  const { authority, newVault, folder, runtime } = await fixture(t);
+  const first = await folder('First'), missing = await folder('Away'), second = await folder('Second');
+  const keep = await newVault('First vault', [first, missing]);
+  const release = await newVault('Second vault', [second]);
+  const awayFolder = await folder('Third');
+  const away = await newVault('Away vault', [awayFolder]);
+  for (const vault of [keep, release, away]) await authority.open(vault.vaultId);
+  await fs.rename(missing, `${missing}-offline`);
+  await fs.rename(awayFolder, `${awayFolder}-offline`);
+  const browseControl = runtime.browseControl.bind(runtime);
+  runtime.browseControl = async (route, body) => {
+    if (route !== 'find') return browseControl(route, body);
+    assert.equal(body.method, 'names');
+    assert.deepEqual(body.vaults.map(vault => vault.vaultId), [keep.vaultId, release.vaultId]);
+    assert.deepEqual(body.vaults.map(vault => vault.folders.map(folder => folder.path)), [[first], [second]]);
+    assert.ok(body.vaults.every(vault => !('members' in vault)));
+    assert.equal(body.path, undefined);
+    await authority.close(release.vaultId);
+    return Response.json({
+      hits: body.vaults.map(vault => ({ vault_id: vault.vaultId, name: 'one.txt' })),
+      vaults: body.vaults.map(vault => ({ vault_id: vault.vaultId, searched: true, names: { checked: 1, matched: 1, incomplete: false } })),
+    });
+  };
+  const found = await createTaskAuthority({ runtime, vaults: authority })
+    .find([keep.vaultId, release.vaultId, away.vaultId], { method: 'names', query: 'one', path: '/synthetic-refused' });
+  assert.deepEqual(found.hits, [{ vault_id: keep.vaultId, name: 'one.txt' }]);
+  assert.equal(found.vaults[0].names.unlistedFolders, 1);
+  for (const line of found.vaults.slice(1)) {
+    assert.equal(line.searched, false);
+    assert.match(line.message, /not connected/);
+    assert.ok(!('names' in line));
+  }
+});
+
 test('a created vault survives relaunch and opens without asking for a folder', async t => {
   const { make, newVault, folder, dialog, runtime, stored, storeFile, support } = await fixture(t);
   const lectures = await folder('Lectures'), seminars = await folder('Seminars');

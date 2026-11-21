@@ -4,7 +4,7 @@
 // there: no results keep the scope and coverage and offer Broaden and search again and Process missing coverage.
 // The search is `tasks.find`: main names the vaults that are reachable now and looks again before anything is
 // returned, so a vault that is not open comes back "not searched" with its reason, never silently left out.
-// File names are matched here against the folders of this vault already listed, and need no index. Exact words are
+// File names are matched in the granted folders of the chosen vaults and need no index. Exact words are
 // found by the engine in records and transcripts, with no model. The words of coverage are made in search-coverage.ts.
 // Organise is a view of this place (organise-view.tsx): categories, playlists and named galleries, and a saved gallery
 // reopens here by its name with its category, kind and layout.
@@ -18,7 +18,7 @@ import type { CollectionItem } from './mediawell-browse-state';
 import type { VaultSession } from './vault-session';
 import { plural, vaultRefusal, type VaultView } from './vault-api';
 import { taskBridge, type EmbedCover, type FindAnswer, type FindHit } from './tasks-api';
-import { FILTERS, METHODS, anchorLabel, coverLine, fieldWords, filterOf, inFilter, placeWords, type Filter, type SearchMethod } from './search-coverage';
+import { FILTERS, METHODS, anchorLabel, coverLine, fieldWords, filterOf, placeWords, type Filter, type SearchMethod } from './search-coverage';
 import { OrganiseView, SavedGallery, SavedViews, filterFor, useOrganisations } from './organise-view';
 import type { Organisation } from './tasks-api';
 import { AddToPlaylist, locate, placeOfHit } from './playlists';
@@ -126,14 +126,14 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
     const words = text.trim();
     if (!words) return;
     const mine = ++turn.current;
-    if (how === 'names') { setBusy(false); setAsked(words); setAnswer(null); setCovers({}); setError(''); setRan({ method: how, filter: which }); return; }
+    if (how === 'names') setAnswer(null);
     if (!bridge) return;
     setBusy(true); setError(''); setAsked(words);
     try {
       const kinds = filterOf(which).kinds;
-      const found = await bridge.find(vaults, { query: words, ...(kinds ? { kinds } : {}), limit: 30, ...(how === 'words' ? { method: 'words' as const } : {}) });
+      const found = await bridge.find(vaults, { query: words, ...(kinds ? { kinds } : {}), limit: 30, ...(how !== 'meaning' ? { method: how } : {}) });
       // Exact words bring their own coverage, counted under the filter; meaning reads what each vault has made searchable.
-      const held = how === 'words' ? [] : await Promise.all(found.vaults.filter(line => line.searched).map(async line => [line.vault_id, await bridge.searchCoverage(line.vault_id).catch(() => null)] as const));
+      const held = how !== 'meaning' ? [] : await Promise.all(found.vaults.filter(line => line.searched).map(async line => [line.vault_id, await bridge.searchCoverage(line.vault_id).catch(() => null)] as const));
       if (mine === turn.current) { setCovers(Object.fromEntries(held)); setRan({ method: how, filter: which }); setAnswer(found); }
     } catch (failure) { if (mine === turn.current) { setAnswer(null); setError(vaultRefusal(failure, 'MultiWell could not search. Nothing was changed.')); } }
     finally { if (mine === turn.current) setBusy(false); }
@@ -143,37 +143,25 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
   const rerun = (vaults: string[], which: Filter, how: SearchMethod = method) => { if (asked) void search(query || asked, vaults, which, how); };
   const toggle = (id: string) => { const next = scope.includes(id) ? scope.filter(other => other !== id) : [...scope, id]; if (!next.length) return; setScope(next); rerun(next, filter); };
   const choose = (vaults: string[]) => { setScope(vaults); rerun(vaults, filter); };
-  /** A method keeps the query: the same words are searched again its way. File names are this vault's only. */
+  /** A method keeps the query: the same words are searched again its way. */
   const pick = (how: SearchMethod) => {
     if (how === method) return;
     ++turn.current; setBusy(false); setMethod(how); setAnswer(null); setCovers({});
-    const vaults = how === 'names' ? [current.vaultId] : scope;
-    if (how === 'names') setScope(vaults);
-    rerun(vaults, filter, how);
+    rerun(scope, filter, how);
   };
   const media = (which: Filter) => { setFilter(which); rerun(scope, which); };
 
   const terms = useMemo(() => [...new Set(asked.toLowerCase().split(/\s+/).filter(term => term.length > 1))], [asked]);
-  /** File names: every item of this vault's listed folders, the folders not listed yet, and those whose name has the words. */
-  const listedHere = useMemo(() => {
-    const keys = current.folders.map(folder => (folder as { location?: { locationId: string } | null }).location?.locationId);
-    return { items: keys.flatMap(key => key ? browse.state.collections[key]?.items ?? [] : []), unlisted: keys.filter(key => !key || !browse.state.collections[key]).length };
-  }, [current, browse.state.collections]);
-  const names = useMemo(() => {
-    if (method !== 'names' || ran.method !== 'names' || !asked) return [] as CollectionItem[];
-    const lower = asked.toLowerCase();
-    return listedHere.items.filter(item => item.name.toLowerCase().includes(lower) && inFilter(filter, item.kind));
-  }, [method, ran.method, asked, listedHere, filter]);
-
-  const showing = method === 'names' ? ran.method === 'names' && !!asked : !!answer && ran.method === method;
-  const line = coverLine({ method, filter: method === 'names' ? filter : ran.filter, answer: showing && method !== 'names' ? answer : null, covers, nameOf, where,
-    names: method === 'names' && showing ? { vault: current.name, checked: listedHere.items.filter(item => inFilter(filter, item.kind)).length, found: names.length, unlisted: listedHere.unlisted } : undefined });
-  const hits = showing && method !== 'names' ? answer?.hits ?? [] : [];
-  const results = method === 'names' ? names.length : hits.length;
+  const showing = !!answer && ran.method === method;
+  const line = coverLine({ method, filter: ran.filter, answer: showing ? answer : null, covers, nameOf, where });
+  const hits = showing ? answer?.hits ?? [] : [];
+  const results = hits.length;
+  const moreNames = answer?.vaults.reduce((sum, vault) => sum + (vault.names?.matched ?? 0), 0) ?? 0;
+  const firstPage = results === 30 && (method !== 'names' || moreNames > results);
   const nothing = showing && !busy && results === 0;
-  const broader = method === 'names' ? filter !== 'all' : filter !== 'all' || scope.length < all.length;
+  const broader = filter !== 'all' || scope.length < all.length;
   const broaden = () => {
-    const vaults = method === 'names' ? [current.vaultId] : all.map(vault => vault.vaultId);
+    const vaults = all.map(vault => vault.vaultId);
     setFilter('all'); setScope(vaults); void search(query || asked, vaults, 'all');
   };
   const here = scope.includes(current.vaultId);
@@ -195,7 +183,7 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
         <section className="mx-ex-side" aria-label="Search this archive">
           <h2>Search this archive</h2>
           <form className="mx-ex-find" role="search" onSubmit={event => { event.preventDefault(); void search(query, scope, filter); }}>
-            <label>Find <input ref={shell.findInput} type="search" aria-label="Find" maxLength={200} value={query} placeholder={method === 'names' || mode === 'this' ? 'Find in this vault' : mode === 'all' ? 'Find across all vaults' : 'Find in the chosen vaults'} onChange={event => setQuery(event.target.value)} /></label>
+            <label>Find <input ref={shell.findInput} type="search" aria-label="Find" maxLength={200} value={query} placeholder={mode === 'this' ? 'Find in this vault' : mode === 'all' ? 'Find across all vaults' : 'Find in the chosen vaults'} onChange={event => setQuery(event.target.value)} /></label>
             <button type="submit" className="vs-btn">Search</button>
           </form>
           <div className="fo-seg" role="group" aria-label="Search method" data-part="method">
@@ -204,9 +192,9 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
           <div className="mx-chips" role="group" aria-label="Where to search" data-part="scope">
             <div className="fo-seg">
               <button type="button" aria-pressed={mode === 'this'} onClick={() => choose([current.vaultId])}>This vault</button>
-              <button type="button" aria-pressed={mode === 'all'} disabled={method === 'names'} onClick={() => choose(all.map(vault => vault.vaultId))}>All vaults</button>
+              <button type="button" aria-pressed={mode === 'all'} onClick={() => choose(all.map(vault => vault.vaultId))}>All vaults</button>
             </div>
-            <details><summary>Choose vaults ▾</summary><div className="pt-vaults">{all.map(vault => <label key={vault.vaultId}><input type="checkbox" disabled={method === 'names'} checked={scope.includes(vault.vaultId)} onChange={() => toggle(vault.vaultId)} />{vault.name}</label>)}</div></details>
+            <details><summary>Choose vaults ▾</summary><div className="pt-vaults">{all.map(vault => <label key={vault.vaultId}><input type="checkbox" checked={scope.includes(vault.vaultId)} onChange={() => toggle(vault.vaultId)} />{vault.name}</label>)}</div></details>
           </div>
           <label className="mx-ex-media">Media <select aria-label="Media" data-part="filters" value={filter} onChange={e => media(e.target.value as Filter)}>
             {FILTERS.map(entry => <option key={entry.id} value={entry.id}>{entry.label}</option>)}
@@ -235,7 +223,7 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
               <button type="button" className="vs-btn pri" disabled={!broader} onClick={broaden}>Broaden and search again</button>
               {here && <button type="button" className="vs-btn" onClick={onMakeSearchable}>Process missing coverage</button>}
             </div>
-            {!broader && <small className="mx-mut">{method === 'names' ? 'File names are searched in this vault only, in all media already.' : 'This already searches every vault and all media.'}</small>}
+            {!broader && <small className="mx-mut">This already searches every vault and all media.</small>}
           </div>}
           <div className="mx-res" role="list" aria-label="Results" aria-busy={busy}>
             {hits.map(hit => {
@@ -258,16 +246,8 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
                 </div>
               </div>;
             })}
-            {names.slice(0, 12).map(item => <div className="mx-hit" role="listitem" key={item.id} data-kind={item.kind}>
-              <KindIcon kind={item.kind} />
-              <div className="mx-hit-body"><b>{item.name}</b><span className="mx-mut">{item.folder || 'Top of the folder'}</span></div>
-              <div className="mx-hit-acts"><button type="button" className="vs-btn sm" data-anchor onClick={() => onOpenHere(item, null, searched)}>{anchorLabel(item.kind)}</button></div>
-            </div>)}
           </div>
-          {names.length > 12 && <p className="mx-mut">And {(names.length - 12).toLocaleString('en-GB')} more. Type more of the name to narrow it.</p>}
-          {showing && results > 0 && <p className="mx-mut" data-part="count">{method === 'names'
-            ? `${plural(names.length, 'file')} in ${current.name} ${names.length === 1 ? 'has' : 'have'} “${asked}” in the name.`
-            : `${plural(results, 'result')}${answer?.hits.length === 30 ? ', the first 30' : ''}.`}</p>}</>}
+          {showing && results > 0 && <p className="mx-mut" data-part="count">{plural(results, 'result')}{results === 30 ? ', the first 30' : ''}.</p>}</>}
           {!gallery && asked && savedViews}
         </section>
       </div>}
