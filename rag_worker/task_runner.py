@@ -54,6 +54,7 @@ from .vault_record import KIND_EXTENSIONS, MAX_TAG_CHARS, ConflictError, Contain
 IDLE_AFTER_SECONDS = 300
 MAX_CANDIDATES = 4
 PAGE = 200
+RECEIPT_UNREADABLE = 'MultiWell could not read what this task left.'
 GONE = "This file is no longer in the vault's folders."
 NOT_READ = 'MultiWell does not read this kind of file.'
 CHANGED = 'This file has changed since its record was made. Nothing was written.'
@@ -111,7 +112,8 @@ HASH_CHUNK = 1024 * 1024
 # Saved organisation is kept in the record folder, so it goes the same way: a gallery stays readable, and can be
 # changed, while one of the vault's folders is away (organisation_store.py).
 ORGANISE_VERBS = frozenset({'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories'})
-RECORD_VERBS = frozenset({'itemRecord', 'recordStates'}) | ORGANISE_VERBS
+ITEM_RECORD_VERBS = frozenset({'itemRecord', 'recordStates'})
+RECORD_VERBS = ITEM_RECORD_VERBS | ORGANISE_VERBS
 REVIEW_TOO_LARGE = ('This candidate or its accepted comparison is too large to review here. '
                     'Reject it without accepting, or shorten it in the canonical record and refresh. '
                     'Nothing was truncated or accepted.')
@@ -162,7 +164,7 @@ class _Paused(Exception):
 class Place:
     """Where a vault's files are, as main re-checked them just now."""
     vault_id: str
-    record: dict                # path, device, inode
+    record: dict | None         # path, device, inode; absent only for kept item reads
     folders: tuple              # id, path, device, inode
     epoch: int = 0              # main's count of access changes, when it looked
     members: tuple = ()         # record reads only: the ids of every folder stored in the vault, away or not
@@ -262,7 +264,8 @@ def _same(store, expected, folder=None):
 def _checked_store(place):
     """The vault's record store, proven to be the folders main checked. The caller closes it."""
     try:
-        store = RecordStore.for_vault(place.record['path'], {folder['id']: folder['path'] for folder in place.folders})
+        store = RecordStore.for_vault(place.record['path'], {folder['id']: folder['path'] for folder in place.folders},
+                                      beside_folders=[folder['id'] for folder in place.folders if folder.get('placement') == 'beside'])
     except (OSError, RecordError):
         raise DesktopError('The record folder or a vault folder is not available.') from None
     try:
@@ -279,7 +282,19 @@ def _checked_store(place):
 def record_store(place):
     """For a record read: the record folder main checked, and the vault folders that are here now, possibly none.
     With none, the store holds the record folder alone, so no original can be reached through it."""
-    if place.folders:
+    if place.record is None:
+        roots = {folder['id']: Path(folder['path']) for folder in place.folders}
+        try:
+            store = RecordStore.for_kept_reads(roots)
+        except (OSError, RecordError):
+            raise DesktopError('A kept folder is not available.') from None
+        try:
+            for folder in place.folders:
+                _same(store, folder, folder['id'])
+        except BaseException:
+            store.close()
+            raise
+    elif place.folders:
         store = _checked_store(place)
     else:
         try:
@@ -1404,10 +1419,19 @@ class TaskRuns:
         task = self.tasks.get(taskId)
         if OUTPUTS[task['output']['kind']] != 'record':
             raise TaskError('Make searchable says what it covered in its own check.')
-        key = ('receipt', self.place.vault_id, task['id'], scope_digest(task['scope']), self.place.epoch, tuple(sorted(self.store.folders)))
-        within, state = _coalesced(key, lambda: self._receipt_states(task))
-        seen = ledger.receipt_reads({task['id']: task['label']})
-        return self._receipt(task, within, state, seen[task['id']])
+        key = ('receipt', self.place.vault_id, task['label'], scope_digest(task['scope']), self.place.epoch, tuple(sorted(self.store.folders)))
+
+        def read(con):
+            within, state = self._receipt_states(task)
+            seen, running = ledger.receipt_reads({task['id']: task['label']}, con)
+            return self._receipt(task, within, state, seen[task['id']]), running
+
+        try:
+            answer = _coalesced(key, lambda: self._receipt_snapshot(read))
+        except ledger.ReceiptLedgerChanged:
+            raise TaskError(RECEIPT_UNREADABLE) from None
+        self._watch()
+        return answer
 
     def receipts(self):
         """Read all record-writing tasks' receipts from one inventory and one read-only ledger snapshot."""
@@ -1415,14 +1439,45 @@ class TaskRuns:
         self._watch()
         if not tasks:
             return {'receipts': {}}
+        try:
+            return self._receipt_snapshot(lambda con: self._batch_receipts(tasks, con))
+        except ledger.ReceiptLedgerChanged:
+            return {'receipts': {task['id']: {'error': RECEIPT_UNREADABLE} for task in tasks}}
+
+    def _receipt_snapshot(self, read):
+        replaced = False
+        for attempt in range(2):
+            self._watch()
+            try:
+                with ledger.receipt_snapshot() as (con, ledger_unchanged), self.store.watch_receipt_files() as files_unchanged:
+                    if con is None and replaced:
+                        raise ledger.ReceiptLedgerChanged
+                    answer, running = read(con)
+                    # A running task keeps updating the ledger and its records. Show its latest acknowledged counts.
+                    steady = running or (files_unchanged(self._watch) and ledger_unchanged())
+                    self._watch()
+                    if steady:
+                        return answer
+            except ledger.ReceiptLedgerChanged:
+                self._watch()
+                if attempt:
+                    raise
+                replaced = True
+        return answer | {'changing': True}
+
+    def _batch_receipts(self, tasks, con):
         items, tagged, states = self._receipt_inventory(tasks)
-        from_ledger = ledger.receipt_reads({task['id']: task['label'] for task in tasks})
+        from_ledger, running = ledger.receipt_reads({task['id']: task['label'] for task in tasks}, con)
         receipts = {}
         for task in tasks:
-            within = self._receipt_scope(task, items, tagged)
             task_id = task['id']
-            receipts[task_id] = self._receipt(task, within, states[task_id], from_ledger[task_id])
-        return {'receipts': receipts}
+            try:
+                within = self._receipt_scope(task, items, tagged)
+                receipts[task_id] = self._receipt(task, within, states[task_id], from_ledger[task_id])
+            except (TaskError, RecordError, OSError):
+                receipts[task_id] = {'error': RECEIPT_UNREADABLE}
+        self._watch()  # A change of grant refuses the entire reply, including any receipts already read.
+        return {'receipts': receipts}, running
 
     def _receipt(self, task, within, state, seen):
         latest = seen['latest']
@@ -1743,6 +1798,9 @@ def handle(manager, place, verb, args):
     record_read = verb in RECORD_VERBS
     if record_read != bool(place.members) or record_read and not {folder['id'] for folder in place.folders} <= set(place.members):
         raise TaskError('This is not something a task can do.')
+    if place.record is None and (verb not in ITEM_RECORD_VERBS or not place.folders or
+                                 any(folder.get('placement') != 'beside' for folder in place.folders)):
+        raise TaskError('The record folder is not connected.')
     try:
         with (record_store if record_read else vault_store)(place) as store:
             return getattr(TaskRuns(place, store, manager), verb)(**args)

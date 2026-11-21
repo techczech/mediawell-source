@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>Settings Storage synthetic UI test</title></head>
+<body>
+<div id="root"></div>
+<pre id="result"></pre>
+<script>
+  let section;
+  let reads = 0;
+  let reachable = true;
+  let removed = false;
+  const removals = [];
+  window.bridleSettings = {
+    onChanged: () => () => {},
+    onSection: listener => { section = listener; return () => {}; },
+    view: async () => ({
+      state: { settings: {}, keys: {}, changes: [] },
+      appInfo: { name: 'MultiWell', version: 'test' },
+      slots: [], request: { section: 'storage' },
+    }),
+  };
+  window.mediawellStorage = {
+    summary: async () => {
+      reads++;
+      if (!reachable) throw new Error('Synthetic storage unavailable');
+      return { bytes: removed ? 400000000 : 8400000000, folders: [
+        { id: 'fixture', name: 'Synthetic photos', vault: 'My library' },
+        { id: 'shared', name: 'Unregistered kept folder', vault: null, cleanupBlocked: 'shared-file' },
+        ...(removed ? [] : [{ id: 'leftover', name: 'Unregistered kept folder', vault: null, canRemove: true }]),
+      ] };
+    },
+    remove: async id => {
+      removals.push(id);
+      removed = true;
+      return { removed: true };
+    },
+  };
+  const result = document.querySelector('#result');
+  async function until(test, failure) {
+    for (let n = 0; n < 60; n++) {
+      if (test()) return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    throw new Error(failure);
+  }
+  const status = () => document.querySelector('[data-part=kept-storage] [role=status]')?.textContent;
+  window.addEventListener('load', async () => {
+    try {
+      await until(() => status() === '3 folders, 8.40 GB, in MultiWell storage on this Mac.', 'Storage did not show the kept copy size.');
+      await until(() => [...document.querySelectorAll('nav button')].some(button => button.textContent.trim() === 'Storage'), 'Storage is absent from Settings navigation.');
+      document.querySelector('[data-part=kept-storage] summary').click();
+      await until(() => document.querySelector('[data-part=kept-storage] details[open] li')?.textContent.includes('Synthetic photos'), 'Show them did not open the kept folder list.');
+      await until(() => [...document.querySelectorAll('[data-part=kept-storage] details[open] li')]
+        .some(row => row.textContent.includes('Contains a shared file. MultiWell left it in place.')), 'The leftover has no explanation.');
+      document.querySelector('[data-part=kept-storage] details[open] button').click();
+      await until(() => status() === '2 folders, 400.0 MB, in MultiWell storage on this Mac.', 'Storage did not refresh after removal.');
+      if (removals.join(',') !== 'leftover') throw new Error('Storage removed an unexpected folder.');
+      reachable = false;
+      section({ section: 'storage' });
+      await until(() => status()?.includes('could not read'), 'Storage did not report an unavailable size.');
+      if (reads !== 3) throw new Error('Expected one size read per visit and one after removal.');
+      result.textContent = 'PASS 6';
+    } catch (error) {
+      result.textContent = 'FAIL ' + error.message;
+    }
+  });
+</script>
+<script type="module" src="./mediawell-settings-window.tsx"></script>
+</body>
+</html>

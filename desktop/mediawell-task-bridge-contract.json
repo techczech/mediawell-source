@@ -12,7 +12,7 @@
   "edit": {"surface": "shared", "lockFree": false, "grantRecheck": false},
   "failureReasons": {"surface": "shared", "lockFree": true, "grantRecheck": true},
   "failures": {"surface": "shared", "lockFree": false, "grantRecheck": true},
-  "find": {"surface": "bridge", "lockFree": false, "grantRecheck": false, "note": "Main calls the separate engine find route across the granted vaults."},
+  "find": {"surface": "bridge", "lockFree": false, "grantRecheck": false, "note": "Main calls the separate lock-free find route, including file names, and rechecks each vault grant before replying. The flags classify the shared task route and its reply guard."},
   "get": {"surface": "shared", "lockFree": false, "grantRecheck": false},
   "grantSend": {"surface": "engine", "lockFree": false, "grantRecheck": false},
   "itemRecord": {"surface": "shared", "lockFree": true, "grantRecheck": true, "recordPlace": true},

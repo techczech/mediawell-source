@@ -63,6 +63,9 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   // Vaults and their remembered folders. The window's only way in; the content broker has none.
   const vaults = createVaultAuthority({ runtime, support, dialog: electron.dialog, window: mainWindow, leased, beforeRestart: () => beforeProjectSwitch() });
   bindBrowseOwner({ contents: mainWindow.webContents, authority: vaults });
+  const sweepKeptCopies = () => { void vaults.sweepKeptCopies(); };
+  runtime.on('state', sweepKeptCopies);
+  sweepKeptCopies();
   // Tasks in an open vault, and the schedules that start them. The window names a vault; main says where it is.
   const tasks = createTaskAuthority({ runtime, vaults, dialog: electron.dialog, window: mainWindow, idleSeconds: () => electron.powerMonitor.getSystemIdleTime() });
   tasks.startSchedule();
@@ -112,7 +115,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     app, appName: 'MultiWell', store, schema: (await import('../shared/mediawell-shell.mjs')).schema,
     registry, menus, slots: privateSlots(slots, () => host?.slotsChanged(), id => { const current = values(store.view()); return id === 'ollama_token' ? { url: current.ollama_url, model: current.ollama_model, digest: current.ollama_digest } : current.remote_url; }, () => inferenceChangeProblem(support)),
     openMain: () => { if (!hidden) { mainWindow.show(); mainWindow.focus(); } }, sendCommand,
-    menuContext: () => context, appInfo: { cli: 'mediawell', icon: 'layers' }, extraSections: ['connection', 'models'],
+    menuContext: () => context, appInfo: { cli: 'mediawell', icon: 'layers' }, extraSections: ['connection', 'models', 'storage'],
     window: { url: settingsURL, preload: path.join(path.dirname(settingsPage), 'mediawell-settings-preload.cjs'), showOnReady: !hidden, title: 'MultiWell Settings' },
   });
   mainWindow.webContents.on('did-start-loading', () => { context = { selected: false, available: [] }; host.rebuildMenu(); });
@@ -170,7 +173,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   });
   handle('mediawell:open-settings', validateMain, (section, ...args) => {
     noArgs(args);
-    if (section !== undefined && !['general', 'onboarding', 'appearance', 'search', 'models', 'inference', 'shortcuts', 'accounts', 'changes', 'about', 'connection'].includes(section)) throw new TypeError('Unknown Settings section.');
+    if (section !== undefined && !['general', 'onboarding', 'appearance', 'search', 'models', 'inference', 'storage', 'shortcuts', 'accounts', 'changes', 'about', 'connection'].includes(section)) throw new TypeError('Unknown Settings section.');
     host.openSettingsWindow(section); return true;
   });
   handle('mediawell:rebind', validateMain, async (id, chord, ...args) => {
@@ -186,6 +189,12 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     if (!next || typeof next.selected !== 'boolean' || !Array.isArray(next.available) || next.available.length > registry.defs.length || next.available.some(id => !registry.isCommandId(id)) || Object.keys(next).some(key => !['selected', 'available', 'disabled'].includes(key)) || (next.disabled !== undefined && (!next.disabled || typeof next.disabled !== 'object' || Array.isArray(next.disabled) || Object.keys(next.disabled).length > registry.defs.length || Object.entries(next.disabled).some(([id, reason]) => !registry.isCommandId(id) || typeof reason !== 'string' || reason.length > 200)))) throw new TypeError('Invalid command context.');
     context = next; host.rebuildMenu();
   });
+  handle('mediawell:kept-storage', event => {
+    if (!host.isSettingsWindowSender(event)) throw new Error('Open MultiWell Settings to read kept copy storage.');
+  }, (...args) => { noArgs(args); return vaults.keptStorage(); });
+  handle('mediawell:kept-storage-remove', event => {
+    if (!host.isSettingsWindowSender(event)) throw new Error('Open MultiWell Settings to remove an unregistered kept copy.');
+  }, (id, ...args) => { noArgs(args); return vaults.removeUnregisteredCopy(id, host.settingsWindow()); });
   handle('mediawell:test-inference', event => { if (!host.isSettingsWindowSender(event)) throw new Error('Open MultiWell Settings to test the worker.'); }, async (...args) => {
     noArgs(args);
     if (runtime.state.status !== 'ready') return { ok: false, detail: 'Prepare the runtime before testing inference.' };
@@ -227,6 +236,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     close: async (step = () => {}) => {
       host.settingsWindow()?.destroy(); host.dispose();
       tasks.stopSchedule();
+      runtime.removeListener('state', sweepKeptCopies);
       for (const channel of handles) ipcMain.removeHandler(channel);
       ipcMain.removeListener('mediawell:settings-key', settingsKey);
       await contentBroker?.close(); step('content-closed');

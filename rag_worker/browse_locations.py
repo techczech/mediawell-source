@@ -149,6 +149,7 @@ class _Location:
         self.worker = None
         # For a folder of a vault: (vault id, folder id). Main sends these with the grant; see `vault_record_of`.
         self.vault = None
+        self.sidecars = False
 
 
 def _operation_id(value):
@@ -222,7 +223,7 @@ class LocationRegistry:
         while len(self._cancelled) > MAX_CANCELLED_GRANTS:
             self._cancelled.popitem(last=False)
 
-    def grant(self, path, device, inode, pool='window', operation=None, vault=None):
+    def grant(self, path, device, inode, pool='window', operation=None, vault=None, *, sidecars=False):
         """Binds a folder. A vault grant carries main's one-use operation id; no other grant does.
         `vault`, for a vault grant, is {id, folder, record: {path, device, inode}}."""
         if pool not in self._limits or (operation is not None) != (pool == 'vault') or (
@@ -250,6 +251,7 @@ class LocationRegistry:
                 raise BrowseError(409, 'Choose an existing folder without links in its path.') from None
             location = _Location(self, root, pool, operation)
             location.vault = (vault['id'], vault['folder']) if vault else None
+            location.sidecars = sidecars
             with self._lock:
                 refused = refusal('cancelled') if self._binding.get(operation) else self._admission(pool, operation)
                 if refused is not None:
@@ -591,6 +593,10 @@ class LocationRegistry:
             if not stat.S_ISREG(info.st_mode):
                 location.skipped += 1
                 return True
+            if location.sidecars:
+                from .vault_record import is_sidecar
+                if is_sidecar(name):
+                    return True
             if location.batch >= self._batch_items:
                 return False
             item = _Item(child, identities, info.st_size, location.root.revision(info))

@@ -29,7 +29,7 @@ const hex = (n: number, width = 32) => n.toString(16).padStart(width, '0');
 const ago = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString();
 
 // ---- The fake store ----
-type Spec = { id: number; name: string; used: number | null; folders: { name: string; path: string; disk: string | null; away?: AwayReason; items: number; names?: string[] }[]; record: { name: string; path: string; disk: string | null; away?: AwayReason } };
+type Spec = { id: number; name: string; used: number | null; folders: { name: string; path: string; disk: string | null; away?: AwayReason; items: number; names?: string[]; keptAt?: string }[]; record: { name: string; path: string; disk: string | null; away?: AwayReason } };
 let specs: Spec[] = [];
 let nextId = 100;
 const reset = () => {
@@ -41,7 +41,7 @@ const reset = () => {
 };
 const view = (spec: Spec): VaultView => ({
   vaultId: hex(spec.id), name: spec.name, createdAt: ago(30), lastOpenedAt: spec.used === null ? null : ago(spec.used), localOnly: true,
-  folders: spec.folders.map((folder, index): VaultFolder => ({ folderId: hex(spec.id * 1000 + index), name: folder.name, displayPath: folder.path, disk: folder.disk, ...(folder.away ? { state: 'away', reason: folder.away } : { state: 'available' }) })),
+  folders: spec.folders.map((folder, index): VaultFolder => ({ folderId: hex(spec.id * 1000 + index), name: folder.name, displayPath: folder.path, disk: folder.disk, keptAt: folder.keptAt, ...(folder.away ? { state: 'away', reason: folder.away } : { state: 'available' }) })),
   record: { name: spec.record.name, displayPath: spec.record.path, disk: spec.record.disk, ...(spec.record.away ? { state: 'away' as const, reason: spec.record.away } : { state: 'available' as const }) },
 });
 const family = () => specs.find(spec => spec.id === 3)!;
@@ -68,7 +68,27 @@ let nextFolderChoice: Pick[] = [];
 let nextRecordChoice: Pick | null = null;
 const refuse = (text: string) => new Error(`Error invoking remote method 'mediawell:vault': BrowseRefused: ${text}`);
 
+let copyMode: 'fits' | 'full' = 'fits';
+let copied = 0;
+let copyPaused = false;
+let fullCheck = false;
+let copyJob = 0;
 const vaults: VaultBridge = {
+  keepCopyPlan: async () => ({ total: 4, needed: 8000, free: copyMode === 'full' ? 4000 : 16000 }),
+  keepCopyStart: async (_vault, _folder, target) => { calls.push(`keepCopy:${target ?? 'library'}`); copied = 0; copyPaused = false; return { id: `copy-job-${++copyJob}` }; },
+  keepCopyStatus: async id => id.startsWith('update-job-') && copied > 0
+    ? { state: 'complete', vaultId: hex(1), keptAside: ['Kept Photos picture 1 (edited copy).jpg'], checkMode: fullCheck ? 'every-file' : 'quick' }
+    : copyPaused ? { state: 'failed', detail: 'The copy was paused. Resume to start the copy again.' }
+    : { state: 'copying', files: Math.min(++copied, 4), total: 4, needed: 8000, bytes: Math.min(copied, 4) * 2000 },
+  keepCopyPause: async () => { calls.push('pauseCopy'); copyPaused = true; },
+  keepCopyUpdatePlan: async () => ({ total: 2, needed: 4000, free: 16000, keptBytes: 8000 }),
+  keepCopyUpdate: async (_vault, _folder, checkEveryFile) => { fullCheck = !!checkEveryFile; calls.push('updateCopy'); copied = 0; copyPaused = false; return { id: `update-job-${++copyJob}` }; },
+  keepCopyRemove: async () => {
+    calls.push('removeCopy');
+    const detached = specs[0].folders.some(folder => folder.keptAt && folder.away);
+    specs[0].folders = specs[0].folders.filter(folder => !folder.keptAt);
+    return detached ? { removed: true, detachedOnly: true } : { removed: true };
+  },
   list: async () => { calls.push('list'); if (faults.listFails) throw refuse('Your saved vaults could not be read. MultiWell has not changed them.'); return { vaults: [...specs].sort((a, b) => (a.used ?? 1e9) - (b.used ?? 1e9)).map(view) }; },
   chooseFolders: async () => { calls.push('chooseFolders'); const found = nextFolderChoice; nextFolderChoice = []; return { chosen: found.length > 0, picks: found }; },
   chooseRecordFolder: async () => { calls.push('chooseRecordFolder'); const found = nextRecordChoice; nextRecordChoice = null; return found ? { chosen: true as const, ...found } : { chosen: false as const }; },
@@ -102,7 +122,10 @@ const vaults: VaultBridge = {
   open: async id => {
     calls.push(`open:${id.slice(-3)}`);
     if (faults.openFails) throw refuse('Start MultiWell and prepare its engine before opening a vault.');
-    const spec = specs.find(s => hex(s.id) === id)!;
+    const chosen = specs.find(s => hex(s.id) === id)!;
+    const keptIndex = chosen.id === 3 && chosen.folders[0].away === 'not-connected'
+      ? specs[0].folders.findIndex(folder => folder.keptAt) : -1;
+    const spec = keptIndex >= 0 ? specs[0] : chosen;
     spec.used = 0;
     const v = view(spec);
     const folders = v.folders.map((folder, index) => {
@@ -112,14 +135,14 @@ const vaults: VaultBridge = {
       locations.set(key, { name: spec.folders[index].name, path: spec.folders[index].path, items: spec.folders[index].items, serial: spec.id * 10 + index, names: spec.folders[index].names });
       return { ...folder, location: stateOf(key) };
     });
-    return { opened: true, released: spec.id === 2 ? [hex(3)] : [], searchable: true, vault: { ...v, folders } } as VaultOpened;
+    return { opened: true, ...(keptIndex < 0 ? {} : { copyFallback: { folderId: folders[keptIndex].folderId, disk: 'Photo Disk' } }), released: spec.id === 2 ? [hex(3)] : [], searchable: true, vault: { ...v, folders } } as VaultOpened;
   },
   close: async () => ({ closed: true as const, accessReleased: true }),
 };
 
 window.archiveDesktop = {
   version: 'synthetic-renderer', shellState: async () => settings as SettingsState & { version: string },
-  onShellChanged: () => () => {}, onCommand: () => () => {}, commandContext: async () => {}, openSettings: async () => true,
+  onShellChanged: () => () => {}, onCommand: () => () => {}, commandContext: async () => {}, openSettings: async section => { calls.push(`settings:${section}`); return true; },
   rebindCommand: async () => ({ ok: true }), frameCommand: async () => {}, chooseSources: async () => [], saveExport: async () => ({ saved: true }), saveResearch: async () => ({ saved: true }),
   browse: { openFolder: async () => ({ opened: false as const }), close: async (locationId: string) => ({ locationId, revoked: true }) },
   vaults,
@@ -391,7 +414,24 @@ async function fillNewVault(kind: 'empty' | 'ready' | 'changed' | 'inside' | 'ta
   if (kind === 'inside') { nextRecordChoice = issue('record', '/Volumes/example/private-path Disk/Interviews/record', 'Archive Disk'); await click('.vs-btn', 'Change…'); await until(() => q('.nv-rec.bad'), 'the refused record folder'); }
 }
 
+const copyScene = async (space: 'fits' | 'full', working = false) => {
+  await intoVault('AI talks 2026');
+  copyMode = space;
+  await click('.vf-folderpop button', 'Talks', false);
+  await click('button[aria-label="Folder menu"]', '', false);
+  await click('[role=menuitem]', 'Keep a copy…');
+  await until(() => q('[data-part=space]'), 'the space panel');
+  if (working) {
+    await click('[data-keep-copy] button', 'Keep a copy');
+    await until(() => q('[data-keep-copy] progress'), 'copy progress');
+  }
+};
+
 const scenes: Record<string, () => Promise<void>> = {
+  'copy-fits': () => copyScene('fits'),
+  'copy-full': () => copyScene('full'),
+  'copy-working': () => copyScene('fits', true),
+  'copy-paused': async () => { await copyScene('fits', true); await click('[data-keep-copy] button', 'Pause'); await until(() => byText('[data-keep-copy] button', 'Resume'), 'Resume'); },
   first: async () => { specs = []; await home(); await until(() => q('.vs-first'), 'the first-time card'); },
   normal: async () => { await home(); await until(() => all('.vs-card').length === 3, 'three cards'); },
   missing: async () => { family().folders[0].away = 'not-connected'; await refreshHome(); await until(() => all('.vs-card').length === 3, 'three cards'); },
@@ -640,7 +680,7 @@ async function checks() {
     await intoVault('AI talks 2026');
     (q('[aria-label="Folder menu"]') as HTMLElement).click();
     await until(() => q('.fo-pop'), 'menu');
-    same(all('.fo-pop [role=menuitem]').map(e => e.textContent), ['Add a folder…', 'Rename vault…', 'Remove vault…'], 'the folder menu holds exactly the contract items');
+    same(all('.fo-pop [role=menuitem]').map(e => e.textContent), ['Add a folder…', 'Keep a copy of Talks…', 'Keep a copy of Slides…', 'Rename vault…', 'Remove vault…'], 'the folder menu holds exactly the contract items');
     nextFolderChoice = [issue('More', '~/More', null)];
     await click('.fo-pop [role=menuitem]', 'Add a folder…');
     await until(() => calls.includes('addFolders:1'), 'added');
@@ -1034,6 +1074,82 @@ async function checks() {
     await until(() => q('.do .sr-away'), 'the document notice');
     check(!q('.do-sheet') && text('.sr').includes('Field notes.'), 'a document away shows its record and no page');
   });
+
+  await section('kept copy', async () => {
+    await intoVault('AI talks 2026');
+    copyMode = 'full';
+    await click('.vf-folderpop button', 'Talks', false);
+    await click('button[aria-label="Folder menu"]', '', false);
+    await click('[role=menuitem]', 'Keep a copy…');
+    await until(() => text('[data-keep-copy]').includes('4 KB is free'), 'copy space');
+    await click('[data-keep-copy] button', 'Change in Settings');
+    check(calls.includes('settings:storage'), 'Change in Settings opens Storage');
+    check((byText('[data-keep-copy] button', 'Keep a copy') as HTMLButtonElement).disabled, 'short space prevents keeping a copy');
+    await click('[data-keep-copy] button', 'Not now');
+    copyMode = 'fits';
+    await click('button[aria-label="Folder menu"]', '', false);
+    await click('[role=menuitem]', 'Keep a copy…');
+    await click('[data-keep-copy] button', 'Keep a copy');
+    await until(() => text('[data-keep-copy]').includes('files copied and verified'), 'verified progress');
+    check(calls.includes('keepCopy:library') && q('[data-keep-copy] progress'), 'working reports the default vault and verified file progress');
+    await click('[data-keep-copy] button', 'Pause');
+    check(calls.includes('pauseCopy'), 'Pause reaches the copy');
+    await click('[data-keep-copy] button', 'Resume');
+    await until(() => q('[data-keep-copy] progress'), 'restarted progress');
+    check(calls.filter(call => call === 'keepCopy:library').length === 2, 'Resume starts a fresh copy after cleanup');
+    await click('[data-keep-copy] button', 'Back to the folder');
+    check(!q('.mw-keep-window:not([hidden])'), 'Back leaves Working while the copy runs');
+  });
+
+  await filesSection('manage a kept copy with the disk away', async () => {
+    withTasks(true);
+    specs[0].folders.push({ name: 'Kept Photos', path: '~/MultiWell/Photos', disk: null, items: 4, keptAt: ago(2) });
+    family().folders[0].away = 'not-connected';
+    specs[0].record.away = 'not-connected';
+    const copiedPicture = 'Kept Photos picture 1.jpg';
+    const copiedPath = `${hex(1003)}/${copiedPicture}`;
+    files.records[copiedPath] = described(copiedPath);
+    await intoVault('Family photos');
+    check(text('.vf-namebtn').includes('Lecture archive'), 'opens the destination vault');
+    check(all('.mw-tile').length === 4, 'focuses the kept folder');
+    check(text('.mw-banner').includes('Disk not connected: Photo Disk. Opened from the kept copy.'), 'the window names the disconnected disk and the copy');
+    check(text('.vf-note.banner').includes('Records beside the kept copies can still be read.'), 'the record banner recognises the sidecars');
+    await until(() => tile(copiedPicture)?.textContent?.includes('description and tags accepted'), 'a kept sidecar caption with the record folder away');
+    await click('button[aria-label="Folder menu"]', '', false);
+    await click('[role=menuitem]', 'Kept copy of Kept Photos…');
+    await until(() => text('[data-keep-copy]').includes('2 new or changed files'), 'the change count');
+    check(text('[data-keep-copy]').includes('A copy was kept on'), 'the stored date is shown');
+    q('[data-keep-copy] input[type=checkbox]')!.click();
+    await click('[data-keep-copy] button', 'Update the copy');
+    await until(() => text('[data-keep-copy]').includes('files copied and verified'), 'update progress');
+    check(calls.includes('updateCopy'), 'Update uses the kept copy verb');
+    await until(() => byText('[data-keep-copy] li', 'Kept Photos picture 1 (edited copy).jpg'), 'the preserved edit in the result');
+    check(text('[data-keep-copy]').includes('kept earlier versions'), 'the result tells the person where their edit went');
+    check(text('[data-keep-copy]').includes('Checked every file.'), 'the result states which check ran');
+    await click('[data-keep-copy] button', 'Open the vault');
+  });
+
+  await section('remove a kept copy', async () => {
+    specs[0].folders.push({ name: 'Kept Photos', path: '~/MultiWell/Photos', disk: null, items: 4, keptAt: ago(2) });
+    await intoVault('Lecture archive');
+    await click('button[aria-label="Folder menu"]', '', false);
+    await click('[role=menuitem]', 'Kept copy of Kept Photos…');
+    await click('[data-keep-copy] button', 'Remove the copy');
+    await until(() => !q('[data-keep-copy]') && q('.vf-namebtn'), 'the vault without the copy');
+    check(calls.includes('removeCopy') && !text().includes('Kept Photos'), 'Remove returns to the vault without the copy');
+  });
+
+
+  await section('detach an unavailable kept copy', async () => {
+    specs[0].folders.push({ name: 'Away copy', path: '~/MultiWell/Away', disk: null, items: 4, keptAt: ago(2), away: 'replaced' });
+    await intoVault('Lecture archive');
+    await click('button[aria-label="Folder menu"]', '', false);
+    await click('[role=menuitem]', 'Kept copy of Away copy…');
+    await click('[data-keep-copy] button', 'Remove the copy');
+    await until(() => text('.mw-banner').includes('No files were deleted.'), 'the detachment notice');
+    check(calls.includes('removeCopy'), 'an unavailable copy can be detached from the vault');
+  });
+
 }
 
 const route = location.hash.slice(1);

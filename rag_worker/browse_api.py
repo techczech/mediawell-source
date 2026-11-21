@@ -10,6 +10,7 @@ Without a well-formed capability every grant is refused; all other routes keep w
 as long as this engine and both folders' grants; they are not remembered.
 Previews are cached in this engine's memory only; engine start touches no cache files.
 """
+import asyncio
 import base64
 from contextlib import nullcontext
 import hmac
@@ -22,7 +23,7 @@ from fastapi.responses import Response
 from starlette.concurrency import run_in_threadpool
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, ValidationError, model_validator
 
 from .browse_workspaces import WorkspaceOperations, RememberRequest, ViewRequest
 from .storage import DATA
@@ -106,6 +107,7 @@ class GrantRequest(BaseModel):
     operationId: StrictStr | None = Field(default=None, pattern=ID)
     # Vault pool only: which vault's folder this is, so what is made of its files goes under its record.
     vault: VaultPlace | None = None
+    sidecars: bool = False
 
 
 class RevokeRequest(BaseModel):
@@ -171,6 +173,88 @@ class TaskFolder(BaseModel):
     path: StrictStr = Field(min_length=2, max_length=1023)
     device: StrictStr = Field(pattern=r'^[0-9]{1,20}$')
     inode: StrictStr = Field(pattern=r'^[0-9]{1,20}$')
+    placement: Literal['beside'] | None = None
+
+
+class KeptCopyIdentity(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    id: StrictStr = Field(pattern=ID)
+    device: StrictStr = Field(pattern=r'^[0-9]{1,20}$')
+    inode: StrictStr = Field(pattern=r'^[0-9]{1,20}$')
+
+
+class KeptCopyRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    operation: Literal['plan', 'start', 'status', 'pause', 'library-records',
+                       'update-plan', 'update', 'remove-check', 'remove', 'storage', 'sweep']
+    source: RecordPlace | None = None
+    support: RecordPlace | None = None
+    id: StrictStr | None = Field(default=None, pattern=ID)
+    kept: KeptCopyIdentity | None = None
+    checkEveryFile: StrictBool = False
+    registered: list[Annotated[StrictStr, Field(pattern=ID)]] | None = Field(default=None, max_length=256 * 64)
+
+
+@control.post('/kept-copy')
+async def kept_copy(request: Request):
+    _authorised(request)
+    body = await _body(request, KeptCopyRequest, 600_000)  # up to 256 vaults with 64 kept folders each
+    from . import kept_copy as copies
+    cancelled = threading.Event()
+
+    def watch():
+        if cancelled.is_set():
+            raise copies.CopyError('Update planning was cancelled.')
+
+    def dispatch():
+        if body.operation == 'status' and body.id:
+            return copies.jobs.status(body.id)
+        if body.operation == 'pause' and body.id:
+            copies.jobs.pause(body.id)
+            return {'paused': True}
+        if body.operation == 'library-records' and body.support:
+            return copies.library_records(body.support.model_dump())
+        if body.source and body.support:
+            if body.operation == 'plan':
+                return copies.plan(body.source.model_dump(), body.support.model_dump())
+            if body.operation == 'start' and body.id:
+                copies.jobs.start(body.source.model_dump(), body.support.model_dump(), body.id)
+                return {'started': True}
+        if body.support:
+            support = body.support.model_dump()
+            if body.operation == 'sweep' and body.registered is not None:
+                return copies.sweep_unregistered(support, set(body.registered))
+            if body.operation == 'storage':
+                return {'folders': copies.storage_folders(support)}
+            if body.kept:
+                identity = body.kept.model_dump()
+                if body.operation in ('remove-check', 'remove'):
+                    copies.remove_copy(support, body.kept.id, identity, check_only=body.operation == 'remove-check')
+                    return {'ok': True}
+                if body.source:
+                    source = body.source.model_dump()
+                    if body.operation == 'update-plan':
+                        return copies.update_plan(source, support, body.kept.id, identity, watch)
+                    if body.operation == 'update' and body.id:
+                        copies.jobs.start(source, support, body.id, kept=(body.kept.id, identity),
+                                          check_every_file=body.checkEveryFile)
+                        return {'started': True}
+        raise HTTPException(422, 'Invalid request. Check the selected values and retry.')
+
+    if body.operation != 'update-plan':
+        return await run_in_threadpool(_unlocked, dispatch)
+
+    async def disconnected():
+        while (await request.receive())['type'] != 'http.disconnect':
+            pass
+        cancelled.set()
+
+    monitor = asyncio.create_task(disconnected())
+    try:
+        return await run_in_threadpool(_unlocked, dispatch)
+    finally:
+        cancelled.set()
+        monitor.cancel()
 
 
 class TaskRequest(BaseModel):
@@ -179,7 +263,7 @@ class TaskRequest(BaseModel):
     epoch: int = Field(ge=0)
     verb: StrictStr = Field(max_length=32)
     args: dict
-    record: TaskFolder
+    record: TaskFolder | None
     folders: list[TaskFolder] = Field(max_length=64)    # at least one, except for a record read
     members: list[Annotated[StrictStr, Field(pattern=ID)]] | None = Field(default=None, min_length=1, max_length=64)  # record reads only
 
@@ -190,13 +274,17 @@ class TaskRequest(BaseModel):
 async def task(request: Request):
     _authorised(request)
     body = await _body(request, TaskRequest, MAX_TASK_BYTES)
-    from .task_runner import READ_ONLY_VERBS, RECORD_VERBS, Place, handle
+    from .task_runner import ITEM_RECORD_VERBS, READ_ONLY_VERBS, RECORD_VERBS, Place, handle
     # A record read carries the vault's stored folder ids, and may have no folder here; every other verb needs one.
     record_read = body.verb in RECORD_VERBS
     if any(folder.id is None for folder in body.folders) or (body.members is not None) != record_read or not (record_read or body.folders):
         raise HTTPException(422, 'Invalid request. Check the selected values and retry.')
     from .desktop_api import manager, safe_control
-    place = Place(body.vaultId, body.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in body.folders), body.epoch, tuple(body.members or ()))
+    if body.record is None and (body.verb not in ITEM_RECORD_VERBS or not body.folders or
+                                any(folder.placement != 'beside' for folder in body.folders)):
+        raise HTTPException(422, 'Invalid request. Check the selected values and retry.')
+    record = body.record.model_dump(exclude={'id'}) if body.record is not None else None
+    place = Place(body.vaultId, record, tuple(folder.model_dump() for folder in body.folders), body.epoch, tuple(body.members or ()))
     if body.verb in READ_ONLY_VERBS:
         return await run_in_threadpool(_unlocked, lambda: handle(manager, place, body.verb, body.args))
     return await run_in_threadpool(safe_control, lambda: handle(manager, place, body.verb, body.args))
@@ -217,14 +305,14 @@ class FindRequest(BaseModel):
     vaults: list[FindVault] = Field(min_length=1, max_length=256)
     kinds: list[Literal['text', 'pdf', 'document', 'image', 'audio', 'video']] | None = Field(default=None, min_length=1, max_length=6)
     limit: int = Field(default=8, ge=1, le=50)
-    method: Literal['meaning', 'words'] = 'meaning'     # words: exact words in records and transcripts; no model
+    method: Literal['meaning', 'words', 'names'] = 'meaning'
 
     @model_validator(mode='after')
     def one_query(self):
         if bool((self.query or '').strip()) == bool(self.picture):
             raise ValueError('one query')
-        if self.method == 'words' and self.picture:
-            raise ValueError('words are found by words')
+        if self.method != 'meaning' and self.picture:
+            raise ValueError('This method needs a text query')
         return self
 
 
@@ -244,11 +332,14 @@ async def find(request: Request):
             prepared_inputs([{'image': picture}])
         except Exception:
             raise HTTPException(422, 'This picture could not be read.') from None
+    from .task_runner import Place, find_places, find_words
+    places = [Place(vault.vaultId, vault.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in vault.folders), vault.epoch) for vault in body.vaults]
+    if body.method == 'names':
+        return await run_in_threadpool(_unlocked, lambda: indexes.find_names(places, body.query.strip(), kinds=body.kinds, limit=body.limit))
+
     from .api import _inference_slots
     from .desktop_config import inference_activity
     from .storage import DESKTOP
-    from .task_runner import Place, find_places, find_words
-    places = [Place(vault.vaultId, vault.record.model_dump(exclude={'id'}), tuple(folder.model_dump() for folder in vault.folders), vault.epoch) for vault in body.vaults]
 
     def words():
         try:
@@ -337,7 +428,7 @@ async def grant(request: Request):
         # A vault grant binds off the event loop: a disk that stops answering must not hold up the
         # cancel main sends when it gives up on this grant.
         if body.pool == 'vault':
-            return await run_in_threadpool(registry.grant, *arguments)
+            return await run_in_threadpool(registry.grant, *arguments, sidecars=True) if body.sidecars else await run_in_threadpool(registry.grant, *arguments)
         return registry.grant(*arguments)
     except BrowseError as error:
         _refuse(error)

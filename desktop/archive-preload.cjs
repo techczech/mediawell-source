@@ -73,6 +73,14 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
     setLocalOnly: (vault, value) => ipcRenderer.invoke('mediawell:vault-setLocalOnly', vault, value),
     open: vault => ipcRenderer.invoke('mediawell:vault-open', vault),
     close: vault => ipcRenderer.invoke('mediawell:vault-close', vault),
+    keepCopyPlan: (vault, folder) => ipcRenderer.invoke('mediawell:vault-keepCopyPlan', vault, folder),
+    keepCopyStart: (vault, folder, target) => ipcRenderer.invoke('mediawell:vault-keepCopyStart', vault, folder, target),
+    keepCopyStatus: id => ipcRenderer.invoke('mediawell:vault-keepCopyStatus', id),
+    keepCopyPause: id => ipcRenderer.invoke('mediawell:vault-keepCopyPause', id),
+    keepCopyUpdatePlan: (vault, folder) => ipcRenderer.invoke('mediawell:vault-keepCopyUpdatePlan', vault, folder),
+    keepCopyCancelPlan: (vault, folder) => ipcRenderer.invoke('mediawell:vault-keepCopyCancelPlan', vault, folder),
+    keepCopyUpdate: (vault, folder, checkEveryFile = false) => ipcRenderer.invoke('mediawell:vault-keepCopyUpdate', vault, folder, checkEveryFile),
+    keepCopyRemove: (vault, folder) => ipcRenderer.invoke('mediawell:vault-keepCopyRemove', vault, folder),
   }),
   // Get started lifecycle. Requests carry only an action and chapter; results are the
   // committed state. No paths, URLs or media cross this bridge.

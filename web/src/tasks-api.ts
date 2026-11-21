@@ -86,7 +86,7 @@ export type TaskBridge = {
   runSummary?(vault: string, run: string): Promise<RunSummary>;
   /** What a task's latest work left, for returning later (ticket 17). Read only. */
   receipt?(vault: string, task: string): Promise<Receipt>;
-  receipts?(vault: string): Promise<{ receipts: Record<string, Receipt> }>;
+  receipts?(vault: string): Promise<{ receipts: Record<string, Receipt | { error: string }> }>;
   pause(vault: string, run: string): Promise<RunView>;
   stop(vault: string, run: string): Promise<RunView>;
   coverage(vault: string): Promise<Coverage>;
@@ -127,7 +127,7 @@ export type ShelfBridge = {
   removeKey(service: string): Promise<{ ok: boolean; error?: string }>;
 };
 /** meaning: by meaning, with the search model. words: exact words in records and transcripts, with no model. */
-export type FindMethod = 'meaning' | 'words';
+export type FindMethod = 'meaning' | 'words' | 'names';
 export type FindRequest = { query?: string; picture?: string; kinds?: Kind[]; limit?: number; method?: FindMethod };
 export type FindHit = {
   id: string; vault_id: string; path: string | null; name: string; kind: Kind; text: string | null;
@@ -140,7 +140,8 @@ export type WordCover = { records: number; fields: Record<string, number>; place
 export type FindVault = {
   vault_id: string; searched: boolean; rebuild?: boolean; message?: string; dropped?: number;
   kinds?: Partial<Record<Kind, { items: number; places: number }>>;
-  words?: WordCover; unavailable?: boolean; stale?: boolean;
+  words?: WordCover; names?: { checked: number; matched: number; incomplete: boolean; unlistedFolders?: number };
+  unavailable?: boolean; stale?: boolean;
 };
 export type FindAnswer = { hits: FindHit[]; vaults: FindVault[]; method?: FindMethod; terms?: string[] };
 

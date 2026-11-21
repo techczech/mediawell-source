@@ -99,6 +99,10 @@ async function journeys({ window, runtime, sharedShell, support, root }) {
   // One Settings window, opened twice; rebinding changes the native menu accelerator.
   sharedShell.host.openSettingsWindow();
   const settings = await waitFor(() => sharedShell.host.settingsWindow(), 30_000, 'Settings window');
+  sharedShell.host.openSettingsWindow('storage');
+  await waitFor(() => settings.webContents.executeJavaScript(
+    "document.querySelector('[data-part=kept-storage] [role=status]')?.textContent === '0 folders, 0 bytes, in MultiWell storage on this Mac.'"
+  ), 30_000, 'Storage in Settings');
   sharedShell.host.openSettingsWindow('shortcuts');
   await delay(1000);
   assert.equal(sharedShell.host.settingsWindow(), settings, 'Opening Settings again reuses its window.');
