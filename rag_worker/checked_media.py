@@ -38,7 +38,7 @@ def bundled_ffmpeg():
     return str(candidate)
 
 
-def _decode(handle, args, limit, *, cancelled=None, timeout=40, ffmpeg=None, seek=None):
+def _decode(handle, args, limit, *, cancelled=None, timeout=40, ffmpeg=None, seek=None, allow_empty=False):
     """Drain at most limit bytes; every exit kills/reaps the entire owned group. `seek` jumps there
     before reading, so that a frame late in a long file does not decode everything before it."""
     if cancelled and cancelled():
@@ -81,7 +81,7 @@ def _decode(handle, args, limit, *, cancelled=None, timeout=40, ffmpeg=None, see
                 process.wait(timeout=.05)
             except subprocess.TimeoutExpired:
                 pass
-        if process.returncode or not output:
+        if process.returncode or (not output and not allow_empty):
             raise SourceRefused('unsupported')
         if cancelled and cancelled():
             raise SourceRefused('cancelled')
@@ -101,23 +101,25 @@ def _interval(start, duration):
         raise SourceRefused('unsupported')
 
 
-def waveform(recording_id, *, start=0, duration=120, rate=16000, cancelled=None, database=None, ffmpeg=None):
+def waveform(recording_id, *, start=0, duration=120, rate=16000, cancelled=None, database=None,
+             ffmpeg=None, allow_empty=False):
     """Return mono little-endian float32 PCM bytes at rate (8–48 kHz), <=120 s.
 
     Provider integration may convert these bytes to an array; no filename API.
     """
     with open_canonical(recording_id, database=database) as handle:
-        return waveform_at(handle, start=start, duration=duration, rate=rate, cancelled=cancelled, ffmpeg=ffmpeg)
+        return waveform_at(handle, start=start, duration=duration, rate=rate, cancelled=cancelled,
+                           ffmpeg=ffmpeg, allow_empty=allow_empty)
 
 
-def waveform_at(handle, *, start, duration, rate=16000, cancelled=None, ffmpeg=None):
-    """Decode a bounded PCM window from a source descriptor the caller holds."""
+def waveform_at(handle, *, start, duration, rate=16000, cancelled=None, ffmpeg=None, allow_empty=False):
+    """Decode a bounded PCM window from a checked descriptor. With allow_empty, audio EOF can return empty PCM."""
     _interval(start, duration)
     if not isinstance(rate, int) or not 8000 <= rate <= MAX_RATE:
         raise SourceRefused('unsupported')
     return _decode(handle, ['-ss', str(start), '-t', str(duration), '-map', '0:a:0',
         '-vn', '-ac', '1', '-ar', str(rate), '-f', 'f32le', '-c:a', 'pcm_f32le', 'pipe:1'],
-        math.ceil(duration * rate) * 4, cancelled=cancelled, ffmpeg=ffmpeg)
+        math.ceil(duration * rate) * 4, cancelled=cancelled, ffmpeg=ffmpeg, allow_empty=allow_empty)
 
 
 def frame_jpeg(recording_id, sample_time, *, cancelled=None, database=None, ffmpeg=None):

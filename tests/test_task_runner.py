@@ -22,7 +22,9 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from rag_worker import task_ledger as ledger, task_models, task_runner as runner, task_scope, vault_record  # noqa: E402
+from rag_worker.checked_media import bundled_ffmpeg  # noqa: E402
 from rag_worker.desktop_config import DesktopError  # noqa: E402
+from rag_worker.source_handles import SourceRefused  # noqa: E402
 from rag_worker.storage import database  # noqa: E402
 from rag_worker.task_models import THIS_MAC, ItemFailed, ModelInfo, ModelRef, ModelResult, ModelUnavailable  # noqa: E402
 from rag_worker.task_runner import Place, TaskRuns, handle, run_items, vault_store  # noqa: E402
@@ -666,8 +668,17 @@ class RunnerTests(Base):
             handle(self.manager, place, 'list', {})
 
 
-@unittest.skipUnless(HAS_SIPS, 'needs macOS sips')
 class VaultSpeechTests(Base):
+    def setUp(self):
+        try:
+            self.ffmpeg = bundled_ffmpeg()
+        except SourceRefused:
+            self.skipTest('needs bundled ffmpeg')
+        ffprobe = Path(os.environ.get('SESSION_SEARCH_FFPROBE') or Path(self.ffmpeg).with_name('ffprobe'))
+        if not ffprobe.is_file() or not os.access(ffprobe, os.X_OK):
+            self.skipTest('needs bundled ffprobe')
+        super().setUp()
+
     def test_speech_writes_a_timed_record_and_exact_words_find_its_moment(self):
         fixture = ROOT / 'desktop/teaching-example/synthetic-harbour-briefing.m4a'
         source = write(self.one, 'briefing.m4a', fixture.read_bytes())
@@ -704,12 +715,10 @@ class VaultSpeechTests(Base):
         self.assertEqual(runner.find_words([self.place()], 'green lighthouse')['hits'], [])
         self.assertIsNone(read()['transcript'])
 
-
     def test_long_original_keeps_late_word_times_across_pcm_windows(self):
-        from rag_worker.checked_media import bundled_ffmpeg
         fixture = ROOT / 'desktop/teaching-example/synthetic-harbour-briefing.m4a'
         recording = self.one / 'interview.m4a'
-        subprocess.run([bundled_ffmpeg(), '-v', 'error', '-stream_loop', '-1', '-i', str(fixture),
+        subprocess.run([self.ffmpeg, '-v', 'error', '-stream_loop', '-1', '-i', str(fixture),
                         '-t', '612', '-c', 'copy', str(recording)], check=True, capture_output=True)
         path = f'{ONE}/interview.m4a'
         task = self.verb('create', spec=spec(name='Transcribe speech', model={'source': 'multiwell', 'id': 'transcription'},
@@ -731,7 +740,50 @@ class VaultSpeechTests(Base):
         hit, = runner.find_words([self.place()], 'silver lantern')['hits']
         self.assertEqual((hit['path'], hit['place']), (path, {'start': 605.0, 'end': 607.0}))
 
+    def _video_with_audio(self, *, offset):
+        name = 'short-audio.mkv'
+        speech = ROOT / 'desktop/teaching-example/synthetic-harbour-briefing.m4a'
+        subprocess.run([self.ffmpeg, '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', '32x32', '-r', '1', '-i', 'pipe:0',
+                        '-itsoffset', str(offset), '-t', '3', '-i', str(speech), '-t', '130',
+                        '-c:v', 'mpeg4', '-c:a', 'aac', str(self.one / name)],
+                       input=bytes(32 * 32 * 3 * 130), check=True, capture_output=True, timeout=20)
+        return f'{ONE}/{name}'
 
+    def _transcribe_video(self, path, decoder):
+        task = self.verb('create', spec=spec(name='Transcribe speech', model={'source': 'multiwell', 'id': 'transcription'},
+                                              output={'kind': 'transcript'}, scope={'type': 'item', 'path': path}, review=False))
+        with mock.patch('rag_worker.desktop_models.model_state', return_value={'status': 'ready', 'packages_ready': True}), \
+             mock.patch('rag_worker.desktop_inference.local_pcm_cues', side_effect=decoder) as infer:
+            self.verb('run', taskId=task['id'])
+            run = self.work()
+        return run, infer.call_count
+
+    def test_video_keeps_speech_when_its_audio_track_ends_before_the_picture(self):
+        path = self._video_with_audio(offset=0)
+
+        def infer(pcm):
+            self.assertGreater(len(pcm), 64000)
+            return [{'start': .5, 'end': 1.5, 'text': ' Short briefing.'}]
+
+        run, calls = self._transcribe_video(path, infer)
+        failures = self.verb('failures', runId=run['runId'])['failures']
+        self.assertEqual((run['done'], run['failed'], calls), (1, 0, 1), failures)
+        transcript = self.store().load(path).machine_entry('transcript')['active']['text']
+        self.assertIn('Short briefing.', transcript)
+        hit, = runner.find_words([self.place()], 'short briefing')['hits']
+        self.assertEqual((hit['path'], hit['place']), (path, {'start': .5, 'end': 1.5}))
+
+    def test_video_with_an_audio_track_but_no_pcm_keeps_the_existing_failure(self):
+        # Matroska retains the audio track in its header even when every packet is past -t.
+        path = self._video_with_audio(offset=135)
+        run, calls = self._transcribe_video(path, lambda _: self.fail('model received empty PCM'))
+        self.assertEqual((run['done'], run['failed'], calls), (0, 1, 0))
+        failure, = self.verb('failures', runId=run['runId'])['failures']
+        self.assertEqual((failure['path'], failure['reason']), (path, 'This recording could not be read.'))
+        self.assertIsNone(self.store().load(path))
+
+
+@unittest.skipUnless(HAS_SIPS, 'needs macOS sips')
 class ConversionBoundsTests(unittest.TestCase):
     """What sips is asked to decode, and what its JPEG must be before anything uses it. A stand-in
     `sips` answers the size question as told and converts with the real one, or hands back a given file."""

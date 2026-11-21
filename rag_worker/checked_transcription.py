@@ -87,7 +87,12 @@ def windowed(duration, read, decode, *, overlap=15, cancelled=None):
     while start < duration:
         poll(cancelled)
         length = min(120, duration - start)
-        pcm = read(start=start, duration=length, cancelled=cancelled)
+        pcm = read(start=start, duration=length, cancelled=cancelled, allow_empty=True)
+        if not pcm:
+            if start == 0:
+                raise SourceRefused('unsupported')
+            # A container can outlast its audio track. Prior PCM has already been processed.
+            break
         actual = len(pcm) / (16000 * 4)
         rows = decode(pcm)
         poll(cancelled)
