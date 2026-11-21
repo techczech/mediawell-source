@@ -13,6 +13,7 @@ from contextlib import contextmanager
 import json
 import secrets
 import sqlite3
+import stat
 
 from .storage import CATALOGUE, database, index_root
 from .vault_record import _now
@@ -273,24 +274,57 @@ _LATEST = """WITH attempts AS (
   SELECT path, kind, reason FROM attempts WHERE n=1 AND state='failed'"""
 
 
-def receipt_reads(tasks):
-    """What the receipts for {task id: instruction label} need from one read-only ledger snapshot: the
-    index is opened read only, and an index with no ledger yet (no file, or no task tables) reads as empty, so a
-    vault where nothing ran keeps no trace of being asked. A ledger from before attempts were numbered has no
-    outstanding failures to read until a run opens it the usual way. Each task gets {latest: its latest run with its
-    `counts` and `sent`, or None; sampled: whether a sample ran; outstanding: paths whose latest attempt at this
-    instruction version failed}."""
-    receipts = {task_id: {'latest': None, 'sampled': False, 'outstanding': set()} for task_id in tasks}
+class ReceiptLedgerChanged(Exception):
+    """The ledger was replaced while a receipt was trying to open it."""
+
+
+@contextmanager
+def receipt_snapshot():
+    """One read-only connection to compare SQLite's change marker around the receipt walks."""
     path = index_root() / CATALOGUE
-    if not path.is_file():
-        return receipts
-    con = sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=30)
+
+    def identity():
+        try:
+            found = path.stat()
+            return (found.st_dev, found.st_ino) if stat.S_ISREG(found.st_mode) else None
+        except FileNotFoundError:
+            return None
+
+    before_file = identity()
+    if before_file is None:
+        yield None, lambda: identity() is None
+        return
+
+    try:
+        con = sqlite3.connect(f'{path.as_uri()}?mode=ro', uri=True, timeout=30)
+    except sqlite3.OperationalError:
+        if identity() == before_file:
+            raise
+        raise ReceiptLedgerChanged from None
+
     con.row_factory = sqlite3.Row
+    try:
+        def data_version():
+            return con.execute('PRAGMA data_version').fetchone()[0]
+
+        before_version = data_version()
+        yield con, lambda: data_version() == before_version and identity() == before_file
+    finally:
+        con.close()
+
+
+def receipt_reads(tasks, con):
+    """Latest run, sample existence and outstanding failures per task, in one read transaction.
+    Missing task tables read as empty. A ledger from before attempts were numbered has no outstanding failures
+    to read until a run opens it the usual way. Also report whether this vault has an active run."""
+    receipts = {task_id: {'latest': None, 'sampled': False, 'outstanding': set()} for task_id in tasks}
+    if con is None:
+        return receipts, False
     try:
         con.execute('BEGIN')
         tables = {row['name'] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {'task_runs', 'task_run_items', 'task_send_items'} <= tables:
-            return receipts
+            return receipts, False
         numbered = any(column['name'] == 'attempt' for column in con.execute('PRAGMA table_info(task_run_items)'))
         for task_id, label in tasks.items():
             receipt = receipts[task_id]
@@ -302,9 +336,10 @@ def receipt_reads(tasks):
                 if numbered:
                     receipt['outstanding'] = {item['path'] for item in con.execute(_LATEST, (task_id, label))}
             receipt['sampled'] = con.execute("SELECT 1 FROM task_runs WHERE task_id=? AND mode='sample' LIMIT 1", (task_id,)).fetchone() is not None
-        return receipts
+        running = con.execute('SELECT 1 FROM task_runs WHERE state IN (?,?,?) LIMIT 1', ACTIVE).fetchone() is not None
+        return receipts, running
     finally:
-        con.close()
+        con.rollback()
 
 
 def outstanding_failures(task_id, label, limit, offset, reasons=None):

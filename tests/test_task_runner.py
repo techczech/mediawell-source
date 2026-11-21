@@ -2033,6 +2033,144 @@ class ReceiptReviewFixTests(Base):
         self.assertEqual(answers[0], answers[1])
 
 
+class ReceiptMomentTests(Base):
+    decide = ReceiptTests.decide
+
+    def test_receipts_retry_after_an_accept_and_an_original_arriving_between_walks(self):
+        for verb in ('receipt', 'receipts'):
+            with self.subTest(verb=verb):
+                original = f'{verb}/pending.txt'
+                write(self.one, original)
+                task = self.verb('create', spec=spec(name=verb, scope={'type': 'folder', 'path': f'{ONE}/{verb}'}))
+                self.verb('run', taskId=task['id'])
+                self.work()
+                rebuild = RecordStore.rebuild
+                changed = False
+
+                def accept_and_add(store):
+                    nonlocal changed
+                    if not changed:
+                        changed = True
+                        self.decide(task, f'{ONE}/{original}', 'accept')
+                        write(self.one, f'{verb}/new.txt')
+                    return rebuild(store)
+
+                args = {'taskId': task['id']} if verb == 'receipt' else {}
+                with mock.patch.object(RecordStore, 'rebuild', accept_and_add):
+                    answer = self.verb(verb, **args)
+                fresh = self.verb(verb, **args)
+                self.assertEqual(answer, fresh)
+                card = answer if verb == 'receipt' else answer['receipts'][task['id']]
+                self.assertEqual((card['scope'], card['accepted'], card['remaining']), (2, 1, 1))
+
+    def test_receipts_report_originals_still_changing_after_one_retry(self):
+        write(self.one, 'folder/first.txt')
+        task = self.verb('create', spec=spec())
+        rebuild = RecordStore.rebuild
+        changes = []
+
+        def add_original(store):
+            changes.append(len(changes))
+            write(self.one, f'folder/late-{changes[-1]}.txt')
+            return rebuild(store)
+
+        with mock.patch.object(RecordStore, 'rebuild', add_original):
+            answer = self.verb('receipts')
+        self.assertIs(answer.get('changing'), True)
+        self.assertEqual(len(changes), 2)
+        self.assertEqual(answer['receipts'][task['id']]['remaining'], 2)
+
+    def test_running_vault_lists_originals_once_with_no_change_notice(self):
+        write(self.one, 'first.txt')
+        task = self.verb('create', spec=spec())
+        run_id = self.verb('run', taskId=task['id'])['runId']
+        self.work()
+        with indexes.using(VAULT):
+            ledger.set_state(run_id, 'running')
+        rebuild = RecordStore.rebuild
+        walks = []
+
+        def add_original(store):
+            walks.append(1)
+            write(self.one, f'new-{len(list(self.one.iterdir()))}.txt')
+            return rebuild(store)
+
+        with mock.patch.object(RecordStore, 'rebuild', add_original):
+            for verb, args in [('receipt', {'taskId': task['id']}), ('receipts', {})]:
+                with self.subTest(verb=verb):
+                    walks.clear()
+                    result = self.verb(verb, **args)
+                    card = result if verb == 'receipt' else result['receipts'][task['id']]
+                    self.assertEqual(card['latestRun']['state'], 'running')
+                    self.assertNotIn('changing', result)
+                    self.assertEqual(len(walks), 1)
+
+    def test_ledger_replacement_on_both_opens_leaves_cards_unreadable(self):
+        write(self.one, 'first.txt')
+        task = self.verb('create', spec=spec())
+        self.verb('run', taskId=task['id'])
+        self.work()
+        path = next(indexes._base.rglob('session-search.sqlite3'))
+        for verb, args in [('receipt', {'taskId': task['id']}), ('receipts', {})]:
+            with self.subTest(verb=verb):
+                # Keep the displaced inodes for both attempts so neither identity can be reused.
+                opens = []
+                def replace_on_open(*_args, **_kwargs):
+                    moved = self.base_path / f'{verb}-{len(opens)}.sqlite3'
+                    path.rename(moved)
+                    opens.append(moved)
+                    path.touch()
+                    raise sqlite3.OperationalError('unable to open database file')
+
+                with mock.patch.object(sqlite3, 'connect', replace_on_open):
+                    if verb == 'receipt':
+                        with self.assertRaisesRegex(TaskError, 'could not read what this task left'):
+                            self.verb(verb, **args)
+                    else:
+                        result = self.verb(verb, **args)
+                        self.assertEqual(result, {'receipts': {
+                            task['id']: {'error': 'MultiWell could not read what this task left.'},
+                        }})
+                self.assertEqual(len(opens), 2)
+
+    def test_receipt_rechecks_a_record_changed_after_it_was_parsed(self):
+        write(self.one, 'a.txt')
+        task = self.verb('create', spec=spec())
+        self.verb('run', taskId=task['id'])
+        self.work()
+        rebuild = RecordStore.rebuild
+        walks = []
+
+        def accept_after_read(store):
+            walks.append(1)
+            yield from rebuild(store)
+            if len(walks) == 1:
+                self.decide(task, f'{ONE}/a.txt', 'accept')
+
+        with mock.patch.object(RecordStore, 'rebuild', accept_after_read):
+            answer = self.verb('receipt', taskId=task['id'])
+        self.assertEqual((answer['accepted'], answer['awaiting'], len(walks)), (1, 0, 2))
+
+    def test_single_receipt_rechecks_a_ledger_change_without_a_file_change(self):
+        write(self.one, 'a.txt')
+        task = self.verb('create', spec=spec())
+        run_id = self.verb('run', taskId=task['id'])['runId']
+        self.work()
+        rebuild = RecordStore.rebuild
+        walks = []
+
+        def pause_during_walk(store):
+            walks.append(1)
+            if len(walks) == 1:
+                ledger.set_state(run_id, 'paused')
+            return rebuild(store)
+
+        with mock.patch.object(RecordStore, 'rebuild', pause_during_walk):
+            answer = self.verb('receipt', taskId=task['id'])
+        self.assertEqual(answer['latestRun']['state'], 'paused')
+        self.assertEqual(len(walks), 2)
+
+
 class FilesRecordTests(Base):
     """What Files reads of a record: itemRecord and recordStates, read only, bounded and fenced to the folders."""
 

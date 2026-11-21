@@ -968,6 +968,7 @@ class RecordStore:
         self.beside = beside
         self._folders = tuple(folders or ())   # a vault's folder ids; each is an item path's first segment
         self._fds: dict[str, int] = {}
+        self._receipt_stamps = None
         self._fds['root'] = _open_root(root)
         try:
             for key, folder in (folders or {}).items():
@@ -1076,6 +1077,46 @@ class RecordStore:
             raise ContainmentError('reserved folder name')
         return parts[:-1] + (parts[-1] + '.md',)
 
+    @contextmanager
+    def watch_receipt_files(self):
+        """Check the directories and records seen by the upcoming walks against their later metadata."""
+        stamps = {}
+        self._receipt_stamps = stamps
+
+        def unchanged(watch):
+            for (root, parts), (directory, records) in stamps.items():
+                watch()
+                try:
+                    fd = _walk(self._fds[root], parts)
+                    try:
+                        if self._stamp(os.fstat(fd)) != directory:
+                            return False
+                        for name, before in records.items():
+                            watch()
+                            if self._stamp(os.stat(name, dir_fd=fd, follow_symlinks=False)) != before:
+                                return False
+                    finally:
+                        os.close(fd)
+                except (OSError, ContainmentError):
+                    return False
+            return True
+
+        try:
+            yield unchanged
+        finally:
+            self._receipt_stamps = None
+
+    @staticmethod
+    def _stamp(st):
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    def _note_receipt_directory(self, root, parts, fd):
+        if self._receipt_stamps is None:
+            return None
+        records = {}
+        self._receipt_stamps[(root, parts)] = (self._stamp(os.fstat(fd)), records)
+        return records
+
     # -- originals (read-only)
     @contextmanager
     def _original(self, parts: tuple[str, ...]):
@@ -1130,6 +1171,9 @@ class RecordStore:
                 os.close(fd)
 
     def _list(self, fd: int, prefix: tuple[str, ...]) -> Iterator[Original | RebuildProblem]:
+        if self._receipt_stamps is not None:
+            root, parts = ('folder:' + prefix[0], prefix[1:]) if self._folders else ('source', prefix)
+            self._note_receipt_directory(root, parts, fd)
         try:
             with os.scandir(fd) as it:
                 children = sorted(it, key=lambda e: e.name)
@@ -1414,6 +1458,7 @@ class RecordStore:
         return (st.st_size, st.st_mtime_ns, st.st_ino) if stat.S_ISREG(st.st_mode) else None
 
     def _scan(self, fd: int, prefix: tuple[str, ...], stats: bool = False) -> Iterator[IndexRow | RebuildProblem]:
+        receipt_files = self._note_receipt_directory('root', prefix, fd)
         try:
             with os.scandir(fd) as it:
                 children = sorted(it, key=lambda e: e.name)
@@ -1451,6 +1496,8 @@ class RecordStore:
                     yield where, (st.st_size, st.st_mtime_ns, st.st_ino)
                 continue
             try:
+                if receipt_files is not None:
+                    receipt_files[name] = self._stamp(os.stat(name, dir_fd=fd, follow_symlinks=False))
                 raw = _read_at(fd, name)
                 if raw is None:
                     continue
