@@ -77,6 +77,9 @@ contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({
     keepCopyStart: (vault, folder, target) => ipcRenderer.invoke('mediawell:vault-keepCopyStart', vault, folder, target),
     keepCopyStatus: id => ipcRenderer.invoke('mediawell:vault-keepCopyStatus', id),
     keepCopyPause: id => ipcRenderer.invoke('mediawell:vault-keepCopyPause', id),
+    keepCopyUpdatePlan: (vault, folder) => ipcRenderer.invoke('mediawell:vault-keepCopyUpdatePlan', vault, folder),
+    keepCopyUpdate: (vault, folder) => ipcRenderer.invoke('mediawell:vault-keepCopyUpdate', vault, folder),
+    keepCopyRemove: (vault, folder) => ipcRenderer.invoke('mediawell:vault-keepCopyRemove', vault, folder),
   }),
   // Get started lifecycle. Requests carry only an action and chapter; results are the
   // committed state. No paths, URLs or media cross this bridge.

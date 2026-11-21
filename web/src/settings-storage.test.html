@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>Settings Storage synthetic UI test</title></head>
+<body>
+<div id="root"></div>
+<pre id="result"></pre>
+<script>
+  let section;
+  let reads = 0;
+  let reachable = true;
+  window.bridleSettings = {
+    onChanged: () => () => {},
+    onSection: listener => { section = listener; return () => {}; },
+    view: async () => ({
+      state: { settings: {}, keys: {}, changes: [] },
+      appInfo: { name: 'MultiWell', version: 'test' },
+      slots: [], request: { section: 'storage' },
+    }),
+  };
+  window.mediawellStorage = {
+    summary: async () => {
+      reads++;
+      if (!reachable) throw new Error('Synthetic storage unavailable');
+      return { bytes: 8400000000 };
+    },
+  };
+  const result = document.querySelector('#result');
+  async function until(test, failure) {
+    for (let n = 0; n < 60; n++) {
+      if (test()) return;
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    throw new Error(failure);
+  }
+  const status = () => document.querySelector('[data-part=kept-storage] [role=status]')?.textContent;
+  window.addEventListener('load', async () => {
+    try {
+      await until(() => status() === 'Kept copies use 8.40 GB.', 'Storage did not show the kept copy size.');
+      await until(() => [...document.querySelectorAll('nav button')].some(button => button.textContent.trim() === 'Storage'), 'Storage is absent from Settings navigation.');
+      reachable = false;
+      section({ section: 'storage' });
+      await until(() => status()?.includes('could not read'), 'Storage did not report an unavailable size.');
+      if (reads !== 2) throw new Error('Expected one size read per Storage visit.');
+      result.textContent = 'PASS 3';
+    } catch (error) {
+      result.textContent = 'FAIL ' + error.message;
+    }
+  });
+</script>
+<script type="module" src="./mediawell-settings-window.tsx"></script>
+</body>
+</html>

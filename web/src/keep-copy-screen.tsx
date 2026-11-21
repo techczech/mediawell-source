@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react';
 import { AppWindow } from './app-window';
 import type { FolderShell } from './folder-screen';
-import { vaultBridge, vaultRefusal, type CopyProgress, type VaultFolder, type VaultView } from './vault-api';
+import { plural, vaultBridge, vaultRefusal, type CopyProgress, type VaultFolder, type VaultView } from './vault-api';
 import './keep-copy.css';
 
 const number = (value: number) => value.toLocaleString('en-GB');
@@ -11,11 +11,13 @@ function size(bytes: number) {
   return `${Number((bytes / scale).toFixed(1)).toLocaleString('en-GB')} ${unit}`;
 }
 
-export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, hidden, onProgress }: {
+export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, hidden, onProgress, onRemoved }: {
   source: string; folder: VaultFolder; vaults: VaultView[]; shell: FolderShell; onBack: () => void;
-  onOpen: (vault: string) => void; hidden: boolean; onProgress: (progress: CopyProgress | null) => void;
+  onOpen: (vault: string) => void; hidden: boolean; onProgress: (progress: CopyProgress | null) => void; onRemoved: (cleanupPending?: true) => void;
 }) {
   const bridge = vaultBridge();
+  const kept = !!folder.keptAt;
+  const [removing, setRemoving] = useState(false);
   const [plan, setPlan] = useState<{ total: number; needed: number; free: number } | null>(null);
   const [target, setTarget] = useState('');
   const [job, setJob] = useState<string | null>(null);
@@ -25,12 +27,13 @@ export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, 
   const [paused, setPaused] = useState(false);
   useEffect(() => {
     let live = true;
-    void bridge?.keepCopyPlan?.(source, folder.folderId).then(
+    const read = kept ? bridge?.keepCopyUpdatePlan : bridge?.keepCopyPlan;
+    void read?.(source, folder.folderId).then(
       answer => { if (live) setPlan(answer); },
       failure => { if (live) setError(vaultRefusal(failure, 'MultiWell could not read the source folder.')); },
     );
     return () => { live = false; };
-  }, [bridge, source, folder.folderId]);
+  }, [bridge, source, folder.folderId, kept]);
   useEffect(() => {
     if (!job) return;
     let live = true;
@@ -54,10 +57,10 @@ export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, 
     if (!hidden && progress?.state === 'complete') onOpen(progress.vaultId);
   }, [hidden, onOpen, progress]);
   const start = async () => {
-    if (!bridge?.keepCopyStart) return;
+    if (!bridge?.keepCopyStart || (kept && !bridge.keepCopyUpdate)) return;
     setError(''); setStarting(true); setPaused(false);
     try {
-      const started = await bridge.keepCopyStart(source, folder.folderId, target || null);
+      const started = kept ? await bridge.keepCopyUpdate!(source, folder.folderId) : await bridge.keepCopyStart(source, folder.folderId, target || null);
       setJob(started.id);
       const initial: CopyProgress = { state: 'copying', files: 0, total: plan?.total ?? 0, bytes: 0, needed: plan?.needed ?? 0 };
       setProgress(initial); onProgress(initial);
@@ -69,18 +72,39 @@ export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, 
     try { setPaused(true); await bridge!.keepCopyPause!(job); }
     catch (failure) { setPaused(false); setError(vaultRefusal(failure, 'MultiWell could not pause the copy.')); }
   };
+  const remove = async () => {
+    if (!bridge?.keepCopyRemove) return;
+    setError(''); setRemoving(true);
+    try {
+      const result = await bridge.keepCopyRemove(source, folder.folderId);
+      if (result.removed) onRemoved(result.cleanupPending);
+    } catch (failure) { setError(vaultRefusal(failure, 'MultiWell could not remove the copy.')); }
+    finally { setRemoving(false); }
+  };
   const insufficient = !!plan && plan.needed > plan.free;
-  const title = job ? `Keeping a copy of ${folder.name}` : `Keep a copy of ${folder.name} in MultiWell?`;
+  const action = kept ? 'Update the copy' : 'Keep a copy';
+  const title = kept ? `${job ? 'Updating the' : 'Kept'} copy of ${folder.name}`
+    : job ? `Keeping a copy of ${folder.name}` : `Keep a copy of ${folder.name} in MultiWell?`;
+  const keptDate = folder.keptAt && new Date(folder.keptAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric' });
   const destinations = vaults.filter(vault => vault.name.toLowerCase() !== 'my library');
   return <div className="mw-keep-window" hidden={hidden}>
     <AppWindow back={{ label: 'Back to the folder', onBack }} location={<h1>{title}</h1>} find={null}
       bindings={shell.bindings} onPalette={shell.onPalette} onCheat={shell.onCheat} onSettings={shell.onSettings}>
       <section className="mw-keep-copy" aria-label={job ? 'Working' : 'Keep a copy'} data-keep-copy>
         <h2>{title}</h2>
-        {!job && <>
+        {kept && (!job || progress?.state === 'failed') && <>
+          <p>A copy was kept on {keptDate}.</p>
+          {plan && <p role="status">{plan.total === 0 ? 'No new or changed files.' : `${plural(plan.total, 'new or changed file')} to update. Needs ${size(plan.needed)}. ${size(plan.free)} is free on this Mac.`}</p>}
+          {insufficient && <p role="status">Update the copy is unavailable until space is free.</p>}
+          <div className="pt-actions">
+            <button type="button" className="vs-btn pri" disabled={!plan?.total || insufficient || starting || removing} onClick={() => void start()}>{action}</button>
+            <button type="button" className="vs-btn" disabled={starting || removing} onClick={() => void remove()}>Remove the copy</button>
+          </div>
+        </>}
+        {!kept && !job && <>
           <p>The copy opens when the original disk is not connected. Your original files stay where they are.</p>
           {plan ? <p role="status">Needs {size(plan.needed)}. {size(plan.free)} is free on this Mac.</p> : !error && <p role="status">Checking the space this folder needs…</p>}
-          <p>Stored in MultiWell storage on this Mac. <button className="fo-textbtn" onClick={shell.onSettings}>Change in Settings</button></p>
+          <p>Stored in MultiWell storage on this Mac. <button className="fo-textbtn" onClick={() => void window.archiveDesktop?.openSettings?.('storage')}>Change in Settings</button></p>
           <label>Keep in <select value={target} onChange={event => setTarget(event.target.value)}><option value="">My library</option>
             {destinations.map(vault => <option key={vault.vaultId} value={vault.vaultId}>{vault.name}</option>)}</select></label>
           {insufficient && <p role="status">Keep a copy is unavailable until space is free.</p>}
@@ -97,8 +121,8 @@ export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, 
         </>}
         {progress?.state === 'failed' && <>
           <p role="alert">{progress.detail}</p>
-          <div className="pt-actions"><button type="button" className="vs-btn pri" disabled={starting} onClick={() => void start()}>Keep a copy</button>
-            <button type="button" className="vs-btn" onClick={onBack}>Back to the folder</button></div>
+          {!kept && <div className="pt-actions"><button type="button" className="vs-btn pri" disabled={starting} onClick={() => void start()}>{action}</button>
+            <button type="button" className="vs-btn" onClick={onBack}>Back to the folder</button></div>}
         </>}
         {progress?.state === 'complete' && <p role="status">The copy was verified and kept.</p>}
         {error && <p role="alert">{error}</p>}

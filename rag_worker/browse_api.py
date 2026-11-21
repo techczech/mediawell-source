@@ -175,13 +175,23 @@ class TaskFolder(BaseModel):
     placement: Literal['beside'] | None = None
 
 
+class KeptCopyIdentity(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    id: StrictStr = Field(pattern=ID)
+    device: StrictStr = Field(pattern=r'^[0-9]{1,20}$')
+    inode: StrictStr = Field(pattern=r'^[0-9]{1,20}$')
+
+
 class KeptCopyRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
-    operation: Literal['plan', 'start', 'status', 'pause', 'discard', 'library-records']
+    operation: Literal['plan', 'start', 'status', 'pause', 'discard', 'library-records',
+                       'update-plan', 'update', 'remove-check', 'remove', 'storage']
     source: RecordPlace | None = None
     support: RecordPlace | None = None
     id: StrictStr | None = Field(default=None, pattern=ID)
     identity: dict[str, StrictStr] | None = None
+    kept: KeptCopyIdentity | None = None
+    entries: list[KeptCopyIdentity] | None = Field(default=None, max_length=64)
 
 
 @control.post('/kept-copy')
@@ -207,6 +217,22 @@ async def kept_copy(request: Request):
             if body.operation == 'start' and body.id:
                 copies.jobs.start(body.source.model_dump(), body.support.model_dump(), body.id)
                 return {'started': True}
+        if body.support:
+            support = body.support.model_dump()
+            if body.operation == 'storage' and body.entries is not None:
+                return {'bytes': copies.storage_bytes(support, ((entry.id, entry.model_dump()) for entry in body.entries))}
+            if body.kept:
+                identity = body.kept.model_dump()
+                if body.operation in ('remove-check', 'remove'):
+                    copies.remove_copy(support, body.kept.id, identity, check_only=body.operation == 'remove-check')
+                    return {'ok': True}
+                if body.source:
+                    source = body.source.model_dump()
+                    if body.operation == 'update-plan':
+                        return copies.update_plan(source, support, body.kept.id, identity)
+                    if body.operation == 'update' and body.id:
+                        copies.jobs.start(source, support, body.id, kept=(body.kept.id, identity))
+                        return {'started': True}
         raise HTTPException(422, 'Invalid request. Check the selected values and retry.')
 
     return await run_in_threadpool(_unlocked, dispatch)

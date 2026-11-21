@@ -6,8 +6,27 @@ import { windowSchema, registry, menus } from '../../shared/mediawell-shell.mjs'
 import type { SettingsBridge, SettingsView, SectionRequest } from '@app-patterns/settings-electron/preload';
 import type { ImportPreview } from '@app-patterns/settings';
 import './mediawell-settings-window.css';
+import { formatBytes } from './mediawell-setup-model';
 import { ModelsSettingsPage } from './models-settings-page';
-declare global { interface Window { bridleSettings: SettingsBridge; mediawellConnection: { test(): Promise<{ ok: boolean; detail: string }> } } }
+declare global { interface Window { bridleSettings: SettingsBridge; mediawellConnection: { test(): Promise<{ ok: boolean; detail: string }> }; mediawellStorage: { summary(): Promise<{ bytes: number }> } } }
+function StoragePage() {
+  const [used, setUsed] = useState<number | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let open = true;
+    void window.mediawellStorage.summary().then(
+      ({ bytes }) => { if (open) setUsed(bytes); },
+      () => { if (open) setFailed(true); },
+    );
+    return () => { open = false; };
+  }, []);
+  return <section className="mediawell-connection" data-part="kept-storage">
+    <h2>Kept copies</h2>
+    <p>Saved in MultiWell storage on this Mac.</p>
+    <p role="status">{failed ? 'MultiWell could not read how much space kept copies use.'
+      : used === null ? 'Checking the space kept copies use…' : `Kept copies use ${formatBytes(used)}.`}</p>
+  </section>;
+}
 function App() {
   const bridge = window.bridleSettings;
   const [view, setView] = useState<SettingsView | null>(null);
@@ -34,6 +53,6 @@ function App() {
   return <>{(view.problem || error) && <p role="alert">{view.problem || error}</p>}<SettingsWindow key={visit} schema={windowSchema} registry={registry} menus={menus} state={view.state} appInfo={view.appInfo}
     actions={bridge} slots={view.slots} changesSeenAt={seen} onChangesSeen={setSeen} agentCommandsForShortcuts
     initial={{ section: request?.section || 'general', ...(importSheet ? { sheet: importSheet } : {}) }}
-    customPages={[{id:'models',label:'Models',icon:'cpu',render:()=> <ModelsSettingsPage/>},{ id: 'connection', label: 'Test the connection', icon: 'server', render: () => <section className="mediawell-connection"><h2>Test the connection</h2><p>Choose each task destination in Another computer, enter the worker or Ollama address and installed model, and add any required credential in Accounts and keys. This test sends metadata and authentication only. It checks the selected roles and pins the Ollama model identity. Read each role disclosure and allow transfers before processing. Ollama speech and compatible search embeddings are unsupported in this preview.</p><p>Settings only chooses where each task runs. To prepare the local packages for speech, search and answers, use Models, then Processing setup, in the menu bar; it opens beside the Library.</p><button disabled={testing} onClick={async () => { setTesting(true); try { const reply = await window.mediawellConnection.test(); setResult(reply.detail); } catch { setResult('The connection could not be tested. Reopen MultiWell and retry.'); } finally { setTesting(false); } }}>{testing ? 'Testing…' : 'Test connection'}</button><p role="status">{result}</p></section> }]} /></>;
+    customPages={[{id:'models',label:'Models',icon:'cpu',render:()=> <ModelsSettingsPage/> }, { id: 'storage', label: 'Storage', icon: 'folder', render: () => <StoragePage /> }, { id: 'connection', label: 'Test the connection', icon: 'server', render: () => <section className="mediawell-connection"><h2>Test the connection</h2><p>Choose each task destination in Another computer, enter the worker or Ollama address and installed model, and add any required credential in Accounts and keys. This test sends metadata and authentication only. It checks the selected roles and pins the Ollama model identity. Read each role disclosure and allow transfers before processing. Ollama speech and compatible search embeddings are unsupported in this preview.</p><p>Settings only chooses where each task runs. To prepare the local packages for speech, search and answers, use Models, then Processing setup, in the menu bar; it opens beside the Library.</p><button disabled={testing} onClick={async () => { setTesting(true); try { const reply = await window.mediawellConnection.test(); setResult(reply.detail); } catch { setResult('The connection could not be tested. Reopen MultiWell and retry.'); } finally { setTesting(false); } }}>{testing ? 'Testing…' : 'Test connection'}</button><p role="status">{result}</p></section> }]} /></>;
 }
 createRoot(document.getElementById('root')!).render(<App/>);

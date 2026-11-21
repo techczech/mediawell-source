@@ -76,6 +76,47 @@ class KeptCopyTests(Base):
         self.assertEqual(list((self.support / 'kept-copies').iterdir()), [])
         self.assertEqual(digests(self.one), self.before)
 
+    def test_update_replaces_exactly_changed_and_new_files_and_preserves_records(self):
+        source, support = identity(self.one), identity(self.support)
+        kept = kept_copy.copy_folder(source, support, TWO, lambda _: None)
+        copied = Path(kept['path'])
+        write(copied, 'note.txt.md', b'saved record')
+        before_inode = (copied / 'picture.png').stat().st_ino
+        write(self.one, 'note.txt', b'changed')
+        write(self.one, 'nested/new.txt', b'added')
+        before = digests(self.one)
+        progress = []
+        self.assertEqual(kept_copy.update_plan(source, support, TWO, kept)['total'], 2)
+
+        def interrupt(reply):
+            if reply['files'] == 1:
+                raise kept_copy.CopyError('Interrupted')
+
+        with self.assertRaisesRegex(kept_copy.CopyError, 'Interrupted'):
+            kept_copy.update_copy(source, support, TWO, kept, interrupt)
+        self.assertEqual(hashlib.sha256((copied / 'note.txt').read_bytes()).hexdigest(), self.before['note.txt'])
+        self.assertFalse((copied / 'nested/new.txt').exists())
+
+        kept_copy.update_copy(source, support, TWO, kept, progress.append)
+        self.assertEqual(progress[-1]['files'], 2)
+        self.assertEqual(kept_copy.update_plan(source, support, TWO, kept)['total'], 0)
+        self.assertEqual((copied / 'picture.png').stat().st_ino, before_inode)
+        self.assertEqual((copied / 'note.txt.md').read_bytes(), b'saved record')
+        self.assertEqual({k: v for k, v in digests(copied).items() if k != 'note.txt.md'}, before)
+        self.assertEqual(digests(self.one), before)
+
+    def test_remove_unlinks_only_the_kept_copy_and_storage_counts_regular_files(self):
+        support = identity(self.support)
+        kept = kept_copy.copy_folder(identity(self.one), support, TWO, lambda _: None)
+        copied = Path(kept['path'])
+        (copied / 'original').symlink_to(self.one, target_is_directory=True)
+        write(copied, 'note.txt.md', b'saved record')
+        size = sum(item.stat().st_size for item in copied.rglob('*') if item.is_file() and not item.is_symlink())
+        self.assertGreaterEqual(kept_copy.storage_bytes(support, [(TWO, kept)]), size)
+        kept_copy.remove_copy(support, TWO, kept)
+        self.assertFalse(copied.parent.exists())
+        self.assertEqual(digests(self.one), self.before)
+
 
 if __name__ == '__main__':
     unittest.main()

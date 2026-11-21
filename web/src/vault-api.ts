@@ -11,7 +11,7 @@ export type VaultView = {
   vaultId: string; name: string; createdAt: string; lastOpenedAt: string | null; localOnly: boolean;
   folders: VaultFolder[]; record: VaultRecord; durabilityUnconfirmed?: true;
 };
-export type VaultOpened = { opened: true; released: string[]; searchable: boolean; vault: Omit<VaultView, 'folders'> & { folders: (VaultFolder & { location: BrowseLocationState | null })[] } };
+export type VaultOpened = { opened: true; released: string[]; searchable: boolean; copyFallback?: { folderId: string; disk: string | null }; vault: Omit<VaultView, 'folders'> & { folders: (VaultFolder & { location: BrowseLocationState | null })[] } };
 export type Pick = Place & { pick: string };
 export type Suggestion = { suggestion: Pick | null; existing: Place | null };
 type Saved = { durabilityUnconfirmed?: true };
@@ -27,6 +27,9 @@ export type VaultBridge = {
   keepCopyStart?(vault: string, folder: string, target: string | null): Promise<{ id: string }>;
   keepCopyStatus?(id: string): Promise<CopyProgress>;
   keepCopyPause?(id: string): Promise<void>;
+  keepCopyUpdatePlan?(vault: string, folder: string): Promise<{ total: number; needed: number; free: number }>;
+  keepCopyUpdate?(vault: string, folder: string): Promise<{ id: string }>;
+  keepCopyRemove?(vault: string, folder: string): Promise<{ removed: false } | ({ removed: true; cleanupPending?: true } & Saved)>;
   chooseFolders(): Promise<{ chosen: boolean; picks: Pick[] }>;
   chooseRecordFolder(): Promise<{ chosen: false } | ({ chosen: true } & Pick)>;
   suggestRecordFolder(name: string, picks: string[]): Promise<Suggestion>;

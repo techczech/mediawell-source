@@ -115,7 +115,7 @@ function VaultMenu({ session, onRename, onRemove, copies, onKeepCopy }: { sessio
     {open && <div className="fo-pop" role="menu">
       <button type="button" role="menuitem" disabled={!!session.opening} onClick={run(() => void session.addFolder())}><span>Add a folder…</span></button>
       {onKeepCopy && copies.map(folder => <button key={folder.folderId} type="button" role="menuitem" onClick={run(() => onKeepCopy(folder))}>
-        <span>{copies.length === 1 ? 'Keep a copy…' : `Keep a copy of ${folder.name}…`}</span></button>)}
+        <span>{folder.keptAt ? `Kept copy of ${folder.name}…` : copies.length === 1 ? 'Keep a copy…' : `Keep a copy of ${folder.name}…`}</span></button>)}
       <button type="button" role="menuitem" onClick={run(onRename)}><span>Rename vault…</span></button>
       <button type="button" role="menuitem" onClick={run(onRemove)}><span>Remove vault…</span></button>
     </div>}
@@ -254,7 +254,7 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
     </>,
     tools: <VaultMenu session={session} onRename={() => dialogs.set('rename')} onRemove={() => dialogs.set('remove')}
       onKeepCopy={vaultBridge()?.keepCopyPlan ? onKeepCopy : undefined}
-      copies={(focused ? [focused] : open.view.folders).filter(folder => folder.state === 'available' && !folder.keptAt)} />,
+      copies={(focused ? [focused] : open.view.folders).filter(folder => folder.state === 'available')} />,
     findLabel: 'Find in this vault',
     onFind,
     above: null,
