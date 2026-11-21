@@ -20,9 +20,11 @@ import time
 import unittest
 from unittest.mock import patch
 
+from tests.engine_test_tools import bundled_tool, require_tool
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRATCH = ROOT / '.build' / 'bt'
-BUNDLED_FFPROBE = ROOT / 'desktop' / 'resources' / 'runtime' / 'bin' / 'ffprobe'
+BUNDLED_FFPROBE = bundled_tool('ffprobe')
 HEX32 = re.compile(r'^[0-9a-f]{32}$')
 HEX64 = re.compile(r'^[0-9a-f]{64}$')
 SENTINEL = b'OUTSIDE-SENTINEL-' + b'x' * 64
@@ -851,8 +853,8 @@ class SourceHandleTests(BrowseFixture):
             with self.assertRaises(SourceRefused):
                 handle.sha256(cancelled=lambda: True)
 
-    @unittest.skipUnless(BUNDLED_FFPROBE.is_file(), 'Bundled ffprobe is not staged in desktop/resources/runtime/bin')
     def test_bundled_ffprobe_reads_only_the_bound_descriptor(self):
+        require_tool(self, 'bundled ffprobe', BUNDLED_FFPROBE)
         from rag_worker import source_handles
         from rag_worker.source_handles import SourceRefused, probe_media
         fixture = Path(__file__).resolve().parents[1] / 'desktop' / 'teaching-example' / 'synthetic-lighthouse-walkthrough.mp4'

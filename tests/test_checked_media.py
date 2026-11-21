@@ -12,14 +12,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tests.engine_test_tools import bundled_tool, require_tool
 from rag_worker import checked_media as cm
 from rag_worker.source_handles import RootBinding, SourceRefused
 
 ROOT = Path(__file__).resolve().parents[1]
-FF = str(ROOT / 'desktop/resources/runtime/bin/ffmpeg')
 
 class CheckedMediaTests(unittest.TestCase):
     def setUp(self):
+        ff = require_tool(self, 'bundled ffmpeg', bundled_tool('ffmpeg'))
         scratch = ROOT / '.build'
         scratch.mkdir(exist_ok=True)
         self.base = Path(tempfile.mkdtemp(prefix='checked-media-', dir=scratch))
@@ -32,7 +33,7 @@ class CheckedMediaTests(unittest.TestCase):
         with wave.open(str(self.wav),'wb') as stream:
             stream.setparams((1,2,16000,0,'NONE','not compressed'))
             stream.writeframes(b''.join(struct.pack('<h',int(10000*math.sin(i*.17))) for i in range(32000)))
-        subprocess.run([FF,'-nostdin','-v','error','-f','rawvideo','-pix_fmt','rgb24','-s','128x96','-r','10','-i','pipe:0','-c:v','mpeg4',str(self.video)],input=bytes([255,0,0])*128*96*10+bytes([0,255,0])*128*96*10,check=True,timeout=20,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+        subprocess.run([ff,'-nostdin','-v','error','-f','rawvideo','-pix_fmt','rgb24','-s','128x96','-r','10','-i','pipe:0','-c:v','mpeg4',str(self.video)],input=bytes([255,0,0])*128*96*10+bytes([0,255,0])*128*96*10,check=True,timeout=20,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
         self.bindings = {}
         for ident, path in [('audio',self.wav),('video',self.video)]:
             key=b'x'*32

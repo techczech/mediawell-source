@@ -131,10 +131,9 @@ class ContentValidationTests(BrowseFixture):
     def test_unconfirmed_sound_or_video_containers_are_refused(self):
         from rag_worker.browse_locations import BrowseError
         from rag_worker.browse_sources import BrowseSources
+        probe = access.require_tool(self, 'bundled ffprobe', access.BUNDLED_FFPROBE)
         for sources, phrase in ((self.sources, 'could not confirm'),
-                                (BrowseSources(self.registry, ffprobe=str(access.BUNDLED_FFPROBE)), 'not a supported')):
-            if phrase == 'not a supported' and not access.BUNDLED_FFPROBE.is_file():
-                continue
+                                (BrowseSources(self.registry, ffprobe=probe), 'not a supported')):
             for name in UNCONFIRMED:
                 for offset in (0, 4096):
                     with self.subTest(name=name, offset=offset, probe=phrase):
@@ -152,11 +151,11 @@ class ContentValidationTests(BrowseFixture):
                     self.assertEqual(chunk['mime'], mime)
                     self.assertEqual(base64.b64decode(chunk['data']), content[offset:offset + 512])
 
-    @unittest.skipUnless((TEACHING / 'synthetic-lighthouse-walkthrough.mp4').is_file() and access.BUNDLED_FFPROBE.is_file(),
-                         'teaching media or bundled ffprobe not present')
+    @unittest.skipUnless((TEACHING / 'synthetic-lighthouse-walkthrough.mp4').is_file(), 'teaching media not present')
     def test_real_synthetic_teaching_media_is_recognised(self):
         from rag_worker.browse_sources import BrowseSources
-        self.sources = BrowseSources(self.registry, ffprobe=str(access.BUNDLED_FFPROBE))
+        probe = access.require_tool(self, 'bundled ffprobe', access.BUNDLED_FFPROBE)
+        self.sources = BrowseSources(self.registry, ffprobe=probe)
         shutil.copyfile(TEACHING / 'synthetic-lighthouse-walkthrough.mp4', self.root / 'walk.mp4')
         shutil.copyfile(TEACHING / 'synthetic-harbour-briefing.m4a', self.root / 'brief.m4a')
         location = self.grant()['locationId']

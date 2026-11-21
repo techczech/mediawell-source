@@ -36,6 +36,7 @@ from rag_worker.task_runner import find_places, find_words, run_items, vault_sto
 from rag_worker.task_store import TaskError  # noqa: E402
 from rag_worker.vault_index import VaultNotOpen, indexes  # noqa: E402
 from test_task_runner import FAKE, HAS_SIPS, ONE, ROOT, TWO, VAULT, Base, heic, write  # noqa: E402
+from tests.engine_test_tools import require_tool  # noqa: E402
 
 OTHER_VAULT = 'b' * 32
 FFMPEG = shutil.which('ffmpeg') or ''
@@ -136,13 +137,18 @@ class SearchBase(Base):
     def rebuild(self):
         return self.verb('rebuildIndex', nonce=self.verb('askRebuild')['nonce'])
 
-    def video(self, rel, seconds=8, audio=False):
+    def video(self, rel, seconds=8):
+        ffmpeg = require_tool(self, 'ffmpeg')
+        require_tool(self, 'ffprobe')
         path = self.one / rel
         path.parent.mkdir(parents=True, exist_ok=True)
-        command = [FFMPEG, '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', f'testsrc=duration={seconds}:size=160x120:rate=4']
-        if audio:
-            command += ['-f', 'lavfi', '-i', f'sine=frequency=300:duration={seconds}']
-        subprocess.run([*command, '-pix_fmt', 'yuv420p', str(path)], check=True, capture_output=True)
+        # The bundled ffmpeg accepts raw frames but has no lavfi input device.
+        width, height, rate = 160, 120, 4
+        frames = b''.join(bytes((frame * 17 % 256, 80, 160)) * (width * height) for frame in range(seconds * rate))
+        subprocess.run([ffmpeg, '-nostdin', '-v', 'error', '-f', 'rawvideo', '-pixel_format', 'rgb24',
+                        '-video_size', f'{width}x{height}', '-framerate', str(rate), '-i', 'pipe:0',
+                        '-c:v', 'mpeg4', '-pix_fmt', 'yuv420p', str(path)],
+                       input=frames, check=True, capture_output=True, timeout=20)
         return f'{ONE}/{rel}'
 
     def identity(self, path):
@@ -197,7 +203,6 @@ class EveryKindTests(SearchBase):
         self.assertEqual((done['total'], done['done'], done['failed']), (1240, 1240, 0))
         self.assertEqual(self.verb('searchCoverage')['total']['embedded'], 1240)
 
-    @unittest.skipUnless(FFMPEG, 'needs ffmpeg')
     def test_frames_at_the_stated_interval_and_a_timed_transcript(self):
         path = self.video('talk.mp4', seconds=8)
         fingerprint = hashlib.sha256((self.one / 'talk.mp4').read_bytes()).hexdigest()
@@ -1544,7 +1549,6 @@ class PagesAsInputTests(SearchBase):
         self.parts(f'{ONE}/text.pdf')
         self.assertEqual(set(Path(tempfile.gettempdir()).glob('multiwell-convert-*')) - before, set())
 
-    @unittest.skipUnless(FFMPEG, 'needs ffmpeg')
     def test_frames_name_their_time_and_the_stretch_widens_to_the_limit(self):
         path = self.video('talk.mp4', seconds=8)
         parts = self.parts(path, frame_seconds=4)
