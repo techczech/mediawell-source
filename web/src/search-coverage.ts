@@ -5,12 +5,12 @@
 import { plural } from './vault-api';
 import type { Coverage, EmbedCover, FindAnswer, FindHit, FindVault, Kind, WordCover } from './tasks-api';
 
-/** How a search finds: related meaning, the words as typed, or file names (this vault only, from its listed folders). */
+/** How a search finds: related meaning, the words as typed, or file names in the chosen vaults. */
 export type SearchMethod = 'meaning' | 'words' | 'names';
 export const METHODS: { id: SearchMethod; label: string; reads: string }[] = [
   { id: 'meaning', label: 'By meaning', reads: 'Find related ideas in indexed text, pictures, sampled video frames and transcripts.' },
   { id: 'words', label: 'Exact words', reads: 'The words as typed, in descriptions, notes, tags and transcripts of the records. Field coverage is reported with the results.' },
-  { id: 'names', label: 'File names', reads: 'File names only, in this vault. No text inside records is searched in this mode.' },
+  { id: 'names', label: 'File names', reads: 'File names in the chosen vaults. No text inside records is searched in this mode.' },
 ];
 
 /** The media filter. A kind left out by the filter is neither searched nor counted. */
@@ -64,8 +64,6 @@ type Input = {
   nameOf: (vaultId: string) => string;
   /** The scope in words: one vault's name, "all vaults" or "N chosen vaults". */
   where: string;
-  /** File names: the items of this vault's listed folders under the filter, the matches, and the folders not listed. */
-  names?: { vault: string; checked: number; found: number; unlisted: number };
 };
 
 export function coverLine(input: Input): CoverLine {
@@ -75,12 +73,20 @@ export function coverLine(input: Input): CoverLine {
   const count = (value: number) => `${value.toLocaleString('en-GB')} ${value === 1 ? media.one : media.many}`;
   const empty: CoverLine = { scope, summary: '', partial: [], notSearched: [], dropped: '', none: '' };
 
-  if (method === 'names') {
-    const names = input.names;
-    if (!names) return empty;
-    const summary = `File names of ${count(names.checked)} in ${names.vault} checked. No text inside records was searched.`;
-    const notSearched = names.unlisted ? [{ vaultId: '', text: `${plural(names.unlisted, 'folder')} of ${names.vault} ${names.unlisted === 1 ? 'is' : 'are'} not listed yet, so ${names.unlisted === 1 ? 'its' : 'their'} file names were not checked.` }] : [];
-    return { ...empty, summary, notSearched, none: names.found ? '' : `No file name in the ${count(names.checked)} checked has these words. That does not show the item is not there: its name may differ, or its words may be inside it.` };
+  if (method === 'names' && answer) {
+    const searched = answer.vaults.filter(vault => vault.searched && vault.names);
+    const checked = searched.reduce((sum, vault) => sum + vault.names!.checked, 0);
+    const where = searched.length === 1 ? nameOf(searched[0].vault_id) : plural(searched.length, 'vault');
+    const summary = searched.length ? `File names of ${count(checked)} in ${where} checked. No text inside records was searched.` : '';
+    const partial = searched.flatMap(vault => {
+      const { incomplete, unlistedFolders } = vault.names!;
+      const detail = [incomplete && 'The file name listing did not finish.', unlistedFolders && `${plural(unlistedFolders, 'folder')} ${unlistedFolders === 1 ? 'is' : 'are'} not connected.`].filter(Boolean).join(' ');
+      return detail ? [{ vaultId: vault.vault_id, text: `${nameOf(vault.vault_id)}: ${detail}` }] : [];
+    });
+    const notSearched = answer.vaults.filter(vault => !searched.includes(vault)).map(vault => ({ vaultId: vault.vault_id,
+      text: `${nameOf(vault.vault_id)} is not searched: ${vault.message ?? 'Its file names could not be checked.'}` }));
+    const none = answer.hits.length || !searched.length ? '' : `No matching file name was returned from the ${count(checked)} checked. The item may have a different name, or its words may be inside it.`;
+    return { ...empty, summary, partial, notSearched, none };
   }
   if (!answer) return empty;
   const lines = answer.vaults;
