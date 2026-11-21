@@ -38,10 +38,11 @@ const VERBS = {
 const RECORD_READS = ['itemRecord', 'recordStates'];
 // Saved organisation lives in the record folder (rag_worker/organisation_store.py), so these go where a record read
 // goes: a gallery stays readable, and changeable, while one of the vault's folders is away.
-const RECORD_PLACE = [...RECORD_READS, 'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories'];
+export const RECORD_PLACE = [...RECORD_READS, 'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories'];
 // Replies tied to the captured grant are checked again after decoding.
 export const STILL_HELD = ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations',
-  'failures', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt', 'receipts', 'status'];
+  'failures', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt', 'receipts', 'status',
+  'run', 'sample', 'retryItems', 'sampleResults'];
 const MAX_RETRY = 512;
 const MAX_PATH = 4096;
 
@@ -211,10 +212,14 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     if (asking) throw new BrowseRefused(ONE_QUESTION);
     asking = true;
     try {
-      const asked = await call(id, ask, args);
+      // The ask and the native answer can return a run view without calling the plain verb.
+      const { result: asked, epoch } = await send(id, ask, args);
+      stillAsking(id, epoch);
       if (asked?.preparing === true) { follow(id, asked.runId); return { ...asked.view, preparing: true }; }
       if (asked?.asks !== true) return asked?.view ?? go();
-      return await question(id, asked);
+      const view = await question(id, asked);
+      stillAsking(id, epoch);
+      return view;
     } finally { asking = false; }
   }
 
@@ -268,8 +273,8 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     // A retry starts a run, so it is asked about like Run: main's own question governs a model outside this Mac.
     retryItems: async (id, ...values) => { const args = retryArgs(...values); return confirmed(id, 'askRetry', args, () => call(id, 'retryItems', args)); },
     tick,
-    start() { if (!timer) { timer = setInterval(() => { void tick(); }, every); timer.unref?.(); } },
-    stop() { clearInterval(timer); timer = null; },
+    startSchedule() { if (!timer) { timer = setInterval(() => { void tick(); }, every); timer.unref?.(); } },
+    stopSchedule() { clearInterval(timer); timer = null; },
   };
 }
 
