@@ -45,7 +45,7 @@ const calls: string[] = [];
 /** What `sample` was asked to try and what `edit` was asked to change, in order. */
 const sampled: unknown[][] = [], edits: { id: string; changes: Partial<TaskSpec> }[] = [];
 type SampleAnswer = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; sample?: SampleAnswer; sampleRefusal?: string; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
+type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
 const kinds = (a: number, v: number, i: number, p: number, d: number): Coverage['kinds'] => ({
   audio: { items: a, recorded: 0, fields: {}, waiting: 0 }, video: { items: v, recorded: 0, fields: {}, waiting: 0 }, image: { items: i, recorded: 0, fields: {}, waiting: 0 },
@@ -109,7 +109,7 @@ function world(name: string): World {
     if (name === 'task-waiting') w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('waiting', 12, 53, { reason: 'Grounded answers could not run on this Mac yet.' }) })];
     // Sample comparison: one saved picture task and the sample run it was tried with. Pictures and texts are synthetic.
     if (name.startsWith('compare-')) {
-      const models = name === 'compare-models', failed = name === 'compare-failed';
+      const models = name === 'compare-models', failed = name === 'compare-failed', gone = name === 'compare-gone';
       const second = models || failed ? { source: 'lmstudio', id: 'qwen-vl-7b' } : GEN;
       w.tasks = [task('Describe pictures', ['image'], GEN, { instruction: 'Describe visible objects and mark uncertainty.' })];
       if (name === 'compare-instructions') w.offered = [];
@@ -118,7 +118,7 @@ function world(name: string): World {
         ['Street-02.jpg', 'A terraced street with two parked bicycles.', 'A terraced street. A shop sign reads “Bakery”.'], ['Letter-03.jpg', 'A handwritten letter on one page.', 'A letter dated 3 May; the signature is not legible.']];
       const items = pictures.flatMap(([file, a, b], seq) => [{ seq, path: `${hex(10)}/${file}`, kind: 'image', candidate: 0, state: 'done', reason: null, result: { text: a } },
         failed ? { seq, path: `${hex(10)}/${file}`, kind: 'image', candidate: 1, state: 'failed', reason: 'LM Studio could not load Qwen2.5-VL 7B.', result: null } : { seq, path: `${hex(10)}/${file}`, kind: 'image', candidate: 1, state: 'done', reason: null, result: { text: b } }]);
-      w.sample = { ...run('finished', failed ? 3 : 6, 0, { failed: failed ? 3 : 0, total: 6, mode: 'sample', taskId: 'describe-pictures' }), runId: 'sample-one', candidates, items };
+      w.sample = { ...run(gone ? 'running' : 'finished', failed ? 3 : 6, 0, { failed: failed ? 3 : 0, total: 6, mode: 'sample', taskId: 'describe-pictures' }), runId: 'sample-one', candidates, items };
     }
     if (name === 'process-attention' || name.startsWith('failures-')) w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('finished', 0, 0, { failed: 65, total: 65 }), outstandingFailed: 65 })];
     // Failed items with reasons (contract `failures:reported`): synthetic names; 5 say why, 60 do not, written by two engine versions.
@@ -312,6 +312,7 @@ window.archiveDesktop = {
       if (W.sample && candidates) W.sample = { ...W.sample, candidates: structuredClone(candidates) as SampleAnswer['candidates'], items: W.sample.items.filter(item => item.candidate < candidates.length).map(item => ({ ...item, state: 'done', reason: null, result: item.result ?? { text: 'A new candidate description.' } })) };
       return {...run('finished',2,0),runId:'sample-one'};},
     sampleResults: async () => {
+      W.sampleReads = (W.sampleReads ?? 0) + 1;
       if (W.sampleRefusal) throw new Error(`Error invoking remote method 'mediawell:task-sampleResults': BrowseRefused: ${W.sampleRefusal}`);
       return W.sample ? structuredClone(W.sample) : ({...run('finished',2,0),runId:'sample-one',candidates:[{model:{source:'multiwell',id:'generation'},instruction:'First instructions'},{model:{source:'multiwell',id:'generation'},instruction:'Second instructions'}],items:[{path:'synthetic/picture.jpg',candidate:0,state:'done',reason:null,result:{text:'First candidate description'}},{path:'synthetic/picture.jpg',candidate:1,state:'done',reason:null,result:{text:'Second candidate description'}}]});
     },
@@ -658,6 +659,16 @@ async function checks() {
   await click('Try on 5 pictures');
   const sampleAlert = () => document.querySelector('.pt-task-main [role=alert]')?.textContent;
   check(await until(() => !!sampleAlert()) && sampleAlert() === sampleRefusal, 'task sample: shows the vault refusal without the IPC error text');
+  // The sample comes back while it runs, then is gone (or was another vault's): its results go and it is not asked for again.
+  W.sampleRefusal = undefined;
+  W.sample = { ...run('running', 1, 1, { mode: 'sample', taskId: 'describe-pictures' }), runId: 'sample-one', candidates: [{ model: { source: 'multiwell', id: 'generation' }, instruction: 'First instructions' }],
+    items: [{ path: 'synthetic/picture.jpg', candidate: 0, state: 'done', reason: null, result: { text: 'First candidate description' } }] };
+  check(await until(() => text().includes('First candidate description'), 5000), 'task sample: a running sample is shown as it comes back');
+  W.sampleRefusal = 'This run no longer exists.';
+  check(await until(() => sampleAlert() === 'This run no longer exists.', 5000), 'task sample gone: says the run no longer exists');
+  check(!text().includes('First candidate description') && !document.querySelector('[aria-label="Sample results"]'), 'task sample gone: its stale results are cleared');
+  const taskReads = W.sampleReads; await delay(3500);
+  check(W.sampleReads === taskReads, 'task sample gone: it is not asked for again');
   await scene('task-needs', 'Define the work');
   check(await until(() => aside().includes('Qwen2.5-VL 3B is not on this Mac yet.')), 'task needs: names the concrete requirement');
   check(!on('Try on 5 pictures') && !on('Run on reviewed pictures') && on('Save for later'), 'task needs: sample and run wait for the requirement; saving does not');
@@ -842,6 +853,13 @@ async function checks() {
   await pickSample('Letter-03.jpg');
   check(sampleRef() === 'Letter-03.jpg · original picture' && colText('A').includes('A handwritten letter') && colText('B').includes('Candidate failed'), 'compare failed: changing the sample updates both columns');
   check(noWrites(), 'compare failed: nothing was written');
+  await scene('compare-gone', 'Sample comparison — choose before running');
+  check(await until(() => colText('A').includes('A footbridge crosses a canal.')), 'compare gone: a running sample is shown');
+  W.sampleRefusal = 'This run no longer exists.';
+  check(await until(() => text().includes('This run no longer exists.'), 5000), 'compare gone: says the run no longer exists');
+  check(!text().includes('A footbridge crosses a canal.') && !colText('B').includes('A footbridge beside trees.'), 'compare gone: its stale results are cleared');
+  const compareReads = W.sampleReads; await delay(3500);
+  check(W.sampleReads === compareReads, 'compare gone: it is not asked for again');
   // Triage — keep, edit or reject (contract `triage`).
   const entry = (file: string) => [...document.querySelectorAll<HTMLLIElement>('.tq-list li')].find(li => li.textContent?.includes(file));
   const tick = async (file: string) => { entry(file)!.querySelector<HTMLInputElement>('input[type=checkbox]')!.click(); await delay(60); };
