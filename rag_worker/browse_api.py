@@ -363,11 +363,6 @@ async def find(request: Request):
 
 
 async def _find_names(request, body, places):
-    # One engine belongs to the main window. A replacement may arrive before the aborted
-    # request's worker has left the filesystem. Only the worker that holds this gate can walk.
-    gate = getattr(request.app.state, 'name_search_gate', None)
-    if gate is None:
-        gate = request.app.state.name_search_gate = asyncio.Lock()
     cancelled = threading.Event()
 
     async def disconnected():
@@ -377,11 +372,8 @@ async def _find_names(request, body, places):
 
     monitor = asyncio.create_task(disconnected())
     try:
-        async with gate:
-            if cancelled.is_set():
-                return {'hits': [], 'vaults': [], 'method': 'names'}
-            return await run_in_threadpool(_unlocked, lambda: indexes.find_names(
-                places, body.query.strip(), kinds=body.kinds, limit=body.limit, cancelled=cancelled.is_set))
+        return await run_in_threadpool(_unlocked, lambda: indexes.find_names(
+            places, body.query.strip(), kinds=body.kinds, limit=body.limit, cancelled=cancelled.is_set))
     finally:
         cancelled.set()
         monitor.cancel()

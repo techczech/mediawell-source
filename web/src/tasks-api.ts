@@ -98,6 +98,7 @@ export type TaskBridge = {
   pauseBlocking?(vault: string): Promise<{ paused: true; vaultName: string; state: string | null }>;
   models(vault: string, kind?: string): Promise<Offers>;
   find(vaults: string[], request: FindRequest): Promise<FindAnswer>;
+  cancelFind(searchId: string): Promise<void>;
   itemRecord?(vault: string, path: string): Promise<ItemRecord>;
   recordStates?(vault: string, paths: string[]): Promise<Record<string, RecordState>>;
   /** Saved organisation (`_multiwell/selections.md`): what is saved and the revision a change names. */
@@ -128,7 +129,7 @@ export type ShelfBridge = {
 };
 /** meaning: by meaning, with the search model. words: exact words in records and transcripts, with no model. */
 export type FindMethod = 'meaning' | 'words' | 'names';
-export type FindRequest = { query?: string; picture?: string; kinds?: Kind[]; limit?: number; method?: FindMethod };
+export type FindRequest = { query?: string; picture?: string; kinds?: Kind[]; limit?: number; method?: FindMethod; searchId?: string };
 export type FindHit = {
   id: string; vault_id: string; path: string | null; name: string; kind: Kind; text: string | null;
   place: { start?: number; end?: number; page?: number; slide?: number; [key: string]: unknown }; score: number; similarity?: number;

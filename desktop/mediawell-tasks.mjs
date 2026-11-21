@@ -252,10 +252,10 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     if (!Array.isArray(ids) || !ids.length || request === null || typeof request !== 'object') throw new TypeError('Invalid search request.');
     const asked = Object.fromEntries(FIND_FIELDS.filter(name => request[name] !== undefined).map(name => [name, request[name]]));
     // A search of any method supersedes the file-name walk in this window.
-    nameSearch?.abort();
-    const search = asked.method === 'names' ? new AbortController() : null;
+    nameSearch?.controller.abort();
+    const search = asked.method === 'names' ? { id: request.searchId, controller: new AbortController() } : null;
     nameSearch = search;
-    const signal = search?.signal;
+    const signal = search?.controller.signal;
     const empty = { hits: [], vaults: [] };
     try {
       const names = asked.method === 'names';
@@ -287,6 +287,10 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     }
   }
 
+  function cancelFind(id) {
+    if (typeof id === 'string' && id === nameSearch?.id) nameSearch.controller.abort();
+  }
+
   return {
     ...verbs,
     searchReadiness: id => described(id, 'searchReadiness'),
@@ -295,6 +299,7 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     preparationTask,
     rebuildIndex,
     find,
+    cancelFind,
     // With a run id, Resume of that run (a recovery view); without, Run of the task's whole scope.
     run: (id, taskId, runId) => confirmed(id, 'askRun', runId === undefined ? { taskId } : { taskId, runId }, () => verbs.run(id, taskId, runId)),
     sample: (id, taskId, candidates) => confirmed(id, 'askSample', candidates === undefined ? { taskId } : { taskId, candidates }, () => verbs.sample(id, taskId, candidates)),
@@ -306,11 +311,11 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
   };
 }
 
-// The window's verbs. Each carries a vault id first; every call is validated as coming from the
+// The window's verbs. Most carry a vault id first; every call is validated as coming from the
 // trusted main frame. The tick is not one of them, and these are not in BROWSE_ACTIONS, so the
 // headless content broker does not reach them.
 export function installTaskIpc({ ipcMain, validateMain, authority }) {
-  const channels = [['rebuildIndex', []], ['pauseBlocking', []], ['find', ['request']], ...Object.entries(VERBS)];
+  const channels = [['rebuildIndex', []], ['pauseBlocking', []], ['find', ['request']], ['cancelFind', []], ...Object.entries(VERBS)];
   return channels.map(([verb, names]) => {
     const channel = `mediawell:task-${verb}`;
     ipcMain.handle(channel, (event, ...args) => {

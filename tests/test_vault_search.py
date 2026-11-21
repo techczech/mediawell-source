@@ -1139,6 +1139,8 @@ class RouteTests(SearchBase):
                         await asyncio.wait_for(stalled.wait(), 2)
                         first_disconnect.set()
                         waiting = asyncio.create_task(waiting_client.post(route, json=body))
+                        done, _ = await asyncio.wait([waiting], timeout=.05)
+                        self.assertFalse(done, 'the replacement is queued while the first directory read is held')
                         waiting_disconnect.set()
                         await asyncio.wait_for(waiting_seen.wait(), 1)
                         done, _ = await asyncio.wait([waiting], timeout=.25)

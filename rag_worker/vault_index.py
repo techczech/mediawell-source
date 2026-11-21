@@ -28,6 +28,7 @@ import threading
 import time
 from typing import Callable
 from urllib.parse import parse_qs
+from weakref import WeakValueDictionary
 
 from .desktop_config import DesktopError
 from .vault_record import RecordError
@@ -139,6 +140,17 @@ def _same_listed_name(store, item):
     return stat.S_ISREG(found.st_mode) and (found.st_size, found.st_mtime) == (item.size, item.mtime)
 
 
+def _acquire_name_walk(gate, wait_seconds, cancelled):
+    until = time.monotonic() + wait_seconds
+    while not cancelled():
+        remaining = max(0, until - time.monotonic())
+        if gate.acquire(timeout=min(.05, remaining)):
+            return True
+        if not remaining:
+            break
+    return False
+
+
 class VaultNotOpen(Exception):
     """Fixed text only: no path or catalogue content."""
 
@@ -159,6 +171,7 @@ class VaultIndexes:
         self._open = {}
         self._generations = {}      # counts each close: a search that spans one answers from nothing
         self._lock = threading.Lock()
+        self._name_walks = WeakValueDictionary()
 
     def _root(self, vault_id):
         if not isinstance(vault_id, str) or not ID.match(vault_id):
@@ -470,6 +483,7 @@ class VaultIndexes:
             return {'vault_id': place.vault_id, 'searched': False, 'message': message}
 
         deadline = time.monotonic() + NAME_SEARCH_SECONDS
+        wait_left = NAME_SEARCH_SECONDS
         results = {}
         for place in places:
             if cancelled():
@@ -479,7 +493,23 @@ class VaultIndexes:
             if time.monotonic() >= deadline:
                 results[place.vault_id] = [], unavailable(place, 'File name listing stopped before reaching this vault.')
                 continue
+            # Keep the gate with the filesystem work until it really ends. A stuck walk may still own
+            # this vault after a disconnect, but later requests can move on to other vaults.
+            with self._lock:
+                gate = self._name_walks.setdefault(place.vault_id, threading.Lock())
+            waiting_since = time.monotonic()
+            acquired = _acquire_name_walk(gate, wait_left, cancelled)
+            waited = time.monotonic() - waiting_since
+            wait_left = max(0, wait_left - waited)
+            deadline += waited      # time queued does not take away the remaining listing budget
+            if not acquired:
+                results[place.vault_id] = [], unavailable(place, 'An earlier listing of this vault is still running.')
+                continue
             try:
+                if cancelled():
+                    break
+                if not live(place):
+                    continue
                 store = _checked_store(place)
                 try:
                     results[place.vault_id] = _find_names_in(store, place.vault_id, query.casefold(), kinds, limit, deadline,
@@ -488,6 +518,8 @@ class VaultIndexes:
                     store.close()
             except (DesktopError, RecordError, OSError):
                 results[place.vault_id] = [], unavailable(place, "This vault's folders or record folder are not connected.")
+            finally:
+                gate.release()
 
         if cancelled():
             return {'hits': [], 'vaults': [], 'method': 'names'}

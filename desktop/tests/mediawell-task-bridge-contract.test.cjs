@@ -187,6 +187,7 @@ test('every preload task verb delivers its arguments through main to the engine'
     rebuildIndex: [[vaultId], taskCall('askRebuild'), taskCall('rebuildIndex', { nonce })],
     pauseBlocking: [[vaultId], taskCall('searchReadiness'), taskCall('pause', { runId: 'blocking-run' }, blockerId)],
     find: [[[vaultId], request], ['find', { ...request, vaults: [{ vaultId, ...place }] }]],
+    cancelFind: [['closed-search']],
   };
   const bridgeVerbs = Object.keys(contract).filter(verb => contract[verb].surface !== 'engine');
   assertVerbs('Bridge call expectations', [...Object.keys(cases), ...Object.keys(special)], bridgeVerbs);
@@ -292,9 +293,9 @@ for (const [response, verb] of [[1, 'grantSend'], [0, 'cancelSend']]) {
   });
 }
 
-test('new file-name searches and method changes abort the old walk and ignore its late reply', { timeout: 2000 }, async () => {
+test('new searches and screen cancellation abort the matching file-name walk and ignore late replies', { timeout: 2000 }, async () => {
   const { createTaskAuthority, installTaskIpc } = await import('../mediawell-tasks.mjs');
-  const started = Array.from({ length: 3 }, () => Promise.withResolvers());
+  const started = Array.from({ length: 4 }, () => Promise.withResolvers());
   const requests = [];
   const folder = { id: '1'.repeat(32), path: '/fixture/folder' };
   const place = { record: { path: '/fixture/record' }, folders: [folder], epoch: 7 };
@@ -335,4 +336,14 @@ test('new file-name searches and method changes abort the old walk and ignore it
   assert.deepEqual(await old, { hits: [], vaults: [] });
   assert.deepEqual(await recent, { hits: [], vaults: [] });
   assert.deepEqual(await exact, { hits, vaults: [{ vault_id: 'fixture', searched: true }] });
+
+  const open = tasks.find(ids, { query, method: 'names', searchId: 'open-search' });
+  const openRequest = await started[3].promise;
+  assert.equal('searchId' in openRequest.body, false, 'the request identifier stays in main');
+  await tasks.cancelFind('closed-search');
+  assert.equal(openRequest.signal.aborted, false, 'an earlier screen cannot cancel the current search');
+  await tasks.cancelFind('open-search');
+  assert.equal(openRequest.signal.aborted, true);
+  openRequest.answer.resolve(Response.json({ hits, vaults: coverage }));
+  assert.deepEqual(await open, { hits: [], vaults: [] });
 });
