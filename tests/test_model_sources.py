@@ -780,6 +780,7 @@ class LMStudioTests(Sources):
         self.assertIn('image', rows['made-up-vision']['reads'])
         self.assertNotIn('image', rows['made-up-text']['reads'])
         self.assertEqual(rows['made-up-text']['runs'], THIS_MAC)
+        self.assertEqual(rows['made-up-text']['name'], 'made-up-text')
         self.assertEqual([row['id'] for row in self.verb('models', kind='image')['models'] if row['source'] == 'lmstudio'], ['made-up-vision'])
         server.close()
         self.lm.seen_at = None
@@ -808,7 +809,9 @@ class LMStudioTests(Sources):
         self.assertNotIn('Authorization', posts[0]['headers'])
         self.assertEqual(self.provider.connections, 0)
         self.assertEqual(self.main.requests, [], 'main was not asked: no key is involved')
-        self.assertNotIn('provider', self.store().load(f'{ONE}/a.txt').machine_entry('description')['active'])
+        entry = self.store().load(f'{ONE}/a.txt').machine_entry('description')['active']
+        self.assertNotIn('provider', entry)
+        self.assertEqual(entry['model'], 'made-up-text (LM Studio)')
 
     def test_an_address_off_this_mac_is_refused(self):
         write(self.one, 'a.txt')
