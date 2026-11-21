@@ -263,7 +263,8 @@ def _same(store, expected, folder=None):
 def _checked_store(place):
     """The vault's record store, proven to be the folders main checked. The caller closes it."""
     try:
-        store = RecordStore.for_vault(place.record['path'], {folder['id']: folder['path'] for folder in place.folders})
+        store = RecordStore.for_vault(place.record['path'], {folder['id']: folder['path'] for folder in place.folders},
+                                      beside_folders=[folder['id'] for folder in place.folders if folder.get('placement') == 'beside'])
     except (OSError, RecordError):
         raise DesktopError('The record folder or a vault folder is not available.') from None
     try:

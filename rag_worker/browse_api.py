@@ -106,6 +106,7 @@ class GrantRequest(BaseModel):
     operationId: StrictStr | None = Field(default=None, pattern=ID)
     # Vault pool only: which vault's folder this is, so what is made of its files goes under its record.
     vault: VaultPlace | None = None
+    sidecars: bool = False
 
 
 class RevokeRequest(BaseModel):
@@ -171,6 +172,44 @@ class TaskFolder(BaseModel):
     path: StrictStr = Field(min_length=2, max_length=1023)
     device: StrictStr = Field(pattern=r'^[0-9]{1,20}$')
     inode: StrictStr = Field(pattern=r'^[0-9]{1,20}$')
+    placement: Literal['beside'] | None = None
+
+
+class KeptCopyRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    operation: Literal['plan', 'start', 'status', 'pause', 'discard', 'library-records']
+    source: RecordPlace | None = None
+    support: RecordPlace | None = None
+    id: StrictStr | None = Field(default=None, pattern=ID)
+    identity: dict[str, StrictStr] | None = None
+
+
+@control.post('/kept-copy')
+async def kept_copy(request: Request):
+    _authorised(request)
+    body = await _body(request, KeptCopyRequest)
+    from . import kept_copy as copies
+
+    def dispatch():
+        if body.operation == 'status' and body.id:
+            return copies.jobs.status(body.id)
+        if body.operation == 'pause' and body.id:
+            copies.jobs.pause(body.id)
+            return {'paused': True}
+        if body.operation == 'library-records' and body.support:
+            return copies.library_records(body.support.model_dump())
+        if body.operation == 'discard' and body.id and body.support and body.identity:
+            copies.discard(body.support.model_dump(), body.id, body.identity)
+            return {'discarded': True}
+        if body.source and body.support:
+            if body.operation == 'plan':
+                return copies.plan(body.source.model_dump(), body.support.model_dump())
+            if body.operation == 'start' and body.id:
+                copies.jobs.start(body.source.model_dump(), body.support.model_dump(), body.id)
+                return {'started': True}
+        raise HTTPException(422, 'Invalid request. Check the selected values and retry.')
+
+    return await run_in_threadpool(_unlocked, dispatch)
 
 
 class TaskRequest(BaseModel):
@@ -340,7 +379,7 @@ async def grant(request: Request):
         # A vault grant binds off the event loop: a disk that stops answering must not hold up the
         # cancel main sends when it gives up on this grant.
         if body.pool == 'vault':
-            return await run_in_threadpool(registry.grant, *arguments)
+            return await run_in_threadpool(registry.grant, *arguments, sidecars=True) if body.sidecars else await run_in_threadpool(registry.grant, *arguments)
         return registry.grant(*arguments)
     except BrowseError as error:
         _refuse(error)

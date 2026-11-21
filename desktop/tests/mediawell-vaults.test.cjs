@@ -106,6 +106,60 @@ const tree = async folder => {
   return found.sort();
 };
 
+test('Keep a copy registers only the verified folder in the selected vault', async t => {
+  const { authority, folder, newVault, runtime, support, stored } = await fixture(t);
+  const original = await folder('Originals');
+  const source = await newVault('Source', [original]);
+  await authority.open(source.vaultId);
+  let request;
+  const control = runtime.browseControl.bind(runtime);
+  runtime.browseControl = async (route, body) => {
+    if (route !== 'kept-copy') return control(route, body);
+    if (body.operation === 'plan') {
+      assert.equal(body.source.path, original);
+      assert.equal(body.support.path, support);
+      return Response.json({ needed: 4, free: 4096, total: 1 });
+    }
+    if (body.operation === 'start') {
+      request = body;
+      return Response.json({ started: true });
+    }
+    if (body.operation === 'library-records') {
+      const record = path.join(support, 'kept-copies', 'library-records');
+      await fs.mkdir(record, { recursive: true });
+      const info = await fs.stat(record, { bigint: true });
+      return Response.json({ path: record, device: String(info.dev), inode: String(info.ino) });
+    }
+    assert.equal(body.operation, 'status');
+    assert.equal(body.id, request.id);
+    const copied = path.join(support, 'kept-copies', body.id, 'files');
+    await fs.mkdir(copied, { recursive: true });
+    await fs.writeFile(path.join(copied, 'one.txt'), await fs.readFile(path.join(original, 'one.txt')));
+    const info = await fs.stat(copied, { bigint: true });
+    return Response.json({ state: 'complete', copy: { path: copied, device: String(info.dev), inode: String(info.ino) } });
+  };
+  const sourceId = source.folders[0].folderId;
+  assert.deepEqual(await authority.keepCopyPlan(source.vaultId, sourceId), { needed: 4, free: 4096, total: 1 });
+  const { id } = await authority.keepCopyStart(source.vaultId, sourceId, null);
+  let result;
+  for (let n = 0; n < 50; n++) {
+    result = authority.keepCopyStatus(id);
+    if (result.state !== 'copying') break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  assert.equal(result.state, 'complete');
+  const { vaults } = await stored();
+  assert.equal(vaults[0].folders[0].path, original);
+  const library = vaults.find(vault => vault.id === result.vaultId);
+  assert.equal(library.name, 'My library');
+  assert.equal(library.folders[0].placement, 'beside');
+  assert.deepEqual(library.folders[0].keptFrom, { vaultId: source.vaultId, folderId: sourceId });
+  await authority.open(library.id);
+  assert.equal((await authority.workPlace(library.id)).folders[0].placement, 'beside');
+  assert.equal(runtime.grants.at(-1).sidecars, true);
+  assert.equal(await fs.readFile(path.join(original, 'one.txt'), 'utf8'), 'kept');
+});
+
 test('file name search checks saved grants and omits a vault released during the read', async t => {
   const { createTaskAuthority } = await import('../mediawell-tasks.mjs');
   const { authority, newVault, folder, runtime } = await fixture(t);

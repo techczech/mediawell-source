@@ -5,7 +5,7 @@ import type { BrowseLocationState } from './mediawell-browse-types';
 export type AwayReason = 'not-connected' | 'moved' | 'replaced' | 'no-access' | 'try-again';
 type Place = { name: string; displayPath: string; disk: string | null };
 export type Standing = { state: 'available' } | { state: 'away'; reason: AwayReason };
-export type VaultFolder = Place & Standing & { folderId: string };
+export type VaultFolder = Place & Standing & { folderId: string; keptAt?: string; copiedFrom?: { vaultId: string; folderId: string } };
 export type VaultRecord = Place & Standing;
 export type VaultView = {
   vaultId: string; name: string; createdAt: string; lastOpenedAt: string | null; localOnly: boolean;
@@ -16,8 +16,17 @@ export type Pick = Place & { pick: string };
 export type Suggestion = { suggestion: Pick | null; existing: Place | null };
 type Saved = { durabilityUnconfirmed?: true };
 
+export type CopyProgress =
+  | { state: 'copying'; total: number; files: number; bytes: number; needed: number }
+  | { state: 'failed'; detail: string }
+  | { state: 'complete'; vaultId: string };
+
 export type VaultBridge = {
   list(): Promise<{ vaults: VaultView[] }>;
+  keepCopyPlan?(vault: string, folder: string): Promise<{ total: number; needed: number; free: number }>;
+  keepCopyStart?(vault: string, folder: string, target: string | null): Promise<{ id: string }>;
+  keepCopyStatus?(id: string): Promise<CopyProgress>;
+  keepCopyPause?(id: string): Promise<void>;
   chooseFolders(): Promise<{ chosen: boolean; picks: Pick[] }>;
   chooseRecordFolder(): Promise<{ chosen: false } | ({ chosen: true } & Pick)>;
   suggestRecordFolder(name: string, picks: string[]): Promise<Suggestion>;

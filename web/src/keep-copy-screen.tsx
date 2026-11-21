@@ -1,0 +1,103 @@
+// Keep a complete copy in a chosen vault and report only the engine's acknowledged progress.
+import { useEffect, useState } from 'react';
+import { CopySetup, CopySpace, copySize } from './keep-copy-layout';
+import { AppWindow } from './app-window';
+import type { FolderShell } from './folder-screen';
+import { vaultBridge, vaultRefusal, type CopyProgress, type VaultFolder, type VaultView } from './vault-api';
+import './keep-copy.css';
+
+const number = (value: number) => value.toLocaleString('en-GB');
+
+export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, hidden, onProgress }: {
+  source: string; folder: VaultFolder; vaults: VaultView[]; shell: FolderShell; onBack: () => void;
+  onOpen: (vault: string) => void; hidden: boolean; onProgress: (progress: CopyProgress | null) => void;
+}) {
+  const bridge = vaultBridge();
+  const [plan, setPlan] = useState<{ total: number; needed: number; free: number } | null>(null);
+  const [target, setTarget] = useState('');
+  const [job, setJob] = useState<string | null>(null);
+  const [progress, setProgress] = useState<CopyProgress | null>(null);
+  const [starting, setStarting] = useState(false);
+  const [error, setError] = useState('');
+  const [paused, setPaused] = useState(false);
+  useEffect(() => {
+    let live = true;
+    void bridge?.keepCopyPlan?.(source, folder.folderId).then(
+      answer => { if (live) setPlan(answer); },
+      failure => { if (live) setError(vaultRefusal(failure, 'MultiWell could not read the source folder.')); },
+    );
+    return () => { live = false; };
+  }, [bridge, source, folder.folderId]);
+  useEffect(() => {
+    if (!job) return;
+    let live = true;
+    let timer: ReturnType<typeof setTimeout>;
+    const poll = async () => {
+      try {
+        const answer = await bridge!.keepCopyStatus!(job);
+        if (!live) return;
+        setProgress(answer);
+        onProgress(answer);
+        if (answer.state === 'copying') timer = setTimeout(() => void poll(), 250);
+      } catch (failure) {
+        if (!live) return;
+        setError(vaultRefusal(failure, 'MultiWell could not read the copy progress.'));
+      }
+    };
+    void poll();
+    return () => { live = false; clearTimeout(timer); };
+  }, [bridge, job, onProgress]);
+  useEffect(() => {
+    if (!hidden && progress?.state === 'complete') onOpen(progress.vaultId);
+  }, [hidden, onOpen, progress]);
+  const start = async () => {
+    if (!bridge?.keepCopyStart) return;
+    setError(''); setStarting(true); setPaused(false);
+    try {
+      const started = await bridge.keepCopyStart(source, folder.folderId, target || null);
+      setJob(started.id);
+      const initial: CopyProgress = { state: 'copying', files: 0, total: plan?.total ?? 0, bytes: 0, needed: plan?.needed ?? 0 };
+      setProgress(initial); onProgress(initial);
+    } catch (failure) { setError(vaultRefusal(failure, 'MultiWell could not start the copy.')); }
+    finally { setStarting(false); }
+  };
+  const pause = async () => {
+    if (!job) return;
+    try { setPaused(true); await bridge!.keepCopyPause!(job); }
+    catch (failure) { setPaused(false); setError(vaultRefusal(failure, 'MultiWell could not pause the copy.')); }
+  };
+  const insufficient = !!plan && plan.needed > plan.free;
+  const title = job ? `Keeping a copy of ${folder.name}` : `Keep a copy of ${folder.name} in MultiWell?`;
+  const destinations = vaults.filter(vault => vault.name.toLowerCase() !== 'my library');
+  return <div className="mw-keep-window" hidden={hidden}>
+    <AppWindow back={{ label: 'Back to the folder', onBack }} location={<h1>{job ? 'Working' : 'Keep a copy'}</h1>} find={null}
+      bindings={shell.bindings} onPalette={shell.onPalette} onCheat={shell.onCheat} onSettings={shell.onSettings}>
+      <section className="mw-keep-copy" aria-label={job ? 'Working' : 'Keep a copy'} data-keep-copy>
+        {!job && <CopySetup title={title} bytes={plan?.needed} settings={shell.onSettings}
+          destination={<label>Keep in <select value={target} onChange={event => setTarget(event.target.value)}><option value="">My library</option>
+            {destinations.map(vault => <option key={vault.vaultId} value={vault.vaultId}>{vault.name}</option>)}</select></label>}
+          space={<>{plan ? <CopySpace needed={plan.needed} free={plan.free} verb="Keep a copy" /> : !error && <p role="status">Checking the space this folder needs…</p>}
+            {plan?.total === 0 && <p role="status">There are no supported files to copy.</p>}</>}
+          actions={<div className="pt-actions"><button type="button" className="vs-btn" onClick={onBack}>Not now</button>
+            <button type="button" className="vs-btn pri" disabled={!plan?.total || insufficient || starting} onClick={() => void start()}>Keep a copy</button></div>}
+        />}
+        {job && <div className="kc-work"><h2>{title}</h2>
+        {progress?.state === 'copying' && <>
+          <p role="status">{number(progress.files)} of {number(progress.total)} files copied and verified. {copySize(progress.bytes)} copied.</p>
+          <progress aria-label="Files copied and verified" max={progress.total || 1} value={progress.files} />
+          <p>You can keep browsing while MultiWell is open.</p>
+          <div className="pt-actions"><button type="button" className="vs-btn" disabled={paused} onClick={() => void pause()}>Pause</button>
+            <button type="button" className="vs-btn" onClick={onBack}>Back to the folder</button></div>
+        </>}
+        {progress?.state === 'failed' && <>
+          <p role="alert">{progress.detail}</p>
+          <div className="pt-actions"><button type="button" className="vs-btn pri" disabled={starting} onClick={() => void start()}>{paused ? 'Resume' : 'Keep a copy'}</button>
+            <button type="button" className="vs-btn" onClick={onBack}>Back to the folder</button></div>
+        </>}
+        {progress?.state === 'complete' && <p role="status">The copy was verified and kept.</p>}
+        </div>}
+        {error && <p role="alert">{error}</p>}
+      </section>
+    </AppWindow>
+  </div>;
+}
