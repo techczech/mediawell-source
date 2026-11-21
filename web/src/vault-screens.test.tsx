@@ -2,9 +2,7 @@
 // `archiveDesktop.vaults`. Never imported by the application entry. Open it with a hash:
 //   #check            runs every assertion below and writes PASS or the failures into #result
 //   #<scene>          drives the real app to one drawn state and stops, for a screenshot
-// Run: in web/, `npx vite build --config vite.fixture.config.ts` (writes /tmp/mwfixture), then
-//   chrome-headless-shell --no-sandbox --allow-file-access-from-files --virtual-time-budget=90000 --dump-dom \
-//     file:///tmp/mwfixture/src/vault-screens.test.html#check      (add --screenshot=<png> for a scene)
+// Run from the repo root with `~/.local/bin/agent-run -- npm run test:renderer`.
 // Scenes: first, normal, missing, newvault-empty, newvault-ready, newvault-changed, newvault-inside, newvault-taken,
 //         vault-all, vault-one, vault-missing, vault-recordaway, vault-busy, switcher, switcher-few, switcher-missing,
 //         files-raw, files-away, files-empty (Files with a fake `archiveDesktop.tasks`: record reads, captions, the way into work),

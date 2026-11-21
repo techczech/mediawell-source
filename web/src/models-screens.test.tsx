@@ -2,9 +2,7 @@
 // `archiveDesktop.modelShelf` and a fake engine over fetch. Never imported by the application entry. Open with a hash:
 //   #check            runs every assertion below and writes PASS or the failures into #result
 //   #<scene>          draws one state and stops, for a screenshot
-// Run: in web/, `npx vite build --config vite.fixture.config.ts` (writes /tmp/mwfixture), then
-//   chrome-headless-shell --no-sandbox --allow-file-access-from-files --virtual-time-budget=60000 --dump-dom \
-//     file:///tmp/mwfixture/src/models-screens.test.html#check      (add --screenshot=<png> for a scene)
+// Run from the repo root with `~/.local/bin/agent-run -- npm run test:renderer`.
 // Scenes: work-fresh work-usual work-running work-waiting work-review work-localoff
 //         process-attention process-mixed process-review process-fresh   (contract `process`, its four states)
 //         blocker-active blocker-none blocker-unknown blocker-queued blocker-closed   (contract `blocker`; closed: its vault is not open)

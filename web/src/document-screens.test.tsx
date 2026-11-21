@@ -1,6 +1,6 @@
 // Renderer fixture for the Document screen: the real folder screen and controller on a synthetic folder, never imported
-// by the application entry. desktop/tests/document-screen.browser.cjs builds and serves it with a fake engine that
-// answers over HTTP under the app's page policy, and drives it. `window.fixtureBrowse` is how a test asks for a page.
+// by the application entry. Run from the repo root with `~/.local/bin/agent-run -- npm run test:renderer`.
+// Its browser driver serves a fake engine over HTTP under the app's page policy and drives `window.fixtureBrowse`.
 import { useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import { useBrowse, type BrowseController } from './mediawell-browse-controller';
