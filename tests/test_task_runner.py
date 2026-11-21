@@ -1854,6 +1854,33 @@ class RunOwnershipTests(Base):
                     self.assertTrue(self.manager.busy())
         self.assertEqual(len(self.manager.started), 1 + len(self.RUN_VERBS) * len(foreign), 'nothing was started for it')
 
+    def test_list_tick_and_run_neither_show_nor_act_on_a_run_naming_another_vault(self):
+        write(self.one, 'a.txt')
+        task = self.verb('create', spec=spec())
+        with vault_store(self.place()):
+            plan = runner._plan_of(self.OTHER, task, [runner._current(task)])
+            foreign = {state: ledger.new_run(task['id'], 'run', plan, state) for state in ('running', 'queued', 'paused')}
+        before = {run_id: self.read(self.place(), run_id) for run_id in foreign.values()}
+        self.assertIsNone(self.verb('list')[0]['lastRun'], "another vault's run is not this task's last run")
+        self.assertEqual(self.verb('tick', idleSeconds=10 ** 6), {'started': None}, 'nothing of its is settled or started')
+        self.assertEqual(self.manager.started, [])
+        started = self.verb('run', taskId=task['id'])
+        self.assertNotIn(started['runId'], foreign.values(), 'Run starts its own run rather than resuming that one')
+        self.assertEqual(self.manager.started[-1]['run_id'], started['runId'])
+        self.assertEqual(self.verb('list')[0]['lastRun']['runId'], started['runId'])
+        self.assertEqual({run_id: self.read(self.place(), run_id) for run_id in foreign.values()}, before)
+
+    def test_a_sample_does_not_reuse_the_items_of_another_vaults_sample(self):
+        write(self.one, 'a.txt')
+        task = self.verb('create', spec=spec())
+        with vault_store(self.place()):
+            plan = runner._plan_of(self.OTHER, task, [runner._current(task)])
+            elsewhere = ledger.new_run(task['id'], 'sample', plan, 'finished')
+            ledger.plan_items(elsewhere, [runner.Original(f'{ONE}/elsewhere.txt', 'text', 0, 0)], 1)
+        sample = self.verb('sample', taskId=task['id'])['runId']
+        self.work(sample)
+        self.assertEqual([row['path'] for row in self.verb('sampleResults', runId=sample)['items']], [f'{ONE}/a.txt'])
+
     def test_another_vaults_own_run_answers_under_its_grant_and_not_under_this_one(self):
         write(self.three, 'a.txt')
         b = self.place_b()

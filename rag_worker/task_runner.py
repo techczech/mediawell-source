@@ -611,13 +611,19 @@ def _embedded(work, job, ref, run, send, sample, still_ours):
                     'model': model_info(ref).name, 'provider': None}
 
 
+def _runs_of(vault_id, task_id=None, states=None, mode=None):
+    """The ledger's runs whose plan names this vault. A vault's ledger is its own index, so a run naming another vault
+    is there only if the index was copied or carried over; it is never listed, settled, resumed or scheduled here."""
+    return [run for run in ledger.runs(task_id, states, mode) if run['plan'].get('vault_id') == vault_id]
+
+
 def _planned_entries(store, run):
     plan = run['plan']
     if plan.get('paths') is not None:
         return resolve(store, {'type': 'selection', 'paths': plan['paths']}) if plan['paths'] else []
     if run['mode'] != 'sample':
         return resolve(store, plan['scope'])
-    for earlier in reversed(ledger.runs(run['task_id'], mode='sample')):
+    for earlier in reversed(_runs_of(plan.get('vault_id'), run['task_id'], mode='sample')):
         if earlier['id'] != run['id'] and earlier['planned'] and earlier['plan']['scope_digest'] == plan['scope_digest']:
             first = [row for row in ledger.items(earlier['id']) if row['candidate'] == 0]
             return [Original(row['path'], row['kind'], 0, 0) for row in first]  # the same five, so tries compare
@@ -797,6 +803,9 @@ class TaskRuns:
             return ledger.run(run['id'])
         return run
 
+    def _runs(self, task_id=None, states=None, mode=None):
+        return _runs_of(self.place.vault_id, task_id, states, mode)
+
     def _task_of(self, run):
         return next((task for task in self.tasks.list() if task['id'] == run['task_id']), None)
 
@@ -901,7 +910,7 @@ class TaskRuns:
         target = self._task_run(task, runId) if runId is not None else None
         if not self._may_send([_current(task)]):
             return {'asks': False}
-        for run in [target] if target else ledger.runs(task['id'], mode='run'):
+        for run in [target] if target else self._runs(task['id'], mode='run'):
             run = self._settled(run)
             if run['state'] == 'preparing':
                 return self._preparing(run)
@@ -965,11 +974,11 @@ class TaskRuns:
     # -- verbs
     def list(self):
         latest, paused_retries = {}, {}
-        for run in ledger.runs(mode='run'):
+        for run in self._runs(mode='run'):
             task_id = run['task_id']
             latest[task_id] = run
             # A newer full run can become lastRun while this retry still awaits its own Resume.
-            if run['state'] == 'paused' and is_retry(run) and run['plan'].get('vault_id') == self.place.vault_id:
+            if run['state'] == 'paused' and is_retry(run):
                 paused_retries[task_id] = run
         tasks = []
         for task in self.tasks.list():
@@ -1011,7 +1020,7 @@ class TaskRuns:
             ledger.set_trigger(run['id'], 'person')
             self._launch(run['id'])
             return self.status(run['id'])
-        for run in ledger.runs(task['id'], mode='run'):
+        for run in self._runs(task['id'], mode='run'):
             run = self._settled(run)
             if run['state'] in ledger.ACTIVE:
                 return self._view(run)
@@ -1134,7 +1143,7 @@ class TaskRuns:
             raise TaskError(RETRY_NOT_FAILED)
         if run is None and ledger.outstanding_among(task['id'], task['label'], paths) != set(paths):
             raise TaskError(RETRY_NOT_OUTSTANDING)
-        if any(self._settled(other)['state'] in (*ledger.ACTIVE, 'asking', 'queued') for other in ledger.runs(task['id'])):
+        if any(self._settled(other)['state'] in (*ledger.ACTIVE, 'asking', 'queued') for other in self._runs(task['id'])):
             raise TaskError(RETRY_BUSY)
         return task, list(paths), {'retry_of': runId}
 
@@ -1651,7 +1660,7 @@ class TaskRuns:
     def _search_run(self):
         """Which run Make searchable is, and its state, so the window does not have to guess it from the task list."""
         task = self._search_task()
-        runs = ledger.runs(task['id'], mode='run') if task else []
+        runs = self._runs(task['id'], mode='run') if task else []
         return {'taskId': task['id'], 'runId': runs[-1]['id'], 'state': runs[-1]['state']} if runs else None
 
     def searchCoverage(self):
@@ -1735,17 +1744,17 @@ class TaskRuns:
             raise TaskError('Idle time is not a number.')
         if self.manager.busy():
             return {'started': None}
-        for run in ledger.runs(states=[*ledger.ACTIVE]):
+        for run in self._runs(states=[*ledger.ACTIVE]):
             self._settled(run)
-        for run in ledger.runs(states=['queued', 'waiting']):
+        for run in self._runs(states=['queued', 'waiting']):
             if not self._schedule_allows(run, idleSeconds):
                 continue
             self._launch(run['id'])
             if ledger.run(run['id'])['state'] == 'starting':
                 return {'started': run['id']}
-        held = {run['task_id'] for run in ledger.runs(states=[*ledger.ACTIVE, *ledger.RESUMABLE])}
+        held = {run['task_id'] for run in self._runs(states=[*ledger.ACTIVE, *ledger.RESUMABLE])}
         ran, refused = set(), set()
-        for run in ledger.runs(mode='run'):
+        for run in self._runs(mode='run'):
             (refused if run['state'] == 'refused' else ran).add(run['plan']['label'])
         for task in self.tasks.list():
             if task['id'] in held or task['label'] in refused:
