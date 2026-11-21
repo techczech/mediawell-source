@@ -9,7 +9,7 @@ import './mediawell-settings-window.css';
 import { formatBytes } from './mediawell-setup-model';
 import { plural } from './vault-api';
 import { ModelsSettingsPage } from './models-settings-page';
-type StorageSummary = { bytes: number; folders: { id: string; name: string; vault: string }[] };
+type StorageSummary = { bytes: number; folders: { id: string; name: string; vault: string | null; sizeUnavailable?: true }[] };
 declare global {
   interface Window {
     bridleSettings: SettingsBridge;
@@ -33,8 +33,9 @@ function StoragePage() {
     <p role="status">{failed ? 'MultiWell could not read how much space kept copies use.'
       : summary ? `${plural(summary.folders.length, 'folder')}, ${formatBytes(summary.bytes)}, in MultiWell storage on this Mac.`
         : 'Checking the space kept copies use…'}</p>
+    {summary?.folders.some(folder => folder.sizeUnavailable) && <p>The total excludes folders MultiWell could not measure.</p>}
     {!!summary?.folders.length && <details><summary>Show them</summary>
-      <ul>{summary.folders.map(folder => <li key={folder.id}>{folder.name} · {folder.vault}</li>)}</ul>
+      <ul>{summary.folders.map(folder => <li key={folder.id}>{folder.name}{folder.vault && ` · ${folder.vault}`}{folder.sizeUnavailable && ' · Size unavailable'}</li>)}</ul>
     </details>}
   </section>;
 }

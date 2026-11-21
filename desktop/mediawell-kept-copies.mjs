@@ -9,7 +9,7 @@ const identity = ({ id, device, inode }) => ({ id, device, inode });
 
 export function keptCopies(runtime, support, register) {
   let job = null;
-  const call = async (operation, value) => engineJson(await runtime.browseControl('kept-copy', { operation, ...value }));
+  const call = async (operation, value, options) => engineJson(await runtime.browseControl('kept-copy', { operation, ...value }, options));
   const store = async () => {
     const { path, device, inode } = await checkedBrowseRoot(support);
     return { path, device, inode };
@@ -39,7 +39,8 @@ export function keptCopies(runtime, support, register) {
           if (reply.state === 'complete') {
             published = reply.copy;
             const vault = kept ? target : await register({ id, copy: published, target, owner, token, name: owner.name, root });
-            active.view = { state: 'complete', vaultId: vault };
+            active.view = { state: 'complete', vaultId: vault,
+              ...(kept && reply.keptAside?.length ? { keptAside: reply.keptAside } : {}) };
             return;
           }
           active.view = { state: 'copying', files: reply.files ?? 0, total: reply.total ?? 0, bytes: reply.bytes ?? 0, needed: reply.needed ?? 0 };
@@ -60,21 +61,27 @@ export function keptCopies(runtime, support, register) {
     busy,
     plan: async source => call('plan', { source, support: await store() }),
     start: (source, target, owner) => start(source, { target, owner }),
-    updatePlan: async (source, kept) => call('update-plan', { source, kept: identity(kept), support: await store() }),
+    updatePlan: async (source, kept, signal) => call('update-plan', { source, kept: identity(kept), support: await store() }, { signal }),
     update: (source, target, kept) => start(source, { target, kept }),
+    sweep: async registered => call('sweep', { support: await store(), registered }),
     checkRemoval: async kept => call('remove-check', { kept: identity(kept), support: await store() }),
     remove: async kept => call('remove', { kept: identity(kept), support: await store() }),
     async storage(vaults) {
-      let bytes = 0;
-      const folders = [];
-      const root = await store();
+      const registered = new Map();
       for (const vault of vaults) {
-        const kept = vault.folders.filter(folder => folder.placement === 'beside');
-        if (!kept.length) continue;
-        bytes += (await call('storage', { entries: kept.map(identity), support: root })).bytes;
-        folders.push(...kept.map(folder => ({ id: folder.id, name: folder.keptName, vault: vault.name })));
+        for (const folder of vault.folders) {
+          if (folder.placement === 'beside') registered.set(folder.id, { folder, vault: vault.name });
+        }
       }
-      return { bytes, folders };
+      const { folders } = await call('storage', { support: await store() });
+      return { bytes: folders.reduce((sum, folder) => sum + (folder.bytes ?? 0), 0), folders: folders.map(entry => {
+        const known = registered.get(entry.id);
+        if (known && known.folder.device === entry.device && known.folder.inode === entry.inode) {
+          return { id: entry.id, name: known.folder.keptName, vault: known.vault, ...(entry.bytes === null ? { sizeUnavailable: true } : {}) };
+        }
+        return { id: entry.id, name: entry.marked ? 'Unregistered kept folder' : 'Unmarked folder in copy storage', vault: null,
+          ...(entry.bytes === null ? { sizeUnavailable: true } : {}) };
+      }) };
     },
     status(id) {
       if (!job || job.id !== id) throw new BrowseRefused('This copy is no longer in progress.');

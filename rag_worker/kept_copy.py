@@ -1,37 +1,33 @@
 """Private, descriptor-bound storage for verified copies of vault folders."""
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
-import shutil
+from secrets import token_hex
 import stat
 import threading
 import unicodedata
 
-from .desktop_config import DesktopError
+from .kept_copy_files import (
+    CHUNK, CopyError, digest_at, fd_identity, read_json, replace_json, signature, stat_at, storage_walk, write_json,
+)
 from .task_scope import readable
-from .vault_record import _fsync, _is_reserved, _open_dir, _open_root, _walk, is_sidecar
+from .vault_record import _fsync, _is_reserved, _open_dir, _open_root, _walk, check_rel, is_sidecar, RecordError
 
 ROOT = 'kept-copies'
+MARKER = '.multiwell-kept-copy'
+RECEIPT = '.receipt.json'
+JOURNAL = '.update-journal'
 ID = re.compile(r'[0-9a-f]{32}\Z')
 MAX_FILES = 100_000
 MAX_DEPTH = 32
-CHUNK = 1024 * 1024
-
-
-class CopyError(DesktopError):
-    """Fixed messages safe to show in the window."""
 
 
 def free_bytes(fd):
     space = os.fstatvfs(fd)
     return space.f_bavail * space.f_frsize
-
-
-def signature(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
 @contextmanager
@@ -70,13 +66,58 @@ def storage(support, create=False):
             os.close(fd)
 
 
-def separate(source, support):
-    one, two = Path(source['path']), Path(support['path'])
-    if one == two or one in two.parents or two in one.parents:
+def marker_contents(envelope, identifier):
+    dev, inode = fd_identity(envelope)
+    return f'MultiWell kept copy 1 {identifier} {dev} {inode}\n'.encode('ascii')
+
+
+def marked(envelope, identifier):
+    try:
+        fd = os.open(MARKER, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=envelope)
+    except OSError:
+        return False
+    try:
+        info = os.fstat(fd)
+        return (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                and os.read(fd, 256) == marker_contents(envelope, identifier))
+    finally:
+        os.close(fd)
+
+
+def mark(envelope, identifier):
+    if marked(envelope, identifier):
+        return
+    fd = os.open(MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=envelope)
+    with os.fdopen(fd, 'wb') as output:
+        output.write(marker_contents(envelope, identifier))
+        output.flush()
+        _fsync(output.fileno())
+    _fsync(envelope)
+
+
+
+def contains_ancestor(fd, expected):
+    current = os.dup(fd)
+    try:
+        while True:
+            identity = fd_identity(current)
+            if identity == expected:
+                return True
+            parent = _open_dir('..', current, False)
+            os.close(current)
+            current = parent
+            if fd_identity(current) == identity:
+                return False
+    finally:
+        os.close(current)
+
+
+def separate(start, target):
+    if contains_ancestor(start, fd_identity(target)) or contains_ancestor(target, fd_identity(start)):
         raise CopyError('Choose a source folder separate from MultiWell storage.')
 
 
-def inventory(root):
+def inventory(root, watch=lambda: None):
     items = {}
 
     def walk(fd, path):
@@ -84,6 +125,7 @@ def inventory(root):
             raise CopyError('This folder has files nested too deeply to keep a copy.')
         with os.scandir(fd) as listed:
             for entry in sorted(listed, key=lambda child: child.name):
+                watch()
                 name = entry.name
                 where = path + (name,)
                 if name.startswith('.') or _is_reserved(name):
@@ -111,18 +153,10 @@ def inventory(root):
 
 
 def plan(source, support):
-    separate(source, support)
     with checked_root(source) as start, checked_root(support, private=True) as target:
+        separate(start, target)
         items = inventory(start)
         return {'needed': sum(value[2] for value in items.values()), 'free': free_bytes(target), 'total': len(items)}
-
-
-def digest_at(parent, name):
-    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-    with os.fdopen(os.open(name, flags, dir_fd=parent), 'rb') as stream:
-        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-            raise CopyError('A file changed while MultiWell was reading it.')
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
 def copy_one(source, target, parts, expected, watch=lambda: None):
@@ -149,22 +183,15 @@ def copy_one(source, target, parts, expected, watch=lambda: None):
                 if size != expected[2] or signature(os.fstat(original.fileno())) != expected:
                     raise CopyError('A file changed while MultiWell was copying it.')
             digest = sha.hexdigest()
-            if digest_at(dest, name) != digest:
+            if digest_at(dest, name, watch) != digest:
                 raise CopyError('MultiWell could not verify a copied file.')
             _fsync(dest)
-            return {'bytes': size, 'sha256': digest}
+            return {'bytes': size, 'sha256': digest, 'sourceMtimeNs': expected[3],
+                    'keptSignature': list(signature(stat_at(dest, name)))}
         finally:
             os.close(dest)
     finally:
         os.close(parent)
-
-
-def write_receipt(envelope, entries):
-    fd = os.open('.receipt.json', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=envelope)
-    with os.fdopen(fd, 'w') as output:
-        json.dump(entries, output, ensure_ascii=False)
-        output.flush()
-        _fsync(output.fileno())
 
 
 def checked_id(value):
@@ -193,8 +220,8 @@ def copy_folder(source, support, identifier, progress, watch=lambda: None):
     """Publish only a complete, fsynced, SHA-verified directory. The caller registers its identity."""
     identifier = checked_id(identifier)
     pending = '.pending-' + identifier
-    separate(source, support)
     with checked_root(source) as start, checked_root(support, private=True) as target:
+        separate(start, target)
         items = inventory(start)
         if not items:
             raise CopyError('This folder has no supported files to copy.')
@@ -203,17 +230,11 @@ def copy_folder(source, support, identifier, progress, watch=lambda: None):
             raise CopyError('There is not enough space to keep this copy.')
         check_names(items)
         with storage(support, create=True) as root:
-            if not shutil.rmtree.avoids_symlink_attacks:
-                raise CopyError('This computer cannot safely clean up an interrupted copy.')
-            for name in os.listdir(root):
-                if name.startswith('.pending-') and ID.fullmatch(name[9:]):
-                    old = os.stat(name, dir_fd=root, follow_symlinks=False)
-                    if stat.S_ISDIR(old.st_mode) and old.st_uid == os.getuid() and not old.st_mode & 0o077:
-                        shutil.rmtree(name, dir_fd=root)
             os.mkdir(pending, 0o700, dir_fd=root)
             try:
                 envelope = _open_dir(pending, root, False)
                 try:
+                    mark(envelope, identifier)
                     files = _open_dir('files', envelope, True)
                     try:
                         records, bytes_done = {}, 0
@@ -226,9 +247,9 @@ def copy_folder(source, support, identifier, progress, watch=lambda: None):
                             progress({'files': len(records), 'total': len(items), 'bytes': bytes_done, 'needed': needed})
                         if items != inventory(start):
                             raise CopyError('Files changed during the copy. Try again.')
-                        with checked_root(source):
-                            pass
-                        write_receipt(envelope, records)
+                        with checked_root(source) as current_source:
+                            separate(current_source, target)
+                        write_json(envelope, RECEIPT, records)
                         _fsync(files)
                         info = os.fstat(files)
                     finally:
@@ -249,7 +270,7 @@ def copy_folder(source, support, identifier, progress, watch=lambda: None):
                 watch()
                 os.rename(pending, identifier, src_dir_fd=root, dst_dir_fd=root)
             except BaseException:
-                shutil.rmtree(pending, dir_fd=root, ignore_errors=True)
+                clear_stage(root, pending)
                 raise
             _fsync(root)
     return {'path': str(Path(support['path']) / ROOT / identifier / 'files'),
@@ -271,23 +292,7 @@ def library_records(support):
 
 def discard(support, identifier, expected):
     """Discard the particular owned publication after registration was refused."""
-    with storage(support) as root:
-        folder = _open_dir(checked_id(identifier), root, False)
-        try:
-            require_private(os.fstat(folder))
-            files = _open_dir('files', folder, False)
-            try:
-                found = os.fstat(files)
-                if (str(found.st_dev), str(found.st_ino)) != (expected.get('device'), expected.get('inode')):
-                    raise CopyError('The copy changed. MultiWell could not remove it safely.')
-            finally:
-                os.close(files)
-        finally:
-            os.close(folder)
-        if not shutil.rmtree.avoids_symlink_attacks:
-            raise CopyError('This computer cannot safely remove a copy.')
-        shutil.rmtree(identifier, dir_fd=root)
-        _fsync(root)
+    remove_copy(support, identifier, expected)
 
 
 @contextmanager
@@ -311,23 +316,108 @@ def verified_files(support, identifier, expected):
             os.close(envelope)
 
 
-def storage_walk(root, parts, create=False):
-    device = os.fstat(root).st_dev
-    fd = os.dup(root)
+def receipt_entry(entry):
+    return isinstance(entry, dict) and re.fullmatch(r'[0-9a-f]{64}', str(entry.get('sha256')))
+
+
+def journal_key(relative):
+    return hashlib.sha256(relative.encode()).hexdigest()
+
+
+def report_aside(parent, parts, aside):
+    if aside and stat_at(parent, aside) is not None:
+        return '/'.join((*parts[:-1], aside))
+    return None
+
+
+@dataclass
+class UpdateReceipt:
+    records: dict
+    linked_asides: dict
+    installed_asides: list
+    pending: bool = False
+
+
+def update_receipt(envelope, files, watch):
+    records = read_json(envelope, RECEIPT, 128 * 1024 * 1024)
+    if not isinstance(records, dict) or not all(map(receipt_entry, records.values())):
+        raise CopyError('The copy receipt could not be read.')
+    state = UpdateReceipt(records, {}, [])
     try:
-        for name in parts:
-            child = _open_dir(name, fd, create)
-            os.close(fd)
-            fd = child
-            if os.fstat(fd).st_dev != device:
-                raise CopyError('A kept folder is on a different disk from MultiWell storage.')
-        return fd
-    except BaseException:
-        os.close(fd)
-        raise
+        journal = _open_dir(JOURNAL, envelope, False)
+    except FileNotFoundError:
+        return state
+
+    try:
+        if fd_identity(journal)[0] != fd_identity(envelope)[0]:
+            raise CopyError('MultiWell could not verify the update receipt.')
+        state.pending = True
+        for name in sorted(os.listdir(journal)):
+            watch()
+            if name.startswith('.save-'):
+                continue  # an atomic journal write that did not finish
+            intent = read_json(journal, name, 8192)
+            relative, record, aside = intent['path'], intent['record'], intent['aside']
+            parts = check_rel(relative)
+            if name != journal_key(relative) or not receipt_entry(record) or (
+                aside is not None and (len(check_rel(aside)) != 1 or aside == parts[-1])
+            ):
+                raise CopyError('MultiWell could not verify the update receipt.')
+            try:
+                dest = storage_walk(files, parts[:-1])
+            except FileNotFoundError:
+                continue
+            try:
+                found = stat_at(dest, parts[-1])
+                if not found or not stat.S_ISREG(found.st_mode):
+                    continue
+                identity = [found.st_dev, found.st_ino]
+                if identity == record['keptSignature'][:2]:
+                    record['keptSignature'] = (list(signature(found))
+                                               if digest_at(dest, parts[-1], watch) == record['sha256'] else None)
+                    records[relative] = record
+                    name_aside = report_aside(dest, parts, aside)
+                    if name_aside:
+                        state.installed_asides.append(name_aside)
+                elif aside and found.st_nlink == 2 and intent['previous'][:2] == identity:
+                    saved = stat_at(dest, aside)
+                    if saved and [saved.st_dev, saved.st_ino] == identity:
+                        state.linked_asides[parts] = aside
+            finally:
+                os.close(dest)
+    finally:
+        os.close(journal)
+    return state
 
 
-def changed_items(start, files, items, watch):
+@dataclass(frozen=True)
+class Change:
+    source: tuple
+    kept: tuple | None
+    edited: bool
+    reused_aside: str | None = None
+
+
+def aside_name(dest, parts, inventory):
+    name = parts[-1]
+    suffix = Path(name).suffix
+    stem = name[:-len(suffix)] if suffix else name
+    reserved = {unicodedata.normalize('NFC', part[len(parts) - 1]).casefold() for part in inventory
+                if len(part) >= len(parts) and part[:len(parts) - 1] == parts[:-1]}
+    for number in range(1, MAX_FILES):
+        tag = ' (edited copy)' if number == 1 else f' (edited copy {number})'
+        available = 252 - len((tag + suffix).encode())
+        clipped = stem.encode()[:max(0, available)].decode(errors='ignore')
+        candidate = clipped + tag + suffix
+        if (len(candidate.encode()) <= 252 and unicodedata.normalize('NFC', candidate).casefold() not in reserved
+                and stat_at(dest, candidate) is None and stat_at(dest, candidate + '.md') is None):
+            return candidate
+    raise CopyError('MultiWell could not find an unused name for an edited file.')
+
+
+
+def changed_items(start, files, items, receipt, watch):
+    records = receipt.records
     changed = {}
     for parts, expected in items.items():
         watch()
@@ -339,14 +429,15 @@ def changed_items(start, files, items, watch):
             try:
                 dest = storage_walk(files, parts[:-1])
             except FileNotFoundError:
-                changed[parts] = expected
+                changed[parts] = Change(expected, None, False)
                 continue
             try:
                 try:
                     info = os.stat(name, dir_fd=dest, follow_symlinks=False)
                 except FileNotFoundError:
                     info = None
-                if info is not None and (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1):
+                existing_aside = receipt.linked_asides.get(parts)
+                if info is not None and (not stat.S_ISREG(info.st_mode) or (info.st_nlink != 1 and not existing_aside)):
                     raise CopyError('A kept file was replaced. MultiWell could not update it.')
                 try:
                     beside = os.stat(name + '.md', dir_fd=dest, follow_symlinks=False)
@@ -355,8 +446,20 @@ def changed_items(start, files, items, watch):
                 else:
                     if not stat.S_ISREG(beside.st_mode):
                         raise CopyError('A record location was replaced. MultiWell could not update the copy.')
-                if info is None or info.st_size != expected[2] or digest_at(parent, name) != digest_at(dest, name):
-                    changed[parts] = expected
+                if info is None:
+                    changed[parts] = Change(expected, None, False)
+                    continue
+                previous = records.get('/'.join(parts), {})
+                kept_snapshot = signature(info)
+                baseline = previous.get('sha256')
+                kept_digest = baseline if previous.get('keptSignature') == list(kept_snapshot) else digest_at(dest, name, watch)
+                edited = kept_digest != baseline or existing_aside is not None
+                source_changed = (previous.get('bytes'), previous.get('sourceMtimeNs')) != (expected[2], expected[3])
+                if edited or (source_changed and digest_at(parent, name, watch) != kept_digest):
+                    changed[parts] = Change(expected, kept_snapshot, edited, existing_aside)
+                elif source_changed or previous.get('keptSignature') != list(kept_snapshot):
+                    records['/'.join(parts)] = {'sha256': kept_digest, 'bytes': expected[2], 'sourceMtimeNs': expected[3],
+                                                  'keptSignature': list(kept_snapshot)}
             finally:
                 os.close(dest)
         finally:
@@ -364,72 +467,136 @@ def changed_items(start, files, items, watch):
     return changed
 
 
-def update_plan(source, support, identifier, expected):
-    separate(source, support)
-    with checked_root(source) as start, verified_files(support, identifier, expected) as (root, envelope, files):
-        items = inventory(start)
+def update_plan(source, support, identifier, expected, watch=lambda: None):
+    with (checked_root(source) as start, checked_root(support, private=True) as target,
+          verified_files(support, identifier, expected) as (root, envelope, files)):
+        separate(start, target)
+        items = inventory(start, watch)
         check_names(items)
-        selected = changed_items(start, files, items, lambda: None)
-        return {'needed': sum(item[2] for item in selected.values()), 'free': free_bytes(files),
-                'total': len(selected), 'keptBytes': _storage_walk(envelope, os.fstat(root).st_dev)}
+        receipt = update_receipt(envelope, files, watch)
+        selected = changed_items(start, files, items, receipt, watch)
+        return {'needed': sum(item.source[2] for item in selected.values()), 'free': free_bytes(files),
+                'total': len(selected), 'keptBytes': _storage_walk(envelope, os.fstat(root).st_dev, watch=watch),
+                **({'needsReceiptRepair': True} if receipt.pending and (selected or not receipt.linked_asides) else {})}
+
+
+def install_update(stage, files, journal, parts, change, record, items):
+    src = _walk(stage, parts[:-1])
+    try:
+        dest = storage_walk(files, parts[:-1], create=True)
+        try:
+            name = parts[-1]
+            found = stat_at(dest, name)
+            if (signature(found) if found else None) != change.kept:
+                raise CopyError('A kept file changed during the update. Try again.')
+            aside = change.reused_aside or (aside_name(dest, parts, items) if change.edited else None)
+            relative = '/'.join(parts)
+            replace_json(journal, journal_key(relative), {'path': relative, 'record': record,
+                                                          'previous': change.kept, 'aside': aside})
+            found = stat_at(dest, name)
+            if (signature(found) if found else None) != change.kept:
+                raise CopyError('A kept file changed during the update. Try again.')
+            if aside and not change.reused_aside:
+                os.link(name, aside, src_dir_fd=dest, dst_dir_fd=dest, follow_symlinks=False)
+                _fsync(dest)
+            os.replace(name, name, src_dir_fd=src, dst_dir_fd=dest)
+            _fsync(dest)
+            record['keptSignature'] = list(signature(stat_at(dest, name)))
+            return record, report_aside(dest, parts, aside)
+        finally:
+            os.close(dest)
+    finally:
+        os.close(src)
 
 
 def update_copy(source, support, identifier, expected, progress, watch=lambda: None):
     """Stage changes first. Each installed path always holds its old file or a verified replacement."""
-    separate(source, support)
-    pending = '.pending-' + checked_id(identifier)
-    with checked_root(source) as start, verified_files(support, identifier, expected) as (root, envelope, files):
-        items = inventory(start)
+    stage_id = token_hex(16)
+    pending = '.pending-' + stage_id
+    with (checked_root(source) as start, checked_root(support, private=True) as target,
+          verified_files(support, identifier, expected) as (root, envelope, files)):
+        separate(start, target)
+        items = inventory(start, watch)
         check_names(items)
-        selected = changed_items(start, files, items, watch)
-        needed = sum(item[2] for item in selected.values())
+        receipt = update_receipt(envelope, files, watch)
+        selected = changed_items(start, files, items, receipt, watch)
+        records = receipt.records
+        needed = sum(item.source[2] for item in selected.values())
         if needed > free_bytes(files):
             raise CopyError('There is not enough space to update this copy.')
         progress({'files': 0, 'total': len(selected), 'bytes': 0, 'needed': needed})
+        watch()
+        if receipt.pending:
+            # Preserve any reconstructed entries before a new intent can replace the old one.
+            replace_json(envelope, RECEIPT, records)
         if not selected:
-            return
-        clear_stage(root, pending)
+            if receipt.pending and not receipt.linked_asides:
+                clear_stage(envelope, JOURNAL)
+            return receipt.installed_asides
+        kept_aside = receipt.installed_asides
+        staged = {}
         os.mkdir(pending, 0o700, dir_fd=root)
         try:
             stage = _open_dir(pending, root, False)
             try:
-                # The receipt carries verification for files already kept as well as for this update.
-                receipt_fd = os.open('.receipt.json', os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=envelope)
-                with os.fdopen(receipt_fd) as saved:
-                    info = os.fstat(saved.fileno())
-                    if not stat.S_ISREG(info.st_mode) or info.st_size > 128 * 1024 * 1024:
-                        raise CopyError('The copy receipt could not be read.')
-                    records = json.load(saved)
+                mark(stage, stage_id)
                 bytes_done = 0
                 for count, (parts, original) in enumerate(selected.items(), 1):
                     watch()
-                    result = copy_one(start, stage, parts, original, watch)
-                    records['/'.join(parts)] = result
+                    result = copy_one(start, stage, parts, original.source, watch)
+                    staged[parts] = result
                     bytes_done += result['bytes']
                     progress({'files': count, 'total': len(selected), 'bytes': bytes_done, 'needed': needed})
-                if inventory(start) != items:
+                if inventory(start, watch) != items:
                     raise CopyError('Files changed during the update. Try again.')
-                with checked_root(source), verified_files(support, identifier, expected):
-                    write_receipt(stage, records)
+                with checked_root(source) as current_source, verified_files(support, identifier, expected):
+                    separate(current_source, target)
                     watch()
-                    for parts in selected:
-                        src = _walk(stage, parts[:-1])
-                        try:
-                            dest = storage_walk(files, parts[:-1], create=True)
-                            try:
-                                os.replace(parts[-1], parts[-1], src_dir_fd=src, dst_dir_fd=dest)
-                                _fsync(dest)
-                            finally:
-                                os.close(dest)
-                        finally:
-                            os.close(src)
-                    os.replace('.receipt.json', '.receipt.json', src_dir_fd=stage, dst_dir_fd=envelope)
-                    _fsync(envelope)
+                    journal = _open_dir(JOURNAL, envelope, True)
+                    try:
+                        if fd_identity(journal)[0] != fd_identity(envelope)[0]:
+                            raise CopyError('MultiWell could not verify the update receipt.')
+                        for parts, change in selected.items():
+                            watch()
+                            record, aside = install_update(stage, files, journal, parts, change, staged[parts], items)
+                            records['/'.join(parts)] = record
+                            if aside:
+                                kept_aside.append(aside)
+                        replace_json(envelope, RECEIPT, records)
+                    finally:
+                        os.close(journal)
+                    if receipt.linked_asides.keys() <= selected.keys():
+                        clear_stage(envelope, JOURNAL)
             finally:
                 os.close(stage)
         finally:
             clear_stage(root, pending)
             _fsync(root)
+        return kept_aside
+
+
+def require_current_envelope(root, name, envelope):
+    info = stat_at(root, name)
+    if not info or (info.st_dev, info.st_ino) != fd_identity(envelope):
+        raise CopyError('A kept folder moved while MultiWell was reading it.')
+
+
+def purge_envelope(root, name, envelope, marker_id):
+    device = os.fstat(root).st_dev
+    require_current_envelope(root, name, envelope)
+    _storage_walk(envelope, device, deleting=True)
+    keep_marker = marked(envelope, marker_id)
+    _storage_walk(envelope, device, deleting=True, remove=True, keep_marker=keep_marker)
+    require_current_envelope(root, name, envelope)
+    if keep_marker:
+        os.unlink(MARKER, dir_fd=envelope)
+    try:
+        os.rmdir(name, dir_fd=root)
+    except OSError:
+        if keep_marker:
+            mark(envelope, marker_id)
+        raise
+    _fsync(root)
 
 
 def clear_stage(root, pending):
@@ -439,27 +606,27 @@ def clear_stage(root, pending):
         return
     try:
         require_private(os.fstat(stage))
-        device = os.fstat(root).st_dev
-        _storage_walk(stage, device, deleting=True)
-        _storage_walk(stage, device, deleting=True, remove=True)
+        purge_envelope(root, pending, stage, pending.removeprefix('.pending-'))
     finally:
         os.close(stage)
-    os.rmdir(pending, dir_fd=root)
 
 
-def _storage_walk(fd, device, *, deleting=False, remove=False, depth=0):
+def _storage_walk(fd, device, *, deleting=False, remove=False, depth=0, watch=lambda: None, keep_marker=False):
     """Stay on the storage device, opening only real directories. Links are leaves."""
     if depth > MAX_DEPTH + 3 or os.fstat(fd).st_dev != device:
         raise CopyError('A kept folder could not be verified inside MultiWell storage.')
     total = 0
     for name in os.listdir(fd):
+        watch()
+        if keep_marker and name == MARKER:
+            continue
         info = os.stat(name, dir_fd=fd, follow_symlinks=False)
         if stat.S_ISDIR(info.st_mode):
             child = _open_dir(name, fd, False)
             try:
                 if signature(os.fstat(child))[:2] != signature(info)[:2]:
                     raise CopyError('A kept folder moved while MultiWell was reading it.')
-                total += _storage_walk(child, device, deleting=deleting, remove=remove, depth=depth + 1)
+                total += _storage_walk(child, device, deleting=deleting, remove=remove, depth=depth + 1, watch=watch)
             finally:
                 os.close(child)
             if remove:
@@ -476,20 +643,85 @@ def _storage_walk(fd, device, *, deleting=False, remove=False, depth=0):
 
 def remove_copy(support, identifier, expected, *, check_only=False):
     with verified_files(support, identifier, expected) as (root, envelope, _):
-        device = os.fstat(root).st_dev
-        _storage_walk(envelope, device, deleting=True)
-        if not check_only:
-            _storage_walk(envelope, device, deleting=True, remove=True)
-            os.rmdir(identifier, dir_fd=root)
-            _fsync(root)
+        if check_only:
+            _storage_walk(envelope, os.fstat(root).st_dev, deleting=True)
+            # This check is after native confirmation and before the saved detachment.
+            # Give a legacy copy the same recoverable cleanup as a newly kept copy.
+            mark(envelope, identifier)
+        else:
+            purge_envelope(root, identifier, envelope, identifier)
 
 
-def storage_bytes(support, copies):
-    total = 0
-    for identifier, expected in copies:
-        with verified_files(support, identifier, expected) as (root, envelope, _):
-            total += _storage_walk(envelope, os.fstat(root).st_dev)
-    return total
+def sweep_unregistered(support, registered):
+    removed = []
+    # The main process reads the registered IDs from a valid vault snapshot before admitting copies.
+    try:
+        with storage(support) as root:
+            for name in sorted(os.listdir(root)):
+                identifier = name.removeprefix('.pending-')
+                if not ID.fullmatch(identifier) or identifier in registered:
+                    continue
+                try:
+                    envelope = _open_dir(name, root, False)
+                except (OSError, RecordError):
+                    continue
+                try:
+                    require_private(os.fstat(envelope))
+                    if not marked(envelope, identifier):
+                        continue
+                    purge_envelope(root, name, envelope, identifier)
+                    removed.append(name)
+                except (OSError, RecordError, CopyError):
+                    continue  # a refused envelope stays visible to Storage
+                finally:
+                    os.close(envelope)
+    except FileNotFoundError:
+        pass
+    return removed
+
+
+def storage_folders(support):
+    """Inventory on disk, including copies the vault store no longer knows about."""
+    result = []
+    with checked_root(support, private=True):
+        try:
+            with storage(support) as root:
+                device = os.fstat(root).st_dev
+                for identifier in sorted(os.listdir(root)):
+                    if identifier == 'library-records':
+                        continue
+                    try:
+                        envelope = _open_dir(identifier, root, False)
+                    except (OSError, RecordError):
+                        continue
+                    try:
+                        bytes_used = info = None
+                        identifier_on_marker = identifier.removeprefix('.pending-')
+                        owned = False
+                        if fd_identity(envelope)[0] == device:
+                            try:
+                                bytes_used = _storage_walk(envelope, device)
+                            except (OSError, RecordError, CopyError):
+                                pass
+                            try:
+                                files = _open_dir('files', envelope, False)
+                            except (OSError, RecordError):
+                                pass
+                            else:
+                                try:
+                                    info = os.fstat(files)
+                                finally:
+                                    os.close(files)
+                            owned = bool(ID.fullmatch(identifier_on_marker) and marked(envelope, identifier_on_marker))
+                        result.append({'id': identifier, 'bytes': bytes_used,
+                                       'device': str(info.st_dev) if info else None,
+                                       'inode': str(info.st_ino) if info else None,
+                                       'marked': owned})
+                    finally:
+                        os.close(envelope)
+        except FileNotFoundError:
+            pass
+    return result
 
 
 class CopyJobs:
@@ -523,8 +755,8 @@ class CopyJobs:
                     update({'state': 'complete', 'copy': result})
                 else:
                     copy_id, expected = kept
-                    update_copy(source, support, copy_id, expected, update, watch)
-                    update({'state': 'complete'})
+                    aside = update_copy(source, support, copy_id, expected, update, watch)
+                    update({'state': 'complete', 'keptAside': aside})
             except CopyError as error:
                 update({'state': 'failed', 'detail': str(error)})
             except Exception:

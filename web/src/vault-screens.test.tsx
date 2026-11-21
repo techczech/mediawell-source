@@ -75,7 +75,9 @@ let copyJob = 0;
 const vaults: VaultBridge = {
   keepCopyPlan: async () => ({ total: 4, needed: 8000, free: copyMode === 'full' ? 4000 : 16000 }),
   keepCopyStart: async (_vault, _folder, target) => { calls.push(`keepCopy:${target ?? 'library'}`); copied = 0; copyPaused = false; return { id: `copy-job-${++copyJob}` }; },
-  keepCopyStatus: async () => copyPaused ? { state: 'failed', detail: 'The copy was paused. Resume to start the copy again.' }
+  keepCopyStatus: async id => id.startsWith('update-job-') && copied > 0
+    ? { state: 'complete', vaultId: hex(1), keptAside: ['Kept Photos picture 1 (edited copy).jpg'] }
+    : copyPaused ? { state: 'failed', detail: 'The copy was paused. Resume to start the copy again.' }
     : { state: 'copying', files: Math.min(++copied, 4), total: 4, needed: 8000, bytes: Math.min(copied, 4) * 2000 },
   keepCopyPause: async () => { calls.push('pauseCopy'); copyPaused = true; },
   keepCopyUpdatePlan: async () => ({ total: 2, needed: 4000, free: 16000, keptBytes: 8000 }),
@@ -1102,7 +1104,9 @@ async function checks() {
     await click('[data-keep-copy] button', 'Update the copy');
     await until(() => text('[data-keep-copy]').includes('files copied and verified'), 'update progress');
     check(calls.includes('updateCopy'), 'Update uses the kept copy verb');
-    await click('[data-keep-copy] button', 'Back to the folder');
+    await until(() => byText('[data-keep-copy] li', 'Kept Photos picture 1 (edited copy).jpg'), 'the preserved edit in the result');
+    check(text('[data-keep-copy]').includes('kept your edited files'), 'the result tells the person where their edit went');
+    await click('[data-keep-copy] button', 'Open the vault');
   });
 
   await section('remove a kept copy', async () => {

@@ -111,9 +111,9 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
   const original = await folder('Originals');
   const source = await newVault('Source', [original]);
   await authority.open(source.vaultId);
-  let request;
+  let request, slowPlan;
   const control = runtime.browseControl.bind(runtime);
-  runtime.browseControl = async (route, body) => {
+  runtime.browseControl = async (route, body, options) => {
     if (route !== 'kept-copy') return control(route, body);
     if (body.operation === 'plan') {
       assert.equal(body.source.path, original);
@@ -133,6 +133,11 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
     if (body.operation === 'update-plan') {
       assert.deepEqual(body.source, request.source);
       assert.equal(body.kept.id, request.id);
+      if (slowPlan) await new Promise(resolve => {
+        slowPlan.release = resolve;
+        options?.signal?.addEventListener('abort', resolve, { once: true });
+        slowPlan.entered();
+      });
       return Response.json({ needed: 9, free: 4096, total: 2, keptBytes: 21 });
     }
     if (body.operation === 'update') {
@@ -141,9 +146,16 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
       runtime.updateJob = body.id;
       return Response.json({ started: true });
     }
+    if (body.operation === 'sweep') {
+      assert.deepEqual(body.registered, [request.id], 'a startup sweep retains registered copies');
+      return Response.json({ removed: [] });
+    }
     if (body.operation === 'storage') {
-      assert.deepEqual(body.entries.map(entry => entry.id), [request.id]);
-      return Response.json({ bytes: 21 });
+      const loc = await fs.stat(path.join(support, 'kept-copies', request.id, 'files'), { bigint: true });
+      return Response.json({ folders: [
+        { id: request.id, bytes: 21, device: String(loc.dev), inode: String(loc.ino) },
+        { id: '0'.repeat(32), bytes: 5, device: '9', inode: '9', marked: false },
+      ] });
     }
     if (body.operation === 'remove-check' || body.operation === 'remove') {
       assert.equal(body.kept.id, request.id);
@@ -155,7 +167,7 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
       return Response.json({ ok: true });
     }
     assert.equal(body.operation, 'status');
-    if (body.id === runtime.updateJob) return Response.json({ state: 'complete' });
+    if (body.id === runtime.updateJob) return Response.json({ state: 'complete', keptAside: ['one (edited copy).txt'] });
     assert.equal(body.id, request.id);
     const copied = path.join(support, 'kept-copies', body.id, 'files');
     await fs.mkdir(copied, { recursive: true });
@@ -184,8 +196,29 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
   assert.equal(runtime.grants.at(-1).sidecars, true);
   const kept = library.folders[0];
   runtime.copyLocation = view.vault.folders[0].location.locationId;
+  await authority.sweepKeptCopies();
+  await assert.rejects(authority.removeFolder(library.id, kept.id), /Remove the copy/);
+  await assert.rejects(authority.remove(library.id), /Remove the copy/);
+  assert.equal((await stored()).vaults.find(vault => vault.id === library.id).folders[0].id, kept.id);
+  assert.equal(await fs.readFile(path.join(kept.path, 'one.txt'), 'utf8'), 'kept');
   await authority.close(source.vaultId);
   assert.deepEqual(await authority.keepCopyUpdatePlan(library.id, kept.id), { needed: 9, free: 4096, total: 2, keptBytes: 21 });
+  const entered = new Promise(resolve => { slowPlan = { entered: resolve }; });
+  const planning = authority.keepCopyUpdatePlan(library.id, kept.id);
+  const cancelled = assert.rejects(planning, /cancelled/);
+  await entered;
+  try {
+    const timeout = setTimeout(() => slowPlan.release(), 2_000);
+    const listed = await authority.list();
+    assert.ok(listed.vaults.some(vault => vault.vaultId === library.id));
+    assert.equal((await authority.open(source.vaultId)).opened, true);
+    clearTimeout(timeout);
+    assert.ok(await authority.keepCopyCancelPlan(library.id, kept.id), 'the plan is still running after list');
+    await cancelled;
+  } finally {
+    slowPlan?.release?.();
+    slowPlan = null;
+  }
   const grants = runtime.grants.length;
   const updated = await authority.keepCopyUpdate(library.id, kept.id);
   let updateResult;
@@ -194,9 +227,12 @@ test('Keep a copy registers only the verified folder in the selected vault', asy
     if (updateResult.state !== 'copying') break;
     await new Promise(resolve => setTimeout(resolve, 10));
   }
-  assert.deepEqual(updateResult, { state: 'complete', vaultId: library.id });
+  assert.deepEqual(updateResult, { state: 'complete', vaultId: library.id, keptAside: ['one (edited copy).txt'] });
   assert.equal(runtime.grants.length, grants, 'update never grants the original vault');
-  assert.deepEqual(await authority.keptStorage(), { bytes: 21, folders: [{ id: kept.id, name: 'Originals', vault: 'My library' }] });
+  assert.deepEqual(await authority.keptStorage(), { bytes: 26, folders: [
+    { id: kept.id, name: 'Originals', vault: 'My library' },
+    { id: '0'.repeat(32), name: 'Unmarked folder in copy storage', vault: null },
+  ] });
   const sidecar = path.join(kept.path, 'one.txt.md');
   await fs.writeFile(sidecar, 'synthetic kept record');
   const relocated = original + '-offline';

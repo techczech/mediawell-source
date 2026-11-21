@@ -10,6 +10,7 @@ Without a well-formed capability every grant is refused; all other routes keep w
 as long as this engine and both folders' grants; they are not remembered.
 Previews are cached in this engine's memory only; engine start touches no cache files.
 """
+import asyncio
 import base64
 from contextlib import nullcontext
 import hmac
@@ -185,20 +186,25 @@ class KeptCopyIdentity(BaseModel):
 class KeptCopyRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     operation: Literal['plan', 'start', 'status', 'pause', 'discard', 'library-records',
-                       'update-plan', 'update', 'remove-check', 'remove', 'storage']
+                       'update-plan', 'update', 'remove-check', 'remove', 'storage', 'sweep']
     source: RecordPlace | None = None
     support: RecordPlace | None = None
     id: StrictStr | None = Field(default=None, pattern=ID)
     identity: dict[str, StrictStr] | None = None
     kept: KeptCopyIdentity | None = None
-    entries: list[KeptCopyIdentity] | None = Field(default=None, max_length=64)
+    registered: list[Annotated[StrictStr, Field(pattern=ID)]] | None = Field(default=None, max_length=256 * 64)
 
 
 @control.post('/kept-copy')
 async def kept_copy(request: Request):
     _authorised(request)
-    body = await _body(request, KeptCopyRequest)
+    body = await _body(request, KeptCopyRequest, 600_000)  # up to 256 vaults with 64 kept folders each
     from . import kept_copy as copies
+    cancelled = threading.Event()
+
+    def watch():
+        if cancelled.is_set():
+            raise copies.CopyError('Update planning was cancelled.')
 
     def dispatch():
         if body.operation == 'status' and body.id:
@@ -219,8 +225,10 @@ async def kept_copy(request: Request):
                 return {'started': True}
         if body.support:
             support = body.support.model_dump()
-            if body.operation == 'storage' and body.entries is not None:
-                return {'bytes': copies.storage_bytes(support, ((entry.id, entry.model_dump()) for entry in body.entries))}
+            if body.operation == 'sweep' and body.registered is not None:
+                return {'removed': copies.sweep_unregistered(support, set(body.registered))}
+            if body.operation == 'storage':
+                return {'folders': copies.storage_folders(support)}
             if body.kept:
                 identity = body.kept.model_dump()
                 if body.operation in ('remove-check', 'remove'):
@@ -229,13 +237,26 @@ async def kept_copy(request: Request):
                 if body.source:
                     source = body.source.model_dump()
                     if body.operation == 'update-plan':
-                        return copies.update_plan(source, support, body.kept.id, identity)
+                        return copies.update_plan(source, support, body.kept.id, identity, watch)
                     if body.operation == 'update' and body.id:
                         copies.jobs.start(source, support, body.id, kept=(body.kept.id, identity))
                         return {'started': True}
         raise HTTPException(422, 'Invalid request. Check the selected values and retry.')
 
-    return await run_in_threadpool(_unlocked, dispatch)
+    if body.operation != 'update-plan':
+        return await run_in_threadpool(_unlocked, dispatch)
+
+    async def disconnected():
+        while (await request.receive())['type'] != 'http.disconnect':
+            pass
+        cancelled.set()
+
+    monitor = asyncio.create_task(disconnected())
+    try:
+        return await run_in_threadpool(_unlocked, dispatch)
+    finally:
+        cancelled.set()
+        monitor.cancel()
 
 
 class TaskRequest(BaseModel):
