@@ -151,6 +151,11 @@ def kind_for(name: str) -> str | None:
     return 'document' if kind is None and document_format(name) == 'html' else kind
 
 
+def is_sidecar(name: str) -> bool:
+    """Whether a kept folder reserves this leaf name for a record."""
+    return name.lower().endswith('.md') and kind_for(name[:-3]) is not None
+
+
 def parse_tags(text: str) -> tuple[list[str], int]:
     """A model's tags, from the text it returned, separated by commas or lines and without repeats,
     and how many were dropped for being too long or past the most one entry keeps."""
@@ -962,10 +967,11 @@ def _open_root(path: Path) -> int:
 class RecordStore:
     """Where records live. Build with `in_folder` (default) or `beside` (explicit)."""
 
-    def __init__(self, root: Path, source_root: Path | None, beside: bool, folders: dict[str, Path] | None = None):
+    def __init__(self, root: Path, source_root: Path | None, beside: bool, folders: dict[str, Path] | None = None, beside_folders=()):
         self.root = root
         self.source_root = source_root
         self.beside = beside
+        self._beside_folders = frozenset(beside_folders)
         self._folders = tuple(folders or ())   # a vault's folder ids; each is an item path's first segment
         self._fds: dict[str, int] = {}
         self._receipt_stamps = None
@@ -1012,7 +1018,7 @@ class RecordStore:
         return cls(rec.resolve(strict=True), vault, beside=False)
 
     @classmethod
-    def for_vault(cls, record_root: str | os.PathLike, folders: dict[str, str | os.PathLike]) -> 'RecordStore':
+    def for_vault(cls, record_root: str | os.PathLike, folders: dict[str, str | os.PathLike], *, beside_folders=()) -> 'RecordStore':
         """Records for a vault of one or more folders, in its record folder, which must already exist. An item's
         path is `<folder id>/<path inside the folder>`: the id, unlike a folder's name, is unique in the vault
         and survives the folder moving. Refused if the record folder and any vault folder contain each other."""
@@ -1027,7 +1033,9 @@ class RecordStore:
                 raise ContainmentError('a record folder inside a vault folder is refused')
             if _identity(rec) in _chain(folder):
                 raise ContainmentError('a vault folder inside the record folder is refused')
-        return cls(rec, None, False, resolved)
+        if not set(beside_folders) <= resolved.keys():
+            raise ContainmentError('sidecars must belong to the held copy folders')
+        return cls(rec, None, False, resolved, beside_folders)
 
     @classmethod
     def beside(cls, original_root: str | os.PathLike, *, confirm_write_beside_original: bool = False) -> 'RecordStore':
@@ -1063,7 +1071,14 @@ class RecordStore:
         fd = self._fds.get('folder:' + parts[0])
         if fd is None or len(parts) < 2 or _is_reserved(parts[1]):
             raise ContainmentError('not in one of this vault\'s folders')
+        if parts[0] in self._beside_folders and is_sidecar(parts[-1]):
+            raise ContainmentError('a record is not an original')
         return os.dup(fd), parts[1:]
+
+    def _record_base(self, parts):
+        if parts[0] in self._beside_folders:
+            return os.dup(self._fds['folder:' + parts[0]]), parts[1:]
+        return self._root_fd(), parts
 
     @property
     def folders(self) -> tuple[str, ...]:
@@ -1071,7 +1086,7 @@ class RecordStore:
 
     def _record_parts(self, rel: str) -> tuple[str, ...]:
         parts = check_rel(rel)
-        if kind_for(parts[-1]) is None:
+        if kind_for(parts[-1]) is None or (parts[0] in self._beside_folders and is_sidecar(parts[-1])):
             raise UnsupportedKind(f'not a supported item kind: {parts[-1]}')
         if self._folders and len(parts) > 1 and _is_reserved(parts[1]):
             raise ContainmentError('reserved folder name')
@@ -1113,6 +1128,8 @@ class RecordStore:
     def _note_receipt_directory(self, root, parts, fd):
         if self._receipt_stamps is None:
             return None
+        if (root, parts) in self._receipt_stamps:
+            return self._receipt_stamps[(root, parts)][1]
         records = {}
         self._receipt_stamps[(root, parts)] = (self._stamp(os.fstat(fd)), records)
         return records
@@ -1197,7 +1214,7 @@ class RecordStore:
                         os.close(sub)
                     continue
                 kind = kind_for(name)
-                if kind is not None and entry.is_file(follow_symlinks=False):
+                if kind is not None and entry.is_file(follow_symlinks=False) and not (prefix and prefix[0] in self._beside_folders and is_sidecar(name)):
                     st = entry.stat(follow_symlinks=False)
                     yield Original('/'.join(where), kind, st.st_size, st.st_mtime)
             except (OSError, ContainmentError) as exc:
@@ -1289,7 +1306,7 @@ class RecordStore:
 
     # -- reading and writing records
     def _read_doc(self, parts: tuple[str, ...]) -> tuple[bytes | None]:
-        root_fd = self._root_fd()
+        root_fd, parts = self._record_base(parts)
         try:
             try:
                 dir_fd = _walk(root_fd, parts[:-1])
@@ -1323,7 +1340,7 @@ class RecordStore:
     def create(self, identity: ItemIdentity) -> Record:
         """A new, unsaved record for a fingerprinted original. Refused if one already exists on disk."""
         parts = self._record_parts(identity.path)
-        if self.beside and not self._original_exists(identity.path):
+        if (self.beside or parts[0] in self._beside_folders) and not self._original_exists(identity.path):
             raise ContainmentError('no original beside which to write')
         (raw,) = self._read_doc(parts)
         if raw is not None:
@@ -1359,9 +1376,12 @@ class RecordStore:
         data = _dump(record.meta, record.body)
         if len(data) > MAX_RECORD_BYTES:
             raise RecordError('record is too large')
-        root_fd = self._root_fd()
+        beside_copy = parts[0] in self._beside_folders
+        if beside_copy and not self._original_exists(record.meta['path']):
+            raise ContainmentError('no copied file beside which to write')
+        root_fd, parts = self._record_base(parts)
         try:
-            dir_fd = _walk(root_fd, parts[:-1], create=True)
+            dir_fd = _walk(root_fd, parts[:-1], create=not beside_copy)
             try:
                 fcntl.flock(dir_fd, fcntl.LOCK_EX)
                 try:
@@ -1412,11 +1432,20 @@ class RecordStore:
     # -- index
     def rebuild(self) -> Iterator[IndexRow | RebuildProblem]:
         """Yield an IndexRow per readable record and a RebuildProblem per unreadable one. Nothing is rewritten or deleted."""
+        yield from self._record_rows()
+
+    def _record_rows(self, stats=False):
         root_fd = self._root_fd()
         try:
-            yield from self._scan(root_fd, ())
+            yield from self._scan(root_fd, (), stats)
         finally:
             os.close(root_fd)
+        for folder in sorted(self._beside_folders):
+            fd = os.dup(self._fds['folder:' + folder])
+            try:
+                yield from self._scan(fd, (folder,), stats)
+            finally:
+                os.close(fd)
 
     def record_file(self, rel: str) -> str:
         """Where an item's record is, relative to the store root, as `IndexRow.record` says it."""
@@ -1426,17 +1455,13 @@ class RecordStore:
         """({record path: (size, modified ns, inode)} of every record file `rebuild` would read, without reading one,
         the folders and files that could not be looked at). A saved record is a new file, so a change to it changes
         this. What could not be looked at says nothing about the records in it: a caller keeps what it knew of them."""
-        root_fd = self._root_fd()
-        try:
-            found, unseen = {}, []
-            for item in self._scan(root_fd, (), stats=True):
-                if isinstance(item, RebuildProblem):
-                    unseen.append(item.record)
-                else:
-                    found[item[0]] = item[1]
-            return found, tuple(unseen)
-        finally:
-            os.close(root_fd)
+        found, unseen = {}, []
+        for item in self._record_rows(stats=True):
+            if isinstance(item, RebuildProblem):
+                unseen.append(item.record)
+            else:
+                found[item[0]] = item[1]
+        return found, tuple(unseen)
 
     def record_stat(self, record: str) -> tuple[int, int, int] | None:
         """`record_stats` for one record path: None if there is no such record file, OSError if it cannot be looked at."""
@@ -1444,7 +1469,7 @@ class RecordStore:
         if any(part in ('', '.', '..') for part in parts):
             return None
         try:
-            fd = self._root_fd()
+            fd, parts = self._record_base(parts)
             try:
                 for name in parts[:-1]:
                     sub = _open_dir(name, fd, False)
@@ -1458,7 +1483,8 @@ class RecordStore:
         return (st.st_size, st.st_mtime_ns, st.st_ino) if stat.S_ISREG(st.st_mode) else None
 
     def _scan(self, fd: int, prefix: tuple[str, ...], stats: bool = False) -> Iterator[IndexRow | RebuildProblem]:
-        receipt_files = self._note_receipt_directory('root', prefix, fd)
+        beside = bool(prefix and prefix[0] in self._beside_folders)
+        receipt_files = self._note_receipt_directory('folder:' + prefix[0] if beside else 'root', prefix[1:] if beside else prefix, fd)
         try:
             with os.scandir(fd) as it:
                 children = sorted(it, key=lambda e: e.name)
@@ -1467,7 +1493,7 @@ class RecordStore:
             return
         for entry in children:
             name = entry.name
-            if name.startswith('.') or (not prefix and _is_reserved(name)):
+            if name.startswith('.') or (not prefix and (_is_reserved(name) or name in self._beside_folders)):
                 continue
             where = '/'.join(prefix + (name,))
             try:

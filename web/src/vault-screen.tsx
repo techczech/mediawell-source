@@ -1,6 +1,8 @@
 // The vault screen (contracts: vault): the folder screen with the vault's name, switcher, menu, record bar and
 // folder chips around it. The grid, the filters, search by name and the item screens are the folder screen's.
-import type { ComponentProps } from 'react';
+import { useState, type ComponentProps } from 'react';
+import { KeepCopyScreen } from './keep-copy-screen';
+import type { CopyProgress, VaultFolder } from './vault-api';
 import { FolderScreen } from './folder-screen';
 import { useVaultFrame } from './vault-frame';
 import type { VaultSession } from './vault-session';
@@ -23,6 +25,30 @@ type Props = Omit<ComponentProps<typeof FolderScreen>, 'vault' | 'onStart' | 'ea
 };
 
 export function VaultScreen({ session, onVaults, onNew, onSwitch, onModels, onFind, files, routes, ...screen }: Props) {
-  const frame = useVaultFrame({ session, browse: screen.browse, onVaults, onNew, onSwitch, onModels, onFind, heading: screen.shell.heading, files, routes });
-  return <FolderScreen {...screen} vault={frame} />;
+  const [copy, setCopy] = useState<{ folder: VaultFolder; source: string } | null>(null);
+  const [showCopy, setShowCopy] = useState(false);
+  const [progress, setProgress] = useState<CopyProgress | null>(null);
+  const current = session.current!.view;
+  const openCopy = (folder: VaultFolder) => {
+    if (progress?.state !== 'copying') {
+      setProgress(null);
+      setCopy({ folder, source: current.vaultId });
+    }
+    setShowCopy(true);
+  };
+  const back = () => {
+    setShowCopy(false);
+    if (!progress) setCopy(null);
+  };
+  const frame = useVaultFrame({ session, browse: screen.browse, onVaults, onNew, onSwitch, onModels, onFind, heading: screen.shell.heading, files, routes, onKeepCopy: openCopy });
+  if (copy && !showCopy && progress) {
+    const label = progress.state === 'copying' ? `Copying ${copy.folder.name} · ${progress.files} of ${progress.total} files verified`
+      : progress.state === 'complete' ? `Copy of ${copy.folder.name} kept` : `Copy of ${copy.folder.name} needs attention`;
+    frame.status = <>{frame.status}<button type="button" className="fo-textbtn" onClick={() => setShowCopy(true)}>{label}</button></>;
+  }
+  return <>
+    {!showCopy && <FolderScreen {...screen} vault={frame} />}
+    {copy && <KeepCopyScreen source={copy.source} folder={copy.folder} vaults={session.vaults ?? []} shell={screen.shell} hidden={!showCopy}
+      onBack={back} onProgress={setProgress} onOpen={id => { setCopy(null); setShowCopy(false); setProgress(null); onSwitch(id); }} />}
+  </>;
 }

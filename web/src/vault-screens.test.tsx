@@ -68,7 +68,13 @@ let nextFolderChoice: Pick[] = [];
 let nextRecordChoice: Pick | null = null;
 const refuse = (text: string) => new Error(`Error invoking remote method 'mediawell:vault': BrowseRefused: ${text}`);
 
+let copyMode: 'fits' | 'full' = 'fits';
+let copied = 0;
 const vaults: VaultBridge = {
+  keepCopyPlan: async () => ({ total: 4, needed: 8000, free: copyMode === 'full' ? 4000 : 16000 }),
+  keepCopyStart: async (_vault, _folder, target) => { calls.push(`keepCopy:${target ?? 'library'}`); copied = 0; return { id: 'copy-job' }; },
+  keepCopyStatus: async () => ({ state: 'copying', files: Math.min(++copied, 4), total: 4, needed: 8000, bytes: Math.min(copied, 4) * 2000 }),
+  keepCopyPause: async () => { calls.push('pauseCopy'); },
   list: async () => { calls.push('list'); if (faults.listFails) throw refuse('Your saved vaults could not be read. MultiWell has not changed them.'); return { vaults: [...specs].sort((a, b) => (a.used ?? 1e9) - (b.used ?? 1e9)).map(view) }; },
   chooseFolders: async () => { calls.push('chooseFolders'); const found = nextFolderChoice; nextFolderChoice = []; return { chosen: found.length > 0, picks: found }; },
   chooseRecordFolder: async () => { calls.push('chooseRecordFolder'); const found = nextRecordChoice; nextRecordChoice = null; return found ? { chosen: true as const, ...found } : { chosen: false as const }; },
@@ -639,7 +645,7 @@ async function checks() {
     await intoVault('AI talks 2026');
     (q('[aria-label="Folder menu"]') as HTMLElement).click();
     await until(() => q('.fo-pop'), 'menu');
-    same(all('.fo-pop [role=menuitem]').map(e => e.textContent), ['Add a folder…', 'Rename vault…', 'Remove vault…'], 'the folder menu holds exactly the contract items');
+    same(all('.fo-pop [role=menuitem]').map(e => e.textContent), ['Add a folder…', 'Keep a copy of Talks…', 'Keep a copy of Slides…', 'Rename vault…', 'Remove vault…'], 'the folder menu holds exactly the contract items');
     nextFolderChoice = [issue('More', '~/More', null)];
     await click('.fo-pop [role=menuitem]', 'Add a folder…');
     await until(() => calls.includes('addFolders:1'), 'added');
@@ -1017,6 +1023,27 @@ async function checks() {
     await openTile('Notes.pdf');
     await until(() => q('.do .sr-away'), 'the document notice');
     check(!q('.do-sheet') && text('.sr').includes('Field notes.'), 'a document away shows its record and no page');
+  });
+
+  await section('kept copy', async () => {
+    await intoVault('AI talks 2026');
+    copyMode = 'full';
+    await click('.vf-folderpop button', 'Talks', false);
+    await click('button[aria-label="Folder menu"]', '', false);
+    await click('[role=menuitem]', 'Keep a copy…');
+    await until(() => text('[data-keep-copy]').includes('4 KB is free'), 'copy space');
+    check((byText('[data-keep-copy] button', 'Keep a copy') as HTMLButtonElement).disabled, 'short space prevents keeping a copy');
+    await click('[data-keep-copy] button', 'Not now');
+    copyMode = 'fits';
+    await click('button[aria-label="Folder menu"]', '', false);
+    await click('[role=menuitem]', 'Keep a copy…');
+    await click('[data-keep-copy] button', 'Keep a copy');
+    await until(() => text('[data-keep-copy]').includes('files copied and verified'), 'verified progress');
+    check(calls.includes('keepCopy:library') && q('[data-keep-copy] progress'), 'working reports the default vault and verified file progress');
+    await click('[data-keep-copy] button', 'Pause');
+    check(calls.includes('pauseCopy'), 'Pause reaches the copy');
+    await click('[data-keep-copy] button', 'Back to the folder');
+    check(!q('.mw-keep-window:not([hidden])'), 'Back leaves Working while the copy runs');
   });
 }
 

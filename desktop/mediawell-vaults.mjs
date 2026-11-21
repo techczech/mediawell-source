@@ -38,6 +38,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { BrowseRefused, LOCATION_FIELDS, checkedBrowseRoot, engineJson, pick } from './mediawell-browse.mjs';
+import { keptCopies, keptPath } from './mediawell-kept-copies.mjs';
 
 // `folders` is both the most one vault holds and the engine's vault pool
 // (MAX_VAULT_LOCATIONS in rag_worker/browse_locations.py), so any one vault can always open.
@@ -80,19 +81,28 @@ function validLock(value) {
   return !Object.hasOwn(value, 'localOnlyLocked') || (value.localOnlyLocked === true && value.localOnly === true);
 }
 
-function validVault(value) {
+function validFolder(folder, support) {
+  const plain = ['id', ...LOCATION_KEYS];
+  if (!text(ID, folder?.id) || !validLocation(folder)) return false;
+  if (!Object.hasOwn(folder, 'placement')) return object(folder, plain);
+  return object(folder, [...plain, 'placement', 'keptFrom', 'keptAt', 'keptName']) && folder.placement === 'beside' &&
+    folder.path === keptPath(support, folder.id) && validStamp(folder.keptAt) && cleanName(folder.keptName) === folder.keptName &&
+    object(folder.keptFrom, ['vaultId', 'folderId']) && text(ID, folder.keptFrom.vaultId) && text(ID, folder.keptFrom.folderId);
+}
+
+function validVault(value, support) {
   const keys = ['id', 'name', 'createdAt', 'lastOpenedAt', 'localOnly', 'folders', 'record'];
   return object(value, Object.hasOwn(value ?? {}, 'localOnlyLocked') ? [...keys, 'localOnlyLocked'] : keys) && validLock(value) && text(ID, value.id) &&
     typeof value.name === 'string' && cleanName(value.name) === value.name && validStamp(value.createdAt) && (value.lastOpenedAt === null || validStamp(value.lastOpenedAt)) &&
     typeof value.localOnly === 'boolean' && Array.isArray(value.folders) && value.folders.length >= 1 && value.folders.length <= VAULT_LIMITS.folders &&
-    value.folders.every(folder => object(folder, ['id', ...LOCATION_KEYS]) && text(ID, folder.id) && validLocation(folder)) &&
+    value.folders.every(folder => validFolder(folder, support)) &&
     new Set(value.folders.map(folder => folder.id)).size === value.folders.length &&
     object(value.record, LOCATION_KEYS) && validLocation(value.record);
 }
 
-function validStore(value) {
+function validStore(value, support) {
   return object(value, ['schemaVersion', 'vaults']) && value.schemaVersion === SCHEMA_VERSION && Array.isArray(value.vaults) &&
-    value.vaults.length <= VAULT_LIMITS.vaults && value.vaults.every(validVault) && new Set(value.vaults.map(vault => vault.id)).size === value.vaults.length;
+    value.vaults.length <= VAULT_LIMITS.vaults && value.vaults.every(vault => validVault(vault, support)) && new Set(value.vaults.map(vault => vault.id)).size === value.vaults.length;
 }
 
 // A person's vault name; null when it cannot be one.
@@ -108,6 +118,7 @@ const missing = error => error?.code === 'ENOENT';
 // hand-edited store must not silently lose vaults, or silently admit a value (Local only off).
 class VaultFile {
   constructor(support) {
+    this.support = support;
     this.directory = path.join(support, 'vaults');
     this.filename = path.join(this.directory, 'vaults.json');
   }
@@ -125,7 +136,7 @@ class VaultFile {
       const seen = await file.stat();
       if (!seen.isFile() || seen.uid !== process.getuid() || seen.size > VAULT_LIMITS.storeBytes) throw new Error('storage');
       const value = JSON.parse(await file.readFile('utf8'));
-      if (!validStore(value)) throw new Error('schema');
+      if (!validStore(value, this.support)) throw new Error('schema');
       return value;
     } catch (error) {
       if (missing(error)) return { schemaVersion: SCHEMA_VERSION, vaults: [] };
@@ -139,7 +150,7 @@ class VaultFile {
   // and `durable: false` says the directory flush is unconfirmed.
   async write(value) {
     const bytes = JSON.stringify(value);
-    if (!validStore(value) || Buffer.byteLength(bytes) > VAULT_LIMITS.storeBytes) throw new BrowseRefused(UNSAVED);
+    if (!validStore(value, this.support) || Buffer.byteLength(bytes) > VAULT_LIMITS.storeBytes) throw new BrowseRefused(UNSAVED);
     await fs.mkdir(this.directory, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw new BrowseRefused(UNSAVED); });
     await this.#directory();
     const temporary = path.join(this.directory, `.vaults-${randomBytes(12).toString('hex')}.tmp`);
@@ -289,7 +300,8 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
   const inspect = (entry, { probe = false } = {}) => within(look(entry, probe).catch(() => away('no-access')), away('not-connected'));
 
   const stateOf = check => check.state === 'available' ? { state: 'available' } : { state: 'away', reason: check.reason };
-  const folderView = (folder, check) => ({ folderId: folder.id, ...described(folder.path), ...stateOf(check) });
+  const folderView = (folder, check) => ({ folderId: folder.id, ...described(folder.path), ...stateOf(check),
+    ...(folder.placement ? { name: folder.keptName, keptAt: folder.keptAt, copiedFrom: folder.keptFrom } : {}) });
   const vaultView = (vault, checks) => ({
     vaultId: vault.id, name: vault.name, createdAt: vault.createdAt, lastOpenedAt: vault.lastOpenedAt, localOnly: vault.localOnly, ...(vault.localOnlyLocked ? { localOnlyLocked: true } : {}),
     folders: vault.folders.map((folder, index) => folderView(folder, checks[index])),
@@ -303,7 +315,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
     const checks = await Promise.all(stored(vault).map(entry => inspect(entry, { probe: true })));
     const place = (entry, check) => ({ path: entry.path, device: check.device, inode: entry.inode });
     const record = checks[vault.folders.length];
-    const folders = vault.folders.flatMap((folder, index) => checks[index].state === 'available' ? [{ id: folder.id, ...place(folder, checks[index]) }] : []);
+    const folders = vault.folders.flatMap((folder, index) => checks[index].state === 'available' ? [{ id: folder.id, ...place(folder, checks[index]), ...(folder.placement ? { placement: folder.placement } : {}) }] : []);
     return record.state === 'available' ? { epoch: workEpoch, record: place(vault.record, record), folders, members: vault.folders.map(folder => folder.id) } : null;
   };
 
@@ -440,7 +452,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
   // of this folder's files goes under the record only if it knows where that is.
   async function grantFolder(id, folder, device, record) {
     const operationId = randomBytes(16).toString('hex');
-    const root = { path: folder.path, device, inode: folder.inode, pool: 'vault', operationId, ...(record ? { vault: { id, folder: folder.id, record } } : {}) };
+    const root = { path: folder.path, device, inode: folder.inode, pool: 'vault', operationId, ...(folder.placement ? { sidecars: true } : {}), ...(record ? { vault: { id, folder: folder.id, record } } : {}) };
     let response;
     try {
       response = await runtime.browseControl('grant', root);
@@ -607,6 +619,55 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
     }
   }
 
+  const defaultLibrary = 'My library';
+  const copyTarget = (snapshot, id) => id === null
+    ? snapshot.vaults.find(vault => vault.name.toLowerCase() === defaultLibrary.toLowerCase()) ?? null
+    : vaultIn(snapshot, vaultId(id));
+  function allowCopy(source, target, snapshot) {
+    if (source.localOnlyLocked && !target?.localOnlyLocked) throw new BrowseRefused('Choose a vault that also stays Local only.');
+    if (target && target.folders.length >= VAULT_LIMITS.folders) throw new BrowseRefused(TOO_MANY);
+    if (!target && snapshot.vaults.length >= VAULT_LIMITS.vaults) throw new BrowseRefused('You have reached the most vaults MultiWell can hold.');
+  }
+
+  async function copySource(id, folder) {
+    vaultId(id); folderId(folder);
+    ready();
+    if (runtime.project?.importRoot || !grants.get(id)?.has(folder)) throw new BrowseRefused('Open the source folder in its vault first.');
+    const snapshot = await file.read(), vault = vaultIn(snapshot, id);
+    const entry = vault.folders.find(candidate => candidate.id === folder);
+    if (!entry || entry.placement) throw new BrowseRefused('Choose a folder in its original location.');
+    const check = await inspect(entry, { probe: true });
+    if (check.state !== 'available') throw new BrowseRefused('The source folder is not connected.');
+    return { vault, entry, source: { path: entry.path, device: check.device, inode: entry.inode } };
+  }
+
+  const copies = keptCopies(runtime, support, request => serial(async () => {
+    const { id, copy, target, owner, token, root } = request;
+    if (token !== runtime.token || owner.page !== ownerEpoch || !grants.get(owner.vaultId)?.has(owner.folderId) ||
+        (accessChanged.get(owner.vaultId) ?? 0) > owner.epoch) throw new BrowseRefused('The source folder access changed during the copy.');
+    const snapshot = await file.read();
+    const source = vaultIn(snapshot, owner.vaultId);
+    let vault = copyTarget(snapshot, target);
+    allowCopy(source, vault, snapshot);
+    if (copy.path !== keptPath(support, id)) throw new BrowseRefused('MultiWell could not verify the copy location.');
+    const found = await checkedBrowseRoot(copy.path);
+    if (found.device !== copy.device || found.inode !== copy.inode) throw new BrowseRefused('The verified copy moved before it could be registered.');
+    if (vault && inside(vault.record.path, found.path)) throw new BrowseRefused(RECORD_INSIDE);
+    if (!vault) {
+      const record = await engineJson(await runtime.browseControl('kept-copy', { operation: 'library-records', support: root }));
+      if (record.path !== path.join(support, 'kept-copies', 'library-records')) throw new BrowseRefused(RECORD_UNAVAILABLE);
+      const checked = await checkedBrowseRoot(record.path);
+      if (checked.device !== record.device || checked.inode !== record.inode) throw new BrowseRefused(RECORD_UNAVAILABLE);
+      vault = { id: randomBytes(16).toString('hex'), name: defaultLibrary, createdAt: new Date().toISOString(), lastOpenedAt: null,
+        localOnly: true, folders: [], record: { ...record, volume: null } };
+      snapshot.vaults.push(vault);
+    }
+    vault.folders.push({ id, path: found.path, device: found.device, inode: found.inode, volume: null, placement: 'beside',
+      keptFrom: { vaultId: owner.vaultId, folderId: owner.folderId }, keptAt: new Date().toISOString(), keptName: owner.name });
+    await file.write(snapshot);
+    return vault.id;
+  }));
+
   return {
     // Every vault with each folder's state, most recently used first. Metadata only: no folder
     // is opened or listed and no engine is needed, so it works before the engine is ready.
@@ -617,6 +678,25 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
       const order = vault => vault.lastOpenedAt ?? vault.createdAt;
       return { vaults: store.vaults.map((vault, index) => vaultView(vault, checked[index])).sort((a, b) => (order(a) < order(b) ? 1 : order(a) > order(b) ? -1 : 0)) };
     }),
+
+    keepCopyPlan: (id, folder) => leased(() => serial(async () => {
+      const { source } = await copySource(id, folder);
+      return copies.plan(source);
+    })),
+    keepCopyStart: (id, folder, destination) => leased(() => serial(async () => {
+      const page = ownerEpoch;
+      const { vault, entry, source } = await copySource(id, folder);
+      const snapshot = await file.read();
+      if (page !== ownerEpoch) throw new BrowseRefused('Open the source folder in its vault first.');
+      const target = copyTarget(snapshot, destination);
+      allowCopy(vault, target, snapshot);
+      return copies.start(source, target?.id ?? null, {
+        vaultId: id, folderId: folder, page, epoch: workEpoch,
+        name: cleanName([...described(entry.path).name].slice(0, VAULT_LIMITS.nameChars).join('')) ?? 'Kept folder',
+      });
+    })),
+    keepCopyStatus: id => copies.status(id),
+    keepCopyPause: id => copies.pause(id),
 
     // New vault's Add a folder…: native dialog, one or more folders.
     chooseFolders: () => leased(async () => {
@@ -695,7 +775,9 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
     // old grant is revoked, so nothing stays reachable through the old binding.
     relocateFolder: (id, folder) => leased(async () => {
       vaultId(id); folderId(folder);
-      if (!vaultIn(await serial(() => file.read()), id).folders.some(entry => entry.id === folder)) throw new BrowseRefused(NO_FOLDER);
+      const saved = vaultIn(await serial(() => file.read()), id).folders.find(entry => entry.id === folder);
+      if (!saved) throw new BrowseRefused(NO_FOLDER);
+      if (saved.placement) throw new BrowseRefused('A kept copy stays in MultiWell storage.');
       const found = await ask({ title: 'Choose where this folder moved', buttonLabel: 'Use this folder', properties: ['openDirectory', 'dontAddToRecent'] });
       if (!found) return { relocated: false };
       if (found.length !== 1) throw new BrowseRefused('Choose one folder.');
@@ -705,7 +787,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
         const store = await file.read();
         const vault = vaultIn(store, id);
         const entry = vault.folders.find(candidate => candidate.id === folder);
-        if (!entry) throw new BrowseRefused(NO_FOLDER);
+        if (!entry || entry.placement) throw new BrowseRefused(NO_FOLDER);
         if (vault.folders.some(other => other.id !== folder && other.inode === root.inode && other.device === root.device)) throw new BrowseRefused('This folder is already in the vault.');
         if (inside(vault.record.path, root.path)) throw new BrowseRefused(RECORD_INSIDE);
         Object.assign(entry, { path: root.path, device: root.device, inode: root.inode, volume });
@@ -889,7 +971,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
 // validated as coming from the trusted main frame first. There is no path argument, and these
 // verbs are not in BROWSE_ACTIONS, so the headless content broker does not reach them.
 const VERBS = [['list', 0], ['chooseFolders', 0], ['chooseRecordFolder', 0], ['suggestRecordFolder', 2], ['create', 3], ['rename', 2], ['addFolders', 2],
-  ['relocateFolder', 2], ['removeFolder', 2], ['remove', 1], ['setRecordFolder', 2], ['setLocalOnly', 2], ['open', 1], ['close', 1]];
+  ['relocateFolder', 2], ['removeFolder', 2], ['remove', 1], ['setRecordFolder', 2], ['setLocalOnly', 2], ['open', 1], ['close', 1], ['keepCopyPlan', 2], ['keepCopyStart', 3], ['keepCopyStatus', 1], ['keepCopyPause', 1]];
 
 export function installVaultIpc({ ipcMain, validateMain, authority }) {
   return VERBS.map(([verb, count]) => {
