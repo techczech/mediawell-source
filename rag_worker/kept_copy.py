@@ -308,7 +308,7 @@ class CopyJobs:
 
         def watch():
             if cancelled.is_set():
-                raise CopyError('The copy was paused. Keep a copy to start again.')
+                raise CopyError('The copy was paused. Resume to start the copy again.')
 
         def work():
             try:

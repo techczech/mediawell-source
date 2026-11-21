@@ -1,15 +1,12 @@
 // Keep a complete copy in a chosen vault and report only the engine's acknowledged progress.
 import { useEffect, useState } from 'react';
+import { CopySetup, CopySpace, copySize } from './keep-copy-layout';
 import { AppWindow } from './app-window';
 import type { FolderShell } from './folder-screen';
 import { vaultBridge, vaultRefusal, type CopyProgress, type VaultFolder, type VaultView } from './vault-api';
 import './keep-copy.css';
 
 const number = (value: number) => value.toLocaleString('en-GB');
-function size(bytes: number) {
-  const [unit, scale] = bytes >= 1e9 ? ['GB', 1e9] as const : bytes >= 1e6 ? ['MB', 1e6] as const : bytes >= 1e3 ? ['KB', 1e3] as const : ['bytes', 1] as const;
-  return `${Number((bytes / scale).toFixed(1)).toLocaleString('en-GB')} ${unit}`;
-}
 
 export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, hidden, onProgress }: {
   source: string; folder: VaultFolder; vaults: VaultView[]; shell: FolderShell; onBack: () => void;
@@ -73,23 +70,20 @@ export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, 
   const title = job ? `Keeping a copy of ${folder.name}` : `Keep a copy of ${folder.name} in MultiWell?`;
   const destinations = vaults.filter(vault => vault.name.toLowerCase() !== 'my library');
   return <div className="mw-keep-window" hidden={hidden}>
-    <AppWindow back={{ label: 'Back to the folder', onBack }} location={<h1>{title}</h1>} find={null}
+    <AppWindow back={{ label: 'Back to the folder', onBack }} location={<h1>{job ? 'Working' : 'Keep a copy'}</h1>} find={null}
       bindings={shell.bindings} onPalette={shell.onPalette} onCheat={shell.onCheat} onSettings={shell.onSettings}>
       <section className="mw-keep-copy" aria-label={job ? 'Working' : 'Keep a copy'} data-keep-copy>
-        <h2>{title}</h2>
-        {!job && <>
-          <p>The copy opens when the original disk is not connected. Your original files stay where they are.</p>
-          {plan ? <p role="status">Needs {size(plan.needed)}. {size(plan.free)} is free on this Mac.</p> : !error && <p role="status">Checking the space this folder needs…</p>}
-          <p>Stored in MultiWell storage on this Mac. <button className="fo-textbtn" onClick={shell.onSettings}>Change in Settings</button></p>
-          <label>Keep in <select value={target} onChange={event => setTarget(event.target.value)}><option value="">My library</option>
-            {destinations.map(vault => <option key={vault.vaultId} value={vault.vaultId}>{vault.name}</option>)}</select></label>
-          {insufficient && <p role="status">Keep a copy is unavailable until space is free.</p>}
-          {plan?.total === 0 && <p role="status">There are no supported files to copy.</p>}
-          <div className="pt-actions"><button type="button" className="vs-btn pri" disabled={!plan?.total || insufficient || starting} onClick={() => void start()}>Keep a copy</button>
-            <button type="button" className="vs-btn" onClick={onBack}>Not now</button></div>
-        </>}
+        {!job && <CopySetup title={title} bytes={plan?.needed} settings={shell.onSettings}
+          destination={<label>Keep in <select value={target} onChange={event => setTarget(event.target.value)}><option value="">My library</option>
+            {destinations.map(vault => <option key={vault.vaultId} value={vault.vaultId}>{vault.name}</option>)}</select></label>}
+          space={<>{plan ? <CopySpace needed={plan.needed} free={plan.free} verb="Keep a copy" /> : !error && <p role="status">Checking the space this folder needs…</p>}
+            {plan?.total === 0 && <p role="status">There are no supported files to copy.</p>}</>}
+          actions={<div className="pt-actions"><button type="button" className="vs-btn" onClick={onBack}>Not now</button>
+            <button type="button" className="vs-btn pri" disabled={!plan?.total || insufficient || starting} onClick={() => void start()}>Keep a copy</button></div>}
+        />}
+        {job && <div className="kc-work"><h2>{title}</h2>
         {progress?.state === 'copying' && <>
-          <p role="status">{number(progress.files)} of {number(progress.total)} files copied and verified. {size(progress.bytes)} copied.</p>
+          <p role="status">{number(progress.files)} of {number(progress.total)} files copied and verified. {copySize(progress.bytes)} copied.</p>
           <progress aria-label="Files copied and verified" max={progress.total || 1} value={progress.files} />
           <p>You can keep browsing while MultiWell is open.</p>
           <div className="pt-actions"><button type="button" className="vs-btn" disabled={paused} onClick={() => void pause()}>Pause</button>
@@ -97,10 +91,11 @@ export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, 
         </>}
         {progress?.state === 'failed' && <>
           <p role="alert">{progress.detail}</p>
-          <div className="pt-actions"><button type="button" className="vs-btn pri" disabled={starting} onClick={() => void start()}>Keep a copy</button>
+          <div className="pt-actions"><button type="button" className="vs-btn pri" disabled={starting} onClick={() => void start()}>{paused ? 'Resume' : 'Keep a copy'}</button>
             <button type="button" className="vs-btn" onClick={onBack}>Back to the folder</button></div>
         </>}
         {progress?.state === 'complete' && <p role="status">The copy was verified and kept.</p>}
+        </div>}
         {error && <p role="alert">{error}</p>}
       </section>
     </AppWindow>
