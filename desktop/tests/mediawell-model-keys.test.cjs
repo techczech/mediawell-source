@@ -143,7 +143,7 @@ function engine({ asked = null, grant = { runId: 'run', state: 'starting' } } = 
     if (body.verb === 'cancelSend') return Response.json({ runId: body.args.runId, state: 'stopped' });
     return Response.json({ runId: 'run', state: 'starting', verb: body.verb });
   } };
-  return { calls, runtime, vaults: { workPlace: async () => PLACE, opened: () => [] } };
+  return { calls, runtime, vaults: { workPlace: async () => PLACE, opened: () => [], stillHeld: () => true } };
 }
 const ASKED = { asks: true, runId: 'run', nonce: 'made-up-nonce', taskName: 'Summarise papers', items: 450, leftOut: [{ reason: 'This item is too long for this model.', items: 2 }, { reason: 'This model cannot read this kind of file.', items: 1 }],
   sends: [{ company: 'OpenAI', model: 'made-up-model', items: 450, kinds: ['document'] }] };
@@ -254,7 +254,7 @@ test('while a worker prepares the window has its answer, and the question comes 
   let question;
   const asked = new Promise(resolve => { question = resolve; });
   const dialog = { showMessageBox: async (_window, options) => { question(options); return { response: 1 }; } };
-  const authority = createTaskAuthority({ runtime, vaults: { workPlace: async () => PLACE, opened: () => [] }, dialog, pollMs: 2 });
+  const authority = createTaskAuthority({ runtime, vaults: { workPlace: async () => PLACE, opened: () => [], stillHeld: () => true }, dialog, pollMs: 2 });
   assert.deepEqual(await authority.run(VAULT, 'task'), { runId: 'run', state: 'preparing', preparing: true });
   assert.deepEqual(calls, ['askRun']);
   assert.equal((await asked).message, 'Send 450 documents to OpenAI?');
@@ -270,7 +270,7 @@ test('a preparation that ends without a question stops being followed', async ()
     return Response.json(body.verb === 'askRun' ? { preparing: true, runId: 'run', view: {} } : { ended: true, view: {} });
   } };
   const dialog = { showMessageBox: async () => assert.fail('nothing to ask') };
-  await createTaskAuthority({ runtime, vaults: { workPlace: async () => PLACE, opened: () => [] }, dialog, pollMs: 1 }).run(VAULT, 'task');
+  await createTaskAuthority({ runtime, vaults: { workPlace: async () => PLACE, opened: () => [], stillHeld: () => true }, dialog, pollMs: 1 }).run(VAULT, 'task');
   await new Promise(resolve => setTimeout(resolve, 20));
   assert.deepEqual(calls, ['askRun', 'askStatus']);
 });
