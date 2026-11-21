@@ -1789,6 +1789,101 @@ class RunSummaryTests(Base):
             self.assertIn(verb, runner.READ_ONLY_VERBS)
 
 
+class RunOwnershipTests(Base):
+    """Every verb that names a run answers only for this vault's runs. Each vault keeps its runs in its own index, so
+    another vault's run is reachable here only as a row that names that vault in its plan (an index copied or carried
+    over). Such a run is refused exactly as a missing one is, and neither it nor the worker holding it is touched."""
+
+    RUN_VERBS = ('status', 'pause', 'stop', 'failures', 'failureReasons', 'sampleResults', 'askStatus', 'grantSend', 'cancelSend')
+    OTHER = 'b' * 32
+
+    def setUp(self):
+        super().setUp()
+        self.record_b, self.three = self.base_path / 'record-b', self.base_path / 'three'
+        for folder in (self.record_b, self.three):
+            folder.mkdir()
+        indexes.open(self.OTHER)
+        self.addCleanup(indexes.close, self.OTHER)
+        self.calls = []
+        self.manager.pause = lambda: self.calls.append('pause')
+        stop = self.manager.stop
+        self.manager.stop = lambda: (self.calls.append('stop'), stop())
+
+    def place_b(self):
+        def where(path, **extra):
+            seen = os.stat(path)
+            return dict(path=str(path), device=str(seen.st_dev), inode=str(seen.st_ino), **extra)
+        return Place(self.OTHER, where(self.record_b), (where(self.three, id='3' * 32),))
+
+    @staticmethod
+    def args(verb, run_id):
+        return {'runId': run_id} | ({'nonce': 'n' * 64} if verb == 'grantSend' else {})
+
+    def read(self, place, run_id):
+        with indexes.using(place.vault_id):
+            run = ledger.run(run_id)
+            return run['state'], run['reason'], ledger.send_state(run_id), ledger.failure_reasons(run_id)
+
+    def hold(self, run_id):
+        """The worker is on this run, as `_holds` reads it."""
+        self.manager.is_busy = True
+        self.manager.started.append({'run_id': run_id})
+
+    def test_a_run_naming_another_vault_is_refused_by_every_run_verb_and_left_alone(self):
+        write(self.one, 'a.txt')
+        task = self.verb('create', spec=spec())
+        own = self.verb('run', taskId=task['id'])['runId']
+        with vault_store(self.place()):
+            plan = ledger.run(own)['plan'] | {'vault_id': self.OTHER}
+            foreign = {state: ledger.new_run(task['id'], mode, plan, state)
+                       for state, mode in (('running', 'run'), ('asking', 'run'), ('paused', 'sample'))}
+        for verb in self.RUN_VERBS:
+            for state, run_id in foreign.items():
+                with self.subTest(verb=verb, state=state):
+                    self.calls.clear()
+                    self.hold(foreign['running'])
+                    before = self.read(self.place(), run_id)
+                    with self.assertRaises(TaskError) as refused:
+                        self.verb(verb, **self.args(verb, run_id))
+                    with self.assertRaises(TaskError) as missing:
+                        self.verb(verb, **self.args(verb, '0' * 32))
+                    self.assertEqual(str(refused.exception), str(missing.exception), 'refused as a missing run is, saying nothing more')
+                    self.assertEqual(str(refused.exception), runner.RUN_GONE)
+                    self.assertEqual(self.read(self.place(), run_id), before, "the other vault's run is not changed")
+                    self.assertEqual(self.calls, [], 'the worker holding it is neither paused nor stopped')
+                    self.assertTrue(self.manager.busy())
+        self.assertEqual(len(self.manager.started), 1 + len(self.RUN_VERBS) * len(foreign), 'nothing was started for it')
+
+    def test_another_vaults_own_run_answers_under_its_grant_and_not_under_this_one(self):
+        write(self.three, 'a.txt')
+        b = self.place_b()
+        task = handle(self.manager, b, 'create', {'spec': spec()})
+        run_id = handle(self.manager, b, 'run', {'taskId': task['id']})['runId']
+        sample = handle(self.manager, b, 'sample', {'taskId': task['id']})['runId']
+        for verb in self.RUN_VERBS:
+            target = sample if verb == 'sampleResults' else run_id
+            with self.subTest(verb=verb, grant='this vault'):
+                self.calls.clear()
+                self.hold(run_id)
+                before = self.read(b, target)
+                with self.assertRaisesRegex(TaskError, runner.RUN_GONE):
+                    self.verb(verb, **self.args(verb, target))
+                self.assertEqual((self.read(b, target), self.calls), (before, []))
+        self.hold(run_id)
+        self.assertEqual(handle(self.manager, b, 'status', {'runId': run_id})['runId'], run_id)
+        self.assertEqual(handle(self.manager, b, 'failures', {'runId': run_id}), {'failures': []})
+        self.assertEqual(handle(self.manager, b, 'failureReasons', {'runId': run_id}), [])
+        self.assertEqual(handle(self.manager, b, 'sampleResults', {'runId': sample})['runId'], sample)
+        self.assertTrue(handle(self.manager, b, 'askStatus', {'runId': run_id})['preparing'], 'its worker is on it')
+        handle(self.manager, b, 'pause', {'runId': run_id})
+        self.assertEqual(self.calls, ['pause'], "its own pause reaches the worker")
+        self.assertEqual(handle(self.manager, b, 'stop', {'runId': run_id})['state'], 'stopped')
+        self.assertEqual(self.calls, ['pause', 'stop'])
+        self.assertEqual(handle(self.manager, b, 'cancelSend', {'runId': run_id})['state'], 'stopped')
+        with self.assertRaisesRegex(TaskError, 'What this run would send changed'):
+            handle(self.manager, b, 'grantSend', {'runId': run_id, 'nonce': 'n' * 64})
+
+
 class ReceiptTests(Base):
     """Returning later: what a task's latest work left. Each item of the scope is counted once, so the counts add up."""
 

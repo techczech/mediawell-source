@@ -76,6 +76,7 @@ RETRY_NOT_FAILED = 'Only items that failed in this run can be retried. Nothing w
 RETRY_BUSY = 'This task is already running or waiting to run. Retry when it has finished.'
 RETRY_NOT_OUTSTANDING = 'Only items whose latest attempt by this task failed can be retried. Nothing was retried.'
 RUN_NOT_THIS = "This is not a run of this task in this vault, so nothing was resumed."
+RUN_GONE = 'This run no longer exists.'
 RUN_NOT_RESUMABLE = 'This run has ended, so it cannot be resumed. Run the task to start again.'
 INTERRUPTED = 'Work was interrupted. Run the task to carry on.'
 SEND_CANCELLED = 'Cancelled. Nothing was sent.'
@@ -931,7 +932,7 @@ class TaskRuns:
 
     def askStatus(self, runId):
         """Main's look at a preparation. `ended` means there will be no question for this run."""
-        run = self._run_of(runId)
+        run = self._own_settled_run(runId)
         if run['state'] == 'preparing' or self._holds(run['id']):   # or its worker is on its way out
             return self._preparing(run)
         task = self._task_of(run)
@@ -942,7 +943,7 @@ class TaskRuns:
     def grantSend(self, runId, nonce):
         """The person's yes, carried by main. It holds only for what they were shown: the rows are
         fixed, and each is proved again as it leaves, so nothing here reads an item."""
-        run = self._run_of(runId)
+        run = self._own_settled_run(runId)
         same = isinstance(nonce, str) and plan_matches(run, self._task_of(run))
         if not same or not ledger.grant_send(run['id'], self._digest(nonce), _binding(run, ledger.send_rows(run['id']))):
             if ledger.send_state(run['id']) == 'asked':
@@ -953,7 +954,7 @@ class TaskRuns:
 
     def cancelSend(self, runId):
         """No: nothing is sent, and a run that existed only for this question ends."""
-        run = self._run_of(runId)
+        run = self._own_settled_run(runId)
         ledger.drop_send(run['id'])
         if run['state'] == 'asking':
             tally = ledger.counts(run['id'])
@@ -1050,11 +1051,10 @@ class TaskRuns:
             return columns
         raise TaskError('Try one to four candidates.')
 
-    def _run_of(self, run_id):
-        run = ledger.run(run_id)
-        if run is None:
-            raise TaskError('This run no longer exists.')
-        return self._settled(run)
+    def _own_settled_run(self, run_id):
+        """This vault's run, settled: `_own_run`, then a run that says it is going with no job behind it is recorded
+        as interrupted. Every verb that names a run comes through here or `_own_run`."""
+        return self._settled(self._own_run(run_id))
 
     def _view(self, run):
         return self._view_of(run, ledger.counts(run['id']), ledger.sent(run['id']))
@@ -1067,11 +1067,11 @@ class TaskRuns:
                 'createdAt': run['created_at'], 'finishedAt': run['finished_at']}
 
     def status(self, runId):
-        return self._view(self._run_of(runId))
+        return self._view(self._own_settled_run(runId))
 
     def pause(self, runId):
         """The run stops after the item it is on, and Run carries on from there."""
-        run = self._run_of(runId)
+        run = self._own_settled_run(runId)
         if self._holds(run['id']):
             self.manager.pause()
         elif run['state'] in ('queued', 'waiting'):
@@ -1081,7 +1081,7 @@ class TaskRuns:
 
     def stop(self, runId):
         """The run ends. Results made so far are kept."""
-        run = self._run_of(runId)
+        run = self._own_settled_run(runId)
         if self._holds(run['id']):
             self.manager.stop()
         if run['state'] in (*ledger.ACTIVE, *ledger.RESUMABLE, 'asking'):
@@ -1092,17 +1092,14 @@ class TaskRuns:
     def failures(self, runId, offset=0, reason=_ALL):
         """A page of a run's failed items, each with its kind and reason. `reason` keeps only one reason, or any of a
         short list of them; None is the rows with no reason."""
-        self._run_of(runId)
+        self._own_settled_run(runId)
         if type(offset) is not int or not 0 <= offset <= MAX_OFFSET:
             raise TaskError('Choose a page of the list.')
         return {'failures': ledger.failures(runId, PAGE, offset, _reasons_of(reason))}
 
     def failureReasons(self, runId):
         """Each reason the run's failed items gave, with its count. Read only: a run that says it is going is not settled here."""
-        run = ledger.run(runId) if isinstance(runId, str) else None
-        if run is None:
-            raise TaskError('This run no longer exists.')
-        return ledger.failure_reasons(run['id'])
+        return ledger.failure_reasons(self._own_run(runId)['id'])
 
     def _task_run(self, task, run_id, refusal=RUN_NOT_THIS):
         """One of this task's own runs, in this vault, that works on the record (not a sample)."""
@@ -1160,9 +1157,11 @@ class TaskRuns:
     # -- reads of one run, for the running and recovery views. They hold no control lock and write nothing: a run
     # that says it is going with no job behind it is read as interrupted here, and `_settled` records that later.
     def _own_run(self, run_id):
+        """The one lookup of a run by id. A run whose plan names another vault is refused exactly as a missing one is,
+        so a vault learns nothing of another's runs, and nothing here or in its worker is touched."""
         run = ledger.run(run_id) if isinstance(run_id, str) else None
         if run is None or run['plan'].get('vault_id') != self.place.vault_id:
-            raise TaskError('This run no longer exists.')
+            raise TaskError(RUN_GONE)
         return run
 
     def runItems(self, runId, offset=0):
@@ -1231,7 +1230,7 @@ class TaskRuns:
                 'compatible': plan_matches(run, self._task_of(run))}
 
     def sampleResults(self, runId):
-        run = self._run_of(runId)
+        run = self._own_settled_run(runId)
         if run['mode'] != 'sample':
             raise TaskError('This run is not a sample.')
         return {**self._view(run), 'candidates': run['plan']['candidates'], 'items': ledger.items(runId)}
