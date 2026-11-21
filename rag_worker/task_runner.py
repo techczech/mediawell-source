@@ -1409,9 +1409,13 @@ class TaskRuns:
         from_ledger = ledger.receipt_reads({task['id']: task['label'] for task in tasks})
         receipts = {}
         for task in tasks:
-            within = self._receipt_scope(task, items, tagged)
             task_id = task['id']
-            receipts[task_id] = self._receipt(task, within, states[task_id], from_ledger[task_id])
+            try:
+                within = self._receipt_scope(task, items, tagged)
+                receipts[task_id] = self._receipt(task, within, states[task_id], from_ledger[task_id])
+            except (TaskError, RecordError, OSError):
+                receipts[task_id] = {'error': 'MultiWell could not read what this task left.'}
+        self._watch()  # A change of grant refuses the entire reply, including any receipts already read.
         return {'receipts': receipts}
 
     def _receipt(self, task, within, state, seen):

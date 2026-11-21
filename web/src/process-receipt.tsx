@@ -19,7 +19,12 @@ const recorded = (tasks: TaskRow[]) => tasks.filter(task => task.output.kind !==
 /** Latest work first; tasks that never ran after those that did, in their saved order. */
 const latestFirst = (tasks: TaskRow[]) => [...tasks].sort((a, b) => (b.lastRun?.createdAt ?? '').localeCompare(a.lastRun?.createdAt ?? ''));
 
-export type Receipts = { available: boolean; tasks: TaskRow[]; read: Record<string, Receipt | string>; settled: boolean };
+type ReadCards = Record<string, Receipt | string | undefined>;
+export type Receipts = {
+  available: boolean; tasks: TaskRow[]; read: ReadCards; settled: boolean;
+  error?: string; retryBatch: () => void; retryTask?: (id: string) => void;
+};
+const unread = 'MultiWell could not read what this task left.';
 /** One batch in flight per vault, since it walks the vault and reads its records. */
 const lanes = new Map<string, Promise<unknown>>();
 function inTurn<T>(vault: string, ask: () => Promise<T>): Promise<T> {
@@ -35,7 +40,8 @@ function inTurn<T>(vault: string, ask: () => Promise<T>): Promise<T> {
 export function useReceipts(vault: string, work: ModelWork, wanted: boolean): Receipts {
   const bridge = taskBridge();
   const tasks = useMemo(() => latestFirst(recorded(work.tasks)), [work.tasks]);
-  const [held, setHeld] = useState<{ vault: string; read: Receipts['read'] } | null>(null);
+  const [held, setHeld] = useState<{ vault: string; read: ReadCards; error?: string } | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const key = tasks.map(task => `${task.id}:${task.version}:${task.lastRun?.runId ?? ''}:${task.lastRun?.state ?? ''}`).join(',');
   const turn = useRef(0);
   useEffect(() => {
@@ -43,16 +49,42 @@ export function useReceipts(vault: string, work: ModelWork, wanted: boolean): Re
     const mine = ++turn.current;
     void inTurn(vault, async () => {
       if (mine !== turn.current) return;
-      const unread = 'MultiWell could not read what this task left.';
-      const result = await bridge.receipts!(vault).then(answer => answer.receipts, failure => vaultRefusal(failure, unread));
-      if (mine !== turn.current) return;
-      const read = Object.fromEntries(tasks.map(task => [task.id, typeof result === 'string' ? result : result[task.id] ?? unread]));
-      setHeld({ vault, read });
+      try {
+        const { receipts } = await bridge.receipts!(vault);
+        if (mine !== turn.current) return;
+        const read = Object.fromEntries(tasks.map(task => {
+          const entry = receipts[task.id];
+          return [task.id, entry && 'error' in entry ? entry.error : entry ?? unread];
+        }));
+        setHeld({ vault, read });
+      } catch (failure) {
+        if (mine === turn.current) setHeld({ vault, read: {}, error: vaultRefusal(failure, 'MultiWell could not read what the tasks left.') });
+      }
     });
     return () => { if (mine === turn.current) turn.current++; };
-  }, [vault, key, work.cover, work.loaded, wanted]); // eslint-disable-line react-hooks/exhaustive-deps
-  const read = held?.vault === vault ? held.read : {};
-  return { available: !!bridge?.receipts, tasks, read, settled: work.loaded && tasks.every(task => read[task.id] !== undefined) };
+  }, [vault, key, work.cover, work.loaded, wanted, attempt]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const current = held?.vault === vault ? held : null;
+  const read = current?.read ?? {};
+  const error = current?.error;
+  const retryBatch = () => {
+    setHeld(null);
+    setAttempt(value => value + 1);
+  };
+  const retryTask = bridge?.receipt ? (id: string) => {
+    if (typeof read[id] !== 'string') return;
+    const mine = turn.current;
+    const update = (value: ReadCards[string]) => setHeld(latest =>
+      latest?.vault === vault && !latest.error ? { vault, read: { ...latest.read, [id]: value } } : latest);
+    update(undefined);
+    void inTurn(vault, async () => {
+      if (mine !== turn.current) return;
+      const result = await bridge.receipt!(vault, id).catch(() => unread);
+      if (mine === turn.current) update(result);
+    });
+  } : undefined;
+  return { available: !!bridge?.receipts, tasks, read, error, retryBatch, retryTask,
+    settled: work.loaded && (!!error || tasks.every(task => read[task.id] !== undefined)) };
 }
 
 const receiptOf = (receipts: Receipts, task: TaskRow) => { const found = receipts.read[task.id]; return found && typeof found !== 'string' ? found : null; };
@@ -85,7 +117,10 @@ export function useReturnLanding(vault: string, view: ProcessView, receipts: Rec
 /** The worklist's one line about the latest work, leading to the summary. */
 export function LastWorkLine({ receipts, go }: { receipts: Receipts; go: (view: ProcessView) => void }) {
   const last = lastWork(receipts);
-  if (!last) return null;
+  if (!last) {
+    if (!receipts.error && !receipts.tasks.some(task => typeof receipts.read[task.id] === 'string')) return null;
+    return <p className="pt-last"><button type="button" className="fo-textbtn" onClick={() => go(COMPLETE)}>See summary</button></p>;
+  }
   return <p className="pt-last" data-last-work={last.task.id}>Last work: {last.task.name} · {count(last.receipt.awaiting)} awaiting review · {count(last.receipt.remaining)} remaining · <button type="button" className="fo-textbtn" onClick={() => go(COMPLETE)}>See summary</button></p>;
 }
 
@@ -125,12 +160,17 @@ export function CompleteView({ vault, vaultName, receipts, work, go, back, calls
         <h3>Last work on {vaultName}</h3>
         {!receipts.available && <p>What was done cannot be read by this version of the engine.</p>}
         {receipts.available && !receipts.tasks.length && <p>No task has been saved in this vault yet.</p>}
-        <div className="pt-rc-cards">{receipts.tasks.map(task => {
+        {receipts.error && <div role="status"><p>{receipts.error}</p>
+          <button type="button" className="vs-btn" onClick={receipts.retryBatch}>Try again</button></div>}
+        {!receipts.error && <div className="pt-rc-cards">{receipts.tasks.map(task => {
           const found = receipts.read[task.id];
           if (found === undefined) return <article key={task.id} className="pt-rc" data-task={task.id}><h4>{task.name}</h4><p role="status">Reading what this task left…</p></article>;
-          if (typeof found === 'string') return <article key={task.id} className="pt-rc" data-task={task.id} data-receipt="unread"><h4>{task.name}</h4><p>{found}</p></article>;
+          if (typeof found === 'string') return <article key={task.id} className="pt-rc" data-task={task.id} data-receipt="unread">
+            <h4>{task.name}</h4><p>{found}</p>
+            {receipts.retryTask && <button type="button" className="vs-btn" onClick={() => receipts.retryTask?.(task.id)}>Try again</button>}
+          </article>;
           return <Card key={task.id} card={receiptCard(task, found)} work={work} go={go} calls={calls} />;
-        })}</div>
+        })}</div>}
       </div>
       <aside className="pt-rc-side" aria-label="Pick up where you left off">
         <h3>Pick up where you left off</h3>

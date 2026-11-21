@@ -32,6 +32,11 @@ const search = task('Make searchable', 'make-searchable', { scope: { type: 'vaul
 const receipt = (over: Partial<Receipt>): Receipt => ({ taskId: 'describe-pictures', review: true, scope: 65, latestRun: null, completed: 0, accepted: 0, awaiting: 0, rejected: 0, remaining: 65, failed: 0, sampleOnly: false, everRan: false, ...over });
 const gallery = (id: string, name: string, updated: string): Organisation => ({ id, type: 'gallery', name, created_at: '2026-11-01', updated_at: updated, filter: { category: 'Waterways', kinds: ['image'] }, layout: 'gallery' });
 
+const unread = 'MultiWell could not read what this task left.';
+const refused = 'This vault is no longer available.';
+let sceneName = '';
+let batches = 0;
+
 type World = { tasks: TaskRow[]; receipts: Record<string, Receipt>; galleries: Organisation[]; accepted: number; waiting: number };
 function world(name: string): World {
   const describe = 'describe-pictures';
@@ -61,7 +66,19 @@ window.archiveDesktop = {
     models: async () => ({ models: [], states: { lmstudio: 'not-running' } }),
     receipts: async (vault: string) => {
       calls.push(`receipts:${vault}`); inFlight++; maxInFlight = Math.max(maxInFlight, inFlight);
-      try { await delay(60); return { receipts: structuredClone(W.receipts) }; } finally { inFlight--; }
+      const scene = sceneName;
+      const batch = ++batches;
+      const receipts: Record<string, Receipt | { error: string }> = structuredClone(W.receipts);
+      try {
+        await delay(60);
+        if (scene === 'complete-refused' && batch === 1) throw new Error(`BrowseRefused: ${refused}`);
+        if (scene === 'complete-unread') receipts['list-topics'] = { error: unread };
+        return { receipts };
+      } finally { inFlight--; }
+    },
+    receipt: async (vault: string, id: string) => {
+      calls.push(`receipt:${vault}:${id}`);
+      return structuredClone(W.receipts[id]);
     },
     organisations: async () => ({ entries: structuredClone(W.galleries), revision: 'r1' }), saveOrganisation: async () => { throw new Error('not in this fixture'); },
     run: async (_vault: string, id: string) => { calls.push(`run:${id}`); return run('running', 12, 53); },
@@ -93,7 +110,8 @@ function Harness({ start }: { start: ProcessView }) {
 }
 let root: ReturnType<typeof createRoot> | null = null;
 /** `again`: Process was already shown for this vault in this session. `start`: the view the place opens on. */
-function draw(scene: string, { again = scene === 'worklist-line', start = scene === 'complete-saved' ? COMPLETE : WORKLIST }: { again?: boolean; start?: ProcessView } = {}) {
+function draw(scene: string, { again = scene === 'worklist-line', start = ['complete-saved', 'complete-unread', 'complete-refused'].includes(scene) ? COMPLETE : WORKLIST }: { again?: boolean; start?: ProcessView } = {}) {
+  sceneName = scene; batches = 0;
   W = world(scene === 'worklist-line' ? 'complete-reopen' : scene);
   resetShownVaults(again ? [hex(1)] : []);
   inFlight = 0; maxInFlight = 0;
@@ -194,6 +212,26 @@ async function checks() {
   twoBars('done');
   await click('Check search coverage');
   check(calls.includes('view:searchable'), 'done: Check search coverage opens Make searchable');
+  await scene('complete-unread', () => !!card('unread') && !!card('reopen'), 'the unread task leaves the healthy counts visible');
+  check(!!card('reopen') && shown(card('reopen')!).awaiting === 9, 'unread: the healthy task keeps its counts');
+  const retry = card('unread')?.querySelector('button');
+  check(!!retry && !retry.disabled && retry.textContent === 'Try again' && !!card('unread')?.textContent?.includes(unread),
+    'unread: the task says what could not be read and offers retry');
+  if (retry) {
+    await click('Try again');
+    check(await until(() => !!card('saved') && !card('unread')), 'unread: the single receipt fills its card');
+    check(calls.filter(call => call.startsWith('receipt')).join() === `receipts:${hex(1)},receipt:${hex(1)}:list-topics`,
+      'unread: retry reads only the unread task');
+  }
+  await scene('complete-refused', () => text().includes(refused), 'the batch refusal is visible');
+  check(text().split(refused).length === 2 && buttons('Try again').length === 1 && !card('unread') &&
+    !!document.querySelector('.pt-rc-main > [role="status"]')?.textContent?.includes(refused), 'refused: one notice above the cards and one batch retry');
+  if (enabled('Try again')) {
+    await click('Try again');
+    check(await until(() => !!card('reopen') && !!card('saved')), 'refused: retry refills both cards');
+    check(calls.filter(call => call.startsWith('receipt')).join() === `receipts:${hex(1)},receipts:${hex(1)}`,
+      'refused: retry reads the batch again');
+  }
   document.getElementById('result')!.textContent = failures.length ? `FAIL\n${failures.join('\n')}` : 'PASS';
 }
 
