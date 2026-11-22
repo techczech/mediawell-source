@@ -8,7 +8,7 @@ async function journey(mutation){
  const runtime={token:'synthetic-preparation-one',epoch:0,state:{status:'ready'},selection:{kind:'bundled-base',groups:['base']},gate:{close(){},open(){},cancelHeld(){},drain:async()=>true}};
  const runtimeEvents=new (require('node:events').EventEmitter)();runtime.on=runtimeEvents.on.bind(runtimeEvents);
  const data=path.join(dir,'data'),resources=path.join(dir,'resources'),support=path.join(dir,'support');
- const env={...process.env,MEDIAWELL_FIXTURE_SEARCH_READY:'0',SESSION_SEARCH_DESKTOP:'1',SESSION_SEARCH_DATA:data,SESSION_SEARCH_TOKEN:runtime.token,SESSION_SEARCH_PORT:'19891',SESSION_SEARCH_VERSION:'preparation-test',HOME:path.join(dir,'home'),TMPDIR:path.join(dir,'tmp'),PYTHONPYCACHEPREFIX:path.join(dir,'pycache'),PYTHONDONTWRITEBYTECODE:'1',PYTHONPATH:[path.join(__dirname,'fixtures/renderer-preparation-inference'),path.join(root,'tests'),root].join(':')};
+ const env={...process.env,MEDIAWELL_FIXTURE_SEARCH_READY:'0',SESSION_SEARCH_DESKTOP:'1',SESSION_SEARCH_DATA:data,SESSION_SEARCH_TOKEN:runtime.token,SESSION_SEARCH_PORT:'0',SESSION_SEARCH_VERSION:'preparation-test',HOME:path.join(dir,'home'),TMPDIR:path.join(dir,'tmp'),PYTHONPYCACHEPREFIX:path.join(dir,'pycache'),PYTHONDONTWRITEBYTECODE:'1',PYTHONPATH:[path.join(__dirname,'fixtures/renderer-preparation-inference'),path.join(root,'tests'),root].join(':')};
  const python=path.join(root,'desktop/resources/runtime/python/bin/python3'),uv=path.join(root,'desktop/resources/runtime/bin/uv');
  const safeSpawn=(exe,args,options)=>{
    const safe={...options,env:{...options.env,...Object.fromEntries(Object.entries(env).filter(([k])=>k.startsWith('SESSION_SEARCH_')||['HOME','TMPDIR','PYTHONPYCACHEPREFIX','PYTHONDONTWRITEBYTECODE'].includes(k)))}};
@@ -16,8 +16,25 @@ async function journey(mutation){
    return spawn(exe,args,safe);
  };
  async function stop(){if(engine&&engine.exitCode===null){engine.kill('SIGTERM');await once(engine,'exit');assert.equal(engine.exitCode,0,output);}engine=null;}
- async function boot(){engine=spawn(path.join(root,'.build/engine-tests/bin/python'),['-B',path.join(__dirname,'fixtures/preparation-engine.py')],{cwd:root,env:{...env,SESSION_SEARCH_TOKEN:runtime.token},detached:true,stdio:['ignore','pipe','pipe']});engine.stdout.on('data',x=>output+=x);engine.stderr.on('data',x=>output+=x);await wait(async()=>{if(engine.exitCode!==null)throw Error(output);try{return(await runtime.request('/api/recordings')).ok;}catch{return false;}});}
- runtime.request=(route,options={})=>fetch('http://127.0.0.1:19891'+route,{method:options.method,headers:{Authorization:'Bearer '+runtime.token,Origin:'http://127.0.0.1:19891','Content-Type':'application/json'},...(options.body?{body:JSON.stringify(options.body)}:{})});
+ let engineOrigin;
+ async function boot(){
+   engineOrigin=undefined;
+   let startup='';
+   engine=spawn(path.join(root,'.build/engine-tests/bin/python'),['-B',path.join(__dirname,'fixtures/preparation-engine.py')],
+     {cwd:root,env:{...env,SESSION_SEARCH_TOKEN:runtime.token},detached:true,stdio:['ignore','pipe','pipe']});
+   engine.stdout.on('data',chunk=>{startup+=chunk;output+=chunk;});
+   engine.stderr.on('data',chunk=>output+=chunk);
+   await wait(async()=>{
+     if(engine.exitCode!==null)throw Error(output);
+     const ownedPort=startup.match(/^PREPARATION_FIXTURE_PORT=(\d+)$/m)?.[1];
+     if(!ownedPort)return false;
+     engineOrigin='http://127.0.0.1:'+ownedPort;
+     try{return(await runtime.request('/api/recordings')).ok;}catch{return false;}
+   });
+ }
+ runtime.request=(route,options={})=>fetch(engineOrigin+route,{method:options.method,
+   headers:{Authorization:'Bearer '+runtime.token,Origin:engineOrigin,'Content-Type':'application/json'},
+   ...(options.body?{body:JSON.stringify(options.body)}:{})});
  runtime.environmentState=()=>({...runtime.selection,identity:runtime.selection.identity||'fixture-base'});
  runtime.stopEngine=stop;runtime.update=(status)=>{runtime.state={status};runtimeEvents.emit('state');};
  runtime.start=async()=>{env.MEDIAWELL_FIXTURE_SEARCH_READY='1';runtime.token='synthetic-preparation-two';await boot();runtime.update('ready');};
@@ -38,7 +55,9 @@ async function journey(mutation){
  const {createRuntimeSetup}=await import('../mediawell-runtime-setup.mjs');setup=await createRuntimeSetup({runtime,support,catalogue:{manifest,models},settings:()=>({inference_mode:'local'}),transport,preparation:{python,uv,spawnProcess:safeSpawn,groupImports:{base:['mw_fixture_base'],local_search:['mw_fixture_search']}},measure:{computer:async()=>({os:'darwin',architecture:'arm64',osVersion:'26.5',pythonAbi:'cp312',backends:['cpu','mlx'],memoryBytes:17179869184,memoryPressure:'normal',libraryAvailable:true}),destination:async()=>({destinationRootId:'fixture',writable:true,freeBytes:1e12})}});
 
  const fixture=path.join(dir,'renderer');await fs.mkdir(fixture);
- const evidence=await fs.mkdtemp(path.join(root,'.build/ticket06/renderer-preparation/run-'));
+ const evidenceRoot=path.join(root,'.build/ticket06/renderer-preparation');
+ await fs.mkdir(evidenceRoot,{recursive:true,mode:0o700});
+ const evidence=await fs.mkdtemp(path.join(evidenceRoot,'run-'));
  const {build}=await import('../../web/node_modules/esbuild/lib/main.js');
  const plugins=mutation?[{name:'detach-task-preparation',setup(b){b.onLoad({filter:/mediawell-task-panel\.tsx$/},async({path:file})=>({contents:(await fs.readFile(file,'utf8')).replace('bridge.inspect(Object.keys(held.requirements) as Role[],held.operationId)','bridge.inspect(Object.keys(held.requirements) as Role[])'),loader:'tsx'}));}}]:[];
  await build({plugins,entryPoints:[path.join(root,'web/src/mediawell-task.test.tsx')],outfile:path.join(fixture,'fixture.js'),bundle:true,platform:'browser',format:'iife',jsx:'automatic',define:{'process.env.NODE_ENV':'"production"'},nodePaths:[path.join(root,'web/node_modules')],logLevel:'silent'});

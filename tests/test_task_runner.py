@@ -2022,6 +2022,37 @@ class RunOwnershipTests(Base):
             self.verb('askRetry', taskId=task['id'], runId=None, paths=[path])
         self.assertEqual(self.manager.started, [], 'nothing was queued from it')
 
+    def test_legacy_run_without_a_vault_keeps_its_receipt_and_failures(self):
+        write(self.one, 'old.txt')
+        task = self.verb('create', spec=spec())
+        path = f'{ONE}/old.txt'
+        with vault_store(self.place()):
+            plan = runner._plan_of(self.place().vault_id, task, [runner._current(task)])
+            del plan['vault_id']
+            old = ledger.new_run(task['id'], 'run', plan, 'finished')
+            ledger.plan_items(old, [runner.Original(path, 'text', 0, 0)], 1)
+            ledger.finish_item({'run_id': old, 'seq': 0, 'candidate': 0}, 'failed', 'Could not read.')
+            ledger.new_run(task['id'], 'run', plan | {'vault_id': self.OTHER}, 'finished')
+
+        receipt = self.verb('receipt', taskId=task['id'])
+        self.assertEqual((receipt['latestRun']['runId'], receipt['failed'], receipt['everRan']), (old, 1, True))
+        self.assertEqual(self.verb('receipts'), {'receipts': {task['id']: receipt}})
+        row = self.verb('list')[0]
+        self.assertEqual((row['lastRun']['runId'], row['outstandingFailed']), (old, 1))
+        failures = {'failures': [{'path': path, 'kind': 'text', 'reason': 'Could not read.'}]}
+        reasons = [{'reason': 'Could not read.', 'count': 1}]
+        self.assertEqual(self.verb('outstandingFailures', taskId=task['id']), failures)
+        self.assertEqual(self.verb('outstandingReasons', taskId=task['id']), reasons)
+        self.assertEqual(self.verb('status', runId=old), receipt['latestRun'])
+        self.assertEqual(self.verb('failures', runId=old), failures)
+        self.assertEqual(self.verb('failureReasons', runId=old), reasons)
+        self.assertEqual(self.verb('runItems', runId=old)['items'][0]['path'], path)
+        self.assertFalse(self.verb('runSummary', runId=old)['compatible'])
+        with self.assertRaisesRegex(TaskError, runner.RUN_GONE):
+            self.verb('stop', runId=old)
+        with vault_store(self.place()):
+            self.assertEqual(ledger.run(old)['plan'], plan)
+
     def test_a_valid_send_grant_for_another_vaults_run_is_refused(self):
         write(self.one, 'a.txt')
         task = self.verb('create', spec=spec())
