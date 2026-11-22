@@ -278,14 +278,14 @@ _IN_VAULT_HISTORY = f"({_OF_VAULT} OR {_VAULT_ID} IS NULL)"
 # Each item's latest attempt in a task's runs at one instruction version: done, skipped or failed,
 # by the order attempts were made (`attempt`), not by which run is newer: an older run resumed later decides.
 # A pending row is no attempt.
-_LATEST = """WITH attempts AS (
-    SELECT i.path, i.kind, i.reason, i.state, ROW_NUMBER() OVER (PARTITION BY i.path ORDER BY i.attempt DESC, r.rowid DESC) AS n
+_LATEST_ATTEMPTS = f"""WITH attempts AS (
+    SELECT i.path, i.kind, i.reason, i.state, {_VAULT_ID} IS NULL AS legacy,
+           ROW_NUMBER() OVER (PARTITION BY i.path ORDER BY i.attempt DESC, r.rowid DESC) AS n
     FROM task_run_items i JOIN task_runs r ON r.id = i.run_id
-    WHERE r.task_id=? AND r.mode='run' AND json_extract(r.plan, '$.label')=? AND {owner}
+    WHERE r.task_id=? AND r.mode='run' AND json_extract(r.plan, '$.label')=? AND {_IN_VAULT_HISTORY}
       AND i.state IN ('done','skipped','failed'))
-  SELECT path, kind, reason FROM attempts WHERE n=1 AND state='failed'"""
-_LATEST_IN_HISTORY = _LATEST.format(owner=_IN_VAULT_HISTORY)
-_LATEST_FOR_RETRY = _LATEST.format(owner=_OF_VAULT)
+  """
+_LATEST_IN_HISTORY = _LATEST_ATTEMPTS + "SELECT path, kind, reason FROM attempts WHERE n=1 AND state='failed'"
 
 
 class ReceiptLedgerChanged(Exception):
@@ -369,11 +369,13 @@ def outstanding_reasons(vault_id, task_id, label):
             f'SELECT reason, count(*) AS count FROM ({_LATEST_IN_HISTORY}) GROUP BY reason ORDER BY count DESC, reason', (task_id, label, vault_id))]
 
 
-def outstanding_among(vault_id, task_id, label, paths):
-    """Which of these paths are outstanding failures of the task."""
+def outstanding_among(vault_id, task_id, label, paths, legacy_paths):
+    """Which of these paths have an outstanding failure that can be retried in this vault."""
+    query = _LATEST_ATTEMPTS + f"""SELECT path, legacy FROM attempts WHERE n=1 AND state='failed'
+      AND path IN ({','.join('?' for _ in paths)})"""
     with _db() as db:
-        return {row['path'] for row in db.execute(
-            f"{_LATEST_FOR_RETRY} AND path IN ({','.join('?' for _ in paths)})", (task_id, label, vault_id, *paths))}
+        return {row['path'] for row in db.execute(query, (task_id, label, vault_id, *paths))
+                if not row['legacy'] or row['path'] in legacy_paths}
 
 
 def failed_among(run_id, paths):

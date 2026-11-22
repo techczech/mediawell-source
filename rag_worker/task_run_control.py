@@ -19,6 +19,7 @@ from .task_scope import coverage, listed, new_items, resolve, time_range
 from .recognition import READ_TEXT
 from .task_store import TaskError, TaskStore, clean_candidate, clean_scope
 from .vault_index import indexes
+from .vault_record import RecordError, check_rel
 
 IDLE_AFTER_SECONDS = 300
 MAX_CANDIDATES = 4
@@ -382,12 +383,25 @@ class TaskRuns:
         """Each reason the run's failed items gave, with its count. Read only: a run that says it is going is not settled here."""
         return ledger.failure_reasons(self._history_run(runId)['id'])
 
-    def _task_run(self, task, run_id, refusal=RUN_NOT_THIS):
-        """One of this task's own runs, in this vault, that works on the record (not a sample)."""
+    def _task_run(self, task, run_id, refusal=RUN_NOT_THIS, *, include_legacy=False):
+        """One of this task's runs in this vault's index that works on the record."""
         run = ledger.run(run_id) if isinstance(run_id, str) else None
-        if run is None or run['task_id'] != task['id'] or run['mode'] != 'run' or run['plan'].get('vault_id') != self.place.vault_id:
+        owners = (self.place.vault_id, None) if include_legacy else (self.place.vault_id,)
+        if run is None or run['task_id'] != task['id'] or run['mode'] != 'run' or run['plan'].get('vault_id') not in owners:
             raise TaskError(refusal)
         return run
+
+    def _legacy_retry_paths(self, paths):
+        """A legacy plan has no owner field. Only paths in this vault's checked folders can go into a retry."""
+        owned = set()
+        for path in paths:
+            try:
+                parts = check_rel(path)
+            except RecordError:
+                continue
+            if len(parts) > 1 and parts[0] in self.store.folders:
+                owned.add(path)
+        return owned
 
     def outstandingFailures(self, taskId, offset=0, reason=_ALL):
         """A page of the task's outstanding failures: items whose latest attempt by this task, at its current
@@ -409,13 +423,17 @@ class TaskRuns:
         task = self.tasks.get(taskId)
         if task['output']['kind'] == READ_TEXT:
             raise TaskError(READ_TEXT_SAMPLE_ONLY)
-        run = self._task_run(task, runId, RETRY_NOT_THIS_RUN) if runId is not None else None
+        run = self._task_run(task, runId, RETRY_NOT_THIS_RUN, include_legacy=True) if runId is not None else None
         if (not isinstance(paths, list) or not 1 <= len(paths) <= MAX_RETRY or len(set(map(str, paths))) != len(paths)
                 or not all(isinstance(path, str) and 0 < len(path) <= MAX_ITEM_PATH for path in paths)):
             raise TaskError(RETRY_CHOOSE)
-        if run is not None and ledger.failed_among(run['id'], paths) != set(paths):
-            raise TaskError(RETRY_NOT_FAILED)
-        if run is None and ledger.outstanding_among(self.place.vault_id, task['id'], task['label'], paths) != set(paths):
+        selected = set(paths)
+        if run is not None:
+            if (ledger.failed_among(run['id'], paths) != selected
+                    or (run['plan'].get('vault_id') is None and self._legacy_retry_paths(paths) != selected)):
+                raise TaskError(RETRY_NOT_FAILED)
+        elif ledger.outstanding_among(self.place.vault_id, task['id'], task['label'], paths,
+                                      self._legacy_retry_paths(paths)) != selected:
             raise TaskError(RETRY_NOT_OUTSTANDING)
         if any(self._settled(other)['state'] in (*ledger.ACTIVE, 'asking', 'queued') for other in self._runs(task['id'])):
             raise TaskError(RETRY_BUSY)

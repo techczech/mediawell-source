@@ -2055,6 +2055,57 @@ class RunOwnershipTests(Base):
         with vault_store(self.place()):
             self.assertEqual(ledger.run(old)['plan'], plan)
 
+    def legacy_failed_run(self, task, paths):
+        # The pre-vault-ID plan shape as stored in the index carried forward from alpha.13.
+        plan = {'label': task['label'], 'review': task['review'], 'scope': task['scope'],
+                'scope_digest': task_execution.scope_digest(task['scope']), 'paths': None,
+                'candidates': [task_execution._current(task)], 'trigger': 'person'}
+        with vault_store(self.place()):
+            run_id = ledger.new_run(task['id'], 'run', plan, 'finished')
+            ledger.plan_items(run_id, [task_execution.Original(path, 'text', 0, 0) for path in paths], 1)
+            for seq in range(len(paths)):
+                ledger.finish_item({'run_id': run_id, 'seq': seq, 'candidate': 0}, 'failed', 'Could not read.')
+        return run_id, plan
+
+    def test_retry_from_legacy_failures_makes_a_new_owned_run(self):
+        for name in ('outstanding.txt', 'named.txt'):
+            write(self.one, name)
+        task = self.verb('create', spec=spec())
+        paths = [f'{ONE}/outstanding.txt', f'{ONE}/named.txt']
+        old, plan = self.legacy_failed_run(task, paths)
+
+        for path, source in zip(paths, (None, old)):
+            with self.subTest(source=source):
+                args = {'taskId': task['id'], 'runId': source, 'paths': [path]}
+                self.assertEqual(self.verb('askRetry', **args), {'asks': False})
+                retry = self.verb('retryItems', **args)['runId']
+                self.assertNotEqual(retry, old)
+                self.assertEqual(self.work(retry)['done'], 1)
+                with vault_store(self.place()):
+                    new_plan = ledger.run(retry)['plan']
+                    self.assertEqual((new_plan['vault_id'], new_plan['paths'], new_plan['retry_of']),
+                                     (self.place().vault_id, [path], source))
+                    self.assertEqual(ledger.run(old)['plan'], plan)
+                    self.assertEqual(ledger.counts(old)['failed'], 2)
+
+        self.assertEqual(self.verb('outstandingFailures', taskId=task['id']), {'failures': []})
+        with self.assertRaisesRegex(TaskError, task_run_control.RETRY_NOT_OUTSTANDING):
+            self.verb('retryItems', taskId=task['id'], runId=None, paths=paths)
+
+    def test_retry_refuses_legacy_items_outside_the_checked_vault_folders(self):
+        write(self.three, 'old.txt')
+        task = self.verb('create', spec=spec())
+        path = f"{self.place_b().folders[0]['id']}/old.txt"
+        old, _ = self.legacy_failed_run(task, [path])
+        for verb in ('askRetry', 'retryItems'):
+            for run_id, refusal in ((None, task_run_control.RETRY_NOT_OUTSTANDING),
+                                    (old, task_run_control.RETRY_NOT_FAILED)):
+                with self.subTest(verb=verb, run_id=run_id), self.assertRaisesRegex(TaskError, refusal):
+                    self.verb(verb, taskId=task['id'], runId=run_id, paths=[path])
+        self.assertEqual(self.manager.started, [])
+        with vault_store(self.place()):
+            self.assertEqual([run['id'] for run in ledger.runs(task['id'])], [old])
+
     def test_a_valid_send_grant_for_another_vaults_run_is_refused(self):
         write(self.one, 'a.txt')
         task = self.verb('create', spec=spec())
