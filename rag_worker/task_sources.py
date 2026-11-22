@@ -28,7 +28,9 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
-from .task_models import (LEAVES, READS_ALONE, READS_PICTURES, THIS_MAC, ItemFailed, ModelInfo, ModelRef, ModelRefused, ModelResult, ModelUnavailable, check_picture,
+from .local_vision import forwarding, listener
+from .recognition import READ_TEXT, recognition_result
+from .task_models import (DEFAULT_OUTPUTS, LEAVES, READS_ALONE, READS_PICTURES, THIS_MAC, ItemFailed, ModelInfo, ModelRef, ModelRefused, ModelResult, ModelUnavailable, check_picture,
                           item_pictures, item_prompt, register_source, vault_access)
 
 LM_STUDIO_ORIGIN = 'http://127.0.0.1:1234'
@@ -275,6 +277,7 @@ class LMStudioSource:
 
     def __init__(self, clock=time.monotonic):
         self.clock, self.seen, self.seen_at = clock, None, None
+        self.owner_seen = None
 
     @staticmethod
     def _models():
@@ -285,7 +288,7 @@ class LMStudioSource:
             status, body = _exchange(origin, 'GET', '/api/v0/models', seconds=3)
             if status == 200:
                 return {row['id']: READS_PICTURES if row.get('type') == 'vlm' else READS_ALONE for row in body['data']
-                        if isinstance(row['id'], str) and row.get('type') != 'embeddings' and row.get('state', 'loaded') == 'loaded'}
+                        if isinstance(row['id'], str) and row.get('type') != 'embeddings' and not forwarding(row) and row.get('state', 'loaded') == 'loaded'}
             status, body = _exchange(origin, 'GET', '/v1/models', seconds=3)
             if status == 200:
                 return {row['id']: READS_ALONE for row in body['data'] if isinstance(row['id'], str) and 'embed' not in row['id'].lower()}
@@ -302,7 +305,23 @@ class LMStudioSource:
     def info(self, ref):
         loopback_origin(LM_STUDIO_ORIGIN)
         reads = (self._listed() or {}).get(ref.id, READS_ALONE)
-        return ModelInfo(ref.id, reads, THIS_MAC, pictures=frozenset(PICTURES), record_name=f'{ref.id} (LM Studio)')
+        outputs = DEFAULT_OUTPUTS
+        if 'image' in reads and MODEL_ID.fullmatch(ref.id) and self._listed_owner():
+            outputs = outputs | {READ_TEXT}
+        return ModelInfo(ref.id, reads, THIS_MAC, pictures=frozenset(PICTURES), record_name=f'{ref.id} (LM Studio)',
+                         outputs=outputs)
+
+    @staticmethod
+    def owner():
+        return listener(1234, {'LM Studio', 'llmster'})
+
+    def _listed_owner(self):
+        # Discovery and unrelated calls share this short-lived check. A Read text
+        # call uses owner() directly before sending any picture.
+        now, seen = self.clock(), self.owner_seen
+        if seen is None or now - seen[0] >= LISTING_SECONDS:
+            seen = self.owner_seen = (now, self.owner())
+        return seen[1]
 
     def ready(self, ref):
         models = self._listed()
@@ -317,17 +336,37 @@ class LMStudioSource:
         return [ModelRef('lmstudio', name) for name in self._listed() or ()]
 
     def call(self, ref, request):
+        reading = request.output == READ_TEXT
+        owner = self.owner() if reading else None
+        if reading and (not owner or 'image' not in (self._models() or {}).get(ref.id, ())):
+            raise ModelUnavailable('Load a local vision model in LM Studio and try again.')
         words, wants_picture = item_prompt(request)
         body = _chat(ref.id, words, _pictures(request) if wants_picture else [])
+        if reading and self.owner() != owner:
+            raise ModelUnavailable('The local LM Studio connection changed. Try again.')
         try:
             status, answer = _exchange(loopback_origin(LM_STUDIO_ORIGIN), 'POST', '/v1/chat/completions', payload=body)
         except _NoAnswer:
             raise ModelUnavailable(NOT_RUNNING) from None
         if status != 200:
             raise ItemFailed('LM Studio could not use this item.')
-        return _result(_chat_answer, answer)
+        result = _result(_chat_answer, answer)
+        if reading:
+            finish = answer['choices'][0].get('finish_reason')
+            if answer.get('model') != ref.id or forwarding(answer) or self.owner() != owner or finish not in {'stop', 'length'}:
+                raise ItemFailed('LM Studio did not return a completed reading from the selected model.')
+            return recognition_result(request, result.text, engine='LM Studio', model_id=ref.id,
+                                      model_name=ref.id, truncated=result.truncated)
+        return result
 
 
 register_source('lmstudio', LMStudioSource())
 for _name in SERVICES:
     register_source(_name, ExternalSource(_name))
+
+# Import after defining the transport used by the installed Ollama adapter.
+from .mlx_recognition import MLXRecognitionSource, SOURCE as MLX_RECOGNITION
+from .ollama_recognition import OllamaRecognitionSource, SOURCE as OLLAMA_RECOGNITION
+
+register_source(MLX_RECOGNITION, MLXRecognitionSource())
+register_source(OLLAMA_RECOGNITION, OllamaRecognitionSource())

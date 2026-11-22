@@ -14,7 +14,7 @@ import { VaultsScreen } from './vaults-screen';
 import { NewVaultScreen } from './new-vault-screen';
 import { VaultScreen } from './vault-screen';
 import { useVaultSession } from './vault-session';
-import { UNCONFIRMED } from './vault-api';
+import { pathIn, UNCONFIRMED } from './vault-api';
 import { ModelsScreen } from './models-screen';
 import { VaultStatus, WORKLIST, type ProcessView } from './process-worklist';
 import { WorkLine } from './process-work-line';
@@ -277,8 +277,15 @@ export default function MediaWellApp() {
       const captured=session.current!.view.folders.flatMap(folder=>folder.location ? app.browse.state.collections[folder.location.locationId]?.items ?? [] : []).filter(item=>item.kind==='audio'||item.kind==='video');
       chooseFiles({ purpose: 'catalogue',items: captured,from: 'process' });
     };
+    const pictures = place === 'models' && processView.at === 'task' ? session.current.view.folders.flatMap(folder => {
+      const collection = folder.location ? app.browse.state.collections[folder.location.locationId] : undefined;
+      if (!collection || collection.root === 'unavailable') return [];
+      return collection.items.filter(item => item.kind === 'image' && item.availability === 'available')
+        .map(item => ({ path: pathIn(folder.folderId, item), name: [folder.name, item.folder, item.name].filter(Boolean).join(' / ') }));
+    }) : [];
     return <div className="mw-app mw-view-folder">
       {place==='models'&&<ModelsScreen
+        pictures={pictures}
         work={vaultWork}
         view={processView}
         onView={setProcessView}

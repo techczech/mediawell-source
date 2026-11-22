@@ -25,8 +25,13 @@ import stat
 import subprocess
 import tempfile
 import time
-from typing import Callable, Protocol
+from typing import TYPE_CHECKING, Callable, Protocol
 from urllib.parse import urlsplit
+
+from .recognition import READ_TEXT, RecognitionPage, RecognitionResult, VISION_INSTRUCTION
+
+if TYPE_CHECKING:
+    from numpy.typing import NDArray
 
 THIS_MAC = 'this-mac'
 LEAVES = 'leaves-this-mac'
@@ -42,6 +47,7 @@ OUTPUT_ASKS = {
     'match': 'Answer yes or no on the first line, then one sentence saying why.',
     'transcript': 'Answer with the words only.',
 }
+DEFAULT_OUTPUTS = frozenset(OUTPUT_ASKS) | {'embedding'}
 MAX_PROMPT_CHARS = 24_000
 MAX_READ_BYTES = 64 * 1024 * 1024
 MAX_PICTURE_BYTES = 20 * 1024 * 1024    # a picture sent over a connection, to LM Studio or a company
@@ -109,6 +115,8 @@ class ModelInfo:
     pictures: frozenset | None = None   # the picture file types it can take, when not all of them
     space: str | None = None        # the embedding space it makes vectors in; none is an answering model (embedding_space)
     record_name: str | None = None  # provenance label when a source has a separate display name
+    outputs: frozenset[str] = DEFAULT_OUTPUTS
+    packages_ready: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -128,6 +136,7 @@ class ModelRequest:
     permit: Callable[[], str] | None = None     # from call_model alone: the last step before an item leaves
     pictures: Callable[[], tuple] = tuple       # the `Picture`s of a PDF or a video (task_input)
     speech: Callable | None = None             # run the local decoder on a checked recording
+    page: RecognitionPage | None = None
 
 
 @dataclass(frozen=True)
@@ -135,7 +144,7 @@ class ModelResult:
     text: str = ''
     confidence: float | None = None
     truncated: bool = False
-    payload: object = None          # for work that makes something other than text
+    payload: 'RecognitionResult | NDArray | list[float] | None' = None          # for work that makes something other than text
 
 
 @dataclass(frozen=True)
@@ -233,11 +242,13 @@ def check_model_use(use):
         raise NeedsConfirmation(ASK_FIRST)
 
 
-def model_issue(ref, vault_id, kind=None, send=None):
+def model_issue(ref, vault_id, kind=None, send=None, output=None):
     """Before a run: raises ModelRefused if the model may not be used, and returns why it cannot
     run yet, or None."""
     source = _source_of(ref)
-    check_model_use(ModelUse(vault_id, ref, source.info(ref), kind, send))
+    info = source.info(ref)
+    check_model_use(ModelUse(vault_id, ref, info, kind, send))
+    _check_output(info, output)
     return source.ready(ref)
 
 
@@ -266,11 +277,26 @@ def _permit(use):
     return access.key
 
 
+def _check_output(info, output):
+    if output == READ_TEXT and info.runs != THIS_MAC:
+        raise ModelRefused('Read text currently uses models on this Mac.')
+    if output is None or output in info.outputs:
+        return
+    # General sources retain their existing extension point for work registered
+    # independently of the built-in output kinds.
+    if output != READ_TEXT and output not in DEFAULT_OUTPUTS and DEFAULT_OUTPUTS <= info.outputs:
+        return
+    raise ModelRefused('This model does not offer the selected output. Choose another model.')
+
+
 def call_model(ref, request, *, vault_id, send=None, clock=time.monotonic):
     source = _source_of(ref)
     info = source.info(ref)
     use = ModelUse(vault_id, ref, info, request.kind, send)
     check_model_use(use)
+    _check_output(info, request.output)
+    if request.output == READ_TEXT and (request.kind != 'image' or request.page is None):
+        raise ItemFailed('Read text needs a picture.')
     if not can_read(info, request.kind, request.suffix):
         raise ItemFailed(CANNOT_READ)
     issue = source.ready(ref)
@@ -297,10 +323,14 @@ def offers(vault_id=None, kind=None):
         if hasattr(source, 'state'):
             states[name] = source.state()
         for ref in source.listing(vault_id):
-            info = source.info(ref)
+            try:
+                info = source.info(ref)
+            except ModelRefused:
+                continue
             if kind is None or kind in info.reads:
                 rows.append({'source': ref.source, 'id': ref.id, 'name': info.name, 'reads': sorted(info.reads),
-                             'runs': info.runs, 'provider': info.provider, 'issue': source.ready(ref)})
+                             'runs': info.runs, 'provider': info.provider, 'outputs': sorted(info.outputs), 'packages_ready': info.packages_ready,
+                             'issue': source.ready(ref)})
     return {'models': rows, 'states': states}
 
 
@@ -322,6 +352,8 @@ def check_picture(size):
 def item_prompt(request):
     """(the words a model gets, whether a picture goes with them). The text of an item is marked
     as the item, so that it is not taken for instructions."""
+    if request.output == READ_TEXT:
+        return VISION_INSTRUCTION, True
     lead = f'{request.instruction}\n{OUTPUT_ASKS.get(request.output, "")}\n\n'
     if request.kind not in ('text', 'document', *PAGED_KINDS):
         return lead.rstrip(), True
@@ -332,6 +364,8 @@ def item_prompt(request):
 
 def item_pictures(request):
     """The pictures that go with `item_prompt`'s words: a picture item, or a PDF's or video's own."""
+    if request.output == READ_TEXT:
+        return (Picture(request.page.read_raster(), '.png' if request.page.mime == 'image/png' else '.jpg'),)
     return request.pictures() if request.kind in PAGED_KINDS else (Picture(request.read(), request.suffix),)
 
 

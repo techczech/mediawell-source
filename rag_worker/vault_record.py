@@ -756,7 +756,7 @@ class Record:
                        variant=None) -> dict:
         for label, value in (('text', text), ('model', model), ('instruction_version', instruction_version),
                              ('input_digest', input_digest)):
-            if not isinstance(value, str) or not value:
+            if not isinstance(value, str) or (not value and (field_, label) != ('read_text', 'text')):
                 raise ProposalError(f'{label} is required')
         if provider is not None and (not isinstance(provider, str) or not provider.strip()):
             raise ProposalError('provider, when given, must be a name (omit it for local models)')

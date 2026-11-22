@@ -11,6 +11,7 @@ import type { AcceptedEntry, ItemRecord, Organisation, SourcePlace } from './tas
 import type { Anchor } from './playlists';
 import { fieldWords, waitingWords, type RecordRead } from './files-record-reads';
 import { originalWords } from './files-record';
+import { RecognitionProvenance } from './recognition-provenance';
 import './source-record.css';
 
 /** Where the record panel leads, given by the app: triage for a waiting result, and back to where the item was opened from. */
@@ -63,8 +64,9 @@ function Machine({ record }: { record: ItemRecord }) {
       : record.accepted.map(entry => <div key={entry.field} className="sr-entry">
         <h4>{heading(entry.field)}</h4>
         {/* Plain text: rendered as a text node, never as markup. */}
-        <p>{entry.text}</p>
-        <small data-part="provenance">{sourceProvenance(entry)}</small>
+        <p>{entry.recognition && !entry.text ? 'No text found' : entry.text}</p>
+          {entry.recognition && record.original === 'changed' && <p>Original changed since this reading.</p>}
+        {entry.recognition ? <RecognitionProvenance value={entry.recognition} /> : <small data-part="provenance">{sourceProvenance(entry)}</small>}
       </div>)}
   </section>;
 }

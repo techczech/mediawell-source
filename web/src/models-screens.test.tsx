@@ -54,6 +54,15 @@ const task = (name: string, scope: string[], model: { source: string; id: string
   id: name.toLowerCase().replace(/\W+/g, '-'), name, instruction: `${name}: the instruction the person wrote.`, scope: { type: 'kind', kinds: scope } as TaskRow['scope'], schedule: 'manual', review: true, created_at: '2026-10-29', version: 1, model,
   output: { kind: 'description', field: 'description' }, lastRun: null, ...over });
 const run = (state: string, done: number, remaining: number, over: Record<string, unknown> = {}) => ({ runId: 'run1', taskId: 'x', mode: 'run' as const, state, reason: null, review: true, total: done + remaining, done, skipped: 0, failed: 0, remaining, sent: null, createdAt: '2026-10-29', finishedAt: state === 'finished' ? '2026-10-30T12:00:00Z' : null, ...over });
+const OCR = { source: 'mlx-recognition', id: 'ocr-' + 'a'.repeat(32) };
+const SAMPLE_PICTURES = [
+  { path: 'synthetic/picture.jpg', name: 'First picture' },
+  { path: 'synthetic/second.jpg', name: 'Second picture' },
+];
+const OCR_REVISION = '7'.repeat(40);
+const OCR_MODEL = { id: OCR.id, repo: 'mlx-community/PaddleOCR-VL-4bit', name: 'PaddleOCR-VL', revision: OCR_REVISION,
+  licence: 'Apache-2.0', size_bytes: 715_000_000, licence_url: 'https://huggingface.co/mlx-community/PaddleOCR-VL-4bit' };
+let recognitionModels: (typeof OCR_MODEL & { status: 'ready'; packages_ready: boolean; downloaded_bytes: number })[] = [];
 const GEN = { source: 'multiwell', id: 'generation' };
 function world(name: string): World {
   const installed = [own('transcription', 'Speech transcription', 2.5), own('embedding', 'Recording search', 1.5), own('generation', 'Grounded answers', 3.1)];
@@ -65,6 +74,14 @@ function world(name: string): World {
     emb: { kinds: { audio: { items: 220, embedded: 0, changed: 0, waiting: 220, places: 0, words: 0 }, image: { items: 610, embedded: 100, changed: 0, waiting: 510, places: 100, words: 0 }, pdf: { items: 260, embedded: 190, changed: 0, waiting: 70, places: 400, words: 120 }, document: { items: 190, embedded: 0, changed: 0, waiting: 190, places: 0, words: 0 } }, total: { items: 1280, embedded: 290, changed: 0, waiting: 990, places: 500, words: 120 }, removed: 0, compatible: true },
     plan: { items: 1280, toDo: { audio: 220, image: 510, pdf: 70, document: 190 }, coverage: null as never, blocked: null, model: { name: 'Recording search', status: 'ready', sizeBytes: 1.5 * GB, downloadBytes: 0 }, time: { measured: false, items: 990 }, runs: 'this-mac', leaves: false, rebuild: { needed: false, vectors: 500, cost: '' } },
   };
+  if (name === 'task-read-text') {
+    w.offered.push({ ...OCR, name: OCR_MODEL.name, reads: ['image'], runs: 'this-mac', provider: null, issue: null, outputs: ['read_text'] });
+    w.sample = { ...run('finished', 1, 0), mode: 'sample', runId: 'sample-one',
+      candidates: [{ model: OCR, instruction: 'Read the picture' }], items: [{ path: 'synthetic/picture.jpg', candidate: 0, kind: 'image', state: 'done', reason: null,
+        result: { text: '<b>Amber lighthouse</b>\nPaper boat', method: 'engine',
+          recognition: { engine: 'MLX-VLM', model_id: OCR_MODEL.repo, model_version: OCR_REVISION,
+            instruction_revision: 'paddleocr_vl-text-1', destination: 'This Mac', completed_at: '2026-11-22T12:00:00Z' } } }] };
+  }
   if (name === 'work-fresh') { for (const line of Object.values(w.emb.kinds)) { line!.waiting = line!.items; line!.embedded = 0; line!.places = 0; line!.words = 0; } w.emb.total = { items: 1280, embedded: 0, changed: 0, waiting: 1280, places: 0, words: 0 }; w.plan.toDo = { audio: 220, image: 610, pdf: 260, document: 190 }; }
   w.plan.coverage = w.emb;
   const done = (cover: Coverage['kinds']) => { w.cover = { kinds: cover, unreadable_records: 0 }; };
@@ -313,12 +330,17 @@ window.archiveDesktop = {
     list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async (vault: string) => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(vault); }, searchReadiness: async (vault: string) => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(vault); },
     pauseBlocking: async () => { calls.push('pauseBlocking'); if (W.pauseRefusal) throw new Error(`Error invoking remote method 'mediawell:task-pauseBlocking': BrowseRefused: ${W.pauseRefusal}`); return { paused: true, vaultName: 'Research archive', state: 'running' }; }, searchCoverage: async (vault: string) => structuredClone(FIND_COVER[vault] ?? W.emb),
     models: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm } }),
-    create: async (_vault: string, spec: TaskSpec) => { calls.push(`create:${spec.name}`); const row = task(spec.name, (spec.scope as { kinds: string[] }).kinds, spec.model); W.tasks.push(row); return row; },
+    create: async (_vault: string, spec: TaskSpec) => { calls.push(`create:${spec.name}`); const row = task(spec.name, (spec.scope as { kinds: string[] }).kinds, spec.model);
+      if (spec.output.kind === 'read_text') Object.assign(row, { ...spec, output: { kind: 'read_text', field: 'read_text' } });
+      W.tasks.push(row); return row; },
     edit: async (_vault: string, id: string, changes: Partial<TaskSpec>) => { if(Object.keys(changes).some(key=>!['name','instruction','model','output','scope','review','schedule'].includes(key)))throw Error('Unexpected edit field');calls.push(`edit:${id}`); edits.push({ id, changes: structuredClone(changes) }); const row=W.tasks.find(t=>t.id===id)!;Object.assign(row,changes);return row; },
     sample: async (_vault:string,id:string,candidates?:unknown[]) => {calls.push(`sample:${id}:${candidates?.length ?? 1}`);sampled.push(structuredClone(candidates ?? []));
       // The engine keeps the same sample items across tries: a new try answers with the candidates it was given.
+      const scope = W.tasks.find(task => task.id === id && task.output.kind === 'read_text')?.scope;
+      if (W.sample && scope?.type === 'item' && typeof scope.path === 'string') W.sample.items[0].path = scope.path;
       if (W.sample && candidates) W.sample = { ...W.sample, candidates: structuredClone(candidates) as SampleAnswer['candidates'], items: W.sample.items.filter(item => item.candidate < candidates.length).map(item => ({ ...item, state: 'done', reason: null, result: item.result ?? { text: 'A new candidate description.' } })) };
       return {...run('finished',2,0),runId:'sample-one'};},
+    acceptSample: async (_vault: string, id: string) => { calls.push(`acceptSample:${id}`); return { saved: true }; },
     sampleResults: async () => {
       W.sampleReads = (W.sampleReads ?? 0) + 1;
       if (W.sampleRefusal) throw new Error(`Error invoking remote method 'mediawell:task-sampleResults': BrowseRefused: ${W.sampleRefusal}`);
@@ -435,7 +457,7 @@ function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: ()
   const work = useModelWork(here.vaultId);
   const [view, setView] = useState<ProcessView>(props.start ?? WORKLIST);
   const session = sessionOf();
-  return <ModelsScreen session={session} shell={shellOf()} work={work} view={view} onView={next => { calls.push(`view:${next.at}`); setView(next); }} itemsLine={`${W.emb.total.items.toLocaleString('en-GB')} items`}
+  return <ModelsScreen session={session} shell={shellOf()} work={work} view={view} pictures={SAMPLE_PICTURES} onView={next => { calls.push(`view:${next.at}`); setView(next); }} itemsLine={`${W.emb.total.items.toLocaleString('en-GB')} items`}
     status={<VaultStatus session={session} work={work} onWork={setView} />} onVaults={() => {}} onNew={() => {}} onSwitch={() => {}} onOpenProcess={id => { calls.push(`openProcess:${id}`); }} onFiles={() => { calls.push('files'); }} onShelf={props.onShelf} onProcessing={props.onProcessing}
     onRetry={ask => { calls.push(`retry:${ask.taskId}:${ask.runId}:${ask.paths.map(path => path.split('/').pop()).join('+')}`); }}
     onCommands={list => { offered = list; }} original={path => { const name = path.split('/').pop()!; return { name, previewUrl: PICTURE, open: () => { calls.push(`open:${name}`); } }; }} onExplore={() => { calls.push('explore'); }} onExploreWords={() => { calls.push('explore:words'); }} />;
@@ -452,6 +474,14 @@ function draw(scene: string) {
   W = world(scene);
   PREPARE.jobs = []; PREPARE.listeners.clear(); PREPARE.slow = scene === 'task-prepare-running'; PREPARE.lose = null; PREPARE.outcome = null; PREPARE.unrecorded = false; PREPARE.pending = false; PREPARE.active = { kind: 'bundled-base', groups: ['base'], identity: null };
   here = vaultView(1, scene === 'process-mixed' ? 'Research archive' : scene.startsWith('process-') || scene.startsWith('failures-') || scene.startsWith('triage-') || scene.startsWith('task-') || scene.startsWith('blocker-') || scene.startsWith('compare-') || scene.startsWith('searchable-') || scene.startsWith('explore-') || scene.startsWith('organise-') ? 'My pics' : 'Housing histories');
+  recognitionModels = [];
+  window.mediawellModels.recognition = scene === 'models-read-text' ? (async (action: string, input?: {repo?: string; revision?: string; id?: string}) => {
+    if (action !== 'list') calls.push(`recognition:${action}:${JSON.stringify(input)}`);
+    if (action === 'inspect') return OCR_MODEL;
+    if (action === 'download') recognitionModels = [{ ...OCR_MODEL, status: 'ready', packages_ready: true, downloaded_bytes: OCR_MODEL.size_bytes }];
+    if (action === 'remove') recognitionModels = [];
+    return { suggestions: [OCR_MODEL], models: structuredClone(recognitionModels) };
+  }) as NonNullable<typeof window.mediawellModels.recognition> : undefined;
   offered = [];
   FOUND = found(scene);
   WORDS = words(scene);
@@ -472,7 +502,7 @@ function draw(scene: string) {
     onMakeSearchable={() => { calls.push('makeSearchable?'); }} onReviewCategories={id => { calls.push(`triage:${id}`); }} />);
   else if (scene.startsWith('explore-')) wrap(<ExploreHarness browse={exploreBrowse()} shell={shellOf()} initial={scene === 'explore-names' ? 'canal' : scene === 'explore-none' ? 'zeppelin' : 'bridge'}
     initialMethod={scene === 'explore-words' ? 'words' : scene === 'explore-names' ? 'names' : 'meaning'} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}`); }} onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
-  else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-') || scene.startsWith('compare-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : scene === 'task-waiting' ? { at: 'task', taskId: 'describe-pictures' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : scene.startsWith('compare-') ? { at: 'compare', taskId: 'describe-pictures', runId: 'sample-one' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
+  else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-') || scene.startsWith('compare-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : scene === 'task-waiting' ? { at: 'task', taskId: 'describe-pictures' } : scene === 'task-read-text' ? { at: 'task' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : scene.startsWith('compare-') ? { at: 'compare', taskId: 'describe-pictures', runId: 'sample-one' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
   else if (scene.startsWith('shelf-')) wrap(<ShelfScreen shell={shellOf()} focusId={null} onBack={() => { calls.push('back'); }} onProcessing={() => { calls.push('processing'); }} />);
   else wrap(<ExploreHarness browse={browseOf()} shell={shellOf()} initial={scene === 'find-this' ? 'interview' : 'attention and memory'} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}:${h?.place.start ?? h?.place.page ?? ''}`); }}
     onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${id.slice(-1)}:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
@@ -501,6 +531,42 @@ async function checks() {
   const rowText = (id: string) => (row(id)?.textContent ?? '').replace(/\s+/g, ' ');
   const act = async (id: string, label: string) => { const b = [...(row(id)?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(entry => entry.textContent === label); if (!b) throw new Error(`no ${label} on ${id}`); b.click(); await delay(100); };
   const status = () => (document.querySelector('.aw-status-l')?.textContent ?? '').replace(/\s+/g, ' ');
+  await scene('models-read-text', 'Add local Read text model');
+  await click('Add local Read text model…');
+  await click('Check size and licence');
+  check(text().includes('715,000,000 bytes') && text().includes('Apache-2.0') && text().includes(OCR_REVISION), 'Read text Settings shows size, licence and pinned revision before download');
+  check(!calls.some(c => c.startsWith('recognition:download')), 'Reading public model metadata did not start a download');
+  await click('Download model');
+  check(calls.includes(`recognition:download:${JSON.stringify({ repo: OCR_MODEL.repo, revision: OCR_REVISION })}`), 'Read text Settings sends the reviewed pin on download');
+  const recognitionSection = document.querySelector('[data-purpose="read-text"]')!;
+  (recognitionSection.querySelector('article button') as HTMLButtonElement).click();
+  await delay(60);
+  await click('Remove model');
+  check(calls.includes(`recognition:remove:${JSON.stringify({ id: OCR.id })}`), 'Read text Settings removes the selected local model on confirmation');
+
+  await scene('task-read-text', 'Define the work');
+  await until(() => document.querySelectorAll('.pt-task-needs select option').length > 1);
+  const select = (element: HTMLSelectElement, value: string) => {
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(element, value);
+    element.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+  select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
+  await delay(60);
+  const recognitionOffers = document.querySelector<HTMLSelectElement>('.pt-task-needs select')!;
+  check([...recognitionOffers.options].filter(option => !option.disabled).map(option => option.value).join() === `${OCR.source}:${OCR.id}`, 'The Read text picker lists only offers for Read text that run on this Mac');
+  select(recognitionOffers, `${OCR.source}:${OCR.id}`);
+  const picturePicker = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-main select')].find(node => node.labels?.[0].textContent?.startsWith('Sample picture'))!;
+  check(picturePicker.value === SAMPLE_PICTURES[0].path, 'Read text shows the first picture as the default');
+  select(picturePicker, SAMPLE_PICTURES[1].path);
+  await delay(60); await click('Try on one picture');
+  const chosenScope = W.tasks.find(task => task.output.kind === 'read_text')?.scope;
+  check(chosenScope?.type === 'item' && chosenScope.path === SAMPLE_PICTURES[1].path, 'Try saves the selected second picture as the task item scope');
+  check(await until(() => buttons('Accept reading').length === 1), 'A completed Read text sample offers acceptance');
+  const reading = document.querySelector('[aria-label="Read text sample"]');
+  check(!!reading?.textContent?.includes('second.jpg'), 'Sample result names the selected picture');
+  check(!!reading?.textContent?.includes('<b>Amber lighthouse</b>\nPaper boat') && !reading?.querySelector('p b'), 'Sample preserves line breaks and displays model text literally');
+  await click('Accept reading');
+  check(calls.includes('acceptSample:sample-one') && text().includes('Accepted reading'), 'Accept keeps the completed reading through the task bridge');
   // Process and triage: real task configuration and review, no implicit run.
   await scene('work-fresh', 'Process and triage');
   check(document.querySelectorAll('.pt-row').length === 4, 'one worklist contains the four starter outcomes');

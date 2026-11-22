@@ -550,3 +550,18 @@ test('F1: activation never writes its record through a replaced runtime folder; 
     }
   }
 });
+
+test('Read text prepares local MLX packages even when the answers route is remote', async t => {
+  const vaultId = 'a'.repeat(32), taskId = 'b'.repeat(16);
+  const task = { id: taskId, version: 1, label: `${taskId}.1`, model: { source: 'mlx-recognition', id: `ocr-${'c'.repeat(32)}` } };
+  const h = await harness(t, {
+    includeGeneration: true,
+    settings: { inference_mode: 'local', generation_route: 'worker' },
+    vaultTasks: { preparationTask: async () => ({ task, held: () => true }) },
+  });
+  const plan = await h.call({ operation: 'inspect', vaultTask: { vaultId, taskId } });
+  assert.deepEqual(plan.groups, ['base', 'local_generation']);
+  assert.deepEqual(plan.vaultTask.roles, ['generation']);
+  assert.equal(plan.roles.generation.provider, 'local');
+  assert.equal(plan.packages.components.some(wheel => wheel.name === 'mw-fixture-generation'), true);
+});

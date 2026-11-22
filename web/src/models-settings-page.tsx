@@ -6,8 +6,9 @@ import type {DesktopModelRow,OfferedModel,Shelf,Service} from './tasks-api';
 import {shelfBridge,gigabytes,MW_NAMES} from './tasks-api';
 import {KeyDialog} from './model-shelf';
 import type {DesktopState} from './archive-desktop-api';
+import { RecognitionModelSettings, type RecognitionModelsBridge } from './recognition-model-settings';
 import './models-settings-page.css';
-declare global {interface Window {mediawellModels:{action(action:'list'|'download'|'cancel'|'remove',id?:string):Promise<DesktopState>}}}
+declare global {interface Window {mediawellModels:{action(action:'list'|'download'|'cancel'|'remove',id?:string):Promise<DesktopState>; recognition?: RecognitionModelsBridge}}}
 
 type Purpose = 'pictures'|'text'|'search'|'speech';
 export const PURPOSES: {id:Purpose; title:string; says:string}[] = [
@@ -30,8 +31,8 @@ export function modelLines(models:DesktopModelRow[], offered:OfferedModel[]): Mo
       : 'Not on this Mac yet';
     return {key:`multiwell:${row.id}`, purpose:OWN_PURPOSE[row.id] ?? 'pictures', name, usable, says, own:row};
   });
-  for (const offer of offered.filter(entry => entry.source==='lmstudio'))
-    lines.push({key:`lmstudio:${offer.id}`, purpose:offer.reads.includes('image') ? 'pictures' : 'text', name:offer.name, usable:!offer.issue, says:offer.issue ?? 'Available in LM Studio on this Mac', offer});
+  for (const offer of offered.filter(entry => ['lmstudio', 'ollama'].includes(entry.source)))
+    lines.push({key:`${offer.source}:${offer.id}`, purpose:offer.reads.includes('image') ? 'pictures' : 'text', name:offer.name, usable:!offer.issue, says:offer.issue ?? 'Available on this Mac', offer});
   return lines;
 }
 
@@ -53,12 +54,13 @@ export function ModelsSettingsPage() {
         {rows.map(line=><article className="mw-model-setting" key={line.key} data-usable={line.usable}>
           <div>
             <b>{line.name}</b>
-            <small>{line.offer ? 'LM Studio · ' : 'MultiWell · '}{line.says}</small>
+            <small>{line.offer ? line.offer.source === 'ollama' ? 'Ollama · ' : 'LM Studio · ' : 'MultiWell · '}{line.says}</small>
             {line.own?.licence && <small>Licence {line.own.licence}.{['absent','error'].includes(line.own.status) && ' Choosing Get accepts this licence.'}</small>}
           </div>
           {line.own && ownAction(line.own)}
         </article>)}
       </section>;})}
+    {window.mediawellModels.recognition && <RecognitionModelSettings api={window.mediawellModels.recognition} />}
     <h3>External services</h3><p>Local only is on by default for each vault. Adding a key does not authorise sending items; each external run asks separately.</p>{shelf?.services.map(service=><article className="mw-model-setting" key={service.id}><b>{service.company}</b><span>{service.key?'Key saved in macOS Keychain':'No key saved'}</span>{service.key?<button disabled={busy} onClick={()=>void act(async()=>{const answer=await shelfBridge()!.removeKey(service.id);if(!answer.ok)throw Error(answer.error??'Key could not be removed.');})}>Remove key</button>:<button disabled={busy} onClick={()=>setAdding(service)}>Add key…</button>}</article>)}
     {adding&&<KeyDialog service={adding} onClose={()=>setAdding(null)} onSaved={()=>{setAdding(null);void act(load);}}/>}
   </section>;

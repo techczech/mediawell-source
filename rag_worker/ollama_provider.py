@@ -1,7 +1,27 @@
 """Installed Ollama generation only. No pulls, remote models, tools or capability assumptions."""
 import re
 from .desktop_config import DesktopError
+from .local_vision import forwarding
 from .inference_http import request_json, packed_image, validate_prompt
+
+
+def local_identity(wanted, row, details):
+    if (forwarding(row, details) or
+            'cloud' in wanted.lower() or type(row.get('size')) is not int or row['size'] <= 0):
+        raise DesktopError('This Ollama model delegates to another server or cloud. Choose an installed model on your selected server.')
+    raw = row.get('digest', '')
+    digest = raw.removeprefix('sha256:') if isinstance(raw, str) else ''
+    if not re.fullmatch('[a-f0-9]{64}', digest):
+        raise DesktopError('Ollama did not provide a valid model identity. Choose an installed model and test again.')
+    return digest
+
+
+def context_length(info):
+    arch = info.get('general.architecture') if isinstance(info, dict) else None
+    context = info.get(f'{arch}.context_length') if isinstance(arch, str) else None
+    if type(context) is not int or not 2048 <= context <= 16 * 1024 * 1024:
+        raise DesktopError('Ollama did not declare a usable context limit for this model.')
+    return context
 
 
 def metadata(client, route):
@@ -14,23 +34,14 @@ def metadata(client, route):
         raise DesktopError('The selected Ollama model is unavailable. Install it on your server or choose an installed model.')
     row = matches[0]
     details = request_json(client, 'POST', '/api/show', {'model': wanted, 'verbose': False}, limit=4 * 1024 * 1024)
-    if (any(item.get('remote_host') or item.get('remote_model') for item in (row, details)) or
-            'cloud' in wanted.lower() or not isinstance(row.get('size'), int) or row['size'] <= 0):
-        raise DesktopError('This Ollama model delegates to another server or cloud. Choose an installed model on your selected server.')
-    digest = row.get('digest', '').removeprefix('sha256:')
-    if not re.fullmatch('[a-f0-9]{64}', digest):
-        raise DesktopError('Ollama did not provide a valid model identity. Choose an installed model and test again.')
+    digest = local_identity(wanted, row, details)
     if route.get('digest') and route['digest'] != digest:
         raise DesktopError('Ollama model identity changed. Turn off generation consent, test and pin the model again.')
     caps = details.get('capabilities')
     info = details.get('model_info')
     if not isinstance(caps, list) or not all(isinstance(c, str) for c in caps) or 'completion' not in caps or not isinstance(info, dict):
         raise DesktopError('This Ollama model does not advertise generation support. Choose a completion model.')
-    architecture = info.get('general.architecture')
-    context = info.get(str(architecture) + '.context_length')
-    if type(context) is not int or not 2048 <= context <= 16 * 1024 * 1024:
-        raise DesktopError('Ollama did not declare a usable context limit for this model.')
-    return dict(model=wanted, digest=digest, context_length=min(context, 32768), output_limit=1800,
+    return dict(model=wanted, digest=digest, context_length=min(context_length(info), 32768), output_limit=1800,
                 capabilities=['generation'] + (['vision'] if 'vision' in caps else []),
                 unsupported=['transcription', 'embedding'])
 

@@ -16,11 +16,13 @@ from .desktop_config import DesktopError
 from .embedding_space import makes_vectors
 from .vault_record import KIND_EXTENSIONS, MAX_TAG_CHARS, CorruptRecord, check_rel, _now
 
+from .recognition import READ_TEXT, VISION_INSTRUCTION
+
 SCHEDULES = ('now', 'idle', 'arrival', 'manual')
 SCOPES = ('vault', 'folder', 'kind', 'tag', 'selection', 'item')
 FIXED_FIELDS = {'description': 'description', 'tags': 'tags', 'transcript': 'transcript', 'embedding': 'embedding'}
 # Each output says which kind of work makes it (task_runner.WORK).
-OUTPUTS = {'description': 'record', 'tags': 'record', 'field': 'record', 'match': 'record', 'transcript': 'record', 'embedding': 'embedding'}
+OUTPUTS = {READ_TEXT: 'record', 'description': 'record', 'tags': 'record', 'field': 'record', 'match': 'record', 'transcript': 'record', 'embedding': 'embedding'}
 MIN_FRAME_SECONDS, MAX_FRAME_SECONDS = 1, 3600
 MAX_NAME = 120
 MAX_INSTRUCTION = 20_000
@@ -183,14 +185,22 @@ class TaskStore:
         task = {'id': task_id, 'name': _text(spec.get('name'), MAX_NAME, 'Name this task.'), 'scope': clean_scope(spec.get('scope')),
                 'schedule': schedule, 'review': review, 'created_at': _now(),
                 'versions': [self._version(1, spec.get('instruction'), spec.get('model'), _output(spec.get('output'), task_id))]}
+        self._recognition_scope(task)
         file = self._file()
         file.meta['entries'].append(task)
         self.store.save(file)
         return view(task)
 
     @staticmethod
+    def _recognition_scope(task):
+        if task['versions'][-1]['output']['kind'] == READ_TEXT and task['schedule'] != 'manual':
+            raise TaskError('Try Read text on one picture manually.')
+
+    @staticmethod
     def _version(number, instruction, model, output):
         chosen = _model(model)
+        if output['kind'] == READ_TEXT:
+            instruction = VISION_INSTRUCTION
         _paired(chosen, output)
         return {'version': number, 'instruction': _text(instruction, MAX_INSTRUCTION, 'Say what this task should do.'),
                 'model': chosen, 'output': output, 'created_at': _now()}
@@ -218,5 +228,6 @@ class TaskStore:
         if 'scope' in changes:
             task['scope'] = clean_scope(changes['scope'])
         task.update({key: changes[key] for key in ('schedule', 'review') if key in changes})
+        self._recognition_scope(task)
         self.store.save(file)
         return view(task)

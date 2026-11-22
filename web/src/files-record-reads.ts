@@ -11,7 +11,7 @@ type View = Parameters<typeof vaultPath>[0];
 const BATCH = 120;
 
 /** A record field as a person says it: `scanned-text` is scanned text. */
-export const fieldWords = (field: string) => field.replace(/[-_]+/g, ' ');
+export const fieldWords = (field: string) => field === 'read_text' ? 'recognised text' : field.replace(/[-_]+/g, ' ');
 const joined = (values: string[]) => values.length > 1 ? `${values.slice(0, -1).join(', ')} and ${values.at(-1)}` : values[0] ?? '';
 export const waitingWords = (count: number) => `${plural(count, 'result')} waiting for review`;
 

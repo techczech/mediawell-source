@@ -24,6 +24,7 @@ REMOVAL = '.multiwell-remove-copy'
 ID = re.compile(r'[0-9a-f]{32}\Z')
 MAX_FILES = 100_000
 MAX_DEPTH = 32
+MAX_STORAGE_ENTRIES = 4 * MAX_FILES  # directories, copies, sidecars and recovery files share one scan budget
 
 
 def free_bytes(fd):
@@ -605,7 +606,7 @@ def clear_stage(root, pending):
         os.close(stage)
 
 
-def _storage_walk(fd, device, *, deleting=False, remove=False, depth=0, watch=lambda: None, preserve=(), shared=None):
+def _storage_walk(fd, device, *, deleting=False, remove=False, depth=0, watch=lambda: None, preserve=()):
     """Stay on the storage device, opening only real directories. Links are leaves."""
     if depth > MAX_DEPTH + 3 or os.fstat(fd).st_dev != device:
         raise CopyError('A kept folder could not be verified inside MultiWell storage.')
@@ -620,18 +621,15 @@ def _storage_walk(fd, device, *, deleting=False, remove=False, depth=0, watch=la
             try:
                 if signature(os.fstat(child))[:2] != signature(info)[:2]:
                     raise CopyError('A kept folder moved while MultiWell was reading it.')
-                total += _storage_walk(child, device, deleting=deleting, remove=remove, depth=depth + 1, watch=watch, shared=shared)
+                total += _storage_walk(child, device, deleting=deleting, remove=remove, depth=depth + 1, watch=watch)
             finally:
                 os.close(child)
             if remove:
                 os.rmdir(name, dir_fd=fd)
         else:
             if stat.S_ISREG(info.st_mode):
-                if info.st_nlink != 1:
-                    if deleting:
-                        raise CopyError('A kept file is shared with another path. MultiWell could not remove it safely.')
-                    if shared is not None:
-                        shared.add('shared-file')
+                if deleting and info.st_nlink != 1:
+                    raise CopyError('A kept file is shared with another path. MultiWell could not remove it safely.')
                 total += info.st_size
             if remove:
                 os.unlink(name, dir_fd=fd)
@@ -699,9 +697,46 @@ def sweep_unregistered(support, registered):
     return {'removed': removed, 'cleared': cleared}
 
 
+def _measure_storage(fd, device, budget, shared, parts=()):
+    """Measure one envelope, without following links or going beyond the reporting budget."""
+    if len(parts) > MAX_DEPTH + 3 or os.fstat(fd).st_dev != device:
+        raise CopyError('A kept folder could not be verified inside MultiWell storage.')
+    logical = allocated = items = 0
+    with os.scandir(fd) as listed:
+        for entry in listed:
+            if next(budget, None) is None:
+                raise CopyError('The kept folder inventory could not be measured within the scan limit.')
+            info = entry.stat(follow_symlinks=False)
+            where = (*parts, entry.name)
+            if stat.S_ISDIR(info.st_mode):
+                child = _open_dir(entry.name, fd, False)
+                try:
+                    if fd_identity(child) != (info.st_dev, info.st_ino):
+                        raise CopyError('A kept folder moved while MultiWell was reading it.')
+                    child_logical, child_allocated, child_items = _measure_storage(child, device, budget, shared, where)
+                finally:
+                    os.close(child)
+                logical += child_logical
+                allocated += child_allocated
+                items += child_items
+            elif stat.S_ISREG(info.st_mode):
+                logical += info.st_size
+                identity = (info.st_dev, info.st_ino)
+                if info.st_nlink == 1 or identity not in shared:
+                    allocated += info.st_blocks * 512
+                if info.st_nlink != 1:
+                    shared.add(identity)
+                if (parts and parts[0] == 'files' and not is_sidecar(entry.name)
+                        and not any(name.startswith('.') or _is_reserved(name) for name in where[1:])
+                        and readable('/'.join(where[1:]))):
+                    items += 1
+    return logical, allocated, items
+
+
 def storage_folders(support):
     """Inventory on disk, including copies the vault store no longer knows about."""
     result = []
+    budget = iter(range(MAX_STORAGE_ENTRIES))
     with checked_root(support, private=True):
         try:
             with storage(support) as root:
@@ -718,13 +753,13 @@ def storage_folders(support):
                         result.append({'id': identifier, 'bytes': None, 'device': None, 'inode': None, 'marked': False})
                         continue
                     try:
-                        bytes_used = info = None
+                        bytes_used = disk_bytes = item_count = info = None
                         identifier_on_marker = identifier.removeprefix('.pending-')
                         owned = False
                         shared = set()
                         if fd_identity(envelope)[0] == device:
                             try:
-                                bytes_used = _storage_walk(envelope, device, shared=shared)
+                                bytes_used, disk_bytes, item_count = _measure_storage(envelope, device, budget, shared)
                             except (OSError, RecordError, CopyError):
                                 pass
                             try:
@@ -738,6 +773,7 @@ def storage_folders(support):
                                     os.close(files)
                             owned = bool(ID.fullmatch(identifier_on_marker) and marked(envelope, identifier_on_marker))
                         result.append({'id': identifier, 'bytes': bytes_used,
+                                       'diskBytes': disk_bytes, 'itemCount': item_count if info else None,
                                        'device': str(info.st_dev) if info else None,
                                        'inode': str(info.st_ino) if info else None,
                                        'marked': owned,
