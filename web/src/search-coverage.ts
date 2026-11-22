@@ -36,7 +36,7 @@ export function anchorLabel(kind: string, place?: FindHit['place']): string {
 }
 
 /** What exact words looked in, as a person says it: the record fields by name, then the passages. */
-const FIELD_WORDS: Record<string, [string, string]> = { 'record:description': ['descriptions', 'description'], 'record:transcript': ['transcripts', 'transcript'],
+const FIELD_WORDS: Record<string, [string, string]> = { 'record:read_text': ['recognised text', 'recognised text'], 'record:description': ['descriptions', 'description'], 'record:transcript': ['transcripts', 'transcript'],
   'record:tags': ['category tags', 'category tags'], note: ['notes', 'notes'], tag: ['tags', 'tags'] };
 export const fieldWords = (source: string, one = false) => FIELD_WORDS[source]?.[one ? 1 : 0] ?? `${source.replace(/^record:/, '')}${one ? '' : ' entries'}`;
 export const listed = (words: string[]) => words.length > 1 ? `${words.slice(0, -1).join(', ')} and ${words.at(-1)}` : words[0] ?? '';

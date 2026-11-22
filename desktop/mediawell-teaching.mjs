@@ -71,7 +71,7 @@ export async function engineWorkProblem(runtime, limits = LIMITS) {
     const state = await boundedJson(await runtime.request('/api/desktop/state', { timeout: limits.check }));
     if (['importing', 'processing', 'pausing'].includes(state?.job?.state)) return MESSAGES.job;
     if (!Array.isArray(state?.models)) return MESSAGES.unchecked;
-    if (state.models.some(model => model?.status === 'downloading')) return MESSAGES.download;
+    if (state.model_download_active === true || state.models.some(model => model?.status === 'downloading')) return MESSAGES.download;
     const results = await boundedJson(await runtime.request('/api/research/results', { timeout: limits.check }));
     if (!Array.isArray(results)) return MESSAGES.unchecked;
     if (results.some(item => ['queued', 'running'].includes(item?.state))) return MESSAGES.research;

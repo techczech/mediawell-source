@@ -8,12 +8,12 @@ export type Kind = 'text' | 'document' | 'image' | 'pdf' | 'audio' | 'video';
 export type TaskScope = { type: 'vault' } | { type: 'kind'; kinds: Kind[] } | { type: string; [key: string]: unknown };
 export type TaskSpec = {
   name: string; instruction: string; model: { source: string; id: string };
-  output: { kind: 'description' | 'tags' | 'field' | 'match' | 'transcript' | 'embedding'; name?: string };
+  output: { kind: 'description' | 'tags' | 'field' | 'match' | 'transcript' | 'embedding' | 'read_text'; name?: string };
   scope: TaskScope; review: boolean; schedule: 'now' | 'idle' | 'arrival' | 'manual';
 };
 export type RunView = {
   runId: string; taskId: string; mode: 'run' | 'sample'; state: string; reason: string | null; review: boolean;
-  total: number; done: number; skipped: number; failed: number; remaining: number; sent: unknown; createdAt: string; finishedAt: string | null;
+  total: number; done: number; skipped: number; failed: number; incomplete?: number; remaining: number; sent: unknown; createdAt: string; finishedAt: string | null;
 };
 export type TaskRow = Omit<TaskSpec, 'output' | 'model'> & {
   id: string; created_at: string; version: number; model: { source: string; id: string }; output: { kind: string; field: string; name?: string };
@@ -49,7 +49,7 @@ export type SearchPlan = SearchReadiness & {
   time: { measured: boolean; items: number; low_seconds?: number; high_seconds?: number }; runs: 'this-mac'; leaves: false;
   rebuild: { needed: boolean; vectors: number; cost: string };
 };
-export type OfferedModel = { source: string; id: string; name: string; reads: Kind[]; runs: string; provider: string | null; issue: string | null };
+export type OfferedModel = { source: string; id: string; name: string; reads: Kind[]; runs: string; provider: string | null; issue: string | null; outputs?: string[]; packages_ready?: boolean | null };
 export type Offers = { models: OfferedModel[]; states: Record<string, string> };
 export type Service = { id: string; company: string; key: boolean };
 export type Shelf = Offers & { services: Service[] };
@@ -60,7 +60,8 @@ export type TaskBridge = {
   list(vault: string): Promise<TaskRow[]>;
   edit(vault: string, task: string, changes: Partial<TaskSpec>): Promise<TaskRow>;
   sample(vault: string, task: string, candidates?: {model: TaskSpec['model']; instruction: string}[]): Promise<RunAnswer>;
-  sampleResults(vault: string, run: string): Promise<RunView & {candidates: {model: TaskSpec['model']; instruction: string}[]; items: {path: string; candidate: number; kind?: string; state: string; reason: string | null; result: {text?: string} | null}[]}>;
+  acceptSample?(vault: string, run: string): Promise<{saved: boolean}>;
+  sampleResults(vault: string, run: string): Promise<RunView & {candidates: {model: TaskSpec['model']; instruction: string}[]; items: {path: string; candidate: number; kind?: string; state: string; reason: string | null; result: {text?: string; recognition?: RecognitionProvenance; method?: string} | null}[]}>;
   archiveItems?(vault: string, offset?: number, tag?: string, kinds?: Kind[]): Promise<ArchivePage>;
   reviewItems?(vault: string, task: string, offset?: ReviewOffset): Promise<ReviewPage>;
   decideProposal?(vault: string, task: string, path: string, proposal: string, action: 'accept' | 'edit' | 'reject', revision: string, text?: string): Promise<{saved: boolean}>;
@@ -321,11 +322,11 @@ export type FailedItem = { path: string; kind?: Kind; reason: string | null };
 export type FailureReason = { reason: string | null; count: number };
 export type ReasonFilter = string | null | (string | null)[];
 /** One item of a run as the ledger holds it: pending, done, skipped or failed, with the engine's reason. */
-export type RunItem = { path: string; state: 'pending' | 'done' | 'skipped' | 'failed' | string; reason: string | null };
+export type RunItem = { path: string; state: 'pending' | 'done' | 'skipped' | 'failed' | 'incomplete' | string; reason: string | null };
 /** What a run kept and what is left. `pausedBy` is null when the run is not paused for one of these reasons;
  * `disconnected` counts waiting items in a folder that is not connected now; `changedProposals` is null when the run
  * made more results than the engine checks (shown as "not checked"). */
-export type RunSummary = { kept: number; pending: number; failed: number; pausedBy: 'person' | 'interrupted' | 'access' | 'send-cancelled' | null; disconnected: number; changedProposals: number | null;
+export type RunSummary = { kept: number; pending: number; failed: number; incomplete?: number; pausedBy: 'person' | 'interrupted' | 'access' | 'send-cancelled' | null; disconnected: number; changedProposals: number | null;
   /** The vault paths of the originals found changed (at most 200), or null when the check did not run or ran out of budget. */
   changedPaths: string[] | null;
   /** Whether the run still matches its saved task (the engine's own Run test). A run that does not is never resumed. */
@@ -344,6 +345,11 @@ function taskOutcome(line: TaskLine, cover: Coverage, open: ProcessAction | null
   const scope = items === null ? 'Part of this vault' : items === 0 ? `No ${many} in this scope` : noun(items, one, many);
   const model = `${line.modelName} · ${line.leaves ?? (line.state === 'waiting' && task.model.source === 'multiwell' ? 'not on this Mac yet' : 'on this Mac')}`;
   const taskOpen: ProcessAction = open ?? { do: 'task', label: `Open ${task.name}`, taskId: task.id };
+  if (task.output.kind === 'read_text') {
+    return { id: `task:${task.id}`, name: task.name, model, scope, status: counts?.accepted
+      ? `${noun(counts.accepted, 'accepted reading')}` : 'Ready to try on one picture', counts, open: taskOpen,
+      actions: [{ do: 'task', label: 'Try on one picture', taskId: task.id }] };
+  }
   let status: string, actions: ProcessAction[];
   if (line.state === 'running' && run) {
     status = `${count(run.done)} of ${count(run.total)} complete${run.failed ? ` · ${count(run.failed)} failed` : ''}`;
@@ -410,7 +416,7 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
   for (const starter of STARTERS.filter(entry => entry.id !== 'faces')) {
     const available = lines.filter(entry => free(entry) && (starter.id !== 'transcribe' || isSpeechModel(entry.task.model)));
     const fit = (how: 'kinds' | 'chosen') => available.filter(entry => doesStarter(starter, entry.task, how));
-    const line = named(fit('kinds'), starter) ?? named(fit('chosen'), starter) ?? available.find(entry => entry.task.name === starter.name && mediaFits(starter, entry.task));
+    const line = named(fit('kinds'), starter) ?? named(fit('chosen'), starter) ?? available.find(entry => entry.task.output.kind !== 'read_text' && entry.task.name === starter.name && mediaFits(starter, entry.task));
     if (line) { bound[starter.id] = line.task.id; taken.add(line.task.id); }
   }
   const lineOf = (id: Starter['id']) => lines.find(entry => entry.task.id === bound[id]) ?? null;
@@ -511,7 +517,11 @@ export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; 
 /** What Files reads of one item's record (`itemRecord`): accepted model entries with their provenance, how many
  *  model results wait for review, the person's tags and notes apart from the models' tags. Text is cut at 2,000
  *  characters; `shortened` says when anything was. Read only: nothing here can change the record. */
-export type AcceptedEntry = { field: string; text: string; model: string; provider: string | null; instructionVersion: string; generatedAt: string };
+export type RecognitionProvenance = {
+  engine: string; model_id: string; model_version: string | null; instruction_revision: string; completed_at: string;
+  destination: string; engine_version?: string | null; method?: string; record_entry?: string;
+};
+export type AcceptedEntry = { field: string; text: string; model: string; provider: string | null; instructionVersion: string; generatedAt: string; recognition?: RecognitionProvenance };
 export type ItemRecord = {
   transcript?: { text: string; model: string } | null;
   path: string; kind: Kind; original: 'available' | 'missing' | 'changed' | 'away'; accepted: AcceptedEntry[]; pending: number;

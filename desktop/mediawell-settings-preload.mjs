@@ -9,7 +9,10 @@ contextBridge.exposeInMainWorld('mediawellStorage', Object.freeze({
 contextBridge.exposeInMainWorld('mediawellConnection', Object.freeze({ test: () => ipcRenderer.invoke('mediawell:test-inference') }));
 
 // Settings receives model management only; vault tasks and run consent stay in main.
-contextBridge.exposeInMainWorld('mediawellModels', Object.freeze({ action: (action, id) => ipcRenderer.invoke('mediawell:settings-models', action, id) }));
+contextBridge.exposeInMainWorld('mediawellModels', Object.freeze({
+  action: (action, id) => ipcRenderer.invoke('mediawell:settings-models', action, id),
+  recognition: (action, input) => ipcRenderer.invoke('mediawell:settings-recognition-models', action, input),
+}));
 contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({modelShelf: Object.freeze({
   list: () => ipcRenderer.invoke('mediawell:model-shelf'),
   addKey: (service, key) => ipcRenderer.invoke('mediawell:model-addKey', service, key),

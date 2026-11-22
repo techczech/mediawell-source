@@ -6,6 +6,7 @@ import type { VaultSession } from './vault-session';
 import { PlaceSwitch, Switcher } from './vault-frame';
 import type { ModelWork } from './models-session';
 import { TaskView } from './process-task-view';
+import type { SamplePicture } from './recognition-sample';
 import { CompareView } from './process-compare';
 import { surfaceOf, Worklist, WORKLIST, type ProcessCalls, type ProcessView } from './process-worklist';
 import { FailuresView, type RetryAsk } from './process-failures';
@@ -21,7 +22,7 @@ import './vault-screens.css';
 import './models-screens.css';
 import './process-triage.css';
 
-export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,onNew,onSwitch,onFiles,onProcessing,onExplore,onExploreWords,onSelected,selectedCount,status,original,onCommands,onOpenProcess,onScope,onRetry,onChooseFiles,onOpenGallery}: {
+export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,onNew,onSwitch,onFiles,onProcessing,onExplore,onExploreWords,onSelected,selectedCount,status,original,onCommands,onOpenProcess,onScope,onRetry,onChooseFiles,onOpenGallery,pictures}: {
   session: VaultSession; shell: FolderShell; work: ModelWork; itemsLine: string|null;
   /** Where this place is: the worklist or one of its views (`ProcessView`). The app holds it, so other places can open a view. */
   view: ProcessView; onView: (view: ProcessView) => void;
@@ -34,6 +35,7 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
   original?:(path:string)=>Original|null; onCommands?:(commands:Command[])=>void;
   /** Change scope of a task's selection: Choose files in the Files place (`scope`). */
   onScope?:(view:ProcessView)=>void;
+  pictures?: SamplePicture[];
   /** Failed items: review the checked ones in Choose files, then retry what is confirmed there. */
   onRetry?:(ask:RetryAsk)=>void;
   /** Choose files over a run's changed originals (recovery, state `changed`). */
@@ -59,7 +61,7 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
         {onSelected && !!selectedCount && <button className="vs-btn" onClick={onSelected}>Process {selectedCount} selected sources…</button>}
         <button className="vs-btn" disabled={!work.available} onClick={()=>onView({at:'task', taskId: work.view?.bound.topics, starter: work.view?.bound.topics ? undefined : 'topics'})}>Organise with category tags…</button>
       </>}/>}
-      {surface === 'task' && <TaskView vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} onScope={onScope}/>}
+      {surface === 'task' && <TaskView vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} onScope={onScope} original={original} pictures={pictures}/>}
       {surface === 'compare' && <CompareView key={`${view.taskId ?? view.starter ?? ''}:${view.runId ?? ''}`} vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} original={original}/>}
       {surface === 'running' && <RunningView key={view.runId ?? view.taskId} vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} calls={calls} onOpenVault={onOpenProcess}/>}
       {surface === 'recovery' && <RecoveryView key={view.runId ?? 'job'} vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} calls={calls} folders={vault.folders} onRecheck={()=>session.enter(vault.vaultId)} onChooseFiles={onChooseFiles}/>}

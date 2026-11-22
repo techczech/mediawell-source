@@ -44,11 +44,14 @@ def identity():
 
 
 def model_path(key):
-    row = CATALOGUE[key]
+    return snapshot_path(CATALOGUE[key])
+
+
+def snapshot_path(row, **options):
     from huggingface_hub import snapshot_download
     # A local snapshot path pins every loader, including libraries without revision parameters.
     path = Path(snapshot_download(row["repo"], revision=row["revision"],
-                                  allow_patterns=row["files"], local_files_only=True))
+                                  allow_patterns=row["files"], local_files_only=True, **options))
     if not all((path / name).is_file() for name in row["files"]):
         raise DesktopError("Download the required model in Models, then retry.")
     return str(path)
@@ -161,11 +164,13 @@ def require_models(keys):
 
 
 def download(key, state_dir=None):
+    download_files(CATALOGUE[key], (Path(state_dir) if state_dir else DATA) / f"desktop-model-{key}.json")
+
+
+def download_files(row, state_path, **options):
     os.environ.pop("HF_HUB_OFFLINE", None)
     from huggingface_hub import hf_hub_download
     from tqdm.auto import tqdm
-    row = CATALOGUE[key]
-    state_path = (Path(state_dir) if state_dir else DATA) / f"desktop-model-{key}.json"
     cancelled = False
 
     def cancel(*_):
@@ -198,9 +203,9 @@ def download(key, state_dir=None):
                 raise InterruptedError()
             private_json(state_path, {"status": "downloading", "downloaded_bytes": transferred,
                                       "completed_files": complete, "total_files": len(row["files"])})
-            hf_hub_download(row["repo"], filename=name, revision=row["revision"], tqdm_class=Progress)
+            hf_hub_download(row["repo"], filename=name, revision=row["revision"], tqdm_class=Progress, **options)
             complete += 1
-        model_path(key)
+        snapshot_path(row, **{key: value for key, value in options.items() if key != 'endpoint'})
         private_json(state_path, {"status": "ready", "completed_files": complete, "total_files": complete})
     except Exception:
         private_json(state_path, {"status": "absent" if cancelled else "error",

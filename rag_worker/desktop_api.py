@@ -110,11 +110,12 @@ def state():
         except DesktopError:
             route_ready = False
     models = [model_state(key) for key in CATALOGUE]
+    activity = manager.activity() or {}
     index = index_status()
     ready = index["compatible"] and route_ready and all(any(row['id'] == role and row['status'] == 'ready' and row.get('packages_ready', False) for row in models) for role in local_models)
     return {"processing_ready": ready, "required_local_models": local_models,
             "role_destinations": public_routes(current), "embedding_index": index, "coverage": coverage(), "required_processing_models": roles, "version": os.environ.get("SESSION_SEARCH_VERSION", "0.1.0"),
-            "models": models, "settings": public_settings(),
+            "models": models, "model_download_active": activity.get('operation') == 'download', "settings": public_settings(),
             "job": job, "pending_recordings": pending, "import_report": job.get("import_report", {}),
             "history": read_json(DATA / "desktop-settings-history.json", [])}
 
@@ -148,6 +149,76 @@ def model_remove(request: ModelRequest):
         from .desktop_models import remove
         remove(request.id)
         return state()
+    return safe_control(operation)
+
+
+class RecognitionModelRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    repo: str = Field(max_length=193)
+    revision: str | None = Field(default=None, max_length=40)
+
+
+class PinnedRecognitionModelRequest(RecognitionModelRequest):
+    revision: str = Field(pattern=r'^[a-f0-9]{40}$')
+
+
+class SavedRecognitionModelRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    id: str = Field(pattern=r'^ocr-[a-f0-9]{32}$')
+
+
+@router.get('/recognition-models')
+def recognition_models_list():
+    from . import recognition_models
+    activity = manager.activity() or {}
+    running = activity.get('model') if activity.get('operation') == 'download' else None
+    return {'suggestions': recognition_models.suggestions(), 'models': recognition_models.states(running)}
+
+
+@router.post('/recognition-models/inspect')
+def recognition_model_inspect(request: RecognitionModelRequest):
+    from . import recognition_models
+    try:
+        row = recognition_models.inspect(request.repo, request.revision)
+    except DesktopError as error:
+        raise HTTPException(409, str(error)) from None
+    return {key: value for key, value in row.items() if key != 'files'}
+
+
+@router.post('/recognition-models/download')
+def recognition_model_download(request: PinnedRecognitionModelRequest):
+    from . import recognition_models
+    try:
+        row = recognition_models.inspect(request.repo, request.revision)
+    except DesktopError as error:
+        raise HTTPException(409, str(error)) from None
+
+    def operation():
+        if manager.busy():
+            raise DesktopError('Wait for the current job or download to finish.')
+        manager.start('download', recognition_models.register(row))
+        return recognition_models_list()
+    return safe_control(operation)
+
+
+@router.post('/recognition-models/cancel')
+def recognition_model_cancel(request: SavedRecognitionModelRequest):
+    from . import recognition_models
+    def operation():
+        recognition_models.lookup(request.id)
+        manager.stop(request.id)
+        return recognition_models_list()
+    return safe_control(operation)
+
+
+@router.post('/recognition-models/remove')
+def recognition_model_remove(request: SavedRecognitionModelRequest):
+    from . import recognition_models
+    def operation():
+        if manager.busy():
+            raise DesktopError('Wait for the current job or download to finish.')
+        recognition_models.remove(request.id)
+        return recognition_models_list()
     return safe_control(operation)
 
 

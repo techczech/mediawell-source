@@ -63,9 +63,12 @@ const VAULT = /^[a-f0-9]{32}$/, TASK = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 // The one acknowledgement every vault-task plan asks for, beside its uncertainties: the person agrees to
 // download and install exactly these packages for that task.
 export const TASK_CONSENT = 'prepare-for-task';
-// MultiWell's own models are run by the packages of the role of the same name (rag_worker/task_models
-// `multiwell:<role>`). Any other model is not prepared here: its requirement stays with Settings.
-export const rolesOfModel = model => model && typeof model === 'object' && model.source === 'multiwell' && ROLES.includes(model.id) ? [model.id] : null;
+// A selected local OCR checkpoint uses the same package group as local answers.
+const recognitionModel = model => model?.source === 'mlx-recognition' && typeof model.id === 'string' && /^ocr-[a-f0-9]{32}$/.test(model.id);
+export function rolesOfModel(model) {
+  if (recognitionModel(model)) return ['generation'];
+  return model?.source === 'multiwell' && ROLES.includes(model.id) ? [model.id] : null;
+}
 const VAULT_TASK_GONE = 'This task is not in an open vault now, or it no longer exists. Open its vault and review the task again.';
 const VAULT_TASK_CHANGED = 'This task changed since its preparation was reviewed. Review what it needs again.';
 const VAULT_TASK_MODEL = 'This task uses a model MultiWell does not prepare packages for. Its requirement is in Settings.';
@@ -255,7 +258,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     if (!task || task.id !== ref.taskId || !Number.isSafeInteger(task.version) || task.version < 1 || typeof task.label !== 'string' || !task.label || task.label.length > 200 || typeof read.held !== 'function' || !read.held()) throw new RuntimeSetupRefused('vaultTask', VAULT_TASK_GONE);
     const roles = rolesOfModel(task.model);
     if (!roles) throw new RuntimeSetupRefused('taskRoles', VAULT_TASK_MODEL);
-    return { binding: { runtimeBinding: instance, vaultId: ref.vaultId, taskId: task.id, version: task.version, label: task.label, roles }, held: read.held };
+    return { binding: { runtimeBinding: instance, vaultId: ref.vaultId, taskId: task.id, version: task.version, label: task.label, roles, ...(recognitionModel(task.model) ? { localGeneration: true } : {}) }, held: read.held };
   }
   async function vaultTaskBinding(ref) {
     if (!ref) return null;
@@ -286,7 +289,7 @@ export async function createRuntimeSetup({ runtime, support, resources = runtime
     const requested = vault ? vault.binding.roles : source.roles;
     if(task && JSON.stringify([...requested].sort()) !== JSON.stringify(Object.keys(task.requirements).sort())) throw new RuntimeSetupRefused('taskRoles', 'Preparation must use the captured task roles.');
     const values = settings();
-    const local = requested.filter(role => settingsDestination(values, role) === 'local');
+    const local = requested.filter(role => vault?.binding.localGeneration || settingsDestination(values, role) === 'local');
     const elsewhere = Object.fromEntries(requested.filter(role => !local.includes(role)).map(role => [role, settingsDestination(values, role)]));
     const active = runtime.environmentState();
     const retained = runtime.selection?.kind === 'staged' ? runtime.selection.regularBytes ?? null : 0;

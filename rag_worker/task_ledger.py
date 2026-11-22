@@ -39,6 +39,7 @@ SCHEMA = (
 )
 ACTIVE = ('starting', 'running', 'preparing')
 RESUMABLE = ('queued', 'paused', 'waiting')
+ITEM_STATES = ('pending', 'done', 'skipped', 'failed', 'incomplete')
 MEASURES_KEPT = 50
 BASELINE = ''   # the row in task_seen that says a task's baseline has been taken
 
@@ -56,9 +57,9 @@ def _db():
         yield db
 
 
-# The order items were attempted in: `attempt` rises each time an item becomes done, skipped or failed; pending has
-# none. An index from before it was kept numbers its finished items 1, 2, 3… in run order (the run's rowid, then the
-# item's place in it), so the order it had is kept, the numbers stay small, and every later attempt comes after.
+# `attempt` rises each time an item settles. Pending items have no attempt. An index from before it
+# was kept numbers its finished items 1, 2, 3… in run order (the run's rowid, then the item's place in it),
+# so the order it had is kept, the numbers stay small, and every later attempt comes after.
 # The backfill is one statement over a per-vault ledger (items × runs rows; 300,000 rows take about 4 s here),
 # far inside the 30 s busy timeout, so it runs at open rather than as a separate coordinated step. Opening a
 # migrated ledger with an older version works (the column is nullable), but attempts that version finishes are not
@@ -241,7 +242,7 @@ def counts(run_id):
     with _db() as db:
         found = {row['state']: row['n'] for row in db.execute(
             'SELECT state,count(*) n FROM task_run_items WHERE run_id=? GROUP BY state', (run_id,))}
-    return {state: found.get(state, 0) for state in ('pending', 'done', 'skipped', 'failed')}
+    return {state: found.get(state, 0) for state in ITEM_STATES}
 
 
 def _reason_filter(reasons):
@@ -344,7 +345,7 @@ def receipt_reads(vault_id, tasks, con):
             row = con.execute(f"SELECT * FROM task_runs WHERE task_id=? AND mode='run' AND {_IN_VAULT_HISTORY} ORDER BY rowid DESC LIMIT 1", (task_id, vault_id)).fetchone()
             if row is not None:
                 found = {item['state']: item['n'] for item in con.execute('SELECT state,count(*) n FROM task_run_items WHERE run_id=? GROUP BY state', (row['id'],))}
-                receipt['latest'] = _run(row) | {'counts': {state: found.get(state, 0) for state in ('pending', 'done', 'skipped', 'failed')},
+                receipt['latest'] = _run(row) | {'counts': {state: found.get(state, 0) for state in ITEM_STATES},
                                                  'sent': con.execute('SELECT COUNT(*) AS n FROM task_send_items WHERE run_id=? AND sent=1', (row['id'],)).fetchone()['n']}
                 if numbered:
                     receipt['outstanding'] = {item['path'] for item in con.execute(_LATEST_IN_HISTORY, (task_id, label, vault_id))}
