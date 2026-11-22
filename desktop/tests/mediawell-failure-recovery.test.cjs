@@ -165,6 +165,22 @@ test('Run asks about the whole scope; Resume names its run, and is asked about t
   assert.throws(() => handlers.get('mediawell:task-run')('trusted', 'a', 'task', 'retry-1', 'more'), /Invalid task request/);
 });
 
+// The vault is released while the Send question is open. A yes sends nothing: the grant is gone before the engine is
+// asked. A no cannot reach the engine either, so the run stays asking, and the next Run asks again with a new nonce.
+for (const [answer, said] of [[1, 'Send'], [0, 'Cancel']]) {
+  test(`releasing the vault during the Send question, then ${said}, sends nothing`, async () => {
+    const { createTaskAuthority } = await tasks();
+    const fix = fixture({ answer: 0 });
+    let open = true;
+    fix.vaults.workPlace = async () => (open ? { ...PLACE, epoch: 3 } : null);
+    fix.vaults.stillHeld = () => open;
+    fix.dialog.showMessageBox = async () => { open = false; return { response: answer }; };
+    fix.runtime.browseControl = async (operation, body) => { fix.calls.push([body.verb, body.args]); return Response.json(body.verb === 'askRun' ? ASKED : { runId: 'retry-1', state: 'starting' }); };
+    await assert.rejects(createTaskAuthority(fix).run('a', 'task'), /This vault is not open/);
+    assert.deepEqual(fix.calls.map(([verb]) => verb), ['askRun'], 'no grant, no cancel, no run reached the engine');
+  });
+}
+
 test('the worklist counts and opens the task\'s outstanding failures, not only the last run\'s', async () => {
   const ts = require('../../web/node_modules/typescript');
   const source = await fs.readFile(path.join(__dirname, '../../web/src/tasks-api.ts'), 'utf8');

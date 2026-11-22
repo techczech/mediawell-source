@@ -50,6 +50,10 @@ export type VaultBridge = {
 export const vaultBridge = () => (typeof window === 'undefined' ? undefined : window.archiveDesktop?.vaults);
 
 /** The fixed refusal text from main, without Electron's "Error invoking remote method" wrapper. */
+/** rag_worker/task_runner.RUN_GONE: the run is not this vault's, or is gone. It will not come back, so nothing asks for it again. */
+export const RUN_GONE = 'This run no longer exists.';
+export const runGone = (error: unknown) => vaultRefusal(error, '') === RUN_GONE;
+
 export function vaultRefusal(error: unknown, fallback = 'MultiWell could not do that. Try again.'): string {
   const text = error instanceof Error ? error.message : '';
   const fixed = text.split('BrowseRefused: ').pop();

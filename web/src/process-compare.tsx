@@ -12,7 +12,7 @@ import type { ProcessView } from './process-worklist';
 import type { Original } from './process-triage-queue';
 import { SAMPLE_SIZE, eligibilityOf, requirementOf, type Requirement } from './process-task-view';
 import { MW_NAMES, noun, taskBridge, unitOf, type Kind, type TaskBridge, type TaskSpec } from './tasks-api';
-import { vaultRefusal } from './vault-api';
+import { runGone, vaultRefusal } from './vault-api';
 import './process-compare.css';
 
 /** One column: a model and an instruction, as the engine's `clean_candidate` takes them. */
@@ -81,7 +81,14 @@ export function CompareView({ vault, vaultName, work, view, go, back, original }
   useEffect(() => {
     if (!bridge || !runId || sample?.runId === runId && !running) return;
     let current = true;
-    const load = async () => { try { const value = await bridge.sampleResults(vault, runId); if (current) setSample(value); } catch (e) { if (current) setError(vaultRefusal(e, 'MultiWell could not read this sample.')); } };
+    const load = async () => {
+      try { const value = await bridge.sampleResults(vault, runId); if (current) setSample(value); } catch (e) {
+        if (!current) return;
+        // A sample that is gone, or not this vault's, does not come back: stop asking and show none of its old results.
+        if (runGone(e)) { setRunId(null); setSample(null); }
+        setError(vaultRefusal(e, 'MultiWell could not read this sample.'));
+      }
+    };
     void load(); const timer = setInterval(() => void load(), 3000);
     return () => { current = false; clearInterval(timer); };
   }, [runId, vault, sample?.state]); // eslint-disable-line react-hooks/exhaustive-deps

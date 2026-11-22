@@ -240,9 +240,9 @@ class OutstandingTests(Failed, Base):
             db.execute("INSERT INTO task_runs VALUES('later', 't', 'run', 'finished', NULL, ?, 1, '2026-11-02', NULL)", (plan,))
             db.execute("INSERT INTO task_run_items VALUES('later', 0, 0, 'f/y.txt', 'text', 'failed', 'Gone.', NULL)")
         with indexes.using(OTHER_VAULT):
-            self.assertEqual([row['path'] for row in ledger.outstanding_failures('t', 't.1', 10, 0)], ['f/y.txt'], 'backfilled in run order')
+            self.assertEqual([row['path'] for row in ledger.outstanding_failures(OTHER_VAULT, 't', 't.1', 10, 0)], ['f/y.txt'], 'backfilled in run order')
             ledger.finish_item({'run_id': 'old', 'seq': 0, 'candidate': 0}, 'failed', 'Again.')
-            self.assertEqual(sorted(row['path'] for row in ledger.outstanding_failures('t', 't.1', 10, 0)), ['f/x.txt', 'f/y.txt'], 'a new attempt comes after every old one')
+            self.assertEqual(sorted(row['path'] for row in ledger.outstanding_failures(OTHER_VAULT, 't', 't.1', 10, 0)), ['f/x.txt', 'f/y.txt'], 'a new attempt comes after every old one')
 
     def test_an_older_instruction_version_does_not_count(self):
         task, run_id = self.failed_run()
