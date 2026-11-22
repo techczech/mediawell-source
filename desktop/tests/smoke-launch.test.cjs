@@ -13,7 +13,8 @@ const node = script => [process.execPath, ['-e', script]];
 
 test('a process that ignores SIGTERM is killed after the grace and the launch settles', async () => {
   const [exe, args] = node("process.on('SIGTERM',()=>{});console.log('ARCHIVE_SMOKE_STAGE up');setInterval(()=>{},1000)");
-  const run = await launchBounded(exe, args, { env, timeout: 500, killGrace: 300, closeGrace: 500 });
+  // Allow the child to finish starting under the full suite's parallel load.
+  const run = await launchBounded(exe, args, { env, timeout: 5000, killGrace: 300, closeGrace: 500 });
   assert.equal(run.failure, 'timeout');
   assert.equal(run.signal, 'SIGKILL');
   assert.deepEqual(run.stages, ['up']);
