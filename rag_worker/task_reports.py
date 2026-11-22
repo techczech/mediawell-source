@@ -47,7 +47,7 @@ def _coalesced(key, make):
 def _view_of(run, tally, sent):
     return {'runId': run['id'], 'taskId': run['task_id'], 'mode': run['mode'], 'state': run['state'], 'reason': run['reason'],
             'review': run['plan']['review'], 'total': sum(tally.values()), 'done': tally['done'], 'skipped': tally['skipped'],
-            'failed': tally['failed'], 'remaining': tally['pending'], 'sent': sent,
+            'failed': tally['failed'], 'incomplete': tally['incomplete'], 'remaining': tally['pending'], 'sent': sent,
             'createdAt': run['created_at'], 'finishedAt': run['finished_at']}
 
 

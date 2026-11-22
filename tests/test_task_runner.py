@@ -1740,7 +1740,7 @@ class RunSummaryTests(Base):
         task, run_id = self.started()
         calls = iter([False, False, True])
         self.work(cancelled=lambda: next(calls, True))
-        self.assertEqual(self.summary(run_id), {'kept': 2, 'pending': 2, 'failed': 0, 'pausedBy': 'person', 'disconnected': 0, 'changedProposals': 0, 'changedPaths': [], 'compatible': True})
+        self.assertEqual(self.summary(run_id), {'kept': 2, 'pending': 2, 'failed': 0, 'incomplete': 0, 'pausedBy': 'person', 'disconnected': 0, 'changedProposals': 0, 'changedPaths': [], 'compatible': True})
 
         other, crashed = self.started(2, self.two, name='Crashes')
         def crash(row, *args, **kwargs):

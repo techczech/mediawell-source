@@ -13,7 +13,7 @@ import type { ProcessView } from './process-worklist';
 import { ALL_KINDS, MW_NAMES, isSpeechModel, kindOfPath, kindsOfScope, noun, suffix, taskBridge, unitOf, type Coverage, type DesktopModelRow, type Kind, type OfferedModel, type TaskBridge, type TaskRow, type TaskSpec } from './tasks-api';
 import { runGone, vaultRefusal } from './vault-api';
 import { TaskPreparation, preparationAvailable } from './task-preparation';
-import { RecognitionSample } from './recognition-sample';
+import { RecognitionSample, type SamplePicture } from './recognition-sample';
 import type { Original } from './process-triage-queue';
 import './process-task-view.css';
 
@@ -96,20 +96,20 @@ function choiceOf(view: ProcessView, work: ModelWork): Choice | null {
 
 /** The task view of the Process place. Keyed by the route, so a draft keeps its form (and its sample) when saving
  * it makes it a saved task. */
-export function TaskView({ vault, vaultName, work, view, go, back, onScope, original }: { vault: string; vaultName: string; work: ModelWork; view: ProcessView; go: (view: ProcessView) => void; back: () => void;
+export function TaskView({ vault, vaultName, work, view, go, back, onScope, original, pictures }: { vault: string; vaultName: string; work: ModelWork; view: ProcessView; go: (view: ProcessView) => void; back: () => void;
   /** Change scope of a selection scope: Choose files in the Files place, with the form as it is. */
-  onScope?: (view: ProcessView) => void; original?: (path: string) => Original | null }) {
+  onScope?: (view: ProcessView) => void; original?: (path: string) => Original | null; pictures?: SamplePicture[] }) {
   const choice = choiceOf(view, work);
   const key = view.taskId ? `task:${view.taskId}` : view.starter ? `starter:${view.starter}` : 'new';
   if (!choice) return <div className="pt-view"><div className="pt-actions"><p role="status">{work.loaded ? 'This task is no longer in this vault.' : 'Reading this task…'}</p><button type="button" onClick={back}>Back to worklist</button></div></div>;
   // Confirmed in Choose files: the form opens with that selection, unsaved; what was typed before Change scope is kept.
   const start = view.scope || view.edits ? { ...(view.edits ?? choice.spec), ...(view.scope ? { scope: view.scope } : {}) } : undefined;
-  return <TaskForm key={key} vault={vault} vaultName={vaultName} choice={choice} start={start} draft={choice.task ? view.draft : undefined} work={work} go={go} back={back} original={original}
+  return <TaskForm key={key} vault={vault} vaultName={vaultName} choice={choice} start={start} draft={choice.task ? view.draft : undefined} work={work} go={go} back={back} original={original} pictures={pictures}
     onScope={onScope ? spec => onScope({ ...view, scope: undefined, edits: spec }) : undefined} />;
 }
 
 type Sample = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onScope, original }: { vault: string; vaultName: string; choice: Choice; start?: TaskSpec; draft?: ProcessView['draft']; work: ModelWork; go: (view: ProcessView) => void; back: () => void; onScope?: (spec: TaskSpec) => void; original?: (path: string) => Original | null }) {
+function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onScope, original, pictures = [] }: { vault: string; vaultName: string; choice: Choice; start?: TaskSpec; draft?: ProcessView['draft']; work: ModelWork; go: (view: ProcessView) => void; back: () => void; onScope?: (spec: TaskSpec) => void; original?: (path: string) => Original | null; pictures?: SamplePicture[] }) {
   const bridge = taskBridge()!;
   // A candidate chosen in the sample comparison is only in this draft until Save makes it the new instruction version.
   const initial = start ?? choice.spec;
@@ -144,12 +144,19 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
     return () => { current = false; clearInterval(timer); };
   }, [sampleId, vault, sample?.state]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const dirty = !saved || JSON.stringify(spec) !== JSON.stringify(savedSpec);
-  const persist = async () => {
-    const value = saved ? dirty ? await bridge.edit(vault, saved.id, spec) : saved : await bridge.create(vault, spec);
-    if (alive.current) { setSaved(value); setSavedSpec(spec); } return value;
-  };
   const recognition = spec.output.kind === 'read_text';
+  const savedPicture = spec.scope.type === 'item' && typeof spec.scope.path === 'string' && kindOfPath(spec.scope.path) === 'image'
+    ? spec.scope.path
+    : spec.scope.type === 'selection' && Array.isArray(spec.scope.paths)
+      ? spec.scope.paths.find((path): path is string => typeof path === 'string' && kindOfPath(path) === 'image')
+      : undefined;
+  const picture = savedPicture ?? pictures[0]?.path;
+  const currentSpec: TaskSpec = recognition && picture ? { ...spec, scope: { type: 'item', path: picture } } : spec;
+  const dirty = !saved || JSON.stringify(currentSpec) !== JSON.stringify(savedSpec);
+  const persist = async () => {
+    const value = saved ? dirty ? await bridge.edit(vault, saved.id, currentSpec) : saved : await bridge.create(vault, currentSpec);
+    if (alive.current) { setSaved(value); setSavedSpec(currentSpec); } return value;
+  };
   const eligibleModels = work.offered.filter(model => recognition
     ? model.outputs?.includes('read_text') && model.runs === 'this-mac'
     : !model.outputs || model.outputs.includes(spec.output.kind));
@@ -166,14 +173,14 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
     locked.current = true; setBusy(true);
     try { return await persist(); } finally { locked.current = false; if (alive.current) { setBusy(false); void work.reload(); } }
   };
-  const scope = eligibilityOf(spec, work.loaded ? work.cover : null, work.offered);
-  const blocked = (recognition && !eligibleOffer) || need.state === 'needs' || isSpeechModel(spec.model) && need.state === 'unknown';
+  const scope = eligibilityOf(currentSpec, work.loaded ? work.cover : null, work.offered);
+  const blocked = (recognition && (!eligibleOffer || !pictures.some(row => row.path === picture))) || need.state === 'needs' || isSpeechModel(spec.model) && need.state === 'unknown';
   const nothing = scope.eligible === 0;
   const named = scope.eligible === null ? null : noun(scope.eligible, scope.one, scope.many);
   const tryLabel = recognition ? 'Try on one picture' : `Try on ${scope.eligible ? noun(Math.min(SAMPLE_SIZE, scope.eligible), scope.one, scope.many) : SAMPLE_SIZE}`;
   const runLabel = spec.review ? `Run on reviewed ${scope.many}` : `Run on ${named ?? scope.many}`;
   const waiting = saved ? scope.kinds.reduce((sum, kind) => sum + (work.cover.kinds[kind]?.waitingBy?.[saved.id] ?? 0), 0) : 0;
-  const ready = !busy && (recognition ? !!spec.model.id : !!spec.instruction.trim()) && !!spec.name.trim();
+  const ready = !busy && (recognition ? !!spec.model.id && !!picture : !!spec.instruction.trim()) && !!spec.name.trim();
   const candidates = !recognition && alternative.trim() ? [{ model: spec.model, instruction: spec.instruction }, { model: spec.model, instruction: alternative }] : undefined;
   const speech = isSpeechModel(spec.model);
   const scopeKinds = spec.scope.type === 'kind' ? spec.scope.kinds as Kind[] : [];
@@ -203,16 +210,21 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
       <h3>{spec.name || 'New task'}</h3>
       <label>Task name<input name="name" value={spec.name} onChange={e => setSpec({ ...spec, name: e.target.value })} /></label>
       {recognition ? <p>Read the words as written, keeping line breaks where possible.</p> : speech ? <p>{spec.instruction}</p> : <label>What should the model do?<textarea name="instruction" value={spec.instruction} onChange={e => setSpec({ ...spec, instruction: e.target.value })} /></label>}
-      <div className="pt-task-scope">
-        <p>Works on: <b data-scope-summary>{named ? `${named} in ${vaultName}` : 'Part of this vault'}</b> <button type="button" className="vs-btn sm" aria-expanded={scoping} onClick={() => (recognition || spec.scope.type === 'selection') && onScope ? onScope(spec) : setScoping(!scoping)}>Change scope</button></p>
+      {recognition ? <label>Sample picture<select value={picture ?? ''} disabled={busy || !pictures.length}
+        onChange={e => setSpec({ ...spec, scope: { type: 'item', path: e.target.value } })}>
+        {!picture && <option value="">No pictures listed</option>}
+        {picture && !pictures.some(row => row.path === picture) && <option value={picture}>{picture.split('/').pop()} · unavailable</option>}
+        {pictures.map(row => <option key={row.path} value={row.path}>{row.name}</option>)}
+      </select></label> : <div className="pt-task-scope">
+        <p>Works on: <b data-scope-summary>{named ? `${named} in ${vaultName}` : 'Part of this vault'}</b> <button type="button" className="vs-btn sm" aria-expanded={scoping} onClick={() => spec.scope.type === 'selection' && onScope ? onScope(spec) : setScoping(!scoping)}>Change scope</button></p>
         <small data-eligible>{scope.captured === null ? (work.loaded ? 'The originals in this scope are counted when it runs.' : 'Counting the originals in this scope…')
           : `${noun(scope.captured, 'captured original')}; ${scope.kinds.length ? `only supported ${listWords([...new Set(scope.kinds.map(kind => unitOf([kind])[1]))])} are eligible for this task.` : 'this model can read none of them.'}`}</small>
-        {scoping && !recognition && <label>Works on<select value={scopeValue} onChange={e => setSpec({ ...spec, scope: e.target.value === 'vault' ? { type: 'vault' } : { type: 'kind', kinds: e.target.value === 'recordings' ? SPEECH_READS : [e.target.value as Kind] } })}>
+        {scoping && <label>Works on<select value={scopeValue} onChange={e => setSpec({ ...spec, scope: e.target.value === 'vault' ? { type: 'vault' } : { type: 'kind', kinds: e.target.value === 'recordings' ? SPEECH_READS : [e.target.value as Kind] } })}>
           {speech ? <option value="recordings">Audio and video recordings</option> : <option value="vault">Every item in this vault</option>}
           {!['vault', 'kind'].includes(spec.scope.type) && <option value="captured" disabled>Saved {spec.scope.type} scope</option>}
           {[['image', 'Pictures'], ['pdf', 'PDFs'], ['text', 'Text files'], ['document', 'Documents'], ['audio', 'Audio'], ['video', 'Video']].filter(([id]) => !speech || SPEECH_READS.includes(id as Kind)).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
         </select></label>}
-      </div>
+      </div>}
       {!saved && (outputKind === 'description' || outputKind === 'tags' || recognition)
         ? <label>Output<select value={outputKind} onChange={e => changeOutput(e.target.value as 'description' | 'tags' | 'read_text')}>
           <option value="description">Description</option><option value="tags">Suggested category tags</option><option value="read_text">Read text</option>

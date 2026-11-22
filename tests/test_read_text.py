@@ -44,6 +44,8 @@ class ReadTextTests(Base):
             with mock.patch.object(self.model, 'call', side_effect=ItemFailed('Failed fixture run.')):
                 failed = self.verb('sample', taskId=task['id'])
                 self.assertEqual(self.work()['failed'], 1)
+                sample = self.verb('sampleResults', runId=failed['runId'])
+                self.assertEqual((sample['incomplete'], sample['items'][0]['reason']), (0, 'Failed fixture run.'))
                 with self.assertRaises(TaskError):
                     self.verb('acceptSample', runId=failed['runId'])
 
@@ -58,6 +60,7 @@ class ReadTextTests(Base):
                          {'description': 'White card', 'read_text': 'Amber lighthouse\nPaper boat'})
         reading = next(entry for entry in view['accepted'] if entry['field'] == 'read_text')
         self.assertEqual(reading['recognition']['instruction_revision'], 'fixture-1')
+        self.assertEqual(reading['recognition']['record_entry'], active['id'])
         hits = find_words([self.place()], 'lighthouse')['hits']
         self.assertEqual([(hit['path'], hit['match']['source']) for hit in hits], [(path, 'record:read_text')])
         self.assertEqual(photo.read_bytes(), original)
@@ -83,10 +86,19 @@ class ReadTextTests(Base):
 
         incomplete = sample('Partial reading', truncated=True)
         answer = self.verb('sampleResults', runId=incomplete)
-        self.assertEqual(answer['items'][0]['result']['recognitionState'], 'incomplete')
+        self.assertEqual(answer['items'][0]['state'], 'incomplete')
+        self.assertEqual((answer['total'], answer['done'], answer['incomplete'], answer['failed'], answer['remaining']), (1, 0, 1, 0, 0))
+        self.assertEqual(answer['items'][0]['result']['text'], 'Partial reading')
+        self.assertIn('cut off', answer['items'][0]['reason'])
+        summary = self.verb('runSummary', runId=incomplete)
+        self.assertEqual((summary['incomplete'], summary['failed'], summary['pending']), (1, 0, 0))
+        self.assertEqual(self.verb('failures', runId=incomplete)['failures'], [])
         with self.assertRaises(TaskError):
             self.verb('acceptSample', runId=incomplete)
 
+        for verb in ('askRetry', 'retryItems'):
+            with self.assertRaisesRegex(TaskError, 'Use Try on one picture for Read text'):
+                self.verb(verb, taskId=task['id'], runId=incomplete, paths=[path])
         old_candidate = sample('Earlier candidate')
         blank = sample('')
         self.verb('acceptSample', runId=blank)
@@ -132,12 +144,16 @@ class RecognitionSourceTests(Base):
         ollama = OllamaRecognitionSource()
         tag = {'name': 'fixture:latest', 'size': 10, 'digest': 'a' * 64}
         answer = {'model': tag['name'], 'message': {'role': 'assistant', 'content': ''}, 'done': True, 'done_reason': 'stop'}
+        budgets = []
+        advertised = {'general.architecture': 'fixture', 'fixture.context_length': 32768}
 
         def exchange_ollama(method, route, payload=None, **_):
             if route == '/api/tags':
                 return {'models': [tag]}
             if route == '/api/show':
-                return {'capabilities': ['vision', 'completion']}
+                return {'capabilities': ['vision', 'completion'], 'model_info': advertised}
+            budgets.append((payload['options']['num_ctx'], payload['options']['num_predict']))
+            self.assertFalse(payload['truncate'])
             self.assertEqual(payload['messages'][0]['content'], VISION_INSTRUCTION)
             self.assertEqual(len(payload['messages'][0]['images']), 1)
             return answer
@@ -148,6 +164,12 @@ class RecognitionSourceTests(Base):
             self.assertEqual(result.text, '')
             self.assertEqual(result.payload.state, 'complete')
             self.assertEqual(result.payload.provenance.model_version, tag['digest'])
+            self.assertEqual(budgets[0][1], 8192)
+            self.assertLess(budgets[0][0], advertised['fixture.context_length'])
+            advertised['fixture.context_length'] = 4096
+            answer.update(done_reason='length')
+            self.assertEqual(ollama.call(ref, request).payload.state, 'incomplete')
+            self.assertEqual(budgets[-1], (4096, 2048))
             # A previously offered tag that changes to a forwarding stub cannot receive the image.
             tag['remote_host'] = 'outside.invalid'
             with self.assertRaises(task_models.ItemFailed):
@@ -213,7 +235,8 @@ class RecognitionSourceTests(Base):
                              (repo, revision, True, False))
             return options['cache_dir']
 
-        hub = types.SimpleNamespace(hf_hub_download=download_file, snapshot_download=snapshot)
+        hub = types.SimpleNamespace(hf_hub_download=download_file, snapshot_download=snapshot,
+                                    constants=types.SimpleNamespace(HF_HUB_DISABLE_XET=False))
         with mock.patch.object(recognition_models, 'DATA', self.base_path), \
                 mock.patch.object(recognition_models, 'DESKTOP', False), \
                 mock.patch.dict('sys.modules', huggingface_hub=hub), \
@@ -222,6 +245,7 @@ class RecognitionSourceTests(Base):
             self.assertEqual(calls, [])
             recognition_models.download(key)
             self.assertEqual(calls, row['files'])
+            self.assertTrue(hub.constants.HF_HUB_DISABLE_XET)
             cache = recognition_models._cache(key)
             (cache / 'partial').touch()
             sibling = cache.parent / 'unrelated'
@@ -230,3 +254,27 @@ class RecognitionSourceTests(Base):
             self.assertFalse(cache.exists())
             self.assertTrue(sibling.exists())
             self.assertEqual(recognition_models.catalogue(), {})
+
+    def test_mlx_output_budget_reserves_the_expanded_picture_and_instruction(self):
+        from rag_worker.mlx_recognition import _output_budget
+
+        self.assertEqual(_output_budget({'max_position_embeddings': 131072}, 3000), 8192)
+        config = {'text_config': {'max_position_embeddings': 8192}, 'max_position_embeddings': 131072}
+        self.assertEqual(_output_budget(config, 1700), 6492)
+        with self.assertRaisesRegex(task_models.ItemFailed, 'fills this model'):
+            _output_budget(config, 8192)
+
+    def test_lm_studio_shares_listener_check_during_offer_refresh(self):
+        from rag_worker import task_sources
+
+        clock = [0.0]
+        lm = task_sources.LMStudioSource(clock=lambda: clock[0])
+        models = {name: task_models.READS_PICTURES for name in ('one', 'two')}
+        with mock.patch.object(lm, '_models', return_value=models), mock.patch.object(lm, 'owner', return_value='42') as owner:
+            for _ in range(2):
+                for ref in lm.listing(None):
+                    self.assertIn('read_text', lm.info(ref).outputs)
+            owner.assert_called_once()
+            clock[0] = task_sources.LISTING_SECONDS
+            lm.info(task_models.ModelRef('lmstudio', 'one'))
+            self.assertEqual(owner.call_count, 2)

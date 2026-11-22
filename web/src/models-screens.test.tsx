@@ -55,6 +55,10 @@ const task = (name: string, scope: string[], model: { source: string; id: string
   output: { kind: 'description', field: 'description' }, lastRun: null, ...over });
 const run = (state: string, done: number, remaining: number, over: Record<string, unknown> = {}) => ({ runId: 'run1', taskId: 'x', mode: 'run' as const, state, reason: null, review: true, total: done + remaining, done, skipped: 0, failed: 0, remaining, sent: null, createdAt: '2026-10-29', finishedAt: state === 'finished' ? '2026-10-30T12:00:00Z' : null, ...over });
 const OCR = { source: 'mlx-recognition', id: 'ocr-' + 'a'.repeat(32) };
+const SAMPLE_PICTURES = [
+  { path: 'synthetic/picture.jpg', name: 'First picture' },
+  { path: 'synthetic/second.jpg', name: 'Second picture' },
+];
 const OCR_REVISION = '7'.repeat(40);
 const OCR_MODEL = { id: OCR.id, repo: 'mlx-community/PaddleOCR-VL-4bit', name: 'PaddleOCR-VL', revision: OCR_REVISION,
   licence: 'Apache-2.0', size_bytes: 715_000_000, licence_url: 'https://huggingface.co/mlx-community/PaddleOCR-VL-4bit' };
@@ -332,6 +336,8 @@ window.archiveDesktop = {
     edit: async (_vault: string, id: string, changes: Partial<TaskSpec>) => { if(Object.keys(changes).some(key=>!['name','instruction','model','output','scope','review','schedule'].includes(key)))throw Error('Unexpected edit field');calls.push(`edit:${id}`); edits.push({ id, changes: structuredClone(changes) }); const row=W.tasks.find(t=>t.id===id)!;Object.assign(row,changes);return row; },
     sample: async (_vault:string,id:string,candidates?:unknown[]) => {calls.push(`sample:${id}:${candidates?.length ?? 1}`);sampled.push(structuredClone(candidates ?? []));
       // The engine keeps the same sample items across tries: a new try answers with the candidates it was given.
+      const scope = W.tasks.find(task => task.id === id && task.output.kind === 'read_text')?.scope;
+      if (W.sample && scope?.type === 'item' && typeof scope.path === 'string') W.sample.items[0].path = scope.path;
       if (W.sample && candidates) W.sample = { ...W.sample, candidates: structuredClone(candidates) as SampleAnswer['candidates'], items: W.sample.items.filter(item => item.candidate < candidates.length).map(item => ({ ...item, state: 'done', reason: null, result: item.result ?? { text: 'A new candidate description.' } })) };
       return {...run('finished',2,0),runId:'sample-one'};},
     acceptSample: async (_vault: string, id: string) => { calls.push(`acceptSample:${id}`); return { saved: true }; },
@@ -451,7 +457,7 @@ function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: ()
   const work = useModelWork(here.vaultId);
   const [view, setView] = useState<ProcessView>(props.start ?? WORKLIST);
   const session = sessionOf();
-  return <ModelsScreen session={session} shell={shellOf()} work={work} view={view} onView={next => { calls.push(`view:${next.at}`); setView(next); }} itemsLine={`${W.emb.total.items.toLocaleString('en-GB')} items`}
+  return <ModelsScreen session={session} shell={shellOf()} work={work} view={view} pictures={SAMPLE_PICTURES} onView={next => { calls.push(`view:${next.at}`); setView(next); }} itemsLine={`${W.emb.total.items.toLocaleString('en-GB')} items`}
     status={<VaultStatus session={session} work={work} onWork={setView} />} onVaults={() => {}} onNew={() => {}} onSwitch={() => {}} onOpenProcess={id => { calls.push(`openProcess:${id}`); }} onFiles={() => { calls.push('files'); }} onShelf={props.onShelf} onProcessing={props.onProcessing}
     onRetry={ask => { calls.push(`retry:${ask.taskId}:${ask.runId}:${ask.paths.map(path => path.split('/').pop()).join('+')}`); }}
     onCommands={list => { offered = list; }} original={path => { const name = path.split('/').pop()!; return { name, previewUrl: PICTURE, open: () => { calls.push(`open:${name}`); } }; }} onExplore={() => { calls.push('explore'); }} onExploreWords={() => { calls.push('explore:words'); }} />;
@@ -549,9 +555,15 @@ async function checks() {
   const recognitionOffers = document.querySelector<HTMLSelectElement>('.pt-task-needs select')!;
   check([...recognitionOffers.options].filter(option => !option.disabled).map(option => option.value).join() === `${OCR.source}:${OCR.id}`, 'The Read text picker lists only offers for Read text that run on this Mac');
   select(recognitionOffers, `${OCR.source}:${OCR.id}`);
+  const picturePicker = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-main select')].find(node => node.labels?.[0].textContent?.startsWith('Sample picture'))!;
+  check(picturePicker.value === SAMPLE_PICTURES[0].path, 'Read text shows the first picture as the default');
+  select(picturePicker, SAMPLE_PICTURES[1].path);
   await delay(60); await click('Try on one picture');
+  const chosenScope = W.tasks.find(task => task.output.kind === 'read_text')?.scope;
+  check(chosenScope?.type === 'item' && chosenScope.path === SAMPLE_PICTURES[1].path, 'Try saves the selected second picture as the task item scope');
   check(await until(() => buttons('Accept reading').length === 1), 'A completed Read text sample offers acceptance');
   const reading = document.querySelector('[aria-label="Read text sample"]');
+  check(!!reading?.textContent?.includes('second.jpg'), 'Sample result names the selected picture');
   check(!!reading?.textContent?.includes('<b>Amber lighthouse</b>\nPaper boat') && !reading?.querySelector('p b'), 'Sample preserves line breaks and displays model text literally');
   await click('Accept reading');
   check(calls.includes('acceptSample:sample-one') && text().includes('Accepted reading'), 'Accept keeps the completed reading through the task bridge');

@@ -277,6 +277,7 @@ class LMStudioSource:
 
     def __init__(self, clock=time.monotonic):
         self.clock, self.seen, self.seen_at = clock, None, None
+        self.owner_seen = None
 
     @staticmethod
     def _models():
@@ -305,7 +306,7 @@ class LMStudioSource:
         loopback_origin(LM_STUDIO_ORIGIN)
         reads = (self._listed() or {}).get(ref.id, READS_ALONE)
         outputs = DEFAULT_OUTPUTS
-        if 'image' in reads and MODEL_ID.fullmatch(ref.id) and self.owner():
+        if 'image' in reads and MODEL_ID.fullmatch(ref.id) and self._listed_owner():
             outputs = outputs | {READ_TEXT}
         return ModelInfo(ref.id, reads, THIS_MAC, pictures=frozenset(PICTURES), record_name=f'{ref.id} (LM Studio)',
                          outputs=outputs)
@@ -313,6 +314,14 @@ class LMStudioSource:
     @staticmethod
     def owner():
         return listener(1234, {'LM Studio', 'llmster'})
+
+    def _listed_owner(self):
+        # Discovery and unrelated calls share this short-lived check. A Read text
+        # call uses owner() directly before sending any picture.
+        now, seen = self.clock(), self.owner_seen
+        if seen is None or now - seen[0] >= LISTING_SECONDS:
+            seen = self.owner_seen = (now, self.owner())
+        return seen[1]
 
     def ready(self, ref):
         models = self._listed()

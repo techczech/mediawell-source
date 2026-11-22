@@ -16,6 +16,14 @@ def local_identity(wanted, row, details):
     return digest
 
 
+def context_length(info):
+    arch = info.get('general.architecture') if isinstance(info, dict) else None
+    context = info.get(f'{arch}.context_length') if isinstance(arch, str) else None
+    if type(context) is not int or not 2048 <= context <= 16 * 1024 * 1024:
+        raise DesktopError('Ollama did not declare a usable context limit for this model.')
+    return context
+
+
 def metadata(client, route):
     models = request_json(client, 'GET', '/api/tags').get('models')
     if not isinstance(models, list) or len(models) > 10000:
@@ -33,11 +41,7 @@ def metadata(client, route):
     info = details.get('model_info')
     if not isinstance(caps, list) or not all(isinstance(c, str) for c in caps) or 'completion' not in caps or not isinstance(info, dict):
         raise DesktopError('This Ollama model does not advertise generation support. Choose a completion model.')
-    architecture = info.get('general.architecture')
-    context = info.get(str(architecture) + '.context_length')
-    if type(context) is not int or not 2048 <= context <= 16 * 1024 * 1024:
-        raise DesktopError('Ollama did not declare a usable context limit for this model.')
-    return dict(model=wanted, digest=digest, context_length=min(context, 32768), output_limit=1800,
+    return dict(model=wanted, digest=digest, context_length=min(context_length(info), 32768), output_limit=1800,
                 capabilities=['generation'] + (['vision'] if 'vision' in caps else []),
                 unsupported=['transcription', 'embedding'])
 

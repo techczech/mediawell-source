@@ -9,14 +9,13 @@ import shutil
 from . import recognition_models
 from .desktop_config import DesktopError
 from .desktop_models import require_packages
-from .recognition import READ_TEXT, VISION_INSTRUCTION, VISION_REVISION, recognition_result
+from .recognition import PAGE_TOKENS, READ_TEXT, VISION_INSTRUCTION, VISION_REVISION, recognition_result
 from .task_models import (
     THIS_MAC, ItemFailed, ModelInfo, ModelRef, ModelRefused, ModelUnavailable, _private_folder,
     item_pictures, local_pictures,
 )
 
 SOURCE = 'mlx-recognition'
-MAX_TOKENS = 1024
 PROMPTS = {'paddleocr_vl': 'OCR:', 'deepseekocr': 'Free OCR.', 'dots_ocr': 'Extract the text content from this image.',
            'glm_ocr': 'Text Recognition:'}
 
@@ -44,6 +43,7 @@ def read_photo(snapshot, repo, picture):
     constants.HF_HUB_OFFLINE = True  # readiness may already have imported the Hub in this worker
     from mlx_vlm import generate, load
     from mlx_vlm.prompt_utils import apply_chat_template
+    from mlx_vlm.utils import prepare_inputs, should_add_special_tokens
 
     model, processor = load(str(snapshot), trust_remote_code=False, local_files_only=True)
     if family == 'paddleocr_vl' and version('mlx-vlm') == '0.7.8':
@@ -57,10 +57,30 @@ def read_photo(snapshot, repo, picture):
     formatted = apply_chat_template(processor, model.config, prompt, num_images=1)
     if lighton:
         formatted = formatted.replace(r'\n', '\n')
-    result = generate(model, processor, formatted, [str(picture)], max_tokens=MAX_TOKENS,
-                      temperature=0.0, verbose=False)
+    inputs = prepare_inputs(processor, images=[str(picture)], prompts=formatted,
+                            image_token_index=getattr(model.config, 'image_token_index', None),
+                            add_special_tokens=should_add_special_tokens(model.config.model_type, processor))
+    # Use the expanded image tokens as well as the prompt. LightOnOCR and DeepSeek-OCR
+    # have 8192 positions in total, while other qualified models have more.
+    max_tokens = _output_budget(config, inputs['input_ids'].shape[-1])
+    mask = inputs.pop('attention_mask', None)
+    result = generate(model, processor, formatted, max_tokens=max_tokens, temperature=0.0, verbose=False,
+                      mask=mask, **inputs)
     cut = result.finish_reason != 'stop'
     return result.text, cut, ('engine' if is_engine else 'vision_transcription'), revision
+
+
+def _output_budget(config, prompt_tokens):
+    text = config.get('text_config') or config.get('language_config')
+    context = text.get('max_position_embeddings') if isinstance(text, dict) else None
+    if type(context) is not int or context <= 0:
+        context = config.get('max_position_embeddings')
+    if type(context) is not int or context <= 0:
+        return PAGE_TOKENS
+    available = context - prompt_tokens
+    if available <= 0:
+        raise ItemFailed('The picture fills this model’s context. Try a smaller picture or another model.')
+    return min(PAGE_TOKENS, available)
 
 
 def _batch_paddle_patches(model):

@@ -13,7 +13,7 @@ export type TaskSpec = {
 };
 export type RunView = {
   runId: string; taskId: string; mode: 'run' | 'sample'; state: string; reason: string | null; review: boolean;
-  total: number; done: number; skipped: number; failed: number; remaining: number; sent: unknown; createdAt: string; finishedAt: string | null;
+  total: number; done: number; skipped: number; failed: number; incomplete?: number; remaining: number; sent: unknown; createdAt: string; finishedAt: string | null;
 };
 export type TaskRow = Omit<TaskSpec, 'output' | 'model'> & {
   id: string; created_at: string; version: number; model: { source: string; id: string }; output: { kind: string; field: string; name?: string };
@@ -322,11 +322,11 @@ export type FailedItem = { path: string; kind?: Kind; reason: string | null };
 export type FailureReason = { reason: string | null; count: number };
 export type ReasonFilter = string | null | (string | null)[];
 /** One item of a run as the ledger holds it: pending, done, skipped or failed, with the engine's reason. */
-export type RunItem = { path: string; state: 'pending' | 'done' | 'skipped' | 'failed' | string; reason: string | null };
+export type RunItem = { path: string; state: 'pending' | 'done' | 'skipped' | 'failed' | 'incomplete' | string; reason: string | null };
 /** What a run kept and what is left. `pausedBy` is null when the run is not paused for one of these reasons;
  * `disconnected` counts waiting items in a folder that is not connected now; `changedProposals` is null when the run
  * made more results than the engine checks (shown as "not checked"). */
-export type RunSummary = { kept: number; pending: number; failed: number; pausedBy: 'person' | 'interrupted' | 'access' | 'send-cancelled' | null; disconnected: number; changedProposals: number | null;
+export type RunSummary = { kept: number; pending: number; failed: number; incomplete?: number; pausedBy: 'person' | 'interrupted' | 'access' | 'send-cancelled' | null; disconnected: number; changedProposals: number | null;
   /** The vault paths of the originals found changed (at most 200), or null when the check did not run or ran out of budget. */
   changedPaths: string[] | null;
   /** Whether the run still matches its saved task (the engine's own Run test). A run that does not is never resumed. */
@@ -519,7 +519,7 @@ export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; 
  *  characters; `shortened` says when anything was. Read only: nothing here can change the record. */
 export type RecognitionProvenance = {
   engine: string; model_id: string; model_version: string | null; instruction_revision: string; completed_at: string;
-  destination: string; engine_version?: string | null; method?: string;
+  destination: string; engine_version?: string | null; method?: string; record_entry?: string;
 };
 export type AcceptedEntry = { field: string; text: string; model: string; provider: string | null; instructionVersion: string; generatedAt: string; recognition?: RecognitionProvenance };
 export type ItemRecord = {

@@ -3,7 +3,7 @@ import time
 
 from .desktop_config import DesktopError
 from .local_vision import forwarding, listener
-from .recognition import READ_TEXT, recognition_result
+from .recognition import PAGE_TOKENS, READ_TEXT, recognition_result
 from .task_models import (
     THIS_MAC, ItemFailed, ModelInfo, ModelRef, ModelUnavailable, item_prompt, local_pictures,
 )
@@ -11,7 +11,6 @@ from .task_models import (
 ORIGIN = 'http://127.0.0.1:11434'
 SOURCE = 'ollama'
 NOT_READY = 'Start Ollama on this Mac and install a local vision model.'
-LIMIT = 1024
 
 
 class _Unavailable(Exception):
@@ -76,14 +75,14 @@ class OllamaRecognitionSource:
         return models
 
     def _details(self, model, row):
-        from .ollama_provider import local_identity
+        from .ollama_provider import context_length, local_identity
 
         body = self._request('POST', '/api/show', {'model': model, 'verbose': False})
         digest = local_identity(model, row, body)
         caps = body.get('capabilities')
         if not isinstance(caps, list) or not {'vision', 'completion'} <= {c for c in caps if isinstance(c, str)}:
             raise _Unavailable
-        return digest
+        return digest, context_length(body.get('model_info'))
 
     def _current(self, ref):
         rows = [row for row in self._tags() if isinstance(row, dict) and row.get('name', row.get('model')) == ref.id]
@@ -112,21 +111,26 @@ class OllamaRecognitionSource:
         if not owner:
             raise ModelUnavailable(NOT_READY)
         try:
-            digest = self._current(ref)
+            identity = self._current(ref)
+            digest, context = identity
             words, _ = item_prompt(request)
+            # Bound the allocation even for models advertising very long contexts. Smaller
+            # models still reserve room for the input and the server refuses truncation.
+            reserve = min(context // 2, 4096 + 1024 + len(words.encode()))
+            output = min(PAGE_TOKENS, context - reserve)
             image, = _pictures(request)
             if self.owner() != owner:
                 raise _Unavailable
             answer = self._request('POST', '/api/chat', {
                 'model': ref.id, 'stream': False, 'think': False, 'truncate': False, 'shift': False,
                 'messages': [{'role': 'user', 'content': words, 'images': [image[1]]}],
-                'options': {'num_predict': LIMIT, 'temperature': 0},
+                'options': {'num_ctx': reserve + output, 'num_predict': output, 'temperature': 0},
             }, seconds=600)
             message = answer.get('message')
             if (answer.get('model') != ref.id or answer.get('done') is not True or forwarding(answer)
                     or answer.get('done_reason') not in {'stop', 'length'} or not isinstance(message, dict)
                     or message.get('role') != 'assistant' or message.get('tool_calls')
-                    or self.owner() != owner or self._current(ref) != digest):
+                    or self.owner() != owner or self._current(ref) != identity):
                 raise _Unavailable
         except (_Unavailable, DesktopError):
             raise ItemFailed('Ollama could not complete the reading with the selected local model. Check it and retry.') from None

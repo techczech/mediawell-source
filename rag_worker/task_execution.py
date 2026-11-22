@@ -236,6 +236,13 @@ def _frames_of(candidate):
     return candidate['output'].get('frame_seconds', DEFAULT_FRAME_SECONDS)
 
 
+@dataclass(frozen=True)
+class ItemResult:
+    state: str
+    result: dict | None = None
+    reason: str | None = None
+
+
 def _do_item(store, run, row, revoked, cancelled=lambda: False):
     """One item. Returns what the ledger should say; an exception is a failure of this item, except
     the ones that stop the run."""
@@ -265,7 +272,7 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False):
     job = Job(store, identity, candidate, run['plan']['review'], run['task_id'], still_ours, between, seen, started)
     sample = run['mode'] == 'sample'
     if not sample and work.already_done(job):
-        return 'skipped', None
+        return ItemResult('skipped')
 
     suffix = os.path.splitext(identity.path)[1].lower()
     ref = ModelRef(**candidate['model'])
@@ -308,18 +315,20 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False):
         state = 'complete' if reading.state == 'complete' and not outcome.result.truncated else 'incomplete'
         if state == 'complete':
             ledger.measure(ref.key, identity.kind, outcome.seconds)
-        return ('done' if state == 'complete' else 'failed'), {
-            'text': reading.text, 'model': outcome.info.name, 'seconds': outcome.seconds,
-            'recognition': asdict(reading.provenance), 'method': reading.method,
-            'recognitionState': state, 'layout': asdict(reading.layout) if reading.layout else None,
-            'expectedActive': active}
+        result = {'text': reading.text, 'model': outcome.info.name, 'seconds': outcome.seconds,
+                  'recognition': asdict(reading.provenance), 'method': reading.method,
+                  'recognitionState': state, 'layout': asdict(reading.layout) if reading.layout else None,
+                  'expectedActive': active}
+        if state == 'incomplete':
+            return ItemResult('incomplete', result, 'The reading was cut off. Try another model or picture.')
+        return ItemResult('done', result)
     work.accept(outcome)
     ledger.measure(ref.key, identity.kind, outcome.seconds)
     if sample:
-        return 'done', {'text': outcome.result.text, 'confidence': outcome.result.confidence, 'seconds': outcome.seconds,
-                        'model': outcome.info.name, 'provider': outcome.info.provider}
+        return ItemResult('done', {'text': outcome.result.text, 'confidence': outcome.result.confidence,
+                                   'seconds': outcome.seconds, 'model': outcome.info.name, 'provider': outcome.info.provider})
     work.deliver(job, outcome)
-    return 'done', None
+    return ItemResult('done')
 
 
 def _embedded(work, job, ref, run, send, sample, still_ours):
@@ -336,9 +345,9 @@ def _embedded(work, job, ref, run, send, sample, still_ours):
     if made['seconds'] is not None:
         ledger.measure(ref.key, job.identity.kind, made['seconds'])
     if not sample:
-        return 'done', None
-    return 'done', {'text': f"{made['places']} places tried", 'confidence': None, 'seconds': made['seconds'] or 0,
-                    'model': model_info(ref).name, 'provider': None}
+        return ItemResult('done')
+    return ItemResult('done', {'text': f"{made['places']} places tried", 'confidence': None,
+                               'seconds': made['seconds'] or 0, 'model': model_info(ref).name, 'provider': None})
 
 
 def _runs_of(vault_id, task_id=None, states=None, mode=None):
@@ -352,7 +361,8 @@ def _planned_entries(store, run):
     if plan.get('paths') is not None:
         return resolve(store, {'type': 'selection', 'paths': plan['paths']}) if plan['paths'] else []
     if run['plan']['candidates'][0]['output']['kind'] == READ_TEXT:
-        return pick_sample((item for item in resolve(store, plan['scope']) if getattr(item, 'kind', None) == 'image'), count=1)
+        first = next((item for item in resolve(store, plan['scope']) if item.kind == 'image'), None)
+        return [] if first is None else [first]
     if run['mode'] != 'sample':
         return resolve(store, plan['scope'])
     for earlier in reversed(_runs_of(plan.get('vault_id'), run['task_id'], mode='sample')):
@@ -372,7 +382,8 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
     run = ledger.run(run_id)
     ledger.set_state(run_id, 'running')
     tally = ledger.counts(run_id)
-    total, finished = sum(tally.values()), tally['done'] + tally['skipped'] + tally['failed']
+    total = sum(tally.values())
+    finished = total - tally['pending']
     for row in ledger.pending(run_id):
         if cancelled():
             ledger.set_state(run_id, 'paused')
@@ -380,9 +391,8 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
             return
         update(state='processing', phase='task', completed=finished, queued=total)
         try:
-            state, result = _do_item(store, run, row, revoked, cancelled)
-            reason = 'The reading was cut off. Try another model or picture.' if state == 'failed' else None
-            ledger.finish_item(row, state, reason, result=result)
+            attempt = _do_item(store, run, row, revoked, cancelled)
+            ledger.finish_item(row, attempt.state, attempt.reason, result=attempt.result)
         except _Paused:
             ledger.set_state(run_id, 'paused')
             update(state='idle', phase='', completed=finished, queued=total)

@@ -2,6 +2,8 @@ import type { Original } from './process-triage-queue';
 import { RecognitionProvenance } from './recognition-provenance';
 import type { TaskBridge } from './tasks-api';
 
+export type SamplePicture = { path: string; name: string };
+
 type Sample = Awaited<ReturnType<TaskBridge['sampleResults']>>;
 
 export function RecognitionSample({ sample, original, busy, accepted, accept, stop }: {
@@ -12,22 +14,29 @@ export function RecognitionSample({ sample, original, busy, accepted, accept, st
   const source = item ? original?.(item.path) : null;
   const reading = item?.result?.recognition;
   const complete = sample.state === 'finished' && item?.state === 'done' && reading;
+  const incomplete = item?.state === 'incomplete';
   const stoppable = ['starting', 'running', 'queued', 'waiting', 'paused'].includes(sample.state);
+  const status = incomplete ? 'Incomplete reading'
+    : sample.state === 'waiting' ? 'Waiting for model'
+    : sample.state === 'refused' ? 'Reading refused'
+    : sample.state === 'stopped' ? 'Sample cancelled'
+    : item?.state === 'failed' ? 'Reading failed'
+    : 'Sample reading';
   return <section className="pt-sample" aria-label="Read text sample">
-    <h3>{accepted ? 'Accepted reading' : 'Sample reading'}</h3>
+    <h3>{accepted ? 'Accepted reading' : status}</h3>
     {item && <div className="pt-reading">
       <div>
         {source?.previewUrl && <img src={source.previewUrl} alt={source.name} />}
         <b>{source?.name ?? item.path.split('/').pop()}</b>
       </div>
       <div>
-        <h4>{complete ? 'Recognised text' : reading ? 'Incomplete reading' : 'Reading status'}</h4>
+        <h4>{complete ? 'Recognised text' : incomplete ? 'Partial text' : 'Reading status'}</h4>
         <p>{reading ? item.result?.text || item.reason || 'No text found' : item.reason ?? sample.reason ?? (stoppable ? 'Reading the picture…' : 'No reading was produced.')}</p>
         {reading && item.reason && item.result?.text && <p role="status">{item.reason}</p>}
         {reading && <RecognitionProvenance value={{ ...reading, method: item.result?.method }} />}
       </div>
     </div>}
-    {!item && <p role="status">{sample.reason ?? (sample.state === 'finished' ? 'No picture was found in this scope.' : 'Preparing the sample…')}</p>}
+    {!item && <p role="status">{sample.reason ?? (sample.state === 'finished' ? 'No picture was found in this scope.' : sample.state === 'stopped' ? 'The sample was cancelled.' : 'Preparing the sample…')}</p>}
     <div className="pt-actions">
       {complete && !accepted && accept && <button type="button" className="vs-btn pri" disabled={busy} onClick={accept}>Accept reading</button>}
       {source && <button type="button" className="vs-btn" onClick={source.open}>{accepted ? 'Open picture and record' : 'Open picture'}</button>}

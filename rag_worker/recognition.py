@@ -11,7 +11,8 @@ VISION_INSTRUCTION = ('Transcribe exactly as written. Do not normalise spelling 
                       'translate or describe the page. Keep line breaks where possible. Use [illegible] where you '
                       'cannot read the text. Return only the transcription.')
 VISION_REVISION = 'vision-transcription-1'
-MAX_TEXT = 32_000
+PAGE_TOKENS = 8192
+MAX_TEXT = 64_000
 
 
 @dataclass(frozen=True)

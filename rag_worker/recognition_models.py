@@ -160,6 +160,10 @@ def download(key):
     row = lookup(key)
     # No credentials, configured mirror, or local model loader enters this download worker.
     os.environ['HF_HUB_DISABLE_XET'] = '1'
+    from huggingface_hub import constants
+    # The SDK reads the environment at import time. Use the same flag if a
+    # future worker migration has already imported it.
+    constants.HF_HUB_DISABLE_XET = True
     download_files(row, _status(key), cache_dir=_cache(row['id']), token=False, endpoint=HUB)
 
 

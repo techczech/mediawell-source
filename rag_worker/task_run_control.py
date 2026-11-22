@@ -29,6 +29,7 @@ BUSY = 'Another task is running. Run this one when it has finished.'
 MAX_RETRY = 512      # the most failed items one retry names
 MAX_REASONS = 16     # the most reasons one page of failures is filtered by
 RETRY_NOT_THIS_RUN = "This is not a run of this task in this vault, so nothing was retried."
+READ_TEXT_SAMPLE_ONLY = 'Use Try on one picture for Read text.'
 RETRY_CHOOSE = 'Choose between 1 and 512 different failed items to retry. Nothing was retried.'
 RETRY_NOT_FAILED = 'Only items that failed in this run can be retried. Nothing was retried.'
 RETRY_BUSY = 'This task is already running or waiting to run. Retry when it has finished.'
@@ -180,7 +181,7 @@ class TaskRuns:
         what Run carries on."""
         task = self.tasks.get(taskId)
         if task['output']['kind'] == READ_TEXT:
-            raise TaskError('Use Try on one picture for Read text.')
+            raise TaskError(READ_TEXT_SAMPLE_ONLY)
         target = self._task_run(task, runId) if runId is not None else None
         if not self._may_send([_current(task)]):
             return {'asks': False}
@@ -241,7 +242,7 @@ class TaskRuns:
         ledger.drop_send(run['id'])
         if run['state'] == 'asking':
             tally = ledger.counts(run['id'])
-            begun = tally['done'] + tally['skipped'] + tally['failed'] > 0
+            begun = sum(tally.values()) > tally['pending']
             ledger.set_state(run['id'], 'paused' if begun else 'stopped', SEND_CANCELLED)
         return self.status(runId)
 
@@ -286,7 +287,7 @@ class TaskRuns:
         resumed, through the same admission."""
         task = self.tasks.get(taskId)
         if task['output']['kind'] == READ_TEXT:
-            raise TaskError('Use Try on one picture for Read text.')
+            raise TaskError(READ_TEXT_SAMPLE_ONLY)
         if runId is not None:
             run = self._settled(self._task_run(task, runId))
             if run['state'] in ledger.ACTIVE:
@@ -406,6 +407,8 @@ class TaskRuns:
         items are failed items of one of this task's own runs in this vault, or with no run named, outstanding failures
         of the task."""
         task = self.tasks.get(taskId)
+        if task['output']['kind'] == READ_TEXT:
+            raise TaskError(READ_TEXT_SAMPLE_ONLY)
         run = self._task_run(task, runId, RETRY_NOT_THIS_RUN) if runId is not None else None
         if (not isinstance(paths, list) or not 1 <= len(paths) <= MAX_RETRY or len(set(map(str, paths))) != len(paths)
                 or not all(isinstance(path, str) and 0 < len(path) <= MAX_ITEM_PATH for path in paths)):
@@ -477,7 +480,7 @@ class TaskRuns:
         tally = ledger.counts(run['id'])
         folders = set(self.store.folders)
         disconnected = sum(n for folder, n in ledger.pending_folders(run['id']).items() if folder not in folders)
-        return {'kept': tally['done'], 'pending': tally['pending'], 'failed': tally['failed'], 'pausedBy': self._paused_by(run),
+        return {'kept': tally['done'], 'pending': tally['pending'], 'failed': tally['failed'], 'incomplete': tally['incomplete'], 'pausedBy': self._paused_by(run),
                 'disconnected': disconnected, 'changedProposals': None if changed is None else len(changed), 'changedPaths': changed,
                 'compatible': plan_matches(run, self._task_of(run))}
 
