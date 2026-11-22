@@ -9,7 +9,7 @@ import './mediawell-settings-window.css';
 import { formatBytes } from './mediawell-setup-model';
 import { plural, vaultRefusal } from './vault-api';
 import { ModelsSettingsPage } from './models-settings-page';
-type StorageSummary = { bytes: number; folders: { id: string; name: string; vault: string | null; sizeUnavailable?: true; cleanupBlocked?: 'shared-file'; canRemove?: true }[] };
+type StorageSummary = { bytes: number; folders: { id: string; name: string; vault: string | null; itemCount?: number | null; diskBytes?: number | null; sizeUnavailable?: true; cleanupBlocked?: 'shared-file'; canRemove?: true }[] };
 declare global {
   interface Window {
     bridleSettings: SettingsBridge;
@@ -54,7 +54,13 @@ function StoragePage() {
     {notice && <p role="status">{notice}</p>}
     {summary?.folders.some(folder => folder.sizeUnavailable) && <p>The total excludes folders MultiWell could not measure.</p>}
     {!!summary?.folders.length && <details><summary>Show them</summary>
-      <ul>{summary.folders.map(folder => <li key={folder.id}>{folder.name}{folder.vault && ` · ${folder.vault}`}{folder.sizeUnavailable && ' · Size unavailable'}{folder.cleanupBlocked && ' · Contains a shared file. MultiWell left it in place.'}
+      <ul>{summary.folders.map(folder => <li key={folder.id}>
+        {folder.name}{folder.vault && ` · ${folder.vault}`}
+        {folder.itemCount !== undefined && ` · ${folder.itemCount === null ? 'Item count unavailable' : plural(folder.itemCount, 'item')}`}
+        {typeof folder.diskBytes === 'number' && ` · ${formatBytes(folder.diskBytes)}`}
+        {(folder.diskBytes === null || folder.sizeUnavailable) && ' · Size unavailable'}
+        {folder.itemCount !== undefined && ' · Unregistered'}
+        {folder.cleanupBlocked && ' · Contains a shared file. MultiWell left it in place.'}
         {folder.canRemove && <button type="button" disabled={removing} onClick={() => void remove(folder.id)}>Remove this copy</button>}
       </li>)}</ul>
     </details>}

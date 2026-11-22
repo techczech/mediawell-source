@@ -206,6 +206,28 @@ class KeptCopyTests(Base):
         self.assertEqual(next(entry['bytes'] for entry in totals if entry['id'] == ONE), len(b'unregistered bytes'))
         self.assertTrue(Path(kept['path']).is_dir())
 
+    def test_storage_measures_kept_items_and_allocated_bytes_without_following_links(self):
+        support = identity(self.support)
+        kept = kept_copy.copy_folder(identity(self.one), support, TWO, lambda _: None)
+        copied = Path(kept['path'])
+        write(copied, 'added.txt', b'new item')
+        write(copied, 'note.txt.md', b'item record')
+        write(copied, '.hidden/hidden.txt', b'hidden text')
+        (copied / 'outside').symlink_to(self.two, target_is_directory=True)
+        entry = kept_copy.storage_folders(support)[0]
+        self.assertEqual(entry['id'], copied.parent.name)
+        self.assertEqual(entry['itemCount'], len(self.before) + 1)
+        expected = sum(item.stat().st_blocks * 512 for item in copied.parent.rglob('*')
+                       if not item.is_symlink() and item.is_file())
+        self.assertEqual(entry['diskBytes'], expected)
+
+        with mock.patch.object(kept_copy, 'MAX_STORAGE_ENTRIES', 1):
+            limited = kept_copy.storage_folders(support)[0]
+        self.assertEqual((limited['id'], limited['device'], limited['inode'], limited['marked']),
+                         (entry['id'], entry['device'], entry['inode'], True))
+        self.assertIsNone(limited['itemCount'])
+        self.assertIsNone(limited['diskBytes'])
+
     def test_update_rebuilds_a_missing_receipt_and_preserves_an_unverified_difference(self):
         source, support = identity(self.one), identity(self.support)
         kept = kept_copy.copy_folder(source, support, TWO, lambda _: None)

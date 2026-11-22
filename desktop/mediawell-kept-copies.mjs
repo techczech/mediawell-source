@@ -96,7 +96,8 @@ export function keptCopies(runtime, support, register) {
         if (known && known.folder.device === entry.device && known.folder.inode === entry.inode) {
           return { id: entry.id, name: known.folder.keptName, vault: known.vault, ...details };
         }
-        return { id: entry.id, name: entry.marked ? 'Unregistered kept folder' : 'Unmarked folder in copy storage', vault: null,
+        return { id: entry.id, name: entry.marked ? entry.id : 'Unmarked folder in copy storage', vault: null,
+          ...(entry.marked ? { itemCount: entry.itemCount ?? null, diskBytes: entry.diskBytes ?? null } : {}),
           ...(allowRemoval && removable(entry, vaults) ? { canRemove: true } : {}), ...details };
       }) };
     },
