@@ -1,0 +1,466 @@
+"""The runner: a task's scope worked through item by item, in one job under JobManager.
+
+The runner admits work and the worker executes it here. A run has
+no cap on its size: its plan is rows in the ledger, not a list held anywhere. The worker makes the
+plan, since listing a large vault must not hold up a request, and a run keeps its plan for life.
+
+Generic over kinds of work. A kind of work (`WORK`) says whether an item is already done, whether
+what the model returned is usable, and where it goes. `RecordWork` writes into the record, through
+the record's own verbs: a proposal, or with review off an entry, and never a person's block. Work
+whose result goes elsewhere registers itself in `WORK` with an output in `task_store.OUTPUTS`. So
+`EmbedWork` puts every kind of item into the one 768-dimension space (task_embedding): it has `embed`,
+since an item can take many calls to its model, and can be stopped between them.
+
+Finished means written. An item is marked done after the record is saved, so a crash in between
+repeats no result: the next attempt finds it in the record and asks no model. A sample goes through
+the same loop and stops short of the work's delivery: its results stay in the ledger, and nothing
+reaches the record.
+
+A run that uses an external model is confirmed first, by main's native question, never by the
+window. `askRun` or `askSample` starts a job that reads the exact items, since a large vault must
+not hold the control lock: a release or a revoke ends that job like any other. `askStatus` then gives
+main what will leave, with a one-use nonce that goes no further than main, and `grantSend` is the
+answer. The confirmation covers one launch of one run, so a run that stops short asks again for
+what is left, and a schedule can never give one.
+"""
+
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+import sys
+import time
+
+from . import task_ledger as ledger
+from . import task_sources  # noqa: F401 - registers LM Studio and the external services
+from .desktop_config import DesktopError
+from .task_embedding import EmbedWork
+from .task_input import DEFAULT_FRAME_SECONDS, check_size, item_parts
+from .task_models import (
+    CANNOT_READ, LEAVES, NOT_CONFIRMED, ItemFailed, ModelRef, ModelRefused, ModelRequest,
+    ModelUnavailable, call_model, can_read, check_picture, item_words, model_info, model_leaves,
+)
+from .task_scope import pick_sample, readable, resolve, scope_digest
+from .task_store import OUTPUTS, TaskStore
+from .vault_index import indexes
+from .vault_record import ConflictError, ContainmentError, CorruptRecord, FutureSchema, Original, RecordError, RecordStore, UnsupportedKind, kind_for
+
+GONE = "This file is no longer in the vault's folders."
+NOT_READ = 'MultiWell does not read this kind of file.'
+CHANGED = 'This file has changed since its record was made. Nothing was written.'
+RECORD_BUSY = 'The record of this item kept changing, so nothing was written. Run the task again for it.'
+REVOKED = "Access to this vault's folders changed, so this run stopped."
+SEND_CHANGED = 'What this run would send changed. Run it again to see what will leave.'
+ITEM_CHANGED = 'This file changed after you confirmed sending it, so it was not sent.'
+TEXT_CHANGED = 'The text of this file came out differently from the text you confirmed, so it was not sent.'
+PREPARE_LATE = 'Finding out what this run would send took too long, so nothing was sent.'
+PREPARE_SECONDS = 1800
+UNKNOWN_FAILURE = 'This item could not be done, for a reason MultiWell does not recognise. Run the task again for it.'
+FAILURE_CATEGORIES = (  # in order: the first class an error is an instance of gives its sentence
+    (MemoryError, 'This Mac ran out of memory on this item. Close other apps, then run the task again for it.'),
+    (TimeoutError, 'This item took too long, so it was stopped. Run the task again for it.'),
+    (PermissionError, 'MultiWell was not allowed to read this file.'),
+    (OSError, 'This file could not be read. Check that it opens on this Mac.'),
+    ((ValueError, TypeError), 'The model could not take this item. The file may be damaged, or in a form the model does not read.'),
+    (RuntimeError, 'The model stopped with an error on this item. Run the task again for it.'),
+)
+
+
+class _Revoked(Exception):
+    """The job was told to stop: nothing more is written, whatever the model just returned."""
+
+
+class _Paused(Exception):
+    """Pause, between two batches of a long item. What is stored stays, and the item carries on from there."""
+
+
+@dataclass(frozen=True)
+class Job:
+    """One item for one candidate."""
+    store: RecordStore
+    identity: object
+    candidate: dict
+    review: bool
+    task_id: str
+    last_check: object = None   # raises if this job has been told to stop; run at the last moment of a write
+    halt: object = None         # the same, or a pause: for work that can stop part way through an item
+    seen: tuple = ()            # the file's size and date, looked at before it was fingerprinted
+    started: float = 0.0        # when this item was begun, for work that measures itself
+
+    @property
+    def field(self):
+        return self.candidate['output']['field']
+
+    @property
+    def version(self):
+        return self.candidate['label']
+
+
+class RecordWork:
+    """Text from a model, into the item's record."""
+
+    def already_done(self, job):
+        record = job.store.load(job.identity.path)
+        if record is None:
+            return False
+        if record.meta['fingerprint'] != job.identity.fingerprint:
+            raise ItemFailed(CHANGED)
+        return record.knows(job.field, job.version, job.identity.fingerprint) or record.rejected_for(job.task_id)
+
+    def accept(self, outcome):
+        if outcome.result.truncated:
+            raise ItemFailed("The model's answer was cut off, so it was not kept.")
+        if not isinstance(outcome.result.text, str) or not outcome.result.text.strip():
+            raise ItemFailed('The model returned nothing for this item.')
+
+    def deliver(self, job, outcome):
+        for _ in range(3):
+            record = job.store.load(job.identity.path) or job.store.create(job.identity)
+            if record.meta['fingerprint'] != job.identity.fingerprint:
+                raise ItemFailed(CHANGED)
+            marks = dict(model=outcome.info.name, provider=outcome.info.provider, instruction_version=job.version,
+                         input_digest=job.identity.fingerprint)
+            if job.review:
+                changed = record.propose(job.field, outcome.result.text, confidence=outcome.result.confidence, task=job.task_id, **marks) is not None
+            else:
+                changed = record.add_machine_revision(job.field, outcome.result.text, **marks)
+            if not changed:
+                return
+            try:
+                job.store.save(record, job.last_check)
+                return
+            except ConflictError:   # the person saved this item meanwhile: their change stays
+                continue
+        raise ItemFailed(RECORD_BUSY)
+
+
+WORK = {'record': RecordWork(), 'embedding': EmbedWork()}
+
+
+class RunSend:
+    """A run's confirmation, as the model check sees it. `needs` is the state that counts: granted
+    to admit a run, live for a worker's item. `unchanged` raises if what was confirmed has moved."""
+
+    def __init__(self, run_id, needs, row=None, unchanged=None, fingerprint=None):
+        self.run_id, self.needs, self.row, self.unchanged, self.fingerprint = run_id, needs, row, unchanged, fingerprint
+
+    def live(self):
+        return ledger.send_state(self.run_id) == self.needs
+
+    def counted(self, kind, digest):
+        """Raises unless what is about to go is what the question counted for this item, by the digest of all of it. The
+        same fingerprint is not enough: a conversion can give other text from the same original, with another tool or none,
+        and a PDF's pages or a video's frames can come out differently. A picture goes as itself."""
+        if ledger.send_fingerprint(self.row) not in (None, self.fingerprint):
+            raise ItemFailed(ITEM_CHANGED)
+        if kind != 'image' and ledger.send_content_digest(self.row) != digest:
+            raise ItemFailed(TEXT_CHANGED)
+
+    def claim(self, use):
+        if self.row is None:
+            raise ModelRefused(NOT_CONFIRMED)
+        self.unchanged()
+        # The bytes about to go were proved to be this fingerprint when they were read (task_input).
+        if ledger.send_fingerprint(self.row) not in (None, self.fingerprint):
+            raise ItemFailed(ITEM_CHANGED)
+        if not ledger.claim_send(self.row, use.kind, use.ref.source, use.ref.id, self.fingerprint):
+            raise ModelRefused(NOT_CONFIRMED)
+
+
+def _plan_of(vault_id, task, candidates, paths=None, trigger='person'):
+    return {'vault_id': vault_id, 'label': task['label'], 'review': task['review'], 'scope': task['scope'],
+            'scope_digest': scope_digest(task['scope']), 'paths': paths, 'candidates': candidates, 'trigger': trigger}
+
+
+def _current(task):
+    return {'model': task['model'], 'instruction': task['instruction'], 'output': task['output'], 'label': task['label']}
+
+
+def plan_matches(run, task):
+    """Whether the task still is what this run planned: everything the plan captured. A run on new
+    files keeps its own items; they are part of why it exists, not of the task."""
+    if task is None or run['plan'].get('vault_id') is None:
+        return False
+    fresh = _plan_of(run['plan']['vault_id'], task, [])
+    same = all(run['plan'].get(key) == fresh[key] for key in ('vault_id', 'label', 'review', 'scope', 'scope_digest'))
+    return same and (run['mode'] == 'sample' or run['plan']['candidates'] == [_current(task)])
+
+
+def _in_scope(store, scope, path):
+    """Only a tag scope can lose an item without the task changing."""
+    if scope['type'] != 'tag':
+        return True
+    record = store.load(path)
+    if record is None:
+        return False
+    row = record.row('')
+    return scope['tag'] in row.tags or scope['tag'] in row.machine_tags
+
+
+def _still_confirmed(store, run, row):
+    """Between a person's yes and this item leaving, the task or its scope may have moved on."""
+    def check():
+        try:
+            task = next((entry for entry in TaskStore(store).list() if entry['id'] == run['task_id']), None)
+            same = plan_matches(run, task) and _in_scope(store, run['plan']['scope'], row['path'])
+        except (OSError, RecordError):
+            same = False
+        if not same:
+            raise ModelRefused(SEND_CHANGED)
+    return check
+
+
+def _reason(error):
+    """What a failure says. Only text written for the person passes through."""
+    if isinstance(error, (ItemFailed, DesktopError)):
+        return str(error)
+    if isinstance(error, FileNotFoundError):
+        return GONE
+    if isinstance(error, UnsupportedKind):
+        return NOT_READ
+    if isinstance(error, ContainmentError):
+        return 'This file cannot be read safely, so it was left alone.'
+    if isinstance(error, (CorruptRecord, FutureSchema)):
+        return "This item's record cannot be read, so it was left as it is."
+    if isinstance(error, RecordError):
+        return "This item's record could not be written."
+    # Anything else was not written for the person, so its message stays out of what is shown: it
+    # can carry a path or a piece of the item. The kind of error picks one fixed sentence, and only
+    # its class name is logged.
+    print(f'task item failed: {type(error).__name__}', file=sys.stderr)
+    return next((text for kind, text in FAILURE_CATEGORIES if isinstance(error, kind)), UNKNOWN_FAILURE)
+
+
+def _frames_of(candidate):
+    return candidate['output'].get('frame_seconds', DEFAULT_FRAME_SECONDS)
+
+
+def _do_item(store, run, row, revoked, cancelled=lambda: False):
+    """One item. Returns what the ledger should say; an exception is a failure of this item, except
+    the ones that stop the run."""
+    candidate = run['plan']['candidates'][row['candidate']]
+    if not readable(row['path']):
+        raise ItemFailed(NOT_READ)
+    if row['path'].split('/')[0] not in store.folders:
+        raise ItemFailed(GONE)
+    if model_leaves(ModelRef(**candidate['model'])):
+        check_size(kind_for(row['path'].rsplit('/', 1)[-1]), row['path'], store.size_of(row['path']))
+    started = time.monotonic()
+    seen = store.seen(row['path'])
+    speech = candidate['model'] == {'source': 'multiwell', 'id': 'transcription'}
+    before = store.file_key(row['path']) if speech else None
+    identity = store.identify(row['path'])
+    work = WORK[OUTPUTS[candidate['output']['kind']]]
+    def still_ours():
+        if revoked():
+            raise _Revoked
+        if speech and before != store.file_key(row['path']):
+            raise ItemFailed('This recording changed during transcription. Nothing was written.')
+
+    def between():
+        still_ours()
+        if cancelled():
+            raise _Paused
+    job = Job(store, identity, candidate, run['plan']['review'], run['task_id'], still_ours, between, seen, started)
+    sample = run['mode'] == 'sample'
+    if not sample and work.already_done(job):
+        return 'skipped', None
+
+    suffix = os.path.splitext(identity.path)[1].lower()
+    ref = ModelRef(**candidate['model'])
+    send = RunSend(run['id'], 'live', row, _still_confirmed(store, run, row), identity.fingerprint)
+    leaves = model_leaves(ref)
+    if hasattr(work, 'embed'):
+        return _embedded(work, job, ref, run, send, sample, still_ours)
+    parts = []
+
+    def content():
+        if not parts:
+            parts.append(item_parts(store, identity, keep=not sample, frame_seconds=_frames_of(candidate), pictures='image' in model_info(ref).reads))
+            if leaves:      # before anything is built from it, and before its place in the confirmation is taken
+                send.counted(identity.kind, parts[0].digest)
+        return parts[0]
+    speak = None
+    if speech:
+        from .timed_transcript import transcribe
+        def speak(decoder):
+            return transcribe(job, decoder)
+    request = ModelRequest(candidate['instruction'], candidate['output']['kind'], identity.kind, suffix,
+                           lambda: content().words, pictures=lambda: content().pictures, speech=speak)
+    outcome = call_model(ref, request, vault_id=run['plan']['vault_id'], send=send)
+    still_ours()
+    work.accept(outcome)
+    ledger.measure(ref.key, identity.kind, outcome.seconds)
+    if sample:
+        return 'done', {'text': outcome.result.text, 'confidence': outcome.result.confidence, 'seconds': outcome.seconds,
+                        'model': outcome.info.name, 'provider': outcome.info.provider}
+    work.deliver(job, outcome)
+    return 'done', None
+
+
+def _embedded(work, job, ref, run, send, sample, still_ours):
+    """An item of work that calls its model many times, each call checked like any other."""
+    suffix = os.path.splitext(job.identity.path)[1].lower()
+
+    def ask(read):
+        request = ModelRequest(job.candidate['instruction'], job.candidate['output']['kind'], job.identity.kind, suffix, read)
+        outcome = call_model(ref, request, vault_id=run['plan']['vault_id'], send=send)
+        still_ours()
+        work.accept(outcome)
+        return outcome
+    made = work.embed(job, ask, sample)
+    if made['seconds'] is not None:
+        ledger.measure(ref.key, job.identity.kind, made['seconds'])
+    if not sample:
+        return 'done', None
+    return 'done', {'text': f"{made['places']} places tried", 'confidence': None, 'seconds': made['seconds'] or 0,
+                    'model': model_info(ref).name, 'provider': None}
+
+
+def _runs_of(vault_id, task_id=None, states=None, mode=None):
+    """The ledger's runs whose plan names this vault. A vault's ledger is its own index, so a run naming another vault
+    is there only if the index was copied or carried over; it is never listed, settled, resumed or scheduled here."""
+    return ledger.runs(task_id, states, mode, vault_id=vault_id)
+
+
+def _planned_entries(store, run):
+    plan = run['plan']
+    if plan.get('paths') is not None:
+        return resolve(store, {'type': 'selection', 'paths': plan['paths']}) if plan['paths'] else []
+    if run['mode'] != 'sample':
+        return resolve(store, plan['scope'])
+    for earlier in reversed(_runs_of(plan.get('vault_id'), run['task_id'], mode='sample')):
+        if earlier['id'] != run['id'] and earlier['planned'] and earlier['plan']['scope_digest'] == plan['scope_digest']:
+            first = [row for row in ledger.items(earlier['id']) if row['candidate'] == 0]
+            return [Original(row['path'], row['kind'], 0, 0) for row in first]  # the same five, so tries compare
+    return pick_sample(resolve(store, plan['scope']))
+
+
+def run_items(store, run_id, cancelled, update, revoked=lambda: False):
+    run = ledger.run(run_id)
+    if run is None or run['state'] not in ('starting', *ledger.RESUMABLE):
+        return
+    if not run['planned']:
+        entries = _planned_entries(store, run)
+        ledger.plan_items(run_id, entries, len(run['plan']['candidates']), run['task_id'] if run['plan'].get('paths') is not None else None)
+    run = ledger.run(run_id)
+    ledger.set_state(run_id, 'running')
+    tally = ledger.counts(run_id)
+    total, finished = sum(tally.values()), tally['done'] + tally['skipped'] + tally['failed']
+    for row in ledger.pending(run_id):
+        if cancelled():
+            ledger.set_state(run_id, 'paused')
+            update(state='idle', phase='', completed=finished, queued=total)  # the run says it is paused, not the job
+            return
+        update(state='processing', phase='task', completed=finished, queued=total)
+        try:
+            state, result = _do_item(store, run, row, revoked, cancelled)
+            ledger.finish_item(row, state, result=result)
+        except _Paused:
+            ledger.set_state(run_id, 'paused')
+            update(state='idle', phase='', completed=finished, queued=total)
+            return
+        except _Revoked:
+            ledger.set_state(run_id, 'paused', REVOKED)
+            update(state='idle', phase='', completed=finished, queued=total)
+            return
+        except ModelRefused as error:
+            ledger.set_state(run_id, 'refused', str(error))
+            update(state='idle', phase='', completed=finished, queued=total)
+            return
+        except ModelUnavailable as error:
+            ledger.set_state(run_id, 'waiting', str(error))
+            update(state='idle', phase='', completed=finished, queued=total)
+            return
+        except Exception as error:  # noqa: BLE001 - one item must never stop the rest
+            ledger.finish_item(row, 'failed', _reason(error))
+        finished += 1
+    if run['mode'] != 'sample':
+        indexes.replace_record_items(run['plan']['vault_id'], store)
+        for candidate in run['plan']['candidates']:
+            work = WORK[OUTPUTS[candidate['output']['kind']]]
+            if hasattr(work, 'finish'):     # what a kind of work does once a run has seen the whole scope
+                work.finish(store, run)
+    ledger.set_state(run_id, 'finished')
+    update(state='idle', phase='', completed=finished, queued=total)
+
+
+def _going(store, run, row, candidate, info):
+    """(identity, digest of what would go) if this item will leave, None if the record already has the result, or
+    ItemFailed saying why it certainly cannot go: the same limits the send applies, so what the
+    question counts is what goes. A size that decides it is looked at before anything is read."""
+    path = row['path']
+    if not readable(path):
+        raise ItemFailed(NOT_READ)
+    if path.split('/')[0] not in store.folders:
+        raise ItemFailed(GONE)
+    if not can_read(info, row['kind'], os.path.splitext(path)[1].lower()):
+        raise ItemFailed(CANNOT_READ)
+    try:
+        check_size(row['kind'], path, store.size_of(path))
+        identity = store.identify(path)
+        job = Job(store, identity, candidate, run['plan']['review'], run['task_id'])
+        if run['mode'] != 'sample' and WORK[OUTPUTS[candidate['output']['kind']]].already_done(job):
+            return None
+        if row['kind'] == 'image':
+            return identity, None
+        parts = item_parts(store, identity, keep=run['mode'] != 'sample', frame_seconds=_frames_of(candidate), pictures='image' in info.reads)
+        item_words(parts.words)
+        for picture in parts.pictures:
+            check_picture(len(picture.data))
+        return identity, parts.digest
+    except Exception as error:  # noqa: BLE001 - one item must never stop the question
+        raise ItemFailed(_reason(error)) from None
+
+
+def _binding(run, rows):
+    plan = run['plan']
+    whole = {'run': run['id'], 'task': run['task_id'], 'mode': run['mode'], 'vault': plan['vault_id'], 'label': plan['label'],
+             'scope': plan['scope_digest'], 'candidates': plan['candidates'], 'rows': rows}
+    return hashlib.sha256(json.dumps(whole, sort_keys=True).encode()).hexdigest()
+
+
+def prepare_send(store, run_id, cancelled, update, revoked=lambda: False, seconds=PREPARE_SECONDS, clock=time.monotonic):
+    """The worker's side of a question: exactly what would leave, in order, and how many items stay
+    behind for each reason. Stopped like any job, and given an overall deadline."""
+    run = ledger.run(run_id)
+    if run is None or run['state'] != 'preparing':
+        return
+    end = clock() + seconds
+
+    def halt(reason=None):
+        ledger.set_state(run_id, 'paused', reason)
+        update(state='idle', phase='', completed=0, queued=0)
+    if not run['planned']:
+        ledger.plan_items(run_id, _planned_entries(store, run), len(run['plan']['candidates']), run['task_id'] if run['plan'].get('paths') is not None else None)
+    rows, left = [], {}
+    pending = ledger.pending(run_id)
+    for number, row in enumerate(pending):
+        if cancelled() or revoked():
+            return halt()
+        if clock() > end:
+            return halt(PREPARE_LATE)
+        update(state='processing', phase='task', completed=number, queued=len(pending))
+        candidate = run['plan']['candidates'][row['candidate']]
+        ref = ModelRef(**candidate['model'])
+        try:
+            info = model_info(ref)
+        except ModelRefused:    # the run is refused for this before anything goes
+            continue
+        if info.runs != LEAVES:
+            continue
+        try:
+            going = _going(store, run, row, candidate, info)
+        except ItemFailed as error:
+            left[str(error)] = left.get(str(error), 0) + 1
+            continue
+        if going is not None:
+            rows.append({'seq': row['seq'], 'candidate': row['candidate'], 'path': row['path'], 'kind': row['kind'],
+                         'source': ref.source, 'model': ref.id, 'fingerprint': going[0].fingerprint, 'content_digest': going[1]})
+    if cancelled() or revoked():    # the last read may have outlasted either: no question from late work
+        return halt()
+    if clock() > end:
+        return halt(PREPARE_LATE)
+    ledger.prepared_send(run_id, rows, [{'reason': reason, 'items': count} for reason, count in sorted(left.items())])
+    ledger.set_state(run_id, 'asking')
+    update(state='idle', phase='', completed=len(pending), queued=len(pending))
