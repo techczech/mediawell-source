@@ -483,7 +483,7 @@ def _current(task):
 def plan_matches(run, task):
     """Whether the task still is what this run planned: everything the plan captured. A run on new
     files keeps its own items; they are part of why it exists, not of the task."""
-    if task is None:
+    if task is None or run['plan'].get('vault_id') is None:
         return False
     fresh = _plan_of(run['plan']['vault_id'], task, [])
     same = all(run['plan'].get(key) == fresh[key] for key in ('vault_id', 'label', 'review', 'scope', 'scope_digest'))
@@ -984,11 +984,11 @@ class TaskRuns:
     # -- verbs
     def list(self):
         latest, paused_retries = {}, {}
-        for run in self._runs(mode='run'):
+        for run in ledger.runs(mode='run', vault_id=self.place.vault_id, include_legacy=True):
             task_id = run['task_id']
             latest[task_id] = run
             # A newer full run can become lastRun while this retry still awaits its own Resume.
-            if run['state'] == 'paused' and is_retry(run):
+            if run['plan'].get('vault_id') is not None and run['state'] == 'paused' and is_retry(run):
                 paused_retries[task_id] = run
         tasks = []
         for task in self.tasks.list():
@@ -1086,7 +1086,7 @@ class TaskRuns:
                 'createdAt': run['created_at'], 'finishedAt': run['finished_at']}
 
     def status(self, runId):
-        return self._view(self._own_settled_run(runId))
+        return self._view(self._history_run(runId, settle=True))
 
     def pause(self, runId):
         """The run stops after the item it is on, and Run carries on from there."""
@@ -1111,14 +1111,14 @@ class TaskRuns:
     def failures(self, runId, offset=0, reason=_ALL):
         """A page of a run's failed items, each with its kind and reason. `reason` keeps only one reason, or any of a
         short list of them; None is the rows with no reason."""
-        self._own_settled_run(runId)
+        self._history_run(runId, settle=True)
         if type(offset) is not int or not 0 <= offset <= MAX_OFFSET:
             raise TaskError('Choose a page of the list.')
         return {'failures': ledger.failures(runId, PAGE, offset, _reasons_of(reason))}
 
     def failureReasons(self, runId):
         """Each reason the run's failed items gave, with its count. Read only: a run that says it is going is not settled here."""
-        return ledger.failure_reasons(self._own_run(runId)['id'])
+        return ledger.failure_reasons(self._history_run(runId)['id'])
 
     def _task_run(self, task, run_id, refusal=RUN_NOT_THIS):
         """One of this task's own runs, in this vault, that works on the record (not a sample)."""
@@ -1175,17 +1175,23 @@ class TaskRuns:
 
     # -- reads of one run, for the running and recovery views. They hold no control lock and write nothing: a run
     # that says it is going with no job behind it is read as interrupted here, and `_settled` records that later.
-    def _own_run(self, run_id):
+    def _own_run(self, run_id, *, include_legacy=False):
         """The one lookup of a run by id. A run whose plan names another vault is refused exactly as a missing one is,
         so a vault learns nothing of another's runs, and nothing here or in its worker is touched."""
         run = ledger.run(run_id) if isinstance(run_id, str) else None
-        if run is None or run['plan'].get('vault_id') != self.place.vault_id:
+        permitted = (self.place.vault_id, None) if include_legacy else (self.place.vault_id,)
+        if run is None or run['plan'].get('vault_id') not in permitted:
             raise TaskError(RUN_GONE)
         return run
 
+    def _history_run(self, run_id, *, settle=False):
+        run = self._own_run(run_id, include_legacy=True)
+        # A legacy plan can be shown from its own index but cannot resume or be updated by a status read.
+        return self._settled(run) if settle and run['plan'].get('vault_id') is not None else run
+
     def runItems(self, runId, offset=0):
         """One page of a run's items, in plan order: where each is, its state and the engine's reason."""
-        self._own_run(runId)
+        self._history_run(runId)
         if type(offset) is not int or not 0 <= offset <= MAX_OFFSET:
             raise TaskError('Choose a page of the list.')
         return {'items': ledger.item_page(runId, PAGE, offset)}
@@ -1237,7 +1243,7 @@ class TaskRuns:
         saved task (`compatible`, the test Run uses): a run that does not cannot be resumed, only replaced. Summaries of
         the same run asked at the same time share one comparison of the originals, the only costly part; each caller
         then reads the run's state, counts and why it stopped afresh, so a caller never gets another's older run."""
-        run = self._own_run(runId)
+        run = self._history_run(runId)
         key = (self.place.vault_id, run['id'], self.place.epoch, tuple(sorted(self.store.folders)))
         changed = _coalesced(key, lambda: self._changed_proposals(run))
         run = ledger.run(run['id']) or run
@@ -1249,7 +1255,7 @@ class TaskRuns:
                 'compatible': plan_matches(run, self._task_of(run))}
 
     def sampleResults(self, runId):
-        run = self._own_settled_run(runId)
+        run = self._history_run(runId, settle=True)
         if run['mode'] != 'sample':
             raise TaskError('This run is not a sample.')
         return {**self._view(run), 'candidates': run['plan']['candidates'], 'items': ledger.items(runId)}

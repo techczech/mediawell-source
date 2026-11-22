@@ -95,12 +95,11 @@ def run(run_id):
     return None if row is None else _run(row)
 
 
-def runs(task_id=None, states=None, mode=None, vault_id=None):
-    """With `vault_id`, only runs whose plan names that vault: a vault's ledger is its own index, so another vault's
-    run is in it only if the index was copied or carried over, and it is never this vault's work."""
+def runs(task_id=None, states=None, mode=None, vault_id=None, *, include_legacy=False):
+    """Filter to runs naming this vault. History readers also see old plans with no vault ID in this vault's index."""
     query, values = 'SELECT * FROM task_runs WHERE 1=1', []
     if vault_id is not None:
-        query += f" AND {_OF_VAULT}"
+        query += f" AND {_IN_VAULT_HISTORY if include_legacy else _OF_VAULT}"
         values.append(vault_id)
     if task_id is not None:
         query += ' AND task_id=?'
@@ -269,18 +268,23 @@ def failure_reasons(run_id):
             (run_id,))]
 
 
-_OF_VAULT = "json_extract(plan, '$.vault_id')=?"
+_VAULT_ID = "json_extract(plan, '$.vault_id')"
+_OF_VAULT = f"{_VAULT_ID}=?"
+# The ledger is stored per vault. Plans written before they recorded a vault belong to the index that holds them.
+_IN_VAULT_HISTORY = f"({_OF_VAULT} OR {_VAULT_ID} IS NULL)"
 
 
-# Each item's latest attempt in a task's runs at one instruction version, in runs whose plan names the asking vault: done, skipped (the record had it) or failed,
+# Each item's latest attempt in a task's runs at one instruction version: done, skipped or failed,
 # by the order attempts were made (`attempt`), not by which run is newer: an older run resumed later decides.
 # A pending row is no attempt.
 _LATEST = """WITH attempts AS (
     SELECT i.path, i.kind, i.reason, i.state, ROW_NUMBER() OVER (PARTITION BY i.path ORDER BY i.attempt DESC, r.rowid DESC) AS n
     FROM task_run_items i JOIN task_runs r ON r.id = i.run_id
-    WHERE r.task_id=? AND r.mode='run' AND json_extract(r.plan, '$.label')=? AND json_extract(r.plan, '$.vault_id')=?
+    WHERE r.task_id=? AND r.mode='run' AND json_extract(r.plan, '$.label')=? AND {owner}
       AND i.state IN ('done','skipped','failed'))
   SELECT path, kind, reason FROM attempts WHERE n=1 AND state='failed'"""
+_LATEST_IN_HISTORY = _LATEST.format(owner=_IN_VAULT_HISTORY)
+_LATEST_FOR_RETRY = _LATEST.format(owner=_OF_VAULT)
 
 
 class ReceiptLedgerChanged(Exception):
@@ -325,8 +329,7 @@ def receipt_snapshot():
 def receipt_reads(vault_id, tasks, con):
     """Latest run, sample existence and outstanding failures per task, in one read transaction.
     Missing task tables read as empty. A ledger from before attempts were numbered has no outstanding failures
-    to read until a run opens it the usual way. Also report whether this vault has an active run. Only runs whose plan
-    names `vault_id` are read."""
+    to read until a run opens it the usual way. Include this vault's recorded and legacy runs."""
     receipts = {task_id: {'latest': None, 'sampled': False, 'outstanding': set()} for task_id in tasks}
     if con is None:
         return receipts, False
@@ -338,15 +341,15 @@ def receipt_reads(vault_id, tasks, con):
         numbered = any(column['name'] == 'attempt' for column in con.execute('PRAGMA table_info(task_run_items)'))
         for task_id, label in tasks.items():
             receipt = receipts[task_id]
-            row = con.execute(f"SELECT * FROM task_runs WHERE task_id=? AND mode='run' AND {_OF_VAULT} ORDER BY rowid DESC LIMIT 1", (task_id, vault_id)).fetchone()
+            row = con.execute(f"SELECT * FROM task_runs WHERE task_id=? AND mode='run' AND {_IN_VAULT_HISTORY} ORDER BY rowid DESC LIMIT 1", (task_id, vault_id)).fetchone()
             if row is not None:
                 found = {item['state']: item['n'] for item in con.execute('SELECT state,count(*) n FROM task_run_items WHERE run_id=? GROUP BY state', (row['id'],))}
                 receipt['latest'] = _run(row) | {'counts': {state: found.get(state, 0) for state in ('pending', 'done', 'skipped', 'failed')},
                                                  'sent': con.execute('SELECT COUNT(*) AS n FROM task_send_items WHERE run_id=? AND sent=1', (row['id'],)).fetchone()['n']}
                 if numbered:
-                    receipt['outstanding'] = {item['path'] for item in con.execute(_LATEST, (task_id, label, vault_id))}
-            receipt['sampled'] = con.execute(f"SELECT 1 FROM task_runs WHERE task_id=? AND mode='sample' AND {_OF_VAULT} LIMIT 1", (task_id, vault_id)).fetchone() is not None
-        running = con.execute(f'SELECT 1 FROM task_runs WHERE state IN (?,?,?) AND {_OF_VAULT} LIMIT 1', (*ACTIVE, vault_id)).fetchone() is not None
+                    receipt['outstanding'] = {item['path'] for item in con.execute(_LATEST_IN_HISTORY, (task_id, label, vault_id))}
+            receipt['sampled'] = con.execute(f"SELECT 1 FROM task_runs WHERE task_id=? AND mode='sample' AND {_IN_VAULT_HISTORY} LIMIT 1", (task_id, vault_id)).fetchone() is not None
+        running = con.execute(f'SELECT 1 FROM task_runs WHERE state IN (?,?,?) AND {_IN_VAULT_HISTORY} LIMIT 1', (*ACTIVE, vault_id)).fetchone() is not None
         return receipts, running
     finally:
         con.rollback()
@@ -356,20 +359,20 @@ def outstanding_failures(vault_id, task_id, label, limit, offset, reasons=None):
     """A page of a task's outstanding failures: items whose latest attempt at this instruction version failed."""
     where, values = _reason_filter(reasons) if reasons is not None else ('', [])
     with _db() as db:
-        return [dict(row) for row in db.execute(f'{_LATEST}{where} ORDER BY path LIMIT ? OFFSET ?', (task_id, label, vault_id, *values, limit, offset))]
+        return [dict(row) for row in db.execute(f'{_LATEST_IN_HISTORY}{where} ORDER BY path LIMIT ? OFFSET ?', (task_id, label, vault_id, *values, limit, offset))]
 
 
 def outstanding_reasons(vault_id, task_id, label):
     with _db() as db:
         return [dict(row) for row in db.execute(
-            f'SELECT reason, count(*) AS count FROM ({_LATEST}) GROUP BY reason ORDER BY count DESC, reason', (task_id, label, vault_id))]
+            f'SELECT reason, count(*) AS count FROM ({_LATEST_IN_HISTORY}) GROUP BY reason ORDER BY count DESC, reason', (task_id, label, vault_id))]
 
 
 def outstanding_among(vault_id, task_id, label, paths):
     """Which of these paths are outstanding failures of the task."""
     with _db() as db:
         return {row['path'] for row in db.execute(
-            f"{_LATEST} AND path IN ({','.join('?' for _ in paths)})", (task_id, label, vault_id, *paths))}
+            f"{_LATEST_FOR_RETRY} AND path IN ({','.join('?' for _ in paths)})", (task_id, label, vault_id, *paths))}
 
 
 def failed_among(run_id, paths):
