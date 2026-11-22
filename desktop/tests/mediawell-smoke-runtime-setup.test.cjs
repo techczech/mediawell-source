@@ -143,7 +143,6 @@ test('waiting for a state fails at once on a preparation that can no longer reac
 test('the offline control preserves every bundled Python fixture byte and creates no bytecode', { timeout: 60_000 }, async () => {
   const fs = require('node:fs/promises');
   const { createHash } = require('node:crypto');
-  const vm = require('node:vm');
   const root = path.resolve(__dirname, '../..');
   const dir = await fs.mkdtemp(path.join(root, '.build/smoke-python-preservation-'));
   const source = path.join(root, 'desktop/resources/runtime/python');
@@ -162,9 +161,7 @@ test('the offline control preserves every bundled Python fixture byte and create
     execFileSync('/bin/cp', ['-c', '-R', source, pythonRoot]);
     await entries(pythonRoot, '', true);
     const before = await entries(pythonRoot);
-    const module = { exports: {} };
-    vm.runInNewContext(await fs.readFile(path.join(__dirname, '../archive-smoke.cjs'), 'utf8') + '\nmodule.exports.control = denyNetwork;', { module, require, setTimeout });
-    const result = await module.exports.control({ python: path.join(pythonRoot, 'bin/python3') });
+    const result = await offlineControl()({ python: path.join(pythonRoot, 'bin/python3') });
     assert.equal(result.offline, true);
     const after = await entries(pythonRoot);
     const changed = [...new Set([...Object.keys(before), ...Object.keys(after)])].filter(name => before[name] !== after[name]);
