@@ -8,6 +8,7 @@ import time
 
 from .organisation_store import Organisation
 from .task_execution import NOT_READ
+from .recognition import MAX_TEXT as MAX_RECOGNITION_TEXT, READ_TEXT
 from .task_store import TaskError
 from .vault_index import indexes
 from .vault_record import KIND_EXTENSIONS, MAX_TAG_CHARS, ContainmentError, RecordError, check_rel, kind_for
@@ -332,9 +333,16 @@ class TaskRecordViews:
                 cut[0] = True
                 break
             active = (entry or {}).get('active') or {}
-            accepted.append({'field': name, 'text': capped(active.get('text')), 'model': capped(active.get('model'), 200),
+            reading = name == READ_TEXT and isinstance(active.get('recognition'), dict)
+            accepted.append({'field': name, 'text': capped(active.get('text'), MAX_RECOGNITION_TEXT if reading else ITEM_TEXT), 'model': capped(active.get('model'), 200),
                              'provider': capped(active['provider'], 200) if isinstance(active.get('provider'), str) else None,
                              'instructionVersion': capped(active.get('instruction_version'), 200), 'generatedAt': capped(active.get('generated_at'), 40)})
+            if reading:
+                provenance = active['recognition']
+                accepted[-1]['recognition'] = {
+                    key: capped(provenance.get(key), 200)
+                    for key in ('engine', 'model_id', 'instruction_revision', 'completed_at', 'destination', 'method')
+                } | {key: capped(provenance.get(key), 200) or None for key in ('model_version', 'engine_version')}
         machine_tags = dict.fromkeys(tag for entry in entries.values() for tag in (((entry or {}).get('active') or {}).get('tags') or ()))
         # Which tasks the waiting proposals came from, most first, so a link to review can open the right queue.
         # A proposal with no task is counted in `pending` only.

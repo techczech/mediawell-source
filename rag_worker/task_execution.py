@@ -24,7 +24,7 @@ answer. The confirmation covers one launch of one run, so a run that stops short
 what is left, and a schedule can never give one.
 """
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 import json
 import os
@@ -40,6 +40,7 @@ from .task_models import (
     CANNOT_READ, LEAVES, NOT_CONFIRMED, ItemFailed, ModelRef, ModelRefused, ModelRequest,
     ModelUnavailable, call_model, can_read, check_picture, item_words, model_info, model_leaves,
 )
+from .recognition import READ_TEXT, RecognitionResult, page_of
 from .task_scope import pick_sample, readable, resolve, scope_digest
 from .task_store import OUTPUTS, TaskStore
 from .vault_index import indexes
@@ -280,15 +281,38 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False):
             if leaves:      # before anything is built from it, and before its place in the confirmation is taken
                 send.counted(identity.kind, parts[0].digest)
         return parts[0]
+    page = None
+    active = None
+    if candidate['output']['kind'] == READ_TEXT:
+        if not sample or identity.kind != 'image':
+            raise ItemFailed('Try Read text on one picture.')
+        page = page_of(store, identity, suffix)
+        record = store.load(identity.path)
+        if record and record.meta['fingerprint'] != identity.fingerprint:
+            raise ItemFailed(CHANGED)
+        active = ((record.machine_entry(READ_TEXT) or {}).get('active') or {}).get('id') if record else None
     speak = None
     if speech:
         from .timed_transcript import transcribe
         def speak(decoder):
             return transcribe(job, decoder)
     request = ModelRequest(candidate['instruction'], candidate['output']['kind'], identity.kind, suffix,
-                           lambda: content().words, pictures=lambda: content().pictures, speech=speak)
+                           lambda: content().words, pictures=lambda: content().pictures, speech=speak, page=page)
     outcome = call_model(ref, request, vault_id=run['plan']['vault_id'], send=send)
     still_ours()
+    if page is not None:
+        between()
+        reading = outcome.result.payload
+        if not isinstance(reading, RecognitionResult):
+            raise ItemFailed('The model returned no reading.')
+        state = 'complete' if reading.state == 'complete' and not outcome.result.truncated else 'incomplete'
+        if state == 'complete':
+            ledger.measure(ref.key, identity.kind, outcome.seconds)
+        return ('done' if state == 'complete' else 'failed'), {
+            'text': reading.text, 'model': outcome.info.name, 'seconds': outcome.seconds,
+            'recognition': asdict(reading.provenance), 'method': reading.method,
+            'recognitionState': state, 'layout': asdict(reading.layout) if reading.layout else None,
+            'expectedActive': active}
     work.accept(outcome)
     ledger.measure(ref.key, identity.kind, outcome.seconds)
     if sample:
@@ -327,6 +351,8 @@ def _planned_entries(store, run):
     plan = run['plan']
     if plan.get('paths') is not None:
         return resolve(store, {'type': 'selection', 'paths': plan['paths']}) if plan['paths'] else []
+    if run['plan']['candidates'][0]['output']['kind'] == READ_TEXT:
+        return pick_sample((item for item in resolve(store, plan['scope']) if getattr(item, 'kind', None) == 'image'), count=1)
     if run['mode'] != 'sample':
         return resolve(store, plan['scope'])
     for earlier in reversed(_runs_of(plan.get('vault_id'), run['task_id'], mode='sample')):
@@ -355,7 +381,8 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
         update(state='processing', phase='task', completed=finished, queued=total)
         try:
             state, result = _do_item(store, run, row, revoked, cancelled)
-            ledger.finish_item(row, state, result=result)
+            reason = 'The reading was cut off. Try another model or picture.' if state == 'failed' else None
+            ledger.finish_item(row, state, reason, result=result)
         except _Paused:
             ledger.set_state(run_id, 'paused')
             update(state='idle', phase='', completed=finished, queued=total)

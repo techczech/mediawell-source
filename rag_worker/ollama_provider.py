@@ -1,7 +1,19 @@
 """Installed Ollama generation only. No pulls, remote models, tools or capability assumptions."""
 import re
 from .desktop_config import DesktopError
+from .local_vision import forwarding
 from .inference_http import request_json, packed_image, validate_prompt
+
+
+def local_identity(wanted, row, details):
+    if (forwarding(row, details) or
+            'cloud' in wanted.lower() or type(row.get('size')) is not int or row['size'] <= 0):
+        raise DesktopError('This Ollama model delegates to another server or cloud. Choose an installed model on your selected server.')
+    raw = row.get('digest', '')
+    digest = raw.removeprefix('sha256:') if isinstance(raw, str) else ''
+    if not re.fullmatch('[a-f0-9]{64}', digest):
+        raise DesktopError('Ollama did not provide a valid model identity. Choose an installed model and test again.')
+    return digest
 
 
 def metadata(client, route):
@@ -14,12 +26,7 @@ def metadata(client, route):
         raise DesktopError('The selected Ollama model is unavailable. Install it on your server or choose an installed model.')
     row = matches[0]
     details = request_json(client, 'POST', '/api/show', {'model': wanted, 'verbose': False}, limit=4 * 1024 * 1024)
-    if (any(item.get('remote_host') or item.get('remote_model') for item in (row, details)) or
-            'cloud' in wanted.lower() or not isinstance(row.get('size'), int) or row['size'] <= 0):
-        raise DesktopError('This Ollama model delegates to another server or cloud. Choose an installed model on your selected server.')
-    digest = row.get('digest', '').removeprefix('sha256:')
-    if not re.fullmatch('[a-f0-9]{64}', digest):
-        raise DesktopError('Ollama did not provide a valid model identity. Choose an installed model and test again.')
+    digest = local_identity(wanted, row, details)
     if route.get('digest') and route['digest'] != digest:
         raise DesktopError('Ollama model identity changed. Turn off generation consent, test and pin the model again.')
     caps = details.get('capabilities')

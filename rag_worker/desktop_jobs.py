@@ -148,7 +148,8 @@ class JobManager:
                     if not result['ok']:
                         raise DesktopError(result['detail'])
             if operation == "download" and payload not in CATALOGUE:
-                raise DesktopError("Choose a model from the catalogue.")
+                from .recognition_models import lookup
+                lookup(payload)
             self.require_open()
             selected = payload if operation == 'process' and isinstance(payload, dict) and 'task_operation_id' in payload else None
             if selected:
@@ -309,15 +310,20 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("operation", choices=["import", "process", "download", "task"])
     parser.add_argument("--task-operation")
-    parser.add_argument("--model", choices=list(CATALOGUE))
+    parser.add_argument("--model")
     args = parser.parse_args()
     if not DESKTOP:
         parser.error("Desktop jobs require SESSION_SEARCH_DESKTOP=1 and isolated data")
     os.umask(0o077)
     initialise()
     if args.operation == "download":
-        from .desktop_models import download
-        download(args.model)
+        from . import desktop_models, recognition_models
+        if args.model in CATALOGUE:
+            desktop_models.download(args.model)
+        elif args.model:
+            recognition_models.download(args.model)
+        else:
+            parser.error("Choose a model to download.")
         return
     stop = False
 

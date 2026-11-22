@@ -154,6 +154,31 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     }
     return state;
   });
+  let lastRecognitionAvailability;
+  handle('mediawell:settings-recognition-models', event => {
+    if (!host.isSettingsWindowSender(event)) throw new Error('Open Models in Settings.');
+  }, async (action, input, ...args) => {
+    noArgs(args);
+    const routes = ['list', 'inspect', 'download', 'cancel', 'remove'];
+    const keys = action === 'list' ? [] : ['inspect', 'download'].includes(action) ? ['repo', 'revision'] : ['id'];
+    if (!routes.includes(action) || (action === 'list'
+      ? input !== undefined
+      : !input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !keys.includes(key)) ||
+        Object.values(input).some(value => typeof value !== 'string' || value.length > 193))) {
+      throw new TypeError('Invalid Read text model action.');
+    }
+    const base = '/api/desktop/recognition-models';
+    const answer = await engineJson(await runtime.request(action === 'list'
+      ? base : base + '/' + action, action === 'list' ? {} : { method: 'POST', body: input }));
+    if (action !== 'inspect') {
+      const availability = JSON.stringify(answer.models.map(model => [model.id, model.status, model.packages_ready]));
+      if (availability !== lastRecognitionAvailability && !mainWindow.isDestroyed()) {
+        lastRecognitionAvailability = availability;
+        mainWindow.webContents.send('mediawell:models-changed');
+      }
+    }
+    return answer;
+  });
   handles.push(...installModelIpc({ ipcMain, validateMain: validateModels, keys: modelKeys, shelf: async () => ({ services: await modelKeys.list(), ...await engineJson(await runtime.browseControl('model-offers', {})) }) }));
   handle('mediawell:save-research', validateMain, (id, ...args) => {
     noArgs(args); return leased(() => saveResearch({ runtime, dialog: electron.dialog, window: mainWindow, resultId: id }));

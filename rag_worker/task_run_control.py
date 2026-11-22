@@ -16,6 +16,7 @@ from .task_models import ModelRef, ModelRefused, NeedsConfirmation, model_info, 
 from .task_records import MAX_ITEM_PATH
 from .task_reports import _changed_proposals, _coalesced, _view_of
 from .task_scope import coverage, listed, new_items, resolve, time_range
+from .recognition import READ_TEXT
 from .task_store import TaskError, TaskStore, clean_candidate, clean_scope
 from .vault_index import indexes
 
@@ -92,7 +93,7 @@ class TaskRuns:
             return
         try:
             for candidate in run['plan']['candidates']:
-                issue = model_issue(ModelRef(**candidate['model']), self.place.vault_id, send=RunSend(run_id, 'granted'))
+                issue = model_issue(ModelRef(**candidate['model']), self.place.vault_id, send=RunSend(run_id, 'granted'), output=candidate['output']['kind'])
                 if issue:
                     ledger.set_state(run_id, 'waiting', issue)
                     return
@@ -178,6 +179,8 @@ class TaskRuns:
         only that run of this task is resumed (a recovery view's Resume); without, a retry is never
         what Run carries on."""
         task = self.tasks.get(taskId)
+        if task['output']['kind'] == READ_TEXT:
+            raise TaskError('Use Try on one picture for Read text.')
         target = self._task_run(task, runId) if runId is not None else None
         if not self._may_send([_current(task)]):
             return {'asks': False}
@@ -201,7 +204,7 @@ class TaskRuns:
     def askSample(self, taskId, candidates=None):
         task = self.tasks.get(taskId)
         columns = self._columns(task, candidates)
-        if not self._may_send(columns):
+        if task['output']['kind'] == READ_TEXT or not self._may_send(columns):
             return {'asks': False}
         self._free()
         return self._prepare(ledger.new_run(task['id'], 'sample', self._plan(task, columns), 'preparing'))
@@ -282,6 +285,8 @@ class TaskRuns:
         carried on here: Run is the task's whole scope. With `runId`, only that run of this task is
         resumed, through the same admission."""
         task = self.tasks.get(taskId)
+        if task['output']['kind'] == READ_TEXT:
+            raise TaskError('Use Try on one picture for Read text.')
         if runId is not None:
             run = self._settled(self._task_run(task, runId))
             if run['state'] in ledger.ACTIVE:
@@ -324,6 +329,8 @@ class TaskRuns:
     def _columns(self, task, candidates):
         if candidates is None:
             return [_current(task)]
+        if task['output']['kind'] == READ_TEXT:
+            raise TaskError('Try Read text with one model at a time.')
         if isinstance(candidates, list) and 1 <= len(candidates) <= MAX_CANDIDATES:
             columns = [clean_candidate(entry) | {'output': task['output'], 'label': task['label']} for entry in candidates]
             if any(makes_vectors(entry['model']) != (entry['output']['kind'] == 'embedding') for entry in columns):
@@ -479,6 +486,11 @@ class TaskRuns:
         if run['mode'] != 'sample':
             raise TaskError('This run is not a sample.')
         return {**self._view(run), 'candidates': run['plan']['candidates'], 'items': ledger.items(runId)}
+
+    def acceptSample(self, runId):
+        from .recognition_record import accept_sample
+        run = self._own_run(runId)
+        return accept_sample(self.store, self.place.vault_id, run, self._watch)
 
     def coverage(self):
         return coverage(self.store)
