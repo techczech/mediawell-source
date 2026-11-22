@@ -131,7 +131,7 @@ test('the window treats exactly the engine\'s catch-alls, and no reason, as caus
   const api = { exports: {} };
   new Function('exports', ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText)(api.exports);
   const { unreported, causeWords, UNKNOWN_REASON, GENERIC_REASON } = api.exports;
-  const runner = await fs.readFile(path.join(__dirname, '../../rag_worker/task_runner.py'), 'utf8');
+  const runner = await fs.readFile(path.join(__dirname, '../../rag_worker/task_execution.py'), 'utf8');
   assert.equal(runner.match(/^UNKNOWN_FAILURE = '(.*)'$/m)?.[1], UNKNOWN_REASON, 'the same sentence as the engine writes');
   for (const reason of [null, '', GENERIC_REASON, UNKNOWN_REASON]) assert.equal(unreported(reason), true);
   assert.equal(unreported('This Mac ran out of memory on this item. Close other apps, then run the task again for it.'), false);

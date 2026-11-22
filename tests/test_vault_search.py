@@ -34,7 +34,8 @@ from rag_worker.document_tools import Made  # noqa: E402
 from rag_worker.storage import database, index_root  # noqa: E402
 from rag_worker.task_input import frame_times, item_parts  # noqa: E402
 from rag_worker.task_models import THIS_MAC, ModelInfo, ModelResult  # noqa: E402
-from rag_worker.task_runner import find_places, find_words, run_items, vault_store  # noqa: E402
+from rag_worker.task_execution import run_items  # noqa: E402
+from rag_worker.task_runner import find_places, find_words, vault_store  # noqa: E402
 from rag_worker.task_store import TaskError  # noqa: E402
 from rag_worker.vault_index import VaultNotOpen, indexes  # noqa: E402
 from test_task_runner import FAKE, HAS_SIPS, ONE, ROOT, TWO, VAULT, Base, heic, write  # noqa: E402
@@ -871,11 +872,13 @@ class CoverageTests(SearchBase):
         self.assertTrue(found['compatible'])
 
     def test_a_walk_outside_the_control_lock_ends_when_access_changes(self):
-        from rag_worker import task_runner
+        from functools import partial
+        from rag_worker import task_run_control, task_runner
         write(self.one, 'a.txt', 'words')
         self.addCleanup(task_runner._fences.pop, VAULT, None)
         with vault_store(self.place()) as store:
-            runs = task_runner.TaskRuns(self.place(), store, self.manager)
+            place = self.place()
+            runs = task_run_control.TaskRuns(place, store, self.manager, partial(task_runner._watch, place))
             self.assertEqual(runs.searchCoverage()['total']['items'], 1)
             task_runner._fences[VAULT] = 1
             with self.assertRaises(TaskError):

@@ -21,13 +21,15 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from rag_worker import task_ledger as ledger, task_models, task_runner as runner, task_scope, vault_record  # noqa: E402
+from rag_worker import task_execution, task_ledger as ledger, task_models, task_records, task_reports, task_run_control, task_runner as runner, task_scope, vault_record  # noqa: E402
 from rag_worker.checked_media import bundled_ffmpeg  # noqa: E402
 from rag_worker.desktop_config import DesktopError  # noqa: E402
 from rag_worker.source_handles import SourceRefused  # noqa: E402
 from rag_worker.storage import database  # noqa: E402
 from rag_worker.task_models import THIS_MAC, ItemFailed, ModelInfo, ModelRef, ModelResult, ModelUnavailable  # noqa: E402
-from rag_worker.task_runner import Place, TaskRuns, handle, run_items, vault_store  # noqa: E402
+from rag_worker.task_execution import run_items  # noqa: E402
+from rag_worker.task_run_control import TaskRuns  # noqa: E402
+from rag_worker.task_runner import Place, handle, vault_store  # noqa: E402
 from rag_worker.task_store import TaskError  # noqa: E402
 from rag_worker.vault_index import VaultIndexes, indexes  # noqa: E402
 from rag_worker.vault_record import RecordStore  # noqa: E402
@@ -473,7 +475,7 @@ class RunnerTests(Base):
         clock = iter([0, 2, 0, 4, 0, 3, 0, 3, 0, 3])
         real = task_models.call_model
         self.verb('sample', taskId=task['id'])
-        with mock.patch.object(runner, 'call_model', lambda ref, request, vault_id, send: real(ref, request, vault_id=vault_id, send=send, clock=lambda: next(clock))):
+        with mock.patch.object(task_execution, 'call_model', lambda ref, request, vault_id, send: real(ref, request, vault_id=vault_id, send=send, clock=lambda: next(clock))):
             self.work()
         shown = self.verb('timeRange', taskId=task['id'])
         self.assertEqual((shown['measured'], shown['low_seconds'], shown['high_seconds'], shown['items']), (True, 12, 24, 6))
@@ -597,9 +599,9 @@ class RunnerTests(Base):
             status = self.work()
         self.assertEqual((status['state'], status['failed']), ('finished', 3))
         reasons = {row['path']: row['reason'] for row in self.verb('failures', runId=status['runId'])['failures']}
-        self.assertEqual(reasons[f'{ONE}/a.txt'], runner.UNKNOWN_FAILURE)
-        self.assertEqual(reasons[f'{ONE}/b.txt'], dict(runner.FAILURE_CATEGORIES)[RuntimeError])
-        self.assertEqual(reasons[f'{ONE}/c.txt'], dict(runner.FAILURE_CATEGORIES)[MemoryError])
+        self.assertEqual(reasons[f'{ONE}/a.txt'], task_execution.UNKNOWN_FAILURE)
+        self.assertEqual(reasons[f'{ONE}/b.txt'], dict(task_execution.FAILURE_CATEGORIES)[RuntimeError])
+        self.assertEqual(reasons[f'{ONE}/c.txt'], dict(task_execution.FAILURE_CATEGORIES)[MemoryError])
         logged = ''.join(str(call.args) for call in log.write.call_args_list)
         for said in (*reasons.values(), logged):
             self.assertNotIn('private', said)
@@ -650,7 +652,7 @@ class RunnerTests(Base):
             def call(self, ref, request):
                 return ModelResult(payload=[0.0] * 768)
         task_models.register_source('fake', Embedder())
-        with mock.patch.dict(runner.WORK, {'vectors': Vectors()}), mock.patch.dict(runner.OUTPUTS, {'vector': 'vectors'}), \
+        with mock.patch.dict(task_execution.WORK, {'vectors': Vectors()}), mock.patch.dict(task_execution.OUTPUTS, {'vector': 'vectors'}), \
                 mock.patch.dict('rag_worker.task_store.OUTPUTS', {'vector': 'vectors'}):
             task = self.task(output={'kind': 'vector'})
             self.verb('run', taskId=task['id'])
@@ -1045,7 +1047,7 @@ class ScheduleTests(Base):
         write(self.one, 'a.txt')
         self.verb('create', spec=spec(schedule='idle'))
         self.assertIsNone(self.verb('tick', idleSeconds=30)['started'])
-        self.assertTrue(self.verb('tick', idleSeconds=runner.IDLE_AFTER_SECONDS)['started'])
+        self.assertTrue(self.verb('tick', idleSeconds=task_run_control.IDLE_AFTER_SECONDS)['started'])
 
     def test_a_paused_task_stays_paused(self):
         write(self.one, 'a.txt')
@@ -1452,17 +1454,17 @@ class ReviewFixTests(Base):
         write(self.one, 'a.txt')
         task = self.task(schedule='idle')
         self.model.issue = 'Fake reader is not on this Mac.'
-        self.assertIsNone(self.verb('tick', idleSeconds=runner.IDLE_AFTER_SECONDS)['started'])
+        self.assertIsNone(self.verb('tick', idleSeconds=task_run_control.IDLE_AFTER_SECONDS)['started'])
         run = self.verb('list')[0]['lastRun']
         self.assertEqual(run['state'], 'waiting')
         self.model.issue = None
         self.assertIsNone(self.verb('tick', idleSeconds=5)['started'])
         self.assertEqual(self.manager.started, [])
-        self.assertEqual(self.verb('tick', idleSeconds=runner.IDLE_AFTER_SECONDS)['started'], run['runId'])
+        self.assertEqual(self.verb('tick', idleSeconds=task_run_control.IDLE_AFTER_SECONDS)['started'], run['runId'])
         self.work()
         self.verb('edit', taskId=task['id'], changes={'instruction': 'Again'})
         self.model.issue = 'Fake reader is not on this Mac.'
-        self.assertIsNone(self.verb('tick', idleSeconds=runner.IDLE_AFTER_SECONDS)['started'])
+        self.assertIsNone(self.verb('tick', idleSeconds=task_run_control.IDLE_AFTER_SECONDS)['started'])
         self.model.issue = None
         started = len(self.manager.started)
         self.verb('run', taskId=task['id'])
@@ -1749,12 +1751,12 @@ class RunSummaryTests(Base):
         self.assertEqual(self.summary(crashed)['pausedBy'], 'interrupted')
         self.assertEqual(self.ledger(ledger.run, crashed)['state'], 'running', 'the summary is a read: it settles nothing')
         self.verb('status', runId=crashed)
-        self.assertEqual(self.ledger(ledger.run, crashed)['reason'], runner.INTERRUPTED)
+        self.assertEqual(self.ledger(ledger.run, crashed)['reason'], task_run_control.INTERRUPTED)
         self.assertEqual(self.summary(crashed)['pausedBy'], 'interrupted')
 
-        self.ledger(ledger.set_state, crashed, 'paused', runner.REVOKED)
+        self.ledger(ledger.set_state, crashed, 'paused', task_execution.REVOKED)
         self.assertEqual(self.summary(crashed)['pausedBy'], 'access')
-        self.ledger(ledger.set_state, crashed, 'paused', runner.SEND_CANCELLED)
+        self.ledger(ledger.set_state, crashed, 'paused', task_run_control.SEND_CANCELLED)
         self.assertEqual(self.summary(crashed)['pausedBy'], 'send-cancelled')
         self.ledger(ledger.set_state, crashed, 'finished')
         self.assertIsNone(self.summary(crashed)['pausedBy'])
@@ -1779,7 +1781,7 @@ class RunSummaryTests(Base):
         self.assertEqual(self.summary(run_id)['changedProposals'], 0)
         write(self.one, '1.txt', 'changed synthetic text')
         self.assertEqual(self.summary(run_id)['changedProposals'], 1)
-        with mock.patch.object(runner, 'CHANGES_CHECKED', 2):
+        with mock.patch.object(task_reports, 'CHANGES_CHECKED', 2):
             self.assertIsNone(self.summary(run_id)['changedProposals'], 'beyond the bound it is not checked')
 
     def test_the_changed_originals_are_named_only_when_the_check_ran(self):
@@ -1791,7 +1793,7 @@ class RunSummaryTests(Base):
         seen = self.summary(run_id)
         self.assertEqual((seen['changedProposals'], seen['changedPaths']), (2, [f'{ONE}/0.txt', f'{ONE}/2.txt']))
         for limit in (('CHANGES_CHECKED', 2), ('SUMMARY_BYTES', 10)):
-            with mock.patch.object(runner, *limit):
+            with mock.patch.object(task_reports, *limit):
                 seen = self.summary(run_id)
                 self.assertEqual((seen['changedProposals'], seen['changedPaths']), (None, None), f'{limit[0]}: not checked names nothing')
 
@@ -1809,9 +1811,9 @@ class RunSummaryTests(Base):
         """Review P2: an original past the fingerprint limit, or a summary past its byte budget, is not checked."""
         task, run_id = self.started(3)
         self.work()
-        with mock.patch.object(runner, 'FINGERPRINT_LIMIT', 3):
+        with mock.patch.object(task_records, 'FINGERPRINT_LIMIT', 3):
             self.assertIsNone(self.summary(run_id)['changedProposals'], 'an original larger than the limit is not read whole')
-        with mock.patch.object(runner, 'SUMMARY_BYTES', 10):
+        with mock.patch.object(task_reports, 'SUMMARY_BYTES', 10):
             self.assertIsNone(self.summary(run_id)['changedProposals'], 'the summary stops reading at its budget')
         self.assertEqual(self.summary(run_id)['changedProposals'], 0)
 
@@ -1820,14 +1822,14 @@ class RunSummaryTests(Base):
         import threading
         task, run_id = self.started(3)
         self.work()
-        real, reads, gate = runner._bounded_fingerprint, [], threading.Event()
+        real, reads, gate = task_records._bounded_fingerprint, [], threading.Event()
 
         def slow(*args, **kwargs):
             reads.append(1)
             gate.wait(2)
             return real(*args, **kwargs)
         answers = []
-        with mock.patch.object(runner, '_bounded_fingerprint', slow):
+        with mock.patch.object(task_records, '_bounded_fingerprint', slow):
             threads = [threading.Thread(target=lambda: answers.append(self.summary(run_id))) for _ in range(2)]
             for thread in threads:
                 thread.start()
@@ -1845,7 +1847,7 @@ class RunSummaryTests(Base):
         task, run_id = self.started(3)
         self.work()
         self.ledger(ledger.set_state, run_id, 'running')     # no job behind it: read as interrupted
-        real, reads, started, gate = runner._bounded_fingerprint, [], threading.Event(), threading.Event()
+        real, reads, started, gate = task_records._bounded_fingerprint, [], threading.Event(), threading.Event()
 
         def slow(*args, **kwargs):
             reads.append(1)
@@ -1853,7 +1855,7 @@ class RunSummaryTests(Base):
             gate.wait(2)
             return real(*args, **kwargs)
         answers = {}
-        with mock.patch.object(runner, '_bounded_fingerprint', slow):
+        with mock.patch.object(task_records, '_bounded_fingerprint', slow):
             first = threading.Thread(target=lambda: answers.__setitem__('first', self.summary(run_id)))
             first.start()
             started.wait(2)
@@ -1878,7 +1880,7 @@ class RunSummaryTests(Base):
         run_id = self.verb('run', taskId=task['id'])['runId']
         self.work()
         ticks = iter(range(0, 10 ** 6))
-        with mock.patch.object(runner, 'HASH_CHUNK', 1), mock.patch.object(runner, 'SUMMARY_SECONDS', 8), mock.patch.object(runner, '_clock', lambda: next(ticks) * .5):
+        with mock.patch.object(task_records, 'HASH_CHUNK', 1), mock.patch.object(task_reports, 'SUMMARY_SECONDS', 8), mock.patch.object(task_records, '_clock', lambda: next(ticks) * .5):
             seen = self.summary(run_id)
         self.assertEqual((seen['changedProposals'], seen['changedPaths']), (None, None))
         self.assertEqual(self.summary(run_id)['changedProposals'], 0, 'without the deadline it is checked')
@@ -1965,7 +1967,7 @@ class RunOwnershipTests(Base):
                     with self.assertRaises(TaskError) as missing:
                         self.verb(verb, **self.args(verb, '0' * 32))
                     self.assertEqual(str(refused.exception), str(missing.exception), 'refused as a missing run is, saying nothing more')
-                    self.assertEqual(str(refused.exception), runner.RUN_GONE)
+                    self.assertEqual(str(refused.exception), task_run_control.RUN_GONE)
                     self.assertEqual(self.read(self.place(), run_id), before, "the other vault's run is not changed")
                     self.assertEqual(self.calls, [], 'the worker holding it is neither paused nor stopped')
                     self.assertTrue(self.manager.busy())
@@ -1975,7 +1977,7 @@ class RunOwnershipTests(Base):
         write(self.one, 'a.txt')
         task = self.verb('create', spec=spec())
         with vault_store(self.place()):
-            plan = runner._plan_of(self.OTHER, task, [runner._current(task)])
+            plan = task_execution._plan_of(self.OTHER, task, [task_execution._current(task)])
             foreign = {state: ledger.new_run(task['id'], 'run', plan, state) for state in ('running', 'queued', 'paused')}
         before = {run_id: self.read(self.place(), run_id) for run_id in foreign.values()}
         self.assertIsNone(self.verb('list')[0]['lastRun'], "another vault's run is not this task's last run")
@@ -1992,9 +1994,9 @@ class RunOwnershipTests(Base):
         write(self.one, 'a.txt')
         task = self.verb('create', spec=spec())
         with vault_store(self.place()):
-            plan = runner._plan_of(self.OTHER, task, [runner._current(task)])
+            plan = task_execution._plan_of(self.OTHER, task, [task_execution._current(task)])
             elsewhere = ledger.new_run(task['id'], 'sample', plan, 'finished')
-            ledger.plan_items(elsewhere, [runner.Original(f'{ONE}/elsewhere.txt', 'text', 0, 0)], 1)
+            ledger.plan_items(elsewhere, [task_execution.Original(f'{ONE}/elsewhere.txt', 'text', 0, 0)], 1)
         sample = self.verb('sample', taskId=task['id'])['runId']
         self.work(sample)
         self.assertEqual([row['path'] for row in self.verb('sampleResults', runId=sample)['items']], [f'{ONE}/a.txt'])
@@ -2004,9 +2006,9 @@ class RunOwnershipTests(Base):
         task = self.verb('create', spec=spec())
         path = f'{ONE}/a.txt'
         with vault_store(self.place()):
-            plan = runner._plan_of(self.OTHER, task, [runner._current(task)])
+            plan = task_execution._plan_of(self.OTHER, task, [task_execution._current(task)])
             elsewhere = ledger.new_run(task['id'], 'run', plan, 'finished')
-            ledger.plan_items(elsewhere, [runner.Original(path, 'text', 0, 0)], 1)
+            ledger.plan_items(elsewhere, [task_execution.Original(path, 'text', 0, 0)], 1)
             ledger.finish_item({'run_id': elsewhere, 'seq': 0, 'candidate': 0}, 'failed', 'Gone.')
             ledger.new_run(task['id'], 'sample', plan, 'finished')
             ledger.new_run(task['id'], 'run', plan, 'running')
@@ -2016,9 +2018,9 @@ class RunOwnershipTests(Base):
         receipt = self.verb('receipt', taskId=task['id'])
         self.assertEqual((receipt['failed'], receipt['remaining'], receipt['everRan'], receipt['sampleOnly']), (0, 1, False, False))
         self.assertEqual(self.verb('receipts'), {'receipts': {task['id']: receipt}})
-        with self.assertRaisesRegex(TaskError, runner.RETRY_NOT_OUTSTANDING):
+        with self.assertRaisesRegex(TaskError, task_run_control.RETRY_NOT_OUTSTANDING):
             self.verb('retryItems', taskId=task['id'], runId=None, paths=[path])
-        with self.assertRaisesRegex(TaskError, runner.RETRY_NOT_OUTSTANDING):
+        with self.assertRaisesRegex(TaskError, task_run_control.RETRY_NOT_OUTSTANDING):
             self.verb('askRetry', taskId=task['id'], runId=None, paths=[path])
         self.assertEqual(self.manager.started, [], 'nothing was queued from it')
 
@@ -2027,10 +2029,10 @@ class RunOwnershipTests(Base):
         task = self.verb('create', spec=spec())
         path = f'{ONE}/old.txt'
         with vault_store(self.place()):
-            plan = runner._plan_of(self.place().vault_id, task, [runner._current(task)])
+            plan = task_execution._plan_of(self.place().vault_id, task, [task_execution._current(task)])
             del plan['vault_id']
             old = ledger.new_run(task['id'], 'run', plan, 'finished')
-            ledger.plan_items(old, [runner.Original(path, 'text', 0, 0)], 1)
+            ledger.plan_items(old, [task_execution.Original(path, 'text', 0, 0)], 1)
             ledger.finish_item({'run_id': old, 'seq': 0, 'candidate': 0}, 'failed', 'Could not read.')
             ledger.new_run(task['id'], 'run', plan | {'vault_id': self.OTHER}, 'finished')
 
@@ -2048,7 +2050,7 @@ class RunOwnershipTests(Base):
         self.assertEqual(self.verb('failureReasons', runId=old), reasons)
         self.assertEqual(self.verb('runItems', runId=old)['items'][0]['path'], path)
         self.assertFalse(self.verb('runSummary', runId=old)['compatible'])
-        with self.assertRaisesRegex(TaskError, runner.RUN_GONE):
+        with self.assertRaisesRegex(TaskError, task_run_control.RUN_GONE):
             self.verb('stop', runId=old)
         with vault_store(self.place()):
             self.assertEqual(ledger.run(old)['plan'], plan)
@@ -2058,13 +2060,13 @@ class RunOwnershipTests(Base):
         task = self.verb('create', spec=spec())
         nonce = 'n' * 64
         with vault_store(self.place()):
-            plan = runner._plan_of(self.OTHER, task, [runner._current(task)])
+            plan = task_execution._plan_of(self.OTHER, task, [task_execution._current(task)])
             asking = ledger.new_run(task['id'], 'run', plan, 'asking')
             ledger.prepared_send(asking, [], [])
-            ledger.ask_send(asking, TaskRuns._digest(nonce), runner._binding(ledger.run(asking), []))
+            ledger.ask_send(asking, TaskRuns._digest(nonce), task_execution._binding(ledger.run(asking), []))
         before = self.read(self.place(), asking)
         self.assertEqual(before[2], 'asked')
-        with self.assertRaisesRegex(TaskError, runner.RUN_GONE):
+        with self.assertRaisesRegex(TaskError, task_run_control.RUN_GONE):
             self.verb('grantSend', runId=asking, nonce=nonce)
         self.assertEqual(self.read(self.place(), asking), before, 'the grant is not taken')
         self.assertEqual(self.manager.started, [])
@@ -2081,7 +2083,7 @@ class RunOwnershipTests(Base):
                 self.calls.clear()
                 self.hold(run_id)
                 before = self.read(b, target)
-                with self.assertRaisesRegex(TaskError, runner.RUN_GONE):
+                with self.assertRaisesRegex(TaskError, task_run_control.RUN_GONE):
                     self.verb(verb, **self.args(verb, target))
                 self.assertEqual((self.read(b, target), self.calls), (before, []))
         self.hold(run_id)
@@ -2274,14 +2276,14 @@ class ReceiptReviewFixTests(Base):
         healthy = self.verb('create', spec=spec())
         unread = self.verb('create', spec=spec(name='Tagged', scope={'type': 'tag', 'tag': 'read later'}))
         expected = self.receipt(healthy)
-        resolve = runner.resolve
+        resolve = task_reports.resolve
 
         def unread_tag(store, scope, **kwargs):
             if scope['type'] == 'tag':
                 raise TaskError('Synthetic unreadable scope')
             return resolve(store, scope, **kwargs)
 
-        with mock.patch.object(runner, 'resolve', unread_tag):
+        with mock.patch.object(task_reports, 'resolve', unread_tag):
             self.assertEqual(self.verb('receipts'), {'receipts': {
                 healthy['id']: expected,
                 unread['id']: {'error': 'MultiWell could not read what this task left.'},
@@ -2297,7 +2299,7 @@ class ReceiptReviewFixTests(Base):
             runner._fences[VAULT] = place.epoch + 1
             raise TaskError('Synthetic unreadable scope')
 
-        with mock.patch.dict(runner._fences), mock.patch.object(runner, 'resolve', access_changed):
+        with mock.patch.dict(runner._fences), mock.patch.object(task_reports, 'resolve', access_changed):
             with self.assertRaisesRegex(TaskError, "This vault's folders changed"):
                 handle(self.manager, place, 'receipts', {})
 
@@ -2323,14 +2325,14 @@ class ReceiptReviewFixTests(Base):
             write(self.one, f'{n}.txt')
         task = self.verb('create', spec=spec())
         walks, gate = [], threading.Event()
-        real = TaskRuns._receipt_states
+        real = task_reports.TaskReceipts._receipt_states
 
         def slow(runs, asked):
             walks.append(asked['id'])
             gate.wait(5)
             return real(runs, asked)
         answers = []
-        with mock.patch.object(TaskRuns, '_receipt_states', slow):
+        with mock.patch.object(task_reports.TaskReceipts, '_receipt_states', slow):
             threads = [threading.Thread(target=lambda: answers.append(self.receipt(task))) for _ in range(2)]
             for thread in threads:
                 thread.start()
@@ -2548,7 +2550,7 @@ class FilesRecordTests(Base):
         record.set_notes('n' * 5000)
         store.save(record)
         seen = self.verb('itemRecord', path=path)
-        self.assertEqual(len(seen['notes']), runner.ITEM_TEXT)
+        self.assertEqual(len(seen['notes']), task_records.ITEM_TEXT)
         self.assertTrue(seen['shortened'])
 
     def test_a_path_outside_the_folders_is_refused(self):
@@ -2600,7 +2602,7 @@ class FilesRecordTests(Base):
 
     def test_the_comparison_reads_at_most_the_budget_and_says_when_it_did_not_check(self):
         path = self.recorded(data='x' * 64)
-        with mock.patch.object(runner, 'FINGERPRINT_LIMIT', 16):
+        with mock.patch.object(task_records, 'FINGERPRINT_LIMIT', 16):
             self.assertEqual([self.verb('itemRecord', path=path)[key] for key in ('original', 'checked')], ['available', False])
         real = RecordStore.opened
         reads, opened = [], []
@@ -2618,7 +2620,7 @@ class FilesRecordTests(Base):
             if fd in opened:
                 reads.append(len(data))
             return data
-        with mock.patch.object(runner, 'FINGERPRINT_LIMIT', 1024), mock.patch.object(RecordStore, 'opened', growing), mock.patch.object(runner.os, 'read', counted):
+        with mock.patch.object(task_records, 'FINGERPRINT_LIMIT', 1024), mock.patch.object(RecordStore, 'opened', growing), mock.patch.object(task_records.os, 'read', counted):
             seen = self.verb('itemRecord', path=path)
         self.assertEqual((seen['original'], seen['checked']), ('available', False), 'a file that grows is not called changed')
         self.assertTrue(opened and reads, 'the original was read on the descriptor that was opened')

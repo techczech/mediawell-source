@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_task_runner import Base, ONE, ROOT, VAULT, write  # noqa: E402
 from rag_worker.task_runner import vault_store  # noqa: E402
 from rag_worker.vault_record import RecordStore  # noqa: E402
-from rag_worker import task_input, task_models, task_runner as runner, task_sources  # noqa: E402
+from rag_worker import task_input, task_models, task_execution as runner, task_sources  # noqa: E402
 from rag_worker.task_models import THIS_MAC, UNKNOWN, ModelInfo, ModelRef, ModelRefused, ModelRequest, NeedsConfirmation, call_model, check_model_use, ModelUse  # noqa: E402
 from rag_worker.task_store import TaskError  # noqa: E402
 
@@ -312,13 +312,13 @@ class ConfirmationTests(Sources):
         def stop_after_two():
             looked.append(1)
             return len(looked) > 2
-        with vault_store(self.place()) as store, mock.patch('rag_worker.task_runner.item_parts', side_effect=lambda *a, **k: task_input.ItemParts(b'x')) as read:
+        with vault_store(self.place()) as store, mock.patch('rag_worker.task_execution.item_parts', side_effect=lambda *a, **k: task_input.ItemParts(b'x')) as read:
             runner.prepare_send(store, run, stop_after_two, lambda **_: None)
         self.assertEqual(read.call_count, 2)
         self.assertEqual(self.verb('status', runId=run)['state'], 'paused')
         answer = self.verb('askRun', taskId=task['id'])
         self.assertTrue(answer['preparing'])
-        with vault_store(self.place()) as store, mock.patch('rag_worker.task_runner.item_parts', side_effect=AssertionError('read past the deadline')):
+        with vault_store(self.place()) as store, mock.patch('rag_worker.task_execution.item_parts', side_effect=AssertionError('read past the deadline')):
             runner.prepare_send(store, answer['runId'], lambda: False, lambda **_: None, seconds=-1)
         status = self.verb('status', runId=answer['runId'])
         self.assertEqual((status['state'], status['reason']), ('paused', runner.PREPARE_LATE))
@@ -328,7 +328,7 @@ class ConfirmationTests(Sources):
         def stop_on_the_last_look():
             looked.append(1)
             return len(looked) > 5
-        with vault_store(self.place()) as store, mock.patch('rag_worker.task_runner.item_parts', side_effect=lambda *a, **k: task_input.ItemParts(b'x')):
+        with vault_store(self.place()) as store, mock.patch('rag_worker.task_execution.item_parts', side_effect=lambda *a, **k: task_input.ItemParts(b'x')):
             runner.prepare_send(store, answer['runId'], stop_on_the_last_look, lambda **_: None)
         self.assertEqual(self.verb('status', runId=answer['runId'])['state'], 'paused', 'late work asks nothing')
         self.assertEqual(self.provider.connections, 0)
@@ -436,7 +436,7 @@ class ConfirmationTests(Sources):
         write(self.one, 'a.txt')
         self.open_vault()
         asked = self.asked(self.task())
-        with mock.patch('rag_worker.task_runner.ledger.send_content_digest', return_value=None):
+        with mock.patch('rag_worker.task_ledger.send_content_digest', return_value=None):
             self.confirm(asked)
             status = self.work()
         self.assertEqual(len(self.sends()), 0)
@@ -489,7 +489,7 @@ class ConfirmationTests(Sources):
         self.open_vault()
         asked = self.asked(self.task())
         self.confirm(asked)
-        with mock.patch('rag_worker.task_runner.ledger.claim_send', return_value=False):
+        with mock.patch('rag_worker.task_ledger.claim_send', return_value=False):
             self.assertEqual(self.work()['state'], 'refused')
         self.assertEqual(self.provider.connections, 0)
 
@@ -1027,7 +1027,7 @@ with TestClient(app, base_url='http://127.0.0.1:8765') as client:
 
 RELEASE_PLANT = WORKER_PLANT + '''
 import time
-from rag_worker import task_runner
+from rag_worker import task_execution as task_runner
 real = task_runner.item_parts
 def slowly(store, identity, **kwargs):
     with open(os.path.join(os.environ['TEST_BASE'], 'read.txt'), 'a') as stream:

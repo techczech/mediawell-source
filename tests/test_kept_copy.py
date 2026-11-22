@@ -59,7 +59,8 @@ class KeptCopyTests(Base):
         copied_folder = {**identity(copied), 'id': TWO, 'placement': 'beside'}
         from dataclasses import replace
         place = replace(place, folders=(source, copied_folder))
-        from rag_worker.task_runner import handle, run_items, vault_store
+        from rag_worker.task_execution import run_items
+        from rag_worker.task_runner import handle, vault_store
         task = handle(self.manager, place, 'create', {'spec': spec(scope={'type': 'item', 'path': f'{TWO}/note.txt'})})
         run = handle(self.manager, place, 'run', {'taskId': task['id']})
         with vault_store(place) as store:
@@ -76,7 +77,7 @@ class KeptCopyTests(Base):
         self.assertEqual(list(states), [f'{TWO}/note.txt'])
         kept_record = handle(self.manager, reads, 'itemRecord', {'path': f'{TWO}/note.txt'})
         self.assertTrue(kept_record['revision'])
-        from rag_worker.task_runner import TaskError
+        from rag_worker.task_store import TaskError
         with self.assertRaisesRegex(TaskError, 'not connected'):
             handle(self.manager, reads, 'saveOrganisation', {})
         wrong = replace(reads, folders=(source,))

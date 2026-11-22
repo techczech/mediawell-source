@@ -1,0 +1,377 @@
+"""Archive previews, proposal decisions and item records for one vault."""
+
+from collections import Counter
+import hashlib
+import json
+import os
+import time
+
+from .organisation_store import Organisation
+from .task_execution import NOT_READ
+from .task_store import TaskError
+from .vault_index import indexes
+from .vault_record import KIND_EXTENSIONS, MAX_TAG_CHARS, ContainmentError, RecordError, check_rel, kind_for
+
+# Conservative JSON-byte budgets (ASCII escaping is larger than the UTF-8 wire).
+# Leave headroom beneath the bridge's 4 MiB hard ceiling, including page metadata.
+RECORD_PAGE_BYTES = 512 * 1024
+REVIEW_CANDIDATE_BYTES = 480 * 1024
+RECORD_SCAN_PAGE = 128
+# What Files reads of one record (itemRecord) and of a page of tiles (recordStates).
+OUTSIDE = "This item is not in this vault's folders."
+RECORD_UNREADABLE = "This item's record could not be read. MultiWell has not changed it."
+MAX_ITEM_PATH = 4096
+MAX_STATES = 120
+ITEM_TEXT = 2000
+ITEM_FIELDS = 64
+ITEM_TAGS = 200
+FINGERPRINT_LIMIT = 512 * 1024 * 1024    # the most of one original read to compare it with its record
+HASH_CHUNK = 1024 * 1024
+REVIEW_TOO_LARGE = ('This candidate or its accepted comparison is too large to review here. '
+                    'Reject it without accepting, or shorten it in the canonical record and refresh. '
+                    'Nothing was truncated or accepted.')
+
+
+def _json_bytes(value):
+    return len(json.dumps(value).encode('utf-8'))
+
+
+def _entries(record):
+    """A record's accepted model entries, by field; none for an item without a record."""
+    return ((record.meta.get('machine') or {}).get('entries') or {}) if record else {}
+
+
+def _review_item(record, path, proposal):
+    # Only current accepted text for this candidate's field. No history or unrelated fields.
+    active = record.machine_entry(proposal['field'])
+    entries = {proposal['field']: {'active': {key: value for key, value in active['active'].items()
+                                           if key in ('text', 'model', 'provider')}}} if active else {}
+    return {'path': path, 'fingerprint': record.meta['fingerprint'], 'revision': record._base,
+            'proposals': [{key: value for key, value in proposal.items() if key in
+                           ('id', 'field', 'text', 'edited_text', 'model', 'provider', 'instruction_version', 'generated_at', 'task')}],
+            'entries': entries, **_person_notes(record)}
+
+
+NOTES_SHOWN = 2000
+
+
+def _person_notes(record):
+    # The person's own note, read only, beside the machine fields it must stay distinct from.
+    notes = record.notes if isinstance(record.notes, str) else ''
+    shown = {'notes': notes[:NOTES_SHOWN]}
+    if len(notes) > NOTES_SHOWN:
+        shown['notesLimited'] = True
+    return shown
+
+
+class _NotChecked(Exception):
+    """An original that cannot be compared within the limits: it is not said to be changed or unchanged."""
+
+
+def _clock():
+    """The run summary's clock: monotonic time, one place to read it."""
+    return time.monotonic()
+
+
+def _bounded_fingerprint(store, path, limit, deadline=None):
+    """SHA-256 of an original read on the descriptor it was opened by, and the bytes read. More than `limit` bytes, a
+    file that changes while it is read, or a `deadline` (on `_clock`) passed between chunks or after the last read, is
+    _NotChecked. OSError and RecordError are the original's absence. Without a deadline, time does not limit it."""
+    late = (lambda: False) if deadline is None else (lambda: _clock() > deadline)
+    with store.opened(path) as (fd, seen):
+        if seen.st_size > limit:
+            raise _NotChecked
+        digest, total = hashlib.sha256(), 0
+        while chunk := os.read(fd, min(HASH_CHUNK, limit - total + 1)):
+            total += len(chunk)
+            if total > limit or late():
+                raise _NotChecked
+            digest.update(chunk)
+        if late():
+            raise _NotChecked
+        after = os.fstat(fd)
+        if total != seen.st_size or (after.st_size, after.st_mtime_ns) != (seen.st_size, seen.st_mtime_ns):
+            raise _NotChecked
+    return digest.hexdigest(), total
+
+
+class TaskRecordViews:
+    """The record verbs over the store and access check already established by the runner."""
+
+    def __init__(self, place, store, tasks, watch):
+        self.place, self.store, self.tasks, self._watch = place, store, tasks, watch
+
+    def archiveItems(self, offset=0, tag=None, kinds=None):
+        """Bounded accepted-record previews. Canonical tags and records remain intact. `person` is the part of
+        `tags` that is the person's own; `kinds` keeps only items of those kinds, as a saved gallery names them."""
+        if type(offset) is not int or offset < 0 or tag is not None and (not isinstance(tag, str) or len(tag) > 200):
+            raise TaskError('Choose a page and category.')
+        if kinds is not None and (not isinstance(kinds, list) or not kinds or any(kind not in KIND_EXTENSIONS for kind in kinds)):
+            raise TaskError('Choose a kind of file.')
+        items, categories, unreadable, used = [], set(), 0, 16384 + 128 * 1204
+        limited = False
+        next_offset = None
+        for index, row in enumerate(self.store.rebuild()):
+            if index < offset:
+                continue
+            self._watch()
+            if index - offset >= RECORD_SCAN_PAGE or len(items) >= 40:
+                next_offset = index
+                break
+            if not hasattr(row, 'path'):
+                unreadable += 1
+                continue
+            all_tags = dict.fromkeys([*row.tags, *row.machine_tags])
+            tags = []
+            tags_limited = False
+            for value in all_tags:
+                if len(value) > 200:
+                    tags_limited = limited = True
+                    continue
+                if len(categories) < 128 or value in categories:
+                    categories.add(value)
+                else:
+                    limited = True
+                if len(tags) < 64:
+                    tags.append(value)
+                else:
+                    tags_limited = True
+            if tag and tag not in all_tags or kinds and row.kind not in kinds:
+                continue
+            item = {'path': row.path, 'kind': row.kind, 'tags': tags, 'tagsLimited': tags_limited,
+                    'person': [value for value in tags if value in row.tags],
+                    'description': row.machine.get('description', '')[:2000]}
+            size = _json_bytes(item)
+            if used + size > RECORD_PAGE_BYTES:
+                next_offset = index
+                break
+            items.append(item)
+            used += size
+        return {'items': items, 'categories': sorted(categories), 'categoriesLimited': limited,
+                'nextOffset': next_offset, 'unreadable': unreadable}
+
+    def reviewItems(self, taskId, offset=0):
+        """At most 20 candidates/512 KiB; an explicit cursor also advances within a record.
+
+        Cursor revision/path pin the intra-record position. A changed record requires refresh,
+        rather than silently skipping a newly pending candidate after a decision or external edit.
+        """
+        self.tasks.get(taskId)
+        cursor = offset if isinstance(offset, dict) else None
+        if cursor is not None:
+            if (set(cursor) != {'record', 'proposal', 'path', 'revision'}
+                    or any(type(cursor[k]) is not int or cursor[k] < 0 for k in ('record', 'proposal'))
+                    or not isinstance(cursor['path'], str) or len(cursor['path']) > 4096
+                    or not isinstance(cursor['revision'], str) or len(cursor['revision']) != 64):
+                raise TaskError('Choose a page of results. Refresh the results.')
+            start, proposal_start = cursor['record'], cursor['proposal']
+        elif type(offset) is int and offset >= 0:
+            start, proposal_start = offset, 0
+        else:
+            raise TaskError('Choose a page of results.')
+        items, blocked, unreadable, used, count = [], [], 0, 16384, 0
+        next_offset = None
+        found_cursor = cursor is None
+        for index, row in enumerate(self.store.rebuild()):
+            if index < start:
+                continue
+            self._watch()
+            if index - start >= RECORD_SCAN_PAGE or count >= 20:
+                next_offset = index
+                break
+            if not hasattr(row, 'path'):
+                if index == start and cursor:
+                    raise TaskError('The record changed. Refresh the results.')
+                unreadable += 1
+                continue
+            try:
+                record = self.store.load(row.path)
+            except (RecordError, OSError):
+                record = None
+            if index == start and cursor:
+                if record is None or row.path != cursor['path'] or record._base != cursor['revision']:
+                    raise TaskError('The record changed. Refresh the results.')
+                found_cursor = True
+            if record is None:
+                unreadable += 1
+                continue
+            proposals = [p for p in record.pending_proposals() if record._task_of(p) == taskId]
+            begin = proposal_start if index == start else 0
+            for position in range(begin, len(proposals)):
+                proposal = proposals[position]
+                here = {'record': index, 'proposal': position, 'path': row.path, 'revision': record._base}
+                if count >= 20:
+                    return {'items': items, 'blocked': blocked, 'nextOffset': here, 'unreadable': unreadable}
+                item = _review_item(record, row.path, proposal)
+                size = _json_bytes(item)
+                if size > REVIEW_CANDIDATE_BYTES:
+                    refusal = {'path': row.path, 'proposalId': proposal['id'], 'revision': record._base, 'reason': REVIEW_TOO_LARGE}
+                    size = _json_bytes(refusal)
+                    target, value = blocked, refusal
+                else:
+                    target, value = items, item
+                if used + size > RECORD_PAGE_BYTES:
+                    return {'items': items, 'blocked': blocked, 'nextOffset': here, 'unreadable': unreadable}
+                target.append(value)
+                used += size
+                count += 1
+        if not found_cursor:
+            raise TaskError('The record changed. Refresh the results.')
+        return {'items': items, 'blocked': blocked, 'nextOffset': next_offset, 'unreadable': unreadable}
+
+    def decideProposal(self, taskId, path, proposalId, action, revision, text=None):
+        """Use existing optimistic record writes; bind the decision to task, source and proposal."""
+        self.tasks.get(taskId)
+        if action not in ('accept', 'edit', 'reject') or not isinstance(path, str) or not isinstance(proposalId, str):
+            raise TaskError('Choose a proposal and a review action.')
+        if action == 'edit' and (not isinstance(text, str) or not text.strip() or len(text) > 32000):
+            raise TaskError('Edited text must contain 1 to 32,000 characters.')
+        record = self.store.load(path)
+        if record is not None and (not isinstance(revision, str) or record._base != revision):
+            raise TaskError('The record changed since it was shown. Refresh before deciding.')
+        proposal = next((p for p in record.pending_proposals() if p['id'] == proposalId and record._task_of(p) == taskId), None) if record else None
+        if proposal is None:
+            raise TaskError('This proposal changed or was already reviewed. Refresh the results.')
+        if action != 'reject' and _json_bytes(_review_item(record, path, proposal)) > REVIEW_CANDIDATE_BYTES:
+            raise TaskError(REVIEW_TOO_LARGE)
+        identity = self.store.identify(path)
+        if identity.fingerprint != record.meta['fingerprint'] or proposal['input_digest'] != identity.fingerprint:
+            raise TaskError('The original changed. This proposal cannot be accepted or edited.')
+        if action == 'edit':
+            record.edit_proposal(proposalId, text)
+        elif action == 'accept':
+            record.accept_proposal(proposalId)
+        else:
+            record.reject_proposal(proposalId)
+        def still_current():
+            self._watch()
+            if self.store.identify(path).fingerprint != identity.fingerprint:
+                raise TaskError('The original changed during review. Refresh the results.')
+        self.store.save(record, still_current)
+        indexes.refresh_record_item(self.place.vault_id, self.store, path)    # what was accepted is found at once
+        return {'saved': True}
+
+    # -- saved organisation (organisation_store.py): galleries, playlists and links, and a person's categories
+    def _organisation(self):
+        return Organisation(self.store, self.place.members, lambda path: indexes.refresh_record_item(self.place.vault_id, self.store, path))
+
+    def organisations(self):
+        return self._organisation().list()
+
+    def saveOrganisation(self, entry=None, revision=None):
+        return self._organisation().save(entry, revision)
+
+    def removeOrganisation(self, id=None, revision=None):  # noqa: A002 - the window's name for it
+        return self._organisation().remove(id, revision)
+
+    def setCategories(self, path=None, tags=None, revision=None):
+        return self._organisation().set_categories(path, tags, revision)
+
+    # -- what Files shows of an item: its record, read only and bounded. Accepted model entries, waiting
+    # proposals, the person's tags and notes and the models' tags stay apart, in the record's own words.
+    def _item_path(self, path):
+        """A vault path the window named, in one of the folders main says this vault holds, here or away."""
+        if not isinstance(path, str) or len(path) > MAX_ITEM_PATH:
+            raise TaskError(OUTSIDE)
+        try:
+            parts = check_rel(path)
+            check_rel('/'.join(parts[1:]) or '.')    # nothing reserved one segment down, inside the folder
+        except ContainmentError:
+            raise TaskError(OUTSIDE) from None
+        if len(parts) < 2 or parts[0] not in self.place.members:
+            raise TaskError(OUTSIDE)
+        return parts
+
+    def _original_state(self, path, parts, record):
+        """(available | missing | changed | away, checked). An away folder's original is not reached. A present one
+        is compared with its record on the descriptor it was opened by, at most FINGERPRINT_LIMIT bytes: one that is
+        larger, or changes while it is read, is reported as found and not checked."""
+        if parts[0] not in self.store.folders:
+            return 'away', False
+        try:
+            if record is None:
+                with self.store.opened(path):
+                    return 'available', True
+            digest, _read = _bounded_fingerprint(self.store, path, FINGERPRINT_LIMIT)
+        except _NotChecked:
+            return 'available', False
+        except (OSError, RecordError):
+            return 'missing', True
+        return ('available' if digest == record.meta.get('fingerprint') else 'changed'), True
+
+    def itemRecord(self, path=None):
+        """One item's record, as the Files inspector shows it. An original that is gone still has its record."""
+        parts = self._item_path(path)
+        if kind_for(parts[-1]) is None:
+            raise TaskError(NOT_READ)
+        try:
+            record = self.store.load(path)
+        except (RecordError, OSError):
+            raise TaskError(RECORD_UNREADABLE) from None
+        cut = [False]
+
+        def capped(value, limit=ITEM_TEXT):
+            text = value if isinstance(value, str) else ''
+            if len(text) > limit:
+                cut[0] = True
+            return text[:limit]
+
+        def tag_list(values):
+            kept = []
+            for value in values:
+                if not isinstance(value, str) or len(value) > MAX_TAG_CHARS or len(kept) >= ITEM_TAGS:
+                    cut[0] = True
+                    continue
+                kept.append(value)
+            return kept
+
+        entries = _entries(record)
+        accepted = []
+        for name, entry in entries.items():
+            if len(accepted) >= ITEM_FIELDS:
+                cut[0] = True
+                break
+            active = (entry or {}).get('active') or {}
+            accepted.append({'field': name, 'text': capped(active.get('text')), 'model': capped(active.get('model'), 200),
+                             'provider': capped(active['provider'], 200) if isinstance(active.get('provider'), str) else None,
+                             'instructionVersion': capped(active.get('instruction_version'), 200), 'generatedAt': capped(active.get('generated_at'), 40)})
+        machine_tags = dict.fromkeys(tag for entry in entries.values() for tag in (((entry or {}).get('active') or {}).get('tags') or ()))
+        # Which tasks the waiting proposals came from, most first, so a link to review can open the right queue.
+        # A proposal with no task is counted in `pending` only.
+        pending = record.pending_proposals() if record else []
+        by_task = Counter(p['task'] for p in pending if isinstance(p.get('task'), str) and 0 < len(p['task']) <= 200)
+        pending_tasks = [{'taskId': task, 'count': n} for task, n in by_task.most_common(ITEM_FIELDS)]
+        original, checked = self._original_state(path, parts, record)
+        active = (entries.get('transcript') or {}).get('active') or {}
+        transcript = active.get('text')
+        from .timed_transcript import MAX_TEXT, cues_of
+        timed = (record is not None and record.meta['kind'] in ('audio', 'video')
+                 and active.get('input_digest') == record.meta['fingerprint']
+                 and original != 'changed' and (checked or original in ('away', 'missing'))
+                 and isinstance(transcript, str) and len(transcript) <= MAX_TEXT and cues_of(transcript))
+        return {'transcript': {'text': transcript, 'model': capped(active.get('model'), 200)} if timed else None,
+                'path': path, 'kind': record.meta['kind'] if record else kind_for(parts[-1]), 'original': original, 'checked': checked,
+                'accepted': accepted, 'pending': len(pending), 'pendingTasks': pending_tasks,
+                'tags': {'person': tag_list(record.tags if record else ()), 'machine': tag_list(machine_tags)},
+                'notes': capped(record.notes if record else ''), 'revision': record._base if record else None, 'shortened': cut[0],
+                # What the record knows the original by: a saved playlist moment or link names the same fingerprint, so
+                # the window can tell an anchor made on other bytes from one made on these (organisation_store.py).
+                'fingerprint': record.meta['fingerprint'] if record else None}
+
+    def recordStates(self, paths=None):
+        """For gallery captions: which fields each item's record has accepted, and how many results wait.
+        An item whose record cannot be read is left out, so its caption claims nothing."""
+        if not isinstance(paths, list) or len(paths) > MAX_STATES:
+            raise TaskError(f'Choose at most {MAX_STATES} items.')
+        for path in paths:
+            self._item_path(path)
+        states = {}
+        for path in dict.fromkeys(paths):
+            if kind_for(path.rsplit('/', 1)[-1]) is None:
+                continue
+            try:
+                record = self.store.load(path)
+            except (RecordError, OSError):
+                continue
+            states[path] = {'fields': list(_entries(record))[:ITEM_FIELDS], 'pending': len(record.pending_proposals()) if record else 0}
+        return states

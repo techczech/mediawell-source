@@ -11,7 +11,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_task_runner import Base, ONE, VAULT, spec, write  # noqa: E402
 from test_model_sources import OPENAI, Sources  # noqa: E402
-from rag_worker import task_ledger as ledger, task_runner as runner  # noqa: E402
+from rag_worker import task_execution, task_ledger as ledger, task_records, task_run_control, task_runner as runner  # noqa: E402
 from rag_worker.task_store import TaskError  # noqa: E402
 from rag_worker.vault_index import indexes  # noqa: E402
 
@@ -113,18 +113,18 @@ class RetryTests(Failed, Base):
 
     def test_refuses_too_many_duplicates_none_and_malformed_paths(self):
         task, run_id = self.failed_run()
-        many = [f'{ONE}/{n}.txt' for n in range(runner.MAX_RETRY + 1)]
-        for paths in ([], many, [f'{ONE}/b.txt', f'{ONE}/b.txt'], f'{ONE}/b.txt', [None], [''], [7], ['x' * (runner.MAX_ITEM_PATH + 1)]):
+        many = [f'{ONE}/{n}.txt' for n in range(task_run_control.MAX_RETRY + 1)]
+        for paths in ([], many, [f'{ONE}/b.txt', f'{ONE}/b.txt'], f'{ONE}/b.txt', [None], [''], [7], ['x' * (task_records.MAX_ITEM_PATH + 1)]):
             with self.assertRaisesRegex(TaskError, 'Choose between 1 and 512'):
                 self.verb('retryItems', taskId=task['id'], runId=run_id, paths=paths)
         self.assertEqual(len(ledger.runs(task['id'])), 1)
 
     def test_the_most_a_retry_names_is_512(self):
-        names = [f'{n:03}' for n in range(runner.MAX_RETRY)]
+        names = [f'{n:03}' for n in range(task_run_control.MAX_RETRY)]
         task, run_id = self.failed_run(names=names, failing=names)
         view = self.retry(task, run_id, names)
         self.assertEqual(view['total'], 0, 'planned by the worker')
-        self.assertEqual(self.work(view['runId'])['total'], runner.MAX_RETRY)
+        self.assertEqual(self.work(view['runId'])['total'], task_run_control.MAX_RETRY)
 
     def test_ask_retry_needs_no_question_for_a_model_on_this_mac_and_checks_the_same(self):
         task, run_id = self.failed_run()
@@ -141,20 +141,20 @@ class ReasonTests(Failed, Base):
         self.assertEqual([row['kind'] for row in rows], ['text'] * 3)
         # Give the rows other reasons, as an engine of another version would have written.
         with indexes.using(VAULT):
-            ledger.finish_item(ledger.items(run_id)[2] | {'run_id': run_id}, 'failed', runner.UNKNOWN_FAILURE)
+            ledger.finish_item(ledger.items(run_id)[2] | {'run_id': run_id}, 'failed', task_execution.UNKNOWN_FAILURE)
             ledger.finish_item(ledger.items(run_id)[3] | {'run_id': run_id}, 'failed', None)
         reasons = self.verb('failureReasons', runId=run_id)
         self.assertEqual(sorted(reasons, key=lambda row: str(row['reason'])), sorted([
-            {'reason': 'The model could not read this one.', 'count': 1}, {'reason': runner.UNKNOWN_FAILURE, 'count': 1}, {'reason': None, 'count': 1}],
+            {'reason': 'The model could not read this one.', 'count': 1}, {'reason': task_execution.UNKNOWN_FAILURE, 'count': 1}, {'reason': None, 'count': 1}],
             key=lambda row: str(row['reason'])))
         names = lambda reason: [row['path'].rsplit('/', 1)[-1] for row in self.verb('failures', runId=run_id, reason=reason)['failures']]
         self.assertEqual(names('The model could not read this one.'), ['b.txt'])
-        self.assertEqual(names(runner.UNKNOWN_FAILURE), ['c.txt'])
+        self.assertEqual(names(task_execution.UNKNOWN_FAILURE), ['c.txt'])
         self.assertEqual(names(None), ['d.txt'])
-        self.assertEqual(names([runner.UNKNOWN_FAILURE, None]), ['c.txt', 'd.txt'])
+        self.assertEqual(names([task_execution.UNKNOWN_FAILURE, None]), ['c.txt', 'd.txt'])
         self.assertEqual(names('Something no item said.'), [])
         self.assertEqual(len(self.verb('failures', runId=run_id)['failures']), 3, 'no filter: every failed item')
-        for bad in ([], [7], ['x'] * (runner.MAX_REASONS + 1), {'reason': 'x'}, 'x' * 2001):
+        for bad in ([], [7], ['x'] * (task_run_control.MAX_REASONS + 1), {'reason': 'x'}, 'x' * 2001):
             with self.assertRaisesRegex(TaskError, 'Choose a reason'):
                 self.verb('failures', runId=run_id, reason=bad)
 
@@ -266,10 +266,10 @@ class OutstandingTests(Failed, Base):
 
     def test_outstanding_failures_come_a_page_at_a_time_and_are_read_only(self):
         self.assertLessEqual({'outstandingFailures', 'outstandingReasons'}, runner.READ_ONLY_VERBS)
-        names = [f'{n:03}' for n in range(runner.PAGE + 1)]
+        names = [f'{n:03}' for n in range(task_run_control.PAGE + 1)]
         task, run_id = self.failed_run(names=names, failing=names)
-        self.assertEqual(len(self.verb('outstandingFailures', taskId=task['id'])['failures']), runner.PAGE)
-        self.assertEqual(self.outstanding(task, offset=runner.PAGE), [f'{runner.PAGE:03}.txt'])
+        self.assertEqual(len(self.verb('outstandingFailures', taskId=task['id'])['failures']), task_run_control.PAGE)
+        self.assertEqual(self.outstanding(task, offset=task_run_control.PAGE), [f'{task_run_control.PAGE:03}.txt'])
         for bad in ({'offset': -1}, {'offset': '1'}, {'reason': []}):
             with self.assertRaises(TaskError):
                 self.verb('outstandingFailures', taskId=task['id'], **bad)
@@ -300,7 +300,7 @@ class RunTheWholeScopeTests(Failed, Base):
         started = self.verb('run', taskId=task['id'])
         self.assertNotIn(started['runId'], (run_id, retry))
         plan = ledger.run(started['runId'])['plan']
-        self.assertTrue(plan['paths'] is None and not runner.is_retry(ledger.run(started['runId'])), 'the whole scope')
+        self.assertTrue(plan['paths'] is None and not task_run_control.is_retry(ledger.run(started['runId'])), 'the whole scope')
         self.assertEqual(ledger.run(retry)['state'], 'paused', 'the retry waits for its own Resume')
         self.assertEqual(self.work(started['runId'])['total'], 4)
 
@@ -370,7 +370,7 @@ class ExternalRetryTests(Failed, Sources):
         whole = self.verb('askRun', taskId=task['id'])
         self.assertTrue(whole['preparing'])
         self.assertNotEqual(whole['runId'], retry['runId'], 'Run does not answer the question of the retry')
-        self.assertFalse(runner.is_retry(ledger.run(whole['runId'])))
+        self.assertFalse(task_run_control.is_retry(ledger.run(whole['runId'])))
         again = self.verb('askRun', taskId=task['id'], runId=retry['runId'])
         self.assertEqual((again['asks'], again['runId'], again['items']), (True, retry['runId'], 1), "Resume asks about the retry's own item")
         self.assertEqual(self.provider.connections, 0)
