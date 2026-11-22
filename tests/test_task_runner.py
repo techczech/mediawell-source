@@ -2325,14 +2325,14 @@ class ReceiptReviewFixTests(Base):
             write(self.one, f'{n}.txt')
         task = self.verb('create', spec=spec())
         walks, gate = [], threading.Event()
-        real = TaskRuns._receipt_states
+        real = task_reports.TaskReceipts._receipt_states
 
         def slow(runs, asked):
             walks.append(asked['id'])
             gate.wait(5)
             return real(runs, asked)
         answers = []
-        with mock.patch.object(TaskRuns, '_receipt_states', slow):
+        with mock.patch.object(task_reports.TaskReceipts, '_receipt_states', slow):
             threads = [threading.Thread(target=lambda: answers.append(self.receipt(task))) for _ in range(2)]
             for thread in threads:
                 thread.start()
