@@ -207,7 +207,7 @@ test('Storage removes only a confirmed unregistered kept copy', async t => {
   await fs.mkdir(files, { recursive: true });
   await fs.writeFile(path.join(files, 'added.txt'), 'person-added bytes');
   const found = await fs.stat(files, { bigint: true });
-  const entry = { id, device: String(found.dev), inode: String(found.ino), marked: true, bytes: 18 };
+  const entry = { id, device: String(found.dev), inode: String(found.ino), marked: true, bytes: 18, itemCount: 1, diskBytes: 4096 };
   const original = await folder('Original');
   await newVault('Source', [original]);
   const call = runtime.browseControl.bind(runtime);
@@ -233,7 +233,8 @@ test('Storage removes only a confirmed unregistered kept copy', async t => {
   await assert.rejects(authority.removeUnregisteredCopy(id), /verified unregistered kept copy/);
   entry.marked = true;
   await fs.rename(storeFile, storeFile + '.saved');
-  assert.equal((await authority.keptStorage()).folders[0].canRemove, undefined);
+  const [orphan] = (await authority.keptStorage()).folders;
+  assert.deepEqual(orphan, { id, name: id, vault: null, itemCount: 1, diskBytes: 4096 });
   await assert.rejects(authority.removeUnregisteredCopy(id), /Restore the vault list/);
 });
 
