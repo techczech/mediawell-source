@@ -1,16 +1,13 @@
-import { useEffect,useRef,useState,type ReactNode } from 'react';
-import { Film,FolderOpen,HelpCircle,Images,LayoutList,Library,ListChecks,MessageSquare,Plus,Radio,Search,Settings2,Wrench,X } from 'lucide-react';
+import { useEffect,useRef,useState } from 'react';
 import { registry } from '../../shared/mediawell-shell.mjs';
 import { DesktopPanel } from './archive-desktop';
 import { CommandPanel } from './session-commands';
-import { ResearchPanel } from './mediawell-research';
-import { framePreviewUrl,imagePreviewUrl,stamp,type Command,type MediaKind } from './session-types';
+import type { Command } from './session-types';
 import { useMediaWell,type MediaWellController } from './mediawell-controller';
-import { EvidenceList,MediaIcon,SourceInspection } from './mediawell-evidence';
-import { TeachingPage,useTeaching } from './mediawell-onboarding';
+import { useTeaching } from './mediawell-onboarding';
 import { SetupPanel } from './mediawell-setup-panel';
-import { MediaBrowser } from './mediawell-browser';
-import { FolderScreen,type EarlierLink } from './folder-screen';
+import { EarlierPages,earlierLinks } from './mediawell-earlier-pages';
+import { FolderScreen } from './folder-screen';
 import { desktopApi } from './archive-desktop-api';
 import { useRememberOpenedFolders } from './start-screen';
 import { VaultsScreen } from './vaults-screen';
@@ -32,110 +29,7 @@ import { STARTERS,type FindHit } from './tasks-api';
 import type { SourceRoutes } from './source-record';
 import { ScopeReview,type ScopeAsk } from './files-scope-review';
 import './mediawell-views.css';
-import logo from './assets/mediawell-logo';
-function LibraryTable({ app }: {
-  app: MediaWellController;
-}) {
-  return <section className="mw-library-table" aria-label="Media library">
 
-    <div className="mw-table-tools">
-      <strong>
-        {app.visible.length} items{app.searchLabel? ` · ${app.results.length} ranked matches`:''}
-      </strong>
-      <label>Sort <select aria-label="Sort library" value={app.sort} onChange={e => app.setSort(e.target.value)}>
-        <option value="title">Name</option>
-        <option value="duration">Length</option>
-        <option value="status">State</option>
-      </select>
-      </label>
-    </div>
-    <table>
-      <thead>
-        <tr>
-          <th>
-            <span className="mw-sr-only">Summary selection</span>
-          </th>
-          <th scope="col">Name</th>
-          <th scope="col">Length / dimensions</th>
-          <th scope="col">State</th>
-        </tr>
-      </thead>
-      <tbody>
-        {app.visible.map(r => {
-          const hits=app.results.filter(p => p.recording_id===r.id);
-          return <tr key={r.id} className={app.sourceId===r.id? 'selected':''}>
-            <td>
-              <input
-                type="checkbox"
-                checked={app.summarySelection.includes(r.id)}
-                aria-label={`Select ${r.title} for summary`}
-                disabled={app.busy}
-                onChange={() => app.toggleSummary(r.id)} />
-            </td>
-            <td>
-
-              <button
-                className="recording-row"
-                title={r.title}
-                onClick={() => { app.setScope(r.id); void app.selectSource(r.id); }}>
-                <MediaIcon kind={r.media_kind} />
-                <span>
-                  <strong>
-                    {r.title}
-                  </strong>
-                  <small>
-                    {r.mime_type||r.media_kind} · {r.passages} passages{r.source_available===false? ' · Original missing':''}
-                  </small>
-                </span>
-              </button>
-              {hits.length>0&&<div className="mw-row-hits">
-                {hits.map(p => {
-                  const preview = framePreviewUrl(p);
-                  return <button key={p.id} aria-pressed={p.id===app.selected?.id} onClick={() => app.choose(p)}>
-                    {preview&&<img src={preview} alt="" />}
-                    <span>
-                      <strong>
-                        {p.media_kind==='image'? 'Image match':`${stamp(p.start)}–${stamp(p.end)}`}
-                      </strong>
-                      <span>
-                        {p.text||'Visual match'}
-                      </span>
-                    </span>
-                  </button>;
-                })}
-              </div>}
-            </td>
-            <td>
-              {r.media_kind==='image'? `${r.width??'Unknown'} × ${r.height??'Unknown'}`:r.duration===null? 'Unknown duration':stamp(r.duration)}
-            </td>
-            <td>
-              <span className={`mw-state mw-state-${r.status}`}>
-                {r.source_available===false? 'Source missing':r.status==='error'? 'Failed':r.status}
-              </span>
-              {r.error&&<small>
-                {r.error}
-              </small>}
-              {(r.status==='error'||r.source_available===false)&&<button
-                className="mw-recover"
-                onClick={() => app.desktop.execute(r.source_available===false? 'desktop-import-files':'desktop-archive')}>Repair / retry</button>}
-            </td>
-          </tr>;
-        })}
-      </tbody>
-    </table>
-    {!app.visible.length&&<div className="mw-empty">
-      <Library size={26} />
-      <h2>
-        {app.loading? 'Loading library…':app.recordings.length? 'No items match these filters':'Your library is empty'}
-      </h2>
-      <p>
-        {app.recordings.length? 'Change the type or title filter to see more items.':'Add audio, video or images, review the import, then prepare and process them.'}
-      </p>
-      <button onClick={() => app.desktop.execute('desktop-archive')}>
-        <Plus size={16} />Add media</button>
-    </div>}
-  </section>;
-}
 /** Why a prepared runtime cannot be switched to right now; the backend still decides. */
 function setupWorkBlock(app: MediaWellController) {
   const job=app.desktop.state?.job.state;
@@ -147,109 +41,7 @@ function setupWorkBlock(app: MediaWellController) {
     return 'Wait for the model download to finish, then switch.';
   return null;
 }
-function OperationalState({ app }: {
-  app: MediaWellController;
-}) {
-  const { state,pending,readiness,execute }=app.desktop;
-  const job=state?.job;
-  return <section className="mw-operations" aria-label="Processing and destinations">
-    <h3>Processing queue</h3>
-    <p role="status">
-      {pending||(job? `${job.state} · ${job.completed} of ${job.queued} completed`:'Connecting to engine…')}
-    </p>
-    {job?.phase&&<p>
-      {job.phase}
-    </p>}
-    {job&&job.queued>0&&<progress value={job.completed} max={job.queued} />}
-    {job?.error&&<p role="alert">
-      {job.error}
-    </p>}
-    <div>
-      <button disabled={!!pending||!state} onClick={() => execute('desktop-archive')}>
-        <ListChecks size={14} />Manage queue</button>
-      {job?.state==='processing'? <button disabled={!!pending} onClick={() => execute('desktop-process-pause')}>Pause</button>:job?.state==='paused'? <button disabled={!!pending||!readiness} onClick={() => execute('desktop-process-resume')}>Resume</button>:null}
-    </div>
-    <h3>Model destinations</h3>
-    {state?.role_destinations? Object.entries(state.role_destinations).map(([role,route]) => <p key={role}>
-      <strong>
-        {role==='embedding'? 'Search':role==='transcription'? 'Transcription':'Answers'}
-      </strong>: {route?.error||(route?.provider==='local'? 'This Mac':`${route?.provider==='ollama'? 'Ollama':'Matching worker'} · ${route?.url||'Address unavailable'}${route?.model? ` · ${route.model}`:''}`)}
-      {route?.provider!=='local'&&!route?.error&&!route?.consent? ' · consent required':''}
-    </p>):<p>
-      {state? 'Review saved destinations in Settings.':'Checking saved routes…'}
-    </p>}
-    <button onClick={() => app.setup.openPanel()}>Processing setup</button>
-    <button onClick={() => execute('desktop-models')}>Prepare models</button>
-    <button onClick={() => execute('desktop-inference')}>Role Settings</button>
-  </section>;
-}
-function QueryTools({ app }: {
-  app: MediaWellController;
-}) {
-  const c=app.coverage;
-  return <div className="mw-query-tools">
 
-    <form onSubmit={e => { e.preventDefault(); void app.search(); }}>
-      <div className="query-box">
-        <Search size={18} />
-        <input
-          ref={app.queryInput}
-          aria-label="Search question"
-          value={app.query}
-          maxLength={2000}
-          onChange={e => app.setQuery(e.target.value)}
-          placeholder="Search speech and visual evidence…" />
-        {app.query&&<button type="button" aria-label="Clear query" onClick={() => app.setQuery('')}>
-          <X size={15} />
-        </button>}
-        <button type="submit" disabled={app.busy||!app.query.trim()||!app.desktop.state}>Search</button>
-      </div>
-    </form>
-    <details className="mw-query-details" open={app.view!=='media'}>
-      <summary>Scope, summary and coverage</summary>
-      <div className="mw-query-options">
-        <label>Scope <select aria-label="Search scope" value={app.scope} onChange={e => app.setScope(e.target.value)}>
-          <option value="">All library sources</option>
-          {app.recordings.map(r => <option key={r.id} value={r.id}>
-            {r.title}
-          </option>)}
-        </select>
-        </label>
-        <select aria-label="Search evidence" value={app.mode} onChange={e => app.setMode(e.target.value)}>
-          <option value="combined">Speech + visuals</option>
-          <option value="text">Speech</option>
-          <option value="frame">Visuals</option>
-        </select>
-        <button
-          className="answer-button"
-          disabled={app.busy||!app.query.trim()||!app.desktop.state}
-          onClick={() => void app.startResearch('ask')}>
-          <MessageSquare size={14} />Ask a question</button>
-      </div>
-      <div className="mw-summary-tools">
-        <label>Instructions <input
-          aria-label="Summary instructions"
-          value={app.instructions}
-          maxLength={2000}
-          onChange={e => app.setInstructions(e.target.value)}
-          placeholder="Focus or themes (optional)" />
-        </label>
-        <button
-          aria-label="Summarise whole source"
-          disabled={!app.scope||app.busy||!app.desktop.state}
-          onClick={() => void app.startResearch('summarise-source')}>Summarise source</button>
-        <button
-          aria-label="Summarise selected sources"
-          disabled={!app.summarySelection.length||app.busy||!app.desktop.state}
-          onClick={() => void app.startResearch('summarise-selected')}>Summarise {app.summarySelection.length} selected</button>
-      </div>
-      <p className="search-coverage" role="status">
-        {c? `${c.searchable} searchable · ${c.omitted} omitted in this scope (${c.pending} pending, ${c.failed} failed, ${c.ineligible} without matching evidence).`:'Checking coverage for this scope…'} Ranked matches are incomplete.</p>
-      {app.searchLabel&&<p className="mw-search-label">Results for “{app.searchLabel}” · {app.results.length} ranked matches · {app.searchSnapshot?.scope} · {app.searchSnapshot?.mediaKind}{app.searchSnapshot?.coverage ? ` · ${app.searchSnapshot.coverage.searchable} searchable, ${app.searchSnapshot.coverage.omitted} omitted at search time` : ''}{!app.results.length? '. No matches returned; this does not establish absence.':''}
-      </p>}
-    </details>
-  </div>;
-}
 /** Everything the window shows above its screens: the palette, the cheat sheet and the desktop panels. */
 function Overlays({ app,commands }: {
   app: MediaWellController;
@@ -284,19 +76,7 @@ async function engineAnswers() {
     catch { await new Promise(resolve => setTimeout(resolve,500)); }
   }
 }
-/** The earlier pages, one click from the new window until ticket 16 removes them. Same routes as their commands. */
-function earlierLinks(app: MediaWellController,from: 'start'|'folder'): EarlierLink[] {
-  return [
-    { id: 'research',label: 'Search and ask',run: () => app.switchView('research') },
-    { id: 'library',label: 'Library',run: () => app.switchView('library') },
-    { id: 'media',label: 'Media',run: () => app.switchView('media') },
-    { id: 'processing',label: 'Processing',run: () => { if(from==='start')
-          app.setAtStart(false);
-        app.setup.openPanel(); } },
-    { id: 'browse',label: 'Browse',run: () => app.switchView('browse') },
-    { id: 'get-started',label: 'Get started',run: () => app.setPanel('get-started') },
-  ];
-}
+
 type Place='files'|'models'|'shelf'|'find';
 export default function MediaWellApp() {
   const app=useMediaWell();
@@ -582,6 +362,12 @@ export default function MediaWellApp() {
       {overlays}
     </div>;
   }
+  const setupPanel=app.panel==='get-started'? null:<SetupPanel
+    setup={app.setup}
+    desktopState={app.desktop.state}
+    openSettings={section => void app.desktop.bridge?.openSettings?.(section)}
+    openModels={() => app.desktop.execute('desktop-models')}
+    workBlock={setupWorkBlock(app)} />;
   if(app.view==='folder'&&app.panel!=='get-started'&&session.current)
     return <div className="mw-app mw-view-folder">
       <VaultScreen
@@ -598,12 +384,7 @@ export default function MediaWellApp() {
         routes={sourceRoutes}
         onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }}
         banners={banners}
-        aside={<SetupPanel
-          setup={app.setup}
-          desktopState={app.desktop.state}
-          openSettings={section => void app.desktop.bridge?.openSettings?.(section)}
-          openModels={() => app.desktop.execute('desktop-models')}
-          workBlock={setupWorkBlock(app)} />} />
+        aside={setupPanel} />
       {overlays}
     </div>;
   if(app.view==='folder'&&app.panel!=='get-started')
@@ -615,212 +396,9 @@ export default function MediaWellApp() {
         earlier={earlierLinks(app,'folder')}
         onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }}
         banners={banners}
-        aside={<SetupPanel
-          setup={app.setup}
-          desktopState={app.desktop.state}
-          openSettings={section => void app.desktop.bridge?.openSettings?.(section)}
-          openModels={() => app.desktop.execute('desktop-models')}
-          workBlock={setupWorkBlock(app)} />}
+        aside={setupPanel}
         status={teaching.state.project==='example'? <><span className="mw-example-label">Synthetic teaching example</span><button type="button" className="fo-textbtn" disabled={teaching.pending} onClick={removeExample}>Remove example</button></>:null} />
       {overlays}
     </div>;
-  return <EarlierPages app={app} teaching={teaching} bindings={bindings} overlays={overlays} />;
-}
-/** The four earlier pages (Browse, Library, Research Desk, Media) and Get started, reached by command until they are removed. */
-function EarlierPages({ app,teaching,bindings,overlays }: {
-  app: MediaWellController;
-  teaching: ReturnType<typeof useTeaching>;
-  bindings: ReturnType<typeof registry.bindingsOf>;
-  overlays: ReactNode;
-}) {
-  const name=app.view==='browse'? 'Browse':app.view==='library'? 'Library':app.view==='research'? 'Research Desk':app.view==='media'? 'Media':'Folder';
-  const page=app.panel==='get-started';
-  const views=[{ id: 'browse',label: 'Browse',Icon: FolderOpen },{ id: 'library',label: 'Library',Icon: LayoutList },{ id: 'research',label: 'Research Desk',Icon: MessageSquare },{ id: 'media',label: 'Media',Icon: Film }] as const;
-  const viewButtons=views.map(({ id,label,Icon }) => <button
-    key={id}
-    aria-current={app.view===id? 'page':undefined}
-    onClick={() => app.switchView(id)}>
-    <Icon size={17} />
-    {label}
-  </button>);
-  return <div className={`mw-app mw-view-${app.view}`}>
-
-    <header className="mw-titlebar">
-      <img src={logo} alt="MultiWell" />
-      <strong>MultiWell <span>— {page? 'Get started':name}
-      </span>
-      </strong>
-      {teaching.state.project==='example'&&<span className="mw-example-label">Synthetic teaching example</span>}
-      {app.view==='browse'&&!page&&<nav className="mw-viewtabs" aria-label="Workspace views">
-        {viewButtons}
-      </nav>}
-      <div className="mw-title-actions">
-        <button onClick={() => { app.switchView('folder'); app.setAtStart(!(app.browse.active?.source==='folder')); }}>
-          <FolderOpen size={14} />New window
-        </button>
-        {teaching.visible&&<button
-          onClick={() => teaching.state.example==='open'? void teaching.change({ action: 'remove' }):app.setPanel('get-started')}
-          disabled={teaching.pending}>
-          <HelpCircle size={14} />
-          {teaching.state.example==='open'? 'Remove example':'Get started'}
-        </button>}
-        <button
-          data-setup-trigger
-          aria-expanded={app.setup.open}
-          onClick={() => app.setup.openPanel()}>
-          <Wrench size={14} />Processing{app.setup.running? ' · preparing':''}
-        </button>
-        <button onClick={() => app.setPanel('commands')}>
-          <Search size={14} />Commands <kbd>
-            {bindings.palette||'Unassigned'}
-          </kbd>
-        </button>
-        <button aria-label="Settings" onClick={() => void app.desktop.bridge?.openSettings?.()}>
-          <Settings2 size={17} />
-        </button>
-      </div>
-    </header>
-    {page? <TeachingPage app={app} teaching={teaching} />:<>
-
-      <div className={`mw-workspace${app.setup.open? ' mw-setup-open':''}`}>
-
-        {app.view!=='browse'&&<aside className="mw-rail">
-          <h2>Workspace</h2>
-          <nav aria-label="Workspace views">
-            {viewButtons}
-          </nav>
-          <>
-          <h3>Library</h3>
-          <label className="mw-filter">
-            <Search size={14} />
-            <input
-              ref={app.libraryInput}
-              aria-label="Find a recording"
-              placeholder="Filter library…"
-              value={app.filter}
-              onChange={e => app.setFilter(e.target.value)} />
-          </label>
-          <select
-            className="mw-sr-only"
-            aria-label="Media type"
-            value={app.mediaKind}
-            onChange={e => app.setMediaKind(e.target.value as MediaKind|'')}>
-            <option value="">All media</option>
-            <option value="audio">Audio</option>
-            <option value="video">Video</option>
-            <option value="image">Images</option>
-          </select>
-          {([{ id: '',label: 'All items',Icon: Library },{ id: 'audio',label: 'Audio',Icon: Radio },{ id: 'video',label: 'Video',Icon: Film },{ id: 'image',label: 'Images',Icon: Images }] as const).map(({ id,label,Icon }) => <button key={id} aria-pressed={app.mediaKind===id} onClick={() => app.setMediaKind(id)}>
-            <Icon size={15} />
-            {label}
-            <span>
-              {app.recordings.filter(r => !id||r.media_kind===id).length}
-            </span>
-          </button>)}
-          {app.view==='media'&&<div className="mw-source-picker">
-            {app.visible.map(r => <button key={r.id} aria-pressed={app.sourceId===r.id} onClick={() => void app.selectSource(r.id)}>
-              <MediaIcon kind={r.media_kind} />
-              {r.title}
-            </button>)}
-          </div>}
-          </>
-          <OperationalState app={app} />
-          <button className="mw-add" onClick={() => app.desktop.execute('desktop-archive')}>
-            <Plus size={16} />Add media</button>
-        </aside>}
-        <main className="mw-primary">
-          <h1 ref={app.heading} tabIndex={-1} className={app.view==='browse'? 'mw-sr-only':'mw-view-heading'}>
-            {name}
-          </h1>
-          {app.view!=='browse'&&<QueryTools app={app} />}
-          {app.error&&<div className="error-message" role="alert">
-            {app.error}
-            <button onClick={() => void app.refresh()}>Refresh library</button>
-          </div>}
-          {app.desktop.error&&<div className="error-message" role="alert">
-            {app.desktop.error}
-            <button onClick={() => app.desktop.execute('desktop-refresh')}>Retry connection</button>
-          </div>}
-          {app.preferences.storageError&&<p role="alert">
-            {app.preferences.storageError}
-          </p>}
-          {app.busy&&<p className="mw-working" role="status">
-            {app.research.busy? 'Research is reading and reconciling the declared evidence scope…':'Finding ranked evidence…'}
-          </p>}
-          {app.view==='browse'&&<MediaBrowser browse={app.browse} onManageLibrary={() => app.desktop.execute('desktop-archive')} onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }} />}
-          {app.view!=='browse'&&<div className="mw-primary-scroll">
-
-            {app.view==='library'&&<LibraryTable app={app} />}
-            {app.view==='research'&&<>
-              <ResearchPanel research={app.research} choose={app.choose} />
-              {!app.research.result&&<div className="mw-empty">
-                <MessageSquare size={26} />
-                <h2>No saved research selected</h2>
-                <p>Ask a question, summarise a whole source, or select sources in Library for a summary.</p>
-                <button onClick={() => app.switchView('library')}>Choose sources in Library</button>
-              </div>}
-              <EvidenceList app={app} />
-            </>}
-            {app.view==='media'&&<>
-              <div className="source-panel mw-media-stage">
-                <SourceInspection app={app} large />
-              </div>
-              <section className="mw-contact-sheet" aria-label="Image contact sheet">
-                {app.recordings.filter(r => r.media_kind==='image'&&(!app.mediaKind||app.mediaKind==='image')).map(r => <button key={r.id} onClick={() => void app.selectSource(r.id)}>
-                  {r.source_available !== false ? <img src={imagePreviewUrl(r, r.id)} alt={r.title} loading="lazy" /> : <MediaIcon kind="image" />}
-                  <span>
-                    {r.title}
-                  </span>
-                  <small>
-                    {r.width??'Unknown'} × {r.height??'Unknown'}
-                  </small>
-                </button>)}
-              </section>
-              <h3 className="mw-jump-heading">Jump points in matching sources</h3>
-              <EvidenceList app={app} />
-            </>}
-          </div>}
-        </main>
-        <SetupPanel
-          setup={app.setup}
-          desktopState={app.desktop.state}
-          openSettings={section => void app.desktop.bridge?.openSettings?.(section)}
-          openModels={() => app.desktop.execute('desktop-models')}
-          workBlock={setupWorkBlock(app)} />
-        {app.inspector&&app.view!=='browse'&&<aside className="source-panel mw-evidence">
-          <h2 className="mw-panel-heading">
-            {app.view==='media'? app.selected?.media_kind==='image'? 'Image evidence':'Transcript and evidence':'Evidence'}
-          </h2>
-          {app.view==='media'? <>
-            <div className="mw-transcript-side">
-              {app.selected?.media_kind!=='image'&&app.passages.map(p => <button
-                key={p.id}
-                aria-pressed={p.start!==null&&app.playbackTime>=p.start&&(p.end===null||app.playbackTime<p.end)}
-                onClick={() => app.choose(p)}>
-                <time>
-                  {stamp(p.start)}
-                </time>
-                {p.text||'No transcript in this interval.'}
-              </button>)}
-              {app.selected?.media_kind==='image'&&<p>Still image · {app.selected.width} × {app.selected.height}. No playback timeline.</p>}
-            </div>
-            <EvidenceList app={app} />
-          </>:<SourceInspection app={app} />}
-          {app.view==='library'&&<ResearchPanel research={app.research} choose={app.choose} />}
-        </aside>}
-      </div>
-      <footer className="mw-footer">
-        <span>
-          {app.status? `${app.status.coverage?.searchable??app.status.indexed} of ${app.recordings.length} sources searchable`:'Loading library…'}
-        </span>
-        <span>
-          {app.desktop.state?.job.state||'Connecting'} · {app.summarySelection.length} sources selected for summary</span>
-        <button onClick={() => app.setPanel('help')}>Keyboard shortcuts <kbd>
-          {bindings.cheat||'Unassigned'}
-        </kbd>
-        </button>
-      </footer>
-    </>}
-    {overlays}
-  </div>;
+  return <EarlierPages app={app} teaching={teaching} bindings={bindings} overlays={overlays} setupPanel={setupPanel} />;
 }
