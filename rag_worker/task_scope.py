@@ -10,6 +10,7 @@ import os
 import time
 
 from .browse_documents import has_sql_name
+from .recognition import READ_TEXT, is_reading_field
 from .vault_record import Original, RecordError, kind_for
 
 SAMPLE_SIZE = 5
@@ -124,7 +125,7 @@ def coverage(store):
             counts['waitingBy'][task] = counts['waitingBy'].get(task, 0) + number
         for task, number in row.accepted_by:
             counts['acceptedBy'][task] = counts['acceptedBy'].get(task, 0) + number
-        for field in row.machine:
+        for field in {READ_TEXT if is_reading_field(name) else name for name in row.machine}:
             counts['fields'][field] = counts['fields'].get(field, 0) + 1
     return {'kinds': kinds, 'unreadable_records': len(problems)}
 

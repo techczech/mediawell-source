@@ -81,7 +81,8 @@ def _changed_proposals(store, run, watch):
             return None
         except (RecordError, OSError):
             now = None
-        if now != record.meta['fingerprint'] or any(p.get('input_digest') != now for p in waiting):
+        if now is None or any(p.get('input_digest') != now or
+                              (not p.get('recognition_run') and now != record.meta['fingerprint']) for p in waiting):
             changed.append(path)
     return changed
 

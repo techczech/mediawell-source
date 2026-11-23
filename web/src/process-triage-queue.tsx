@@ -10,6 +10,9 @@ import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
 import type { Command } from './session-types';
 import { count, noun, taskBridge, type ReviewItem, type ReviewOffset, type ReviewPage } from './tasks-api';
+import { ReadingSourcePreview } from './reading-source';
+import { RecognitionProvenance, readingWords } from './recognition-provenance';
+import type { CollectionItem } from './mediawell-browse-state';
 import { vaultRefusal } from './vault-api';
 import './process-triage-queue.css';
 
@@ -18,7 +21,7 @@ export type Entry = { key: string; item: ReviewItem; proposal: Proposal };
 /** What happened to one proposal here. Accepted, rejected and gone are settled; a conflict waits for a reload. */
 export type Mark = { state: 'accepted' | 'rejected' | 'edited' | 'conflict' | 'refused' | 'gone'; says: string };
 /** The original behind a record path, when this window lists it. */
-export type Original = { name: string; previewUrl?: string | null; open: () => void };
+export type Original = { name: string; previewUrl?: string | null; open: (page?: number) => void; item?: CollectionItem };
 type Queue = { entries: Entry[]; marks: Record<string, Mark>; drafts: Record<string, string>; checked: string[] };
 
 const CONFLICT = 'The record changed since it was shown.';
@@ -26,6 +29,7 @@ const CONFLICT = 'The record changed since it was shown.';
 const STALE = /^(The record changed|This proposal changed)/;
 const EMPTY_QUEUE: Queue = { entries: [], marks: {}, drafts: {}, checked: [] };
 const keyOf = (path: string, proposal: string) => `${path}\u0000${proposal}`;
+const entryName = (entry: Entry) => nameOf(entry.item.path) + (entry.proposal.recognition?.page ? ` · page ${entry.proposal.recognition.page}` : '');
 const shown = (proposal: Proposal) => proposal.edited_text ?? proposal.text;
 const nameOf = (path: string) => path.split('/').pop() || path;
 /** A proposal a decision can still be made on: nothing saved yet, an edit saved, or a refusal that left it waiting. */
@@ -103,7 +107,8 @@ function useTriageQueue(vault: string, taskId: string, after: () => void) {
     try {
       const answer = await bridge.decideProposal(vault, taskId, entry.item.path, entry.proposal.id, action, entry.item.revision, text);
       if (!answer?.saved) return { state: 'refused', says: 'MultiWell did not save this decision.' };
-      return action === 'accept' ? { state: 'accepted', says: 'Accepted into the record.' }
+      return action === 'accept' ? { state: 'accepted', says: answer.indexPending
+        ? 'Saved. Exact words will refresh this reading when you search.' : 'Accepted into the record.' }
         : action === 'reject' ? { state: 'rejected', says: 'Rejected. The record keeps what it held.' }
           : { state: 'edited', says: 'Edit saved. It stays waiting until you accept it.' };
     } catch (e) {
@@ -124,6 +129,9 @@ function useTriageQueue(vault: string, taskId: string, after: () => void) {
     if (mark.state === 'edited') {
       setQueue(current => { const drafts = { ...current.drafts }; delete drafts[key]; return { ...current, drafts }; });
       await read(at.current, true);   // the edit changed the record: show it again at its new revision
+    } else if (entry.proposal.recognition && (mark.state === 'accepted' || mark.state === 'rejected')) {
+      // Other pages of this PDF share the record just written. Refresh their review revisions.
+      await read(at.current, true);
     }
     after();
   });
@@ -156,11 +164,12 @@ function useTriageQueue(vault: string, taskId: string, after: () => void) {
 
 function Source({ entry, original }: { entry: Entry; original?: (path: string) => Original | null }) {
   const found = original?.(entry.item.path) ?? null;
+  const page = entry.proposal.recognition?.page;
   return <div className="tq-source">
-    {found?.previewUrl && <img src={found.previewUrl} alt="" />}
-    <b>{found?.name ?? nameOf(entry.item.path)}</b>
+    <ReadingSourcePreview source={found} page={page} />
+    <b>{entryName(entry)}</b>
     <small>The original stays unchanged. Its fingerprint is checked again when you decide.</small>
-    <button type="button" className="vs-btn" disabled={!found} onClick={() => found?.open()}>Open original</button>
+    <button type="button" className="vs-btn" disabled={!found} onClick={() => found?.open(page ?? undefined)}>{page != null ? `Open page ${page}` : 'Open original'}</button>
     {!found && <small>This original is not listed in the connected folders right now.</small>}
   </div>;
 }
@@ -171,10 +180,13 @@ function Current({ entry, mark, draft, busy, waiting, more, onEdit, onDecide, on
 }) {
   const { item, proposal } = entry;
   const accepted = item.entries[proposal.field]?.active;
+  const reading = proposal.recognition;
+  const field = reading ? 'recognised text' : proposal.field;
+  const acceptedText = accepted && (reading ? readingWords(accepted.text, accepted.unavailable) : accepted.text);
   const edited = draft !== shown(proposal);
   const later = `${noun(waiting, 'proposal')} still waiting on this page${more ? ', and more on later pages' : ''}.`;
   const status = !mark ? 'No decision saved for this proposal.'
-    : mark.state === 'accepted' ? `Decision saved: accepted into this item's record. Only this proposal changed; ${later}`
+    : mark.state === 'accepted' ? reading ? `${mark.says} ${later}` : `Decision saved: accepted into this item's record. Only this proposal changed; ${later}`
       : mark.state === 'rejected' ? `Decision saved: rejected. This item's record keeps what it held; ${later}`
         : mark.state === 'conflict' ? 'Decisions on this item wait until you reload it.'
           : mark.state === 'refused' ? `Not saved: ${mark.says}` : mark.says;
@@ -182,24 +194,29 @@ function Current({ entry, mark, draft, busy, waiting, more, onEdit, onDecide, on
   return <div className="tq-current" data-state={state} data-proposal={entry.key}>
     <div className="tq-compare">
       <div className="tq-record">
-        <article className="tq-accepted"><h4>Accepted {proposal.field}</h4>
+        <article className="tq-accepted"><h4>Accepted {field}</h4>
           <small>{accepted ? `In the record · from ${accepted.model} · ${accepted.provider ?? 'on this Mac'}` : 'In the record'}</small>
-          <p>{accepted?.text ?? `No accepted ${proposal.field} yet.`}</p></article>
+          <p>{acceptedText ?? `No accepted ${field} yet.`}</p></article>
         <article className="tq-note"><h4>Your note</h4><small>Written by you, not by a model. Read only here.</small>
           <p>{item.notes?.trim() ? item.notes : 'No note on this item.'}</p>
           {item.notesLimited && <small>Showing the first 2,000 characters of your note.</small>}</article>
       </div>
-      <article className="tq-proposal"><h4>Proposed {proposal.field}</h4>
-        <small>{proposal.model} · {proposal.provider ?? 'on this Mac'} · instruction version {proposal.instruction_version} · {dateWords(proposal.generated_at)}</small>
-        {proposal.edited_text != null && <small>Edited by you. Not in the record until you accept it.</small>}
-        <textarea aria-label={`Proposed ${proposal.field} for ${nameOf(item.path)}`} value={draft} maxLength={32000} disabled={busy || !undecided(mark)} onChange={e => onEdit(e.target.value)} />
+      <article className="tq-proposal"><h4>Proposed {field}</h4>
+        {reading ? <>
+          <p className="tq-reading">{readingWords(proposal.text, reading.unavailable)}</p>
+          <RecognitionProvenance value={reading} />
+        </> : <>
+          <small>{proposal.model} · {proposal.provider ?? 'on this Mac'} · instruction version {proposal.instruction_version} · {dateWords(proposal.generated_at)}</small>
+          {proposal.edited_text != null && <small>Edited by you. Not in the record until you accept it.</small>}
+          <textarea aria-label={`Proposed ${field} for ${nameOf(item.path)}`} value={draft} maxLength={32000} disabled={busy || !undecided(mark)} onChange={e => onEdit(e.target.value)} />
+        </>}
       </article>
     </div>
     {mark?.state === 'conflict' && <div className="pt-notice warn tq-conflict" role="alert">{CONFLICT} <button type="button" className="vs-btn" disabled={busy} onClick={onReload}>Reload latest record</button></div>}
     {undecided(mark) && <div className="pt-actions tq-decide">
-      <button type="button" className="vs-btn pri" disabled={busy || edited} onClick={() => onDecide('accept')}>Accept this proposal</button>
-      <button type="button" className="vs-btn" disabled={busy} onClick={() => onDecide('reject')}>Reject this proposal</button>
-      <button type="button" className="vs-btn" disabled={busy || !edited || !draft.trim()} onClick={() => onDecide('edit', draft)}>Save edit for review</button>
+      <button type="button" className="vs-btn pri" disabled={busy || edited || reading?.unavailable} onClick={() => onDecide('accept')}>{reading ? 'Accept reading' : 'Accept this proposal'}</button>
+      <button type="button" className="vs-btn" disabled={busy} onClick={() => onDecide('reject')}>{reading ? 'Discard reading' : 'Reject this proposal'}</button>
+      {!reading && <button type="button" className="vs-btn" disabled={busy || !edited || !draft.trim()} onClick={() => onDecide('edit', draft)}>Save edit for review</button>}
     </div>}
     {undecided(mark) && edited && <small>Save the edit first: Accept takes the proposal as it is saved.</small>}
     <p className="tq-status" role="status" data-decision-status>{status}</p>
@@ -210,8 +227,8 @@ function Current({ entry, mark, draft, busy, waiting, more, onEdit, onDecide, on
 const TAG: Record<Mark['state'], string> = { accepted: 'Accepted', rejected: 'Rejected', edited: 'Edited', conflict: 'Record changed', refused: 'Not saved', gone: 'No longer waiting' };
 const COMMANDS: Record<string, string> = { 'triage-accept': 'Accept this proposal', 'triage-reject': 'Reject this proposal', 'triage-next': 'Show next proposal' };
 
-function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, onOrganise }: {
-  vault: string; taskId: string; waitingCount: number | null; work: ModelWork;
+function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, onOrganise, reading }: {
+  vault: string; taskId: string; waitingCount: number | null; work: ModelWork; reading?: boolean;
   original?: (path: string) => Original | null; onCommands?: (commands: Command[]) => void; onOrganise?: () => void;
 }) {
   const q = useTriageQueue(vault, taskId, () => void work.reload());
@@ -229,7 +246,7 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
   const decide = (key: string, action: 'accept' | 'edit' | 'reject', text?: string) => { setPicked(key); void q.decide(key, action, text); };
   const bulk = (action: 'accept' | 'reject') => { if (current) setPicked(current.key); void q.bulk(action); };
   const canDecide = !!current && undecided(marks[current.key]) && !q.busy;
-  const canAccept = canDecide && (drafts[current!.key] ?? shown(current!.proposal)) === shown(current!.proposal);
+  const canAccept = canDecide && !current!.proposal.recognition?.unavailable && (drafts[current!.key] ?? shown(current!.proposal)) === shown(current!.proposal);
 
   // Accept, Reject and Next as registered commands (shared/mediawell-shell.mjs), present only when they can act.
   const run = useRef<Record<string, () => void>>({});
@@ -255,8 +272,8 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
       <ul className="tq-list">{entries.map(entry => {
         const mark = marks[entry.key];
         return <li key={entry.key} className={entry === current ? 'on' : undefined}>
-          <input type="checkbox" aria-label={`Check ${nameOf(entry.item.path)}`} checked={q.queue.checked.includes(entry.key)} disabled={!undecided(mark)} onChange={e => q.check(entry.key, e.target.checked)} />
-          <button type="button" className="tq-pick" aria-current={entry === current ? 'true' : undefined} onClick={() => setPicked(entry.key)}>{nameOf(entry.item.path)}</button>
+          {!reading && <input type="checkbox" aria-label={`Check ${entryName(entry)}`} checked={q.queue.checked.includes(entry.key)} disabled={!undecided(mark)} onChange={e => q.check(entry.key, e.target.checked)} />}
+          <button type="button" className="tq-pick" aria-current={entry === current ? 'true' : undefined} onClick={() => setPicked(entry.key)}>{entryName(entry)}</button>
           {mark && <small className={`tq-tag ${mark.state}`}>{TAG[mark.state]}</small>}
         </li>;
       })}</ul>
@@ -274,13 +291,13 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
       {current ? <Current key={current.key} entry={current} mark={marks[current.key]} draft={drafts[current.key] ?? shown(current.proposal)} busy={q.busy} waiting={waiting} more={more}
         onEdit={text => q.edit(current.key, text)} onDecide={(action, text) => decide(current.key, action, text)} onReload={() => void q.reload()} onNext={next} />
         : q.meta && <p>Nothing on this page can be decided here.</p>}
-      <div className="tq-bulk">
+      {!reading && <div className="tq-bulk">
         <p data-bulk-count>{noun(chosen.length, 'proposal')} selected{left > 0 ? `. ${noun(left, 'checked proposal')} ${left === 1 ? 'is' : 'are'} left out: edited and not saved, or waiting for a reload.` : ''}</p>
         <div className="pt-actions">
           <button type="button" className="vs-btn" disabled={q.busy || !chosen.length} onClick={() => bulk('accept')}>Accept checked ({count(chosen.length)})</button>
           <button type="button" className="vs-btn" disabled={q.busy || !chosen.length} onClick={() => bulk('reject')}>Reject checked ({count(chosen.length)})</button>
         </div>
-      </div>
+      </div>}
       {onOrganise && <button type="button" className="vs-btn" onClick={onOrganise}>Organise accepted records</button>}
     </section>
   </div>;
@@ -294,11 +311,12 @@ export function TriageView({ vault, work, view, go, back, original, onCommands, 
   const lines = (work.view?.lines ?? []).filter(line => line.task.review && (line.waitingCount > 0 || line.task.id === view.taskId));
   const taskId = view.taskId ?? lines.find(line => line.waitingCount > 0)?.task.id;
   const line = work.view?.lines.find(entry => entry.task.id === taskId);
-  return <section className="pt-view tq" aria-label="Triage">
-    <div className="pt-actions"><h2>Triage — keep, edit or reject</h2><button type="button" onClick={back}>Back to worklist</button></div>
+  const reading = line?.task.output.kind === 'read_text';
+  return <section className="pt-view tq" aria-label={reading ? 'Review results' : 'Triage'}>
+    <div className="pt-actions"><h2>{reading ? 'Review results' : 'Triage — keep, edit or reject'}</h2><button type="button" onClick={back}>Back to worklist</button></div>
     {lines.length > 0 && <div className="tq-tasks" role="group" aria-label="Task to review">{lines.map(entry =>
       <button key={entry.task.id} type="button" className="vs-btn" aria-pressed={entry.task.id === taskId} onClick={() => go({ at: 'triage', taskId: entry.task.id })}>{entry.task.name} · {count(entry.waitingCount)} waiting</button>)}</div>}
-    {taskId ? <TaskQueue key={taskId} vault={vault} taskId={taskId} waitingCount={line ? line.waitingCount : null} work={work} original={original} onCommands={onCommands} onOrganise={onOrganise} />
+    {taskId ? <TaskQueue key={taskId} vault={vault} taskId={taskId} reading={reading} waitingCount={line ? line.waitingCount : null} work={work} original={original} onCommands={onCommands} onOrganise={onOrganise} />
       : <div className="tq-empty" data-state="empty">
         <p className="pt-big">{work.loaded ? 'No proposals waiting in this vault.' : 'Reading this vault’s tasks…'}</p>
         {work.loaded && <p>Review is complete. Organisation remains available.</p>}

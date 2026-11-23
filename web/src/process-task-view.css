@@ -25,3 +25,5 @@
 .pt-reading h4{margin:0}
 .pt-reading p{white-space:pre-wrap;overflow-wrap:anywhere}
 .pt-reading small{overflow-wrap:anywhere}
+
+.pt-reading canvas { max-width: 100%; height: auto !important; }

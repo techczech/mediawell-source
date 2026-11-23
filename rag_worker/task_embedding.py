@@ -106,10 +106,11 @@ def same_original(store, path, fingerprint):
     if _verified.get(key) == fingerprint:
         return True
     found = store.identify(path).fingerprint
-    if key == (current_vault(), path, *store.file_key(path)):
-        while len(_verified) >= VERIFIED_LIMIT:
-            _verified.pop(next(iter(_verified)))
-        _verified[key] = found
+    if key != (current_vault(), path, *store.file_key(path)):
+        return False
+    while len(_verified) >= VERIFIED_LIMIT:
+        _verified.pop(next(iter(_verified)))
+    _verified[key] = found
     return found == fingerprint
 
 

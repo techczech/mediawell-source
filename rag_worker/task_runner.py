@@ -8,6 +8,7 @@ from pathlib import Path
 from . import task_execution, task_run_control
 from .desktop_config import DesktopError
 from .exact_text import record_says
+from .recognition import READ_TEXT, reading_citation
 from .task_embedding import same_original, still_reachable, still_said
 from .task_records import TaskRecordViews
 from .task_reports import TaskReceipts
@@ -151,7 +152,15 @@ def _words_reachable(store, hit, paths):
         if not (hit['path'].split('/')[0] in store.folders and readable(hit['path'])):
             return False
         record = store.load(hit['path'])
-        return record is not None and record_says(record, hit) and same_original(store, hit['path'], record.meta['fingerprint'])
+        if record is None or not record_says(record, hit):
+            return False
+        if source == f'record:{READ_TEXT}':
+            citation = reading_citation(hit.get('_anchor', ''))
+            if citation is None or not same_original(store, hit['path'], citation[2]):
+                return False
+            current = store.load(hit['path'])
+            return current is not None and record_says(current, hit)
+        return same_original(store, hit['path'], record.meta['fingerprint'])
     except (OSError, RecordError):
         return False
 
@@ -196,13 +205,13 @@ def _watch(place):
 
 
 VERBS = {'archiveItems': ('offset', 'tag', 'kinds'), 'reviewItems': ('taskId', 'offset'), 'decideProposal': ('taskId', 'path', 'proposalId', 'action', 'revision', 'text'), 'list': (), 'get': ('taskId',), 'create': ('spec',), 'edit': ('taskId', 'changes'), 'run': ('taskId', 'runId'),
-         'sample': ('taskId', 'candidates'), 'status': ('runId',), 'pause': ('runId',), 'stop': ('runId',),
+         'sample': ('taskId', 'candidates', 'sampleTarget'), 'status': ('runId',), 'pause': ('runId',), 'stop': ('runId',),
          'failures': ('runId', 'offset', 'reason'), 'failureReasons': ('runId',), 'outstandingFailures': ('taskId', 'offset', 'reason'), 'outstandingReasons': ('taskId',), 'retryItems': ('taskId', 'runId', 'paths'), 'askRetry': ('taskId', 'runId', 'paths'),
          'runItems': ('runId', 'offset'), 'runSummary': ('runId',), 'sampleResults': ('runId',), 'acceptSample': ('runId',), 'coverage': (), 'receipt': ('taskId',), 'receipts': (), 'reask': ('taskId', 'path'),
          'timeRange': ('taskId', 'scope', 'model'), 'tick': ('idleSeconds',), 'models': ('kind',),
-         'askRun': ('taskId', 'runId'), 'askSample': ('taskId', 'candidates'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',),
+         'askRun': ('taskId', 'runId'), 'askSample': ('taskId', 'candidates', 'sampleTarget'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',),
          'searchPlan': (), 'searchReadiness': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',),
-         'itemRecord': ('path',), 'recordStates': ('paths',),
+         'itemRecord': ('path', 'page'), 'recordStates': ('paths',),
          'organisations': (), 'saveOrganisation': ('entry', 'revision'), 'removeOrganisation': ('id', 'revision'), 'setCategories': ('path', 'tags', 'revision')}
 VERBS.update(importPageXml=('path', 'xml'), decidePageXml=('path', 'proposalId', 'action', 'revision'))
 # These reads do not admit work. Folder walks and readiness hold no control lock (browse_api).

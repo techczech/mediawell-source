@@ -26,10 +26,12 @@ import re
 import sqlite3
 import unicodedata
 
+from .recognition import READ_TEXT, is_reading_field, reading_citation, reading_field, reading_index_entry
+
 TABLE = '''CREATE VIRTUAL TABLE IF NOT EXISTS exact_text USING fts5(
     path UNINDEXED, kind UNINDEXED, source UNINDEXED, anchor UNINDEXED, text,
     tokenize = 'unicode61 remove_diacritics 2')'''
-VERSION = 'exact-text-2'            # how rows are made: a new value rebuilds every table on its next query
+VERSION = 'exact-text-3'            # how rows are made: a new value rebuilds every table on its next query
 SIGNATURE_KEY = 'exact-text-signature'
 WINDOW = 240                        # characters of a result's text returned around its first match
 MAX_TERMS = 32
@@ -68,6 +70,12 @@ def texts_of(tags, notes, machine):
 
 def _record_texts(tags, notes, machine):
     from .timed_transcript import cues_of
+    for field, reading in sorted((machine or {}).items()):
+        if not is_reading_field(field) or not isinstance(reading, dict):
+            continue
+        text, anchor = reading.get('text'), reading.get('anchor')
+        if isinstance(text, str) and text.strip() and isinstance(anchor, str) and reading_citation(anchor):
+            yield f'record:{READ_TEXT}', anchor, text
     for source, text in texts_of(tags, notes, machine):
         cues = cues_of(text) if source == 'record:transcript' else []
         if cues:
@@ -79,8 +87,16 @@ def _record_texts(tags, notes, machine):
 
 def record_says(record, hit):
     """Whether an item's record, as read now, still holds the text a record result was found in."""
+    source, anchor = hit['match']['source'], hit.get('_anchor', '')
+    if source == f'record:{READ_TEXT}':
+        citation = reading_citation(anchor)
+        if citation is None:
+            return False
+        field = reading_field(citation[0])
+        active = (record.machine_entry(field) or {}).get('active') or {}
+        return reading_index_entry(field, record.reading_value(active)) == {'anchor': anchor, 'text': hit['_text']}
     row = record.row('')
-    return (hit['match']['source'], hit.get('_anchor', ''), hit['_text']) in _record_texts(row.tags, row.notes, row.machine)
+    return (source, anchor, hit['_text']) in _record_texts(row.tags, row.notes, row.machine)
 
 
 def _has(db, table):
@@ -168,7 +184,7 @@ def replace_records(db, rows):
         return
     db.execute(f"DELETE FROM exact_text WHERE path IN ({','.join('?' for _ in rows)}) AND source NOT IN ({','.join('?' for _ in SPOKEN)})", (*rows, *SPOKEN))
     db.executemany('INSERT INTO exact_text(path,kind,source,anchor,text) VALUES(?,?,?,?,?)',
-                   [(path, row.kind, source, anchor, text) for path, row in sorted(rows.items()) if row is not None for source, anchor, text in _record_texts(row.tags, row.notes, row.machine)])
+                   [(path, row.kind, source, anchor, text) for path, row in sorted(rows.items()) if row is not None for source, anchor, text in _record_texts(row.tags, row.notes, row.machine | row.readings)])
 
 
 def mark_current(db):
@@ -283,6 +299,14 @@ def search(db, terms, kinds, limit, folders):
             if row['source'] == 'record:transcript' and anchor:
                 start, end = map(float, anchor.split(':'))
                 place = {'start': start, 'end': end}
+            if row['source'] == f'record:{READ_TEXT}':
+                citation = reading_citation(anchor)
+                if citation is None:
+                    continue
+                page, revision, _source = citation
+                common['match']['readingRevision'] = revision
+                if page is not None:
+                    place = {'page': page}
             name = row['path'].rsplit('/', 1)[-1]
             hit_id = f"{row['path']}#{row['source']}" + (f'@{anchor}' if anchor else '')
             hits.append(common | {'id': hit_id, 'path': row['path'], 'name': name, 'kind': row['kind'],

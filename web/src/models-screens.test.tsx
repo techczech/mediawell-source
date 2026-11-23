@@ -43,7 +43,7 @@ const GB = 1e9;
 // ---- the fake world, rebuilt for each scene ----
 const calls: string[] = [];
 /** What `sample` was asked to try and what `edit` was asked to change, in order. */
-const sampled: unknown[][] = [], edits: { id: string; changes: Partial<TaskSpec> }[] = [];
+const sampled: unknown[][] = [], sampleTargets: {path: string; page?: number}[] = [], edits: { id: string; changes: Partial<TaskSpec> }[] = [];
 type SampleAnswer = Awaited<ReturnType<TaskBridge['sampleResults']>>;
 type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
@@ -58,6 +58,7 @@ const OCR = { source: 'mlx-recognition', id: 'ocr-' + 'a'.repeat(32) };
 const SAMPLE_PICTURES = [
   { path: 'synthetic/picture.jpg', name: 'First picture' },
   { path: 'synthetic/second.jpg', name: 'Second picture' },
+  { path: 'synthetic/scan.pdf', name: 'Scanned notes' },
 ];
 const OCR_REVISION = '7'.repeat(40);
 const OCR_MODEL = { id: OCR.id, repo: 'mlx-community/PaddleOCR-VL-4bit', name: 'PaddleOCR-VL', revision: OCR_REVISION,
@@ -334,10 +335,12 @@ window.archiveDesktop = {
       if (spec.output.kind === 'read_text') Object.assign(row, { ...spec, output: { kind: 'read_text', field: 'read_text' } });
       W.tasks.push(row); return row; },
     edit: async (_vault: string, id: string, changes: Partial<TaskSpec>) => { if(Object.keys(changes).some(key=>!['name','instruction','model','output','scope','review','schedule'].includes(key)))throw Error('Unexpected edit field');calls.push(`edit:${id}`); edits.push({ id, changes: structuredClone(changes) }); const row=W.tasks.find(t=>t.id===id)!;Object.assign(row,changes);return row; },
-    sample: async (_vault:string,id:string,candidates?:unknown[]) => {calls.push(`sample:${id}:${candidates?.length ?? 1}`);sampled.push(structuredClone(candidates ?? []));
+    sample: async (_vault:string,id:string,candidates?:unknown[], sampleTarget?: {path: string; page?: number}) => {calls.push(`sample:${id}:${candidates?.length ?? 1}`);sampled.push(structuredClone(candidates ?? []));
       // The engine keeps the same sample items across tries: a new try answers with the candidates it was given.
-      const scope = W.tasks.find(task => task.id === id && task.output.kind === 'read_text')?.scope;
-      if (W.sample && scope?.type === 'item' && typeof scope.path === 'string') W.sample.items[0].path = scope.path;
+      if (W.sample && sampleTarget) {
+        sampleTargets.push(sampleTarget);
+        Object.assign(W.sample.items[0], sampleTarget);
+      }
       if (W.sample && candidates) W.sample = { ...W.sample, candidates: structuredClone(candidates) as SampleAnswer['candidates'], items: W.sample.items.filter(item => item.candidate < candidates.length).map(item => ({ ...item, state: 'done', reason: null, result: item.result ?? { text: 'A new candidate description.' } })) };
       return {...run('finished',2,0),runId:'sample-one'};},
     acceptSample: async (_vault: string, id: string) => { calls.push(`acceptSample:${id}`); return { saved: true }; },
@@ -555,18 +558,27 @@ async function checks() {
   const recognitionOffers = document.querySelector<HTMLSelectElement>('.pt-task-needs select')!;
   check([...recognitionOffers.options].filter(option => !option.disabled).map(option => option.value).join() === `${OCR.source}:${OCR.id}`, 'The Read text picker lists only offers for Read text that run on this Mac');
   select(recognitionOffers, `${OCR.source}:${OCR.id}`);
-  const picturePicker = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-main select')].find(node => node.labels?.[0].textContent?.startsWith('Sample picture'))!;
+  const scopePicker = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-main select')].find(node => node.labels?.[0].textContent?.startsWith('Works on'))!;
+  select(scopePicker, 'both');
+  const picturePicker = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-main select')].find(node => node.labels?.[0].textContent?.startsWith('Sample source'))!;
   check(picturePicker.value === SAMPLE_PICTURES[0].path, 'Read text shows the first picture as the default');
   select(picturePicker, SAMPLE_PICTURES[1].path);
   await delay(60); await click('Try on one picture');
   const chosenScope = W.tasks.find(task => task.output.kind === 'read_text')?.scope;
-  check(chosenScope?.type === 'item' && chosenScope.path === SAMPLE_PICTURES[1].path, 'Try saves the selected second picture as the task item scope');
+  check(chosenScope?.type === 'kind' && JSON.stringify(chosenScope.kinds) === JSON.stringify(['image', 'pdf']) && sampleTargets.at(-1)?.path === SAMPLE_PICTURES[1].path, 'Trying a chosen picture retains the task’s mixed scope');
   check(await until(() => buttons('Accept reading').length === 1), 'A completed Read text sample offers acceptance');
   const reading = document.querySelector('[aria-label="Read text sample"]');
   check(!!reading?.textContent?.includes('second.jpg'), 'Sample result names the selected picture');
   check(!!reading?.textContent?.includes('<b>Amber lighthouse</b>\nPaper boat') && !reading?.querySelector('p b'), 'Sample preserves line breaks and displays model text literally');
   await click('Accept reading');
   check(calls.includes('acceptSample:sample-one') && text().includes('Accepted reading'), 'Accept keeps the completed reading through the task bridge');
+  select(picturePicker, SAMPLE_PICTURES[2].path);
+  await until(() => buttons('Try on one PDF page').length > 0);
+  await click('Try on one PDF page');
+  check(sampleTargets.at(-1)?.path === SAMPLE_PICTURES[2].path && sampleTargets.at(-1)?.page === 1, 'Trying a PDF submits one page separately from the saved scope');
+  check(await until(() => text().includes('scan.pdf · page 1')), 'The sample identifies the chosen PDF page');
+  await click('Run task');
+  check(calls.includes('run:new-task') && calls.includes('view:running'), 'Running Read text uses the task queue and opens progress');
   // Process and triage: real task configuration and review, no implicit run.
   await scene('work-fresh', 'Process and triage');
   check(document.querySelectorAll('.pt-row').length === 4, 'one worklist contains the four starter outcomes');

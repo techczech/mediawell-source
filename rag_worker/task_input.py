@@ -108,9 +108,9 @@ def _document(store, identity, keep, record=True):
 
 
 @contextmanager
-def _reading_pages(fill, fingerprint=None):
+def _reading_pages(fill, fingerprint=None, *, text=True, count=None):
     try:
-        with open_pages(fill, fingerprint) as pages:
+        with (open_pages(fill, fingerprint) if text else open_pages(fill, fingerprint, text=False, count=count)) as pages:
             yield pages
     except LockedPdf:
         raise ItemFailed(LOCKED) from None
@@ -122,9 +122,9 @@ def _reading_pages(fill, fingerprint=None):
         raise ItemFailed(_reason_for(error)) from None
 
 
-def open_pdf(store, identity):
+def open_pdf(store, identity, *, text=True, count=None):
     """An item's pages, proven to be of the bytes fingerprinted. A damaged PDF fails this item alone."""
-    return _reading_pages(lambda descriptor: store.copy_original(identity.path, descriptor, INPUT_MAX), identity.fingerprint)
+    return _reading_pages(lambda descriptor: store.copy_original(identity.path, descriptor, INPUT_MAX), identity.fingerprint, text=text, count=count)
 
 
 class _NoPdf(Exception):

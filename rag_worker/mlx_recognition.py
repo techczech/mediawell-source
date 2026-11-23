@@ -107,7 +107,7 @@ class MLXRecognitionSource:
         except DesktopError as error:
             raise ModelRefused(str(error)) from None
         return ModelInfo(row['name'], frozenset({'image'}), THIS_MAC, pictures=local_pictures(),
-                         outputs=frozenset({READ_TEXT}), packages_ready=self._packages_ready())
+                         outputs=frozenset({READ_TEXT}), packages_ready=self._packages_ready(), recognition_version=row['revision'])
 
     @staticmethod
     def _packages_ready():

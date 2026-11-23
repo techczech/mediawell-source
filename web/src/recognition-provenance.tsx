@@ -1,5 +1,9 @@
 import type { RecognitionProvenance as Provenance } from './tasks-api';
 
+export function readingWords(text: string, unavailable?: boolean) {
+  return unavailable ? 'This reading is unavailable.' : text || 'No text found';
+}
+
 export function RecognitionProvenance({ value }: { value: Provenance }) {
   const imported = value.method === 'page_xml_import';
   const day = new Date(value.completed_at);

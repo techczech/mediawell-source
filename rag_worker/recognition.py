@@ -1,8 +1,9 @@
-"""Typed one-image recognition, from the checked original to a reviewable result."""
+"""Typed picture and PDF-page recognition, from the checked original to a reviewable result."""
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from functools import cached_property
 from hashlib import sha256
+import re
 from io import BytesIO
 from typing import Callable, Literal
 
@@ -13,6 +14,37 @@ VISION_INSTRUCTION = ('Transcribe exactly as written. Do not normalise spelling 
 VISION_REVISION = 'vision-transcription-1'
 PAGE_TOKENS = 8192
 MAX_TEXT = 64_000
+
+
+def reading_field(page=None):
+    return READ_TEXT if page is None else f'{READ_TEXT}_page_{page}'
+
+
+def is_reading_field(field):
+    return field == READ_TEXT or isinstance(field, str) and re.fullmatch(r'read_text_page_(?:[1-9][0-9]{0,3}|10000)', field) is not None
+
+
+def page_of_field(field):
+    return int(field.rsplit('_', 1)[-1]) if field != READ_TEXT and is_reading_field(field) else None
+
+
+def reading_index_entry(field, active):
+    """The accepted revision and the source bytes it read, bound into a literal-search anchor."""
+    provenance = active.get('recognition')
+    if not is_reading_field(field) or not isinstance(provenance, dict) or provenance.get('unavailable'):
+        return None
+    page = page_of_field(field) or 0
+    revision, source = active.get('id'), provenance.get('source_revision')
+    if (not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{20}', revision)
+            or not isinstance(source, str) or not re.fullmatch(r'[0-9a-f]{64}', source)
+            or source != active.get('input_digest')):
+        return None
+    return {'anchor': f'{page}:{revision}:{source}', 'text': active.get('text', '')}
+
+
+def reading_citation(anchor):
+    match = re.fullmatch(r'(0|[1-9][0-9]{0,3}|10000):([0-9a-f]{20}):([0-9a-f]{64})', anchor)
+    return (int(match[1]) or None, match[2], match[3]) if match else None
 
 
 @dataclass(frozen=True)
@@ -80,12 +112,22 @@ class RecognitionResult:
     confidence: dict | None = None
 
 
-def page_of(store, identity, suffix):
-    from .task_input import item_content
+def page_of(store, identity, suffix, number=None, *, pdf=None):
+    from .task_input import item_content, open_pdf
+    from .task_models import ItemFailed
 
     def raster():
-        return _raster(item_content(store, identity), suffix)
-    return RecognitionPage(identity.path, identity.fingerprint, raster)
+        if number is None:
+            return _raster(item_content(store, identity), suffix)
+        if pdf is not None:
+            return _raster(pdf.picture(identity, number), '.jpg')
+        with open_pdf(store, identity, text=False) as pages:
+            if not 1 <= number <= pages.count:
+                raise ItemFailed('This PDF has no page with that number. Choose another page.')
+            drawn = pages.picture(number, read_ahead=1)
+        return _raster(drawn, '.jpg')
+
+    return RecognitionPage(identity.path, identity.fingerprint, raster, number)
 
 
 def _raster(data, suffix):

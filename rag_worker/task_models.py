@@ -117,6 +117,7 @@ class ModelInfo:
     record_name: str | None = None  # provenance label when a source has a separate display name
     outputs: frozenset[str] = DEFAULT_OUTPUTS
     packages_ready: bool | None = None
+    recognition_version: str | None = None
 
 
 @dataclass(frozen=True)
