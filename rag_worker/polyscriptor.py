@@ -83,9 +83,19 @@ def _catalogue():
     return (Path(model_home) if model_home else DATA) / 'desktop-polyscriptor.json'
 
 
+def _settings():
+    state = read_json(_catalogue(), {})
+    return state if isinstance(state, dict) else {}
+
+
 def connections():
-    rows = read_json(_catalogue(), {})
+    rows = _settings().get('connections')
     return rows if isinstance(rows, dict) else {}
+
+
+def history():
+    entries = _settings().get('history')
+    return entries if isinstance(entries, list) else []
 
 
 def _snapshot(connection):
@@ -105,11 +115,8 @@ def _connection(id):
 
 
 def _record(rows, action, connection):
-    history = DATA / 'desktop-settings-history.json'
-    entries = read_json(history, [])
-    private_json(_catalogue(), rows)
-    private_json(history, [*entries, {'time': time(), 'action': action, 'label': connection['label'],
-                                    'origin': connection['origin']}][-100:])
+    entry = {'time': time(), 'action': action, 'label': connection['label'], 'origin': connection['origin']}
+    private_json(_catalogue(), {'connections': rows, 'history': [*history(), entry][-100:]})
 
 
 async def _exchange(client, origin, method, route, *, seconds=CALL_SECONDS, check=None, **kwargs):
@@ -233,6 +240,8 @@ def check(label, origin, local, key=None):
 
 
 def save(id, label, origin, local, has_key):
+    if local is not True:
+        raise DesktopError(LOCAL_ONLY)
     rows = connections()
     if id in rows or len(rows) >= MAX_CONNECTIONS:
         raise DesktopError('Remove an unused engine server connection before adding another.')

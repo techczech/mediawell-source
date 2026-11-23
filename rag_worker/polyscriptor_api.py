@@ -42,7 +42,7 @@ def check(request: Probe):
 
 
 def control(operation):
-    # Share the settings/history write lock with the existing Read text model catalogue.
+    # Serialize Settings updates through the desktop controls.
     from .desktop_api import safe_control
     return safe_control(operation)
 

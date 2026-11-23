@@ -49,7 +49,8 @@ export type SearchPlan = SearchReadiness & {
   time: { measured: boolean; items: number; low_seconds?: number; high_seconds?: number }; runs: 'this-mac'; leaves: false;
   rebuild: { needed: boolean; vectors: number; cost: string };
 };
-export type OfferedModel = { source: string; id: string; name: string; reads: Kind[]; runs: string; provider: string | null; issue: string | null; outputs?: string[]; packages_ready?: boolean | null };
+export type OfferedModel = { source: string; id: string; name: string; reads: Kind[]; runs: string; provider: string | null; issue: string | null; outputs?: string[]; packages_ready?: boolean | null;
+  recognition_connection?: { id: string; label: string; engine: string; material: string[]; scripts: string[] } };
 export type Offers = { models: OfferedModel[]; states: Record<string, string> };
 export type Service = { id: string; company: string; key: boolean };
 export type Shelf = Offers & { services: Service[] };
@@ -519,7 +520,7 @@ export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; 
  *  characters; `shortened` says when anything was. Read only: nothing here can change the record. */
 export type RecognitionProvenance = {
   engine: string; model_id: string; model_version: string | null; instruction_revision: string; completed_at: string;
-  destination: string; engine_version?: string | null; method?: string; record_entry?: string;
+  destination: string; model_name?: string; connection_label?: string; engine_version?: string | null; method?: string; record_entry?: string;
 };
 export type AcceptedEntry = { field: string; text: string; model: string; provider: string | null; instructionVersion: string; generatedAt: string; recognition?: RecognitionProvenance };
 export type ItemRecord = {

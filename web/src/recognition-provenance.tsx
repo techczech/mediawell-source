@@ -5,7 +5,8 @@ export function RecognitionProvenance({ value }: { value: Provenance }) {
   return <small data-part="provenance">
     {[
       [value.engine, value.engine_version].filter(Boolean).join(' '),
-      value.model_id,
+      value.connection_label && value.connection_label !== value.engine ? value.connection_label : '',
+      value.model_name && value.model_name !== value.model_id ? `${value.model_name} (${value.model_id})` : value.model_id,
       value.model_version ?? 'Version not reported',
       value.method === 'vision_transcription' ? 'Vision model transcription' : 'Text recognition',
       `Instruction ${value.instruction_revision}`,

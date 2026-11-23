@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr
 from .desktop_config import (DesktopError, candidate_settings, private_json, public_settings,
                              read_json, save_settings)
 from .desktop_jobs import JobManager, PENDING_PREDICATE, required_processing_roles
+from . import polyscriptor
 from .desktop_models import CATALOGUE, model_state
 from .storage import DATA, database, index_root
 from .media_catalogue import coverage
@@ -113,11 +114,12 @@ def state():
     activity = manager.activity() or {}
     index = index_status()
     ready = index["compatible"] and route_ready and all(any(row['id'] == role and row['status'] == 'ready' and row.get('packages_ready', False) for row in models) for role in local_models)
+    history = read_json(DATA / "desktop-settings-history.json", []) + polyscriptor.history()
     return {"processing_ready": ready, "required_local_models": local_models,
             "role_destinations": public_routes(current), "embedding_index": index, "coverage": coverage(), "required_processing_models": roles, "version": os.environ.get("SESSION_SEARCH_VERSION", "0.1.0"),
             "models": models, "model_download_active": activity.get('operation') == 'download', "settings": public_settings(),
             "job": job, "pending_recordings": pending, "import_report": job.get("import_report", {}),
-            "history": read_json(DATA / "desktop-settings-history.json", [])}
+            "history": sorted(history, key=lambda entry: entry.get("time", 0))[-100:]}
 
 
 @router.post("/models/download")

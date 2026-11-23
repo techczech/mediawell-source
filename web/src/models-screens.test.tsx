@@ -54,6 +54,10 @@ const task = (name: string, scope: string[], model: { source: string; id: string
   id: name.toLowerCase().replace(/\W+/g, '-'), name, instruction: `${name}: the instruction the person wrote.`, scope: { type: 'kind', kinds: scope } as TaskRow['scope'], schedule: 'manual', review: true, created_at: '2026-10-29', version: 1, model,
   output: { kind: 'description', field: 'description' }, lastRun: null, ...over });
 const run = (state: string, done: number, remaining: number, over: Record<string, unknown> = {}) => ({ runId: 'run1', taskId: 'x', mode: 'run' as const, state, reason: null, review: true, total: done + remaining, done, skipped: 0, failed: 0, remaining, sent: null, createdAt: '2026-10-29', finishedAt: state === 'finished' ? '2026-10-30T12:00:00Z' : null, ...over });
+const PS_CONNECTION = 'ps-' + '1'.repeat(32);
+const PS_MODEL = { source: 'polyscriptor', id: PS_CONNECTION + '/' + '2'.repeat(32) };
+const PS_INVENTORY = [{ id: 'slavonic', version: 'checkpoint-1', name: 'Church Slavonic', engine: 'CRNN-CTC',
+  ready: true, material: ['handwriting'], scripts: ['Cyrillic'] }];
 const OCR = { source: 'mlx-recognition', id: 'ocr-' + 'a'.repeat(32) };
 const SAMPLE_PICTURES = [
   { path: 'synthetic/picture.jpg', name: 'First picture' },
@@ -81,6 +85,11 @@ function world(name: string): World {
         result: { text: '<b>Amber lighthouse</b>\nPaper boat', method: 'engine',
           recognition: { engine: 'MLX-VLM', model_id: OCR_MODEL.repo, model_version: OCR_REVISION,
             instruction_revision: 'paddleocr_vl-text-1', destination: 'This Mac', completed_at: '2026-11-22T12:00:00Z' } } }] };
+  }
+  if (name === 'task-polyscriptor') {
+    const { name, engine, material, scripts } = PS_INVENTORY[0];
+    w.offered.push({ ...PS_MODEL, name, reads: ['image'], runs: 'this-mac', provider: null, issue: null,
+      outputs: ['read_text'], recognition_connection: { id: PS_CONNECTION, label: 'Reading desk', engine, material, scripts } });
   }
   if (name === 'work-fresh') { for (const line of Object.values(w.emb.kinds)) { line!.waiting = line!.items; line!.embedded = 0; line!.places = 0; line!.words = 0; } w.emb.total = { items: 1280, embedded: 0, changed: 0, waiting: 1280, places: 0, words: 0 }; w.plan.toDo = { audio: 220, image: 610, pdf: 260, document: 190 }; }
   w.plan.coverage = w.emb;
@@ -482,6 +491,12 @@ function draw(scene: string) {
     if (action === 'remove') recognitionModels = [];
     return { suggestions: [OCR_MODEL], models: structuredClone(recognitionModels) };
   }) as NonNullable<typeof window.mediawellModels.recognition> : undefined;
+  window.mediawellModels.polyscriptor = scene === 'models-polyscriptor' ? (async (action: string, input?: object) => {
+    if (action === 'list') return { connections: [] };
+    calls.push(`engine-server:${action}:${JSON.stringify(input)}`);
+    const checked = { ...input, has_key: false, models: PS_INVENTORY };
+    return action === 'save' ? { ...checked, id: PS_CONNECTION } : checked;
+  }) as NonNullable<typeof window.mediawellModels.polyscriptor> : undefined;
   offered = [];
   FOUND = found(scene);
   WORDS = words(scene);
@@ -531,6 +546,20 @@ async function checks() {
   const rowText = (id: string) => (row(id)?.textContent ?? '').replace(/\s+/g, ' ');
   const act = async (id: string, label: string) => { const b = [...(row(id)?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(entry => entry.textContent === label); if (!b) throw new Error(`no ${label} on ${id}`); b.click(); await delay(100); };
   const status = () => (document.querySelector('.aw-status-l')?.textContent ?? '').replace(/\s+/g, ' ');
+  await scene('models-polyscriptor', 'Add engine server');
+  await click('Add engine server…');
+  check(buttons('Check connection')[0].disabled && buttons('Save connection')[0].disabled,
+    'Engine server requires classification and a check before saving');
+  const engineForm = document.querySelector('[data-purpose="engine-servers"]')!;
+  setValue(engineForm.querySelector('input')!, 'Reading desk');
+  engineForm.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+  await delay(60);
+  await click('Check connection');
+  check(text().includes('Church Slavonic') && text().includes('Ready when checked'), 'Check shows the offered model and readiness');
+  await click('Save connection');
+  check(calls.some(call => call.startsWith('engine-server:save:') && call.includes('Reading desk') && call.includes('127.0.0.1:8766')),
+    'Save sends the reviewed local connection to the Settings bridge');
+
   await scene('models-read-text', 'Add local Read text model');
   await click('Add local Read text model…');
   await click('Check size and licence');
@@ -567,6 +596,19 @@ async function checks() {
   check(!!reading?.textContent?.includes('<b>Amber lighthouse</b>\nPaper boat') && !reading?.querySelector('p b'), 'Sample preserves line breaks and displays model text literally');
   await click('Accept reading');
   check(calls.includes('acceptSample:sample-one') && text().includes('Accepted reading'), 'Accept keeps the completed reading through the task bridge');
+  await scene('task-polyscriptor', 'Define the work');
+  select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
+  check(await until(() => document.querySelectorAll('.pt-task-needs select').length === 2), 'Read text offers a connection before the engine model');
+  const [connection, model] = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-needs select')];
+  select(connection, PS_CONNECTION);
+  await delay(60);
+  select(model, `${PS_MODEL.source}:${PS_MODEL.id}`);
+  await delay(60);
+  check(text().includes('Full pages · handwriting · Cyrillic'), 'The chosen model shows its declared capabilities');
+  await click('Save for later');
+  check(W.tasks.some(task => task.output.kind === 'read_text' && task.model.source === PS_MODEL.source && task.model.id === PS_MODEL.id),
+    'The saved task carries the exact Polyscriptor model reference');
+
   // Process and triage: real task configuration and review, no implicit run.
   await scene('work-fresh', 'Process and triage');
   check(document.querySelectorAll('.pt-row').length === 4, 'one worklist contains the four starter outcomes');

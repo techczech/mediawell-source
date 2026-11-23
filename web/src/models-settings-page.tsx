@@ -7,8 +7,9 @@ import {shelfBridge,gigabytes,MW_NAMES} from './tasks-api';
 import {KeyDialog} from './model-shelf';
 import type {DesktopState} from './archive-desktop-api';
 import { RecognitionModelSettings, type RecognitionModelsBridge } from './recognition-model-settings';
+import { PolyscriptorSettings, type PolyscriptorBridge } from './polyscriptor-settings';
 import './models-settings-page.css';
-declare global {interface Window {mediawellModels:{action(action:'list'|'download'|'cancel'|'remove',id?:string):Promise<DesktopState>; recognition?: RecognitionModelsBridge}}}
+declare global {interface Window {mediawellModels:{action(action:'list'|'download'|'cancel'|'remove',id?:string):Promise<DesktopState>; recognition?: RecognitionModelsBridge; polyscriptor?: PolyscriptorBridge}}}
 
 type Purpose = 'pictures'|'text'|'search'|'speech';
 export const PURPOSES: {id:Purpose; title:string; says:string}[] = [
@@ -61,6 +62,7 @@ export function ModelsSettingsPage() {
         </article>)}
       </section>;})}
     {window.mediawellModels.recognition && <RecognitionModelSettings api={window.mediawellModels.recognition} />}
+    {window.mediawellModels.polyscriptor && <PolyscriptorSettings api={window.mediawellModels.polyscriptor} />}
     <h3>External services</h3><p>Local only is on by default for each vault. Adding a key does not authorise sending items; each external run asks separately.</p>{shelf?.services.map(service=><article className="mw-model-setting" key={service.id}><b>{service.company}</b><span>{service.key?'Key saved in macOS Keychain':'No key saved'}</span>{service.key?<button disabled={busy} onClick={()=>void act(async()=>{const answer=await shelfBridge()!.removeKey(service.id);if(!answer.ok)throw Error(answer.error??'Key could not be removed.');})}>Remove key</button>:<button disabled={busy} onClick={()=>setAdding(service)}>Add key…</button>}</article>)}
     {adding&&<KeyDialog service={adding} onClose={()=>setAdding(null)} onSaved={()=>{setAdding(null);void act(load);}}/>}
   </section>;

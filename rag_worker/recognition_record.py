@@ -18,6 +18,8 @@ def accept_sample(store, vault_id, run, watch):
         raise TaskError('This sample has no complete reading to accept.')
     watch()
     provenance = result['recognition']
+    if result.get('layout') is not None:
+        provenance = provenance | {'layout': result['layout']}
     identity = store.identify(path)
     if identity.kind != 'image' or identity.fingerprint != provenance['source_revision']:
         raise TaskError('The original changed. Try Read text again.')
@@ -35,8 +37,6 @@ def accept_sample(store, vault_id, run, watch):
                                     input_digest=identity.fingerprint, generated_at=provenance['completed_at'],
                                     extra={'recognition': provenance | {'method': result['method']},
                                            'recognition_run': run['id'], 'task': run['task_id']}, variant=run['id'])
-        if result.get('layout') is not None:
-            record.machine_entry(READ_TEXT)['active']['layout'] = result['layout']
 
         def still_current():
             watch()

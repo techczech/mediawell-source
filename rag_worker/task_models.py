@@ -16,7 +16,7 @@ again for each item and a Local only vault has no key to send with, and it spend
 in the confirmation. Main holds the truth about both (`vault_access`). When main cannot be reached,
 the vault counts as Local only.
 """
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import json
 import os
 import re
@@ -116,8 +116,8 @@ class ModelInfo:
     space: str | None = None        # the embedding space it makes vectors in; none is an answering model (embedding_space)
     record_name: str | None = None  # provenance label when a source has a separate display name
     outputs: frozenset[str] = DEFAULT_OUTPUTS
+    recognition_connection: dict | None = field(default=None, kw_only=True)
     packages_ready: bool | None = None
-    recognition_connection: dict | None = None
 
 
 @dataclass(frozen=True)

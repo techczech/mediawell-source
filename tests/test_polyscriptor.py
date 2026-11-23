@@ -45,7 +45,9 @@ def fake_server():
             server.requests.append(('GET', self.path))
             if self.path == '/api/engines':
                 server.inventory_keys.append(self.headers.get('X-API-Key'))
-                if server.mode == 'upstream':
+                if server.mode == 'redirect':
+                    self.reply(302, {}, Location='/not-a-protocol-route')
+                elif server.mode == 'upstream':
                     self.reply(200, [{'name': OFFER['engine'], 'available': True}])
                 else:
                     models = server.models
@@ -161,13 +163,16 @@ class PolyscriptorJourney(Base):
         self.verb('acceptSample', runId=run)
         active = self.store().load(self.path).machine_entry('read_text')['active']
         self.assertEqual(active['recognition']['model_version'], MODEL['version'])
-        self.assertEqual(active['layout'], proposal['layout'])
+        self.assertEqual(active['recognition']['layout'], proposal['layout'])
         self.assertEqual(self.photo.read_bytes(), self.original)
 
     def test_refuses_nonlocal_and_unbound_servers_before_media(self):
         for changes in ({'origin': 'http://localhost:8766'}, {'origin': 'http://192.0.2.1:8766'}, {'local': False}):
             self.settings('check', self.draft | changes, 409)
         self.assertEqual(self.server.requests, [])
+        self.server.mode = 'redirect'
+        self.settings('check', self.draft, 409)
+        self.assertEqual(self.server.requests, [('GET', '/api/engines')])
         self.server.mode = 'upstream'
         response = self.settings('check', self.draft, 409)
         self.assertIn('compatible', response['detail'])
@@ -178,6 +183,9 @@ class PolyscriptorJourney(Base):
 
     def test_stop_timeout_provider_failure_lost_socket_and_wrong_model_leave_no_reading(self):
         task = self.task(self.add())
+        accepted = self.start(task)
+        self.work(accepted)
+        self.verb('acceptSample', runId=accepted)
         for mode, words in [('error', 'failed'), ('gone', 'stopped responding'), ('mismatch', 'identity'),
                             ('queued', 'timed out')]:
             with self.subTest(mode=mode), patch.object(ps, 'JOB_SECONDS', 0.45):
@@ -198,4 +206,22 @@ class PolyscriptorJourney(Base):
         self.assertEqual(self.server.requests[-1], ('DELETE', JOB_PATH))
         with self.assertRaises(TaskError):
             self.verb('acceptSample', runId=run)
-        self.assertIsNone(self.store().load(self.path))
+        active = self.store().load(self.path).machine_entry('read_text')['active']
+        self.assertEqual(active['recognition_run'], accepted)
+
+    def test_refresh_requires_reselection_after_the_checkpoint_changes(self):
+        row = self.add()
+        task = self.task(row)
+        self.server.models = [OFFER | {'version': 'checkpoint-2'}]
+        stale = self.start(task)
+        self.assertEqual(self.work(stale)['failed'], 1)
+        self.assertIn('no longer ready', self.result(stale)['reason'])
+        self.assertEqual(self.server.uploads, [])
+        updated = self.settings('refresh', {'id': row['id']})
+        self.assertNotEqual(updated['models'][0]['ref'], task['model'])
+        self.assertEqual([entry['action'] for entry in ps.history()], ['engine-server-added', 'engine-server-checked'])
+        selected = self.task(updated | {'id': row['id']})
+        run = self.start(selected)
+        self.assertEqual(self.work(run)['failed'], 1)  # fixture replies with the former model revision
+        self.assertIn('identity', self.result(run)['reason'])
+        self.assertEqual(self.server.submissions[0]['model_version'], 'checkpoint-2')
