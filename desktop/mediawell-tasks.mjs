@@ -29,11 +29,11 @@ const VERBS = {
   acceptSample: ['runId'],
   archiveItems: ['offset', 'tag', 'kinds'],
   reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
-  list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId', 'runId'], sample: ['taskId', 'candidates'],
+  list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId', 'runId'], sample: ['taskId', 'candidates', 'sampleTarget'],
   status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset', 'reason'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], receipt: ['taskId'], receipts: [], reask: ['taskId', 'path'],
   failureReasons: ['runId'], retryItems: ['taskId', 'runId', 'paths'], outstandingFailures: ['taskId', 'offset', 'reason'], outstandingReasons: ['taskId'],
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
-  itemRecord: ['path'], recordStates: ['paths'],
+  itemRecord: ['path', 'page'], recordStates: ['paths'],
   organisations: [], saveOrganisation: ['entry', 'revision'], removeOrganisation: ['id', 'revision'], setCategories: ['path', 'tags', 'revision'],
 };
 const RECORD_READS = ['itemRecord', 'recordStates'];
@@ -303,7 +303,9 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     cancelFind,
     // With a run id, Resume of that run (a recovery view); without, Run of the task's whole scope.
     run: (id, taskId, runId) => confirmed(id, 'askRun', runId === undefined ? { taskId } : { taskId, runId }, () => verbs.run(id, taskId, runId)),
-    sample: (id, taskId, candidates) => confirmed(id, 'askSample', candidates === undefined ? { taskId } : { taskId, candidates }, () => verbs.sample(id, taskId, candidates)),
+    sample: (id, taskId, candidates, sampleTarget) => confirmed(id, 'askSample', {
+      taskId, ...(candidates === undefined ? {} : { candidates }), ...(sampleTarget === undefined ? {} : { sampleTarget }),
+    }, () => verbs.sample(id, taskId, candidates, sampleTarget)),
     // A retry starts a run, so it is asked about like Run: main's own question governs a model outside this Mac.
     retryItems: async (id, ...values) => { const args = retryArgs(...values); return confirmed(id, 'askRetry', args, () => call(id, 'retryItems', args)); },
     tick,

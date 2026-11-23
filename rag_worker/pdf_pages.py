@@ -4,8 +4,7 @@ PDFKit comes with macOS, so a PDF needs nothing installed. It runs the way `docu
 LibreOffice: on a copy of the checked bytes in a private folder that is always removed, under
 sandbox-exec with no network, writing only in that folder, under the guard that bounds time, files
 and memory and ends the tool if this process dies. It is a separate process, so a damaged PDF can
-only fail itself. The profile allows no mach services at all, not even fonts: only pages with no
-text and slides are ever drawn, and a slide's PDF carries its own fonts.
+only fail itself. The profile allows no mach services at all, not even fonts. Read text can explicitly draw a page with an embedded text layer.
 
 Nothing is kept. Pages are read for one item of one run and go with the folder, so the only derived
 files in a vault stay those of `document_derived`, and the original is never opened by the tool.
@@ -45,6 +44,10 @@ function run(argv) {
   if (doc.isNil()) { throw new Error('unreadable'); }
   if (doc.isLocked) { save(JSON.stringify({locked: true}), argv[1] + '/pages.json'); return ''; }
   var count = Number(doc.pageCount), limit = Number(argv[3]);
+  if (argv[2] === 'count') {
+    save(JSON.stringify({count: count}), argv[1] + '/pages.json');
+    return '';
+  }
   if (argv[2] === 'text') {
     var pages = [];
     for (var i = 0; i < Math.min(count, limit); i++) {
@@ -80,17 +83,17 @@ class TooManyPages(Exception):
 class Pages:
     """One PDF, open in its private folder. Numbers are the page numbers a person reads, from 1."""
 
-    def __init__(self, space, deadline):
+    def __init__(self, space, deadline, *, text=True):
         self.space, self.end = space, time.monotonic() + deadline
         self.script = os.path.join(space.home, 'pages.js')
         with open(self.script, 'x', encoding='utf-8') as stream:
             stream.write(SCRIPT)
         self.drawn = {}
-        self.texts = self._read_text()
+        self._count, self.texts = self._read_pages(text)
 
     @property
     def count(self):
-        return len(self.texts)
+        return self._count
 
     def _tool(self, what):
         profile = _profile(self.space.folder, (OSASCRIPT,), ())
@@ -100,14 +103,14 @@ class Pages:
         run = _Run(self.space, Tools(), remaining, lambda: False)
         run.tool(profile, [OSASCRIPT, '-l', 'JavaScript', self.script, self.space.input, self.space.out, what, str(MAX_PAGES + 1)])
 
-    def _read_text(self):
-        self._tool('text')
-        text, cut = _text_of(os.path.join(self.space.out, 'pages.json'), TEXT_ROOM)
+    def _read_pages(self, text):
+        self._tool('text' if text else 'count')
+        raw, cut = _text_of(os.path.join(self.space.out, 'pages.json'), TEXT_ROOM if text else 4096)
         if cut:
             raise SourceRefused('too-large')
         os.unlink(os.path.join(self.space.out, 'pages.json'))
         try:
-            found = json.loads(text)
+            found = json.loads(raw)
         except ValueError:
             raise SourceRefused('document-unreadable') from None
         if not isinstance(found, dict):
@@ -115,11 +118,13 @@ class Pages:
         if found.get('locked') is True:
             raise LockedPdf
         count, pages = found.get('count'), found.get('pages')
-        if type(count) is not int or not isinstance(pages, list) or not all(isinstance(page, str) for page in pages):
+        if type(count) is not int or count < 0:
             raise SourceRefused('document-unreadable')
         if count > MAX_PAGES:
             raise TooManyPages
-        return pages
+        if text and (not isinstance(pages, list) or len(pages) != count or not all(isinstance(page, str) for page in pages)):
+            raise SourceRefused('document-unreadable')
+        return count, pages
 
     def text(self, number):
         return self.texts[number - 1].strip()
@@ -128,11 +133,13 @@ class Pages:
         """A page with no text to speak of. If it holds anything, it holds it as a picture."""
         return len(self.text(number)) < MIN_WORDS_CHARS
 
-    def picture(self, number):
+    def picture(self, number, *, read_ahead=READ_AHEAD):
         """The page as JPEG bytes. A few pages are drawn at a go, since the tool costs a start each time."""
         from .media_sources import image_jpeg
+        if not 1 <= number <= self.count:
+            raise SourceRefused('document-unreadable')
         if number not in self.drawn:
-            ahead = [page for page in range(number, min(number + READ_AHEAD, self.count + 1))]
+            ahead = [page for page in range(number, min(number + read_ahead, self.count + 1))]
             self.drawn = {}
             self._tool(','.join(str(page) for page in ahead))
             for page in ahead:
@@ -164,7 +171,7 @@ def blank(jpeg):
 
 
 @contextmanager
-def open_pages(fill, fingerprint=None, deadline=DEADLINE):
+def open_pages(fill, fingerprint=None, deadline=DEADLINE, *, text=True):
     """Pages of the PDF `fill` writes. Raises SourceRefused, LockedPdf or TooManyPages. With `fingerprint`,
     what was copied must be those bytes. The copy is confirmed again when the block ends, since the
     tool could write to it: a block that ended well read from the bytes that were checked."""
@@ -182,6 +189,6 @@ def open_pages(fill, fingerprint=None, deadline=DEADLINE):
         if is_sql_dump(head):
             raise SourceRefused('sql')
         check_head(head, 'pdf')
-        yield Pages(space, deadline)
+        yield Pages(space, deadline, text=text)
         if digest_file(space.input) != copied:
             raise SourceRefused('changed')

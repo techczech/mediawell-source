@@ -8,7 +8,7 @@ import time
 
 from .organisation_store import Organisation
 from .task_execution import NOT_READ
-from .recognition import MAX_TEXT as MAX_RECOGNITION_TEXT, READ_TEXT
+from .recognition import MAX_TEXT as MAX_RECOGNITION_TEXT, READ_TEXT, is_reading_field, page_of_field, reading_field
 from .task_store import TaskError
 from .vault_index import indexes
 from .vault_record import KIND_EXTENSIONS, MAX_TAG_CHARS, ContainmentError, RecordError, check_rel, kind_for
@@ -49,7 +49,7 @@ def _review_item(record, path, proposal):
                                            if key in ('text', 'model', 'provider')}}} if active else {}
     return {'path': path, 'fingerprint': record.meta['fingerprint'], 'revision': record._base,
             'proposals': [{key: value for key, value in proposal.items() if key in
-                           ('id', 'field', 'text', 'edited_text', 'model', 'provider', 'instruction_version', 'generated_at', 'task')}],
+                           ('id', 'field', 'text', 'edited_text', 'model', 'provider', 'instruction_version', 'generated_at', 'task', 'recognition')}],
             'entries': entries, **_person_notes(record)}
 
 
@@ -235,9 +235,21 @@ class TaskRecordViews:
             raise TaskError('This proposal changed or was already reviewed. Refresh the results.')
         if action != 'reject' and _json_bytes(_review_item(record, path, proposal)) > REVIEW_CANDIDATE_BYTES:
             raise TaskError(REVIEW_TOO_LARGE)
+        reading = is_reading_field(proposal['field']) and isinstance(proposal.get('recognition'), dict)
+        if reading and action == 'edit':
+            raise TaskError('Accept the reading as shown or discard it.')
+        if reading and action == 'reject':
+            record.reject_proposal(proposalId)
+            self.store.save(record, self._watch)
+            return {'saved': True}
         identity = self.store.identify(path)
-        if identity.fingerprint != record.meta['fingerprint'] or proposal['input_digest'] != identity.fingerprint:
+        expected = proposal['recognition'].get('source_revision') if reading else record.meta['fingerprint']
+        if identity.fingerprint != expected or proposal['input_digest'] != identity.fingerprint:
             raise TaskError('The original changed. This proposal cannot be accepted or edited.')
+        if reading:
+            active = ((record.machine_entry(proposal['field']) or {}).get('active') or {}).get('id')
+            if active != proposal.get('expected_active'):
+                raise TaskError('The accepted reading changed. Run Read text again before replacing it.')
         if action == 'edit':
             record.edit_proposal(proposalId, text)
         elif action == 'accept':
@@ -249,8 +261,8 @@ class TaskRecordViews:
             if self.store.identify(path).fingerprint != identity.fingerprint:
                 raise TaskError('The original changed during review. Refresh the results.')
         self.store.save(record, still_current)
-        indexes.refresh_record_item(self.place.vault_id, self.store, path)    # what was accepted is found at once
-        return {'saved': True}
+        indexed = indexes.refresh_record_item(self.place.vault_id, self.store, path)
+        return {'saved': True, 'indexPending': not indexed} if reading else {'saved': True}
 
     # -- saved organisation (organisation_store.py): galleries, playlists and links, and a person's categories
     def _organisation(self):
@@ -288,23 +300,26 @@ class TaskRecordViews:
         is compared with its record on the descriptor it was opened by, at most FINGERPRINT_LIMIT bytes: one that is
         larger, or changes while it is read, is reported as found and not checked."""
         if parts[0] not in self.store.folders:
-            return 'away', False
+            return 'away', False, None
         try:
             if record is None:
                 with self.store.opened(path):
-                    return 'available', True
+                    return 'available', True, None
             digest, _read = _bounded_fingerprint(self.store, path, FINGERPRINT_LIMIT)
         except _NotChecked:
-            return 'available', False
+            return 'available', False, None
         except (OSError, RecordError):
-            return 'missing', True
-        return ('available' if digest == record.meta.get('fingerprint') else 'changed'), True
+            return 'missing', True, None
+        return ('available' if digest == record.meta.get('fingerprint') else 'changed'), True, digest
 
-    def itemRecord(self, path=None):
+    def itemRecord(self, path=None, page=None):
         """One item's record, as the Files inspector shows it. An original that is gone still has its record."""
         parts = self._item_path(path)
-        if kind_for(parts[-1]) is None:
+        kind = kind_for(parts[-1])
+        if kind is None:
             raise TaskError(NOT_READ)
+        if page is not None and (kind != 'pdf' or type(page) is not int or not 1 <= page <= 10_000):
+            raise TaskError('Choose a PDF page.')
         try:
             record = self.store.load(path)
         except (RecordError, OSError):
@@ -328,13 +343,16 @@ class TaskRecordViews:
 
         entries = _entries(record)
         accepted = []
+        original, checked, digest = self._original_state(path, parts, record)
         for name, entry in entries.items():
+            active = entry['active']
+            reading = is_reading_field(name) and isinstance(active.get('recognition'), dict)
+            if reading and name != reading_field(page):
+                continue
             if len(accepted) >= ITEM_FIELDS:
                 cut[0] = True
                 break
-            active = (entry or {}).get('active') or {}
-            reading = name == READ_TEXT and isinstance(active.get('recognition'), dict)
-            accepted.append({'field': name, 'text': capped(active.get('text'), MAX_RECOGNITION_TEXT if reading else ITEM_TEXT), 'model': capped(active.get('model'), 200),
+            accepted.append({'field': READ_TEXT if reading else name, 'text': capped(active.get('text'), MAX_RECOGNITION_TEXT if reading else ITEM_TEXT), 'model': capped(active.get('model'), 200),
                              'provider': capped(active['provider'], 200) if isinstance(active.get('provider'), str) else None,
                              'instructionVersion': capped(active.get('instruction_version'), 200), 'generatedAt': capped(active.get('generated_at'), 40)})
             if reading:
@@ -343,14 +361,15 @@ class TaskRecordViews:
                     key: capped(provenance.get(key), 200)
                     for key in ('engine', 'model_id', 'instruction_revision', 'completed_at', 'destination', 'method')
                 } | {key: capped(provenance.get(key), 200) or None for key in ('model_version', 'engine_version')}
-                accepted[-1]['recognition']['record_entry'] = capped(active.get('id'), 80)
+                accepted[-1]['recognition'].update(record_entry=capped(active.get('id'), 80),
+                                                   page=page_of_field(name),
+                                                   stale=digest != provenance.get('source_revision') if digest else None)
         machine_tags = dict.fromkeys(tag for entry in entries.values() for tag in (((entry or {}).get('active') or {}).get('tags') or ()))
         # Which tasks the waiting proposals came from, most first, so a link to review can open the right queue.
         # A proposal with no task is counted in `pending` only.
         pending = record.pending_proposals() if record else []
         by_task = Counter(p['task'] for p in pending if isinstance(p.get('task'), str) and 0 < len(p['task']) <= 200)
         pending_tasks = [{'taskId': task, 'count': n} for task, n in by_task.most_common(ITEM_FIELDS)]
-        original, checked = self._original_state(path, parts, record)
         active = (entries.get('transcript') or {}).get('active') or {}
         transcript = active.get('text')
         from .timed_transcript import MAX_TEXT, cues_of
@@ -359,7 +378,7 @@ class TaskRecordViews:
                  and original != 'changed' and (checked or original in ('away', 'missing'))
                  and isinstance(transcript, str) and len(transcript) <= MAX_TEXT and cues_of(transcript))
         return {'transcript': {'text': transcript, 'model': capped(active.get('model'), 200)} if timed else None,
-                'path': path, 'kind': record.meta['kind'] if record else kind_for(parts[-1]), 'original': original, 'checked': checked,
+                'path': path, 'kind': kind, 'original': original, 'checked': checked,
                 'accepted': accepted, 'pending': len(pending), 'pendingTasks': pending_tasks,
                 'tags': {'person': tag_list(record.tags if record else ()), 'machine': tag_list(machine_tags)},
                 'notes': capped(record.notes if record else ''), 'revision': record._base if record else None, 'shortened': cut[0],
@@ -382,5 +401,5 @@ class TaskRecordViews:
                 record = self.store.load(path)
             except (RecordError, OSError):
                 continue
-            states[path] = {'fields': list(_entries(record))[:ITEM_FIELDS], 'pending': len(record.pending_proposals()) if record else 0}
+            states[path] = {'fields': list(dict.fromkeys(READ_TEXT if is_reading_field(field) else field for field in _entries(record)))[:ITEM_FIELDS], 'pending': len(record.pending_proposals()) if record else 0}
         return states

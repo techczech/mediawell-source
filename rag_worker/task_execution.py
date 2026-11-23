@@ -32,6 +32,7 @@ import sys
 import time
 
 from . import task_ledger as ledger
+from . import recognition_work
 from . import task_sources  # noqa: F401 - registers LM Studio and the external services
 from .desktop_config import DesktopError
 from .task_embedding import EmbedWork
@@ -40,7 +41,7 @@ from .task_models import (
     CANNOT_READ, LEAVES, NOT_CONFIRMED, ItemFailed, ModelRef, ModelRefused, ModelRequest,
     ModelUnavailable, call_model, can_read, check_picture, item_words, model_info, model_leaves,
 )
-from .recognition import READ_TEXT, RecognitionResult, page_of
+from .recognition import READ_TEXT, RecognitionResult, page_of, reading_field
 from .task_scope import pick_sample, readable, resolve, scope_digest
 from .task_store import OUTPUTS, TaskStore
 from .vault_index import indexes
@@ -251,7 +252,10 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False):
         raise ItemFailed(NOT_READ)
     if row['path'].split('/')[0] not in store.folders:
         raise ItemFailed(GONE)
-    if model_leaves(ModelRef(**candidate['model'])):
+    recognition = candidate['output']['kind'] == READ_TEXT
+    if recognition and row['reason']:
+        raise ItemFailed(row['reason'])
+    if recognition or model_leaves(ModelRef(**candidate['model'])):
         check_size(kind_for(row['path'].rsplit('/', 1)[-1]), row['path'], store.size_of(row['path']))
     started = time.monotonic()
     seen = store.seen(row['path'])
@@ -271,7 +275,7 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False):
             raise _Paused
     job = Job(store, identity, candidate, run['plan']['review'], run['task_id'], still_ours, between, seen, started)
     sample = run['mode'] == 'sample'
-    if not sample and work.already_done(job):
+    if not recognition and not sample and work.already_done(job):
         return ItemResult('skipped')
 
     suffix = os.path.splitext(identity.path)[1].lower()
@@ -290,27 +294,37 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False):
         return parts[0]
     page = None
     active = None
-    if candidate['output']['kind'] == READ_TEXT:
-        if not sample or identity.kind != 'image':
-            raise ItemFailed('Try Read text on one picture.')
-        page = page_of(store, identity, suffix)
+    field = None
+    if recognition:
+        number = row['page']
+        if identity.kind != ('image' if number is None else 'pdf'):
+            raise ItemFailed('Choose a picture or a PDF page.')
+        if row['source_revision'] not in (None, identity.fingerprint):
+            raise ItemFailed('The PDF changed after these pages were selected. Start a new run.')
+        field = reading_field(number)
         record = store.load(identity.path)
-        if record and record.meta['fingerprint'] != identity.fingerprint:
-            raise ItemFailed(CHANGED)
-        active = ((record.machine_entry(READ_TEXT) or {}).get('active') or {}).get('id') if record else None
+        if not sample and recognition_work.run_kept(record, field, run['id']):
+            return ItemResult('done')
+        active = recognition_work.active_reading(record, field).get('id')
+        page = page_of(store, identity, suffix, number)
+        page.read_raster()
+        between()
     speak = None
     if speech:
         from .timed_transcript import transcribe
         def speak(decoder):
             return transcribe(job, decoder)
-    request = ModelRequest(candidate['instruction'], candidate['output']['kind'], identity.kind, suffix,
+    input_kind = 'image' if recognition else identity.kind
+    input_suffix = ('.jpg' if page.mime == 'image/jpeg' else '.png') if page is not None else suffix
+    request = ModelRequest(candidate['instruction'], candidate['output']['kind'], input_kind, input_suffix,
                            lambda: content().words, pictures=lambda: content().pictures, speech=speak, page=page)
     outcome = call_model(ref, request, vault_id=run['plan']['vault_id'], send=send)
     still_ours()
     if page is not None:
         between()
         reading = outcome.result.payload
-        if not isinstance(reading, RecognitionResult):
+        if (not isinstance(reading, RecognitionResult) or reading.provenance.source_revision != identity.fingerprint
+                or reading.provenance.raster_revision != page.raster_revision):
             raise ItemFailed('The model returned no reading.')
         state = 'complete' if reading.state == 'complete' and not outcome.result.truncated else 'incomplete'
         if state == 'complete':
@@ -318,10 +332,21 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False):
         result = {'text': reading.text, 'model': outcome.info.name, 'seconds': outcome.seconds,
                   'recognition': asdict(reading.provenance), 'method': reading.method,
                   'recognitionState': state, 'layout': asdict(reading.layout) if reading.layout else None,
-                  'expectedActive': active}
+                  'expectedActive': active, 'page': page.page_number}
         if state == 'incomplete':
-            return ItemResult('incomplete', result, 'The reading was cut off. Try another model or picture.')
-        return ItemResult('done', result)
+            return ItemResult('incomplete', result if sample else None, 'The reading was cut off. Try another model.')
+
+        def current():
+            between()
+            if store.identify(identity.path).fingerprint != identity.fingerprint:
+                raise ItemFailed('The original changed during Read text. Try again.')
+            between()
+
+        if sample:
+            current()
+            return ItemResult('done', result)
+        recognition_work.keep_proposal(store, identity, run, field, result, current)
+        return ItemResult('done')
     work.accept(outcome)
     ledger.measure(ref.key, identity.kind, outcome.seconds)
     if sample:
@@ -356,13 +381,12 @@ def _runs_of(vault_id, task_id=None, states=None, mode=None):
     return ledger.runs(task_id, states, mode, vault_id=vault_id)
 
 
-def _planned_entries(store, run):
+def _planned_entries(store, run, halted=lambda: None):
     plan = run['plan']
     if plan.get('paths') is not None:
         return resolve(store, {'type': 'selection', 'paths': plan['paths']}) if plan['paths'] else []
-    if run['plan']['candidates'][0]['output']['kind'] == READ_TEXT:
-        first = next((item for item in resolve(store, plan['scope']) if item.kind == 'image'), None)
-        return [] if first is None else [first]
+    if plan['candidates'][0]['output']['kind'] == READ_TEXT:
+        return recognition_work.targets(store, run, halted, _reason)
     if run['mode'] != 'sample':
         return resolve(store, plan['scope'])
     for earlier in reversed(_runs_of(plan.get('vault_id'), run['task_id'], mode='sample')):
@@ -377,7 +401,19 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
     if run is None or run['state'] not in ('starting', *ledger.RESUMABLE):
         return
     if not run['planned']:
-        entries = _planned_entries(store, run)
+        def halt_planning():
+            if revoked():
+                raise _Revoked
+            if cancelled():
+                raise _Paused
+
+        try:
+            entries = _planned_entries(store, run, halt_planning)
+            halt_planning()
+        except (_Paused, _Revoked) as error:
+            ledger.set_state(run_id, 'paused', REVOKED if isinstance(error, _Revoked) else None)
+            update(state='idle', phase='', completed=0, queued=0)
+            return
         ledger.plan_items(run_id, entries, len(run['plan']['candidates']), run['task_id'] if run['plan'].get('paths') is not None else None)
     run = ledger.run(run_id)
     ledger.set_state(run_id, 'running')

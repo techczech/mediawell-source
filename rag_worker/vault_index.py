@@ -46,6 +46,7 @@ REFRESH_WAIT_MS = 2000      # how long a search waits to bring exact words up to
 # on any other route it is refused: a scope that was silently ignored would answer from the wrong
 # catalogue.
 READ_PREFIXES = ('/api/media/', '/api/images/', '/api/frames/', '/api/recordings/')
+RECORD_READING_PROJECTION = 'record-reading-projection-1'
 RECORD_TABLE = '''CREATE TABLE IF NOT EXISTS record_items (
     path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, kind TEXT NOT NULL, work_id TEXT,
     tags TEXT NOT NULL, notes TEXT NOT NULL, machine TEXT NOT NULL,
@@ -76,7 +77,7 @@ def _record_row(r):
     """An IndexRow as its `record_items` row."""
     import json
     return (r.path, r.fingerprint, r.kind, r.work_id, json.dumps(list(r.tags), ensure_ascii=False), r.notes,
-            json.dumps(r.machine, ensure_ascii=False, sort_keys=True), r.pending_proposals, r.record)
+            json.dumps(r.machine | r.readings, ensure_ascii=False, sort_keys=True), r.pending_proposals, r.record)
 
 
 def _find_names_in(store, vault_id, query, kinds, limit, deadline, live, cancelled):
@@ -270,6 +271,7 @@ class VaultIndexes:
             db.executemany('INSERT INTO record_seen VALUES(?,?,?,?)', [(record, *seen) for record, seen in now.items() if not _under(record, failed)])
             db.executemany('INSERT OR IGNORE INTO record_seen VALUES(?,?,?,?)', kept_seen)
             refresh_exact_text(db)
+            db.execute('INSERT OR REPLACE INTO metadata VALUES(?,?)', (RECORD_READING_PROJECTION, '1'))
         return {'items': len(rows), 'problems': len(failed)}
 
     def refresh_record_item(self, vault_id, store, path):
@@ -336,9 +338,9 @@ class VaultIndexes:
                 held = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='record_seen'").fetchone())
                 seen = {row[0]: tuple(row[1:]) for row in db.execute('SELECT record,size,mtime_ns,inode FROM record_seen')} if held else {}
             changed = sorted(record for record in now.keys() | seen.keys() if now.get(record) != seen.get(record) and not _under(record, unseen))
-            if not changed and held:
+            if not changed and held and projected:
                 return not unseen
-            if not held or len(changed) > SYNC_LIMIT:
+            if not held or not projected or len(changed) > SYNC_LIMIT:
                 result = self.replace_record_items(vault_id, store, wait_ms=REFRESH_WAIT_MS)
                 return result['problems'] == 0
             return self.refresh_records(vault_id, store, changed) and not unseen

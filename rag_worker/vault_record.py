@@ -75,7 +75,9 @@ import sys
 import unicodedata
 import warnings
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+from .recognition import is_reading_field, reading_index_entry
 from datetime import datetime, timezone
 from itertools import takewhile
 from pathlib import Path
@@ -632,6 +634,7 @@ class IndexRow:
     accepted_by: tuple = ()             # (task id, active machine entries) for each task that made one, from the entry's
                                          # instruction version `<task id>.<n>`. Derived from the record; nothing new is stored
     rejected_by: tuple = ()             # (task id, rejected proposals not asked again) for each task, the same way
+    readings: dict = field(default_factory=dict)  # fields with a recognised-text citation for exact words
 
 
 @dataclass(frozen=True)
@@ -756,7 +759,7 @@ class Record:
                        variant=None) -> dict:
         for label, value in (('text', text), ('model', model), ('instruction_version', instruction_version),
                              ('input_digest', input_digest)):
-            if not isinstance(value, str) or (not value and (field_, label) != ('read_text', 'text')):
+            if not isinstance(value, str) or (not value and not (label == 'text' and is_reading_field(field_))):
                 raise ProposalError(f'{label} is required')
         if provider is not None and (not isinstance(provider, str) or not provider.strip()):
             raise ProposalError('provider, when given, must be a name (omit it for local models)')
@@ -826,19 +829,22 @@ class Record:
 
     def propose(self, field_: str, text: str, *, model: str, instruction_version: str, input_digest: str,
                 provider: str | None = None, generated_at: str | None = None,
-                confidence: float | None = None, task: str | None = None) -> str | None:
+                confidence: float | None = None, task: str | None = None,
+                extra: dict | None = None, variant: str | None = None) -> str | None:
         """Store a proposal. Returns its id, or None if not offered (already rejected, accepted or stored).
         `confidence` is kept only when the model gave one (0 to 1). `task` names the task asking, so
         that a rejection holds for that task and item."""
         self._writable()
         _clean_field(field_)
-        rev = self._make_revision(field_, text, model, provider, instruction_version, input_digest, generated_at)
-        if self._suppressed(field_, instruction_version, input_digest):
+        rev = self._make_revision(field_, text, model, provider, instruction_version, input_digest, generated_at, variant)
+        if variant is None and self._suppressed(field_, instruction_version, input_digest):
             return None
         if any(p['id'] == rev['id'] and not p.get('reasked_at') for p in self.proposals):
             return None
         if self.proposals:
             self.meta['proposals'] = [p for p in self.proposals if p['id'] != rev['id']]
+        if extra:
+            rev.update(extra)
         rev['field'] = field_
         if task is not None:
             rev['task'] = task
@@ -886,12 +892,15 @@ class Record:
                 raise ProposalError(f'proposal is malformed: {key}')
         edited = p.get('state') == 'edited'
         text = p.get('edited_text') if edited else p['text']
-        if not isinstance(text, str) or not text:
+        if not isinstance(text, str) or not (text or is_reading_field(p['field'])):
             raise ProposalError('proposal is malformed: no text')
         extra = {'from_proposal': pid}
         if edited:
             extra.update({'edited_by_person': True, 'proposed_text': p['text']})
         variant = text if edited else None
+        if is_reading_field(p['field']) and p.get('recognition_run'):
+            extra.update({key: p[key] for key in ('recognition', 'recognition_run', 'task')})
+            variant = p['recognition_run']
         self.add_machine_revision(p['field'], text, model=p['model'], provider=p.get('provider'),
                                   instruction_version=p['instruction_version'], input_digest=p['input_digest'],
                                   generated_at=p.get('generated_at'), extra=extra, variant=variant)
@@ -913,6 +922,7 @@ class Record:
             fingerprint=self.meta['fingerprint'], path=self.meta['path'], kind=self.meta['kind'],
             work_id=self.meta.get('work_id'), tags=tuple(self.tags), notes=self.notes,
             machine={k: v['active'].get('text', '') for k, v in entries.items()},
+            readings={k: reading for k, v in entries.items() if (reading := reading_index_entry(k, v['active'])) is not None},
             pending_proposals=len(self.pending_proposals()), record=record_path,
             pending_tasks=tuple(sorted(Counter(t for t in map(self._task_of, self.pending_proposals()) if t).items())),
             accepted_by=tuple(sorted(Counter(t for t in (self._task_of(v['active']) for v in entries.values()) if t).items())),

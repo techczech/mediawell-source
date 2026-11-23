@@ -53,6 +53,12 @@ def _db():
             db.execute('ALTER TABLE task_send_items ADD COLUMN content_digest TEXT')
         if not any(column['name'] == 'attempt' for column in db.execute('PRAGMA table_info(task_run_items)')):
             _add_attempts(db)
+        if not any(column['name'] == 'page' for column in db.execute('PRAGMA table_info(task_run_items)')):
+            db.execute('BEGIN IMMEDIATE')
+            if not any(column['name'] == 'page' for column in db.execute('PRAGMA table_info(task_run_items)')):
+                db.execute('ALTER TABLE task_run_items ADD COLUMN page INTEGER')
+                db.execute('ALTER TABLE task_run_items ADD COLUMN source_revision TEXT')
+            db.execute('COMMIT')
         db.execute('CREATE INDEX IF NOT EXISTS task_run_item_attempt ON task_run_items(attempt)')
         yield db
 
@@ -134,9 +140,10 @@ def plan_items(run_id, entries, candidates, seen_task=None):
         db.execute('BEGIN IMMEDIATE')
         if db.execute('SELECT planned FROM task_runs WHERE id=?', (run_id,)).fetchone()['planned']:
             return
-        db.executemany('INSERT INTO task_run_items(run_id,seq,candidate,path,kind) VALUES(?,?,?,?,?)',
-                       [(run_id, seq, candidate, entry.path, entry.kind)
-                        for seq, entry in enumerate(entries) for candidate in range(candidates)])
+        db.executemany('INSERT INTO task_run_items(run_id,seq,candidate,path,kind,page,source_revision,reason) VALUES(?,?,?,?,?,?,?,?)',
+                       ((run_id, seq, candidate, entry.path, entry.kind, getattr(entry, 'page', None),
+                         getattr(entry, 'source_revision', None), getattr(entry, 'reason', None))
+                        for seq, entry in enumerate(entries) for candidate in range(candidates)))
         if seen_task is not None:
             db.executemany('INSERT OR IGNORE INTO task_seen VALUES(?,?)', [(seen_task, entry.path) for entry in entries])
         db.execute('UPDATE task_runs SET planned=1 WHERE id=?', (run_id,))
@@ -389,7 +396,7 @@ def failed_among(run_id, paths):
 def item_page(run_id, limit, offset):
     with _db() as db:
         return [dict(row) for row in db.execute(
-            'SELECT path,state,reason FROM task_run_items WHERE run_id=? ORDER BY seq,candidate LIMIT ? OFFSET ?', (run_id, limit, offset))]
+            'SELECT path,state,reason,page FROM task_run_items WHERE run_id=? ORDER BY seq,candidate LIMIT ? OFFSET ?', (run_id, limit, offset))]
 
 
 def pending_folders(run_id):
@@ -409,7 +416,7 @@ def done_paths(run_id, limit):
 
 def items(run_id):
     with _db() as db:
-        rows = db.execute('SELECT seq,candidate,path,kind,state,reason,result FROM task_run_items WHERE run_id=? ORDER BY seq,candidate', (run_id,)).fetchall()
+        rows = db.execute('SELECT seq,candidate,path,kind,state,reason,result,page FROM task_run_items WHERE run_id=? ORDER BY seq,candidate', (run_id,)).fetchall()
     return [dict(row) | {'result': json.loads(row['result']) if row['result'] else None} for row in rows]
 
 

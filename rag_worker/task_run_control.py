@@ -17,6 +17,7 @@ from .task_records import MAX_ITEM_PATH
 from .task_reports import _changed_proposals, _coalesced, _view_of
 from .task_scope import coverage, listed, new_items, resolve, time_range
 from .recognition import READ_TEXT
+from .recognition_work import sample_target
 from .task_store import TaskError, TaskStore, clean_candidate, clean_scope
 from .vault_index import indexes
 from .vault_record import RecordError, check_rel
@@ -30,7 +31,7 @@ BUSY = 'Another task is running. Run this one when it has finished.'
 MAX_RETRY = 512      # the most failed items one retry names
 MAX_REASONS = 16     # the most reasons one page of failures is filtered by
 RETRY_NOT_THIS_RUN = "This is not a run of this task in this vault, so nothing was retried."
-READ_TEXT_SAMPLE_ONLY = 'Use Try on one picture for Read text.'
+READ_TEXT_RETRY = 'Start a new Read text run to try these pages again.'
 RETRY_CHOOSE = 'Choose between 1 and 512 different failed items to retry. Nothing was retried.'
 RETRY_NOT_FAILED = 'Only items that failed in this run can be retried. Nothing was retried.'
 RETRY_BUSY = 'This task is already running or waiting to run. Retry when it has finished.'
@@ -182,7 +183,7 @@ class TaskRuns:
         what Run carries on."""
         task = self.tasks.get(taskId)
         if task['output']['kind'] == READ_TEXT:
-            raise TaskError(READ_TEXT_SAMPLE_ONLY)
+            return {'asks': False}
         target = self._task_run(task, runId) if runId is not None else None
         if not self._may_send([_current(task)]):
             return {'asks': False}
@@ -203,7 +204,7 @@ class TaskRuns:
         self._free()
         return self._prepare(ledger.new_run(task['id'], 'run', self._plan(task, [_current(task)]), 'preparing'))
 
-    def askSample(self, taskId, candidates=None):
+    def askSample(self, taskId, candidates=None, sampleTarget=None):
         task = self.tasks.get(taskId)
         columns = self._columns(task, candidates)
         if task['output']['kind'] == READ_TEXT or not self._may_send(columns):
@@ -287,8 +288,6 @@ class TaskRuns:
         carried on here: Run is the task's whole scope. With `runId`, only that run of this task is
         resumed, through the same admission."""
         task = self.tasks.get(taskId)
-        if task['output']['kind'] == READ_TEXT:
-            raise TaskError(READ_TEXT_SAMPLE_ONLY)
         if runId is not None:
             run = self._settled(self._task_run(task, runId))
             if run['state'] in ledger.ACTIVE:
@@ -320,11 +319,16 @@ class TaskRuns:
         indexes.refresh_record_item(self.place.vault_id, self.store, path)
         return {'taskId': task['id'], 'path': path}
 
-    def sample(self, taskId, candidates=None):
+    def sample(self, taskId, candidates=None, sampleTarget=None):
         """Try the task on the sample, with its own model and instruction or with up to four
         others. Tries are kept in the ledger. Nothing reaches the record."""
         task = self.tasks.get(taskId)
-        run_id = ledger.new_run(task['id'], 'sample', self._plan(task, self._columns(task, candidates)), 'queued')
+        plan = self._plan(task, self._columns(task, candidates))
+        if sampleTarget is not None:
+            if task['output']['kind'] != READ_TEXT:
+                raise TaskError('Choose a sample from this task’s scope.')
+            plan['sample_target'] = sample_target(sampleTarget)
+        run_id = ledger.new_run(task['id'], 'sample', plan, 'queued')
         self._launch(run_id)
         return self.status(run_id)
 
@@ -422,7 +426,7 @@ class TaskRuns:
         of the task."""
         task = self.tasks.get(taskId)
         if task['output']['kind'] == READ_TEXT:
-            raise TaskError(READ_TEXT_SAMPLE_ONLY)
+            raise TaskError(READ_TEXT_RETRY)
         run = self._task_run(task, runId, RETRY_NOT_THIS_RUN, include_legacy=True) if runId is not None else None
         if (not isinstance(paths, list) or not 1 <= len(paths) <= MAX_RETRY or len(set(map(str, paths))) != len(paths)
                 or not all(isinstance(path, str) and 0 < len(path) <= MAX_ITEM_PATH for path in paths)):
