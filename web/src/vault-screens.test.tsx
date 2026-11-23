@@ -148,8 +148,11 @@ window.archiveDesktop = {
   vaults,
 };
 
+const rendererFetch = window.fetch.bind(window);
 window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
   const url = String(input);
+  // The fake engine owns API calls. PDF.js still reads the fonts and decoding assets of this build.
+  if (url.startsWith(new URL('pdfjs/', document.baseURI).href)) return rendererFetch(input, options);
   let m = url.match(/^\/api\/browse\/locations\/([0-9a-f]{32})\/items/);
   if (m) { const l = locations.get(m[1]); if (!l) return respond({ detail: 'Unknown folder.' }, 404); return respond({ locationId: m[1], engineEpoch: 'epoch-1', items: Array.from({ length: l.items }, (_, n) => itemOf(m![1], l.serial, n)), cursor: null, foundCount: l.items, discovery: 'complete', inventoryComplete: true }); }
   m = url.match(/^\/api\/browse\/locations\/([0-9a-f]{32})\/availability/);
@@ -975,7 +978,8 @@ async function checks() {
       await openHit('Notes.pdf', 'Exact words');
       await until(() => text('.do-cap') === `Notes.pdf, page ${PAGE} of 5`, 'the PDF page cited by recognised text', 20000);
       await until(() => text('.sr').includes('Lighthouse watch'), 'this page’s accepted reading');
-      await until(() => q('.textLayer')?.textContent?.includes('Made-up words on page 3'), 'the PDF’s separate embedded words');
+      await until(() => q('.textLayer')?.textContent?.includes('Made-up words on page 3') || q('.do-broken'), 'the PDF’s separate embedded words', 20_000);
+      check(q('.textLayer')?.textContent?.includes('Made-up words on page 3'), 'the cited page keeps its selectable embedded text beside the reading');
       check(text('.sr').includes('Recognised text') && text('.sr').includes(`Record entry ${revision}`), 'recognition keeps its own text origin and record revision');
       check(!text('.sr').includes('cited reading is no longer current'), 'the current citation is confirmed');
       (q('button[aria-label="Next page"]') as HTMLButtonElement).click();
