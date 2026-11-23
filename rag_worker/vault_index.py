@@ -271,7 +271,8 @@ class VaultIndexes:
             db.executemany('INSERT INTO record_seen VALUES(?,?,?,?)', [(record, *seen) for record, seen in now.items() if not _under(record, failed)])
             db.executemany('INSERT OR IGNORE INTO record_seen VALUES(?,?,?,?)', kept_seen)
             refresh_exact_text(db)
-            db.execute('INSERT OR REPLACE INTO metadata VALUES(?,?)', (RECORD_READING_PROJECTION, '1'))
+            if not failed:
+                db.execute('INSERT OR REPLACE INTO metadata VALUES(?,?)', (RECORD_READING_PROJECTION, '1'))
         return {'items': len(rows), 'problems': len(failed)}
 
     def refresh_record_item(self, vault_id, store, path):

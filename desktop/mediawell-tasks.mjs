@@ -324,6 +324,9 @@ export function installTaskIpc({ ipcMain, validateMain, authority }) {
     ipcMain.handle(channel, (event, ...args) => {
       validateMain(event);
       if (args.length < 1 || args.length > names.length + 1) throw new TypeError('Invalid task request.');
+      if (verb === 'itemRecord' && args[2] !== undefined && (!Number.isInteger(args[2]) || args[2] < 1 || args[2] > 10_000)) {
+        throw new TypeError('Invalid task request.');
+      }
       return authority[verb](...args);
     });
     return channel;

@@ -975,7 +975,7 @@ async function checks() {
       await openHit('Notes.pdf', 'Exact words');
       await until(() => text('.do-cap') === `Notes.pdf, page ${PAGE} of 5`, 'the PDF page cited by recognised text', 20000);
       await until(() => text('.sr').includes('Lighthouse watch'), 'this page’s accepted reading');
-      await until(() => text('.textLayer').includes('Made-up words on page 3'), 'the PDF’s separate embedded words');
+      await until(() => q('.textLayer')?.textContent?.includes('Made-up words on page 3'), 'the PDF’s separate embedded words');
       check(text('.sr').includes('Recognised text') && text('.sr').includes(`Record entry ${revision}`), 'recognition keeps its own text origin and record revision');
       check(!text('.sr').includes('cited reading is no longer current'), 'the current citation is confirmed');
       (q('button[aria-label="Next page"]') as HTMLButtonElement).click();
