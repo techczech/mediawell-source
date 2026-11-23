@@ -18,7 +18,6 @@ import './source-record.css';
 
 /** Where the record panel leads, given by the app: triage for a waiting result, and back to where the item was opened from. */
 export type SourceRoutes = {
-  onPageXmlCommands?: (commands: Command[]) => void;
   /** Review proposal: Process and triage, at `taskId`, the task with most of this item's waiting results, when the record names one. */
   onReview?: (taskId?: string) => void;
   /** Back to the place the item was opened from (Explore, or triage), when it was not Files. */
@@ -27,18 +26,20 @@ export type SourceRoutes = {
   onOpenAnchor?: (anchor: Anchor) => void;
   /** A playlist or gallery that includes this item, opened where it is kept: Organise, or Explore. */
   onOpenOrganisation?: (entry: Organisation) => void;
+  onPageXmlCommands?: (commands: Command[]) => void;
 };
 
 /** What a viewer shows beside its evidence: the record of the item in view, and whether its original can be reached. */
 export type SourceEvidence = SourceRoutes & {
   read: RecordRead;
-  pageXml?: PageXmlTarget;
   /** The original's folder is disconnected: the evidence area says so instead of showing the original. */
   away: { folderName: string; onReconnect: () => void; reconnecting: boolean } | null;
   /** The playlists and galleries that include this item, and its links (playlists.tsx), drawn after its categories. */
   organisation?: ReactNode;
   /** Add to playlist… and Link to… for the place in view: a moment, a page or slide, or none for a whole item. A viewer outside a vault has none. */
   actions?: (place: SourcePlace | undefined, look: { className: string; up?: boolean; start?: boolean }) => ReactNode;
+  pageXml?: PageXmlTarget;
+  readingReview?: ReactNode;
 };
 
 // ---- words ----
@@ -104,7 +105,7 @@ function Categories({ record }: { record: ItemRecord }) {
 }
 
 /** The readable record beside the evidence. The item's kind names it on the first line, before the record is read too. */
-export function SourceRecord({ item, evidence, readingReview }: { item: CollectionItem; evidence: SourceEvidence; readingReview?: ReactNode }) {
+export function SourceRecord({ item, evidence }: { item: CollectionItem; evidence: SourceEvidence }) {
   const { read, away, onReview, returnTo, organisation } = evidence;
   const record = read.state === 'ready' ? read.record : null;
   return <aside className="sr" aria-label="Readable record" data-part="record">
@@ -115,7 +116,7 @@ export function SourceRecord({ item, evidence, readingReview }: { item: Collecti
       {read.state === 'none' && <p className="sr-none">This item is not in a folder of this vault, so it has no record here.</p>}
       {record && <>
         <Machine record={record} />
-        {readingReview}
+        {evidence.readingReview}
         <Waiting pending={record.pending - (record.pageXmlProposal ? 1 : 0)} taskId={record.pendingTasks?.[0]?.taskId} onReview={onReview} />
         <Person record={record} />
         <Categories record={record} />

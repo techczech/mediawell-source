@@ -106,7 +106,7 @@ export function PhotoScreen({ browse, shell, queue, pictures, active, title, pat
             {read.truncated && <p className="ph-note">Shortened for display; the library holds the full text.</p>}
           </aside>}
         </div>
-        {evidence && <SourceRecord item={active} evidence={evidence} readingReview={pageXml.panel} />}
+        {evidence && <SourceRecord item={active} evidence={{ ...evidence, readingReview: pageXml.panel }} />}
       </div>
       {read && <div className="ph-read" data-state="enriched">
         <ScanText size={16} aria-hidden="true" />

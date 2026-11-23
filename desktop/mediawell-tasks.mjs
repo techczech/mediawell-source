@@ -35,8 +35,8 @@ const VERBS = {
   failureReasons: ['runId'], retryItems: ['taskId', 'runId', 'paths'], outstandingFailures: ['taskId', 'offset', 'reason'], outstandingReasons: ['taskId'],
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
   itemRecord: ['path'], recordStates: ['paths'],
-  decidePageXml: ['path', 'proposalId', 'action', 'revision'],
   organisations: [], saveOrganisation: ['entry', 'revision'], removeOrganisation: ['id', 'revision'], setCategories: ['path', 'tags', 'revision'],
+  decidePageXml: ['path', 'proposalId', 'action', 'revision'],
 };
 const RECORD_READS = ['itemRecord', 'recordStates'];
 // Saved organisation lives in the record folder (rag_worker/organisation_store.py), so these go where a record read

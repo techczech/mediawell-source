@@ -202,9 +202,9 @@ VERBS = {'archiveItems': ('offset', 'tag', 'kinds'), 'reviewItems': ('taskId', '
          'timeRange': ('taskId', 'scope', 'model'), 'tick': ('idleSeconds',), 'models': ('kind',),
          'askRun': ('taskId', 'runId'), 'askSample': ('taskId', 'candidates'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',),
          'searchPlan': (), 'searchReadiness': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',),
-         'importPageXml': ('path', 'xml'), 'decidePageXml': ('path', 'proposalId', 'action', 'revision'),
          'itemRecord': ('path',), 'recordStates': ('paths',),
          'organisations': (), 'saveOrganisation': ('entry', 'revision'), 'removeOrganisation': ('id', 'revision'), 'setCategories': ('path', 'tags', 'revision')}
+VERBS.update(importPageXml=('path', 'xml'), decidePageXml=('path', 'proposalId', 'action', 'revision'))
 # These reads do not admit work. Folder walks and readiness hold no control lock (browse_api).
 READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt', 'receipts'})
 

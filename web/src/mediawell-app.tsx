@@ -155,13 +155,13 @@ export default function MediaWellApp() {
   useEffect(() => setCameFrom(null),[openedId]);
   const waitingTasks=(vaultWork.view?.lines??[]).filter(line => line.task.review&&line.waitingCount>0);
   const sourceRoutes: SourceRoutes={
-    onPageXmlCommands: setPageXmlCommands,
     // At the task the item's waiting results came from; a record that does not say (an older engine) opens at the only task waiting, if one.
     onReview: taskId => openProcess({ at: 'triage',taskId: taskId??(waitingTasks.length===1? waitingTasks[0].task.id:undefined) }),
     returnTo: !cameFrom? null:{ label: cameFrom==='find'? 'Back to Explore':'Back to Process and triage',go: () => { app.browse.setMode('gallery'); setPlace(cameFrom); } },
     // A link's other end opens at its place, keeping the way back the item in view had.
     onOpenAnchor: (anchor: Anchor) => { if(openedId) void openSaved(openedId,anchor,findHere,(item,hit) => showItem(item,hit,cameFrom)); },
     onOpenOrganisation: entry => { setFindQuery(''); setFindMethod('meaning'); setFindStart(entry.type==='gallery'? { gallery: entry }:{ playlist: entry.id }); app.browse.setMode('gallery'); setPlace('find'); },
+    onPageXmlCommands: setPageXmlCommands,
   };
   useEffect(() => { if(place!=='find') setFindStart(null); },[place]);
   const showItem=(item: CollectionItem,hit: FindHit|null,from: 'find'|'models'|null=null) => {

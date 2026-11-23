@@ -353,9 +353,6 @@ class TaskRecordViews:
                     for key in ('engine', 'model_id', 'instruction_revision', 'completed_at', 'destination', 'method')
                 } | {key: capped(provenance.get(key), 200) or None for key in ('model_version', 'engine_version')}
                 accepted[-1]['recognition']['record_entry'] = capped(active.get('id'), 80)
-                details = page_xml_import.display_details(active.get('page_xml'))
-                if details is not None:
-                    accepted[-1]['pageXml'] = details
         machine_tags = dict.fromkeys(tag for entry in entries.values() for tag in (((entry or {}).get('active') or {}).get('tags') or ()))
         # Which tasks the waiting proposals came from, most first, so a link to review can open the right queue.
         # A proposal with no task is counted in `pending` only.
@@ -370,6 +367,11 @@ class TaskRecordViews:
                  and active.get('input_digest') == record.meta['fingerprint']
                  and original != 'changed' and (checked or original in ('away', 'missing'))
                  and isinstance(transcript, str) and len(transcript) <= MAX_TEXT and cues_of(transcript))
+        if details := page_xml_import.display_details((entries.get(READ_TEXT, {}).get('active') or {}).get('page_xml')):
+            for entry in accepted:
+                if entry['field'] == READ_TEXT and 'recognition' in entry:
+                    entry['pageXml'] = details
+                    break
         imported = page_xml_import.proposal_of(record)
         import_view = None
         if imported:
@@ -377,18 +379,20 @@ class TaskRecordViews:
             import_view = {
                 'id': imported['id'], 'text': capped(imported.get('text'), MAX_RECOGNITION_TEXT),
                 'recognition': {key: info.get(key) for key in ('engine', 'model_id', 'engine_version', 'model_version',
-                                                              'method', 'completed_at', 'destination', 'instruction_revision')},
+                                                              'method', 'completed_at', 'destination')}
+                               | {'instruction_revision': info.get('instruction_revision') or ''},
                 'details': page_xml_import.display_details(imported.get('page_xml')),
                 'activeChanged': imported.get('expected_active') != (entries.get(READ_TEXT, {}).get('active') or {}).get('id'),
             }
         return {'transcript': {'text': transcript, 'model': capped(active.get('model'), 200)} if timed else None,
                 'path': path, 'kind': record.meta['kind'] if record else kind_for(parts[-1]), 'original': original, 'checked': checked,
-                'accepted': accepted, 'pending': len(pending), **({'pageXmlProposal': import_view} if import_view else {}), 'pendingTasks': pending_tasks,
+                'accepted': accepted, 'pending': len(pending), 'pendingTasks': pending_tasks,
                 'tags': {'person': tag_list(record.tags if record else ()), 'machine': tag_list(machine_tags)},
                 'notes': capped(record.notes if record else ''), 'revision': record._base if record else None, 'shortened': cut[0],
                 # What the record knows the original by: a saved playlist moment or link names the same fingerprint, so
                 # the window can tell an anchor made on other bytes from one made on these (organisation_store.py).
-                'fingerprint': record.meta['fingerprint'] if record else None}
+                'fingerprint': record.meta['fingerprint'] if record else None,
+                **({'pageXmlProposal': import_view} if import_view else {})}
 
     def recordStates(self, paths=None):
         """For gallery captions: which fields each item's record has accepted, and how many results wait.

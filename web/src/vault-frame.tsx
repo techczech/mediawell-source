@@ -237,14 +237,15 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
   const find = (path: string) => locate(browse, open.view as never, path);
   const itemPath = single ? vaultPath(open.view, single) : null;
   const source: VaultFrame['source'] = item => single && item.id === single.id ? {
-    read, onReview: routes?.onReview, onPageXmlCommands: routes?.onPageXmlCommands, returnTo: routes?.returnTo ?? null,
+    read, onReview: routes?.onReview, returnTo: routes?.returnTo ?? null,
     away: disconnected && home ? { folderName: home.name, onReconnect: () => void session.relocate(home.folderId), reconnecting: !!session.opening } : null,
-    ...(itemPath && item.kind === 'image' ? {
-      pageXml: { vault: open.view.vaultId, path: itemPath, refresh: () => setReadingChange(count => count + 1) },
-    } : {}),
     ...(itemPath && organised.available ? {
       actions: (place, look) => <SourceActions vault={open.view.vaultId} organised={organised} anchor={{ path: itemPath, ...(place ? { place } : {}) }} find={find} look={look} />,
       organisation: <RecordOrganisation organised={organised} path={itemPath} record={read.state === 'ready' ? read.record : null} find={find} onOpenAnchor={routes?.onOpenAnchor} onOpenEntry={routes?.onOpenOrganisation} />,
+    } : {}),
+    onPageXmlCommands: routes?.onPageXmlCommands,
+    ...(itemPath && item.kind === 'image' ? {
+      pageXml: { vault: open.view.vaultId, path: itemPath, refresh: () => setReadingChange(count => count + 1) },
     } : {}),
   } : null;
   return {

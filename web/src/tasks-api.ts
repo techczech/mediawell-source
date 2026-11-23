@@ -520,7 +520,7 @@ export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; 
  *  model results wait for review, the person's tags and notes apart from the models' tags. Text is cut at 2,000
  *  characters; `shortened` says when anything was. Read only: nothing here can change the record. */
 export type RecognitionProvenance = {
-  engine: string; model_id: string; model_version: string | null; instruction_revision: string | null; completed_at: string;
+  engine: string; model_id: string; model_version: string | null; instruction_revision: string; completed_at: string;
   destination: string; engine_version?: string | null; method?: string; record_entry?: string;
 };
 export type PageXmlScore = { value: number; scale: string; scope: 'page' | 'line' };
