@@ -9,13 +9,15 @@ import { ArrowLeft, ListChecks, PlugZap } from 'lucide-react';
 import type { CollectionItem } from './mediawell-browse-state';
 import type { AcceptedEntry, ItemRecord, Organisation, SourcePlace } from './tasks-api';
 import type { Anchor } from './playlists';
-import { fieldWords, waitingWords, type RecordRead } from './files-record-reads';
+import { fieldWords, useItemRecord, waitingWords, type RecordRead } from './files-record-reads';
 import { originalWords } from './files-record';
 import { RecognitionProvenance } from './recognition-provenance';
 import './source-record.css';
 
 /** Where the record panel leads, given by the app: triage for a waiting result, and back to where the item was opened from. */
 export type SourceRoutes = {
+  /** The accepted revision a literal-search result cited, while its source is open. */
+  readingAnchor?: { itemId: string; page?: number; revision: string } | null;
   /** Review proposal: Process and triage, at `taskId`, the task with most of this item's waiting results, when the record names one. */
   onReview?: (taskId?: string) => void;
   /** Back to the place the item was opened from (Explore, or triage), when it was not Files. */
@@ -29,6 +31,7 @@ export type SourceRoutes = {
 /** What a viewer shows beside its evidence: the record of the item in view, and whether its original can be reached. */
 export type SourceEvidence = SourceRoutes & {
   read: RecordRead;
+  recordTarget?: { vaultId: string; path: string; refresh: string };
   /** The original's folder is disconnected: the evidence area says so instead of showing the original. */
   away: { folderName: string; onReconnect: () => void; reconnecting: boolean } | null;
   /** The playlists and galleries that include this item, and its links (playlists.tsx), drawn after its categories. */
@@ -65,7 +68,7 @@ function Machine({ record }: { record: ItemRecord }) {
         <h4>{heading(entry.field)}</h4>
         {/* Plain text: rendered as a text node, never as markup. */}
         <p>{entry.recognition && !entry.text ? 'No text found' : entry.text}</p>
-          {entry.recognition && record.original === 'changed' && <p>Original changed since this reading.</p>}
+          {entry.recognition && (entry.recognition.stale ?? (record.original === 'changed')) && <p>Original changed since this reading.</p>}
         {entry.recognition ? <RecognitionProvenance value={entry.recognition} /> : <small data-part="provenance">{sourceProvenance(entry)}</small>}
       </div>)}
   </section>;
@@ -98,9 +101,15 @@ function Categories({ record }: { record: ItemRecord }) {
 }
 
 /** The readable record beside the evidence. The item's kind names it on the first line, before the record is read too. */
-export function SourceRecord({ item, evidence }: { item: CollectionItem; evidence: SourceEvidence }) {
-  const { read, away, onReview, returnTo, organisation } = evidence;
+export function SourceRecord({ item, evidence, page }: { item: CollectionItem; evidence: SourceEvidence; page?: number }) {
+  const { away, onReview, returnTo, organisation, recordTarget, readingAnchor } = evidence;
+  const pageRead = useItemRecord(recordTarget?.vaultId ?? '', page == null ? null : recordTarget?.path ?? null,
+                                 recordTarget?.refresh ?? '', page);
+  const read = page != null && recordTarget ? pageRead : evidence.read;
   const record = read.state === 'ready' ? read.record : null;
+  const cited = readingAnchor?.itemId === item.id && readingAnchor.page === page ? readingAnchor.revision : null;
+  const staleCitation = record && cited && !record.accepted.some(entry =>
+    entry.recognition?.record_entry === cited && entry.recognition.stale === false);
   return <aside className="sr" aria-label="Readable record" data-part="record">
     <header className="sr-head"><h2>Readable record</h2><p className="sr-kind">{originalWords(item.kind, record, !!away)}</p></header>
     <div className="sr-body">
@@ -108,6 +117,7 @@ export function SourceRecord({ item, evidence }: { item: CollectionItem; evidenc
       {read.state === 'refused' && <p className="sr-none" role="alert">{read.message}</p>}
       {read.state === 'none' && <p className="sr-none">This item is not in a folder of this vault, so it has no record here.</p>}
       {record && <>
+        {staleCitation && <p className="sr-none" role="status">The cited reading is no longer current. Search again for the current reading.</p>}
         <Machine record={record} />
         <Waiting pending={record.pending} taskId={record.pendingTasks?.[0]?.taskId} onReview={onReview} />
         <Person record={record} />

@@ -59,12 +59,12 @@ export type RunAnswer = Partial<RunView> & { cancelled?: true; preparing?: true 
 export type TaskBridge = {
   list(vault: string): Promise<TaskRow[]>;
   edit(vault: string, task: string, changes: Partial<TaskSpec>): Promise<TaskRow>;
-  sample(vault: string, task: string, candidates?: {model: TaskSpec['model']; instruction: string}[]): Promise<RunAnswer>;
-  acceptSample?(vault: string, run: string): Promise<{saved: boolean}>;
-  sampleResults(vault: string, run: string): Promise<RunView & {candidates: {model: TaskSpec['model']; instruction: string}[]; items: {path: string; candidate: number; kind?: string; state: string; reason: string | null; result: {text?: string; recognition?: RecognitionProvenance; method?: string} | null}[]}>;
+  sample(vault: string, task: string, candidates?: {model: TaskSpec['model']; instruction: string}[], sampleTarget?: {path: string; page?: number}): Promise<RunAnswer>;
+  acceptSample?(vault: string, run: string): Promise<{saved: boolean; indexPending?: boolean}>;
+  sampleResults(vault: string, run: string): Promise<RunView & {candidates: {model: TaskSpec['model']; instruction: string}[]; items: {path: string; page?: number | null; candidate: number; kind?: string; state: string; reason: string | null; result: {text?: string; recognition?: RecognitionProvenance; method?: string} | null}[]}>;
   archiveItems?(vault: string, offset?: number, tag?: string, kinds?: Kind[]): Promise<ArchivePage>;
   reviewItems?(vault: string, task: string, offset?: ReviewOffset): Promise<ReviewPage>;
-  decideProposal?(vault: string, task: string, path: string, proposal: string, action: 'accept' | 'edit' | 'reject', revision: string, text?: string): Promise<{saved: boolean}>;
+  decideProposal?(vault: string, task: string, path: string, proposal: string, action: 'accept' | 'edit' | 'reject', revision: string, text?: string): Promise<{saved: boolean; indexPending?: boolean}>;
   create(vault: string, spec: TaskSpec): Promise<TaskRow>;
   /** Run the task's whole scope. With `run`, resume only that run of this task (a recovery view's Resume). */
   run(vault: string, task: string, run?: string): Promise<RunAnswer>;
@@ -100,7 +100,7 @@ export type TaskBridge = {
   models(vault: string, kind?: string): Promise<Offers>;
   find(vaults: string[], request: FindRequest): Promise<FindAnswer>;
   cancelFind(searchId: string): Promise<void>;
-  itemRecord?(vault: string, path: string): Promise<ItemRecord>;
+  itemRecord?(vault: string, path: string, page?: number): Promise<ItemRecord>;
   recordStates?(vault: string, paths: string[]): Promise<Record<string, RecordState>>;
   /** Saved organisation (`_multiwell/selections.md`): what is saved and the revision a change names. */
   organisations?(vault: string): Promise<Organisations>;
@@ -135,7 +135,7 @@ export type FindHit = {
   id: string; vault_id: string; path: string | null; name: string; kind: Kind; text: string | null;
   place: { start?: number; end?: number; page?: number; slide?: number; [key: string]: unknown }; score: number; similarity?: number;
   /** Exact words only: where the words were (`record:<field>`, `note`, `tag`, `place`, `passage`) and their [start, end] in `text`. */
-  match?: { source: string; offsets: [number, number][] };
+  match?: { source: string; offsets: [number, number][]; readingRevision?: string };
 };
 /** What exact words looked in, in one vault: records with words, how many records hold each source, and passages. */
 export type WordCover = { records: number; fields: Record<string, number>; places: number; passages: number };
@@ -322,7 +322,7 @@ export type FailedItem = { path: string; kind?: Kind; reason: string | null };
 export type FailureReason = { reason: string | null; count: number };
 export type ReasonFilter = string | null | (string | null)[];
 /** One item of a run as the ledger holds it: pending, done, skipped or failed, with the engine's reason. */
-export type RunItem = { path: string; state: 'pending' | 'done' | 'skipped' | 'failed' | 'incomplete' | string; reason: string | null };
+export type RunItem = { path: string; page?: number | null; state: 'pending' | 'done' | 'skipped' | 'failed' | 'incomplete' | string; reason: string | null };
 /** What a run kept and what is left. `pausedBy` is null when the run is not paused for one of these reasons;
  * `disconnected` counts waiting items in a folder that is not connected now; `changedProposals` is null when the run
  * made more results than the engine checks (shown as "not checked"). */
@@ -345,11 +345,6 @@ function taskOutcome(line: TaskLine, cover: Coverage, open: ProcessAction | null
   const scope = items === null ? 'Part of this vault' : items === 0 ? `No ${many} in this scope` : noun(items, one, many);
   const model = `${line.modelName} · ${line.leaves ?? (line.state === 'waiting' && task.model.source === 'multiwell' ? 'not on this Mac yet' : 'on this Mac')}`;
   const taskOpen: ProcessAction = open ?? { do: 'task', label: `Open ${task.name}`, taskId: task.id };
-  if (task.output.kind === 'read_text') {
-    return { id: `task:${task.id}`, name: task.name, model, scope, status: counts?.accepted
-      ? `${noun(counts.accepted, 'accepted reading')}` : 'Ready to try on one picture', counts, open: taskOpen,
-      actions: [{ do: 'task', label: 'Try on one picture', taskId: task.id }] };
-  }
   let status: string, actions: ProcessAction[];
   if (line.state === 'running' && run) {
     status = `${count(run.done)} of ${count(run.total)} complete${run.failed ? ` · ${count(run.failed)} failed` : ''}`;
@@ -505,7 +500,7 @@ export function starterCount(starter: Starter, cover: Coverage): string {
 /** Download words for a model of MultiWell's own that is not on this Mac yet: the engine's real size, no time promised. */
 export const downloadWords = (row: DesktopModelRow | null) => row ? `${gigabytes(row.size_bytes)} to get` : 'its size is not known yet';
 
-export type ReviewItem = {path: string; fingerprint: string; revision: string; proposals: {id: string; field: string; text: string; edited_text?: string; model: string; provider?: string; instruction_version: string; generated_at: string; task?: string}[]; entries: Record<string, {active: {text: string; model: string; provider?: string}}>;
+export type ReviewItem = {path: string; fingerprint: string; revision: string; proposals: {id: string; field: string; text: string; edited_text?: string; model: string; provider?: string; instruction_version: string; generated_at: string; task?: string; recognition?: RecognitionProvenance}[]; entries: Record<string, {active: {text: string; model: string; provider?: string}}>;
   /** The person's own note on this item, read only: at most 2,000 characters, `notesLimited` when it is longer. */
   notes?: string; notesLimited?: boolean};
 /** Record position plus an exact revision while paging inside that record. Numeric offsets
@@ -519,7 +514,7 @@ export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; 
  *  characters; `shortened` says when anything was. Read only: nothing here can change the record. */
 export type RecognitionProvenance = {
   engine: string; model_id: string; model_version: string | null; instruction_revision: string; completed_at: string;
-  destination: string; engine_version?: string | null; method?: string; record_entry?: string;
+  destination: string; engine_version?: string | null; method?: string; record_entry?: string; page?: number | null; stale?: boolean | null;
 };
 export type AcceptedEntry = { field: string; text: string; model: string; provider: string | null; instructionVersion: string; generatedAt: string; recognition?: RecognitionProvenance };
 export type ItemRecord = {

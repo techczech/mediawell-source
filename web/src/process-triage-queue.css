@@ -42,3 +42,6 @@
 :root[data-theme=dark] .tq-tag.accepted{background:#1f3a2b}
 :root[data-theme=dark] .tq-tag.conflict,:root[data-theme=dark] .tq-tag.refused{background:#3a2b22;color:#f0c9ad}
 @media(max-width:1000px){.tq-layout{grid-template-columns:1fr}.tq-compare{grid-template-columns:1fr}}
+
+.tq-reading { white-space: pre-wrap; overflow-wrap: anywhere; }
+.tq-source canvas { max-width: 100%; height: auto !important; }

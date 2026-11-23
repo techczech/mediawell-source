@@ -227,7 +227,7 @@ export function RunningView({ vault, vaultName, work, view, go, back, calls, onO
           </>}
           {reads.itemsError && <p role="alert">{reads.itemsError}</p>}
           {reads.page && reads.page.length > 0 && <ol className="pt-items" start={reads.offset + 1} aria-label="Items of this run">
-            {reads.page.map((item, n) => <li key={`${item.path}:${n}`} data-item={item.state}><span>{name(item.path)}</span><b>{itemWords(item, line, going)}</b>{['failed', 'incomplete'].includes(item.state) && <small>{item.reason || 'No reason was reported.'}</small>}</li>)}
+            {reads.page.map((item, n) => <li key={`${item.path}:${n}`} data-item={item.state}><span>{name(item.path)}{item.page != null ? ` · page ${item.page}` : ''}</span><b>{itemWords(item, line, going)}</b>{['failed', 'incomplete'].includes(item.state) && <small>{item.reason || 'No reason was reported.'}</small>}</li>)}
           </ol>}
           {reads.page && (reads.offset > 0 || reads.page.length === PAGE) && <div className="pt-actions">
             {reads.offset > 0 && <button type="button" onClick={() => reads.setOffset(Math.max(0, reads.offset - PAGE))}>Previous</button>}
@@ -235,9 +235,11 @@ export function RunningView({ vault, vaultName, work, view, go, back, calls, onO
           </div>}
           <div className="pt-actions">
             {going && <button type="button" className="vs-btn" disabled={acting || !work.available} onClick={pause}>Pause this work</button>}
+            {line.task.output.kind === 'read_text' && (going || phase === 'queued' || phase === 'waiting') &&
+              <button type="button" className="vs-btn" disabled={acting || !work.available} onClick={() => void work.stop(run.runId)}>Cancel run</button>}
             {(phase === 'paused' || phase === 'interrupted') && <button type="button" className="vs-btn pri" onClick={recovery}>See what is kept</button>}
             {phase === 'waiting' && <button type="button" className="vs-btn" onClick={() => go({ at: 'task', taskId: line.task.id })}>Review task</button>}
-            {phase === 'done' && run.state === 'stopped' && run.remaining > 0 && <button type="button" className="vs-btn" disabled={acting || !work.available} onClick={() => calls.run(line.task.id)}>Run the remaining {count(run.remaining)}</button>}
+            {phase === 'done' && run.state === 'stopped' && run.remaining > 0 && line.task.output.kind !== 'read_text' && <button type="button" className="vs-btn" disabled={acting || !work.available} onClick={() => calls.run(line.task.id)}>Run the remaining {count(run.remaining)}</button>}
             {run.failed > 0 && <button type="button" className="vs-btn" onClick={() => go({ at: 'failures', taskId: line.task.id, runId: run.runId })}>Review failures</button>}
           </div>
         </div>}

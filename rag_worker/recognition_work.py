@@ -76,7 +76,7 @@ def run_kept(record, field, run_id):
 
 def keep_proposal(store, identity, run, field, result, check):
     candidate = run['plan']['candidates'][0]
-    provenance = result['recognition'] | {'method': result['method']}
+    provenance = result['recognition'] | {'method': result['method'], 'page': result['page']}
     if result['layout'] is not None:
         provenance['layout'] = result['layout']
     for _ in range(3):
