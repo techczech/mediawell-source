@@ -111,13 +111,15 @@ class RecognitionResult:
     layout: RecognitionLayout | None = None
 
 
-def page_of(store, identity, suffix, number=None):
+def page_of(store, identity, suffix, number=None, *, pdf=None):
     from .task_input import item_content, open_pdf
     from .task_models import ItemFailed
 
     def raster():
         if number is None:
             return _raster(item_content(store, identity), suffix)
+        if pdf is not None:
+            return _raster(pdf.picture(identity, number), '.jpg')
         with open_pdf(store, identity, text=False) as pages:
             if not 1 <= number <= pages.count:
                 raise ItemFailed('This PDF has no page with that number. Choose another page.')

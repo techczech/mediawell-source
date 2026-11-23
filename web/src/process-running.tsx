@@ -155,7 +155,7 @@ function itemWords(item: RunItem, line: TaskLine, going: boolean): string {
   const embedding = line.task.output.kind === 'embedding';
   switch (item.state) {
     case 'done': return embedding ? 'Searchable' : line.task.review ? 'Proposal ready' : 'In the record';
-    case 'skipped': return embedding ? 'Already searchable' : 'Already in the record';
+    case 'skipped': return embedding ? 'Already searchable' : line.task.output.kind === 'read_text' ? item.reason ?? 'Reading already accepted' : 'Already in the record';
     case 'failed': return 'Failed';
     case 'incomplete': return 'Incomplete';
     case 'pending': return going ? 'Waiting' : 'Not done yet';
@@ -222,7 +222,7 @@ export function RunningView({ vault, vaultName, work, view, go, back, calls, onO
             {phase === 'interrupted' && <p className="pt-notice warn" role="status">This run was interrupted: no worker is on it now. {count(run.done)} complete are kept.</p>}
             {phase === 'paused' && <p className="pt-notice" role="status">Paused · {count(run.done)} of {count(run.total)} kept.</p>}
             {phase === 'waiting' && <p className="pt-notice warn" role="status">Waiting: {run.reason ?? 'the reason was not reported'}</p>}
-            {phase === 'done' && <p className="pt-notice" role="status">{run.state === 'finished' ? 'Finished' : 'Stopped with results kept'}: {count(run.done)} complete{run.incomplete ? `, ${count(run.incomplete)} incomplete` : ''}{run.remaining ? `, ${count(run.remaining)} remaining` : ''}{line.task.review ? '; kept output is not accepted output.' : '.'}{run.reason ? ` ${run.reason}` : ''}</p>}
+            {phase === 'done' && <p className="pt-notice" role="status">{run.state === 'finished' ? 'Finished' : 'Stopped with results kept'}: {count(run.done)} complete{line.task.output.kind === 'read_text' && run.skipped ? `, ${count(run.skipped)} already accepted or in review` : ''}{run.incomplete ? `, ${count(run.incomplete)} incomplete` : ''}{run.remaining ? `, ${count(run.remaining)} remaining` : ''}{line.task.review ? '; kept output is not accepted output.' : '.'}{run.reason ? ` ${run.reason}` : ''}</p>}
             <p className="pt-accept">{acceptanceWords(line)}</p>
           </>}
           {reads.itemsError && <p role="alert">{reads.itemsError}</p>}

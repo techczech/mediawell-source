@@ -244,7 +244,7 @@ class ItemResult:
     reason: str | None = None
 
 
-def _do_item(store, run, row, revoked, cancelled=lambda: False):
+def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None):
     """One item. Returns what the ledger should say; an exception is a failure of this item, except
     the ones that stop the run."""
     candidate = run['plan']['candidates'][row['candidate']]
@@ -263,7 +263,7 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False):
     seen = store.seen(row['path'])
     speech = candidate['model'] == {'source': 'multiwell', 'id': 'transcription'}
     before = store.file_key(row['path']) if speech else None
-    identity = store.identify(row['path'])
+    identity = pdf.identity(row['path']) if recognition and kind == 'pdf' and pdf else store.identify(row['path'])
     work = WORK[OUTPUTS[candidate['output']['kind']]]
     def still_ours():
         if revoked():
@@ -306,8 +306,16 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False):
         record = store.load(identity.path)
         if not sample and recognition_work.run_kept(record, field, run['id']):
             return ItemResult('done')
-        active = recognition_work.active_reading(record, field).get('id')
-        page = page_of(store, identity, suffix, number)
+        accepted = recognition_work.active_reading(record, field)
+        force = number is not None and run['plan']['scope'].get('pages') == [number]
+        if not sample and not force and accepted:
+            version = model_info(ref).recognition_version
+            if recognition_work.same_reading(accepted, candidate, identity, version):
+                return ItemResult('skipped', reason=recognition_work.ALREADY_READ)
+        if not sample and record and any(p.get('field') == field for p in record.pending_proposals()):
+            return ItemResult('skipped', reason='A reading for this page is waiting for review.')
+        active = accepted.get('id')
+        page = page_of(store, identity, suffix, number, pdf=pdf if number is not None else None)
         page.read_raster()
         between()
     speak = None
@@ -339,14 +347,16 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False):
 
         def current():
             between()
-            if store.identify(identity.path).fingerprint != identity.fingerprint:
+            if identity.kind == 'pdf' and pdf:
+                pdf.check(identity.path)
+            elif store.identify(identity.path).fingerprint != identity.fingerprint:
                 raise ItemFailed('The original changed during Read text. Try again.')
             between()
 
         if sample:
             current()
             return ItemResult('done', result)
-        recognition_work.keep_proposal(store, identity, run, field, result, current)
+        recognition_work.keep_proposal(store, identity, run, field, result, current, record)
         return ItemResult('done')
     work.accept(outcome)
     ledger.measure(ref.key, identity.kind, outcome.seconds)
@@ -382,12 +392,12 @@ def _runs_of(vault_id, task_id=None, states=None, mode=None):
     return ledger.runs(task_id, states, mode, vault_id=vault_id)
 
 
-def _planned_entries(store, run, halted=lambda: None):
+def _planned_entries(store, run, halted=lambda: None, pdf=None):
     plan = run['plan']
     if plan.get('paths') is not None:
         return resolve(store, {'type': 'selection', 'paths': plan['paths']}) if plan['paths'] else []
     if plan['candidates'][0]['output']['kind'] == READ_TEXT:
-        return recognition_work.targets(store, run, halted, _reason)
+        return recognition_work.targets(store, run, halted, _reason, pdf)
     if run['mode'] != 'sample':
         return resolve(store, plan['scope'])
     for earlier in reversed(_runs_of(plan.get('vault_id'), run['task_id'], mode='sample')):
@@ -401,11 +411,21 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
     run = ledger.run(run_id)
     if run is None or run['state'] not in ('starting', *ledger.RESUMABLE):
         return
+    reading = run['plan']['candidates'][0]['output']['kind'] == READ_TEXT
+    pdf = recognition_work.PdfRun(store) if reading else None
+    try:
+        return _run_items(store, run, cancelled, update, revoked, pdf)
+    finally:
+        if pdf is not None:
+            pdf.close()
+
+
+def _run_items(store, run, cancelled, update, revoked, pdf):
+    run_id = run['id']
     if not run['planned']:
-        reading = run['plan']['candidates'][0]['output']['kind'] == READ_TEXT
 
         def halt_planning():
-            if not reading:
+            if pdf is None:
                 return
             if revoked():
                 raise _Revoked
@@ -413,7 +433,7 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
                 raise _Paused
 
         try:
-            entries = _planned_entries(store, run, halt_planning)
+            entries = _planned_entries(store, run, halt_planning, pdf)
             halt_planning()
         except (_Paused, _Revoked) as error:
             ledger.set_state(run_id, 'paused', REVOKED if isinstance(error, _Revoked) else None)
@@ -425,14 +445,17 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
     tally = ledger.counts(run_id)
     total = sum(tally.values())
     finished = total - tally['pending']
-    for row in ledger.pending(run_id):
+    pending = ledger.pending(run_id)
+    if pdf is not None:
+        pdf.plan(pending)
+    for row in pending:
         if cancelled():
             ledger.set_state(run_id, 'paused')
             update(state='idle', phase='', completed=finished, queued=total)  # the run says it is paused, not the job
             return
         update(state='processing', phase='task', completed=finished, queued=total)
         try:
-            attempt = _do_item(store, run, row, revoked, cancelled)
+            attempt = _do_item(store, run, row, revoked, cancelled, pdf)
             ledger.finish_item(row, attempt.state, attempt.reason, result=attempt.result)
         except _Paused:
             ledger.set_state(run_id, 'paused')

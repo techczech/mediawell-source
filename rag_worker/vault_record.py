@@ -247,7 +247,7 @@ def _step(name: str) -> None:
 def _read_at(dir_fd: int, name: str) -> bytes | None:
     """Bytes of a regular file (never following a symlink), or None if absent."""
     try:
-        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0), dir_fd=dir_fd)
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0), dir_fd=dir_fd)
     except FileNotFoundError:
         return None
     except OSError as exc:
@@ -482,12 +482,12 @@ def _split(raw: bytes) -> tuple[str, str]:
     raise CorruptRecord('front matter is not closed')
 
 
-class _NoAliasDumper(yaml.SafeDumper):
+class _NoAliasDumper(getattr(yaml, 'CSafeDumper', yaml.SafeDumper)):
     def ignore_aliases(self, data):  # shared objects are written out in full, never as anchors
         return True
 
 
-class _StrictLoader(yaml.SafeLoader):
+class _StrictLoader(getattr(yaml, 'CSafeLoader', yaml.SafeLoader)):
     """safe_load, refusing any mapping that names a key twice, at any depth, before it is built. One `<<:` merge per
     mapping is allowed, as safe_load always allowed it, and its keys may be overridden; the mappings it merges are held
     to the same rule."""
@@ -523,7 +523,7 @@ class _StrictLoader(yaml.SafeLoader):
 
 def _load_yaml(text: str) -> dict:
     try:
-        for event in yaml.parse(text, Loader=yaml.SafeLoader):
+        for event in yaml.parse(text, Loader=_StrictLoader):
             if isinstance(event, yaml.AliasEvent) or getattr(event, 'anchor', None) is not None:
                 raise CorruptRecord('YAML anchors and aliases are not allowed')
         data = yaml.load(text, Loader=_StrictLoader)  # noqa: S506 - a SafeLoader subclass
@@ -726,6 +726,17 @@ class Record:
         entry = self.meta.get('machine', {}).get('entries', {}).get(field_)
         return entry
 
+    def reading_value(self, revision):
+        if 'reading_body' not in revision:
+            return revision
+        from .recognition_storage import reading_value
+        return reading_value(self, revision)
+
+    def earlier_readings(self, field_, *, with_bodies=True):
+        from .recognition_storage import earlier_readings
+        _clean_field(field_)
+        return earlier_readings(self, field_, self.machine_entry(field_) or {}, with_bodies=with_bodies)
+
     def add_machine_revision(self, field_: str, text: str, *, model: str, instruction_version: str,
                              input_digest: str, provider: str | None = None, generated_at: str | None = None,
                              extra: dict | None = None, variant: str | None = None) -> bool:
@@ -742,6 +753,10 @@ class Record:
                                   variant)
         if extra:
             rev.update({key: value for key, value in (extra or {}).items() if key not in ('tags', 'tags_dropped')})
+        reading = is_reading_field(field_) and isinstance(rev.get('recognition'), dict)
+        if reading:
+            from .recognition_storage import save_body
+            save_body(self, rev)
         entries = self._block('machine').setdefault('entries', {})
         entry = entries.get(field_)
         if entry is None:
@@ -750,7 +765,13 @@ class Record:
         known = {entry['active'].get('id')} | {e.get('id') for e in entry.get('earlier', [])}
         if rev['id'] in known:
             return False
-        entry.setdefault('earlier', []).append(entry['active'])
+        if reading:
+            from .recognition_storage import archive
+            for earlier in [*entry.get('earlier', []), entry['active']]:
+                archive(self, field_, earlier)
+            entry['earlier'] = []
+        else:
+            entry.setdefault('earlier', []).append(entry['active'])
         entry['active'] = rev
         return True
 
@@ -851,6 +872,9 @@ class Record:
         if confidence is not None:
             rev['confidence'] = confidence
         rev['state'] = 'pending'
+        if is_reading_field(field_) and isinstance(rev.get('recognition'), dict):
+            from .recognition_storage import save_body
+            save_body(self, rev)
         self.meta.setdefault('proposals', []).append(rev)
         return rev['id']
 
@@ -877,6 +901,15 @@ class Record:
         p = self._proposal(pid)
         p['state'] = 'rejected'
         p['rejected_at'] = _now()
+        if is_reading_field(p.get('field')) and isinstance(p.get('recognition'), dict):
+            from .recognition_storage import archive, discard_audit
+            proposals = self.meta['proposals']
+            for previous in self.proposals:
+                if (previous is not p and previous.get('field') == p['field'] and previous.get('state') == 'rejected'
+                        and isinstance(previous.get('recognition'), dict)):
+                    archive(self, p['field'], previous, discarded=True)
+                    proposals.remove(previous)
+            proposals[proposals.index(p)] = discard_audit(p)
 
     def accept_proposal(self, pid: str) -> None:
         """Move a proposal into the machine entries (its edited text if edited). The person block is untouched.
@@ -899,7 +932,8 @@ class Record:
             extra.update({'edited_by_person': True, 'proposed_text': p['text']})
         variant = text if edited else None
         if is_reading_field(p['field']) and p.get('recognition_run'):
-            extra.update({key: p[key] for key in ('recognition', 'recognition_run', 'task')})
+            extra.update({key: p[key] for key in ('recognition', 'recognition_run', 'task', 'recognition_request', 'reading_body')
+                          if key in p})
             variant = p['recognition_run']
         self.add_machine_revision(p['field'], text, model=p['model'], provider=p.get('provider'),
                                   instruction_version=p['instruction_version'], input_digest=p['input_digest'],
@@ -918,11 +952,12 @@ class Record:
     # -- index view
     def row(self, record_path: str) -> IndexRow:
         entries = self.meta.get('machine', {}).get('entries', {})
+        active = {key: self.reading_value(entry['active']) for key, entry in entries.items()}
         return IndexRow(
             fingerprint=self.meta['fingerprint'], path=self.meta['path'], kind=self.meta['kind'],
             work_id=self.meta.get('work_id'), tags=tuple(self.tags), notes=self.notes,
-            machine={k: v['active'].get('text', '') for k, v in entries.items()},
-            readings={k: reading for k, v in entries.items() if (reading := reading_index_entry(k, v['active'])) is not None},
+            machine={key: value.get('text', '') for key, value in active.items()},
+            readings={key: reading for key, value in active.items() if (reading := reading_index_entry(key, value)) is not None},
             pending_proposals=len(self.pending_proposals()), record=record_path,
             pending_tasks=tuple(sorted(Counter(t for t in map(self._task_of, self.pending_proposals()) if t).items())),
             accepted_by=tuple(sorted(Counter(t for t in (self._task_of(v['active']) for v in entries.values()) if t).items())),

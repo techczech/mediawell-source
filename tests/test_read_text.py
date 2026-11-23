@@ -3,6 +3,7 @@ from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 import sys
+import time
 from unittest import skipUnless
 from unittest import mock
 
@@ -239,6 +240,12 @@ class PageReadingTests(Base):
         self.assertEqual(find_words([self.place()], 'cockle')['hits'], [])
         old = self.item(1)['accepted'][0]['recognition']['record_entry']
 
+        with self.read(words):
+            again = self.verb('run', taskId=task['id'])
+            self.assertEqual(self.work(again['runId'])['skipped'], 2)
+        kept_photo = pending(photo_path, None)
+        self.decide(task, kept_photo, 'reject')
+        self.verb('edit', taskId=task['id'], changes={'model': {'source': 'fake', 'id': 'alternate'}})
         cancelled = False
 
         def cancel_this_page(page, _):
@@ -283,8 +290,11 @@ class PageReadingTests(Base):
         self.assertNotEqual(current['match']['readingRevision'], old)
         self.assertFalse(self.item(1)['accepted'][0]['recognition']['stale'])
         self.assertTrue(self.item(3)['accepted'][0]['recognition']['stale'])
-        entry = self.store().load(self.path).machine_entry(reading_field(1))
-        self.assertEqual((entry['active']['text'], entry['earlier'][0]['text']), ('Amber lantern', 'Scarlet sign'))
+        record = self.store().load(self.path)
+        entry = record.machine_entry(reading_field(1))
+        self.assertEqual((record.reading_value(entry['active'])['text'], record.earlier_readings(reading_field(1))[0]['text']),
+                         ('Amber lantern', 'Scarlet sign'))
+        self.assertEqual(entry['earlier'], [])
         with self.read(lambda *_: 'Amber lantern'):
             self.verb('run', taskId=single['id'])
             self.work()
@@ -296,6 +306,61 @@ class PageReadingTests(Base):
         self.assertNotEqual(cited_again['match']['readingRevision'], current['match']['readingRevision'])
         self.assertEqual(self.pdf.read_bytes(), updated_pdf)
         self.assertEqual(photo.read_bytes(), original_photo)
+
+
+    def dense(self, count):
+        surface = Image.new('RGB', (16, 18), 'navy')
+        surface.save(self.pdf, save_all=True, append_images=[surface] * (count - 1))
+        return self.pdf.read_bytes()
+
+    def test_five_dense_pdf_runs_discard_bodies_and_bound_the_record(self):
+        original = self.dense(40)
+        task = self.task({'type': 'kind', 'kinds': ['pdf']})
+        record_path = self.record / (self.path + '.md')
+        store = self.store()
+        text = ('A mixed-case sample of dense pages with numerals 123456789. ' * 1200)[:63_500]
+        sizes = []
+        for attempt in range(5):
+            with self.read(lambda *_: text):
+                self.verb('run', taskId=task['id'])
+                state = self.work()
+            self.assertEqual((state['done'], state['failed'], state['skipped']), (40, 0, 0))
+            record = store.load(self.path)
+            pending = record.pending_proposals()
+            self.assertEqual(len(pending), 40)
+            self.assertEqual(record.reading_value(pending[-1])['text'], text)
+            for _ in range(40):
+                record = store.load(self.path)
+                proposal = record.pending_proposals()[0]
+                self.verb('decideProposal', taskId=task['id'], path=self.path, proposalId=proposal['id'],
+                          action='reject', revision=record._base)
+            settled = store.load(self.path)
+            self.assertEqual(len(settled.proposals), 40)
+            self.assertTrue(all('text' not in proposal and 'reading_body' not in proposal for proposal in settled.proposals))
+            self.assertEqual(list(self.record.glob('_multiwell/readings/*/bodies/*.json')), [])
+            self.assertEqual(len(list(self.record.glob('_multiwell/readings/*/discarded-*/*.json'))), 40 * attempt)
+            sizes.append(record_path.stat().st_size)
+        self.assertLess(max(sizes), 128 * 1024, sizes)
+        self.assertEqual(self.pdf.read_bytes(), original)
+        print(f'40 dense pages, five discard rounds, hot record bytes {sizes}', flush=True)
+
+    def test_three_hundred_dense_pages_complete_with_one_checked_pdf_copy(self):
+        original = self.dense(300)
+        task = self.task({'type': 'kind', 'kinds': ['pdf']})
+        from rag_worker.recognition_work import open_pdf
+        text = ('A dense synthetic page with words and numbers. ' * 1500)[:63_500]
+        started = time.monotonic()
+        with self.read(lambda *_: text), mock.patch('rag_worker.recognition_work.open_pdf', wraps=open_pdf) as prepare:
+            self.verb('run', taskId=task['id'])
+            state = self.work()
+        seconds = time.monotonic() - started
+        self.assertEqual((state['done'], state['failed']), (300, 0))
+        self.assertEqual(prepare.call_count, 1)
+        self.assertLess(seconds, 180, f'300 pages took {seconds:.1f}s')
+        record_size = (self.record / (self.path + '.md')).stat().st_size
+        self.assertLess(record_size, 1024 * 1024)
+        self.assertEqual(self.pdf.read_bytes(), original)
+        print(f'300 dense pages in {seconds:.1f}s, hot record {record_size} bytes', flush=True)
 
 
 class RecognitionSourceTests(Base):

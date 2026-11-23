@@ -94,7 +94,7 @@ def record_says(record, hit):
             return False
         field = reading_field(citation[0])
         active = (record.machine_entry(field) or {}).get('active') or {}
-        return reading_index_entry(field, active) == {'anchor': anchor, 'text': hit['_text']}
+        return reading_index_entry(field, record.reading_value(active)) == {'anchor': anchor, 'text': hit['_text']}
     row = record.row('')
     return (source, anchor, hit['_text']) in _record_texts(row.tags, row.notes, row.machine)
 

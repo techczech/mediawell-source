@@ -1,6 +1,7 @@
 """Accept one completed reading from the sample ledger into the item’s record."""
 from . import task_ledger as ledger
 from .recognition import READ_TEXT, reading_field
+from .recognition_work import request_key
 from .task_store import TaskError
 from .vault_index import indexes
 
@@ -26,15 +27,17 @@ def accept_sample(store, vault_id, run, watch):
     record = store.load(path) or store.create(identity)
     entry = record.machine_entry(field) or {}
     active = entry.get('active') or {}
-    known = [active, *entry.get('earlier', [])]
+    known = [active, *record.earlier_readings(field, with_bodies=False)]
     if not any(revision.get('recognition_run') == run['id'] for revision in known):
         if active.get('id') != result['expectedActive']:
             raise TaskError('The accepted reading changed. Try Read text again before replacing it.')
-        label = run['plan']['candidates'][0]['label']
+        candidate = run['plan']['candidates'][0]
+        label = candidate['label']
         record.add_machine_revision(field, result['text'], model=result['model'], instruction_version=label,
                                     input_digest=identity.fingerprint, generated_at=provenance['completed_at'],
                                     extra={'recognition': provenance | {'method': result['method'], 'page': page},
-                                           'recognition_run': run['id'], 'task': run['task_id']}, variant=run['id'])
+                                           'recognition_run': run['id'], 'task': run['task_id'],
+                                           'recognition_request': request_key(candidate)}, variant=run['id'])
 
         def still_current():
             watch()

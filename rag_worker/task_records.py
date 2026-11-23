@@ -45,7 +45,8 @@ def _entries(record):
 def _review_item(record, path, proposal):
     # Only current accepted text for this candidate's field. No history or unrelated fields.
     active = record.machine_entry(proposal['field'])
-    entries = {proposal['field']: {'active': {key: value for key, value in active['active'].items()
+    proposal = record.reading_value(proposal)
+    entries = {proposal['field']: {'active': {key: value for key, value in record.reading_value(active['active']).items()
                                            if key in ('text', 'model', 'provider')}}} if active else {}
     return {'path': path, 'fingerprint': record.meta['fingerprint'], 'revision': record._base,
             'proposals': [{key: value for key, value in proposal.items() if key in
@@ -239,14 +240,18 @@ class TaskRecordViews:
         if reading and action == 'edit':
             raise TaskError('Accept the reading as shown or discard it.')
         if reading and action == 'reject':
+            self._watch()
             record.reject_proposal(proposalId)
             self.store.save(record, self._watch)
+            from .recognition_storage import forget_discarded_body
+            forget_discarded_body(record, proposal)
             return {'saved': True}
         identity = self.store.identify(path)
         expected = proposal['recognition'].get('source_revision') if reading else record.meta['fingerprint']
         if identity.fingerprint != expected or proposal['input_digest'] != identity.fingerprint:
             raise TaskError('The original changed. This proposal cannot be accepted or edited.')
         if reading:
+            self._watch()
             active = ((record.machine_entry(proposal['field']) or {}).get('active') or {}).get('id')
             if active != proposal.get('expected_active'):
                 raise TaskError('The accepted reading changed. Run Read text again before replacing it.')
@@ -349,6 +354,8 @@ class TaskRecordViews:
             reading = is_reading_field(name) and isinstance(active.get('recognition'), dict)
             if reading and name != reading_field(page):
                 continue
+            if reading:
+                active = record.reading_value(active)
             if len(accepted) >= ITEM_FIELDS:
                 cut[0] = True
                 break

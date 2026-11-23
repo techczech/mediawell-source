@@ -83,17 +83,21 @@ class TooManyPages(Exception):
 class Pages:
     """One PDF, open in its private folder. Numbers are the page numbers a person reads, from 1."""
 
-    def __init__(self, space, deadline, *, text=True):
+    def __init__(self, space, deadline, fingerprint, *, text=True, count=None):
         self.space, self.end = space, time.monotonic() + deadline
         self.script = os.path.join(space.home, 'pages.js')
         with open(self.script, 'x', encoding='utf-8') as stream:
             stream.write(SCRIPT)
         self.drawn = {}
+        self.fingerprint = fingerprint
         if text:
             self.texts = self._read_text()
             self._count = len(self.texts)
-        else:
+        elif count is None:
             self._count, self.texts = self._read_pages(text=False)
+        else:
+            self._count, self.texts = count, None
+        self.check_copy()
 
     @property
     def count(self):
@@ -140,17 +144,26 @@ class Pages:
         """A page with no text to speak of. If it holds anything, it holds it as a picture."""
         return len(self.text(number)) < MIN_WORDS_CHARS
 
-    def picture(self, number, *, read_ahead=READ_AHEAD):
+    def check_copy(self):
+        if digest_file(self.space.input) != self.fingerprint:
+            raise SourceRefused('changed')
+
+    def picture(self, number, *, read_ahead=READ_AHEAD, selected=None):
         """The page as JPEG bytes. A few pages are drawn at a go, since the tool costs a start each time."""
         from .media_sources import image_jpeg
         if not 1 <= number <= self.count:
             raise SourceRefused('document-unreadable')
         if number not in self.drawn:
-            ahead = [page for page in range(number, min(number + read_ahead, self.count + 1))]
+            ahead = (list(range(number, min(number + read_ahead, self.count + 1)))
+                     if selected is None else [page for page in selected if number <= page <= self.count][:read_ahead])
+            if number not in ahead:
+                raise SourceRefused('document-unreadable')
             self.drawn = {}
+            self.check_copy()
             self._tool(','.join(str(page) for page in ahead))
-            for page in ahead:
-                self.drawn[page] = self._drawn(page)
+            drawn = {page: self._drawn(page) for page in ahead}
+            self.check_copy()
+            self.drawn = drawn
         return image_jpeg(self.drawn[number], max_edge=MAX_EDGE)
 
     def _drawn(self, page):
@@ -178,7 +191,7 @@ def blank(jpeg):
 
 
 @contextmanager
-def open_pages(fill, fingerprint=None, deadline=DEADLINE, *, text=True):
+def open_pages(fill, fingerprint=None, deadline=DEADLINE, *, text=True, count=None):
     """Pages of the PDF `fill` writes. Raises SourceRefused, LockedPdf or TooManyPages. With `fingerprint`,
     what was copied must be those bytes. The copy is confirmed again when the block ends, since the
     tool could write to it: a block that ended well read from the bytes that were checked."""
@@ -196,6 +209,6 @@ def open_pages(fill, fingerprint=None, deadline=DEADLINE, *, text=True):
         if is_sql_dump(head):
             raise SourceRefused('sql')
         check_head(head, 'pdf')
-        yield Pages(space, deadline, text=text)
+        yield Pages(space, deadline, copied, text=text, count=count)
         if digest_file(space.input) != copied:
             raise SourceRefused('changed')

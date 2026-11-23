@@ -27,6 +27,7 @@ SCHEMA = (
         path TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', reason TEXT, result TEXT,
         PRIMARY KEY (run_id, seq, candidate))''',
     'CREATE INDEX IF NOT EXISTS task_run_item_state ON task_run_items(run_id, state)',
+    'CREATE TABLE IF NOT EXISTS task_pdf_counts (path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, pages INTEGER NOT NULL)',
     'CREATE TABLE IF NOT EXISTS task_measures (model TEXT NOT NULL, kind TEXT NOT NULL, seconds REAL NOT NULL, at TEXT NOT NULL)',
     'CREATE INDEX IF NOT EXISTS task_measure_model ON task_measures(model, kind)',
     'CREATE TABLE IF NOT EXISTS task_seen (task_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (task_id, path))',
@@ -86,6 +87,17 @@ def _add_attempts(db):
 
 def _run(row):
     return dict(row) | {'plan': json.loads(row['plan'])}
+
+
+def pdf_count(path, fingerprint):
+    with _db() as db:
+        row = db.execute('SELECT pages FROM task_pdf_counts WHERE path=? AND fingerprint=?', (path, fingerprint)).fetchone()
+    return row['pages'] if row else None
+
+
+def remember_pdf_count(path, fingerprint, pages):
+    with _db() as db:
+        db.execute('INSERT OR REPLACE INTO task_pdf_counts VALUES(?,?,?)', (path, fingerprint, pages))
 
 
 def new_run(task_id, mode, plan, state):

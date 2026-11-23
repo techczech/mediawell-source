@@ -69,6 +69,7 @@ function Machine({ record }: { record: ItemRecord }) {
         {/* Plain text: rendered as a text node, never as markup. */}
         <p>{entry.recognition && !entry.text ? 'No text found' : entry.text}</p>
           {entry.recognition && (entry.recognition.stale ?? (record.original === 'changed')) && <p>Original changed since this reading.</p>}
+          {entry.recognition?.stale === false && record.original === 'changed' && <p>This reading uses the current original.</p>}
         {entry.recognition ? <RecognitionProvenance value={entry.recognition} /> : <small data-part="provenance">{sourceProvenance(entry)}</small>}
       </div>)}
   </section>;
