@@ -41,7 +41,7 @@ from .task_models import (
     CANNOT_READ, LEAVES, NOT_CONFIRMED, ItemFailed, ModelRef, ModelRefused, ModelRequest,
     ModelUnavailable, call_model, can_read, check_picture, item_words, model_info, model_leaves,
 )
-from .recognition import READ_TEXT, RecognitionResult, page_of, reading_field
+from .recognition import READ_TEXT, RecognitionPage, RecognitionResult, page_of, reading_field
 from .task_scope import pick_sample, readable, resolve, scope_digest
 from .task_store import OUTPUTS, TaskStore
 from .vault_index import indexes
@@ -257,7 +257,8 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None, resume
         raise ItemFailed(row['reason'])
     kind = kind_for(row['path'].rsplit('/', 1)[-1])
     ref = ModelRef(**candidate['model'])
-    if recognition and kind == 'pdf' or model_leaves(ref):
+    comparison = run['plan'].get('compare_readings', False)
+    if recognition and kind == 'pdf' or not comparison and model_leaves(ref):
         check_size(kind, row['path'], store.size_of(row['path']))
     started = time.monotonic()
     seen = store.seen(row['path'])
@@ -301,9 +302,11 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None, resume
         if identity.kind != ('image' if number is None else 'pdf'):
             raise ItemFailed('Choose a picture or a PDF page.')
         if row['source_revision'] not in (None, identity.fingerprint):
+            if 'sample_revision' in run['plan']:
+                raise ItemFailed('The original changed. Try Read text again.')
             raise ItemFailed('The PDF changed after these pages were selected. Start a new run.')
         field = reading_field(number)
-        record = store.load(identity.path)
+        record = None if comparison else store.load(identity.path)
         if not sample and recognition_work.run_kept(record, field, run['id'], resumed=resumed):
             return ItemResult('done')
         accepted = recognition_work.active_reading(record, field)
@@ -315,9 +318,15 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None, resume
         if not sample and record and any(p.get('field') == field for p in record.pending_proposals()):
             return ItemResult('skipped', reason='A reading for this page is waiting for review.')
         active = accepted.get('id')
-        page = page_of(store, identity, suffix, number, pdf=pdf if number is not None else None)
+        if comparison and row['candidate'] == 1:
+            prepared = recognition_work.comparison_page(identity, run['id'])
+            page = RecognitionPage(identity.path, identity.fingerprint, lambda: prepared, number)
+        else:
+            page = page_of(store, identity, suffix, number, pdf=pdf if number is not None else None)
         page.read_raster()
         between()
+        if comparison and row['candidate'] == 0:
+            ledger.save_comparison_page(run['id'], identity.fingerprint, page.prepared)
     speak = None
     if speech:
         from .timed_transcript import transcribe
@@ -416,6 +425,8 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
     try:
         return _run_items(store, run, cancelled, update, revoked, pdf)
     finally:
+        if run['plan'].get('compare_readings') and len(run['plan']['candidates']) == 2:
+            ledger.drop_comparison_page(run_id)
         if pdf is not None:
             pdf.close()
 
@@ -449,9 +460,10 @@ def _run_items(store, run, cancelled, update, revoked, pdf):
     pending = ledger.pending(run_id)
     if pdf is not None:
         pdf.plan(pending)
+    cancelled_state = 'stopped' if run['plan'].get('compare_readings') else 'paused'
     for row in pending:
         if cancelled():
-            ledger.set_state(run_id, 'paused')
+            ledger.set_state(run_id, cancelled_state)
             update(state='idle', phase='', completed=finished, queued=total)  # the run says it is paused, not the job
             return
         update(state='processing', phase='task', completed=finished, queued=total)
@@ -459,21 +471,20 @@ def _run_items(store, run, cancelled, update, revoked, pdf):
             attempt = _do_item(store, run, row, revoked, cancelled, pdf, resumed)
             ledger.finish_item(row, attempt.state, attempt.reason, result=attempt.result)
         except _Paused:
-            ledger.set_state(run_id, 'paused')
+            ledger.set_state(run_id, cancelled_state)
             update(state='idle', phase='', completed=finished, queued=total)
             return
         except _Revoked:
             ledger.set_state(run_id, 'paused', REVOKED)
             update(state='idle', phase='', completed=finished, queued=total)
             return
-        except ModelRefused as error:
-            ledger.set_state(run_id, 'refused', str(error))
-            update(state='idle', phase='', completed=finished, queued=total)
-            return
-        except ModelUnavailable as error:
-            ledger.set_state(run_id, 'waiting', str(error))
-            update(state='idle', phase='', completed=finished, queued=total)
-            return
+        except (ModelRefused, ModelUnavailable) as error:
+            if run['plan'].get('compare_readings'):
+                ledger.finish_item(row, 'failed', str(error))
+            else:
+                ledger.set_state(run_id, 'refused' if isinstance(error, ModelRefused) else 'waiting', str(error))
+                update(state='idle', phase='', completed=finished, queued=total)
+                return
         except Exception as error:  # noqa: BLE001 - one item must never stop the rest
             ledger.finish_item(row, 'failed', _reason(error))
         finished += 1

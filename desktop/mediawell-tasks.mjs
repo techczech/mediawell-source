@@ -30,7 +30,7 @@ const VERBS = {
   acceptSample: ['runId'],
   archiveItems: ['offset', 'tag', 'kinds'],
   reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
-  list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId', 'runId'], sample: ['taskId', 'candidates', 'sampleTarget'],
+  list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId', 'runId', 'sampleRunId'], sample: ['taskId', 'candidates', 'sampleTarget'],
   status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset', 'reason'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], receipt: ['taskId'], receipts: [], reask: ['taskId', 'path'],
   failureReasons: ['runId'], retryItems: ['taskId', 'runId', 'paths'], outstandingFailures: ['taskId', 'offset', 'reason'], outstandingReasons: ['taskId'],
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
@@ -329,7 +329,9 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     find,
     cancelFind,
     // With a run id, Resume of that run (a recovery view); without, Run of the task's whole scope.
-    run: (id, taskId, runId) => confirmed(id, 'askRun', runId === undefined ? { taskId } : { taskId, runId }, () => verbs.run(id, taskId, runId)),
+    run: (id, taskId, runId, sampleRunId) => confirmed(id, 'askRun', {
+      taskId, ...(runId === undefined ? {} : { runId }), ...(sampleRunId === undefined ? {} : { sampleRunId }),
+    }, () => verbs.run(id, taskId, runId, sampleRunId)),
     sample: (id, taskId, candidates, sampleTarget) => confirmed(id, 'askSample', {
       taskId, ...(candidates === undefined ? {} : { candidates }), ...(sampleTarget === undefined ? {} : { sampleTarget }),
     }, () => verbs.sample(id, taskId, candidates, sampleTarget)),

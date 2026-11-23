@@ -361,7 +361,7 @@ window.archiveDesktop = {
             reason: W.secondReadingFails ? 'The model timed out.' : null,
             result: W.secondReadingFails ? null : { text: 'First line\nSecond line', method: 'vision_transcription',
               recognition: { engine: 'CRNN-CTC', model_id: PS_MODEL.id, model_version: 'fixture-1',
-                instruction_revision: null, destination: 'This Mac', completed_at: '2026-11-22T12:00:00Z' } } }] };
+                instruction_revision: 'fixture-1', destination: 'This Mac', completed_at: '2026-11-22T12:00:00Z' } } }] };
       } else if (W.sample && candidates) {
         W.sample = { ...W.sample, candidates: structuredClone(candidates) as SampleAnswer['candidates'],
           items: W.sample.items.filter(item => item.candidate < candidates.length).map(item => ({ ...item, state: 'done', reason: null, result: item.result ?? { text: 'A new candidate description.' } })) };

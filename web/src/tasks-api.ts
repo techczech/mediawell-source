@@ -60,15 +60,15 @@ export type RunAnswer = Partial<RunView> & { cancelled?: true; preparing?: true 
 export type TaskBridge = {
   list(vault: string): Promise<TaskRow[]>;
   edit(vault: string, task: string, changes: Partial<TaskSpec>): Promise<TaskRow>;
-  sample(vault: string, task: string, candidates?: {model: TaskSpec['model']; instruction: string}[], sampleTarget?: {path: string; page?: number}): Promise<RunAnswer>;
+  sample(vault: string, task: string, candidates?: {model: TaskSpec['model']; instruction: string}[], sampleTarget?: {path: string; page?: number; compare?: true} | {compareRunId: string}): Promise<RunAnswer>;
   acceptSample?(vault: string, run: string): Promise<{saved: boolean; indexPending?: boolean}>;
-  sampleResults(vault: string, run: string): Promise<RunView & {candidates: {model: TaskSpec['model']; instruction: string}[]; items: {path: string; page?: number | null; candidate: number; kind?: string; state: string; reason: string | null; result: {text?: string; recognition?: RecognitionProvenance; method?: string} | null}[]}>;
+  sampleResults(vault: string, run: string): Promise<RunView & {candidates: {model: TaskSpec['model']; instruction: string}[]; items: {path: string; page?: number | null; candidate: number; kind?: string; state: string; reason: string | null; result: {text?: string; recognition?: RecognitionProvenance; method?: string; layout?: RecognitionLayout | null} | null}[]}>;
   archiveItems?(vault: string, offset?: number, tag?: string, kinds?: Kind[]): Promise<ArchivePage>;
   reviewItems?(vault: string, task: string, offset?: ReviewOffset): Promise<ReviewPage>;
   decideProposal?(vault: string, task: string, path: string, proposal: string, action: 'accept' | 'edit' | 'reject', revision: string, text?: string): Promise<{saved: boolean; indexPending?: boolean}>;
   create(vault: string, spec: TaskSpec): Promise<TaskRow>;
   /** Run the task's whole scope. With `run`, resume only that run of this task (a recovery view's Resume). */
-  run(vault: string, task: string, run?: string): Promise<RunAnswer>;
+  run(vault: string, task: string, run?: string, sampleRunId?: string): Promise<RunAnswer>;
   status(vault: string, run: string): Promise<RunView>;
   /** One page of a run's failed items, each with its kind and the reason the engine wrote for the person. `reason` keeps
    * only rows with that reason, or with any of a short list of them; null is the rows with no reason. */
@@ -519,6 +519,10 @@ export type RecognitionProvenance = {
   model_name?: string; connection_label?: string;
   engine: string; model_id: string; model_version: string | null; instruction_revision: string; completed_at: string;
   destination: string; engine_version?: string | null; method?: string; record_entry?: string; page?: number | null; stale?: boolean | null; unavailable?: boolean;
+};
+export type RecognitionLayout = {
+  width_px: number; height_px: number; reading_order: string[];
+  lines: { id: string; text: string; polygon_px?: [number, number][] | null; baseline_px?: [number, number][] | null }[];
 };
 export type PageXmlScore = { value: number; scale: string; scope: 'page' | 'line' };
 export type PageXmlDetails = {
