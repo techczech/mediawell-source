@@ -129,6 +129,9 @@ function useTriageQueue(vault: string, taskId: string, after: () => void) {
     if (mark.state === 'edited') {
       setQueue(current => { const drafts = { ...current.drafts }; delete drafts[key]; return { ...current, drafts }; });
       await read(at.current, true);   // the edit changed the record: show it again at its new revision
+    } else if (entry.proposal.recognition && (mark.state === 'accepted' || mark.state === 'rejected')) {
+      // Other pages of this PDF share the record just written. Refresh their review revisions.
+      await read(at.current, true);
     }
     after();
   });
@@ -223,8 +226,8 @@ function Current({ entry, mark, draft, busy, waiting, more, onEdit, onDecide, on
 const TAG: Record<Mark['state'], string> = { accepted: 'Accepted', rejected: 'Rejected', edited: 'Edited', conflict: 'Record changed', refused: 'Not saved', gone: 'No longer waiting' };
 const COMMANDS: Record<string, string> = { 'triage-accept': 'Accept this proposal', 'triage-reject': 'Reject this proposal', 'triage-next': 'Show next proposal' };
 
-function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, onOrganise }: {
-  vault: string; taskId: string; waitingCount: number | null; work: ModelWork;
+function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, onOrganise, reading }: {
+  vault: string; taskId: string; waitingCount: number | null; work: ModelWork; reading?: boolean;
   original?: (path: string) => Original | null; onCommands?: (commands: Command[]) => void; onOrganise?: () => void;
 }) {
   const q = useTriageQueue(vault, taskId, () => void work.reload());
@@ -268,7 +271,7 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
       <ul className="tq-list">{entries.map(entry => {
         const mark = marks[entry.key];
         return <li key={entry.key} className={entry === current ? 'on' : undefined}>
-          <input type="checkbox" aria-label={`Check ${entryName(entry)}`} checked={q.queue.checked.includes(entry.key)} disabled={!undecided(mark)} onChange={e => q.check(entry.key, e.target.checked)} />
+          {!reading && <input type="checkbox" aria-label={`Check ${entryName(entry)}`} checked={q.queue.checked.includes(entry.key)} disabled={!undecided(mark)} onChange={e => q.check(entry.key, e.target.checked)} />}
           <button type="button" className="tq-pick" aria-current={entry === current ? 'true' : undefined} onClick={() => setPicked(entry.key)}>{entryName(entry)}</button>
           {mark && <small className={`tq-tag ${mark.state}`}>{TAG[mark.state]}</small>}
         </li>;
@@ -287,13 +290,13 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
       {current ? <Current key={current.key} entry={current} mark={marks[current.key]} draft={drafts[current.key] ?? shown(current.proposal)} busy={q.busy} waiting={waiting} more={more}
         onEdit={text => q.edit(current.key, text)} onDecide={(action, text) => decide(current.key, action, text)} onReload={() => void q.reload()} onNext={next} />
         : q.meta && <p>Nothing on this page can be decided here.</p>}
-      <div className="tq-bulk">
+      {!reading && <div className="tq-bulk">
         <p data-bulk-count>{noun(chosen.length, 'proposal')} selected{left > 0 ? `. ${noun(left, 'checked proposal')} ${left === 1 ? 'is' : 'are'} left out: edited and not saved, or waiting for a reload.` : ''}</p>
         <div className="pt-actions">
           <button type="button" className="vs-btn" disabled={q.busy || !chosen.length} onClick={() => bulk('accept')}>Accept checked ({count(chosen.length)})</button>
           <button type="button" className="vs-btn" disabled={q.busy || !chosen.length} onClick={() => bulk('reject')}>Reject checked ({count(chosen.length)})</button>
         </div>
-      </div>
+      </div>}
       {onOrganise && <button type="button" className="vs-btn" onClick={onOrganise}>Organise accepted records</button>}
     </section>
   </div>;
@@ -312,7 +315,7 @@ export function TriageView({ vault, work, view, go, back, original, onCommands, 
     <div className="pt-actions"><h2>{reading ? 'Review results' : 'Triage — keep, edit or reject'}</h2><button type="button" onClick={back}>Back to worklist</button></div>
     {lines.length > 0 && <div className="tq-tasks" role="group" aria-label="Task to review">{lines.map(entry =>
       <button key={entry.task.id} type="button" className="vs-btn" aria-pressed={entry.task.id === taskId} onClick={() => go({ at: 'triage', taskId: entry.task.id })}>{entry.task.name} · {count(entry.waitingCount)} waiting</button>)}</div>}
-    {taskId ? <TaskQueue key={taskId} vault={vault} taskId={taskId} waitingCount={line ? line.waitingCount : null} work={work} original={original} onCommands={onCommands} onOrganise={onOrganise} />
+    {taskId ? <TaskQueue key={taskId} vault={vault} taskId={taskId} reading={reading} waitingCount={line ? line.waitingCount : null} work={work} original={original} onCommands={onCommands} onOrganise={onOrganise} />
       : <div className="tq-empty" data-state="empty">
         <p className="pt-big">{work.loaded ? 'No proposals waiting in this vault.' : 'Reading this vault’s tasks…'}</p>
         {work.loaded && <p>Review is complete. Organisation remains available.</p>}

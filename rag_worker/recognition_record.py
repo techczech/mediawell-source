@@ -19,7 +19,7 @@ def accept_sample(store, vault_id, run, watch):
     watch()
     provenance = result['recognition']
     identity = store.identify(path)
-    page = row['page']
+    page = row.get('page')
     field = reading_field(page)
     if identity.kind != ('image' if page is None else 'pdf') or identity.fingerprint != provenance['source_revision']:
         raise TaskError('The original changed. Try Read text again.')
@@ -33,7 +33,7 @@ def accept_sample(store, vault_id, run, watch):
         label = run['plan']['candidates'][0]['label']
         record.add_machine_revision(field, result['text'], model=result['model'], instruction_version=label,
                                     input_digest=identity.fingerprint, generated_at=provenance['completed_at'],
-                                    extra={'recognition': provenance | {'method': result['method']},
+                                    extra={'recognition': provenance | {'method': result['method'], 'page': page},
                                            'recognition_run': run['id'], 'task': run['task_id']}, variant=run['id'])
 
         def still_current():
