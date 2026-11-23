@@ -89,7 +89,11 @@ class Pages:
         with open(self.script, 'x', encoding='utf-8') as stream:
             stream.write(SCRIPT)
         self.drawn = {}
-        self._count, self.texts = self._read_pages(text)
+        if text:
+            self.texts = self._read_text()
+            self._count = len(self.texts)
+        else:
+            self._count, self.texts = self._read_pages(text=False)
 
     @property
     def count(self):
@@ -103,7 +107,10 @@ class Pages:
         run = _Run(self.space, Tools(), remaining, lambda: False)
         run.tool(profile, [OSASCRIPT, '-l', 'JavaScript', self.script, self.space.input, self.space.out, what, str(MAX_PAGES + 1)])
 
-    def _read_pages(self, text):
+    def _read_text(self):
+        return self._read_pages(text=True)[1]
+
+    def _read_pages(self, *, text):
         self._tool('text' if text else 'count')
         raw, cut = _text_of(os.path.join(self.space.out, 'pages.json'), TEXT_ROOM if text else 4096)
         if cut:
