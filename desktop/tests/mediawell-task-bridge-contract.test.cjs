@@ -140,8 +140,8 @@ test('every preload task verb delivers its arguments through main to the engine'
   const entry = { name: 'Fixture gallery' };
   const taskId = 'task-1';
   const runId = 'run-2';
-  const path = `${folder.id}/fixture.txt`;
-  const paths = [path];
+  const itemPath = `${folder.id}/fixture.txt`;
+  const paths = [itemPath];
   const offset = 50;
   const reason = 'fixture reason';
   const revision = 'revision-3';
@@ -162,15 +162,15 @@ test('every preload task verb delivers its arguments through main to the engine'
     archiveItems: [[offset, tag, kinds], taskCall('archiveItems', { offset, tag, kinds })],
     coverage: [[], taskCall('coverage')],
     create: [[spec], taskCall('create', { spec })],
-    decidePageXml: [[path, proposalId, 'accept', revision], recordCall('decidePageXml', { path, proposalId, action: 'accept', revision })],
-    decideProposal: [[taskId, path, proposalId, action, revision, text],
-      taskCall('decideProposal', { taskId, path, proposalId, action, revision, text })],
+    decidePageXml: [[itemPath, proposalId, 'accept', revision], recordCall('decidePageXml', { path: itemPath, proposalId, action: 'accept', revision })],
+    decideProposal: [[taskId, itemPath, proposalId, action, revision, text],
+      taskCall('decideProposal', { taskId, path: itemPath, proposalId, action, revision, text })],
     edit: [[taskId, changes], taskCall('edit', { taskId, changes })],
     failureReasons: [[runId], taskCall('failureReasons', { runId })],
     failures: [[runId, offset, reason], taskCall('failures', { runId, offset, reason })],
     get: [[taskId], taskCall('get', { taskId })],
-    importPageXml: [[path], taskCall('importPageXml', { path, xml: fixture.toString('base64') })],
-    itemRecord: [[path], recordCall('itemRecord', { path })],
+    importPageXml: [[itemPath], taskCall('importPageXml', { path: itemPath, xml: fixture.toString('base64') })],
+    itemRecord: [[itemPath], recordCall('itemRecord', { path: itemPath })],
     list: [[], taskCall('list')],
     makeSearchable: [[], taskCall('makeSearchable')],
     models: [['text'], taskCall('models', { kind: 'text' })],
@@ -195,7 +195,7 @@ test('every preload task verb delivers its arguments through main to the engine'
     searchCoverage: [[], taskCall('searchCoverage')],
     searchPlan: [[], taskCall('searchPlan')],
     searchReadiness: [[], taskCall('searchReadiness')],
-    setCategories: [[path, tags, revision], recordCall('setCategories', { path, tags, revision })],
+    setCategories: [[path, tags, revision], recordCall('setCategories', { path: itemPath, tags, revision })],
     status: [[runId], taskCall('status', { runId })],
     stop: [[runId], taskCall('stop', { runId })],
     timeRange: [[taskId, scope, model], taskCall('timeRange', { taskId, scope, model })],
