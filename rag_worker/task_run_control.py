@@ -502,9 +502,13 @@ class TaskRuns:
         tally = ledger.counts(run['id'])
         folders = set(self.store.folders)
         disconnected = sum(n for folder, n in ledger.pending_folders(run['id']).items() if folder not in folders)
-        return {'kept': tally['done'], 'pending': tally['pending'], 'failed': tally['failed'], 'incomplete': tally['incomplete'], 'pausedBy': self._paused_by(run),
-                'disconnected': disconnected, 'changedProposals': None if changed is None else len(changed), 'changedPaths': changed,
-                'compatible': plan_matches(run, self._task_of(run))}
+        summary = {'kept': tally['done'], 'pending': tally['pending'], 'failed': tally['failed'], 'incomplete': tally['incomplete'],
+                   'pausedBy': self._paused_by(run), 'disconnected': disconnected,
+                   'changedProposals': None if changed is None else len(changed), 'changedPaths': changed,
+                   'compatible': plan_matches(run, self._task_of(run))}
+        if run['plan']['candidates'][0]['output']['kind'] == READ_TEXT:
+            summary['skipped'] = tally['skipped']
+        return summary
 
     def sampleResults(self, runId):
         run = self._history_run(runId, settle=True)

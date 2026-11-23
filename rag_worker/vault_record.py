@@ -1553,7 +1553,8 @@ class RecordStore:
             return
         for entry in children:
             name = entry.name
-            if name.startswith('.') or (not prefix and (_is_reserved(name) or name in self._beside_folders)):
+            if (name.startswith('.') or (not prefix and name in self._beside_folders)
+                    or ((not prefix or len(prefix) == 1 and beside) and _is_reserved(name))):
                 continue
             where = '/'.join(prefix + (name,))
             try:

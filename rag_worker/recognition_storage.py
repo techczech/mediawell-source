@@ -8,7 +8,10 @@ import json
 import os
 import re
 
-from .vault_record import CorruptRecord, ConflictError, VAULT_DIR, _atomic_write, _fsync, _read_at, _walk, digest_of
+from .vault_record import (
+    MAX_RECORD_BYTES, ConflictError, CorruptRecord, RecordError, VAULT_DIR,
+    _atomic_write, _fsync, _read_at, _walk, digest_of,
+)
 
 _BODY = re.compile(r'[a-f0-9]{20}-[a-f0-9]{64}')
 _ID = re.compile(r'[a-f0-9]{20}')
@@ -28,8 +31,24 @@ def _shelf(record, directory, create=False):
         os.close(root)
 
 
+def _encode(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True).encode()
+
+
+def _read_json(raw):
+    try:
+        value = json.loads(raw)
+    except (ValueError, UnicodeError) as error:
+        raise CorruptRecord('invalid reading attachment') from error
+    if not isinstance(value, dict):
+        raise CorruptRecord('invalid reading attachment')
+    return value
+
+
 def _write(record, directory, name, value):
-    data = json.dumps(value, ensure_ascii=False, sort_keys=True).encode()
+    data = _encode(value)
+    if len(data) > MAX_RECORD_BYTES:
+        raise RecordError('reading attachment is too large')
     with _shelf(record, directory, create=True) as fd:
         try:
             if _read_at(fd, name) is None:
@@ -48,7 +67,7 @@ def save_body(record, revision):
     payload = {'text': revision['text']}
     if 'layout' in provenance:
         payload['layout'] = provenance['layout']
-    digest = digest_of(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode())
+    digest = digest_of(_encode(payload))
     key = f"{revision['id']}-{digest}"
     _write(record, 'bodies', key + '.json', payload)
     revision['reading_body'] = key
@@ -58,7 +77,8 @@ def save_body(record, revision):
 
 def _body_name(revision):
     key = revision.get('reading_body')
-    if not isinstance(key, str) or not _BODY.fullmatch(key) or not key.startswith(revision.get('id', '') + '-'):
+    ident = revision.get('id')
+    if not isinstance(ident, str) or not isinstance(key, str) or not _BODY.fullmatch(key) or key[:20] != ident:
         raise CorruptRecord('invalid reading attachment')
     return key, key + '.json'
 
@@ -74,8 +94,8 @@ def reading_value(record, revision):
         raw = None
     if raw is None or digest_of(raw) != key[21:]:
         raise CorruptRecord('a reading attachment is missing or changed')
-    payload = json.loads(raw)
-    if not isinstance(payload, dict) or not isinstance(payload.get('text'), str):
+    payload = _read_json(raw)
+    if not isinstance(payload.get('text'), str):
         raise CorruptRecord('invalid reading attachment content')
     value = revision | {'text': payload['text']}
     if 'layout' in payload:
@@ -124,7 +144,7 @@ def earlier_readings(record, field, entry, *, with_bodies=True):
                 if name.endswith('.json') and _ID.fullmatch(name[:-5]) and name[:-5] != current:
                     raw = _read_at(fd, name)
                     if raw is not None:
-                        revision = json.loads(raw)
+                        revision = _read_json(raw)
                         if revision.get('id') == name[:-5]:
                             earlier[revision['id']] = revision
     except FileNotFoundError:

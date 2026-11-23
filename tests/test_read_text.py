@@ -145,8 +145,8 @@ class PageReadingTests(Base):
             self.assertEqual(item_prompt(request), (VISION_INSTRUCTION, True))
             self.assertEqual(request.kind, 'image')
             self.assertEqual(len(item_pictures(request)), 1)
-            image = Image.open(BytesIO(request.page.read_raster()))
-            pixel = image.getpixel((image.width // 2, image.height // 2))
+            with Image.open(BytesIO(request.page.read_raster())) as image:
+                pixel = image.getpixel((image.width // 2, image.height // 2))
             return recognition_result(request, text(request.page, pixel), engine='Fixture', model_id=ref.id, model_name='Reader')
 
         return mock.patch.object(self.model, 'call', side_effect=call)
@@ -243,6 +243,7 @@ class PageReadingTests(Base):
         with self.read(words):
             again = self.verb('run', taskId=task['id'])
             self.assertEqual(self.work(again['runId'])['skipped'], 2)
+            self.assertEqual(self.verb('runSummary', runId=again['runId'])['skipped'], 2)
         kept_photo = pending(photo_path, None)
         self.decide(task, kept_photo, 'reject')
         self.verb('edit', taskId=task['id'], changes={'model': {'source': 'fake', 'id': 'alternate'}})

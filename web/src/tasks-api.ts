@@ -326,7 +326,7 @@ export type RunItem = { path: string; page?: number | null; state: 'pending' | '
 /** What a run kept and what is left. `pausedBy` is null when the run is not paused for one of these reasons;
  * `disconnected` counts waiting items in a folder that is not connected now; `changedProposals` is null when the run
  * made more results than the engine checks (shown as "not checked"). */
-export type RunSummary = { kept: number; pending: number; failed: number; incomplete?: number; pausedBy: 'person' | 'interrupted' | 'access' | 'send-cancelled' | null; disconnected: number; changedProposals: number | null;
+export type RunSummary = { kept: number; pending: number; failed: number; incomplete?: number; skipped?: number; pausedBy: 'person' | 'interrupted' | 'access' | 'send-cancelled' | null; disconnected: number; changedProposals: number | null;
   /** The vault paths of the originals found changed (at most 200), or null when the check did not run or ran out of budget. */
   changedPaths: string[] | null;
   /** Whether the run still matches its saved task (the engine's own Run test). A run that does not is never resumed. */
