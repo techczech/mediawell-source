@@ -402,7 +402,11 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
     if run is None or run['state'] not in ('starting', *ledger.RESUMABLE):
         return
     if not run['planned']:
+        reading = run['plan']['candidates'][0]['output']['kind'] == READ_TEXT
+
         def halt_planning():
+            if not reading:
+                return
             if revoked():
                 raise _Revoked
             if cancelled():
