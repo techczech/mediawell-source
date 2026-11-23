@@ -57,6 +57,17 @@ export function retryArgs(taskId, runId, paths, ...extra) {
     || !paths.every(path => text(path, MAX_PATH)) || new Set(paths).size !== paths.length) throw new TypeError('Invalid task request.');
   return { taskId, runId, paths: [...paths] };
 }
+// Run's optional value is either a run to resume or a comparison sample to queue.
+function runTarget(value) {
+  if (value === undefined) return {};
+  if (typeof value === 'string') return { runId: value };
+  if (value && Object.keys(value).length === 1 && Object.hasOwn(value, 'sampleRunId')
+      && typeof value.sampleRunId === 'string' && /^[0-9a-f]{32}$/.test(value.sampleRunId)) {
+    return { sampleRunId: value.sampleRunId };
+  }
+  throw new TypeError('Invalid task request.');
+}
+
 const FIND_FIELDS = ['query', 'picture', 'kinds', 'limit', 'method'];
 
 
@@ -329,7 +340,11 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     find,
     cancelFind,
     // With a run id, Resume of that run (a recovery view); without, Run of the task's whole scope.
-    run: (id, taskId, runId) => confirmed(id, 'askRun', runId === undefined ? { taskId } : { taskId, runId }, () => verbs.run(id, taskId, runId)),
+    run: (id, taskId, target) => {
+      if (asking) return Promise.reject(new BrowseRefused(ONE_QUESTION));
+      const args = { taskId, ...runTarget(target) };
+      return confirmed(id, 'askRun', args, () => call(id, 'run', args));
+    },
     sample: (id, taskId, candidates, sampleTarget) => confirmed(id, 'askSample', {
       taskId, ...(candidates === undefined ? {} : { candidates }), ...(sampleTarget === undefined ? {} : { sampleTarget }),
     }, () => verbs.sample(id, taskId, candidates, sampleTarget)),

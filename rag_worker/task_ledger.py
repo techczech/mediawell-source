@@ -28,6 +28,9 @@ SCHEMA = (
         PRIMARY KEY (run_id, seq, candidate))''',
     'CREATE INDEX IF NOT EXISTS task_run_item_state ON task_run_items(run_id, state)',
     'CREATE TABLE IF NOT EXISTS task_pdf_counts (path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, pages INTEGER NOT NULL)',
+    '''CREATE TABLE IF NOT EXISTS task_comparison_page (
+        slot INTEGER PRIMARY KEY CHECK (slot = 1), run_id TEXT NOT NULL REFERENCES task_runs(id),
+        fingerprint TEXT NOT NULL, raster BLOB NOT NULL, mime TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL)''',
     'CREATE TABLE IF NOT EXISTS task_measures (model TEXT NOT NULL, kind TEXT NOT NULL, seconds REAL NOT NULL, at TEXT NOT NULL)',
     'CREATE INDEX IF NOT EXISTS task_measure_model ON task_measures(model, kind)',
     'CREATE TABLE IF NOT EXISTS task_seen (task_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (task_id, path))',
@@ -159,6 +162,50 @@ def plan_items(run_id, entries, candidates, seen_task=None):
         if seen_task is not None:
             db.executemany('INSERT OR IGNORE INTO task_seen VALUES(?,?)', [(seen_task, entry.path) for entry in entries])
         db.execute('UPDATE task_runs SET planned=1 WHERE id=?', (run_id,))
+
+
+def add_comparison_candidate(run_id, candidate):
+    """Queue the second side on exactly the source already planned for the first."""
+    with _db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        run = db.execute("SELECT plan FROM task_runs WHERE id=? AND state='finished'", (run_id,)).fetchone()
+        if run is None:
+            return False
+        plan = json.loads(run['plan'])
+        if len(plan['candidates']) != 1:
+            return False
+        added = db.execute("""INSERT INTO task_run_items(run_id,seq,candidate,path,kind,page,source_revision)
+            SELECT run_id,seq,1,path,kind,page,source_revision FROM task_run_items WHERE run_id=? AND seq=0 AND candidate=0""",
+                           (run_id,)).rowcount
+        if added != 1:
+            return False
+        plan['candidates'].append(candidate)
+        db.execute("UPDATE task_runs SET plan=?,state='queued',reason=NULL,finished_at=NULL WHERE id=?",
+                   (json.dumps(plan), run_id))
+        return True
+
+
+def save_comparison_page(run_id, fingerprint, prepared):
+    """Hold one bounded, private raster per vault between the two sample jobs."""
+    raster, mime, (width, height) = prepared
+    with _db() as db:
+        db.execute("""INSERT OR REPLACE INTO task_comparison_page
+            SELECT 1,id,?,?,?,?,? FROM task_runs WHERE id=? AND state='running'""",
+                   (fingerprint, raster, mime, width, height, run_id))
+
+
+def take_comparison_page(run_id):
+    with _db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        row = db.execute('SELECT * FROM task_comparison_page WHERE run_id=?', (run_id,)).fetchone()
+        if row is not None:
+            db.execute('DELETE FROM task_comparison_page WHERE run_id=?', (run_id,))
+            return row['fingerprint'], (row['raster'], row['mime'], (row['width'], row['height']))
+
+
+def drop_comparison_page(run_id):
+    with _db() as db:
+        db.execute('DELETE FROM task_comparison_page WHERE run_id=?', (run_id,))
 
 
 def prepared_send(run_id, rows, left_out):

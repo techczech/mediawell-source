@@ -7,6 +7,8 @@ from .vault_index import indexes
 
 
 def accept_sample(store, vault_id, run, watch):
+    if run['plan'].get('compare_readings'):
+        raise TaskError('Run on this page, then accept the reading in Review.')
     if (run['mode'] != 'sample' or run['state'] != 'finished' or
             run['plan']['candidates'][0]['output']['kind'] != READ_TEXT):
         raise TaskError('Choose a finished Read text sample.')

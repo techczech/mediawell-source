@@ -95,7 +95,9 @@ class TaskRuns:
             ledger.set_state(run_id, 'stopped', TASK_CHANGED)
             return
         try:
-            for candidate in run['plan']['candidates']:
+            # Comparison sides report readiness and refusals individually through call_model.
+            columns = () if run['plan'].get('compare_readings') else run['plan']['candidates']
+            for candidate in columns:
                 issue = model_issue(ModelRef(**candidate['model']), self.place.vault_id, send=RunSend(run_id, 'granted'), output=candidate['output']['kind'])
                 if issue:
                     ledger.set_state(run_id, 'waiting', issue)
@@ -175,13 +177,15 @@ class TaskRuns:
         ready = run['state'] == 'asking' and ledger.send_state(run['id']) in ('prepared', 'asked')
         return self._question(run, task) if ready else self._prepare(run['id'])
 
-    def askRun(self, taskId, runId=None):
+    def askRun(self, taskId, runId=None, sampleRunId=None):
         """Main's first step on Run. `asks` False means Run needs no question, or the run is already
         going, or there was nothing to ask about. `preparing` means a worker is finding out what
         would leave, and `askStatus` says when it knows. Nothing here reads an item. With `runId`,
         only that run of this task is resumed (a recovery view's Resume); without, a retry is never
         what Run carries on."""
         task = self.tasks.get(taskId)
+        if sampleRunId is not None and (runId is not None or task['output']['kind'] != READ_TEXT):
+            raise TaskError('Choose a reading from this task’s sample.')
         if task['output']['kind'] == READ_TEXT:
             return {'asks': False}
         target = self._task_run(task, runId) if runId is not None else None
@@ -206,8 +210,11 @@ class TaskRuns:
 
     def askSample(self, taskId, candidates=None, sampleTarget=None):
         task = self.tasks.get(taskId)
+        # Read text transfers require a separately qualified page-scoped send path.
+        if task['output']['kind'] == READ_TEXT:
+            return {'asks': False}
         columns = self._columns(task, candidates)
-        if task['output']['kind'] == READ_TEXT or not self._may_send(columns):
+        if not self._may_send(columns):
             return {'asks': False}
         self._free()
         return self._prepare(ledger.new_run(task['id'], 'sample', self._plan(task, columns), 'preparing'))
@@ -282,12 +289,16 @@ class TaskRuns:
             self._baseline(task)
         return task
 
-    def run(self, taskId, runId=None):
+    def run(self, taskId, runId=None, sampleRunId=None):
         """Run now, whatever the saved schedule. Carries on from where a stopped-short run got to,
         if the task is still what it planned; otherwise it gives way to a new run. A retry is never
         carried on here: Run is the task's whole scope. With `runId`, only that run of this task is
         resumed, through the same admission."""
         task = self.tasks.get(taskId)
+        if sampleRunId is not None:
+            if runId is not None or task['output']['kind'] != READ_TEXT:
+                raise TaskError('Choose a reading from this task’s sample.')
+            return self._run_sample_page(task, sampleRunId)
         if runId is not None:
             run = self._settled(self._task_run(task, runId))
             if run['state'] in ledger.ACTIVE:
@@ -301,7 +312,7 @@ class TaskRuns:
             run = self._settled(run)
             if run['state'] in ledger.ACTIVE:
                 return self._view(run)
-            if run['state'] in ledger.RESUMABLE and not is_retry(run):
+            if run['state'] in ledger.RESUMABLE and not (is_retry(run) or 'sample_of' in run['plan']):
                 ledger.set_trigger(run['id'], 'person')
                 self._launch(run['id'])
                 if ledger.run(run['id'])['state'] != 'stopped':
@@ -319,16 +330,62 @@ class TaskRuns:
         indexes.refresh_record_item(self.place.vault_id, self.store, path)
         return {'taskId': task['id'], 'path': path}
 
+    def _comparison(self, task, run_id):
+        run = self._own_settled_run(run_id)
+        if run['task_id'] != task['id'] or run['mode'] != 'sample' or not run['plan'].get('compare_readings'):
+            raise TaskError('Choose a reading from this task’s sample.')
+        return run
+
+    def _run_sample_page(self, task, sample_id):
+        run = self._comparison(task, sample_id)
+        plan = run['plan']
+        if run['state'] not in ('finished', 'stopped', 'paused') or task['scope'] != plan['scope']:
+            raise TaskError('Try on a sample again before running on this page.')
+        chosen = next((row for row in ledger.items(sample_id) if row['state'] == 'done' and
+                       all(plan['candidates'][row['candidate']][key] == task[key] for key in ('model', 'instruction'))), None)
+        if chosen is None:
+            raise TaskError('Choose a completed reading for this task.')
+        for other in self._runs(task['id'], mode='run'):
+            other = self._settled(other)
+            if other['plan'].get('sample_of') == sample_id and plan_matches(other, task):
+                if other['state'] in ledger.ACTIVE:
+                    return self._view(other)
+                if other['state'] in ledger.RESUMABLE:
+                    self._launch(other['id'])
+                    return self.status(other['id'])
+        ledger.drop_comparison_page(sample_id)
+        marks = {'sample_of': sample_id, 'sample_target': plan['sample_target'],
+                 'sample_revision': chosen['result']['recognition']['source_revision']}
+        return self.status(self._new_run(task, marks=marks))
+
     def sample(self, taskId, candidates=None, sampleTarget=None):
-        """Try the task on the sample, with its own model and instruction or with up to four
-        others. Tries are kept in the ledger. Nothing reaches the record."""
+        """Try the task on its sample. Tries are kept in the ledger, outside the record."""
         task = self.tasks.get(taskId)
+        if task['output']['kind'] == READ_TEXT and isinstance(sampleTarget, dict) and set(sampleTarget) == {'compareRunId'}:
+            return self._compare_sample(task, sampleTarget['compareRunId'], candidates)
         plan = self._plan(task, self._columns(task, candidates))
         if sampleTarget is not None:
             if task['output']['kind'] != READ_TEXT:
                 raise TaskError('Choose a sample from this task’s scope.')
+            if isinstance(sampleTarget, dict) and sampleTarget.get('compare') is True:
+                plan['compare_readings'] = True
+                sampleTarget = {key: value for key, value in sampleTarget.items() if key != 'compare'}
             plan['sample_target'] = sample_target(sampleTarget)
         run_id = ledger.new_run(task['id'], 'sample', plan, 'queued')
+        self._launch(run_id)
+        return self.status(run_id)
+
+    def _compare_sample(self, task, run_id, candidates):
+        run = self._comparison(task, run_id)
+        if not plan_matches(run, task):
+            raise TaskError(TASK_CHANGED)
+        if not isinstance(candidates, list) or len(candidates) != 1:
+            raise TaskError('Choose a comparison model.')
+        candidate = clean_candidate(candidates[0])
+        if candidate['model'] == task['model'] or candidate['instruction'] != task['instruction']:
+            raise TaskError('Choose another model for this sample.')
+        if not ledger.add_comparison_candidate(run_id, _current(task) | candidate):
+            raise TaskError('Try on a sample again before comparing another model.')
         self._launch(run_id)
         return self.status(run_id)
 

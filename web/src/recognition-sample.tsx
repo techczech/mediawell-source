@@ -1,48 +1,104 @@
+import { useEffect, useRef, useState } from 'react';
 import type { Original } from './process-triage-queue';
 import { ReadingSourcePreview } from './reading-source';
-import { RecognitionProvenance } from './recognition-provenance';
-import type { TaskBridge } from './tasks-api';
+import { readingWords } from './recognition-provenance';
+import type { OfferedModel, TaskBridge, TaskSpec } from './tasks-api';
 
 export type SamplePicture = { path: string; name: string };
+export type RecognitionSampleSource = { path: string; page?: number };
 
+type ModelRef = TaskSpec['model'];
 type Sample = Awaited<ReturnType<TaskBridge['sampleResults']>>;
+type CandidateItem = Sample['items'][number];
 
-export function RecognitionSample({ sample, original, busy, accepted, accept, stop }: {
-  sample: Sample; original?: (path: string) => Original | null;
-  busy: boolean; accepted: boolean; accept?: () => void; stop: () => void;
+const keyOf = ({ source, id }: ModelRef) => JSON.stringify([source, id]);
+
+function Candidate({ letter, item, offer, status, selected, choose }: {
+  letter: 'A' | 'B'; item?: CandidateItem; offer?: OfferedModel; status?: string;
+  selected: boolean; choose: () => void;
 }) {
-  const item = sample.items[0];
-  const source = item ? original?.(item.path) : null;
-  const reading = item?.result?.recognition;
-  const page = item?.page;
-  const complete = sample.state === 'finished' && item?.state === 'done' && reading;
-  const incomplete = item?.state === 'incomplete';
-  const stoppable = ['starting', 'running', 'queued', 'waiting', 'paused'].includes(sample.state);
-  const status = incomplete ? 'Incomplete reading'
-    : sample.state === 'waiting' ? 'Waiting for model'
-    : sample.state === 'refused' ? 'Reading refused'
-    : sample.state === 'stopped' ? 'Sample cancelled'
-    : item?.state === 'failed' ? 'Reading failed'
-    : 'Sample reading';
-  return <section className="pt-sample" aria-label="Read text sample">
-    <h3>{accepted ? 'Accepted reading' : status}</h3>
-    {item && <div className="pt-reading">
-      <div>
-        <ReadingSourcePreview source={source ?? null} page={page} />
-        <b>{source?.name ?? item.path.split('/').pop()}{page != null ? ` · page ${page}` : ''}</b>
-      </div>
-      <div>
-        <h4>{complete ? 'Recognised text' : incomplete ? 'Partial text' : 'Reading status'}</h4>
-        <p>{reading ? item.result?.text || item.reason || 'No text found' : item.reason ?? sample.reason ?? (stoppable ? 'Reading the source…' : 'No reading was produced.')}</p>
-        {reading && item.reason && item.result?.text && <p role="status">{item.reason}</p>}
-        {reading && <RecognitionProvenance value={{ ...reading, method: item.result?.method }} />}
-      </div>
-    </div>}
-    {!item && <p role="status">{sample.reason ?? (sample.state === 'finished' ? 'No sample source was found in this scope.' : sample.state === 'stopped' ? 'The sample was cancelled.' : 'Preparing the sample…')}</p>}
-    <div className="pt-actions">
-      {complete && !accepted && accept && <button type="button" className="vs-btn pri" disabled={busy} onClick={accept}>Accept reading</button>}
-      {source && <button type="button" className="vs-btn" onClick={() => source.open(page ?? undefined)}>{page != null ? `Open page ${page}` : accepted ? 'Open picture and record' : 'Open picture'}</button>}
-      {stoppable && <button type="button" className="vs-btn" disabled={busy} onClick={stop}>Stop sample</button>}
+  const result = item?.result;
+  const provenance = result?.recognition;
+  const hasPositions = result?.layout?.lines.some(line => line.polygon_px?.length || line.baseline_px?.length);
+  const method = result?.method === 'vision_transcription' ? 'Vision model · Plain text'
+    : hasPositions ? 'Page recognition · Lines and positions' : undefined;
+  const detail = [provenance?.connection_label || offer?.recognition_connection?.label,
+    provenance?.engine || offer?.recognition_connection?.engine,
+    provenance?.destination, method].filter(Boolean);
+  const name = provenance?.model_name ?? offer?.name;
+  return <section className="pt-recognition-panel" aria-labelledby={`sample-candidate-${letter}`}>
+    <h3 id={`sample-candidate-${letter}`}>Candidate {letter}</h3>
+    <div>
+      {name && <h4>{name}</h4>}
+      {detail.length > 0 && <small>{[...new Set(detail)].join(' · ')}</small>}
+      {result && <p className="pt-recognition-text">{readingWords(result.text ?? '')}</p>}
+      {(item?.reason || status) && <p role="status">{item?.reason || status}</p>}
+      {item?.state === 'done' && result && <button type="button" className={`vs-btn${selected ? ' pri' : ''}`}
+        aria-pressed={selected} onClick={choose}>Use this one</button>}
+    </div>
+  </section>;
+}
+
+export function RecognitionSample({ sample, target, primary, original, offers, selected, busy, pending,
+  choose, compare, back, stop, run, error }: {
+  sample: Sample | null; target: RecognitionSampleSource; primary: ModelRef;
+  original?: (path: string) => Original | null; offers: OfferedModel[];
+  selected: ModelRef | null; busy: boolean; pending: boolean; error: string;
+  choose: (model: ModelRef) => void; compare: (model: ModelRef) => void;
+  back: () => void; stop: () => void; run: () => void;
+}) {
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => { heading.current?.focus(); }, []);
+  const source = original?.(target.path) ?? null;
+  const name = source?.name ?? target.path.split('/').pop();
+  const primaryKey = keyOf(primary);
+  const alternatives = offers.filter(offer => keyOf(offer) !== primaryKey);
+  const [wanted, setWanted] = useState('');
+  const compared = sample?.candidates[1]?.model;
+  const alternative = alternatives.find(offer => keyOf(offer) === wanted) ?? alternatives[0];
+  const offerOf = (model: ModelRef) => offers.find(offer => keyOf(offer) === keyOf(model));
+  const a = sample?.items.find(item => item.candidate === 0);
+  const b = sample?.items.find(item => item.candidate === 1);
+  const stopped = sample?.state === 'stopped';
+  const status = stopped ? 'The sample was cancelled.' : 'Reading the source…';
+  const canCompare = !!alternative && !compared && !!a && sample?.state === 'finished' && !busy;
+  const chosen = selected ? offerOf(selected) : null;
+  const chosenName = chosen?.name ?? (selected && (keyOf(selected) === primaryKey ? a : b)?.result?.recognition?.model_name);
+  return <section className="pt-recognition-sample" aria-label="Try on a sample">
+    <header className="pt-actions pt-recognition-header">
+      <div><h2 ref={heading} tabIndex={-1}>Try on a sample</h2><p>{name}{target.page != null ? ` · Page ${target.page}` : ''}</p></div>
+      <button type="button" className="vs-btn" disabled={busy} onClick={back}>Back to task</button>
+    </header>
+    <div className="pt-actions pt-recognition-controls">
+      <label>Comparison model<select value={compared ? keyOf(compared) : alternative ? keyOf(alternative) : ''}
+        disabled={!canCompare} onChange={event => setWanted(event.target.value)}>
+        {!alternatives.length && <option value="" />}
+        {alternatives.map(offer => <option key={keyOf(offer)} value={keyOf(offer)}>
+          {[offer.name, offer.recognition_connection?.engine, offer.recognition_connection?.label].filter(Boolean).join(' · ')}
+        </option>)}
+      </select></label>
+      <button type="button" className="vs-btn" disabled={!canCompare}
+        onClick={() => { if (alternative) compare({ source: alternative.source, id: alternative.id }); }}>Compare another model</button>
+    </div>
+    <div className="pt-recognition-grid">
+      <section className="pt-recognition-panel pt-recognition-page" aria-label="Sample page">
+        <h3>Sample page</h3>
+        <div><ReadingSourcePreview source={source} page={target.page} /></div>
+      </section>
+      <Candidate letter="A" item={a} offer={offerOf(primary)}
+        status={a?.state === 'pending' || !a ? sample?.reason ?? status : undefined}
+        selected={!!selected && keyOf(selected) === primaryKey} choose={() => choose(primary)} />
+      <Candidate letter="B" item={b} offer={compared ? offerOf(compared) : undefined}
+        status={compared ? b?.state === 'pending' || !b ? status : undefined
+          : alternatives.length ? 'Choose a model to read the same page.' : 'Add another eligible model in Settings to compare.'}
+        selected={!!selected && !!compared && keyOf(selected) === keyOf(compared)}
+        choose={() => { if (compared) choose(compared); }} />
+    </div>
+    {error && <p role="alert">{error}</p>}
+    <div className="pt-actions pt-recognition-footer">
+      <span role="status">{selected ? `Selected for this task${chosenName ? ` · ${chosenName}` : ''}` : 'Choose a candidate for this task.'}</span>
+      {pending && <button type="button" className="vs-btn" disabled={busy} onClick={stop}>Stop sample</button>}
+      <button type="button" className="vs-btn pri" disabled={!selected || busy || pending} onClick={run}>Run on this page</button>
     </div>
   </section>;
 }

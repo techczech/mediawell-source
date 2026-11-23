@@ -36,6 +36,16 @@ def sample_target(value):
     raise TaskError('Choose a picture or enter a PDF page number from 1 to 10,000.')
 
 
+def comparison_page(identity, run_id):
+    saved = ledger.take_comparison_page(run_id)
+    if saved is None:
+        raise ItemFailed('The sample page is no longer ready. Try the sample again.')
+    fingerprint, prepared = saved
+    if fingerprint != identity.fingerprint:
+        raise ItemFailed('The original changed during Read text. Try again.')
+    return prepared
+
+
 class PdfRun:
     """Keep one checked PDF copy open, with bounded raster read-ahead on requested pages."""
     def __init__(self, store):
@@ -108,6 +118,7 @@ def targets(store, run, halted, reason_of, pdf):
     scope = plan['scope']
     chosen = plan.get('sample_target')
     selected = scope.get('pages')
+    source_revision = plan.get('sample_revision')
     entries = resolve(store, scope, items=listed(store, halted))
     found = []
     for entry in entries:
@@ -115,8 +126,10 @@ def targets(store, run, halted, reason_of, pdf):
         if entry.kind not in ('image', 'pdf') or chosen and entry.path != chosen['path']:
             continue
         if entry.kind == 'image':
-            found.append(Target(entry.path, 'image'))
-        elif run['mode'] != 'sample':
+            found.append(Target(entry.path, 'image', source_revision=source_revision))
+        elif chosen and (selected is None or chosen['page'] in selected):
+            found.append(Target(entry.path, 'pdf', chosen['page'], source_revision))
+        elif run['mode'] != 'sample' and not chosen:
             try:
                 check_size('pdf', entry.path, store.size_of(entry.path))
                 identity = pdf.identity(entry.path)
@@ -130,9 +143,7 @@ def targets(store, run, halted, reason_of, pdf):
             found.extend(Target(entry.path, 'pdf', page, identity.fingerprint,
                                 'This PDF has no page with that number.' if page > count else None)
                          for page in selected or range(1, count + 1))
-        elif chosen and (selected is None or chosen['page'] in selected):
-            found.append(Target(entry.path, 'pdf', chosen['page']))
-        if run['mode'] == 'sample' and found:
+        if (run['mode'] == 'sample' or chosen) and found:
             break
     return found
 

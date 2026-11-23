@@ -14,7 +14,7 @@ import { ALL_KINDS, MW_NAMES, isSpeechModel, kindOfPath, kindsOfScope, noun, suf
 import { runGone, vaultRefusal } from './vault-api';
 import { TaskPreparation, preparationAvailable } from './task-preparation';
 import { ReadTextModelPicker } from './read-text-model-picker';
-import { RecognitionSample, type SamplePicture } from './recognition-sample';
+import { RecognitionSample, type RecognitionSampleSource, type SamplePicture } from './recognition-sample';
 import type { Original } from './process-triage-queue';
 import './process-task-view.css';
 
@@ -124,10 +124,20 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
   const [samplePath, setSamplePath] = useState('');
   const [samplePage, setSamplePage] = useState('1');
   const [sample, setSample] = useState<Sample | null>(null);
-  const [acceptedSample, setAcceptedSample] = useState('');
+  const [readingSample, setReadingSample] = useState<{ target: RecognitionSampleSource; primary: TaskSpec['model']; task: TaskRow } | null>(null);
+  const [chosenReading, setChosenReading] = useState<TaskSpec['model'] | null>(null);
   const [sampleId, setSampleId] = useState<string | null>(null), [alternative, setAlternative] = useState('');
   const alive = useRef(true), locked = useRef(false);
-  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const comparisonRun = useRef<string | null>(null);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      const id = comparisonRun.current;
+      comparisonRun.current = null;
+      if (id) void bridge.stop(vault, id).catch(() => {});
+    };
+  }, [bridge, vault]);
   const act = async (fn: () => Promise<void>, refresh = true) => {
     if (locked.current) return;
     locked.current = true; setBusy(true); setError(''); setSaid('');
@@ -193,7 +203,7 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
   const blocked = (recognition && !eligibleOffer) || need.state === 'needs' || isSpeechModel(spec.model) && need.state === 'unknown';
   const nothing = scope.eligible === 0;
   const named = scope.eligible === null ? null : noun(scope.eligible, scope.one, scope.many);
-  const tryLabel = recognition ? sampleIsPdf ? 'Try on one PDF page' : 'Try on one picture' : `Try on ${scope.eligible ? noun(Math.min(SAMPLE_SIZE, scope.eligible), scope.one, scope.many) : SAMPLE_SIZE}`;
+  const tryLabel = recognition ? 'Try on a sample' : `Try on ${scope.eligible ? noun(Math.min(SAMPLE_SIZE, scope.eligible), scope.one, scope.many) : SAMPLE_SIZE}`;
   const runLabel = spec.review ? `Run on reviewed ${scope.many}` : `Run on ${named ?? scope.many}`;
   const waiting = saved ? scope.kinds.reduce((sum, kind) => sum + (work.cover.kinds[kind]?.waitingBy?.[saved.id] ?? 0), 0) : 0;
   const validScope = !selectedPages || selectedPages.every(page => Number.isInteger(page) && page >= 1 && page <= 10_000);
@@ -216,10 +226,61 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
     const task = await persist();
     if (!alive.current) return;
     setSample(null);
-    setAcceptedSample('');
-    const started = await bridge.sample(vault, task.id, candidates, recognition ? sampleTarget : undefined);
-    if (alive.current && started.runId) setSampleId(started.runId);
+    setSampleId(null);
+    const started = await bridge.sample(vault, task.id, candidates, recognition && sampleTarget ? { ...sampleTarget, compare: true } : undefined);
+    if (!started.runId) return;
+    if (!alive.current) {
+      if (recognition) await bridge.stop(vault, started.runId);
+      return;
+    }
+    if (recognition && sampleTarget) {
+      comparisonRun.current = started.runId;
+      setChosenReading(null);
+      setReadingSample({ target: sampleTarget, primary: task.model, task });
+    }
+    setSampleId(started.runId);
   });
+
+  if (readingSample) {
+    const pending = !!sampleId && (!sample || ['starting', 'running', 'queued', 'waiting', 'paused'].includes(sample.state));
+    return <RecognitionSample sample={sample} target={readingSample.target} primary={readingSample.primary}
+      original={original} offers={eligibleModels} selected={chosenReading} busy={busy} pending={pending} error={error}
+      choose={model => { setChosenReading(model); setSpec(current => ({ ...current, model })); }}
+      compare={model => void act(async () => {
+        if (!sampleId) return;
+        const { task } = readingSample;
+        await bridge.sample(vault, task.id, [{ model, instruction: task.instruction }], { compareRunId: sampleId });
+        const updated = await bridge.sampleResults(vault, sampleId);
+        if (alive.current) setSample(updated);
+      })}
+      back={() => void act(async () => {
+        try {
+          if (sampleId) await bridge.stop(vault, sampleId);
+        } finally {
+          if (alive.current) {
+            comparisonRun.current = null;
+            setReadingSample(null);
+            setSampleId(null);
+            setSample(null);
+          }
+        }
+      }, false)}
+      stop={() => void act(async () => {
+        if (!sampleId) return;
+        const stopped = await bridge.stop(vault, sampleId);
+        if (alive.current) setSample(value => value && { ...value, ...stopped });
+      }, false)}
+      run={() => void act(async () => {
+        if (!sampleId || !chosenReading) return;
+        const task = await persist();
+        if (!alive.current) return;
+        const began = await bridge.run(vault, task.id, { sampleRunId: sampleId });
+        if (alive.current && !began.cancelled) {
+          comparisonRun.current = null;
+          go({ at: 'running', taskId: task.id, runId: began.runId });
+        }
+      }, false)} />;
+  }
 
   return <div className="pt-work pt-task">
     <section className="pt-task-main" aria-label="Define the work">
@@ -280,14 +341,6 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
       {said && <div className="pt-notice" role="status">{said}</div>}
       {dirty && !said && <small>Unsaved changes. Saving alone runs nothing; a sample or a run uses the task as shown.</small>}
       {error && <p role="alert">{error}</p>}
-      {sample && recognition && <RecognitionSample sample={sample} original={original} busy={busy} accepted={acceptedSample === sample.runId}
-        accept={bridge.acceptSample ? () => void act(async () => {
-          const result = await bridge.acceptSample!(vault, sample.runId);
-          if (alive.current) {
-            setAcceptedSample(sample.runId);
-            if (result.indexPending) setSaid('Saved. Exact words will refresh this reading when you search.');
-          }
-        }) : undefined} stop={() => void act(async () => { await bridge.stop(vault, sample.runId); })} />}
       {sample && !recognition && <section className="pt-sample" aria-label="Sample results"><h3>Sample · {sample.state}</h3><p>Samples stay outside the record. {sample.done} complete, {sample.failed} failed.</p>
         {saved && <button type="button" className="vs-btn" disabled={dirty} title={dirty ? 'Save or try your changes first.' : undefined} onClick={() => go({ at: 'compare', taskId: saved.id, runId: sample.runId })}>Compare side by side</button>}
         {[...new Set(sample.items.map(item => item.path))].map(path => <article key={path}><b>{path.split('/').pop()}</b><div className="pt-compare">{sample.candidates.map((candidate, column) => {

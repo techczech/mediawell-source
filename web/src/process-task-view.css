@@ -20,10 +20,25 @@
 .pt-prepare-ack label.pt-check{display:flex;flex-direction:row;gap:8px;margin:6px 0;align-items:flex-start}.pt-prepare-ack input{margin-top:3px}
 .pt-prepare .pt-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:6px}
 
-.pt-reading{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem;align-items:start}
-.pt-reading img{display:block;max-width:100%;max-height:15rem;object-fit:contain;margin-bottom:.5rem}
-.pt-reading h4{margin:0}
-.pt-reading p{white-space:pre-wrap;overflow-wrap:anywhere}
-.pt-reading small{overflow-wrap:anywhere}
-
-.pt-reading canvas { max-width: 100%; height: auto !important; }
+.pt-recognition-sample{padding:1rem;min-width:0}
+.pt-recognition-header,.pt-recognition-footer{justify-content:space-between}
+.pt-recognition-header h2,.pt-recognition-header p{margin:0}
+.pt-recognition-header p{margin-top:.3rem}
+.pt-recognition-controls{align-items:end;margin:1rem 0}
+.pt-recognition-controls label{display:grid;gap:.3rem;min-width:min(16rem,55%)}
+.pt-recognition-controls select{min-width:0;border:1px solid var(--line);border-radius:.3rem;background:var(--surface);color:var(--text);padding:.5rem;font:inherit}
+.pt-recognition-grid{display:grid;grid-template-columns:minmax(0,1.15fr) repeat(2,minmax(0,1fr));gap:.85rem}
+.pt-recognition-panel{min-width:0;border:1px solid var(--line);border-radius:.45rem;overflow:hidden;overflow-wrap:anywhere}
+.pt-recognition-panel h3{margin:0;padding:.6rem .85rem;border-bottom:1px solid var(--line);background:var(--surface)}
+.pt-recognition-panel>div{padding:.85rem}
+.pt-recognition-panel h4,.pt-recognition-panel p{margin:0 0 .65rem}
+.pt-recognition-panel small{display:block;margin-bottom:.65rem}
+.pt-recognition-panel p.pt-recognition-text{white-space:pre-wrap;max-height:24rem;overflow:auto}
+.pt-recognition-page img,.pt-recognition-page canvas{display:block;max-width:100%;max-height:28rem;object-fit:contain;margin:auto}
+.pt-recognition-page canvas[hidden]{display:none}
+.pt-recognition-footer{margin-top:1rem}
+@media(max-width:44rem){
+  .pt-recognition-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .pt-recognition-page{grid-column:1/-1}
+}
+@media(max-width:28rem){.pt-recognition-grid{grid-template-columns:minmax(0,1fr)}}

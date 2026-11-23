@@ -232,7 +232,7 @@ def can_read(info, kind, suffix):
     return kind in info.reads and (kind != 'image' or info.pictures is None or suffix in info.pictures)
 
 
-def check_model_use(use):
+def check_model_use(use, output=None):
     """May this call happen? Everything but a model on this Mac needs a vault that is not Local
     only, and a confirmation in force for this run."""
     if use.info.runs == THIS_MAC:
@@ -241,6 +241,8 @@ def check_model_use(use):
         raise ModelRefused(NOT_HERE)
     if vault_access(use.vault_id).local_only:
         raise ModelRefused(LOCAL_ONLY)
+    if output == READ_TEXT:
+        _check_output(use.info, output)
     if use.send is None or not use.send.live():
         raise NeedsConfirmation(ASK_FIRST)
 
@@ -250,7 +252,7 @@ def model_issue(ref, vault_id, kind=None, send=None, output=None):
     run yet, or None."""
     source = _source_of(ref)
     info = source.info(ref)
-    check_model_use(ModelUse(vault_id, ref, info, kind, send))
+    check_model_use(ModelUse(vault_id, ref, info, kind, send), output)
     _check_output(info, output)
     return source.ready(ref)
 
@@ -296,7 +298,7 @@ def call_model(ref, request, *, vault_id, send=None, clock=time.monotonic):
     source = _source_of(ref)
     info = source.info(ref)
     use = ModelUse(vault_id, ref, info, request.kind, send)
-    check_model_use(use)
+    check_model_use(use, request.output)
     _check_output(info, request.output)
     if request.output == READ_TEXT and (request.kind != 'image' or request.page is None):
         raise ItemFailed('Read text needs a picture.')

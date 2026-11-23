@@ -45,7 +45,7 @@ const calls: string[] = [];
 /** What `sample` was asked to try and what `edit` was asked to change, in order. */
 const sampled: unknown[][] = [], sampleTargets: {path: string; page?: number}[] = [], edits: { id: string; changes: Partial<TaskSpec> }[] = [];
 type SampleAnswer = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
+type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; secondReadingFails?: boolean; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
 const kinds = (a: number, v: number, i: number, p: number, d: number): Coverage['kinds'] => ({
   audio: { items: a, recorded: 0, fields: {}, waiting: 0 }, video: { items: v, recorded: 0, fields: {}, waiting: 0 }, image: { items: i, recorded: 0, fields: {}, waiting: 0 },
@@ -80,7 +80,9 @@ function world(name: string): World {
     plan: { items: 1280, toDo: { audio: 220, image: 510, pdf: 70, document: 190 }, coverage: null as never, blocked: null, model: { name: 'Recording search', status: 'ready', sizeBytes: 1.5 * GB, downloadBytes: 0 }, time: { measured: false, items: 990 }, runs: 'this-mac', leaves: false, rebuild: { needed: false, vectors: 500, cost: '' } },
   };
   if (name === 'task-read-text') {
-    w.offered.push({ ...OCR, name: OCR_MODEL.name, reads: ['image'], runs: 'this-mac', provider: null, issue: null, outputs: ['read_text'] });
+    w.offered.push({ ...OCR, name: OCR_MODEL.name, reads: ['image'], runs: 'this-mac', provider: null, issue: null, outputs: ['read_text'] },
+      { ...PS_MODEL, name: 'Church Slavonic', reads: ['image'], runs: 'this-mac', provider: null, issue: null, outputs: ['read_text'],
+        recognition_connection: { id: PS_CONNECTION, label: 'Reading desk', engine: 'CRNN-CTC', material: [], scripts: [] } });
     w.sample = { ...run('finished', 1, 0), mode: 'sample', runId: 'sample-one',
       candidates: [{ model: OCR, instruction: 'Read the picture' }], items: [{ path: 'synthetic/picture.jpg', candidate: 0, kind: 'image', state: 'done', reason: null,
         result: { text: '<b>Amber lighthouse</b>\nPaper boat', method: 'engine',
@@ -344,14 +346,28 @@ window.archiveDesktop = {
       if (spec.output.kind === 'read_text') Object.assign(row, { ...spec, output: { kind: 'read_text', field: 'read_text' } });
       W.tasks.push(row); return row; },
     edit: async (_vault: string, id: string, changes: Partial<TaskSpec>) => { if(Object.keys(changes).some(key=>!['name','instruction','model','output','scope','review','schedule'].includes(key)))throw Error('Unexpected edit field');calls.push(`edit:${id}`); edits.push({ id, changes: structuredClone(changes) }); const row=W.tasks.find(t=>t.id===id)!;Object.assign(row,changes);return row; },
-    sample: async (_vault:string,id:string,candidates?:unknown[], sampleTarget?: {path: string; page?: number}) => {calls.push(`sample:${id}:${candidates?.length ?? 1}`);sampled.push(structuredClone(candidates ?? []));
-      // The engine keeps the same sample items across tries: a new try answers with the candidates it was given.
-      if (W.sample && sampleTarget) {
-        sampleTargets.push(sampleTarget);
-        Object.assign(W.sample.items[0], sampleTarget);
+    sample: async (_vault: string, id: string, candidates?: unknown[], sampleTarget?: {path: string; page?: number} | {compareRunId: string}) => {
+      calls.push(`sample:${id}:${candidates?.length ?? 1}`); sampled.push(structuredClone(candidates ?? []));
+      if (W.sample && sampleTarget && 'path' in sampleTarget) {
+        const { path, page } = sampleTarget;
+        sampleTargets.push({ path, page });
+        Object.assign(W.sample.items[0], { path, page });
       }
-      if (W.sample && candidates) W.sample = { ...W.sample, candidates: structuredClone(candidates) as SampleAnswer['candidates'], items: W.sample.items.filter(item => item.candidate < candidates.length).map(item => ({ ...item, state: 'done', reason: null, result: item.result ?? { text: 'A new candidate description.' } })) };
-      return {...run('finished',2,0),runId:'sample-one'};},
+      if (W.sample && sampleTarget && 'compareRunId' in sampleTarget && candidates) {
+        const first = W.sample.items[0];
+        W.sample = { ...W.sample, done: W.secondReadingFails ? 1 : 2, failed: W.secondReadingFails ? 1 : 0,
+          candidates: [W.sample.candidates[0], ...(structuredClone(candidates) as SampleAnswer['candidates'])],
+          items: [first, { ...first, candidate: 1, state: W.secondReadingFails ? 'failed' : 'done',
+            reason: W.secondReadingFails ? 'The model timed out.' : null,
+            result: W.secondReadingFails ? null : { text: 'First line\nSecond line', method: 'vision_transcription',
+              recognition: { engine: 'CRNN-CTC', model_id: PS_MODEL.id, model_version: 'fixture-1',
+                instruction_revision: 'fixture-1', destination: 'This Mac', completed_at: '2026-11-22T12:00:00Z' } } }] };
+      } else if (W.sample && candidates) {
+        W.sample = { ...W.sample, candidates: structuredClone(candidates) as SampleAnswer['candidates'],
+          items: W.sample.items.filter(item => item.candidate < candidates.length).map(item => ({ ...item, state: 'done', reason: null, result: item.result ?? { text: 'A new candidate description.' } })) };
+      }
+      return {...run('finished', 2, 0), runId: 'sample-one'};
+    },
     acceptSample: async (_vault: string, id: string) => { calls.push(`acceptSample:${id}`); return { saved: true }; },
     sampleResults: async () => {
       W.sampleReads = (W.sampleReads ?? 0) + 1;
@@ -375,7 +391,11 @@ window.archiveDesktop = {
       return {saved:true}; },
     archiveItems: async (_vault: string, offset?: number, tag?: string, kinds?: string[]) => ORG ? orgArchive(tag, kinds) : ({items:[],categories:[],nextOffset:null,unreadable:0}),
     ...organiseFake,
-    run: async (_vault: string, id: string) => { calls.push(`run:${id}`); return { cancelled: true as const }; },
+    run: async (_vault: string, id: string, target?: string | {sampleRunId: string}) => {
+      const sampleRunId = typeof target === 'object' ? target.sampleRunId : undefined;
+      calls.push(sampleRunId ? `run:${id}:page:${sampleRunId}` : `run:${id}`);
+      return sampleRunId ? run('running', 0, 1) : { cancelled: true as const };
+    },
     pause: async (_vault: string, id: string) => { calls.push(`pause:${id}`); return run('paused', 47, 81); }, stop: async (_vault: string, id: string) => { calls.push(`stop:${id}`); return run('stopped', 47, 81); },
     failures: async (_vault: string, id: string, offset = 0, reason?: ReasonFilter) => { calls.push(`failures:${id}:${offset}${reason === undefined ? '' : `:${JSON.stringify(reason)}`}`);
       return { failures: failedOf(id).filter(item => reason === undefined || matches(item.reason, reason)).slice(offset, offset + 200) }; },
@@ -597,7 +617,7 @@ async function checks() {
   await until(() => document.querySelectorAll('.pt-task-needs select option').length > 1);
   select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
   await delay(60);
-  const recognitionOffers = document.querySelector<HTMLSelectElement>('.pt-task-needs select')!;
+  const recognitionOffers = document.querySelector<HTMLSelectElement>('.pt-task-needs label:last-of-type select')!;
   check([...recognitionOffers.options].filter(option => !option.disabled).map(option => option.value).join() === `${OCR.source}:${OCR.id}`, 'The Read text picker lists only offers for Read text that run on this Mac');
   select(recognitionOffers, `${OCR.source}:${OCR.id}`);
   const scopePicker = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-main select')].find(node => node.labels?.[0].textContent?.startsWith('Works on'))!;
@@ -605,22 +625,53 @@ async function checks() {
   const picturePicker = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-main select')].find(node => node.labels?.[0].textContent?.startsWith('Sample source'))!;
   check(picturePicker.value === SAMPLE_PICTURES[0].path, 'Read text shows the first picture as the default');
   select(picturePicker, SAMPLE_PICTURES[1].path);
-  await delay(60); await click('Try on one picture');
+  await delay(60);
+  await click(buttons('Try on a sample').length ? 'Try on a sample' : 'Try on one picture');
   const chosenScope = W.tasks.find(task => task.output.kind === 'read_text')?.scope;
   check(chosenScope?.type === 'kind' && JSON.stringify(chosenScope.kinds) === JSON.stringify(['image', 'pdf']) && sampleTargets.at(-1)?.path === SAMPLE_PICTURES[1].path, 'Trying a chosen picture retains the task’s mixed scope');
-  check(await until(() => buttons('Accept reading').length === 1), 'A completed Read text sample offers acceptance');
-  const reading = document.querySelector('[aria-label="Read text sample"]');
-  check(!!reading?.textContent?.includes('second.jpg'), 'Sample result names the selected picture');
-  check(!!reading?.textContent?.includes('<b>Amber lighthouse</b>\nPaper boat') && !reading?.querySelector('p b'), 'Sample preserves line breaks and displays model text literally');
-  await click('Accept reading');
-  check(calls.includes('acceptSample:sample-one') && text().includes('Accepted reading'), 'Accept keeps the completed reading through the task bridge');
-  select(picturePicker, SAMPLE_PICTURES[2].path);
-  await until(() => buttons('Try on one PDF page').length > 0);
-  await click('Try on one PDF page');
+  const comparison = () => document.querySelector('[aria-label="Try on a sample"]');
+  const readyToCompare = await until(() => !!comparison()?.querySelector('img') && buttons('Use this one').length === 1);
+  check(readyToCompare, 'Comparison presents the source and Candidate A alongside Candidate B');
+  check(comparison()?.textContent?.includes('second.jpg') === true, 'Comparison identifies the selected picture');
+  check(comparison()?.textContent?.includes('<b>Amber lighthouse</b>\nPaper boat') === true && !comparison()?.querySelector('p b'),
+    'Comparison preserves literal model text and line breaks');
+  check(buttons('Accept reading').length === 0 && !calls.some(call => call.startsWith('acceptSample:')), 'Comparison offers no direct acceptance');
+  if (readyToCompare) {
+    await click('Compare another model');
+    check(await until(() => buttons('Use this one').length === 2), 'Both completed readings can be selected');
+    check(comparison()?.textContent?.includes('First line\nSecond line') === true && comparison()?.textContent?.includes('CRNN-CTC') === true,
+      'A reading with no geometry shows its text and engine');
+    await click('Use this one', 1);
+    check(comparison()?.textContent?.includes('Selected for this task · Church Slavonic') === true, 'The comparison identifies the chosen model');
+    await click('Back to task');
+    check([...document.querySelectorAll<HTMLSelectElement>('.pt-task-needs select')].some(node => node.value === `${PS_MODEL.source}:${PS_MODEL.id}`),
+      'Returning to the task lifts the chosen model into its form');
+    await click('Save for later');
+    check(edits.at(-1)?.changes.model?.id === PS_MODEL.id, 'Saving the task carries the chosen model reference');
+  }
+
+  await scene('task-read-text', 'Define the work');
+  select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
+  await delay(60);
+  select(document.querySelector<HTMLSelectElement>('.pt-task-needs label:last-of-type select')!, `${OCR.source}:${OCR.id}`);
+  const mixed = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-main select')].find(node => node.labels?.[0].textContent?.startsWith('Works on'))!;
+  select(mixed, 'both');
+  const pdfPicker = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-main select')].find(node => node.labels?.[0].textContent?.startsWith('Sample source'))!;
+  select(pdfPicker, SAMPLE_PICTURES[2].path);
+  await delay(60);
+  await click(buttons('Try on a sample').length ? 'Try on a sample' : 'Try on one PDF page');
   check(sampleTargets.at(-1)?.path === SAMPLE_PICTURES[2].path && sampleTargets.at(-1)?.page === 1, 'Trying a PDF submits one page separately from the saved scope');
-  check(await until(() => text().includes('scan.pdf · page 1')), 'The sample identifies the chosen PDF page');
-  await click('Run task');
-  check(calls.includes('run:new-task') && calls.includes('view:running'), 'Running Read text uses the task queue and opens progress');
+  if (await until(() => buttons('Use this one').length > 0)) {
+    W.secondReadingFails = true;
+    await click('Compare another model');
+    check(await until(() => comparison()?.textContent?.includes('The model timed out.') === true), 'The failed reading is confined to its own candidate');
+    check(comparison()?.textContent?.includes('Amber lighthouse') === true && buttons('Use this one').length === 1, 'Candidate A can still be used after Candidate B times out');
+    await click('Use this one');
+    await click('Run on this page');
+    check(calls.includes('run:new-task:page:sample-one') && calls.includes('view:running'), 'Run on this page uses the queue with the sample page');
+  } else {
+    check(false, 'The comparison offers the PDF reading and can queue the chosen model on that page');
+  }
   // Process and triage: real task configuration and review, no implicit run.
   await scene('work-fresh', 'Process and triage');
   check(document.querySelectorAll('.pt-row').length === 4, 'one worklist contains the four starter outcomes');

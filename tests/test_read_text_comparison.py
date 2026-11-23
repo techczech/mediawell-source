@@ -1,0 +1,191 @@
+"""Compare one checked sample through the task request, worker and Review."""
+from dataclasses import replace
+from io import BytesIO
+import sys
+from unittest import mock, skipUnless
+
+from PIL import Image
+
+from rag_worker import recognition, recognition_work, task_models
+from rag_worker.task_runner import handle
+from rag_worker.task_store import TaskError
+from tests.test_task_runner import Base, FAKE, ONE, TWO, FakeModel, spec
+
+
+OTHER = {'source': 'second-reader', 'id': 'reader'}
+LINES = ({'id': 'bottom', 'text': 'Second line'}, {'id': 'top', 'text': 'First line'})
+
+
+class ReadTextComparisonTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.original = self.one / 'sample.png'
+        Image.new('RGB', (40, 30), 'white').save(self.original)
+        self.source = self.original.read_bytes()
+        self.path = f'{ONE}/{self.original.name}'
+        self.target = {'path': self.path, 'compare': True}
+        self.calls = []
+        self.failure = None
+        self.second = FakeModel(reads=frozenset({'image'}))
+        task_models.register_source(OTHER['source'], self.second)
+        self.addCleanup(task_models._sources.pop, OTHER['source'], None)
+        for engine, name in ((self.model, 'Reader A'), (self.second, 'Reader B')):
+            info = replace(engine.info(None), name=name, outputs=frozenset({recognition.READ_TEXT}))
+            ready = mock.patch.object(engine, 'info', side_effect=lambda ref, engine=engine, info=info:
+                                      replace(info, runs=engine.runs, provider=engine.provider))
+            call = mock.patch.object(engine, 'call', side_effect=self.read)
+            for patcher in (ready, call):
+                patcher.start()
+                self.addCleanup(patcher.stop)
+        self.task = self.verb('create', spec=spec(scope={'type': 'kind', 'kinds': ['image']},
+                                                  output={'kind': 'read_text'}))
+        self.task_id = self.task['id']
+
+    def read(self, ref, request):
+        self.calls.append((ref.source, request.page.read_raster()))
+        second = ref.source == OTHER['source']
+        if second and self.failure:
+            raise self.failure
+        result = recognition.recognition_result(request, 'Different text' if second else 'First line\nSecond line',
+                                                 engine='Second engine' if second else 'First engine',
+                                                 model_id=ref.id, model_name='Reader B' if second else 'Reader A')
+        if second:
+            return result
+        layout = recognition.RecognitionLayout(40, 30, (), LINES, ('top', 'bottom'))
+        return replace(result, payload=replace(result.payload, layout=layout))
+
+    def start(self):
+        args = {'taskId': self.task_id, 'sampleTarget': self.target}
+        self.assertEqual(self.verb('askSample', **args), {'asks': False})
+        run = self.verb('sample', **args)['runId']
+        self.work(run)
+        return run
+
+    def compare(self, run, cancelled=lambda: False):
+        args = {'taskId': self.task_id, 'sampleTarget': {'compareRunId': run},
+                'candidates': [{'model': OTHER, 'instruction': self.task['instruction']}]}
+        self.assertEqual(self.verb('askSample', **args), {'asks': False})
+        self.assertEqual(self.verb('sample', **args)['runId'], run)
+        self.work(run, cancelled)
+        return self.verb('sampleResults', runId=run)['items']
+
+    def test_same_page_raster_runs_once_and_both_readings_have_provenance(self):
+        with mock.patch.object(recognition, '_raster', wraps=recognition._raster) as render:
+            rows = self.compare(self.start())
+        self.assertEqual([(row['path'], row['candidate'], row['result']['recognition']['engine']) for row in rows],
+                         [(self.path, 0, 'First engine'), (self.path, 1, 'Second engine')])
+        self.assertEqual(render.call_count, 1)
+        self.assertEqual([(source, data == self.calls[0][1]) for source, data in self.calls],
+                         [(FAKE['source'], True), (OTHER['source'], True)])
+        self.assertEqual(rows[0]['result']['recognition']['raster_revision'],
+                         rows[1]['result']['recognition']['raster_revision'])
+
+    def test_no_layout_does_not_hide_text_and_layout_order_is_preserved(self):
+        first, second = self.compare(self.start())
+        self.assertEqual(first['result']['layout']['reading_order'], ['top', 'bottom'])
+        self.assertEqual(first['result']['text'], 'First line\nSecond line')
+        self.assertIsNone(second['result']['layout'])
+        self.assertEqual(second['result']['text'], 'Different text')
+
+    def test_failure_on_one_side_keeps_the_other(self):
+        for error, message in ((task_models.ItemFailed('The model could not read this page.'), 'could not read'),
+                               (task_models.ModelUnavailable('The model timed out.'), 'timed out')):
+            with self.subTest(error=message):
+                self.failure = error
+                first, second = self.compare(self.start())
+                self.assertEqual(first['result']['text'], 'First line\nSecond line')
+                self.assertEqual(second['state'], 'failed')
+                self.assertIn(message, second['reason'])
+
+    def test_cancel_during_second_candidate_keeps_the_first(self):
+        run = self.start()
+        first, second = self.compare(run, cancelled=lambda: len(self.calls) == 2)
+        self.assertEqual(first['result']['text'], 'First line\nSecond line')
+        self.assertIsNone(second['result'])
+
+    def test_local_only_refuses_remote_without_calling_it(self):
+        self.second.runs, self.second.provider = task_models.LEAVES, 'External fixture'
+        with mock.patch.object(task_models, 'vault_access', return_value=task_models.Access()):
+            first, second = self.compare(self.start())
+        self.assertEqual(first['state'], 'done')
+        self.assertEqual(second['reason'], task_models.LOCAL_ONLY)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_read_text_remote_side_remains_refused_when_local_only_is_off(self):
+        self.second.runs, self.second.provider = task_models.LEAVES, 'External fixture'
+        with mock.patch.object(task_models, 'vault_access', return_value=task_models.Access(False)):
+            first, second = self.compare(self.start())
+        self.assertEqual(first['state'], 'done')
+        self.assertEqual(second['reason'], 'Read text currently uses models on this Mac.')
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_comparison_cannot_accept_directly_and_chosen_model_runs_only_on_the_sample(self):
+        other_picture = self.one / 'other.png'
+        Image.new('RGB', (20, 20), 'black').save(other_picture)
+        run = self.start()
+        with self.assertRaises(TaskError):
+            self.verb('acceptSample', runId=run)
+        self.compare(run)
+        with self.assertRaises(TaskError):
+            self.verb('acceptSample', runId=run)
+        self.verb('edit', taskId=self.task_id, changes={'model': OTHER})
+        self.assertEqual(self.verb('get', taskId=self.task_id)['model'], OTHER)
+        self.assertEqual(self.records(), [])
+        trial = self.verb('run', taskId=self.task_id, sampleRunId=run)['runId']
+        self.assertEqual(self.work(trial)['done'], 1)
+        review = self.verb('reviewItems', taskId=self.task_id)['items']
+        self.assertEqual([(row['path'], row['proposals'][0]['text']) for row in review], [(self.path, 'Different text')])
+        self.assertIsNone(self.store().load(self.path).machine_entry('read_text'))
+        self.assertEqual(self.original.read_bytes(), self.source)
+
+    def test_changed_original_does_not_reuse_the_sample_bytes(self):
+        run = self.start()
+        Image.new('RGB', (40, 30), 'black').save(self.original)
+        first, second = self.compare(run)
+        self.assertEqual(first['state'], 'done')
+        self.assertEqual(second['state'], 'failed')
+        self.assertIn('original changed', second['reason'])
+        self.assertEqual(len(self.calls), 1)
+
+    @skipUnless(sys.platform == 'darwin', 'The prepared PDF reader uses macOS PDFKit')
+    def test_pdf_page_is_rendered_once_and_the_queue_proposes_only_that_page(self):
+        pdf = self.one / 'sample.pdf'
+        pages = [Image.new('RGB', (40, 30), colour) for colour in ('red', 'green', 'blue')]
+        pages[0].save(pdf, save_all=True, append_images=pages[1:])
+        source = pdf.read_bytes()
+        self.path = f'{ONE}/{pdf.name}'
+        self.target = {'path': self.path, 'page': 2, 'compare': True}
+        self.verb('edit', taskId=self.task_id, changes={'scope': {'type': 'kind', 'kinds': ['pdf']}})
+
+        picture = recognition_work.PdfRun.picture
+        with mock.patch.object(recognition_work.PdfRun, 'picture', autospec=True, side_effect=picture) as render:
+            run = self.start()
+            a, b = self.compare(run)
+        self.assertEqual(render.call_count, 1)
+        self.assertEqual([a['page'], b['page']], [2, 2])
+        self.assertEqual(self.calls[0][1], self.calls[1][1])
+        with Image.open(BytesIO(self.calls[0][1])) as raster:
+            red, green, blue = raster.getpixel((10, 10))
+            self.assertGreater(green, max(red, blue))
+        self.assertEqual(self.records(), [])
+
+        trial = self.verb('run', taskId=self.task_id, sampleRunId=run)['runId']
+        self.assertEqual(self.work(trial)['done'], 1)
+        review = self.verb('reviewItems', taskId=self.task_id)['items']
+        proposal, = review[0]['proposals']
+        self.assertEqual(proposal['field'], 'read_text_page_2')
+        self.verb('decideProposal', taskId=self.task_id, path=self.path, proposalId=proposal['id'],
+                  action='accept', revision=review[0]['revision'])
+        place = replace(self.place(), members=(ONE, TWO))
+        for page in (1, 2, 3):
+            view = handle(self.manager, place, 'itemRecord', {'path': self.path, 'page': page})
+            expected = [('read_text', 'First line\nSecond line')] if page == 2 else []
+            self.assertEqual([(entry['field'], entry['text']) for entry in view['accepted']], expected)
+        self.assertEqual(pdf.read_bytes(), source)
+
+    def test_comparison_run_refuses_to_add_a_third_candidate(self):
+        run = self.start()
+        self.compare(run)
+        with self.assertRaises(TaskError):
+            self.compare(run)
+        self.assertEqual(len(self.calls), 2)
