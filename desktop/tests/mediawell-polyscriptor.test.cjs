@@ -1,0 +1,63 @@
+'use strict';
+const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
+const test = require('node:test');
+const { installPolyscriptorIpc, polyscriptorKey } = require('../archive-polyscriptor.cjs');
+
+test('Settings saves a Polyscriptor key for this connection and origin only', async t => {
+  const { startSettingsBroker } = await import('../mediawell-settings-broker.mjs');
+  const { BrowseRefused, engineJson } = await import('../mediawell-browse.mjs');
+  const broker = await startSettingsBroker({}, {});
+  t.after(() => broker.close());
+  const saved = new Map();
+  const keychain = {
+    get: async account => saved.get(account) ?? null,
+    set: async (account, key) => { saved.set(account, key); return true; },
+    remove: async account => saved.delete(account),
+  };
+  broker.servePolyscriptorKeys(polyscriptorKey(keychain));
+
+  const origin = 'http://127.0.0.1:8766';
+  const secret = randomUUID();
+  const requestKey = (id, origin, token = broker.token) => fetch(broker.origin + '/polyscriptor-key', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token }, body: JSON.stringify({ id, origin }),
+  });
+  const routes = [];
+  let connection;
+  const runtime = { request: async (route, { body }) => {
+    routes.push(route);
+    if (route.endsWith('/save')) {
+      assert.equal(body.key, undefined);
+      assert.equal(body.has_key, true);
+      const reply = await requestKey(body.id, body.origin);
+      assert.ok((await reply.json()).key === secret);
+      connection = { ...body, models: [] };
+      return Response.json(connection);
+    }
+    if (route.endsWith('/check')) {
+      assert.ok(body.key === secret);
+      return Response.json({ models: [] });
+    }
+    if (route.endsWith('/remove')) return Response.json({ connections: [] });
+    return Response.json({ connections: connection ? [connection] : [] });
+  } };
+  let invoke;
+  let changed = 0;
+  installPolyscriptorIpc({ ipcMain: { handle: (_channel, callback) => { invoke = callback; } }, runtime, keychain, engineJson, BrowseRefused,
+    validate: event => assert.equal(event, 'Settings'), changed: () => { changed++; } });
+  const draft = { label: 'Reading desk', origin, local: true, key: secret };
+
+  await assert.rejects(invoke('other window', 'list'));
+  await assert.rejects(invoke('Settings', 'check', { ...draft, origin: 'http://192.0.2.1:8766' }), BrowseRefused);
+  assert.deepEqual(routes, []);
+  await invoke('Settings', 'check', draft);
+  assert.equal(saved.size, 0);
+  const row = await invoke('Settings', 'save', draft);
+  assert.equal(row.key, undefined);
+  assert.equal((await requestKey(row.id, origin, 'invalid')).status, 403);
+  assert.deepEqual(await (await requestKey(row.id, 'http://127.0.0.1:9999')).json(), { key: null });
+
+  await invoke('Settings', 'remove', { id: row.id });
+  assert.equal(saved.size, 0);
+  assert.equal(changed, 2);
+});
