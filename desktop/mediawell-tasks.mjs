@@ -341,6 +341,7 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     cancelFind,
     // With a run id, Resume of that run (a recovery view); without, Run of the task's whole scope.
     run: (id, taskId, target) => {
+      if (asking) return Promise.reject(new BrowseRefused(ONE_QUESTION));
       const args = { taskId, ...runTarget(target) };
       return confirmed(id, 'askRun', args, () => call(id, 'run', args));
     },
