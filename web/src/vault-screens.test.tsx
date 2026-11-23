@@ -202,7 +202,11 @@ const tasksFake = {
   searchPlan: async () => ({ blocked: null, model: { name: 'Recording search', status: 'ready', sizeBytes: 0, downloadBytes: 0 }, items: 6, toDo: {}, coverage: noSearch(), time: { measured: false, items: 6 }, runs: 'this-mac', leaves: false, rebuild: { needed: false, vectors: 0, cost: '' } }),
   searchReadiness: async () => ({ blocked: null, model: { name: 'Recording search', status: 'ready', sizeBytes: 0, downloadBytes: 0 } }),
   // As the engine answers once main sends the stored folders: an away folder's record is read, its original is not reached.
-  itemRecord: async (_vault: string, path: string) => { files.calls.push(`itemRecord:${path.split('/').pop()}`); const found = files.records[path] ?? bare(path); return files.away.size ? { ...found, original: 'away', checked: false } : { ...found, checked: true }; },
+  itemRecord: async (_vault: string, path: string, page?: number) => {
+    files.calls.push(`itemRecord:${path.split('/').pop()}${page == null ? '' : '#' + page}`);
+    const record = files.records[path] ?? bare(path);
+    const found = { ...record, accepted: record.accepted.filter(entry => !entry.recognition?.page || entry.recognition.page === page) };
+    return files.away.size ? { ...found, original: 'away', checked: false } : { ...found, checked: true }; },
   // Triage asks for the queue of one task: the fake answers an empty page and remembers which task it was.
   reviewItems: async (_vault: string, taskId: string) => { files.calls.push(`reviewItems:${taskId}`); return { items: [], nextOffset: null, unreadable: 0 }; },
   find: async (vaults: string[], request: { query?: string; method?: string; searchId?: string }) => {
@@ -334,9 +338,11 @@ async function sourceFetch(url: string): Promise<Response | null> {
   if (/\/associated-text\?/.test(url) && item.name === 'Interview-01.wav') return respond({ association: link, mime: 'text/plain', text: TRANSCRIPT });
   return null;
 }
+let recognisedPage: ItemRecord['accepted'][number] | null = null;
 const sourceHits = (vaults: string[], method?: string) => ({ ...(method === 'words' ? { method: 'words', terms: ['canal', 'lock'] } : {}),
   vaults: vaults.map(vault_id => ({ vault_id, searched: true, kinds: { pdf: { items: 1, places: 5 }, audio: { items: 1, places: 3 } }, ...(method === 'words' ? { words: { records: 3, fields: { 'record:description': 1 }, places: 5, passages: 3 } } : {}) })),
-  hits: [{ id: 'h1', vault_id: hex(PICS), path: picsPath('Notes.pdf'), name: 'Notes.pdf', kind: 'pdf', text: 'Made-up words on page 3 of five.', place: { page: PAGE }, score: 0.8 },
+  hits: [{ id: 'h1', vault_id: hex(PICS), path: picsPath('Notes.pdf'), name: 'Notes.pdf', kind: 'pdf', text: method === 'words' && recognisedPage ? recognisedPage.text : 'Made-up words on page 3 of five.', place: { page: PAGE }, score: 0.8,
+      ...(method === 'words' && recognisedPage ? { match: { source: 'record:read_text', offsets: [[0, 4]], readingRevision: recognisedPage.recognition?.record_entry } } : {}) },
     { id: 'h2', vault_id: hex(PICS), path: picsPath('Interview-01.wav'), name: 'Interview-01.wav', kind: 'audio', text: 'Near the second lock, I think, but I am not sure.', place: { start: MOMENT, end: MOMENT + 20 }, score: 0.7 }] });
 const audioRecord = (path: string): ItemRecord => ({ ...bare(path), kind: 'audio', revision: 'e'.repeat(64), fingerprint: 'c'.repeat(64),
   accepted: [{ field: 'summary', text: 'Two people talk about a canal walk and where a footbridge was.', model: 'Gemma 3 4B', provider: null, instructionVersion: 'summarise-recordings.2', generatedAt: '2026-11-09T15:00:00Z' }],
@@ -954,6 +960,36 @@ async function checks() {
     await until(() => q('.mx-hit'), 'Back to Explore shows the results again');
     same(files.calls.filter(call => call.startsWith('find:')), ['find:canal lock:meaning', 'find:canal lock:words', 'find:canal lock:words'], 'the same words are searched again on the way back, the same way');
     check(byText('button[aria-pressed=true]', 'Exact words'), 'Explore shows the method the results were found with');
+  });
+
+  await sourceSection('source: recognised words cite one PDF page and its revision', async () => {
+    const path = picsPath('Notes.pdf'), record = files.records[path];
+    const revision = '1'.repeat(20);
+    recognisedPage = { field: 'read_text', text: 'lock keeper\nLighthouse watch', model: 'Fixture reader', provider: null,
+      instructionVersion: 'read-pages.1', generatedAt: '2026-11-08T12:00:00Z',
+      recognition: { page: PAGE, record_entry: revision, stale: false, engine: 'Fixture', model_id: 'reader',
+        model_version: null, instruction_revision: 'vision-transcription-1', completed_at: '2026-11-08T12:00:00Z', destination: 'This Mac' } };
+    files.records[path] = { ...record, accepted: [...record.accepted, recognisedPage] };
+    try {
+      await intoPics();
+      await openHit('Notes.pdf', 'Exact words');
+      await until(() => text('.do-cap') === `Notes.pdf, page ${PAGE} of 5`, 'the PDF page cited by recognised text', 20000);
+      await until(() => text('.sr').includes('Lighthouse watch'), 'this page’s accepted reading');
+      await until(() => text('.textLayer').includes('Made-up words on page 3'), 'the PDF’s separate embedded words');
+      check(text('.sr').includes('Recognised text') && text('.sr').includes(`Record entry ${revision}`), 'recognition keeps its own text origin and record revision');
+      check(!text('.sr').includes('cited reading is no longer current'), 'the current citation is confirmed');
+      (q('button[aria-label="Next page"]') as HTMLButtonElement).click();
+      await until(() => text('.do-cap') === 'Notes.pdf, page 4 of 5' && files.calls.includes('itemRecord:Notes.pdf#4'), 'the next page’s record is requested');
+      check(!text('.sr').includes('Lighthouse watch'), 'the previous page’s recognised text is not shown on page four');
+
+      const later = { ...recognisedPage, recognition: { ...recognisedPage.recognition!, record_entry: '2'.repeat(20) } };
+      files.records[path] = { ...record, accepted: [...record.accepted, later] };
+      await click('.sr-foot button', 'Back to Explore');
+      await until(() => q('.mx-hit'), 'the earlier literal result');
+      const hit = all('.mx-hit').find(row => row.querySelector('.mx-hit-body b')?.textContent?.startsWith('Notes.pdf'));
+      (hit?.querySelector('[data-anchor]') as HTMLButtonElement).click();
+      await until(() => text('.sr').includes('The cited reading is no longer current.'), 'a replaced reading is reported even when its words are identical');
+    } finally { recognisedPage = null; }
   });
 
   await sourceSection('source: recording at its moment', async () => {

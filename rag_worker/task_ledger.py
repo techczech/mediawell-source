@@ -259,12 +259,19 @@ def _reason_filter(reasons):
     return f" AND ({' OR '.join(parts)})", given
 
 
+def _with_page(row):
+    found = dict(row)
+    if found.get('page') is None:
+        found.pop('page', None)
+    return found
+
+
 def failures(run_id, limit, offset, reasons=None):
     """A page of a run's failed items, with their kind. `reasons`, when given, keeps only rows with one of them."""
     where, values = _reason_filter(reasons) if reasons is not None else ('', [])
     with _db() as db:
-        return [dict(row) for row in db.execute(
-            f"SELECT path,kind,reason FROM task_run_items WHERE run_id=? AND state='failed'{where} ORDER BY seq,candidate LIMIT ? OFFSET ?",
+        return [_with_page(row) for row in db.execute(
+            f"SELECT path,kind,reason,page FROM task_run_items WHERE run_id=? AND state='failed'{where} ORDER BY seq,candidate LIMIT ? OFFSET ?",
             (run_id, *values, limit, offset))]
 
 
@@ -282,17 +289,19 @@ _OF_VAULT = f"{_VAULT_ID}=?"
 _IN_VAULT_HISTORY = f"({_OF_VAULT} OR {_VAULT_ID} IS NULL)"
 
 
-# Each item's latest attempt in a task's runs at one instruction version: done, skipped or failed,
+# Each item's or PDF page's latest attempt in a task's runs at one instruction version: done, skipped or failed,
 # by the order attempts were made (`attempt`), not by which run is newer: an older run resumed later decides.
 # A pending row is no attempt.
-_LATEST_ATTEMPTS = f"""WITH attempts AS (
-    SELECT i.path, i.kind, i.reason, i.state, {_VAULT_ID} IS NULL AS legacy,
-           ROW_NUMBER() OVER (PARTITION BY i.path ORDER BY i.attempt DESC, r.rowid DESC) AS n
+def _latest_attempts(page='i.page'):
+    return f"""WITH attempts AS (
+    SELECT i.path, i.kind, i.reason, i.state, {page} AS page, {_VAULT_ID} IS NULL AS legacy,
+           ROW_NUMBER() OVER (PARTITION BY i.path, {page} ORDER BY i.attempt DESC, r.rowid DESC) AS n
     FROM task_run_items i JOIN task_runs r ON r.id = i.run_id
     WHERE r.task_id=? AND r.mode='run' AND json_extract(r.plan, '$.label')=? AND {_IN_VAULT_HISTORY}
       AND i.state IN ('done','skipped','failed'))
   """
-_LATEST_IN_HISTORY = _LATEST_ATTEMPTS + "SELECT path, kind, reason FROM attempts WHERE n=1 AND state='failed'"
+_LATEST_FAILED = "SELECT path, kind, reason, page FROM attempts WHERE n=1 AND state='failed'"
+_LATEST_IN_HISTORY = _latest_attempts() + _LATEST_FAILED
 
 
 class ReceiptLedgerChanged(Exception):
@@ -346,7 +355,8 @@ def receipt_reads(vault_id, tasks, con):
         tables = {row['name'] for row in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {'task_runs', 'task_run_items', 'task_send_items'} <= tables:
             return receipts, False
-        numbered = any(column['name'] == 'attempt' for column in con.execute('PRAGMA table_info(task_run_items)'))
+        columns = {column['name'] for column in con.execute('PRAGMA table_info(task_run_items)')}
+        history = _LATEST_IN_HISTORY if 'page' in columns else _latest_attempts('NULL') + _LATEST_FAILED
         for task_id, label in tasks.items():
             receipt = receipts[task_id]
             row = con.execute(f"SELECT * FROM task_runs WHERE task_id=? AND mode='run' AND {_IN_VAULT_HISTORY} ORDER BY rowid DESC LIMIT 1", (task_id, vault_id)).fetchone()
@@ -354,8 +364,8 @@ def receipt_reads(vault_id, tasks, con):
                 found = {item['state']: item['n'] for item in con.execute('SELECT state,count(*) n FROM task_run_items WHERE run_id=? GROUP BY state', (row['id'],))}
                 receipt['latest'] = _run(row) | {'counts': {state: found.get(state, 0) for state in ITEM_STATES},
                                                  'sent': con.execute('SELECT COUNT(*) AS n FROM task_send_items WHERE run_id=? AND sent=1', (row['id'],)).fetchone()['n']}
-                if numbered:
-                    receipt['outstanding'] = {item['path'] for item in con.execute(_LATEST_IN_HISTORY, (task_id, label, vault_id))}
+                if 'attempt' in columns:
+                    receipt['outstanding'] = {item['path'] for item in con.execute(history, (task_id, label, vault_id))}
             receipt['sampled'] = con.execute(f"SELECT 1 FROM task_runs WHERE task_id=? AND mode='sample' AND {_IN_VAULT_HISTORY} LIMIT 1", (task_id, vault_id)).fetchone() is not None
         running = con.execute(f'SELECT 1 FROM task_runs WHERE state IN (?,?,?) AND {_IN_VAULT_HISTORY} LIMIT 1', (*ACTIVE, vault_id)).fetchone() is not None
         return receipts, running
@@ -367,7 +377,7 @@ def outstanding_failures(vault_id, task_id, label, limit, offset, reasons=None):
     """A page of a task's outstanding failures: items whose latest attempt at this instruction version failed."""
     where, values = _reason_filter(reasons) if reasons is not None else ('', [])
     with _db() as db:
-        return [dict(row) for row in db.execute(f'{_LATEST_IN_HISTORY}{where} ORDER BY path LIMIT ? OFFSET ?', (task_id, label, vault_id, *values, limit, offset))]
+        return [_with_page(row) for row in db.execute(f'{_LATEST_IN_HISTORY}{where} ORDER BY path,page LIMIT ? OFFSET ?', (task_id, label, vault_id, *values, limit, offset))]
 
 
 def outstanding_reasons(vault_id, task_id, label):
@@ -378,7 +388,7 @@ def outstanding_reasons(vault_id, task_id, label):
 
 def outstanding_among(vault_id, task_id, label, paths, legacy_paths):
     """Which of these paths have an outstanding failure that can be retried in this vault."""
-    query = _LATEST_ATTEMPTS + f"""SELECT path, legacy FROM attempts WHERE n=1 AND state='failed'
+    query = _latest_attempts() + f"""SELECT path, legacy FROM attempts WHERE n=1 AND state='failed'
       AND path IN ({','.join('?' for _ in paths)})"""
     with _db() as db:
         return {row['path'] for row in db.execute(query, (task_id, label, vault_id, *paths))
@@ -395,7 +405,7 @@ def failed_among(run_id, paths):
 
 def item_page(run_id, limit, offset):
     with _db() as db:
-        return [dict(row) for row in db.execute(
+        return [_with_page(row) for row in db.execute(
             'SELECT path,state,reason,page FROM task_run_items WHERE run_id=? ORDER BY seq,candidate LIMIT ? OFFSET ?', (run_id, limit, offset))]
 
 
@@ -417,7 +427,7 @@ def done_paths(run_id, limit):
 def items(run_id):
     with _db() as db:
         rows = db.execute('SELECT seq,candidate,path,kind,state,reason,result,page FROM task_run_items WHERE run_id=? ORDER BY seq,candidate', (run_id,)).fetchall()
-    return [dict(row) | {'result': json.loads(row['result']) if row['result'] else None} for row in rows]
+    return [_with_page(row) | {'result': json.loads(row['result']) if row['result'] else None} for row in rows]
 
 
 def measure(model, kind, seconds):

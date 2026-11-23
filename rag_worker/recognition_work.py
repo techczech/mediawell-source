@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from .pdf_pages import MAX_PAGES
 from .task_input import check_size, open_pdf
 from .task_models import ItemFailed
-from .task_scope import resolve
+from .task_scope import listed, resolve
 from .task_store import TaskError, clean_scope
 from .vault_record import ConflictError, kind_for
 
@@ -34,7 +34,7 @@ def targets(store, run, halted, reason_of):
     scope = plan['scope']
     chosen = plan.get('sample_target')
     selected = scope.get('pages')
-    entries = resolve(store, scope)
+    entries = resolve(store, scope, items=listed(store, halted))
     found = []
     for entry in entries:
         halted()

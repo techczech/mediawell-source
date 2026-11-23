@@ -318,7 +318,7 @@ export const GENERIC_REASON = 'This item could not be done. Check the file and t
 export const UNKNOWN_REASON = 'This item could not be done, for a reason MultiWell does not recognise. Run the task again for it.';
 /** Whether a reason says nothing about the cause: no reason, or one of the engine's catch-alls. Shown as "Cause not reported". */
 export const unreported = (reason: string | null | undefined) => !reason || reason === GENERIC_REASON || reason === UNKNOWN_REASON;
-export type FailedItem = { path: string; kind?: Kind; reason: string | null };
+export type FailedItem = { path: string; page?: number | null; kind?: Kind; reason: string | null };
 export type FailureReason = { reason: string | null; count: number };
 export type ReasonFilter = string | null | (string | null)[];
 /** One item of a run as the ledger holds it: pending, done, skipped or failed, with the engine's reason. */

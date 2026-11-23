@@ -255,8 +255,10 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False):
     recognition = candidate['output']['kind'] == READ_TEXT
     if recognition and row['reason']:
         raise ItemFailed(row['reason'])
-    if recognition or model_leaves(ModelRef(**candidate['model'])):
-        check_size(kind_for(row['path'].rsplit('/', 1)[-1]), row['path'], store.size_of(row['path']))
+    kind = kind_for(row['path'].rsplit('/', 1)[-1])
+    ref = ModelRef(**candidate['model'])
+    if recognition and kind == 'pdf' or model_leaves(ref):
+        check_size(kind, row['path'], store.size_of(row['path']))
     started = time.monotonic()
     seen = store.seen(row['path'])
     speech = candidate['model'] == {'source': 'multiwell', 'id': 'transcription'}
@@ -279,7 +281,6 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False):
         return ItemResult('skipped')
 
     suffix = os.path.splitext(identity.path)[1].lower()
-    ref = ModelRef(**candidate['model'])
     send = RunSend(run['id'], 'live', row, _still_confirmed(store, run, row), identity.fingerprint)
     leaves = model_leaves(ref)
     if hasattr(work, 'embed'):

@@ -156,7 +156,10 @@ def _words_reachable(store, hit, paths):
             return False
         if source == f'record:{READ_TEXT}':
             citation = reading_citation(hit.get('_anchor', ''))
-            return citation is not None and same_original(store, hit['path'], citation[2])
+            if citation is None or not same_original(store, hit['path'], citation[2]):
+                return False
+            current = store.load(hit['path'])
+            return current is not None and record_says(current, hit)
         return same_original(store, hit['path'], record.meta['fingerprint'])
     except (OSError, RecordError):
         return False

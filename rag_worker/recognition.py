@@ -21,7 +21,7 @@ def reading_field(page=None):
 
 
 def is_reading_field(field):
-    return field == READ_TEXT or re.fullmatch(r'read_text_page_[1-9][0-9]*', field) is not None
+    return field == READ_TEXT or isinstance(field, str) and re.fullmatch(r'read_text_page_(?:[1-9][0-9]{0,3}|10000)', field) is not None
 
 
 def page_of_field(field):
@@ -43,7 +43,7 @@ def reading_index_entry(field, active):
 
 
 def reading_citation(anchor):
-    match = re.fullmatch(r'(0|[1-9][0-9]{0,4}):([0-9a-f]{20}):([0-9a-f]{64})', anchor)
+    match = re.fullmatch(r'(0|[1-9][0-9]{0,3}|10000):([0-9a-f]{20}):([0-9a-f]{64})', anchor)
     return (int(match[1]) or None, match[2], match[3]) if match else None
 
 

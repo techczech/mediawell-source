@@ -1,6 +1,9 @@
 """One-image Read text through the task verbs and the existing literal index."""
 from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
+import sys
+from unittest import skipUnless
 from unittest import mock
 
 from PIL import Image
@@ -97,7 +100,7 @@ class ReadTextTests(Base):
             self.verb('acceptSample', runId=incomplete)
 
         for verb in ('askRetry', 'retryItems'):
-            with self.assertRaisesRegex(TaskError, 'Use Try on one picture for Read text'):
+            with self.assertRaisesRegex(TaskError, 'Start a new Read text run'):
                 self.verb(verb, taskId=task['id'], runId=incomplete, paths=[path])
         old_candidate = sample('Earlier candidate')
         blank = sample('')
@@ -111,6 +114,176 @@ class ReadTextTests(Base):
         with self.assertRaisesRegex(TaskError, 'original changed'):
             self.verb('acceptSample', runId=changed)
         self.assertEqual(self.store().load(path).machine_entry(READ_TEXT)['active']['text'], '')
+
+
+@skipUnless(sys.platform == 'darwin', 'The prepared PDF reader uses macOS PDFKit')
+class PageReadingTests(Base):
+    def setUp(self):
+        super().setUp()
+        from rag_worker.recognition import READ_TEXT
+        info = replace(self.model.info(None), reads=frozenset({'image'}), outputs=frozenset({READ_TEXT}))
+        override = mock.patch.object(self.model, 'info', return_value=info)
+        override.start()
+        self.addCleanup(override.stop)
+        self.pdf = self.one / 'scan.pdf'
+        self.path = f'{ONE}/{self.pdf.name}'
+        self.write_pdf('red', 'green', 'blue')
+
+    def write_pdf(self, *colours):
+        pages = [Image.new('RGB', (60, 80), colour) for colour in colours]
+        pages[0].save(self.pdf, save_all=True, append_images=pages[1:])
+
+    def task(self, scope):
+        return self.verb('create', spec=spec(name='Read scan', scope=scope, output={'kind': 'read_text'}, review=False))
+
+    def read(self, text):
+        from rag_worker.recognition import VISION_INSTRUCTION, recognition_result
+        from rag_worker.task_models import item_pictures, item_prompt
+
+        def call(ref, request):
+            self.assertEqual(item_prompt(request), (VISION_INSTRUCTION, True))
+            self.assertEqual(request.kind, 'image')
+            self.assertEqual(len(item_pictures(request)), 1)
+            image = Image.open(BytesIO(request.page.read_raster()))
+            pixel = image.getpixel((image.width // 2, image.height // 2))
+            return recognition_result(request, text(request.page, pixel), engine='Fixture', model_id=ref.id, model_name='Reader')
+
+        return mock.patch.object(self.model, 'call', side_effect=call)
+
+    def review(self, task):
+        return self.verb('reviewItems', taskId=task['id'])['items']
+
+    def decide(self, task, item, action='accept'):
+        return self.verb('decideProposal', taskId=task['id'], path=item['path'],
+                         proposalId=item['proposals'][0]['id'], action=action, revision=item['revision'])
+
+    def item(self, page):
+        return handle(self.manager, replace(self.place(), members=(ONE, TWO)), 'itemRecord',
+                      {'path': self.path, 'page': page})
+
+    def test_only_selected_page_is_rendered_accepted_and_cited(self):
+        from rag_worker.pdf_pages import Pages
+        from rag_worker.recognition import reading_field
+
+        original = self.pdf.read_bytes()
+        task = self.task({'type': 'item', 'path': self.path, 'pages': [2]})
+        self.assertTrue(task['review'])
+        calls = []
+        old_tool = Pages._tool
+
+        def tool(pages, what):
+            calls.append(what)
+            return old_tool(pages, what)
+
+        def words(page, pixel):
+            self.assertEqual(page.page_number, 2)
+            self.assertGreater(pixel[1], max(pixel[0], pixel[2]) + 40)
+            return 'Emerald orchard'
+
+        with self.read(words), mock.patch.object(Pages, '_tool', tool):
+            trial = self.verb('sample', taskId=task['id'], sampleTarget={'path': self.path, 'page': 2})['runId']
+            self.assertEqual(self.work()['done'], 1)
+            self.assertEqual(self.verb('sampleResults', runId=trial)['items'][0]['page'], 2)
+            self.assertIsNone(self.store().load(self.path))
+            queued = self.verb('run', taskId=task['id'])
+            self.assertEqual(self.work(queued['runId'])['done'], 1)
+        self.assertEqual([request for request in calls if request != 'count'], ['2', '2'])
+        self.assertEqual(find_words([self.place()], 'orchard')['hits'], [])
+        proposal, = self.review(task)
+        self.assertEqual(proposal['proposals'][0]['recognition']['page'], 2)
+        self.decide(task, proposal)
+        reading, = self.item(2)['accepted']
+        hit, = find_words([self.place()], 'orchard')['hits']
+        self.assertEqual((hit['path'], hit['place'], hit['match']['source'], hit['match']['readingRevision']),
+                         (self.path, {'page': 2}, 'record:read_text', reading['recognition']['record_entry']))
+        self.assertEqual(self.item(1)['accepted'], [])
+        self.assertEqual(self.item(3)['accepted'], [])
+        self.assertIsNone(self.store().load(self.path).machine_entry(reading_field(3)))
+        self.assertEqual(self.pdf.read_bytes(), original)
+
+    def test_mixed_queue_failure_cancel_discard_and_stale_reacceptance(self):
+        from rag_worker.recognition import reading_field
+
+        photo = self.two / 'cockle.png'
+        Image.new('RGB', (40, 45), 'white').save(photo)
+        original_photo = photo.read_bytes()
+        photo_path = f'{TWO}/{photo.name}'
+        task = self.task({'type': 'kind', 'kinds': ['image', 'pdf']})
+        calls = []
+
+        def words(page, _):
+            calls.append(page.page_number)
+            if page.page_number == 2:
+                raise task_models.ItemFailed('Synthetic page failure.')
+            return {1: 'Scarlet sign', 3: '', None: 'White cockle'}[page.page_number]
+
+        with self.read(words):
+            self.manager.is_busy = True
+            run = self.verb('run', taskId=task['id'])
+            self.assertEqual(run['state'], 'queued')
+            self.manager.is_busy = False
+            self.assertEqual(self.verb('tick', idleSeconds=0)['started'], run['runId'])
+            done = self.work()
+        self.assertCountEqual(calls, [1, 2, 3, None])
+        self.assertEqual((done['done'], done['failed'], done['remaining']), (3, 1, 0))
+        self.assertEqual(find_words([self.place()], 'scarlet')['hits'], [])
+        self.assertEqual(self.verb('runItems', runId=run['runId'])['items'][1]['page'], 2)
+
+        def pending(path, page):
+            return next(item for item in self.review(task) if item['path'] == path and item['proposals'][0]['recognition']['page'] == page)
+
+        self.decide(task, pending(self.path, 1))
+        self.decide(task, pending(self.path, 3))
+        self.decide(task, pending(photo_path, None), 'reject')
+        self.assertEqual(self.item(3)['accepted'][0]['text'], '')
+        self.assertEqual(find_words([self.place()], 'cockle')['hits'], [])
+        old = self.item(1)['accepted'][0]['recognition']['record_entry']
+
+        cancelled = False
+
+        def cancel_this_page(page, _):
+            nonlocal cancelled
+            cancelled = True
+            return 'Late page'
+
+        with self.read(cancel_this_page):
+            running = self.verb('run', taskId=task['id'])
+            self.assertEqual(self.work(cancelled=lambda: cancelled)['done'], 0)
+            stopped = self.verb('stop', runId=running['runId'])
+        self.assertEqual(stopped['state'], 'stopped')
+        self.assertEqual(self.review(task), [])
+        self.assertEqual(self.item(1)['accepted'][0]['recognition']['record_entry'], old)
+
+        single = self.task({'type': 'item', 'path': self.path, 'pages': [1]})
+        with self.read(lambda *_: 'Earlier proposal'):
+            self.verb('run', taskId=single['id'])
+            self.work()
+        self.write_pdf('orange', 'green', 'blue')
+        updated_pdf = self.pdf.read_bytes()
+        self.assertTrue(self.item(1)['accepted'][0]['recognition']['stale'])
+        self.assertEqual(find_words([self.place()], 'scarlet')['hits'], [])
+        stale, = self.review(single)
+        with self.assertRaisesRegex(TaskError, 'original changed'):
+            self.decide(single, stale)
+        self.decide(single, stale, 'reject')
+
+        with self.read(lambda *_: 'Amber lantern'):
+            self.verb('run', taskId=single['id'])
+            self.work()
+        fresh, = self.review(single)
+        from rag_worker.vault_index import indexes
+        with mock.patch.object(indexes, 'refresh_record_item', return_value=False), mock.patch.object(indexes, 'sync_records', return_value=False):
+            self.assertTrue(self.decide(single, fresh)['indexPending'])
+            self.assertEqual(find_words([self.place()], 'scarlet')['hits'], [])
+        current, = find_words([self.place()], 'lantern')['hits']
+        self.assertEqual(current['place'], {'page': 1})
+        self.assertNotEqual(current['match']['readingRevision'], old)
+        self.assertFalse(self.item(1)['accepted'][0]['recognition']['stale'])
+        self.assertTrue(self.item(3)['accepted'][0]['recognition']['stale'])
+        entry = self.store().load(self.path).machine_entry(reading_field(1))
+        self.assertEqual((entry['active']['text'], entry['earlier'][0]['text']), ('Amber lantern', 'Scarlet sign'))
+        self.assertEqual(self.pdf.read_bytes(), updated_pdf)
+        self.assertEqual(photo.read_bytes(), original_photo)
 
 
 class RecognitionSourceTests(Base):
