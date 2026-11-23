@@ -76,12 +76,12 @@ import unicodedata
 import warnings
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-
-from .recognition import is_reading_field, reading_index_entry
 from datetime import datetime, timezone
 from itertools import takewhile
 from pathlib import Path
 from typing import Callable, Iterator
+
+from .recognition import is_reading_field, reading_index_entry
 
 import yaml  # PyYAML, declared in pyproject.toml; safe_load only, and anchors/aliases are refused
 

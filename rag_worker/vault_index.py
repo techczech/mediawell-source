@@ -336,6 +336,7 @@ class VaultIndexes:
             now, unseen = store.record_stats()
             with self.using(vault_id), database() as db:
                 held = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='record_seen'").fetchone())
+                projected = bool(db.execute('SELECT 1 FROM metadata WHERE key=?', (RECORD_READING_PROJECTION,)).fetchone())
                 seen = {row[0]: tuple(row[1:]) for row in db.execute('SELECT record,size,mtime_ns,inode FROM record_seen')} if held else {}
             changed = sorted(record for record in now.keys() | seen.keys() if now.get(record) != seen.get(record) and not _under(record, unseen))
             if not changed and held and projected:
