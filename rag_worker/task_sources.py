@@ -370,3 +370,7 @@ from .ollama_recognition import OllamaRecognitionSource, SOURCE as OLLAMA_RECOGN
 
 register_source(MLX_RECOGNITION, MLXRecognitionSource())
 register_source(OLLAMA_RECOGNITION, OllamaRecognitionSource())
+
+from .polyscriptor import SOURCE as POLYSCRIPTOR, source as polyscriptor_source
+
+register_source(POLYSCRIPTOR, polyscriptor_source)

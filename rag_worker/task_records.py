@@ -341,7 +341,7 @@ class TaskRecordViews:
                 provenance = active['recognition']
                 accepted[-1]['recognition'] = {
                     key: capped(provenance.get(key), 200)
-                    for key in ('engine', 'model_id', 'instruction_revision', 'completed_at', 'destination', 'method')
+                    for key in ('engine', 'model_id', 'model_name', 'connection_label', 'instruction_revision', 'completed_at', 'destination', 'method')
                 } | {key: capped(provenance.get(key), 200) or None for key in ('model_version', 'engine_version')}
                 accepted[-1]['recognition']['record_entry'] = capped(active.get('id'), 80)
         machine_tags = dict.fromkeys(tag for entry in entries.values() for tag in (((entry or {}).get('active') or {}).get('tags') or ()))

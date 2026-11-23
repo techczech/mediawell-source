@@ -363,3 +363,8 @@ def task_plan(request: TaskPlanRequest):
 def task_action(request: TaskActionRequest):
     from .desktop_task_plans import action
     return safe_control(lambda: action(manager, request.operationId, request.action))
+
+
+from .polyscriptor_api import router as polyscriptor_router
+
+router.include_router(polyscriptor_router)

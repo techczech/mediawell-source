@@ -1,0 +1,201 @@
+"""Settings and Read text task journeys against a synthetic HTTP server."""
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from threading import Event, Thread
+from unittest.mock import patch
+from uuid import UUID
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from rag_worker import polyscriptor as ps
+from rag_worker.desktop_api import router
+from rag_worker.task_models import ModelRef
+from rag_worker.task_store import TaskError
+from tests.test_task_runner import Base, ONE, spec
+
+BASE = '/api/desktop/polyscriptor'
+IMAGE = str(UUID(int=1))
+JOB = str(UUID(int=2))
+MODEL = {'id': 'slavonic', 'version': 'checkpoint-1'}
+OFFER = MODEL | {'name': 'Church Slavonic', 'engine': 'CRNN-CTC (PyLaia-inspired)', 'execution': 'local',
+                 'accepts': ['page_image'], 'formats': ['structured'], 'material': ['handwriting'], 'ready': True}
+JOB_PATH = '/api/v1/jobs/' + JOB
+
+
+@contextmanager
+def fake_server():
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            pass
+
+        def reply(self, status, value, **headers):
+            raw = json.dumps(value).encode()
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(raw)))
+            for name, content in headers.items():
+                self.send_header(name, content)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            server.requests.append(('GET', self.path))
+            if self.path == '/api/engines':
+                server.inventory_keys.append(self.headers.get('X-API-Key'))
+                if server.mode == 'upstream':
+                    self.reply(200, [{'name': OFFER['engine'], 'available': True}])
+                else:
+                    models = server.models
+                    self.reply(200, {'protocol': 'multiwell-polyscriptor-1', 'revision': ps.UPSTREAM_REVISION,
+                                     'models': models}, **{'Set-Cookie': 'polyscriptor_session=fixture; Path=/'})
+            elif self.path == JOB_PATH:
+                server.polled.set()
+                if server.mode == 'gone':
+                    self.connection.close()
+                    return
+                status = {'queued': 'running', 'error': 'error'}.get(server.mode, 'done')
+                self.reply(200, {'job_id': JOB, 'image_id': IMAGE, 'status': status, 'engine': OFFER['engine'],
+                                 'model_id': 'another-model' if server.mode == 'mismatch' else MODEL['id'],
+                                 'model_version': MODEL['version'], 'error': 'private provider error',
+                                 'lines': [{'index': 1, 'region': 0, 'text': 'Paper boat', 'bbox': [2, 22, 90, 40]},
+                                           {'index': 0, 'region': 0, 'text': 'Amber lighthouse',
+                                            'bbox': [2, 2, 110, 20], 'confidence': 0.8}]})
+            else:
+                self.reply(404, {})
+
+        def do_POST(self):
+            data = self.rfile.read(int(self.headers['Content-Length']))
+            server.requests.append(('POST', self.path))
+            if self.headers.get('Cookie') != 'polyscriptor_session=fixture':
+                self.reply(403, {})
+            elif self.path == '/api/image/upload':
+                server.uploads.append((self.headers['Content-Type'], data))
+                self.reply(200, {'image_id': IMAGE, 'width': 160, 'height': 100})
+            elif self.path == '/api/v1/jobs':
+                server.submissions.append(json.loads(data))
+                self.reply(202, {'job_id': JOB, 'status': 'queued'})
+            else:
+                self.reply(404, {})
+
+        def do_DELETE(self):
+            server.requests.append(('DELETE', self.path))
+            self.reply(200, {'job_id': JOB, 'status': 'cancelled'})
+
+    with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
+        server.mode = 'success'
+        server.models = [OFFER]
+        server.requests, server.uploads, server.submissions, server.inventory_keys = [], [], [], []
+        server.polled = Event()
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield server, f'http://127.0.0.1:{server.server_port}'
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+class PolyscriptorJourney(Base):
+    def setUp(self):
+        super().setUp()
+        root = self.base_path / 'settings'
+        self.enterContext(patch.object(ps, 'DATA', root))
+        self.enterContext(patch.object(ps, 'DESKTOP', False))
+        app = FastAPI()
+        app.include_router(router)
+        self.http = self.enterContext(TestClient(app))
+        self.server, self.origin = self.enterContext(fake_server())
+        self.photo = self.one / 'private-original.jpg'
+        Image.new('RGB', (160, 100), 'white').save(self.photo)
+        self.original = self.photo.read_bytes()
+        self.path = f'{ONE}/{self.photo.name}'
+        self.draft = {'label': 'Reading desk', 'origin': self.origin, 'local': True}
+
+    def settings(self, action, body, expected=200):
+        response = self.http.post(f'{BASE}/{action}', json=body)
+        self.assertEqual(response.status_code, expected, response.text)
+        return response.json()
+
+    def add(self):
+        checked = self.settings('check', self.draft)
+        self.assertEqual(checked['models'][0]['name'], OFFER['name'])
+        self.assertEqual(self.server.requests, [('GET', '/api/engines')])
+        saved = self.settings('save', self.draft | {'id': 'ps-' + 'a' * 32})
+        row, = self.http.get(BASE).json()['connections']
+        self.assertEqual(row, saved)
+        return row
+
+    def task(self, row):
+        ref = row['models'][0]['ref']
+        return self.verb('create', spec=spec(scope={'type': 'item', 'path': self.path},
+                                           model=ref, output={'kind': 'read_text'}))
+
+    def start(self, task):
+        return self.verb('sample', taskId=task['id'])['runId']
+
+    def result(self, run):
+        return self.verb('sampleResults', runId=run)['items'][0]
+
+    def test_check_choose_review_and_accept_supplied_layout(self):
+        row = self.add()
+        task = self.task(row)
+        self.assertEqual(ps.source.ready(ModelRef(**task['model'])), None)
+        run = self.start(task)
+        self.assertEqual(self.work(run)['done'], 1)
+        proposal = self.result(run)['result']
+        self.assertEqual(proposal['text'], 'Amber lighthouse\nPaper boat')
+        self.assertEqual(proposal['layout']['reading_order'], ['line-0', 'line-1'])
+        self.assertEqual(proposal['layout']['lines'][0]['polygon_px'], [[2, 2], [110, 2], [110, 20], [2, 20]])
+        self.assertEqual(proposal['recognition']['connection_label'], 'Reading desk')
+        self.assertEqual(self.server.submissions, [{'image_id': IMAGE, 'model_id': MODEL['id'],
+                                                    'model_version': MODEL['version']}])
+        content_type, payload = self.server.uploads[0]
+        self.assertIn('multipart/form-data', content_type)
+        self.assertIn(b'filename="page.jpg"', payload)
+        self.assertNotIn(self.photo.name.encode(), payload)
+        self.assertNotIn(self.path.encode(), payload)
+        self.assertIsNone(self.store().load(self.path))
+        self.verb('acceptSample', runId=run)
+        active = self.store().load(self.path).machine_entry('read_text')['active']
+        self.assertEqual(active['recognition']['model_version'], MODEL['version'])
+        self.assertEqual(active['layout'], proposal['layout'])
+        self.assertEqual(self.photo.read_bytes(), self.original)
+
+    def test_refuses_nonlocal_and_unbound_servers_before_media(self):
+        for changes in ({'origin': 'http://localhost:8766'}, {'origin': 'http://192.0.2.1:8766'}, {'local': False}):
+            self.settings('check', self.draft | changes, 409)
+        self.assertEqual(self.server.requests, [])
+        self.server.mode = 'upstream'
+        response = self.settings('check', self.draft, 409)
+        self.assertIn('compatible', response['detail'])
+        self.server.mode = 'success'
+        self.server.models = [OFFER | {'execution': 'proxy'}, OFFER | {'id': 'line', 'accepts': ['line_image']}]
+        self.assertEqual(self.settings('check', self.draft)['models'], [])
+        self.assertEqual(self.server.uploads, [])
+
+    def test_stop_timeout_provider_failure_lost_socket_and_wrong_model_leave_no_reading(self):
+        task = self.task(self.add())
+        for mode, words in [('error', 'failed'), ('gone', 'stopped responding'), ('mismatch', 'identity'),
+                            ('queued', 'timed out')]:
+            with self.subTest(mode=mode), patch.object(ps, 'JOB_SECONDS', 0.45):
+                self.server.mode = mode
+                run = self.start(task)
+                self.assertEqual(self.work(run)['failed'], 1)
+                reason = self.result(run)['reason']
+                self.assertIn(words, reason)
+                self.assertNotIn('private provider error', reason)
+                with self.assertRaises(TaskError):
+                    self.verb('acceptSample', runId=run)
+        self.server.polled.clear()
+        self.server.mode = 'queued'
+        run = self.start(task)
+        self.work(run, cancelled=self.server.polled.is_set)
+        self.verb('stop', runId=run)
+        self.assertEqual(self.verb('sampleResults', runId=run)['state'], 'stopped')
+        self.assertEqual(self.server.requests[-1], ('DELETE', JOB_PATH))
+        with self.assertRaises(TaskError):
+            self.verb('acceptSample', runId=run)
+        self.assertIsNone(self.store().load(self.path))

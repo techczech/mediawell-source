@@ -117,6 +117,7 @@ class ModelInfo:
     record_name: str | None = None  # provenance label when a source has a separate display name
     outputs: frozenset[str] = DEFAULT_OUTPUTS
     packages_ready: bool | None = None
+    recognition_connection: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -137,6 +138,7 @@ class ModelRequest:
     pictures: Callable[[], tuple] = tuple       # the `Picture`s of a PDF or a video (task_input)
     speech: Callable | None = None             # run the local decoder on a checked recording
     page: RecognitionPage | None = None
+    checkpoint: Callable[[], None] = lambda: None  # runner pause and ownership check
 
 
 @dataclass(frozen=True)
@@ -330,7 +332,8 @@ def offers(vault_id=None, kind=None):
             if kind is None or kind in info.reads:
                 rows.append({'source': ref.source, 'id': ref.id, 'name': info.name, 'reads': sorted(info.reads),
                              'runs': info.runs, 'provider': info.provider, 'outputs': sorted(info.outputs), 'packages_ready': info.packages_ready,
-                             'issue': source.ready(ref)})
+                             'issue': source.ready(ref),
+                             **({'recognition_connection': info.recognition_connection} if info.recognition_connection else {})})
     return {'models': rows, 'states': states}
 
 

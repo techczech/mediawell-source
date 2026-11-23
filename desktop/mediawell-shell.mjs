@@ -14,6 +14,8 @@ import { createVaultAuthority, installVaultIpc } from './mediawell-vaults.mjs';
 import { createTaskAuthority, installTaskIpc } from './mediawell-tasks.mjs';
 import { createKeychain, createModelKeys, installModelIpc, modelAccess, noKeychain } from './mediawell-model-keys.mjs';
 
+import { installPolyscriptorIpc, polyscriptorKey } from './mediawell-polyscriptor.mjs';
+
 export async function installMediaWellShell({ electron, mainWindow, runtime, support, hidden, validateMain, teachingAssets = null, beforeProjectSwitch = () => {} }) {
   const { app, BrowserWindow, ipcMain, session, safeStorage } = electron;
   let host;
@@ -70,7 +72,9 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   const tasks = createTaskAuthority({ runtime, vaults, dialog: electron.dialog, window: mainWindow, idleSeconds: () => electron.powerMonitor.getSystemIdleTime() });
   tasks.startSchedule();
   // Keys for the external services, in the Keychain. Hidden tests never reach the Keychain.
-  const modelKeys = createModelKeys({ keychain: hidden ? noKeychain : createKeychain(), runtime });
+  const keychain = hidden ? noKeychain : createKeychain();
+  const modelKeys = createModelKeys({ keychain, runtime });
+  broker.servePolyscriptorKeys(polyscriptorKey(keychain));
   broker.serveModels(modelAccess({ keys: modelKeys, vaults }));
   let contentBroker = null;
   try {
@@ -140,6 +144,11 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   handles.push(...installVaultIpc({ ipcMain, validateMain, authority: vaults }));
   handles.push(...installTaskIpc({ ipcMain, validateMain, authority: tasks }));
   const validateModels = event => { if (!host.isSettingsWindowSender(event)) validateMain(event); };
+  handles.push(installPolyscriptorIpc({ ipcMain, runtime, keychain, validate: event => {
+    if (!host.isSettingsWindowSender(event)) throw new Error('Open Models in Settings.');
+  }, changed: () => {
+    if (!mainWindow.isDestroyed()) mainWindow.webContents.send('mediawell:models-changed');
+  } }));
   let lastModelAvailability;
   handle('mediawell:settings-models', event => { if (!host.isSettingsWindowSender(event)) throw new Error('Open Models in Settings.'); }, async (action, id, ...args) => {
     noArgs(args);

@@ -1,0 +1,440 @@
+"""Local Polyscriptor discovery, model binding and one-raster job protocol."""
+import asyncio
+from contextlib import suppress
+from dataclasses import replace
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import re
+from time import time
+from uuid import UUID
+
+import httpx
+
+from .desktop_config import DesktopError, private_json, read_json
+from .local_vision import forwarding
+from .recognition import MAX_TEXT, READ_TEXT, RecognitionLayout, recognition_result
+from .storage import DATA, DESKTOP
+from .task_models import ItemFailed, ModelInfo, ModelRef, ModelRefused, THIS_MAC, check_picture
+
+SOURCE = 'polyscriptor'
+UPSTREAM_REVISION = '52524ed1f7b32c3b983e6533c442cbe197e34fb0'
+PROTOCOL = 'multiwell-polyscriptor-1'
+LOCAL_ENGINES = {'CRNN-CTC (PyLaia-inspired)', 'Kraken', 'Kraken 7 (PP-OCR)'}
+ORIGIN = re.compile(r'http://(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})')
+CONNECTION_ID = re.compile(r'ps-[a-f0-9]{32}')
+MODEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:+/-]{0,95}')
+KEY = re.compile(r'[A-Za-z0-9._~+/=:-]{8,1024}')
+CALL_SECONDS = 5
+JOB_SECONDS = 120
+POLL_SECONDS = 0.25
+MAX_REPLY = 2 * 1024 * 1024
+MAX_LINES = 1000
+MAX_MODELS = 40
+MAX_CONNECTIONS = 8
+
+LOCAL_ONLY = 'Use a Polyscriptor server running directly on this Mac at a numeric loopback address, such as http://127.0.0.1:8766.'
+INCOMPATIBLE = 'This server does not advertise the compatible Polyscriptor model-binding protocol. Check the server version.'
+NOT_RUNNING = 'Polyscriptor could not be reached. Start the local server and check the connection again.'
+NOT_READY = 'The selected Polyscriptor model is no longer ready. Prepare it on the server, then check the connection in Settings.'
+MISSING = 'The Polyscriptor selection changed. Check the connection in Settings and choose an offered model again.'
+BAD_RESULT = 'Polyscriptor returned an invalid reading or layout. Check the server version and try again.'
+BAD_IDENTITY = 'Polyscriptor did not confirm the job, image and selected model identity.'
+TIMED_OUT = 'The Polyscriptor job timed out. Check the server before trying another sample.'
+JOB_LOST = 'Polyscriptor stopped responding during the reading. Check the server before trying another sample.'
+KEY_UNAVAILABLE = 'The Polyscriptor key is unavailable in macOS Keychain. Reconnect the server in Settings.'
+
+
+class ExchangeFailed(Exception):
+    """Transport details and arbitrary server messages stay private."""
+
+
+def local_origin(value):
+    match = ORIGIN.fullmatch(value)
+    if not match or int(match[1]) > 65535:
+        raise DesktopError(LOCAL_ONLY)
+    return value
+
+
+def _text(value, limit):
+    return (isinstance(value, str) and 0 < len(value) <= limit and bool(value.strip())
+            and all(ord(char) >= 32 and ord(char) != 127 and not 0xD800 <= ord(char) <= 0xDFFF for char in value))
+
+
+def _object_id(value):
+    try:
+        if isinstance(value, str) and len(value) == 36 and str(UUID(value)) == value:
+            return value
+    except ValueError:
+        pass
+    raise ItemFailed(BAD_IDENTITY)
+
+
+def _model_ref(connection, model):
+    material = json.dumps([connection['origin'], model['engine'], model['id'], model['version']])
+    identity = sha256(material.encode()).hexdigest()[:32]
+    return ModelRef(SOURCE, f"{connection['id']}/{identity}")
+
+
+def _catalogue():
+    # Main supplies the same model directory to the library and the teaching example.
+    model_home = os.environ.get('HF_HOME') if DESKTOP else None
+    return (Path(model_home) if model_home else DATA) / 'desktop-polyscriptor.json'
+
+
+def connections():
+    rows = read_json(_catalogue(), {})
+    return rows if isinstance(rows, dict) else {}
+
+
+def _snapshot(connection):
+    return connection | {'models': [model | {'ref': {'source': SOURCE, 'id': _model_ref(connection, model).id}}
+                                    for model in connection['models']]}
+
+
+def saved_connections():
+    return {'connections': [_snapshot(row) for row in connections().values()]}
+
+
+def _connection(id):
+    row = connections().get(id)
+    if not row:
+        raise DesktopError(MISSING)
+    return row
+
+
+def _record(rows, action, connection):
+    history = DATA / 'desktop-settings-history.json'
+    entries = read_json(history, [])
+    private_json(_catalogue(), rows)
+    private_json(history, [*entries, {'time': time(), 'action': action, 'label': connection['label'],
+                                    'origin': connection['origin']}][-100:])
+
+
+async def _exchange(client, origin, method, route, *, seconds=CALL_SECONDS, check=None, **kwargs):
+    # A checked literal origin per request and fixed relative routes. No proxy,
+    # redirects or decoded compressed responses from this independently run server.
+    local_origin(origin)
+
+    async def receive():
+        async with asyncio.timeout(seconds):
+            async with client.stream(method, origin + route, **kwargs) as response:
+                if response.is_redirect or response.headers.get('content-encoding', 'identity') != 'identity':
+                    raise ExchangeFailed()
+                if not 200 <= response.status_code < 300:
+                    return response.status_code, None
+                data = bytearray()
+                async for block in response.aiter_raw(chunk_size=65536):
+                    if len(data) + len(block) > MAX_REPLY:
+                        raise ExchangeFailed()
+                    data.extend(block)
+                return response.status_code, json.loads(data)
+
+    try:
+        if check is None:
+            return await receive()
+        check()
+        task = asyncio.create_task(receive())
+        try:
+            while not task.done():
+                await asyncio.wait([task], timeout=0.1)
+                if not task.done():
+                    check()
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+    except (httpx.HTTPError, OSError, TimeoutError, ValueError, RecursionError, ExchangeFailed):
+        raise ExchangeFailed() from None
+
+
+def _client(key=None):
+    headers = {'Accept-Encoding': 'identity'}
+    if key is not None:
+        if not isinstance(key, str) or not KEY.fullmatch(key):
+            raise DesktopError(KEY_UNAVAILABLE)
+        headers['X-API-Key'] = key
+    return httpx.AsyncClient(follow_redirects=False, trust_env=False, headers=headers)
+
+
+def _inventory(value):
+    if (not isinstance(value, dict) or value.get('protocol') != PROTOCOL or value.get('revision') != UPSTREAM_REVISION
+            or not isinstance(value.get('models'), list) or len(value['models']) > MAX_MODELS):
+        raise DesktopError(INCOMPATIBLE)
+    models = []
+    for model in value['models']:
+        if not isinstance(model, dict):
+            raise DesktopError(INCOMPATIBLE)
+        accepts, formats, engine = model.get('accepts'), model.get('formats'), model.get('engine')
+        if (not isinstance(engine, str) or engine not in LOCAL_ENGINES or model.get('execution') != 'local'
+                or forwarding(model) or not isinstance(accepts, list) or 'page_image' not in accepts
+                or not isinstance(formats, list) or 'structured' not in formats):
+            continue
+        id, version, name, ready = (model.get(field) for field in ('id', 'version', 'name', 'ready'))
+        if (not isinstance(id, str) or not MODEL_ID.fullmatch(id) or not isinstance(version, str)
+                or not MODEL_ID.fullmatch(version) or not _text(name, 120) or type(ready) is not bool):
+            raise DesktopError(INCOMPATIBLE)
+        material = model.get('material') if isinstance(model.get('material'), list) else []
+        scripts = model.get('scripts') if isinstance(model.get('scripts'), list) else []
+        models.append({'id': id, 'version': version, 'name': name, 'engine': engine, 'ready': ready,
+                       'material': [kind for kind in ('print', 'handwriting') if kind in material],
+                       'scripts': [script for script in scripts[:12] if _text(script, 40)]})
+    if len({(row['engine'], row['id'], row['version']) for row in models}) != len(models):
+        raise DesktopError(INCOMPATIBLE)
+    return models
+
+
+async def _discover(client, origin, **bounds):
+    try:
+        status, answer = await _exchange(client, origin, 'GET', '/api/engines', **bounds)
+    except ExchangeFailed:
+        raise DesktopError(NOT_RUNNING) from None
+    if status in (401, 403):
+        raise DesktopError('Polyscriptor refused access. Check the API key for this local server.')
+    if status != 200:
+        raise DesktopError(INCOMPATIBLE)
+    return _inventory(answer)
+
+
+async def _saved_key(connection):
+    if not connection['has_key']:
+        return None
+    origin = os.environ.get('SESSION_SEARCH_SETTINGS_ORIGIN', '')
+    token = os.environ.get('SESSION_SEARCH_SETTINGS_TOKEN', '')
+    try:
+        if not token or not origin.startswith('http://127.0.0.1:'):
+            raise DesktopError(KEY_UNAVAILABLE)
+        async with _client() as client:
+            status, data = await _exchange(client, origin, 'POST', '/polyscriptor-key',
+                headers={'Authorization': 'Bearer ' + token},
+                json={'id': connection['id'], 'origin': connection['origin']})
+        if status == 200 and isinstance(data, dict) and isinstance(data.get('key'), str) and KEY.fullmatch(data['key']):
+            return data['key']
+    except (DesktopError, ExchangeFailed):
+        pass
+    raise DesktopError(KEY_UNAVAILABLE)
+
+
+def check(label, origin, local, key=None):
+    origin = local_origin(origin)
+    if local is not True:
+        raise DesktopError(LOCAL_ONLY)
+    label = label.strip()
+    if not _text(label, 80):
+        raise DesktopError('Give the engine server a short connection name.')
+
+    async def probe():
+        async with _client(key) as client:
+            return await _discover(client, origin)
+    return {'label': label, 'origin': origin, 'local': True, 'has_key': key is not None, 'models': asyncio.run(probe())}
+
+
+def save(id, label, origin, local, has_key):
+    rows = connections()
+    if id in rows or len(rows) >= MAX_CONNECTIONS:
+        raise DesktopError('Remove an unused engine server connection before adding another.')
+    connection = {'id': id, 'origin': local_origin(origin), 'has_key': has_key}
+    row = connection | check(label, origin, local, asyncio.run(_saved_key(connection)))
+    if not row['models']:
+        raise DesktopError('Prepare a supported local model that reads full pages, then check the connection again.')
+    _record(rows | {id: row}, 'engine-server-added', row)
+    return _snapshot(row)
+
+
+def refresh(id):
+    row = _connection(id)
+    models = check(row['label'], row['origin'], row['local'], asyncio.run(_saved_key(row)))['models']
+    updated = row | {'models': models}
+    if updated != row:
+        _record(connections() | {id: updated}, 'engine-server-checked', updated)
+    return _snapshot(updated)
+
+
+def remove(id):
+    rows = connections()
+    row = rows.pop(id, None)
+    if row:
+        _record(rows, 'engine-server-removed', row)
+    return saved_connections()
+
+
+def _selected(ref):
+    connection_id, separator, _ = ref.id.partition('/')
+    if ref.source != SOURCE or not separator or not CONNECTION_ID.fullmatch(connection_id):
+        raise ModelRefused(MISSING)
+    row = connections().get(connection_id)
+    if row and row.get('local') is True:
+        try:
+            local_origin(row['origin'])
+        except DesktopError:
+            raise ModelRefused(LOCAL_ONLY) from None
+        for model in row['models']:
+            if _model_ref(row, model) == ref:
+                return row, model
+    raise ModelRefused(MISSING)
+
+
+def _layout(answer, page):
+    lines = answer.get('lines')
+    if not isinstance(lines, list) or len(lines) > MAX_LINES:
+        raise ItemFailed(BAD_RESULT)
+    width, height = page.width_px, page.height_px
+    by_index, region_ids, text_size = {}, set(), 0
+    for row in lines:
+        if not isinstance(row, dict):
+            raise ItemFailed(BAD_RESULT)
+        index, region, text = row.get('index'), row.get('region'), row.get('text')
+        if (type(index) is not int or not 0 <= index < MAX_LINES or index in by_index
+                or not isinstance(text, str) or '\x00' in text or (region is not None and
+                    (type(region) is not int or not 0 <= region < MAX_LINES))):
+            raise ItemFailed(BAD_RESULT)
+        try:
+            text.encode('utf-8')
+        except UnicodeError:
+            raise ItemFailed(BAD_RESULT) from None
+        text_size += len(text)
+        if text_size + max(0, len(lines) - 1) > MAX_TEXT:
+            raise ItemFailed(BAD_RESULT)
+        line = {'id': f'line-{index}', 'text': text}
+        if region is not None:
+            region_ids.add(region)
+            line['region_id'] = f'region-{region}'
+        box = row.get('bbox')
+        if box is not None:
+            if not isinstance(box, list) or len(box) != 4 or any(type(v) is not int for v in box):
+                raise ItemFailed(BAD_RESULT)
+            left, top, right, bottom = box
+            if not (0 <= left < right <= width and 0 <= top < bottom <= height):
+                raise ItemFailed(BAD_RESULT)
+            line['polygon_px'] = [[left, top], [right, top], [right, bottom], [left, bottom]]
+        score = row.get('confidence')
+        if score is not None:
+            if type(score) not in (float, int) or not 0 <= score <= 1:
+                raise ItemFailed(BAD_RESULT)
+            line['confidence'] = {'value': score, 'scale': '0–1', 'scope': 'line'}
+        by_index[index] = line
+    ordered = tuple(by_index[index] for index in sorted(by_index))
+    return RecognitionLayout(width, height, tuple({'id': f'region-{id}'} for id in sorted(region_ids)),
+                             ordered, tuple(line['id'] for line in ordered))
+
+
+async def _read(ref, request, connection, model):
+    origin, page = connection['origin'], request.page
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + JOB_SECONDS
+
+    def current():
+        row, _ = _selected(ref)
+        fields = ('id', 'origin', 'local', 'has_key')
+        if any(row[field] != connection[field] for field in fields):
+            raise ModelRefused(MISSING)
+
+    def check():
+        request.checkpoint()
+        current()
+        if deadline <= clock():
+            raise ItemFailed(TIMED_OUT)
+
+    async def send(method, path, **kwargs):
+        check()
+        try:
+            return await _exchange(client, origin, method, path, seconds=min(CALL_SECONDS, deadline - clock()),
+                                   check=check, **kwargs)
+        except ExchangeFailed:
+            if clock() >= deadline:
+                raise ItemFailed(TIMED_OUT) from None
+            raise ItemFailed(JOB_LOST) from None
+
+    check()
+    async with _client(await _saved_key(connection)) as client:
+        live = await _discover(client, origin, seconds=min(CALL_SECONDS, deadline - clock()), check=check)
+        selected = next((row for row in live if _model_ref(connection, row) == ref), None)
+        if not selected or not selected['ready']:
+            raise ItemFailed(NOT_READY)
+        raster = page.read_raster()
+        check_picture(len(raster))
+        name = 'page.png' if page.mime == 'image/png' else 'page.jpg'
+        status, uploaded = await send('POST', '/api/image/upload', files={'file': (name, raster, page.mime)})
+        if (status != 200 or not isinstance(uploaded, dict) or
+                (uploaded.get('width'), uploaded.get('height')) != (page.width_px, page.height_px)):
+            raise ItemFailed('Polyscriptor could not use the prepared page. Check the server and try again.')
+        image_id = _object_id(uploaded.get('image_id'))
+        status, queued = await send('POST', '/api/v1/jobs', json={
+            'image_id': image_id, 'model_id': model['id'], 'model_version': model['version']})
+        if status != 202 or not isinstance(queued, dict):
+            raise ItemFailed('Polyscriptor refused the job. Check that the model is ready and the server has capacity.')
+        job_id = _object_id(queued.get('job_id'))
+        path = '/api/v1/jobs/' + job_id
+        finished = False
+        try:
+            if queued.get('status') != 'queued':
+                raise ItemFailed(BAD_IDENTITY)
+            while True:
+                status, answer = await send('GET', path)
+                if status in (403, 404):
+                    raise ItemFailed('Polyscriptor no longer has this job. Check the server before trying another sample.')
+                if status != 200 or not isinstance(answer, dict):
+                    raise ItemFailed(JOB_LOST)
+                if (answer.get('job_id'), answer.get('image_id'), answer.get('model_id'), answer.get('model_version')) != (
+                        job_id, image_id, model['id'], model['version']):
+                    raise ItemFailed(BAD_IDENTITY)
+                state = answer.get('status')
+                if state in ('queued', 'running'):
+                    await asyncio.sleep(min(POLL_SECONDS, max(0, deadline - clock())))
+                    continue
+                finished = True
+                if state == 'error':
+                    raise ItemFailed('Polyscriptor failed to read the picture. Check the server and try again.')
+                if state == 'cancelled':
+                    raise ItemFailed('The Polyscriptor server cancelled the reading.')
+                if state != 'done' or answer.get('engine') != model['engine'] or forwarding(answer):
+                    raise ItemFailed(BAD_IDENTITY)
+                check()
+                layout = _layout(answer, page)
+                result = recognition_result(request, '\n'.join(line['text'] for line in layout.lines),
+                    engine=f"Polyscriptor / {model['engine']}", engine_version=UPSTREAM_REVISION,
+                    model_id=model['id'], model_name=model['name'], model_version=model['version'],
+                    method='engine', instruction_revision=PROTOCOL, connection_label=connection['label'])
+                return replace(result, payload=replace(result.payload, layout=layout))
+        finally:
+            if not finished:
+                # Same origin and job only. The server may already have finished or
+                # gone away. Local cancellation never waits for server completion.
+                try:
+                    current()
+                    await _exchange(client, origin, 'DELETE', path, seconds=1)
+                except (DesktopError, ModelRefused, ExchangeFailed):
+                    pass
+
+
+class PolyscriptorSource:
+    def listing(self, _vault):
+        return [_model_ref(row, model) for row in connections().values() for model in row['models']]
+
+    def info(self, ref):
+        row, model = _selected(ref)
+        return ModelInfo(model['name'], frozenset({'image'}), THIS_MAC, outputs=frozenset({READ_TEXT}),
+                         recognition_connection={'id': row['id'], 'label': row['label'],
+                                                 **{field: model[field] for field in ('engine', 'material', 'scripts')}})
+
+    def ready(self, ref):
+        try:
+            _, model = _selected(ref)
+        except ModelRefused as error:
+            return str(error)
+        return None if model['ready'] else NOT_READY
+
+    def call(self, ref, request):
+        if request.output != READ_TEXT or request.page is None:
+            raise ItemFailed('Choose a picture for Read text.')
+        connection, model = _selected(ref)
+        try:
+            return asyncio.run(_read(ref, request, connection, model))
+        except DesktopError as error:
+            raise ItemFailed(str(error)) from None
+
+
+source = PolyscriptorSource()
