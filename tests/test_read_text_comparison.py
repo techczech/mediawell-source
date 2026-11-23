@@ -1,10 +1,12 @@
 """Compare one checked sample through the task request, worker and Review."""
 from dataclasses import replace
-from unittest import mock
+from io import BytesIO
+import sys
+from unittest import mock, skipUnless
 
 from PIL import Image
 
-from rag_worker import recognition, task_models
+from rag_worker import recognition, recognition_work, task_models
 from rag_worker.task_store import TaskError
 from tests.test_task_runner import Base, FAKE, ONE, FakeModel, spec
 
@@ -143,3 +145,45 @@ class ReadTextComparisonTests(Base):
         self.assertEqual(second['state'], 'failed')
         self.assertIn('original changed', second['reason'])
         self.assertEqual(len(self.calls), 1)
+
+    @skipUnless(sys.platform == 'darwin', 'The prepared PDF reader uses macOS PDFKit')
+    def test_pdf_page_is_rendered_once_and_the_queue_proposes_only_that_page(self):
+        pdf = self.one / 'sample.pdf'
+        pages = [Image.new('RGB', (40, 30), colour) for colour in ('red', 'green', 'blue')]
+        pages[0].save(pdf, save_all=True, append_images=pages[1:])
+        source = pdf.read_bytes()
+        self.path = f'{ONE}/{pdf.name}'
+        self.target = {'path': self.path, 'page': 2, 'compare': True}
+        self.verb('edit', taskId=self.task_id, changes={'scope': {'type': 'kind', 'kinds': ['pdf']}})
+
+        picture = recognition_work.PdfRun.picture
+        with mock.patch.object(recognition_work.PdfRun, 'picture', autospec=True, side_effect=picture) as render:
+            run = self.start()
+            a, b = self.compare(run)
+        self.assertEqual(render.call_count, 1)
+        self.assertEqual([a['page'], b['page']], [2, 2])
+        self.assertEqual(self.calls[0][1], self.calls[1][1])
+        with Image.open(BytesIO(self.calls[0][1])) as raster:
+            red, green, blue = raster.getpixel((10, 10))
+            self.assertGreater(green, max(red, blue))
+        self.assertEqual(self.records(), [])
+
+        trial = self.verb('run', taskId=self.task_id, sampleRunId=run)['runId']
+        self.assertEqual(self.work(trial)['done'], 1)
+        review = self.verb('reviewItems', taskId=self.task_id)['items']
+        proposal, = review[0]['proposals']
+        self.assertEqual(proposal['field'], 'read_text_page_2')
+        self.verb('decideProposal', taskId=self.task_id, path=self.path, proposalId=proposal['id'],
+                  action='accept', revision=review[0]['revision'])
+        record = self.store().load(self.path)
+        self.assertEqual(record.machine_entry('read_text_page_2')['active']['text'], 'First line\nSecond line')
+        self.assertIsNone(record.machine_entry('read_text_page_1'))
+        self.assertIsNone(record.machine_entry('read_text_page_3'))
+        self.assertEqual(pdf.read_bytes(), source)
+
+    def test_comparison_run_refuses_to_add_a_third_candidate(self):
+        run = self.start()
+        self.compare(run)
+        with self.assertRaises(TaskError):
+            self.compare(run)
+        self.assertEqual(len(self.calls), 2)

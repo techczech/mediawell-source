@@ -128,7 +128,16 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
   const [chosenReading, setChosenReading] = useState<TaskSpec['model'] | null>(null);
   const [sampleId, setSampleId] = useState<string | null>(null), [alternative, setAlternative] = useState('');
   const alive = useRef(true), locked = useRef(false);
-  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  const comparisonRun = useRef<string | null>(null);
+  useEffect(() => {
+    alive.current = true;
+    return () => {
+      alive.current = false;
+      const id = comparisonRun.current;
+      comparisonRun.current = null;
+      if (id) void bridge.stop(vault, id).catch(() => {});
+    };
+  }, [bridge, vault]);
   const act = async (fn: () => Promise<void>, refresh = true) => {
     if (locked.current) return;
     locked.current = true; setBusy(true); setError(''); setSaid('');
@@ -219,13 +228,17 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
     setSample(null);
     setSampleId(null);
     const started = await bridge.sample(vault, task.id, candidates, recognition && sampleTarget ? { ...sampleTarget, compare: true } : undefined);
-    if (alive.current && started.runId) {
-      if (recognition && sampleTarget) {
-        setChosenReading(null);
-        setReadingSample({ target: sampleTarget, primary: task.model, task });
-      }
-      setSampleId(started.runId);
+    if (!started.runId) return;
+    if (!alive.current) {
+      if (recognition) await bridge.stop(vault, started.runId);
+      return;
     }
+    if (recognition && sampleTarget) {
+      comparisonRun.current = started.runId;
+      setChosenReading(null);
+      setReadingSample({ target: sampleTarget, primary: task.model, task });
+    }
+    setSampleId(started.runId);
   });
 
   if (readingSample) {
@@ -241,8 +254,16 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
         if (alive.current) setSample(updated);
       })}
       back={() => void act(async () => {
-        if (sampleId) await bridge.stop(vault, sampleId);
-        if (alive.current) { setReadingSample(null); setSampleId(null); setSample(null); }
+        try {
+          if (sampleId) await bridge.stop(vault, sampleId);
+        } finally {
+          if (alive.current) {
+            comparisonRun.current = null;
+            setReadingSample(null);
+            setSampleId(null);
+            setSample(null);
+          }
+        }
       }, false)}
       stop={() => void act(async () => {
         if (!sampleId) return;
@@ -254,7 +275,10 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
         const task = await persist();
         if (!alive.current) return;
         const began = await bridge.run(vault, task.id, undefined, sampleId);
-        if (alive.current && !began.cancelled) go({ at: 'running', taskId: task.id, runId: began.runId });
+        if (alive.current && !began.cancelled) {
+          comparisonRun.current = null;
+          go({ at: 'running', taskId: task.id, runId: began.runId });
+        }
       }, false)} />;
   }
 

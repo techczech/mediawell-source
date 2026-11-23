@@ -425,10 +425,14 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
     try:
         return _run_items(store, run, cancelled, update, revoked, pdf)
     finally:
-        if run['plan'].get('compare_readings') and len(run['plan']['candidates']) == 2:
-            ledger.drop_comparison_page(run_id)
         if pdf is not None:
             pdf.close()
+        if run['plan'].get('compare_readings'):
+            settled = ledger.run(run_id)
+            second = len(run['plan']['candidates']) == 2
+            abandoned = len(settled['plan']['candidates']) == 1 and settled['state'] != 'finished'
+            if second or abandoned:
+                ledger.drop_comparison_page(run_id)
 
 
 def _run_items(store, run, cancelled, update, revoked, pdf):
@@ -448,7 +452,10 @@ def _run_items(store, run, cancelled, update, revoked, pdf):
             entries = _planned_entries(store, run, halt_planning, pdf)
             halt_planning()
         except (_Paused, _Revoked) as error:
-            ledger.set_state(run_id, 'paused', REVOKED if isinstance(error, _Revoked) else None)
+            if isinstance(error, _Revoked):
+                ledger.set_state(run_id, 'paused', REVOKED)
+            else:
+                ledger.set_state(run_id, 'stopped' if run['plan'].get('compare_readings') else 'paused')
             update(state='idle', phase='', completed=0, queued=0)
             return
         ledger.plan_items(run_id, entries, len(run['plan']['candidates']), run['task_id'] if run['plan'].get('paths') is not None else None)
