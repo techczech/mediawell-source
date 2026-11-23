@@ -342,7 +342,7 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
       </div>
     </div>
     {open?.scanned && <div className="do-scan" data-state="scan" role="status">
-      <TriangleAlert size={15} aria-hidden="true" /><span>{evidence ? 'This PDF has no embedded text. Accepted recognised text is available in Exact words.' : 'This is a scan, so its words cannot be searched yet.'}</span>
+      <TriangleAlert size={15} aria-hidden="true" /><span>{evidence ? 'This PDF appears to be scanned. Accepted recognised text is available in Exact words.' : 'This is a scan, so its words cannot be searched yet.'}</span>
       <button type="button" className="do-link" disabled title="Making a folder searchable arrives with the Searchable screen.">Make this folder searchable…</button>
     </div>}
     {pages > 0 && asked?.page === evidence?.readingAnchor?.page && shown !== asked?.page &&

@@ -235,7 +235,7 @@ export function RunningView({ vault, vaultName, work, view, go, back, calls, onO
           </div>}
           <div className="pt-actions">
             {going && <button type="button" className="vs-btn" disabled={acting || !work.available} onClick={pause}>Pause this work</button>}
-            {line.task.output.kind === 'read_text' && (going || phase === 'queued' || phase === 'waiting') &&
+            {line.task.output.kind === 'read_text' && (going || phase === 'waiting') &&
               <button type="button" className="vs-btn" disabled={acting || !work.available} onClick={() => void work.stop(run.runId)}>Cancel run</button>}
             {(phase === 'paused' || phase === 'interrupted') && <button type="button" className="vs-btn pri" onClick={recovery}>See what is kept</button>}
             {phase === 'waiting' && <button type="button" className="vs-btn" onClick={() => go({ at: 'task', taskId: line.task.id })}>Review task</button>}

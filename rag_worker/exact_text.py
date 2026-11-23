@@ -26,7 +26,7 @@ import re
 import sqlite3
 import unicodedata
 
-from .recognition import READ_TEXT, is_reading_field, reading_citation
+from .recognition import READ_TEXT, is_reading_field, reading_citation, reading_field, reading_index_entry
 
 TABLE = '''CREATE VIRTUAL TABLE IF NOT EXISTS exact_text USING fts5(
     path UNINDEXED, kind UNINDEXED, source UNINDEXED, anchor UNINDEXED, text,
@@ -87,8 +87,16 @@ def _record_texts(tags, notes, machine):
 
 def record_says(record, hit):
     """Whether an item's record, as read now, still holds the text a record result was found in."""
+    source, anchor = hit['match']['source'], hit.get('_anchor', '')
+    if source == f'record:{READ_TEXT}':
+        citation = reading_citation(anchor)
+        if citation is None:
+            return False
+        field = reading_field(citation[0])
+        active = (record.machine_entry(field) or {}).get('active') or {}
+        return reading_index_entry(field, active) == {'anchor': anchor, 'text': hit['_text']}
     row = record.row('')
-    return (hit['match']['source'], hit.get('_anchor', ''), hit['_text']) in _record_texts(row.tags, row.notes, row.machine | row.readings)
+    return (source, anchor, hit['_text']) in _record_texts(row.tags, row.notes, row.machine)
 
 
 def _has(db, table):

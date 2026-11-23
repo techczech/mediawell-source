@@ -155,7 +155,7 @@ export default function MediaWellApp() {
   const [readingAnchor, setReadingAnchor] = useState<SourceRoutes['readingAnchor']>(null);
   const waitingTasks=(vaultWork.view?.lines??[]).filter(line => line.task.review&&line.waitingCount>0);
   const sourceRoutes: SourceRoutes={
-    readingAnchor,
+    readingAnchor: cameFrom === 'find' ? readingAnchor : null,
     // At the task the item's waiting results came from; a record that does not say (an older engine) opens at the only task waiting, if one.
     onReview: taskId => openProcess({ at: 'triage',taskId: taskId??(waitingTasks.length===1? waitingTasks[0].task.id:undefined) }),
     returnTo: !cameFrom? null:{ label: cameFrom==='find'? 'Back to Explore':'Back to Process and triage',go: () => { app.browse.setMode('gallery'); setPlace(cameFrom); } },
