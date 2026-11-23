@@ -573,12 +573,25 @@ async function checks() {
   await click('Remove model');
   check(calls.includes(`recognition:remove:${JSON.stringify({ id: OCR.id })}`), 'Read text Settings removes the selected local model on confirmation');
 
-  await scene('task-read-text', 'Define the work');
-  await until(() => document.querySelectorAll('.pt-task-needs select option').length > 1);
   const select = (element: HTMLSelectElement, value: string) => {
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(element, value);
     element.dispatchEvent(new Event('change', { bubbles: true }));
   };
+  await scene('task-polyscriptor', 'Define the work');
+  select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
+  check(await until(() => document.querySelectorAll('.pt-task-needs select').length === 2), 'Read text offers a connection before the engine model');
+  const [connection, model] = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-needs select')];
+  select(connection, PS_CONNECTION);
+  await delay(60);
+  select(model, `${PS_MODEL.source}:${PS_MODEL.id}`);
+  await delay(60);
+  check(text().includes('Full pages · handwriting · Cyrillic'), 'The chosen model shows its declared capabilities');
+  await click('Save for later');
+  check(W.tasks.some(task => task.output.kind === 'read_text' && task.model.source === PS_MODEL.source && task.model.id === PS_MODEL.id),
+    'The saved task carries the exact Polyscriptor model reference');
+
+  await scene('task-read-text', 'Define the work');
+  await until(() => document.querySelectorAll('.pt-task-needs select option').length > 1);
   select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
   await delay(60);
   const recognitionOffers = document.querySelector<HTMLSelectElement>('.pt-task-needs select')!;
@@ -596,19 +609,6 @@ async function checks() {
   check(!!reading?.textContent?.includes('<b>Amber lighthouse</b>\nPaper boat') && !reading?.querySelector('p b'), 'Sample preserves line breaks and displays model text literally');
   await click('Accept reading');
   check(calls.includes('acceptSample:sample-one') && text().includes('Accepted reading'), 'Accept keeps the completed reading through the task bridge');
-  await scene('task-polyscriptor', 'Define the work');
-  select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
-  check(await until(() => document.querySelectorAll('.pt-task-needs select').length === 2), 'Read text offers a connection before the engine model');
-  const [connection, model] = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-needs select')];
-  select(connection, PS_CONNECTION);
-  await delay(60);
-  select(model, `${PS_MODEL.source}:${PS_MODEL.id}`);
-  await delay(60);
-  check(text().includes('Full pages · handwriting · Cyrillic'), 'The chosen model shows its declared capabilities');
-  await click('Save for later');
-  check(W.tasks.some(task => task.output.kind === 'read_text' && task.model.source === PS_MODEL.source && task.model.id === PS_MODEL.id),
-    'The saved task carries the exact Polyscriptor model reference');
-
   // Process and triage: real task configuration and review, no implicit run.
   await scene('work-fresh', 'Process and triage');
   check(document.querySelectorAll('.pt-row').length === 4, 'one worklist contains the four starter outcomes');

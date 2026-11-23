@@ -519,8 +519,9 @@ export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; 
  *  model results wait for review, the person's tags and notes apart from the models' tags. Text is cut at 2,000
  *  characters; `shortened` says when anything was. Read only: nothing here can change the record. */
 export type RecognitionProvenance = {
+  model_name?: string; connection_label?: string;
   engine: string; model_id: string; model_version: string | null; instruction_revision: string; completed_at: string;
-  destination: string; model_name?: string; connection_label?: string; engine_version?: string | null; method?: string; record_entry?: string;
+  destination: string; engine_version?: string | null; method?: string; record_entry?: string;
 };
 export type AcceptedEntry = { field: string; text: string; model: string; provider: string | null; instructionVersion: string; generatedAt: string; recognition?: RecognitionProvenance };
 export type ItemRecord = {
