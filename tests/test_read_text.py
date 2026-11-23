@@ -243,15 +243,18 @@ class PageReadingTests(Base):
 
         def cancel_this_page(page, _):
             nonlocal cancelled
-            cancelled = True
-            return 'Late page'
+            cancelled = page.page_number == 2
+            return 'Kept page' if page.page_number == 1 else 'Late page'
 
         with self.read(cancel_this_page):
             running = self.verb('run', taskId=task['id'])
-            self.assertEqual(self.work(cancelled=lambda: cancelled)['done'], 0)
+            paused = self.work(cancelled=lambda: cancelled)
+            self.assertEqual((paused['done'], paused['remaining']), (1, 3))
             stopped = self.verb('stop', runId=running['runId'])
         self.assertEqual(stopped['state'], 'stopped')
-        self.assertEqual(self.review(task), [])
+        kept, = self.review(task)
+        self.assertEqual(kept['proposals'][0]['recognition']['page'], 1)
+        self.decide(task, kept, 'reject')
         self.assertEqual(self.item(1)['accepted'][0]['recognition']['record_entry'], old)
 
         single = self.task({'type': 'item', 'path': self.path, 'pages': [1]})
@@ -282,6 +285,15 @@ class PageReadingTests(Base):
         self.assertTrue(self.item(3)['accepted'][0]['recognition']['stale'])
         entry = self.store().load(self.path).machine_entry(reading_field(1))
         self.assertEqual((entry['active']['text'], entry['earlier'][0]['text']), ('Amber lantern', 'Scarlet sign'))
+        with self.read(lambda *_: 'Amber lantern'):
+            self.verb('run', taskId=single['id'])
+            self.work()
+        same_words, = self.review(single)
+        with mock.patch.object(indexes, 'refresh_record_item', return_value=False), mock.patch.object(indexes, 'sync_records', return_value=False):
+            self.assertTrue(self.decide(single, same_words)['indexPending'])
+            self.assertEqual(find_words([self.place()], 'lantern')['hits'], [])
+        cited_again, = find_words([self.place()], 'lantern')['hits']
+        self.assertNotEqual(cited_again['match']['readingRevision'], current['match']['readingRevision'])
         self.assertEqual(self.pdf.read_bytes(), updated_pdf)
         self.assertEqual(photo.read_bytes(), original_photo)
 
