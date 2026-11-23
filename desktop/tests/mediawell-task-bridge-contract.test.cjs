@@ -178,7 +178,7 @@ test('every preload task verb delivers its arguments through main to the engine'
     outstandingFailures: [[taskId, offset, reason], taskCall('outstandingFailures', { taskId, offset, reason })],
     outstandingReasons: [[taskId], taskCall('outstandingReasons', { taskId })],
     pause: [[runId], taskCall('pause', { runId })],
-    reask: [[taskId, itemPath], taskCall('reask', { taskId, path })],
+    reask: [[taskId, itemPath], taskCall('reask', { taskId, path: itemPath })],
     receipt: [[taskId], taskCall('receipt', { taskId })],
     receipts: [[], taskCall('receipts')],
     recordStates: [[paths], recordCall('recordStates', { paths })],
@@ -228,7 +228,7 @@ test('every preload task verb delivers its arguments through main to the engine'
   await fs.symlink(filename, link);
   choice = { canceled: false, filePaths: [link] };
   await assert.rejects(tasks.importPageXml(vaultId, picture), /readable local PAGE XML file/);
-  await assert.rejects(tasks.importPageXml(vaultId, picture, filename), /Invalid task request/);
+  await assert.rejects(async () => tasks.importPageXml(vaultId, picture, filename), /Invalid task request/);
   assert.equal(calls.length, count, 'only a file chosen by the native dialog can reach the engine');
 
 });
