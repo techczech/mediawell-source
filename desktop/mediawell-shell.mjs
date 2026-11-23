@@ -9,12 +9,12 @@ import { startContentBroker, ContentAccessUnavailable } from './mediawell-conten
 import { saveResearch } from './mediawell-research.cjs';
 import { startSettingsBroker } from './mediawell-settings-broker.mjs';
 import { openTeaching } from './mediawell-teaching.mjs';
-import { bindBrowseOwner, createBrowseAuthority, engineJson, installBrowseIpc } from './mediawell-browse.mjs';
+import { bindBrowseOwner, BrowseRefused, createBrowseAuthority, engineJson, installBrowseIpc } from './mediawell-browse.mjs';
 import { createVaultAuthority, installVaultIpc } from './mediawell-vaults.mjs';
 import { createTaskAuthority, installTaskIpc } from './mediawell-tasks.mjs';
 import { createKeychain, createModelKeys, installModelIpc, modelAccess, noKeychain } from './mediawell-model-keys.mjs';
 
-import { installPolyscriptorIpc, polyscriptorKey } from './mediawell-polyscriptor.mjs';
+import polyscriptor from './archive-polyscriptor.cjs';
 
 export async function installMediaWellShell({ electron, mainWindow, runtime, support, hidden, validateMain, teachingAssets = null, beforeProjectSwitch = () => {} }) {
   const { app, BrowserWindow, ipcMain, session, safeStorage } = electron;
@@ -74,7 +74,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   // Keys for the external services, in the Keychain. Hidden tests never reach the Keychain.
   const keychain = hidden ? noKeychain : createKeychain();
   const modelKeys = createModelKeys({ keychain, runtime });
-  broker.servePolyscriptorKeys(polyscriptorKey(keychain));
+  broker.servePolyscriptorKeys(polyscriptor.polyscriptorKey(keychain));
   broker.serveModels(modelAccess({ keys: modelKeys, vaults }));
   let contentBroker = null;
   try {
@@ -144,7 +144,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   handles.push(...installVaultIpc({ ipcMain, validateMain, authority: vaults }));
   handles.push(...installTaskIpc({ ipcMain, validateMain, authority: tasks }));
   const validateModels = event => { if (!host.isSettingsWindowSender(event)) validateMain(event); };
-  handles.push(installPolyscriptorIpc({ ipcMain, runtime, keychain, validate: event => {
+  handles.push(polyscriptor.installPolyscriptorIpc({ ipcMain, runtime, keychain, engineJson, BrowseRefused, validate: event => {
     if (!host.isSettingsWindowSender(event)) throw new Error('Open Models in Settings.');
   }, changed: () => {
     if (!mainWindow.isDestroyed()) mainWindow.webContents.send('mediawell:models-changed');

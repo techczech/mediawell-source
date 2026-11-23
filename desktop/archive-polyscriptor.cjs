@@ -1,5 +1,5 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { BrowseRefused, engineJson } from './mediawell-browse.mjs';
+'use strict';
+const { createHash, randomUUID } = require('node:crypto');
 
 const BASE = '/api/desktop/polyscriptor';
 const CONNECTION = /^ps-[a-f0-9]{32}$(?![\s\S])/;
@@ -15,15 +15,15 @@ function validOrigin(origin) {
   return !!match && match[0] === origin && Number(match[1]) <= 65535;
 }
 
-export function polyscriptorKey(keychain) {
+function polyscriptorKey(keychain) {
   return async ({ id, origin }) => {
-    if (typeof id !== 'string' || !CONNECTION.test(id) || !validOrigin(origin)) throw new BrowseRefused(REFUSED);
+    if (typeof id !== 'string' || !CONNECTION.test(id) || !validOrigin(origin)) throw new TypeError(REFUSED);
     const key = await keychain.get(account(id, origin));
     return { key: typeof key === 'string' && KEY.test(key) ? key : null };
   };
 }
 
-function draft(input) {
+function draft(input, BrowseRefused) {
   if (!validOrigin(input.origin) || input.local !== true) throw new BrowseRefused(REFUSED);
   if (Object.keys(input).some(key => !['label', 'origin', 'local', 'key'].includes(key)) ||
       typeof input.label !== 'string' || !input.label.trim() || input.label.length > 80) {
@@ -36,7 +36,7 @@ function draft(input) {
   return { descriptor: { label, origin, local }, key };
 }
 
-export function installPolyscriptorIpc({ ipcMain, validate, runtime, keychain, changed }) {
+function installPolyscriptorIpc({ ipcMain, validate, runtime, keychain, changed, engineJson, BrowseRefused }) {
   const channel = 'mediawell:settings-polyscriptor';
   const request = async (action, body) => engineJson(await runtime.request(action ? BASE + '/' + action : BASE,
     action ? { method: 'POST', body } : {}));
@@ -48,7 +48,7 @@ export function installPolyscriptorIpc({ ipcMain, validate, runtime, keychain, c
       throw new BrowseRefused('Choose a Polyscriptor connection.');
     }
     if (action === 'check' || action === 'save') {
-      const { descriptor, key } = draft(input);
+      const { descriptor, key } = draft(input, BrowseRefused);
       if (action === 'check') return request('check', { ...descriptor, ...(key ? { key } : {}) });
       const id = 'ps-' + randomUUID().replaceAll('-', '');
       const slot = account(id, descriptor.origin);
@@ -86,3 +86,5 @@ export function installPolyscriptorIpc({ ipcMain, validate, runtime, keychain, c
   });
   return channel;
 }
+
+module.exports = { installPolyscriptorIpc, polyscriptorKey };
