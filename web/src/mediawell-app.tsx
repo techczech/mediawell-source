@@ -152,8 +152,10 @@ export default function MediaWellApp() {
   const [cameFrom,setCameFrom]=useState<'find'|'models'|null>(null);
   useEffect(() => { if(app.browse.mode==='gallery') setCameFrom(null); },[app.browse.mode]);
   useEffect(() => setCameFrom(null),[openedId]);
+  const [readingAnchor, setReadingAnchor] = useState<SourceRoutes['readingAnchor']>(null);
   const waitingTasks=(vaultWork.view?.lines??[]).filter(line => line.task.review&&line.waitingCount>0);
   const sourceRoutes: SourceRoutes={
+    readingAnchor: cameFrom === 'find' ? readingAnchor : null,
     // At the task the item's waiting results came from; a record that does not say (an older engine) opens at the only task waiting, if one.
     onReview: taskId => openProcess({ at: 'triage',taskId: taskId??(waitingTasks.length===1? waitingTasks[0].task.id:undefined) }),
     returnTo: !cameFrom? null:{ label: cameFrom==='find'? 'Back to Explore':'Back to Process and triage',go: () => { app.browse.setMode('gallery'); setPlace(cameFrom); } },
@@ -162,16 +164,18 @@ export default function MediaWellApp() {
     onOpenOrganisation: entry => { setFindQuery(''); setFindMethod('meaning'); setFindStart(entry.type==='gallery'? { gallery: entry }:{ playlist: entry.id }); app.browse.setMode('gallery'); setPlace('find'); },
   };
   useEffect(() => { if(place!=='find') setFindStart(null); },[place]);
-  const showItem=(item: CollectionItem,hit: FindHit|null,from: 'find'|'models'|null=null) => {
+  const showItem=(item: CollectionItem,hit: FindHit|null,from: 'find'|'models'|null=null,page?: number) => {
     setCameFrom(from);
     setPlace('files');
     const kind=item.kind;
+    const revision = hit?.match?.readingRevision;
+    setReadingAnchor(revision ? { itemId: item.id, page: hit?.place.page, revision } : null);
     if(kind==='audio'||kind==='video')
       app.browse.openRecording(item.id,hit?.place.start);
     else if(kind==='image')
       app.browse.openPicture(item.id);
     else if(isReadableDocument(item))
-      app.browse.openDocument(item.id,hit?.place.page??hit?.place.slide);
+      app.browse.openDocument(item.id,page??hit?.place.page??hit?.place.slide);
     else
       app.browse.select(item.id,true);
   };
@@ -280,7 +284,7 @@ export default function MediaWellApp() {
     const pictures = place === 'models' && processView.at === 'task' ? session.current.view.folders.flatMap(folder => {
       const collection = folder.location ? app.browse.state.collections[folder.location.locationId] : undefined;
       if (!collection || collection.root === 'unavailable') return [];
-      return collection.items.filter(item => item.kind === 'image' && item.availability === 'available')
+      return collection.items.filter(item => (item.kind === 'image' || isReadableDocument(item) && item.name.toLowerCase().endsWith('.pdf')) && item.availability === 'available')
         .map(item => ({ path: pathIn(folder.folderId, item), name: [folder.name, item.folder, item.name].filter(Boolean).join(' / ') }));
     }) : [];
     return <div className="mw-app mw-view-folder">
@@ -311,7 +315,7 @@ export default function MediaWellApp() {
         onScope={route => chooseFiles({ purpose: 'task',items: [],paths: route.edits?.scope.type==='selection'&&Array.isArray(route.edits.scope.paths)? route.edits.scope.paths as string[]:[],from: 'process',route })}
         onRetry={({ taskId,runId,paths }) => chooseFiles({ purpose: 'task',items: [],paths,from: 'process',route: processView,retry: { taskId,runId } })}
         original={path => { const item=locate(app.browse,session.current!.view as never,path);
-          return item? { name: item.name,previewUrl: item.previewUrl,open: () => showItem(item,null,'models') }:null; }} />}
+          return item? { name: item.name,previewUrl: item.previewUrl,item,open: page => showItem(item,null,'models',page) }:null; }} />}
       {place==='shelf'&&<ShelfScreen shell={here} focusId={shelfFocus} onBack={() => setPlace('models')} onProcessing={processing} />}
       {place==='find'&&<FindScreen
         session={session}

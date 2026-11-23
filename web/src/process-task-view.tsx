@@ -22,6 +22,7 @@ export const SAMPLE_SIZE = 5;
 /** What MultiWell's own generation model reads, and the picture types it takes (rag_worker/task_models
  * READS_PICTURES and LOCAL_PICTURES), for when the engine's own offer has not been read. HEIC and HEIF are
  * describable wherever /usr/bin/sips exists, which is every Mac. */
+const RECOGNITION_READS: Kind[] = ['image', 'pdf'];
 const OWN_READS: Kind[] = ['text', 'document', 'pdf', 'image', 'video'];
 const OWN_PICTURES = ['.jpg', '.jpeg', '.png', '.gif', '.tif', '.tiff', '.webp', '.heic', '.heif'];
 const SPEECH_READS: Kind[] = ['audio', 'video'];
@@ -61,7 +62,7 @@ export type Eligibility = { captured: number | null; eligible: number | null; ki
 export function eligibilityOf(spec: TaskSpec, cover: Coverage | null, offered: OfferedModel[]): Eligibility {
   const offer = offered.find(entry => entry.source === spec.model.source && entry.id === spec.model.id);
   const own = spec.model.source === 'multiwell';
-  const reads: Kind[] = spec.output.kind === 'read_text' ? ['image'] : offer?.reads ?? (isSpeechModel(spec.model) ? SPEECH_READS : own ? OWN_READS : ALL_KINDS);
+  const reads: Kind[] = spec.output.kind === 'read_text' ? RECOGNITION_READS : offer?.reads ?? (isSpeechModel(spec.model) ? SPEECH_READS : own ? OWN_READS : ALL_KINDS);
   const scope = spec.scope as { type: string; path?: unknown; paths?: unknown };
   const items = (kinds: Kind[]) => kinds.reduce((sum, kind) => sum + (cover?.kinds[kind]?.items ?? 0), 0);
   let captured: number | null = null, eligible: number | null = null, kinds: Kind[] = [];
@@ -118,6 +119,8 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
   const chosenPaths = start?.scope.type === 'selection' && Array.isArray(start.scope.paths) ? start.scope.paths.length : 0;
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), [said, setSaid] = useState(chosenPaths ? `Works on ${noun(chosenPaths, 'chosen original')}. Not saved; nothing has run.` : '');
   const [scoping, setScoping] = useState(false);
+  const [samplePath, setSamplePath] = useState('');
+  const [samplePage, setSamplePage] = useState('1');
   const [sample, setSample] = useState<Sample | null>(null);
   const [acceptedSample, setAcceptedSample] = useState('');
   const [sampleId, setSampleId] = useState<string | null>(null), [alternative, setAlternative] = useState('');
@@ -145,13 +148,24 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
   }, [sampleId, vault, sample?.state]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const recognition = spec.output.kind === 'read_text';
-  const savedPicture = spec.scope.type === 'item' && typeof spec.scope.path === 'string' && kindOfPath(spec.scope.path) === 'image'
-    ? spec.scope.path
-    : spec.scope.type === 'selection' && Array.isArray(spec.scope.paths)
-      ? spec.scope.paths.find((path): path is string => typeof path === 'string' && kindOfPath(path) === 'image')
-      : undefined;
-  const picture = savedPicture ?? pictures[0]?.path;
-  const currentSpec: TaskSpec = recognition && picture ? { ...spec, scope: { type: 'item', path: picture } } : spec;
+  const currentSpec = spec;
+  const readScope = spec.scope as {type: string; path?: unknown; paths?: unknown; pages?: unknown; kinds?: Kind[]};
+  const pdfs = pictures.filter(row => kindOfPath(row.path) === 'pdf');
+  const selectedPages = Array.isArray(readScope.pages) ? readScope.pages as number[] : null;
+  const sampleOptions = recognition ? pictures.filter(row => {
+    const kind = kindOfPath(row.path);
+    if (readScope.type === 'item') return row.path === readScope.path;
+    if (readScope.type === 'selection') return Array.isArray(readScope.paths) && readScope.paths.includes(row.path);
+    if (readScope.type === 'folder' && typeof readScope.path === 'string') return row.path.startsWith(readScope.path + '/');
+    return kind != null && (kindsOfScope(spec.scope)?.includes(kind) ?? true);
+  }) : [];
+  const sampleSource = sampleOptions.find(row => row.path === samplePath) ?? sampleOptions[0];
+  const sampleIsPdf = kindOfPath(sampleSource?.path ?? '') === 'pdf';
+  const pageNumber = selectedPages ? selectedPages.find(page => page === Number(samplePage)) ?? selectedPages[0] : Number(samplePage);
+  const sampleTarget = sampleSource && (!sampleIsPdf || (Number.isInteger(pageNumber) && pageNumber >= 1 && pageNumber <= 10_000))
+    ? { path: sampleSource.path, ...(sampleIsPdf ? { page: pageNumber } : {}) } : undefined;
+  const readingScope = readScope.type === 'kind' && Array.isArray(readScope.kinds)
+    ? readScope.kinds.length > 1 ? 'both' : readScope.kinds[0] : readScope.type === 'vault' ? 'both' : selectedPages ? 'pdf-page' : 'saved';
   const dirty = !saved || JSON.stringify(currentSpec) !== JSON.stringify(savedSpec);
   const persist = async () => {
     const value = saved ? dirty ? await bridge.edit(vault, saved.id, currentSpec) : saved : await bridge.create(vault, currentSpec);
@@ -174,13 +188,14 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
     try { return await persist(); } finally { locked.current = false; if (alive.current) { setBusy(false); void work.reload(); } }
   };
   const scope = eligibilityOf(currentSpec, work.loaded ? work.cover : null, work.offered);
-  const blocked = (recognition && (!eligibleOffer || !pictures.some(row => row.path === picture))) || need.state === 'needs' || isSpeechModel(spec.model) && need.state === 'unknown';
+  const blocked = (recognition && !eligibleOffer) || need.state === 'needs' || isSpeechModel(spec.model) && need.state === 'unknown';
   const nothing = scope.eligible === 0;
   const named = scope.eligible === null ? null : noun(scope.eligible, scope.one, scope.many);
-  const tryLabel = recognition ? 'Try on one picture' : `Try on ${scope.eligible ? noun(Math.min(SAMPLE_SIZE, scope.eligible), scope.one, scope.many) : SAMPLE_SIZE}`;
+  const tryLabel = recognition ? sampleIsPdf ? 'Try on one PDF page' : 'Try on one picture' : `Try on ${scope.eligible ? noun(Math.min(SAMPLE_SIZE, scope.eligible), scope.one, scope.many) : SAMPLE_SIZE}`;
   const runLabel = spec.review ? `Run on reviewed ${scope.many}` : `Run on ${named ?? scope.many}`;
   const waiting = saved ? scope.kinds.reduce((sum, kind) => sum + (work.cover.kinds[kind]?.waitingBy?.[saved.id] ?? 0), 0) : 0;
-  const ready = !busy && (recognition ? !!spec.model.id && !!picture : !!spec.instruction.trim()) && !!spec.name.trim();
+  const validScope = !selectedPages || selectedPages.every(page => Number.isInteger(page) && page >= 1 && page <= 10_000);
+  const ready = validScope && !busy && (recognition ? !!spec.model.id : !!spec.instruction.trim()) && !!spec.name.trim();
   const candidates = !recognition && alternative.trim() ? [{ model: spec.model, instruction: spec.instruction }, { model: spec.model, instruction: alternative }] : undefined;
   const speech = isSpeechModel(spec.model);
   const scopeKinds = spec.scope.type === 'kind' ? spec.scope.kinds as Kind[] : [];
@@ -200,7 +215,7 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
     if (!alive.current) return;
     setSample(null);
     setAcceptedSample('');
-    const started = await bridge.sample(vault, task.id, candidates);
+    const started = await bridge.sample(vault, task.id, candidates, recognition ? sampleTarget : undefined);
     if (alive.current && started.runId) setSampleId(started.runId);
   });
 
@@ -210,12 +225,33 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
       <h3>{spec.name || 'New task'}</h3>
       <label>Task name<input name="name" value={spec.name} onChange={e => setSpec({ ...spec, name: e.target.value })} /></label>
       {recognition ? <p>Read the words as written, keeping line breaks where possible.</p> : speech ? <p>{spec.instruction}</p> : <label>What should the model do?<textarea name="instruction" value={spec.instruction} onChange={e => setSpec({ ...spec, instruction: e.target.value })} /></label>}
-      {recognition ? <label>Sample picture<select value={picture ?? ''} disabled={busy || !pictures.length}
-        onChange={e => setSpec({ ...spec, scope: { type: 'item', path: e.target.value } })}>
-        {!picture && <option value="">No pictures listed</option>}
-        {picture && !pictures.some(row => row.path === picture) && <option value={picture}>{picture.split('/').pop()} · unavailable</option>}
-        {pictures.map(row => <option key={row.path} value={row.path}>{row.name}</option>)}
-      </select></label> : <div className="pt-task-scope">
+      {recognition ? <>
+        <label>Works on<select value={readingScope} disabled={busy} onChange={e => {
+          const value = e.target.value;
+          const scope = value === 'pdf-page' ? { type: 'item', path: pdfs[0].path, pages: [1] }
+            : { type: 'kind', kinds: value === 'both' ? RECOGNITION_READS : [value] };
+          setSpec({ ...spec, scope });
+        }}>
+          <option value="image">Pictures</option>
+          <option value="pdf">PDF pages</option>
+          <option value="both">Pictures and PDF pages</option>
+          <option value="pdf-page" disabled={!pdfs.length}>One PDF page</option>
+          {readingScope === 'saved' && <option value="saved" disabled>Chosen files</option>}
+        </select></label>
+        {readingScope === 'pdf-page' && <>
+          <label>PDF<select value={String(readScope.path)} disabled={busy} onChange={e => setSpec({ ...spec, scope: { ...spec.scope, path: e.target.value } })}>
+            {!pdfs.some(row => row.path === readScope.path) && <option value={String(readScope.path)}>{String(readScope.path).split('/').pop()} · unavailable</option>}
+            {pdfs.map(row => <option key={row.path} value={row.path}>{row.name}</option>)}
+          </select></label>
+          <label>Page to read<input type="number" min={1} max={10000} value={selectedPages?.[0] ?? ''} disabled={busy}
+            onChange={e => setSpec({ ...spec, scope: { ...spec.scope, pages: [e.target.valueAsNumber] } })} /></label>
+        </>}
+        <label>Sample source<select value={sampleSource?.path ?? ''} disabled={busy || !sampleOptions.length} onChange={e => { setSamplePath(e.target.value); setSamplePage('1'); }}>
+          {!sampleOptions.length && <option value="">No pictures or PDFs in this scope</option>}
+          {sampleOptions.map(row => <option key={row.path} value={row.path}>{row.name}</option>)}
+        </select></label>
+        {sampleIsPdf && !selectedPages && <label>Sample page<input type="number" min={1} max={10000} value={samplePage} disabled={busy} onChange={e => setSamplePage(e.target.value)} /></label>}
+      </> : <div className="pt-task-scope">
         <p>Works on: <b data-scope-summary>{named ? `${named} in ${vaultName}` : 'Part of this vault'}</b> <button type="button" className="vs-btn sm" aria-expanded={scoping} onClick={() => spec.scope.type === 'selection' && onScope ? onScope(spec) : setScoping(!scoping)}>Change scope</button></p>
         <small data-eligible>{scope.captured === null ? (work.loaded ? 'The originals in this scope are counted when it runs.' : 'Counting the originals in this scope…')
           : `${noun(scope.captured, 'captured original')}; ${scope.kinds.length ? `only supported ${listWords([...new Set(scope.kinds.map(kind => unitOf([kind])[1]))])} are eligible for this task.` : 'this model can read none of them.'}`}</small>
@@ -235,7 +271,7 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
         <label>Second instruction for a side-by-side sample, with the same model<textarea name="alternative" value={alternative} onChange={e => setAlternative(e.target.value)} placeholder="Optional" /></label>
       </details>}
       <div className="pt-actions">
-        {!speech && <button type="button" className="vs-btn pri" disabled={!ready || blocked || nothing} onClick={trySample}>{tryLabel}</button>}
+        {!speech && <button type="button" className="vs-btn pri" disabled={!ready || blocked || nothing || recognition && !sampleTarget} onClick={trySample}>{tryLabel}</button>}
         <button type="button" className="vs-btn" disabled={!ready} onClick={() => void act(async () => { await persist(); if (alive.current) setSaid('Saved. Nothing has run.'); })}>Save for later</button>
       </div>
       {draft && !said && <div className="pt-notice warn" data-draft>{dirty ? `Candidate ${draft.label} from the sample comparison is in this draft: not saved. Save for later makes its model and instruction this task’s new instruction version. Nothing reaches the record.` : `Candidate ${draft.label} is this task as saved. Nothing to save.`}</div>}
@@ -244,8 +280,11 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
       {error && <p role="alert">{error}</p>}
       {sample && recognition && <RecognitionSample sample={sample} original={original} busy={busy} accepted={acceptedSample === sample.runId}
         accept={bridge.acceptSample ? () => void act(async () => {
-          await bridge.acceptSample!(vault, sample.runId);
-          if (alive.current) setAcceptedSample(sample.runId);
+          const result = await bridge.acceptSample!(vault, sample.runId);
+          if (alive.current) {
+            setAcceptedSample(sample.runId);
+            if (result.indexPending) setSaid('Saved. Exact words will refresh this reading when you search.');
+          }
         }) : undefined} stop={() => void act(async () => { await bridge.stop(vault, sample.runId); })} />}
       {sample && !recognition && <section className="pt-sample" aria-label="Sample results"><h3>Sample · {sample.state}</h3><p>Samples stay outside the record. {sample.done} complete, {sample.failed} failed.</p>
         {saved && <button type="button" className="vs-btn" disabled={dirty} title={dirty ? 'Save or try your changes first.' : undefined} onClick={() => go({ at: 'compare', taskId: saved.id, runId: sample.runId })}>Compare side by side</button>}
@@ -254,12 +293,12 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
           return <section key={column}><b>{candidate.model.source} · {candidate.model.id}</b><small>{candidate.instruction}</small><p>{item?.result?.text ?? item?.reason ?? item?.state ?? 'Waiting'}</p></section>; })}</div></article>)}
         {!['finished', 'stopped', 'refused'].includes(sample.state) && <button type="button" onClick={() => void act(async () => { await bridge.stop(vault, sample.runId); })}>Stop sample</button>}
       </section>}
-      {saved && !recognition && <div className="pt-task-review"><p>{waiting ? `${noun(waiting, 'proposal')} from this task ${waiting === 1 ? 'waits' : 'wait'} for review.` : 'Proposals from this task are reviewed in triage.'}</p>
-        <button type="button" className="vs-btn" onClick={() => go({ at: 'triage', taskId: saved.id })}>Review proposals</button></div>}
+      {saved && <div className="pt-task-review"><p>{waiting ? `${noun(waiting, 'proposal')} from this task ${waiting === 1 ? 'waits' : 'wait'} for review.` : 'Proposals from this task are reviewed in triage.'}</p>
+        <button type="button" className="vs-btn" onClick={() => go({ at: 'triage', taskId: saved.id })}>{recognition ? 'Review results' : 'Review proposals'}</button></div>}
     </section>
     <aside className="pt-next pt-task-needs" aria-label="What this needs">
       <h3>What this needs</h3>
-      <p>{capital(scope.many)} from the selected scope.</p>
+      <p>{recognition ? 'One reading per picture or PDF page. Completed readings wait for your review.' : `${capital(scope.many)} from the selected scope.`}</p>
       <p data-model={need.state}><b>{recognition && !spec.model.id ? 'Choose a Read text model' : need.name}</b><br />{need.state === 'ready' ? need.where === 'this-mac' ? 'Available on this Mac' : `Runs at ${need.provider ?? 'an external service'}` : need.state === 'unknown' ? 'Checking this Mac…' : 'Not usable yet'}</p>
       {need.state === 'needs' && <div className="pt-notice warn" data-requirement>
         <p>{recognition && !spec.model.id ? 'Add a local model in Settings, or use a local vision model from LM Studio or Ollama.' : need.says}</p>
@@ -276,7 +315,7 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
       </select></label>}
       {!recognition && <p>Duration has not been measured.</p>}
       {lastRun?.state === 'waiting' && <p data-waiting>{lastRun.reason ? `${lastRun.reason} ` : ''}This task’s run is waiting. Run carries on from where it got to.</p>}
-      {!recognition && <button type="button" className="vs-btn pri" disabled={!ready || blocked || nothing || !!work.busy} onClick={() => void act(async () => { const task = await persist(); if (!alive.current) return; await work.run(task); if (speech && alive.current) go({ at: 'running', taskId: task.id }); }, false)}>{runLabel}</button>}
+      <button type="button" className="vs-btn pri" disabled={!ready || blocked || nothing || !!work.busy} onClick={() => void act(async () => { const task = await persist(); if (!alive.current) return; await work.run(task); if ((speech || recognition) && alive.current) go({ at: 'running', taskId: task.id }); }, false)}>{recognition ? 'Run task' : runLabel}</button>
       {nothing && <p>No {scope.many} in this scope. Change the scope or choose files.</p>}
     </aside>
   </div>;

@@ -178,20 +178,24 @@ test('search readiness carries only the checked vault and accepts no arguments',
   assert.equal(calls.length, 1);
 });
 
-test('Files record reads carry only a vault path and accept no extra arguments', async () => {
+test('Files record reads carry a vault path and an optional positive PDF page', async () => {
   const { createTaskAuthority, installTaskIpc } = await tasks();
   const { calls, runtime, vaults } = fixture();
   const authority = createTaskAuthority({ runtime, vaults });
   const handlers = new Map();
   installTaskIpc({ ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) }, validateMain: event => { if (event !== 'trusted') throw Error('Untrusted frame'); }, authority });
   const path = '1'.repeat(32) + '/Canal-01.jpg';
+  const pdf = '1'.repeat(32) + '/Canal.pdf';
   await handlers.get('mediawell:task-itemRecord')('trusted', 'a', path);
+  await handlers.get('mediawell:task-itemRecord')('trusted', 'a', pdf, 3);
   await handlers.get('mediawell:task-recordStates')('trusted', 'a', [path]);
-  assert.deepEqual(calls.map(([, body]) => [body.verb, body.args]), [['itemRecord', { path }], ['recordStates', { paths: [path] }]]);
+  assert.deepEqual(calls.map(([, body]) => [body.verb, body.args]), [['itemRecord', { path }], ['itemRecord', { path: pdf, page: 3 }], ['recordStates', { paths: [path] }]]);
   assert.throws(() => handlers.get('mediawell:task-itemRecord')('trusted', 'a', path, '/Users/someone'), /Invalid task request/);
+  assert.throws(() => handlers.get('mediawell:task-itemRecord')('trusted', 'a', pdf, 0), /Invalid task request/);
+  assert.throws(() => handlers.get('mediawell:task-itemRecord')('trusted', 'a', pdf, 3, 'more'), /Invalid task request/);
   assert.throws(() => handlers.get('mediawell:task-recordStates')('trusted', 'a', [path], 'more'), /Invalid task request/);
   assert.throws(() => handlers.get('mediawell:task-itemRecord')('untrusted', 'a', path), /Untrusted frame/);
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
 });
 
 test('a record read goes with the stored folders from main, so an away folder keeps its records; other verbs do not', async () => {

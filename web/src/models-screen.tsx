@@ -67,7 +67,7 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
       {surface === 'recovery' && <RecoveryView key={view.runId ?? 'job'} vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} calls={calls} folders={vault.folders} onRecheck={()=>session.enter(vault.vaultId)} onChooseFiles={onChooseFiles}/>}
       {surface === 'blocker' && <BlockerView vault={vault.vaultId} vaultName={vault.name} work={work} go={onView} back={back} onOpenVault={onOpenProcess}/>}
       {surface === 'triage' && <TriageView vault={vault.vaultId} work={work} view={view} go={onView} back={back} original={original} onCommands={onCommands} onOrganise={onExplore}/>}
-      {surface === 'failures' && <FailuresView key={`${view.taskId ?? ''}:${view.runId ?? ''}`} vault={vault.vaultId} work={work} view={view} back={back} original={original} onRetry={onRetry}/>}
+      {surface === 'failures' && <FailuresView key={`${view.taskId ?? ''}:${view.runId ?? ''}`} vault={vault.vaultId} work={work} view={view} back={back} original={original} onRetry={onRetry} onReadText={taskId => onView({ at: 'task', taskId })}/>}
       {surface === 'searchable' && <SearchableView vault={vault.vaultId} vaultName={vault.name} localOnly={vault.localOnly} work={work} go={onView} back={back} onExplore={onExploreWords}/>}
     </div></div>
   </AppWindow>;

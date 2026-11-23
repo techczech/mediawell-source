@@ -82,18 +82,19 @@ export type RecordRead =
 /** One item's record. What it says belongs to one vault and path: the render right after the selection changes is
  *  already Reading, never the previous item's record under the new name. A refresh of the same item keeps showing
  *  what it read until the new answer comes. */
-export function useItemRecord(vaultId: string, path: string | null, refresh: string): RecordRead {
+export function useItemRecord(vaultId: string, path: string | null, refresh: string, page?: number): RecordRead {
   const bridge = taskBridge();
-  const key = path && vaultId ? `${vaultId}/${path}` : '';
+  const key = path && vaultId ? `${vaultId}/${path}/${page ?? ''}` : '';
   const [held, setHeld] = useState<{ key: string; read: RecordRead }>({ key: '', read: { state: 'none' } });
   useEffect(() => {
     if (!key || !path) return;
     if (!bridge?.itemRecord) { setHeld({ key, read: { state: 'refused', message: 'This version of MultiWell cannot read item records.' } }); return; }
     let alive = true;
-    bridge.itemRecord(vaultId, path).then(record => { if (alive) setHeld({ key, read: { state: 'ready', record } }); })
+    const request = page == null ? bridge.itemRecord(vaultId, path) : bridge.itemRecord(vaultId, path, page);
+    request.then(record => { if (alive) setHeld({ key, read: { state: 'ready', record } }); })
       .catch(error => { if (alive) setHeld({ key, read: { state: 'refused', message: vaultRefusal(error, "MultiWell could not read this item's record.") } }); });
     return () => { alive = false; };
-  }, [bridge, vaultId, path, key, refresh]);
+  }, [bridge, vaultId, path, key, refresh, page]);
   if (!key) return { state: 'none' };
   return held.key === key ? held.read : { state: 'loading' };
 }
