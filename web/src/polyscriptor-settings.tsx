@@ -28,9 +28,9 @@ function Inventory({ models }: { models: Model[] }) {
   </li>)}</ul> : <p>Prepare a supported local model that reads full pages, then check again.</p>;
 }
 
-export function PolyscriptorSettings({ api }: { api: PolyscriptorBridge }) {
+export function PolyscriptorSettings({ api, startAdding }: { api: PolyscriptorBridge; startAdding: boolean }) {
   const [rows, setRows] = useState<Connection[] | null>(null);
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const [draft, setDraft] = useState<Draft | null>(startAdding ? DEFAULT : null);
   const [probe, setProbe] = useState<Probe | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -93,7 +93,7 @@ export function PolyscriptorSettings({ api }: { api: PolyscriptorBridge }) {
         {probe && <div role="status" aria-label="Polyscriptor models"><Inventory models={probe.models} /></div>}
       </div>
       <div>
-        <button disabled={busy || !draft.local || !draft.label.trim() || !draft.origin.trim()} onClick={() => void act(async () => {
+        <button disabled={busy || rows === null || !draft.local || !draft.label.trim() || !draft.origin.trim()} onClick={() => void act(async () => {
           setProbe(null);
           setProbe(await api('check', draft));
         })}>Check connection</button>

@@ -422,7 +422,7 @@ async def _read(ref, request, connection, model):
                 result = recognition_result(request, '\n'.join(line['text'] for line in layout.lines),
                     engine=f"Polyscriptor / {model['engine']}", engine_version=UPSTREAM_REVISION,
                     model_id=model['id'], model_name=model['name'], model_version=model['version'],
-                    method='engine', instruction_revision=PROTOCOL, connection_label=connection['label'])
+                    method='engine', instruction_revision='', connection_label=connection['label'])
                 return replace(result, payload=replace(result.payload, layout=layout))
         finally:
             if not finished:

@@ -55,6 +55,7 @@ const definitions = [
   ['desktop-archive', 'Manage archive and processing queue', 'Sources', ''],
   ['desktop-processing-setup', 'Processing setup', 'Models', ''],
   ['desktop-models', 'Manage models on this Mac', 'Models', ''],
+  ['desktop-add-engine-server', 'Add engine server…', 'Models', ''],
   ['desktop-inference', 'Configure local or remote inference', 'Models', ''],
   ['desktop-import-review', 'Review selected media files', 'Sources', ''],
   ['desktop-import-confirm', 'Add reviewed media to library', 'Sources', ''],

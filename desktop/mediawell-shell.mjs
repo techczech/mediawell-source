@@ -101,6 +101,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   let context = { selected: false, available: [] };
   const sendCommand = id => {
     if (id === 'desktop-models') { host.openSettingsWindow('models'); return; }
+    if (id === 'desktop-add-engine-server') { host.openSettingsWindow('engine-server'); return; }
     if (id === 'settings') { host.openSettingsWindow(); return; }
     if (id === 'export-settings') { void host.exportSettings(); return; }
     if (id === 'import-settings') { host.startImport(); return; }
@@ -119,7 +120,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     app, appName: 'MultiWell', store, schema: (await import('../shared/mediawell-shell.mjs')).schema,
     registry, menus, slots: privateSlots(slots, () => host?.slotsChanged(), id => { const current = values(store.view()); return id === 'ollama_token' ? { url: current.ollama_url, model: current.ollama_model, digest: current.ollama_digest } : current.remote_url; }, () => inferenceChangeProblem(support)),
     openMain: () => { if (!hidden) { mainWindow.show(); mainWindow.focus(); } }, sendCommand,
-    menuContext: () => context, appInfo: { cli: 'mediawell', icon: 'layers' }, extraSections: ['connection', 'models', 'storage'],
+    menuContext: () => context, appInfo: { cli: 'mediawell', icon: 'layers' }, extraSections: ['connection', 'models', 'storage', 'engine-server'],
     window: { url: settingsURL, preload: path.join(path.dirname(settingsPage), 'mediawell-settings-preload.cjs'), showOnReady: !hidden, title: 'MultiWell Settings' },
   });
   mainWindow.webContents.on('did-start-loading', () => { context = { selected: false, available: [] }; host.rebuildMenu(); });
@@ -130,7 +131,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     event.returnValue = false;
     if (!host.isSettingsWindowSender(event) || args.length !== 1 || typeof args[0] !== 'string' || args[0].length > 20) return;
     const id = registry.commandForChord(registry.bindingsOf(store.view().keys), args[0]);
-    if (!['settings', 'cheat', 'export-settings', 'import-settings', 'palette', 'desktop-processing-setup'].includes(id)) return;
+    if (!['settings', 'cheat', 'export-settings', 'import-settings', 'palette', 'desktop-processing-setup', 'desktop-add-engine-server'].includes(id)) return;
     event.returnValue = true;
     sendCommand(id);
   };
@@ -215,7 +216,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     return store.rebind(id, chord);
   });
   handle('mediawell:frame-command', validateMain, (id, ...args) => {
-    noArgs(args); if (!['export-settings', 'import-settings', 'desktop-inference', 'desktop-test', 'desktop-local'].includes(id)) throw new TypeError('Unknown desktop command.');
+    noArgs(args); if (!['export-settings', 'import-settings', 'desktop-inference', 'desktop-test', 'desktop-local', 'desktop-add-engine-server'].includes(id)) throw new TypeError('Unknown desktop command.');
     sendCommand(id);
   });
   handle('mediawell:command-context', validateMain, (next, ...args) => {
