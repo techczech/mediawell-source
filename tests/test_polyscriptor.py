@@ -10,8 +10,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
+from rag_worker import desktop_jobs
 from rag_worker import polyscriptor as ps
-from rag_worker.desktop_api import router
 from rag_worker.task_models import ModelRef
 from rag_worker.task_store import TaskError
 from tests.test_task_runner import Base, ONE, spec
@@ -106,6 +106,9 @@ class PolyscriptorJourney(Base):
         root = self.base_path / 'settings'
         self.enterContext(patch.object(ps, 'DATA', root))
         self.enterContext(patch.object(ps, 'DESKTOP', False))
+        # Importing the desktop controller creates its data directory.
+        with patch.object(desktop_jobs, 'DATA', root):
+            from rag_worker.desktop_api import router
         app = FastAPI()
         app.include_router(router)
         self.http = self.enterContext(TestClient(app))
