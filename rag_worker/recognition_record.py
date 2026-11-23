@@ -19,6 +19,8 @@ def accept_sample(store, vault_id, run, watch):
         raise TaskError('This sample has no complete reading to accept.')
     watch()
     provenance = result['recognition']
+    if result.get('layout') is not None:
+        provenance = provenance | {'layout': result['layout']}
     identity = store.identify(path)
     page = row.get('page')
     field = reading_field(page)

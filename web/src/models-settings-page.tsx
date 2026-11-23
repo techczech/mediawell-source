@@ -7,8 +7,9 @@ import {shelfBridge,gigabytes,MW_NAMES} from './tasks-api';
 import {KeyDialog} from './model-shelf';
 import type {DesktopState} from './archive-desktop-api';
 import { RecognitionModelSettings, type RecognitionModelsBridge } from './recognition-model-settings';
+import { PolyscriptorSettings, type PolyscriptorBridge } from './polyscriptor-settings';
 import './models-settings-page.css';
-declare global {interface Window {mediawellModels:{action(action:'list'|'download'|'cancel'|'remove',id?:string):Promise<DesktopState>; recognition?: RecognitionModelsBridge}}}
+declare global {interface Window {mediawellModels:{action(action:'list'|'download'|'cancel'|'remove',id?:string):Promise<DesktopState>; recognition?: RecognitionModelsBridge; polyscriptor?: PolyscriptorBridge}}}
 
 type Purpose = 'pictures'|'text'|'search'|'speech';
 export const PURPOSES: {id:Purpose; title:string; says:string}[] = [
@@ -36,7 +37,7 @@ export function modelLines(models:DesktopModelRow[], offered:OfferedModel[]): Mo
   return lines;
 }
 
-export function ModelsSettingsPage() {
+export function ModelsSettingsPage({ addEngine = false }: { addEngine?: boolean } = {}) {
   const [models,setModels]=useState<DesktopModelRow[]>([]),[shelf,setShelf]=useState<Shelf|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false),[confirm,setConfirm]=useState<string|null>(null),[adding,setAdding]=useState<Service|null>(null);
   const load=async()=>{const [state,offers]=await Promise.all([window.mediawellModels.action('list'),shelfBridge()!.list()]);setModels(state.models as DesktopModelRow[]);setShelf(offers);};
   useEffect(()=>{let alive=true;const read=()=>{if(alive)void load().catch(e=>{if(alive)setError(String(e));});};read();const timer=setInterval(read,3000);return()=>{alive=false;clearInterval(timer);};},[]);
@@ -61,6 +62,7 @@ export function ModelsSettingsPage() {
         </article>)}
       </section>;})}
     {window.mediawellModels.recognition && <RecognitionModelSettings api={window.mediawellModels.recognition} />}
+    {window.mediawellModels.polyscriptor && <PolyscriptorSettings api={window.mediawellModels.polyscriptor} startAdding={addEngine} />}
     <h3>External services</h3><p>Local only is on by default for each vault. Adding a key does not authorise sending items; each external run asks separately.</p>{shelf?.services.map(service=><article className="mw-model-setting" key={service.id}><b>{service.company}</b><span>{service.key?'Key saved in macOS Keychain':'No key saved'}</span>{service.key?<button disabled={busy} onClick={()=>void act(async()=>{const answer=await shelfBridge()!.removeKey(service.id);if(!answer.ok)throw Error(answer.error??'Key could not be removed.');})}>Remove key</button>:<button disabled={busy} onClick={()=>setAdding(service)}>Add key…</button>}</article>)}
     {adding&&<KeyDialog service={adding} onClose={()=>setAdding(null)} onSaved={()=>{setAdding(null);void act(load);}}/>}
   </section>;

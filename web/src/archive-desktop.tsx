@@ -239,6 +239,8 @@ export function useArchiveDesktop(setPanel: (panel: string | null) => void, refr
   const commands: Command[] = bridge ? [
     { id: 'desktop-archive', label: 'Manage archive and processing queue', shortcut: '', run: () => open('archive') },
     { id: 'desktop-models', label: 'Manage models on this Mac', shortcut: '', run: () => open('models') },
+    ...(bridge.frameCommand ? [{ id: 'desktop-add-engine-server', label: 'Add engine server…', shortcut: '',
+      run: () => void bridge.frameCommand?.('desktop-add-engine-server') }] : []),
     { id: 'desktop-inference', label: 'Configure local or remote inference', shortcut: '', run: () => open('inference') },
     { id: 'desktop-import-review', label: 'Review selected media files', shortcut: '', run: reviewImport },
     { id: 'desktop-import-confirm', label: 'Add reviewed media to library', shortcut: '', run: confirmImport },

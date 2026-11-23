@@ -9,10 +9,12 @@ import { startContentBroker, ContentAccessUnavailable } from './mediawell-conten
 import { saveResearch } from './mediawell-research.cjs';
 import { startSettingsBroker } from './mediawell-settings-broker.mjs';
 import { openTeaching } from './mediawell-teaching.mjs';
-import { bindBrowseOwner, createBrowseAuthority, engineJson, installBrowseIpc } from './mediawell-browse.mjs';
+import { bindBrowseOwner, BrowseRefused, createBrowseAuthority, engineJson, installBrowseIpc } from './mediawell-browse.mjs';
 import { createVaultAuthority, installVaultIpc } from './mediawell-vaults.mjs';
 import { createTaskAuthority, installTaskIpc } from './mediawell-tasks.mjs';
 import { createKeychain, createModelKeys, installModelIpc, modelAccess, noKeychain } from './mediawell-model-keys.mjs';
+
+import polyscriptor from './archive-polyscriptor.cjs';
 
 export async function installMediaWellShell({ electron, mainWindow, runtime, support, hidden, validateMain, teachingAssets = null, beforeProjectSwitch = () => {} }) {
   const { app, BrowserWindow, ipcMain, session, safeStorage } = electron;
@@ -70,7 +72,9 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   const tasks = createTaskAuthority({ runtime, vaults, leased, dialog: electron.dialog, window: mainWindow, idleSeconds: () => electron.powerMonitor.getSystemIdleTime() });
   tasks.startSchedule();
   // Keys for the external services, in the Keychain. Hidden tests never reach the Keychain.
-  const modelKeys = createModelKeys({ keychain: hidden ? noKeychain : createKeychain(), runtime });
+  const keychain = hidden ? noKeychain : createKeychain();
+  const modelKeys = createModelKeys({ keychain, runtime });
+  broker.servePolyscriptorKeys(polyscriptor.polyscriptorKey(keychain));
   broker.serveModels(modelAccess({ keys: modelKeys, vaults }));
   let contentBroker = null;
   try {
@@ -97,6 +101,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   let context = { selected: false, available: [] };
   const sendCommand = id => {
     if (id === 'desktop-models') { host.openSettingsWindow('models'); return; }
+    if (id === 'desktop-add-engine-server') { host.openSettingsWindow('engine-server'); return; }
     if (id === 'settings') { host.openSettingsWindow(); return; }
     if (id === 'export-settings') { void host.exportSettings(); return; }
     if (id === 'import-settings') { host.startImport(); return; }
@@ -115,7 +120,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     app, appName: 'MultiWell', store, schema: (await import('../shared/mediawell-shell.mjs')).schema,
     registry, menus, slots: privateSlots(slots, () => host?.slotsChanged(), id => { const current = values(store.view()); return id === 'ollama_token' ? { url: current.ollama_url, model: current.ollama_model, digest: current.ollama_digest } : current.remote_url; }, () => inferenceChangeProblem(support)),
     openMain: () => { if (!hidden) { mainWindow.show(); mainWindow.focus(); } }, sendCommand,
-    menuContext: () => context, appInfo: { cli: 'mediawell', icon: 'layers' }, extraSections: ['connection', 'models', 'storage'],
+    menuContext: () => context, appInfo: { cli: 'mediawell', icon: 'layers' }, extraSections: ['connection', 'models', 'storage', 'engine-server'],
     window: { url: settingsURL, preload: path.join(path.dirname(settingsPage), 'mediawell-settings-preload.cjs'), showOnReady: !hidden, title: 'MultiWell Settings' },
   });
   mainWindow.webContents.on('did-start-loading', () => { context = { selected: false, available: [] }; host.rebuildMenu(); });
@@ -126,7 +131,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     event.returnValue = false;
     if (!host.isSettingsWindowSender(event) || args.length !== 1 || typeof args[0] !== 'string' || args[0].length > 20) return;
     const id = registry.commandForChord(registry.bindingsOf(store.view().keys), args[0]);
-    if (!['settings', 'cheat', 'export-settings', 'import-settings', 'palette', 'desktop-processing-setup'].includes(id)) return;
+    if (!['settings', 'cheat', 'export-settings', 'import-settings', 'palette', 'desktop-processing-setup', 'desktop-add-engine-server'].includes(id)) return;
     event.returnValue = true;
     sendCommand(id);
   };
@@ -140,6 +145,11 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   handles.push(...installVaultIpc({ ipcMain, validateMain, authority: vaults }));
   handles.push(...installTaskIpc({ ipcMain, validateMain, authority: tasks }));
   const validateModels = event => { if (!host.isSettingsWindowSender(event)) validateMain(event); };
+  handles.push(polyscriptor.installPolyscriptorIpc({ ipcMain, runtime, keychain, engineJson, BrowseRefused, validate: event => {
+    if (!host.isSettingsWindowSender(event)) throw new Error('Open Models in Settings.');
+  }, changed: () => {
+    if (!mainWindow.isDestroyed()) mainWindow.webContents.send('mediawell:models-changed');
+  } }));
   let lastModelAvailability;
   handle('mediawell:settings-models', event => { if (!host.isSettingsWindowSender(event)) throw new Error('Open Models in Settings.'); }, async (action, id, ...args) => {
     noArgs(args);
@@ -206,7 +216,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     return store.rebind(id, chord);
   });
   handle('mediawell:frame-command', validateMain, (id, ...args) => {
-    noArgs(args); if (!['export-settings', 'import-settings', 'desktop-inference', 'desktop-test', 'desktop-local'].includes(id)) throw new TypeError('Unknown desktop command.');
+    noArgs(args); if (!['export-settings', 'import-settings', 'desktop-inference', 'desktop-test', 'desktop-local', 'desktop-add-engine-server'].includes(id)) throw new TypeError('Unknown desktop command.');
     sendCommand(id);
   });
   handle('mediawell:command-context', validateMain, (next, ...args) => {

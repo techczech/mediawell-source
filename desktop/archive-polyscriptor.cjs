@@ -1,0 +1,90 @@
+'use strict';
+const { createHash, randomUUID } = require('node:crypto');
+
+const BASE = '/api/desktop/polyscriptor';
+const CONNECTION = /^ps-[a-f0-9]{32}$(?![\s\S])/;
+const LOCAL = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})$/;
+const KEY = /^[A-Za-z0-9._~+/=:-]{8,1024}$(?![\s\S])/;
+const REFUSED = 'Use a Polyscriptor server running directly on this Mac at a numeric loopback address, such as http://127.0.0.1:8766.';
+const KEY_ERROR = 'The Polyscriptor key could not be saved in macOS Keychain.';
+const account = (id, origin) => id + '-' + createHash('sha256').update(origin).digest('hex').slice(0, 32);
+
+function validOrigin(origin) {
+  if (typeof origin !== 'string') return false;
+  const match = LOCAL.exec(origin);
+  return !!match && match[0] === origin && Number(match[1]) <= 65535;
+}
+
+function polyscriptorKey(keychain) {
+  return async ({ id, origin }) => {
+    if (typeof id !== 'string' || !CONNECTION.test(id) || !validOrigin(origin)) throw new TypeError(REFUSED);
+    const key = await keychain.get(account(id, origin));
+    return { key: typeof key === 'string' && KEY.test(key) ? key : null };
+  };
+}
+
+function draft(input, BrowseRefused) {
+  if (!validOrigin(input.origin) || input.local !== true) throw new BrowseRefused(REFUSED);
+  if (Object.keys(input).some(key => !['label', 'origin', 'local', 'key'].includes(key)) ||
+      typeof input.label !== 'string' || !input.label.trim() || input.label.length > 80) {
+    throw new BrowseRefused('Give the engine server a short connection name.');
+  }
+  const { label, origin, local, key } = input;
+  if (key !== undefined && (typeof key !== 'string' || !KEY.test(key))) {
+    throw new BrowseRefused('Check the Polyscriptor API key.');
+  }
+  return { descriptor: { label, origin, local }, key };
+}
+
+function installPolyscriptorIpc({ ipcMain, validate, runtime, keychain, changed, engineJson, BrowseRefused }) {
+  const channel = 'mediawell:settings-polyscriptor';
+  const request = async (action, body) => engineJson(await runtime.request(action ? BASE + '/' + action : BASE,
+    action ? { method: 'POST', body } : {}));
+
+  ipcMain.handle(channel, async (event, action, input, ...extra) => {
+    validate(event);
+    if (!extra.length && action === 'list' && input === undefined) return request();
+    if (extra.length || !input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new BrowseRefused('Choose a Polyscriptor connection.');
+    }
+    if (action === 'check' || action === 'save') {
+      const { descriptor, key } = draft(input, BrowseRefused);
+      if (action === 'check') return request('check', { ...descriptor, ...(key ? { key } : {}) });
+      const id = 'ps-' + randomUUID().replaceAll('-', '');
+      const slot = account(id, descriptor.origin);
+      if (key) {
+        if (!await keychain.set(slot, key).catch(() => false) || await keychain.get(slot).catch(() => null) !== key) {
+          await keychain.remove(slot).catch(() => false);
+          throw new BrowseRefused(KEY_ERROR);
+        }
+      }
+      let row;
+      try { row = await request('save', { ...descriptor, id, has_key: !!key }); }
+      catch (error) { if (key) await keychain.remove(slot).catch(() => false); throw error; }
+      changed();
+      return row;
+    }
+    if (!['refresh', 'remove'].includes(action) || Object.keys(input).length !== 1 ||
+        typeof input.id !== 'string' || !CONNECTION.test(input.id)) {
+      throw new BrowseRefused('Choose a saved Polyscriptor connection.');
+    }
+    const { id } = input;
+    if (action === 'refresh') {
+      const row = await request('refresh', { id });
+      changed();
+      return row;
+    }
+    const { connections } = await request();
+    const previous = connections.find(row => row.id === id);
+    const value = await request('remove', { id });
+    changed();
+    if (previous?.has_key && validOrigin(previous.origin)) {
+      const slot = account(id, previous.origin);
+      await keychain.remove(slot).catch(() => false);
+    }
+    return value;
+  });
+  return channel;
+}
+
+module.exports = { installPolyscriptorIpc, polyscriptorKey };

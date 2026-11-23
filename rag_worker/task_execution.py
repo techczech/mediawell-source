@@ -24,7 +24,7 @@ answer. The confirmation covers one launch of one run, so a run that stops short
 what is left, and a schedule can never give one.
 """
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import os
@@ -327,7 +327,7 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None, resume
     input_suffix = ('.jpg' if page.mime == 'image/jpeg' else '.png') if page is not None else suffix
     request = ModelRequest(candidate['instruction'], candidate['output']['kind'], input_kind, input_suffix,
                            lambda: content().words, pictures=lambda: content().pictures, speech=speak, page=page)
-    outcome = call_model(ref, request, vault_id=run['plan']['vault_id'], send=send)
+    outcome = call_model(ref, replace(request, checkpoint=between), vault_id=run['plan']['vault_id'], send=send)
     still_ours()
     if page is not None:
         between()

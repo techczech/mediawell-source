@@ -156,13 +156,13 @@ def _raster(data, suffix):
 
 def recognition_result(request, text, *, engine, model_id, model_name, model_version=None,
                        engine_version=None, method='vision_transcription', instruction_revision=VISION_REVISION,
-                       truncated=False):
+                       truncated=False, connection_label=None):
     from .task_models import ItemFailed, ModelResult
 
     if not isinstance(text, str) or len(text) > MAX_TEXT or '\x00' in text:
         raise ItemFailed('The model returned text MultiWell could not keep.')
     page = request.page
-    provenance = RecognitionProvenance(engine, model_id, model_name, model_version, engine, instruction_revision,
+    provenance = RecognitionProvenance(engine, model_id, model_name, model_version, connection_label or engine, instruction_revision,
                                        datetime.now(timezone.utc).isoformat(), page.source_revision,
                                        page.raster_revision, engine_version)
     payload = RecognitionResult('incomplete' if truncated else 'complete', method, text, provenance)

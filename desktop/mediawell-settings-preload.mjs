@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('mediawellConnection', Object.freeze({ test: () 
 // Settings receives model management only; vault tasks and run consent stay in main.
 contextBridge.exposeInMainWorld('mediawellModels', Object.freeze({
   action: (action, id) => ipcRenderer.invoke('mediawell:settings-models', action, id),
+  polyscriptor: (action, input) => ipcRenderer.invoke('mediawell:settings-polyscriptor', action, input),
   recognition: (action, input) => ipcRenderer.invoke('mediawell:settings-recognition-models', action, input),
 }));
 contextBridge.exposeInMainWorld('archiveDesktop', Object.freeze({modelShelf: Object.freeze({

@@ -16,7 +16,7 @@ again for each item and a Local only vault has no key to send with, and it spend
 in the confirmation. Main holds the truth about both (`vault_access`). When main cannot be reached,
 the vault counts as Local only.
 """
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import json
 import os
 import re
@@ -116,6 +116,7 @@ class ModelInfo:
     space: str | None = None        # the embedding space it makes vectors in; none is an answering model (embedding_space)
     record_name: str | None = None  # provenance label when a source has a separate display name
     outputs: frozenset[str] = DEFAULT_OUTPUTS
+    recognition_connection: dict | None = field(default=None, kw_only=True)
     packages_ready: bool | None = None
     recognition_version: str | None = None
 
@@ -138,6 +139,7 @@ class ModelRequest:
     pictures: Callable[[], tuple] = tuple       # the `Picture`s of a PDF or a video (task_input)
     speech: Callable | None = None             # run the local decoder on a checked recording
     page: RecognitionPage | None = None
+    checkpoint: Callable[[], None] = lambda: None  # runner pause and ownership check
 
 
 @dataclass(frozen=True)
@@ -331,7 +333,8 @@ def offers(vault_id=None, kind=None):
             if kind is None or kind in info.reads:
                 rows.append({'source': ref.source, 'id': ref.id, 'name': info.name, 'reads': sorted(info.reads),
                              'runs': info.runs, 'provider': info.provider, 'outputs': sorted(info.outputs), 'packages_ready': info.packages_ready,
-                             'issue': source.ready(ref)})
+                             'issue': source.ready(ref),
+                             **({'recognition_connection': info.recognition_connection} if info.recognition_connection else {})})
     return {'models': rows, 'states': states}
 
 

@@ -24,6 +24,7 @@ module.exports = {
     'desktop/mediawell-migration.mjs', 'desktop/mediawell-migration-files.mjs', 'desktop/mediawell-support.cjs', 'desktop/mediawell-lease.cjs',
     'desktop/mediawell-runtime-environments.cjs', 'desktop/mediawell-native-identity.cjs', 'desktop/mediawell-runtime-preparation.cjs', 'desktop/mediawell-runtime-owned-files.cjs', 'desktop/mediawell-runtime-host.cjs',
     'desktop/mediawell-runtime-planner.cjs', 'desktop/mediawell-runtime-inventory.cjs', 'desktop/mediawell-runtime-setup.mjs',
+    'desktop/archive-polyscriptor.cjs',
     'desktop/dist/settings.html', 'desktop/dist/mediawell-settings-preload.cjs',
     'desktop/dist/mediawell-settings-window.js', 'desktop/dist/mediawell-settings-window.css',
     'desktop/archive-main.cjs', 'desktop/archive-preload.cjs',

@@ -13,6 +13,7 @@ import type { ProcessView } from './process-worklist';
 import { ALL_KINDS, MW_NAMES, isSpeechModel, kindOfPath, kindsOfScope, noun, suffix, taskBridge, unitOf, type Coverage, type DesktopModelRow, type Kind, type OfferedModel, type TaskBridge, type TaskRow, type TaskSpec } from './tasks-api';
 import { runGone, vaultRefusal } from './vault-api';
 import { TaskPreparation, preparationAvailable } from './task-preparation';
+import { ReadTextModelPicker } from './read-text-model-picker';
 import { RecognitionSample, type SamplePicture } from './recognition-sample';
 import type { Original } from './process-triage-queue';
 import './process-task-view.css';
@@ -49,6 +50,7 @@ export function requirementOf(model: TaskSpec['model'], models: DesktopModelRow[
     if (row.packages_ready === false) return { state: 'needs', name, says: `${name} is on this Mac, but the processing packages that run it are not ready${row.package_detail ? `: ${row.package_detail}` : ''}.` };
     return { state: 'ready', name, where: 'this-mac', provider: null };
   }
+  if (!offer && model.source === 'polyscriptor') return { state: 'needs', name: 'Polyscriptor model unavailable', says: 'Check the engine server in Settings, then choose an offered model again.' };
   if (!offer) return { state: 'needs', name: model.id, says: model.source === 'lmstudio' ? `LM Studio does not list ${model.id} right now.` : `${model.id} is not offered to this vault right now.` };
   if (offer.issue) return { state: 'needs', name: offer.name, says: offer.issue };
   return { state: 'ready', name: offer.name, where: offer.runs === 'this-mac' ? 'this-mac' : 'leaves', provider: offer.provider };
@@ -301,17 +303,19 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
       <p>{recognition ? 'One reading per picture or PDF page. Completed readings wait for your review.' : `${capital(scope.many)} from the selected scope.`}</p>
       <p data-model={need.state}><b>{recognition && !spec.model.id ? 'Choose a Read text model' : need.name}</b><br />{need.state === 'ready' ? need.where === 'this-mac' ? 'Available on this Mac' : `Runs at ${need.provider ?? 'an external service'}` : need.state === 'unknown' ? 'Checking this Mac…' : 'Not usable yet'}</p>
       {need.state === 'needs' && <div className="pt-notice warn" data-requirement>
-        <p>{recognition && !spec.model.id ? 'Add a local model in Settings, or use a local vision model from LM Studio or Ollama.' : need.says}</p>
+        <p>{recognition && !spec.model.id ? 'Add a local model or engine server in Settings, or use a local vision model from LM Studio or Ollama.' : need.says}</p>
         <button type="button" className="vs-btn" onClick={() => void window.archiveDesktop?.openSettings?.('models')}>Review requirement</button>
         {canPrepare ? <p>Nothing is downloaded until you review the exact packages and agree.</p>
           : !recognition && <p>Download size is not known here. Nothing is downloaded or set up from this view.</p>}
       </div>}
       <TaskPreparation vault={vault} taskId={saved?.id ?? null} needed={canPrepare} changed={dirty} save={saveForPreparation} onActivated={() => void work.reload()} />
       <p>{need.state === 'ready' && need.where === 'leaves' ? `Items leave this Mac for ${need.provider ?? 'an external service'}; each run asks first.` : 'Nothing leaves this Mac.'} Accepted output keeps model, instruction and date.</p>
-      {!speech && <label>Model<select value={`${spec.model.source}:${spec.model.id}`} onChange={e => { const [source, ...id] = e.target.value.split(':'); setSpec({ ...spec, model: { source, id: id.join(':') } }); }}>
-        {recognition ? <option value=":" disabled>Choose a local model</option> : <option value="multiwell:generation">{MW_NAMES.generation} · this Mac</option>}
+      {recognition && <ReadTextModelPicker offers={eligibleModels} model={spec.model} unavailableName={need.name}
+        change={model => setSpec({ ...spec, model })} />}
+      {!speech && !recognition && <label>Model<select value={`${spec.model.source}:${spec.model.id}`} onChange={e => { const [source, ...id] = e.target.value.split(':'); setSpec({ ...spec, model: { source, id: id.join(':') } }); }}>
+        <option value="multiwell:generation">{MW_NAMES.generation} · this Mac</option>
         {!!spec.model.id && !(spec.model.source === 'multiwell' && spec.model.id === 'generation') && !eligibleOffer && <option value={`${spec.model.source}:${spec.model.id}`}>{need.name}</option>}
-        {eligibleModels.filter(m => !(m.source === 'multiwell' && ['generation', 'embedding', 'transcription'].includes(m.id))).map(m => <option key={`${m.source}:${m.id}`} value={`${m.source}:${m.id}`}>{m.name}{recognition ? ` · ${m.source === 'mlx-recognition' ? 'MLX-VLM' : m.source === 'lmstudio' ? 'LM Studio' : 'Ollama'}` : ''} · {m.runs === 'this-mac' ? 'this Mac' : m.provider ?? m.runs}{m.issue ? ` · ${m.issue}` : ''}</option>)}
+        {eligibleModels.filter(m => !(m.source === 'multiwell' && ['generation', 'embedding', 'transcription'].includes(m.id))).map(m => <option key={`${m.source}:${m.id}`} value={`${m.source}:${m.id}`}>{m.name} · {m.runs === 'this-mac' ? 'this Mac' : m.provider ?? m.runs}{m.issue ? ` · ${m.issue}` : ''}</option>)}
       </select></label>}
       {!recognition && <p>Duration has not been measured.</p>}
       {lastRun?.state === 'waiting' && <p data-waiting>{lastRun.reason ? `${lastRun.reason} ` : ''}This task’s run is waiting. Run carries on from where it got to.</p>}
