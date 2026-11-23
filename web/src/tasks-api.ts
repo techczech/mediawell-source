@@ -500,7 +500,7 @@ export function starterCount(starter: Starter, cover: Coverage): string {
 /** Download words for a model of MultiWell's own that is not on this Mac yet: the engine's real size, no time promised. */
 export const downloadWords = (row: DesktopModelRow | null) => row ? `${gigabytes(row.size_bytes)} to get` : 'its size is not known yet';
 
-export type ReviewItem = {path: string; fingerprint: string; revision: string; proposals: {id: string; field: string; text: string; edited_text?: string; model: string; provider?: string; instruction_version: string; generated_at: string; task?: string; recognition?: RecognitionProvenance}[]; entries: Record<string, {active: {text: string; model: string; provider?: string}}>;
+export type ReviewItem = {path: string; fingerprint: string; revision: string; proposals: {id: string; field: string; text: string; edited_text?: string; model: string; provider?: string; instruction_version: string; generated_at: string; task?: string; recognition?: RecognitionProvenance}[]; entries: Record<string, {active: {text: string; model: string; provider?: string; unavailable?: boolean}}>;
   /** The person's own note on this item, read only: at most 2,000 characters, `notesLimited` when it is longer. */
   notes?: string; notesLimited?: boolean};
 /** Record position plus an exact revision while paging inside that record. Numeric offsets
@@ -514,7 +514,7 @@ export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; 
  *  characters; `shortened` says when anything was. Read only: nothing here can change the record. */
 export type RecognitionProvenance = {
   engine: string; model_id: string; model_version: string | null; instruction_revision: string; completed_at: string;
-  destination: string; engine_version?: string | null; method?: string; record_entry?: string; page?: number | null; stale?: boolean | null;
+  destination: string; engine_version?: string | null; method?: string; record_entry?: string; page?: number | null; stale?: boolean | null; unavailable?: boolean;
 };
 export type AcceptedEntry = { field: string; text: string; model: string; provider: string | null; instructionVersion: string; generatedAt: string; recognition?: RecognitionProvenance };
 export type ItemRecord = {

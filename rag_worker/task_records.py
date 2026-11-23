@@ -46,8 +46,14 @@ def _review_item(record, path, proposal):
     # Only current accepted text for this candidate's field. No history or unrelated fields.
     active = record.machine_entry(proposal['field'])
     proposal = record.reading_value(proposal)
-    entries = {proposal['field']: {'active': {key: value for key, value in record.reading_value(active['active']).items()
-                                           if key in ('text', 'model', 'provider')}}} if active else {}
+    entries = {}
+    if active:
+        value = record.reading_value(active['active'])
+        shown = {key: value[key] for key in ('text', 'model', 'provider') if key in value}
+        provenance = value.get('recognition')
+        if isinstance(provenance, dict) and provenance.get('unavailable'):
+            shown['unavailable'] = True
+        entries[proposal['field']] = {'active': shown}
     return {'path': path, 'fingerprint': record.meta['fingerprint'], 'revision': record._base,
             'proposals': [{key: value for key, value in proposal.items() if key in
                            ('id', 'field', 'text', 'edited_text', 'model', 'provider', 'instruction_version', 'generated_at', 'task', 'recognition')}],
@@ -234,8 +240,13 @@ class TaskRecordViews:
         proposal = next((p for p in record.pending_proposals() if p['id'] == proposalId and record._task_of(p) == taskId), None) if record else None
         if proposal is None:
             raise TaskError('This proposal changed or was already reviewed. Refresh the results.')
-        if action != 'reject' and _json_bytes(_review_item(record, path, proposal)) > REVIEW_CANDIDATE_BYTES:
-            raise TaskError(REVIEW_TOO_LARGE)
+        if action != 'reject':
+            review = _review_item(record, path, proposal)
+            provenance = review['proposals'][0].get('recognition')
+            if isinstance(provenance, dict) and provenance.get('unavailable'):
+                raise TaskError('This reading is unavailable. Run Read text again to make a new proposal.')
+            if _json_bytes(review) > REVIEW_CANDIDATE_BYTES:
+                raise TaskError(REVIEW_TOO_LARGE)
         reading = is_reading_field(proposal['field']) and isinstance(proposal.get('recognition'), dict)
         if reading and action == 'edit':
             raise TaskError('Accept the reading as shown or discard it.')
@@ -371,6 +382,8 @@ class TaskRecordViews:
                 accepted[-1]['recognition'].update(record_entry=capped(active.get('id'), 80),
                                                    page=page_of_field(name),
                                                    stale=digest != provenance.get('source_revision') if digest else None)
+                if provenance.get('unavailable'):
+                    accepted[-1]['recognition']['unavailable'] = True
         machine_tags = dict.fromkeys(tag for entry in entries.values() for tag in (((entry or {}).get('active') or {}).get('tags') or ()))
         # Which tasks the waiting proposals came from, most first, so a link to review can open the right queue.
         # A proposal with no task is counted in `pending` only.

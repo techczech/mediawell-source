@@ -10,7 +10,7 @@ from unittest import mock
 from PIL import Image
 
 from rag_worker import task_models
-from rag_worker.task_runner import find_words, handle
+from rag_worker.task_runner import find_words, handle, vault_store
 from rag_worker.task_store import TaskError
 from tests.test_task_runner import Base, ONE, TWO, spec
 
@@ -161,6 +161,127 @@ class PageReadingTests(Base):
     def item(self, page):
         return handle(self.manager, replace(self.place(), members=(ONE, TWO)), 'itemRecord',
                       {'path': self.path, 'page': page})
+
+    def accept_page(self, page, text):
+        task = self.task({'type': 'item', 'path': self.path, 'pages': [page]})
+        with self.read(lambda *_: text):
+            self.verb('run', taskId=task['id'])
+            self.assertEqual(self.work()['done'], 1)
+        proposal, = self.review(task)
+        self.decide(task, proposal)
+
+    def annotate_pdf(self):
+        with vault_store(self.place()) as store:
+            record = store.load(self.path)
+            record.set_notes('Manuscript annotation')
+            record.set_tags(['botanical'])
+            store.save(record)
+
+    def test_kept_copy_update_keeps_readings_on_the_previous_copy(self):
+        from rag_worker import kept_copy
+        from rag_worker.recognition import reading_field
+        from tests.test_kept_copy import identity
+
+        support = self.base_path / 'support'
+        support.mkdir(mode=0o700)
+        source, storage = identity(self.one), identity(support)
+        kept = kept_copy.copy_folder(source, storage, TWO, lambda _: None)
+        copied = identity(Path(kept['path'])) | {'id': TWO, 'placement': 'beside'}
+        place = self.place()
+        place = replace(place, folders=(place.folders[0], copied))
+        self.path = f'{TWO}/{self.pdf.name}'
+        previous_path = f'{TWO}/scan (previous copy).pdf'
+        field = reading_field(1)
+
+        with mock.patch.object(self, 'place', return_value=place):
+            self.accept_page(1, 'Earlier sunflower')
+            self.accept_page(1, 'Current daffodil')
+            self.annotate_pdf()
+            with vault_store(place) as store:
+                shelf = store.load(self.path).meta['reading_store_id']
+            hit, = find_words([place], 'daffodil')['hits']
+            self.assertEqual(hit['path'], self.path)
+
+            self.write_pdf('black', 'white')
+            kept_copy.update_copy(source, storage, TWO, kept, lambda _: None, check_every_file=True)
+            for word in ('daffodil', 'annotation', 'botanical'):
+                hit, = find_words([place], word)['hits']
+                self.assertEqual(hit['path'], previous_path)
+            hit, = find_words([place], 'daffodil')['hits']
+            self.assertEqual(hit['place'], {'page': 1})
+            view = handle(self.manager, replace(place, members=(ONE, TWO)), 'itemRecord',
+                          {'path': hit['path'], 'page': hit['place']['page']})
+            reading, = view['accepted']
+            self.assertEqual(reading['text'], 'Current daffodil')
+            self.assertEqual(reading['recognition']['record_entry'], hit['match']['readingRevision'])
+            self.assertEqual((view['notes'], view['tags']['person']), ('Manuscript annotation', ['botanical']))
+
+            with vault_store(place) as store:
+                previous, fresh = store.load(previous_path), store.load(self.path)
+                self.assertEqual(previous.meta['reading_store_id'], shelf)
+                self.assertEqual([entry['text'] for entry in previous.earlier_readings(field)], ['Earlier sunflower'])
+                self.assertIsNone(fresh.machine_entry(field))
+                self.assertEqual(fresh.earlier_readings(field), [])
+            self.accept_page(1, 'New lily')
+            with vault_store(place) as store:
+                fresh = store.load(self.path)
+                self.assertNotEqual(fresh.meta['reading_store_id'], shelf)
+                self.assertEqual(fresh.earlier_readings(field), [])
+
+    def reading_attachment(self):
+        from rag_worker.recognition import reading_field
+
+        self.accept_page(1, 'Scarlet hibiscus')
+        self.accept_page(2, 'Violet iris')
+        self.annotate_pdf()
+        self.assertEqual(len(find_words([self.place()], 'hibiscus')['hits']), 1)
+        record = self.store().load(self.path)
+        body = record.machine_entry(reading_field(1))['active']['reading_body']
+        return self.record / '_multiwell' / 'readings' / record.meta['reading_store_id'] / 'bodies' / (body + '.json')
+
+    def assert_reading_unavailable(self):
+        from rag_worker.vault_index import indexes
+
+        place = self.place()
+        # Even an index built before the problem cannot return a stale reading citation.
+        self.assertEqual(find_words([place], 'hibiscus')['hits'], [])
+        with vault_store(place) as store:
+            self.assertEqual(indexes.replace_record_items(place.vault_id, store), {'items': 1, 'problems': 0})
+        for word in ('annotation', 'botanical', 'iris'):
+            hit, = find_words([place], word)['hits']
+            self.assertEqual(hit['path'], self.path)
+        self.assertEqual(hit['place'], {'page': 2})
+        view = self.item(1)
+        reading, = view['accepted']
+        self.assertTrue(reading['recognition']['unavailable'])
+        self.assertEqual(reading['text'], '')
+        self.assertEqual((view['notes'], view['tags']['person']), ('Manuscript annotation', ['botanical']))
+        self.assertEqual(self.item(2)['accepted'][0]['text'], 'Violet iris')
+
+    def test_missing_reading_body_leaves_the_pdf_record_readable(self):
+        attachment = self.reading_attachment()
+        record_path = self.record / (self.path + '.md')
+        record = record_path.read_bytes()
+        moved = self.base_path / 'missing-reading.json'
+        original = attachment.read_bytes()
+        attachment.rename(moved)
+
+        self.assert_reading_unavailable()
+        self.assertFalse(attachment.exists())
+        self.assertEqual(moved.read_bytes(), original)
+        self.assertEqual(record_path.read_bytes(), record)
+
+    def test_damaged_reading_body_leaves_the_pdf_record_readable(self):
+        attachment = self.reading_attachment()
+        record_path = self.record / (self.path + '.md')
+        record = record_path.read_bytes()
+        damaged = b'{"text": "Unverified replacement words"}'
+        attachment.write_bytes(damaged)
+
+        self.assert_reading_unavailable()
+        self.assertEqual(find_words([self.place()], 'unverified')['hits'], [])
+        self.assertEqual(attachment.read_bytes(), damaged)
+        self.assertEqual(record_path.read_bytes(), record)
 
     def test_only_selected_page_is_rendered_accepted_and_cited(self):
         from rag_worker.pdf_pages import Pages

@@ -11,7 +11,7 @@ import type { AcceptedEntry, ItemRecord, Organisation, SourcePlace } from './tas
 import type { Anchor } from './playlists';
 import { fieldWords, useItemRecord, waitingWords, type RecordRead } from './files-record-reads';
 import { originalWords } from './files-record';
-import { RecognitionProvenance } from './recognition-provenance';
+import { RecognitionProvenance, readingWords } from './recognition-provenance';
 import './source-record.css';
 
 /** Where the record panel leads, given by the app: triage for a waiting result, and back to where the item was opened from. */
@@ -67,7 +67,7 @@ function Machine({ record }: { record: ItemRecord }) {
       : record.accepted.map(entry => <div key={entry.field} className="sr-entry">
         <h4>{heading(entry.field)}</h4>
         {/* Plain text: rendered as a text node, never as markup. */}
-        <p>{entry.recognition && !entry.text ? 'No text found' : entry.text}</p>
+        <p>{entry.recognition ? readingWords(entry.text, entry.recognition.unavailable) : entry.text}</p>
           {entry.recognition && (entry.recognition.stale ?? (record.original === 'changed')) && <p>Original changed since this reading.</p>}
           {entry.recognition?.stale === false && record.original === 'changed' && <p>This reading uses the current original.</p>}
         {entry.recognition ? <RecognitionProvenance value={entry.recognition} /> : <small data-part="provenance">{sourceProvenance(entry)}</small>}
@@ -110,7 +110,7 @@ export function SourceRecord({ item, evidence, page }: { item: CollectionItem; e
   const record = read.state === 'ready' ? read.record : null;
   const cited = readingAnchor?.itemId === item.id && readingAnchor.page === page ? readingAnchor.revision : null;
   const staleCitation = record && cited && !record.accepted.some(entry =>
-    entry.recognition?.record_entry === cited && entry.recognition.stale === false);
+    entry.recognition?.record_entry === cited && entry.recognition.stale === false && !entry.recognition.unavailable);
   return <aside className="sr" aria-label="Readable record" data-part="record">
     <header className="sr-head"><h2>Readable record</h2><p className="sr-kind">{originalWords(item.kind, record, !!away)}</p></header>
     <div className="sr-body">

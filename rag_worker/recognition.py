@@ -31,7 +31,7 @@ def page_of_field(field):
 def reading_index_entry(field, active):
     """The accepted revision and the source bytes it read, bound into a literal-search anchor."""
     provenance = active.get('recognition')
-    if not is_reading_field(field) or not isinstance(provenance, dict):
+    if not is_reading_field(field) or not isinstance(provenance, dict) or provenance.get('unavailable'):
         return None
     page = page_of_field(field) or 0
     revision, source = active.get('id'), provenance.get('source_revision')

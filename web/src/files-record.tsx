@@ -10,7 +10,7 @@ import { previewNote, usePreview } from './mediawell-source-grid';
 import type { ItemRecord } from './tasks-api';
 import { plural } from './vault-api';
 import { fieldWords, waitingWords as waiting, type RecordRead } from './files-record-reads';
-import { RecognitionProvenance } from './recognition-provenance';
+import { RecognitionProvenance, readingWords } from './recognition-provenance';
 import './files-record.css';
 
 /** Where Files hands over to work: the Process place, and the job that is running now, if any. */
@@ -53,7 +53,7 @@ function Accepted({ record }: { record: ItemRecord }) {
         {record.accepted.map(entry => <div key={entry.field} className="fr-entry">
           <h4>{fieldWords(entry.field)[0].toUpperCase() + fieldWords(entry.field).slice(1)}</h4>
           {/* Plain text: rendered as a text node, never as markup. */}
-          <p>{entry.recognition && !entry.text ? 'No text found' : entry.text}</p>
+          <p>{entry.recognition ? readingWords(entry.text, entry.recognition.unavailable) : entry.text}</p>
           {entry.recognition && (entry.recognition.stale ?? (record.original === 'changed')) && <p>Original changed since this reading.</p>}
           {entry.recognition ? <RecognitionProvenance value={entry.recognition} /> : <small>{provenanceWords(entry)}</small>}
         </div>)}

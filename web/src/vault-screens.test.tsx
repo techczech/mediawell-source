@@ -993,6 +993,16 @@ async function checks() {
       const hit = all('.mx-hit').find(row => row.querySelector('.mx-hit-body b')?.textContent?.startsWith('Notes.pdf'));
       (hit?.querySelector('[data-anchor]') as HTMLButtonElement).click();
       await until(() => text('.sr').includes('The cited reading is no longer current.'), 'a replaced reading is reported even when its words are identical');
+
+      const unavailable = { ...recognisedPage, text: '', recognition: { ...recognisedPage.recognition!, unavailable: true } };
+      files.records[path] = { ...record, accepted: [...record.accepted, unavailable] };
+      await click('.sr-foot button', 'Back to Explore');
+      await until(() => q('.mx-hit'), 'the earlier result before opening an unavailable reading');
+      const earlier = all('.mx-hit').find(row => row.querySelector('.mx-hit-body b')?.textContent?.startsWith('Notes.pdf'));
+      (earlier?.querySelector('[data-anchor]') as HTMLButtonElement).click();
+      await until(() => text('.sr').includes('This reading is unavailable.'), 'the page explains that its reading is unavailable');
+      check(text('.sr').includes('The cited reading is no longer current.'), 'an unavailable reading does not confirm a cached citation');
+      check(!text('.sr').includes('No text found') && text('.sr').includes(record.notes), 'the unavailable reading keeps the note visible and is distinct from an empty result');
     } finally { recognisedPage = null; }
   });
 

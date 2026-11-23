@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import json
 import os
 import re
+from secrets import token_hex
 
 from .vault_record import (
     MAX_RECORD_BYTES, ConflictError, CorruptRecord, RecordError, VAULT_DIR,
@@ -15,13 +16,21 @@ from .vault_record import (
 
 _BODY = re.compile(r'[a-f0-9]{20}-[a-f0-9]{64}')
 _ID = re.compile(r'[a-f0-9]{20}')
+_STORE_ID = re.compile(r'[a-f0-9]{32}')
 
 
 @contextmanager
 def _shelf(record, directory, create=False):
-    root, path = record._store._record_base(record.parts)
+    store_id = record.meta.get('reading_store_id')
+    if store_id is None:
+        if not create:
+            raise FileNotFoundError('this record has no reading attachments')
+        store_id = record.meta['reading_store_id'] = token_hex(16)
+    if not isinstance(store_id, str) or not _STORE_ID.fullmatch(store_id):
+        raise CorruptRecord('invalid reading store identity')
+    root, _ = record._store._record_base(record.parts)
     try:
-        parts = (VAULT_DIR, 'readings', digest_of('/'.join(path)), directory)
+        parts = (VAULT_DIR, 'readings', store_id, directory)
         fd = _walk(root, parts, create)
         try:
             yield fd
@@ -38,7 +47,7 @@ def _encode(value):
 def _read_json(raw):
     try:
         value = json.loads(raw)
-    except (ValueError, UnicodeError) as error:
+    except (ValueError, RecursionError) as error:
         raise CorruptRecord('invalid reading attachment') from error
     if not isinstance(value, dict):
         raise CorruptRecord('invalid reading attachment')
@@ -84,22 +93,24 @@ def _body_name(revision):
 
 
 def reading_value(record, revision):
-    if 'reading_body' not in revision:
+    provenance = revision.get('recognition')
+    if 'reading_body' not in revision or not isinstance(provenance, dict):
         return revision
-    key, name = _body_name(revision)
     try:
+        key, name = _body_name(revision)
         with _shelf(record, 'bodies') as fd:
             raw = _read_at(fd, name)
-    except FileNotFoundError:
-        raw = None
-    if raw is None or digest_of(raw) != key[21:]:
-        raise CorruptRecord('a reading attachment is missing or changed')
-    payload = _read_json(raw)
-    if not isinstance(payload.get('text'), str):
-        raise CorruptRecord('invalid reading attachment content')
+        if raw is None or digest_of(raw) != key[21:]:
+            raise CorruptRecord('a reading attachment is missing or changed')
+        payload = _read_json(raw)
+        if not isinstance(payload.get('text'), str):
+            raise CorruptRecord('invalid reading attachment content')
+    except (OSError, RecordError):
+        # Project a status for this reading without changing its canonical reference.
+        return revision | {'text': '', 'recognition': provenance | {'unavailable': True}}
     value = revision | {'text': payload['text']}
     if 'layout' in payload:
-        value['recognition'] = revision['recognition'] | {'layout': payload['layout']}
+        value['recognition'] = provenance | {'layout': payload['layout']}
     return value
 
 
@@ -114,14 +125,17 @@ def forget_discarded_body(record, revision):
     """Only after the compact discard has been saved, remove its own staged body."""
     if 'reading_body' not in revision:
         return
-    key, name = _body_name(revision)
     try:
+        key, name = _body_name(revision)
         with _shelf(record, 'bodies') as fd:
-            raw = _read_at(fd, name)
+            try:
+                raw = _read_at(fd, name)
+            except (OSError, RecordError):
+                return  # leave an unreadable attachment where it is
             if raw is not None and digest_of(raw) == key[21:]:
                 os.unlink(name, dir_fd=fd)
                 _fsync(fd)
-    except FileNotFoundError:
+    except (FileNotFoundError, RecordError):
         pass
 
 
@@ -140,13 +154,14 @@ def _archive_entries(record, directory):
             for name in sorted(os.listdir(fd)):
                 if not name.endswith('.json') or not _ID.fullmatch(name[:-5]):
                     continue
-                raw = _read_at(fd, name)
-                if raw is not None:
-                    revision = _read_json(raw)
-                    if revision.get('id') != name[:-5]:
-                        raise CorruptRecord('invalid reading revision identity')
+                try:
+                    raw = _read_at(fd, name)
+                    revision = _read_json(raw) if raw is not None else {}
+                except (OSError, RecordError):
+                    continue
+                if revision.get('id') == name[:-5]:
                     yield revision
-    except FileNotFoundError:
+    except (OSError, RecordError):
         pass
 
 

@@ -11,7 +11,7 @@ import type { ProcessView } from './process-worklist';
 import type { Command } from './session-types';
 import { count, noun, taskBridge, type ReviewItem, type ReviewOffset, type ReviewPage } from './tasks-api';
 import { ReadingSourcePreview } from './reading-source';
-import { RecognitionProvenance } from './recognition-provenance';
+import { RecognitionProvenance, readingWords } from './recognition-provenance';
 import type { CollectionItem } from './mediawell-browse-state';
 import { vaultRefusal } from './vault-api';
 import './process-triage-queue.css';
@@ -182,6 +182,7 @@ function Current({ entry, mark, draft, busy, waiting, more, onEdit, onDecide, on
   const accepted = item.entries[proposal.field]?.active;
   const reading = proposal.recognition;
   const field = reading ? 'recognised text' : proposal.field;
+  const acceptedText = accepted && (reading ? readingWords(accepted.text, accepted.unavailable) : accepted.text);
   const edited = draft !== shown(proposal);
   const later = `${noun(waiting, 'proposal')} still waiting on this page${more ? ', and more on later pages' : ''}.`;
   const status = !mark ? 'No decision saved for this proposal.'
@@ -195,14 +196,14 @@ function Current({ entry, mark, draft, busy, waiting, more, onEdit, onDecide, on
       <div className="tq-record">
         <article className="tq-accepted"><h4>Accepted {field}</h4>
           <small>{accepted ? `In the record · from ${accepted.model} · ${accepted.provider ?? 'on this Mac'}` : 'In the record'}</small>
-          <p>{accepted ? accepted.text || (reading ? 'No text found' : '') : `No accepted ${field} yet.`}</p></article>
+          <p>{acceptedText ?? `No accepted ${field} yet.`}</p></article>
         <article className="tq-note"><h4>Your note</h4><small>Written by you, not by a model. Read only here.</small>
           <p>{item.notes?.trim() ? item.notes : 'No note on this item.'}</p>
           {item.notesLimited && <small>Showing the first 2,000 characters of your note.</small>}</article>
       </div>
       <article className="tq-proposal"><h4>Proposed {field}</h4>
         {reading ? <>
-          <p className="tq-reading">{proposal.text || 'No text found'}</p>
+          <p className="tq-reading">{readingWords(proposal.text, reading.unavailable)}</p>
           <RecognitionProvenance value={reading} />
         </> : <>
           <small>{proposal.model} · {proposal.provider ?? 'on this Mac'} · instruction version {proposal.instruction_version} · {dateWords(proposal.generated_at)}</small>
@@ -213,7 +214,7 @@ function Current({ entry, mark, draft, busy, waiting, more, onEdit, onDecide, on
     </div>
     {mark?.state === 'conflict' && <div className="pt-notice warn tq-conflict" role="alert">{CONFLICT} <button type="button" className="vs-btn" disabled={busy} onClick={onReload}>Reload latest record</button></div>}
     {undecided(mark) && <div className="pt-actions tq-decide">
-      <button type="button" className="vs-btn pri" disabled={busy || edited} onClick={() => onDecide('accept')}>{reading ? 'Accept reading' : 'Accept this proposal'}</button>
+      <button type="button" className="vs-btn pri" disabled={busy || edited || reading?.unavailable} onClick={() => onDecide('accept')}>{reading ? 'Accept reading' : 'Accept this proposal'}</button>
       <button type="button" className="vs-btn" disabled={busy} onClick={() => onDecide('reject')}>{reading ? 'Discard reading' : 'Reject this proposal'}</button>
       {!reading && <button type="button" className="vs-btn" disabled={busy || !edited || !draft.trim()} onClick={() => onDecide('edit', draft)}>Save edit for review</button>}
     </div>}
@@ -245,7 +246,7 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
   const decide = (key: string, action: 'accept' | 'edit' | 'reject', text?: string) => { setPicked(key); void q.decide(key, action, text); };
   const bulk = (action: 'accept' | 'reject') => { if (current) setPicked(current.key); void q.bulk(action); };
   const canDecide = !!current && undecided(marks[current.key]) && !q.busy;
-  const canAccept = canDecide && (drafts[current!.key] ?? shown(current!.proposal)) === shown(current!.proposal);
+  const canAccept = canDecide && !current!.proposal.recognition?.unavailable && (drafts[current!.key] ?? shown(current!.proposal)) === shown(current!.proposal);
 
   // Accept, Reject and Next as registered commands (shared/mediawell-shell.mjs), present only when they can act.
   const run = useRef<Record<string, () => void>>({});
