@@ -169,6 +169,8 @@ class PolyscriptorJourney(Base):
     def test_refuses_nonlocal_and_unbound_servers_before_media(self):
         for changes in ({'origin': 'http://localhost:8766'}, {'origin': 'http://192.0.2.1:8766'}, {'local': False}):
             self.settings('check', self.draft | changes, 409)
+        with patch.object(ps, 'listener', return_value=None):
+            self.settings('check', self.draft, 409)
         self.assertEqual(self.server.requests, [])
         self.server.mode = 'redirect'
         self.settings('check', self.draft, 409)
@@ -188,7 +190,7 @@ class PolyscriptorJourney(Base):
         self.verb('acceptSample', runId=accepted)
         for mode, words in [('error', 'failed'), ('gone', 'stopped responding'), ('mismatch', 'identity'),
                             ('queued', 'timed out')]:
-            with self.subTest(mode=mode), patch.object(ps, 'JOB_SECONDS', 0.45):
+            with self.subTest(mode=mode), patch.object(ps, 'JOB_SECONDS', 1.5 if mode == 'queued' else 120):
                 self.server.mode = mode
                 run = self.start(task)
                 self.assertEqual(self.work(run)['failed'], 1)

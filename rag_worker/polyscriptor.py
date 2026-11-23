@@ -13,7 +13,7 @@ from uuid import UUID
 import httpx
 
 from .desktop_config import DesktopError, private_json, read_json
-from .local_vision import forwarding
+from .local_vision import forwarding, listener
 from .recognition import MAX_TEXT, READ_TEXT, RecognitionLayout, recognition_result
 from .storage import DATA, DESKTOP
 from .task_models import ItemFailed, ModelInfo, ModelRef, ModelRefused, THIS_MAC, check_picture
@@ -22,6 +22,7 @@ SOURCE = 'polyscriptor'
 UPSTREAM_REVISION = '52524ed1f7b32c3b983e6533c442cbe197e34fb0'
 PROTOCOL = 'multiwell-polyscriptor-1'
 LOCAL_ENGINES = {'CRNN-CTC (PyLaia-inspired)', 'Kraken', 'Kraken 7 (PP-OCR)'}
+SERVER_PROCESSES = {'Python', 'python', 'python3', 'uvicorn', *(f'python3.{minor}' for minor in range(9, 16))}
 ORIGIN = re.compile(r'http://(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})')
 CONNECTION_ID = re.compile(r'ps-[a-f0-9]{32}')
 MODEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:+/-]{0,95}')
@@ -55,6 +56,18 @@ def local_origin(value):
     if not match or int(match[1]) > 65535:
         raise DesktopError(LOCAL_ONLY)
     return value
+
+
+def _listener(origin):
+    host, port = local_origin(origin).removeprefix('http://').rsplit(':', 1)
+    return listener(int(port), SERVER_PROCESSES, host=host.strip('[]'))
+
+
+def _local_peer(origin):
+    owner = _listener(origin)
+    if not owner:
+        raise DesktopError(NOT_RUNNING)
+    return owner
 
 
 def _text(value, limit):
@@ -119,10 +132,12 @@ def _record(rows, action, connection):
     private_json(_catalogue(), {'connections': rows, 'history': [*history(), entry][-100:]})
 
 
-async def _exchange(client, origin, method, route, *, seconds=CALL_SECONDS, check=None, **kwargs):
+async def _exchange(client, origin, method, route, *, seconds=CALL_SECONDS, check=None, owner=None, **kwargs):
     # A checked literal origin per request and fixed relative routes. No proxy,
     # redirects or decoded compressed responses from this independently run server.
     local_origin(origin)
+    if owner is not None and _listener(origin) != owner:
+        raise ExchangeFailed()
 
     async def receive():
         async with asyncio.timeout(seconds):
@@ -235,7 +250,7 @@ def check(label, origin, local, key=None):
 
     async def probe():
         async with _client(key) as client:
-            return await _discover(client, origin)
+            return await _discover(client, origin, owner=_local_peer(origin))
     return {'label': label, 'origin': origin, 'local': True, 'has_key': key is not None, 'models': asyncio.run(probe())}
 
 
@@ -334,6 +349,7 @@ async def _read(ref, request, connection, model):
     origin, page = connection['origin'], request.page
     clock = asyncio.get_running_loop().time
     deadline = clock() + JOB_SECONDS
+    owner = _local_peer(origin)
 
     def current():
         row, _ = _selected(ref)
@@ -351,7 +367,7 @@ async def _read(ref, request, connection, model):
         check()
         try:
             return await _exchange(client, origin, method, path, seconds=min(CALL_SECONDS, deadline - clock()),
-                                   check=check, **kwargs)
+                                   check=check, owner=owner, **kwargs)
         except ExchangeFailed:
             if clock() >= deadline:
                 raise ItemFailed(TIMED_OUT) from None
@@ -359,7 +375,7 @@ async def _read(ref, request, connection, model):
 
     check()
     async with _client(await _saved_key(connection)) as client:
-        live = await _discover(client, origin, seconds=min(CALL_SECONDS, deadline - clock()), check=check)
+        live = await _discover(client, origin, seconds=min(CALL_SECONDS, deadline - clock()), check=check, owner=owner)
         selected = next((row for row in live if _model_ref(connection, row) == ref), None)
         if not selected or not selected['ready']:
             raise ItemFailed(NOT_READY)
@@ -367,8 +383,8 @@ async def _read(ref, request, connection, model):
         check_picture(len(raster))
         name = 'page.png' if page.mime == 'image/png' else 'page.jpg'
         status, uploaded = await send('POST', '/api/image/upload', files={'file': (name, raster, page.mime)})
-        if (status != 200 or not isinstance(uploaded, dict) or
-                (uploaded.get('width'), uploaded.get('height')) != (page.width_px, page.height_px)):
+        size = (uploaded.get('width'), uploaded.get('height')) if isinstance(uploaded, dict) else ()
+        if (status != 200 or size != (page.width_px, page.height_px) or any(type(side) is not int for side in size)):
             raise ItemFailed('Polyscriptor could not use the prepared page. Check the server and try again.')
         image_id = _object_id(uploaded.get('image_id'))
         status, queued = await send('POST', '/api/v1/jobs', json={
@@ -414,7 +430,7 @@ async def _read(ref, request, connection, model):
                 # gone away. Local cancellation never waits for server completion.
                 try:
                     current()
-                    await _exchange(client, origin, 'DELETE', path, seconds=1)
+                    await _exchange(client, origin, 'DELETE', path, seconds=1, owner=owner)
                 except (DesktopError, ModelRefused, ExchangeFailed):
                     pass
 
