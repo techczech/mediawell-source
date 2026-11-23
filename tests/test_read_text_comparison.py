@@ -7,8 +7,9 @@ from unittest import mock, skipUnless
 from PIL import Image
 
 from rag_worker import recognition, recognition_work, task_models
+from rag_worker.task_runner import handle
 from rag_worker.task_store import TaskError
-from tests.test_task_runner import Base, FAKE, ONE, FakeModel, spec
+from tests.test_task_runner import Base, FAKE, ONE, TWO, FakeModel, spec
 
 
 OTHER = {'source': 'second-reader', 'id': 'reader'}
@@ -175,10 +176,11 @@ class ReadTextComparisonTests(Base):
         self.assertEqual(proposal['field'], 'read_text_page_2')
         self.verb('decideProposal', taskId=self.task_id, path=self.path, proposalId=proposal['id'],
                   action='accept', revision=review[0]['revision'])
-        record = self.store().load(self.path)
-        self.assertEqual(record.machine_entry('read_text_page_2')['active']['text'], 'First line\nSecond line')
-        self.assertIsNone(record.machine_entry('read_text_page_1'))
-        self.assertIsNone(record.machine_entry('read_text_page_3'))
+        place = replace(self.place(), members=(ONE, TWO))
+        for page in (1, 2, 3):
+            view = handle(self.manager, place, 'itemRecord', {'path': self.path, 'page': page})
+            expected = [('read_text', 'First line\nSecond line')] if page == 2 else []
+            self.assertEqual([(entry['field'], entry['text']) for entry in view['accepted']], expected)
         self.assertEqual(pdf.read_bytes(), source)
 
     def test_comparison_run_refuses_to_add_a_third_candidate(self):

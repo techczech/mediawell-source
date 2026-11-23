@@ -165,6 +165,25 @@ test('Run asks about the whole scope; Resume names its run, and is asked about t
   assert.throws(() => handlers.get('mediawell:task-run')('trusted', 'a', 'task', 'retry-1', 'more'), /Invalid task request/);
 });
 
+test('Run on this page names only the comparison sample, through the same checked Run request', async () => {
+  const { createTaskAuthority, installTaskIpc } = await tasks();
+  const fix = fixture();
+  const handlers = new Map();
+  installTaskIpc({ ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) },
+    validateMain: () => {}, authority: createTaskAuthority(fix) });
+  const run = handlers.get('mediawell:task-run');
+  const sampleRunId = 'a'.repeat(32);
+  for (const invalid of [{ sampleRunId, nonce: 'yes' }, { sampleRunId: 'not a sample id' }, { grant: true }, null]) {
+    assert.throws(() => run('trusted', 'a', 'task', invalid), /Invalid task request/);
+  }
+  assert.deepEqual(fix.calls, []);
+  await run('trusted', 'a', 'task', { sampleRunId });
+  assert.deepEqual(fix.calls, [
+    ['askRun', { taskId: 'task', sampleRunId }],
+    ['run', { taskId: 'task', sampleRunId }],
+  ]);
+});
+
 // The vault is released while the Send question is open. A yes sends nothing: the grant is gone before the engine is
 // asked. A no cannot reach the engine either, so the run stays asking, and the next Run asks again with a new nonce.
 for (const [answer, said] of [[1, 'Send'], [0, 'Cancel']]) {

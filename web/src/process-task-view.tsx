@@ -274,7 +274,7 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
         if (!sampleId || !chosenReading) return;
         const task = await persist();
         if (!alive.current) return;
-        const began = await bridge.run(vault, task.id, undefined, sampleId);
+        const began = await bridge.run(vault, task.id, { sampleRunId: sampleId });
         if (alive.current && !began.cancelled) {
           comparisonRun.current = null;
           go({ at: 'running', taskId: task.id, runId: began.runId });

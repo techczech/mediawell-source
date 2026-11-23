@@ -67,8 +67,8 @@ export type TaskBridge = {
   reviewItems?(vault: string, task: string, offset?: ReviewOffset): Promise<ReviewPage>;
   decideProposal?(vault: string, task: string, path: string, proposal: string, action: 'accept' | 'edit' | 'reject', revision: string, text?: string): Promise<{saved: boolean; indexPending?: boolean}>;
   create(vault: string, spec: TaskSpec): Promise<TaskRow>;
-  /** Run the task's whole scope. With `run`, resume only that run of this task (a recovery view's Resume). */
-  run(vault: string, task: string, run?: string, sampleRunId?: string): Promise<RunAnswer>;
+  /** Run the whole scope, resume a run by ID, or queue only the page of a Read text comparison. */
+  run(vault: string, task: string, target?: string | {sampleRunId: string}): Promise<RunAnswer>;
   status(vault: string, run: string): Promise<RunView>;
   /** One page of a run's failed items, each with its kind and the reason the engine wrote for the person. `reason` keeps
    * only rows with that reason, or with any of a short list of them; null is the rows with no reason. */

@@ -30,7 +30,7 @@ const VERBS = {
   acceptSample: ['runId'],
   archiveItems: ['offset', 'tag', 'kinds'],
   reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
-  list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId', 'runId', 'sampleRunId'], sample: ['taskId', 'candidates', 'sampleTarget'],
+  list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId', 'runId'], sample: ['taskId', 'candidates', 'sampleTarget'],
   status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset', 'reason'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], receipt: ['taskId'], receipts: [], reask: ['taskId', 'path'],
   failureReasons: ['runId'], retryItems: ['taskId', 'runId', 'paths'], outstandingFailures: ['taskId', 'offset', 'reason'], outstandingReasons: ['taskId'],
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
@@ -57,6 +57,17 @@ export function retryArgs(taskId, runId, paths, ...extra) {
     || !paths.every(path => text(path, MAX_PATH)) || new Set(paths).size !== paths.length) throw new TypeError('Invalid task request.');
   return { taskId, runId, paths: [...paths] };
 }
+// Run's optional value is either a run to resume or a comparison sample to queue.
+function runTarget(value) {
+  if (value === undefined) return {};
+  if (typeof value === 'string') return { runId: value };
+  if (value && Object.keys(value).length === 1 && Object.hasOwn(value, 'sampleRunId')
+      && typeof value.sampleRunId === 'string' && /^[0-9a-f]{32}$/.test(value.sampleRunId)) {
+    return { sampleRunId: value.sampleRunId };
+  }
+  throw new TypeError('Invalid task request.');
+}
+
 const FIND_FIELDS = ['query', 'picture', 'kinds', 'limit', 'method'];
 
 
@@ -329,9 +340,10 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     find,
     cancelFind,
     // With a run id, Resume of that run (a recovery view); without, Run of the task's whole scope.
-    run: (id, taskId, runId, sampleRunId) => confirmed(id, 'askRun', {
-      taskId, ...(runId === undefined ? {} : { runId }), ...(sampleRunId === undefined ? {} : { sampleRunId }),
-    }, () => verbs.run(id, taskId, runId, sampleRunId)),
+    run: (id, taskId, target) => {
+      const args = { taskId, ...runTarget(target) };
+      return confirmed(id, 'askRun', args, () => call(id, 'run', args));
+    },
     sample: (id, taskId, candidates, sampleTarget) => confirmed(id, 'askSample', {
       taskId, ...(candidates === undefined ? {} : { candidates }), ...(sampleTarget === undefined ? {} : { sampleTarget }),
     }, () => verbs.sample(id, taskId, candidates, sampleTarget)),

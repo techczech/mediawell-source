@@ -391,7 +391,8 @@ window.archiveDesktop = {
       return {saved:true}; },
     archiveItems: async (_vault: string, offset?: number, tag?: string, kinds?: string[]) => ORG ? orgArchive(tag, kinds) : ({items:[],categories:[],nextOffset:null,unreadable:0}),
     ...organiseFake,
-    run: async (_vault: string, id: string, _runId?: string, sampleRunId?: string) => {
+    run: async (_vault: string, id: string, target?: string | {sampleRunId: string}) => {
+      const sampleRunId = typeof target === 'object' ? target.sampleRunId : undefined;
       calls.push(sampleRunId ? `run:${id}:page:${sampleRunId}` : `run:${id}`);
       return sampleRunId ? run('running', 0, 1) : { cancelled: true as const };
     },
