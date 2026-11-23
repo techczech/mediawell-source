@@ -21,7 +21,7 @@ from .vault_record import ConflictError, CorruptRecord, FutureSchema, RecordErro
 # changed, while one of the vault's folders is away (organisation_store.py).
 ORGANISE_VERBS = frozenset({'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories'})
 ITEM_RECORD_VERBS = frozenset({'itemRecord', 'recordStates'})
-RECORD_VERBS = ITEM_RECORD_VERBS | ORGANISE_VERBS
+RECORD_VERBS = ITEM_RECORD_VERBS | ORGANISE_VERBS | {'decidePageXml'}
 
 
 @dataclass(frozen=True)
@@ -202,6 +202,7 @@ VERBS = {'archiveItems': ('offset', 'tag', 'kinds'), 'reviewItems': ('taskId', '
          'timeRange': ('taskId', 'scope', 'model'), 'tick': ('idleSeconds',), 'models': ('kind',),
          'askRun': ('taskId', 'runId'), 'askSample': ('taskId', 'candidates'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',),
          'searchPlan': (), 'searchReadiness': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',),
+         'importPageXml': ('path', 'xml'), 'decidePageXml': ('path', 'proposalId', 'action', 'revision'),
          'itemRecord': ('path',), 'recordStates': ('paths',),
          'organisations': (), 'saveOrganisation': ('entry', 'revision'), 'removeOrganisation': ('id', 'revision'), 'setCategories': ('path', 'tags', 'revision')}
 # These reads do not admit work. Folder walks and readiness hold no control lock (browse_api).
@@ -223,7 +224,7 @@ def handle(manager, place, verb, args):
     try:
         with (record_store if record_read else vault_store)(place) as store:
             watch = partial(_watch, place)
-            if record_read or verb in ('archiveItems', 'reviewItems', 'decideProposal'):
+            if record_read or verb in ('archiveItems', 'reviewItems', 'decideProposal', 'importPageXml'):
                 target = TaskRecordViews(place, store, TaskStore(store), watch)
             elif verb in ('receipt', 'receipts'):
                 target = TaskReceipts(place, store, TaskStore(store), watch)

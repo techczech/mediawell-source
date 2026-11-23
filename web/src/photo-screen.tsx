@@ -16,6 +16,7 @@ import { kindLabel, usePreview } from './mediawell-source-grid';
 import { Picture, Strip } from './mediawell-picture-strip';
 import { AppWindow } from './app-window';
 import { SourceAway, SourceRecord, type SourceEvidence } from './source-record';
+import { usePageXmlReview } from './page-xml-review';
 import './photo-screen.css';
 
 export type PhotoShell = {
@@ -66,6 +67,8 @@ export function PhotoScreen({ browse, shell, queue, pictures, active, title, pat
   }
 
   const read = browse.text.text.state === 'ready' && (browse.text.text.origin === 'extracted' || browse.text.text.origin === 'generated') ? browse.text.text : null;
+  const record = evidence?.read.state === 'ready' ? evidence.read.record : null;
+  const pageXml = usePageXmlReview(evidence?.pageXml, record, !!evidence?.away, evidence?.onPageXmlCommands);
   const preview = usePreview(queue, active.id, active.previewUrl);
   const refusal = preview?.state === 'failed' ? preview.refusal : undefined;
   const where = active.source === 'catalogue' ? 'Imported library' : [path, active.folder].filter(Boolean).join('/') || 'Top level of the opened folder';
@@ -82,7 +85,7 @@ export function PhotoScreen({ browse, shell, queue, pictures, active, title, pat
         <div className="ph-stage" data-part="picture">
           <button type="button" className="ph-nav l" aria-label="Previous picture" onClick={() => go(index - 1)} disabled={index <= 0}><ChevronLeft size={22} aria-hidden="true" /></button>
           <div className="ph-pic">{evidence?.away ? <SourceAway away={evidence.away} />
-            : <Picture item={active} queue={queue} rootUnavailable={rootUnavailable} onReopen={browse.canOpen ? () => void browse.openFolder() : undefined} />}</div>
+            : <Picture item={active} queue={queue} overlay={pageXml.overlay} rootUnavailable={rootUnavailable} onReopen={browse.canOpen ? () => void browse.openFolder() : undefined} />}</div>
           <button type="button" className="ph-nav r" aria-label="Next picture" onClick={() => go(index + 1)} disabled={index < 0 || index >= pictures.length - 1}><ChevronRight size={22} aria-hidden="true" /></button>
           {shown === 'details' && <aside className="ph-det" aria-label="Details">
             <h2>Details</h2>
@@ -103,7 +106,7 @@ export function PhotoScreen({ browse, shell, queue, pictures, active, title, pat
             {read.truncated && <p className="ph-note">Shortened for display; the library holds the full text.</p>}
           </aside>}
         </div>
-        {evidence && <SourceRecord item={active} evidence={evidence} />}
+        {evidence && <SourceRecord item={active} evidence={evidence} readingReview={pageXml.panel} />}
       </div>
       {read && <div className="ph-read" data-state="enriched">
         <ScanText size={16} aria-hidden="true" />

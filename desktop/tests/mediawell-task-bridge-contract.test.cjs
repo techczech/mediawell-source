@@ -3,6 +3,8 @@
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const { readFileSync } = require('node:fs');
+const fs = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
 const { runInNewContext } = require('node:vm');
@@ -118,7 +120,20 @@ test('every preload task verb delivers its arguments through main to the engine'
     stillHeld: () => true,
     vaultName: async id => id,
   };
-  const dialog = { showMessageBox: async () => ({ response: 1 }) };
+  const scratch = await fs.mkdtemp(path.join(os.tmpdir(), 'page-xml-'));
+  t.after(() => fs.rm(scratch, { recursive: true, force: true }));
+  const fixture = Buffer.from('<PcGts>Synthetic file selection</PcGts>');
+  const filename = path.join(scratch, 'fixture.xml');
+  await fs.writeFile(filename, fixture);
+  let choice = { canceled: false, filePaths: [filename] };
+  const dialog = {
+    showMessageBox: async () => ({ response: 1 }),
+    showOpenDialog: async (_, options) => {
+      assert.deepEqual(options.properties, ['openFile']);
+      assert.deepEqual(options.filters, [{ name: 'PAGE XML', extensions: ['xml'] }]);
+      return choice;
+    },
+  };
   const tasks = installTestingBridge(installTaskIpc, createTaskAuthority({ runtime, vaults, dialog }));
   const spec = { name: 'Fixture task' };
   const changes = { instruction: 'Read the fixture' };
@@ -147,12 +162,14 @@ test('every preload task verb delivers its arguments through main to the engine'
     archiveItems: [[offset, tag, kinds], taskCall('archiveItems', { offset, tag, kinds })],
     coverage: [[], taskCall('coverage')],
     create: [[spec], taskCall('create', { spec })],
+    decidePageXml: [[path, proposalId, 'accept', revision], recordCall('decidePageXml', { path, proposalId, action: 'accept', revision })],
     decideProposal: [[taskId, path, proposalId, action, revision, text],
       taskCall('decideProposal', { taskId, path, proposalId, action, revision, text })],
     edit: [[taskId, changes], taskCall('edit', { taskId, changes })],
     failureReasons: [[runId], taskCall('failureReasons', { runId })],
     failures: [[runId, offset, reason], taskCall('failures', { runId, offset, reason })],
     get: [[taskId], taskCall('get', { taskId })],
+    importPageXml: [[path], taskCall('importPageXml', { path, xml: fixture.toString('base64') })],
     itemRecord: [[path], recordCall('itemRecord', { path })],
     list: [[], taskCall('list')],
     makeSearchable: [[], taskCall('makeSearchable')],
@@ -200,6 +217,20 @@ test('every preload task verb delivers its arguments through main to the engine'
       assert.deepEqual(calls.slice(start), expected);
     });
   }
+  const picture = `${folder.id}/fixture.png`;
+  const count = calls.length;
+  choice = { canceled: true, filePaths: [] };
+  assert.deepEqual(await tasks.importPageXml(vaultId, picture), { cancelled: true });
+  choice = { canceled: false, filePaths: [filename] };
+  await fs.truncate(filename, 1024 * 1024 + 1);
+  await assert.rejects(tasks.importPageXml(vaultId, picture), /up to 1 MiB/);
+  const link = path.join(scratch, 'link.xml');
+  await fs.symlink(filename, link);
+  choice = { canceled: false, filePaths: [link] };
+  await assert.rejects(tasks.importPageXml(vaultId, picture), /readable local PAGE XML file/);
+  await assert.rejects(tasks.importPageXml(vaultId, picture, filename), /Invalid task request/);
+  assert.equal(calls.length, count, 'only a file chosen by the native dialog can reach the engine');
+
 });
 
 const startCases = {

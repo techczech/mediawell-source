@@ -49,7 +49,7 @@ function Accepted({ record }: { record: ItemRecord }) {
   return <>
     {record.accepted.length === 0
       ? <p className="fr-line">No accepted description. {record.pending ? `${waiting(record.pending)}.` : 'No model result has been added.'}</p>
-      : <section className="fr-accepted" aria-label="Accepted from models">
+      : <section className="fr-accepted" aria-label={record.accepted.some(entry => entry.pageXml) ? 'Accepted results' : 'Accepted from models'}>
         {record.accepted.map(entry => <div key={entry.field} className="fr-entry">
           <h4>{fieldWords(entry.field)[0].toUpperCase() + fieldWords(entry.field).slice(1)}</h4>
           {/* Plain text: rendered as a text node, never as markup. */}

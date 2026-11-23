@@ -1,0 +1,183 @@
+"""Import through the vault's task interface, then review and search the real record."""
+from base64 import b64decode, b64encode
+from dataclasses import replace
+from hashlib import sha256
+import json
+
+from PIL import Image
+
+from rag_worker.task_runner import find_words, handle
+from rag_worker.task_store import TaskError
+from tests.test_task_runner import Base, ONE, TWO
+
+NS = 'http://schema.primaresearch.org/PAGE/gts/pagecontent/'
+LAYOUT = '''
+<p:ReadingOrder><p:OrderedGroup id="o">
+  <p:RegionRefIndexed index="1" regionRef="second"/>
+  <p:RegionRefIndexed index="0" regionRef="first"/>
+</p:OrderedGroup></p:ReadingOrder>
+<p:TextRegion id="second"><p:TextEquiv><p:Unicode>Region fallback</p:Unicode></p:TextEquiv></p:TextRegion>
+<p:TextRegion id="first">
+  <p:TextLine id="two" custom="readingOrder {index:1;}">
+    <p:Coords points="0,20 160,20 40,30"/><p:Baseline points="0,25 40,25"/>
+    <p:TextEquiv index="invalid"><p:Unicode>Wrong</p:Unicode></p:TextEquiv>
+    <p:TextEquiv index="2"><p:Unicode>Alternative</p:Unicode></p:TextEquiv>
+    <p:TextEquiv index="0" conf="0.82"><p:Unicode>  Cafe&#x301; &amp; &lt;b&gt;\n  </p:Unicode></p:TextEquiv>
+  </p:TextLine>
+  <p:TextLine id="one" custom="readingOrder {index:0;}">
+    <p:Coords points="1,1 40,1 40,12 1,12"/>
+    <p:TextEquiv conf="NaN"><p:Unicode>Amber lighthouse</p:Unicode></p:TextEquiv>
+  </p:TextLine>
+</p:TextRegion>'''
+READING = 'Amber lighthouse\n  Cafe\u0301 & <b>\n  \nRegion fallback'
+
+
+def document(contents=LAYOUT, name='page.png', width=160, namespace='2019-07-15', attributes='conf="0.7"',
+             metadata='<p:Creator>Fixture producer</p:Creator>'):
+    return f'''<?xml version="1.0" encoding="UTF-8"?>
+<p:PcGts xmlns:p="{NS}{namespace}"><p:Metadata>{metadata}</p:Metadata>
+<p:Page imageFilename="{name}" imageWidth="{width}" imageHeight="100" {attributes}>{contents}</p:Page>
+</p:PcGts>'''.encode()
+
+
+class PageXmlImportTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.photo = self.one / 'page.png'
+        Image.new('RGB', (160, 100), 'white').save(self.photo)
+        self.original = self.photo.read_bytes()
+        self.path = f'{ONE}/page.png'
+
+    def import_xml(self, data):
+        return self.verb('importPageXml', path=self.path, xml=b64encode(data).decode('ascii'))
+
+    def view(self):
+        return handle(self.manager, replace(self.place(), members=(ONE, TWO)), 'itemRecord', {'path': self.path})
+
+    def decide(self, action, view=None):
+        view = view or self.view()
+        place = replace(self.place(), members=(ONE, TWO))
+        return handle(self.manager, place, 'decidePageXml', dict(path=self.path, proposalId=view['pageXmlProposal']['id'],
+                                                               action=action, revision=view['revision']))
+
+    def test_import_review_discard_accept_search_and_evidence(self):
+        store = self.store()
+        identity = store.identify(self.path)
+        record = store.create(identity)
+        record.add_machine_revision('description', 'White page', model='Fixture', instruction_version='description.1',
+                                    input_digest=identity.fingerprint)
+        record.add_machine_revision('read_text', 'Prior reading', model='Fixture', instruction_version='reader.1',
+                                    input_digest=identity.fingerprint)
+        store.save(record)
+        before = self.view()['accepted']
+
+        raw = document()
+        self.assertEqual(self.import_xml(raw), {'saved': True})
+        view = self.view()
+        self.assertEqual(view['accepted'], before)
+        self.assertEqual(find_words([self.place()], 'lighthouse')['hits'], [])
+        proposal = view['pageXmlProposal']
+        self.assertEqual(proposal['text'], READING)
+        self.assertEqual(proposal['recognition']['engine'], 'Fixture producer')
+        self.assertIsNone(proposal['recognition']['engine_version'])
+        self.assertIsNone(proposal['recognition']['model_version'])
+        self.assertEqual(proposal['details']['confidence'], {'value': 0.7, 'scale': '0–1', 'scope': 'page'})
+        lines = proposal['details']['layout']['lines']
+        self.assertEqual([line['id'] for line in lines], ['one', 'two'])
+        self.assertIsNone(lines[0]['confidence'])
+        self.assertEqual(lines[1]['confidence']['value'], 0.82)
+        self.assertIsNone(lines[1]['polygon_px'])
+        self.assertEqual(lines[1]['baseline_px'], [[0, 25], [40, 25]])
+        self.assertIn('coordinates were omitted', proposal['details']['warning'])
+        self.assertNotIn('bytes_base64', json.dumps(view))
+
+        self.decide('discard', view)
+        self.assertEqual(self.view()['accepted'], before)
+        self.assertNotIn('pageXmlProposal', self.view())
+        self.import_xml(raw)
+        with self.assertRaisesRegex(TaskError, 'already has a PAGE XML proposal'):
+            self.import_xml(raw)
+        self.assertEqual(self.decide('accept'), {'saved': True, 'indexPending': False})
+        accepted = self.view()
+        reading = next(entry for entry in accepted['accepted'] if entry['field'] == 'read_text')
+        self.assertEqual(reading['text'], READING)
+        self.assertEqual(reading['recognition']['method'], 'page_xml_import')
+        self.assertEqual(reading['pageXml']['layout']['reading_order'], ['one', 'two'])
+        entry = store.load(self.path).machine_entry('read_text')
+        self.assertEqual([revision['text'] for revision in entry['earlier']], ['Prior reading'])
+        self.assertEqual(b64decode(entry['active']['page_xml']['bytes_base64']), raw)
+        self.assertEqual(entry['active']['page_xml']['sha256'], sha256(raw).hexdigest())
+        self.assertEqual(self.photo.read_bytes(), self.original)
+        hits = find_words([self.place()], 'lighthouse')['hits']
+        self.assertEqual([(hit['path'], hit['match']['source']) for hit in hits], [(self.path, 'record:read_text')])
+
+    def test_mismatched_geometry_keeps_text_and_provenance_without_overlays(self):
+        metadata = '''<p:Creator>Fixture</p:Creator><p:MetadataItem type="processingStep" name="recognition/text" value="ocrd-fixture">
+<p:Labels externalModel="ocrd-tool" externalId="version"><p:Label type="ocrd-fixture" value="2.1"/></p:Labels>
+</p:MetadataItem>'''
+        for date, width, attrs, warning in [
+            ('2013-07-15', 161, '', 'dimensions differ'),
+            ('2024-07-15', 160, 'orientation="90"', 'orientation or pixel mapping'),
+        ]:
+            with self.subTest(date=date):
+                self.import_xml(document(width=width, namespace=date, attributes=attrs, metadata=metadata))
+                proposal = self.view()['pageXmlProposal']
+                self.assertEqual(proposal['text'], READING)
+                self.assertEqual(proposal['recognition']['engine_version'], '2.1')
+                self.assertEqual(proposal['details']['namespace'], NS + date)
+                layout = proposal['details']['layout']
+                self.assertTrue(all(line['polygon_px'] is None and line['baseline_px'] is None for line in layout['lines']))
+                self.assertIn(warning, proposal['details']['warning'])
+                self.decide('discard')
+        # A blank PAGE result is still reviewable as a completed, empty reading.
+        self.import_xml(document(contents=''))
+        self.decide('accept')
+        self.assertEqual(self.view()['accepted'][0]['text'], '')
+
+    def test_invalid_files_leave_the_item_and_record_alone(self):
+        raw = document()
+        root = raw.index(b'<p:PcGts')
+        cases = [
+            (document(namespace='2025-01-01'), 'supported PRImA namespace'),
+            (document(name='other.png'), 'different image'),
+            (document(name='other/page.png'), 'exact filename'),
+            (document(width=0), 'positive image dimensions'),
+            (raw.replace(b'</p:PcGts>', b'<p:Page/></p:PcGts>'), 'invalid page structure'),
+            (raw.replace(b'regionRef="first"', b'regionRef="absent"'), 'conflicting reading order'),
+            (raw.replace(b'index:1;', b'index:0;'), 'conflicting reading order'),
+            (raw[:root] + b'<!DOCTYPE PcGts SYSTEM "https://fixture.invalid/page.dtd">' + raw[root:], 'without a DTD'),
+            (raw[:root] + b'<!DOCTYPE PcGts [<!ENTITY a "repeat"><!ENTITY b "&a;&a;">]>' +
+             raw[root:].replace(b'Amber lighthouse', b'&b;'), 'without a DTD'),
+            (raw[:root] + b'<!DOCTYPE PcGts [<!ENTITY e SYSTEM "file:///synthetic-do-not-open">]>' +
+             raw[root:].replace(b'Amber lighthouse', b'&e;'), 'without a DTD'),
+            (document(contents='<x>' * 64 + '</x>' * 64), 'too complex'),
+            (raw + b' ' * (1024 * 1024), 'up to 1 MiB'),
+            (raw[:-8], 'not readable XML'),
+        ]
+        for data, reason in cases:
+            with self.subTest(reason=reason), self.assertRaisesRegex(TaskError, reason):
+                self.import_xml(data)
+        self.assertIsNone(self.store().load(self.path))
+        self.assertEqual(self.photo.read_bytes(), self.original)
+
+    def test_original_revision_and_active_revision_bind_acceptance(self):
+        self.import_xml(document())
+        opened = self.view()
+        store = self.store()
+        record = store.load(self.path)
+        record.add_machine_revision('read_text', 'Accepted in another view', model='Fixture',
+                                    instruction_version='reader.1', input_digest=record.meta['fingerprint'])
+        store.save(record)
+        with self.assertRaisesRegex(TaskError, 'proposal changed'):
+            self.decide('accept', opened)
+        self.assertTrue(self.view()['pageXmlProposal']['activeChanged'])
+        with self.assertRaisesRegex(TaskError, 'accepted reading changed'):
+            self.decide('accept')
+        self.decide('discard')
+
+        self.import_xml(document())
+        Image.new('RGB', (160, 100), 'black').save(self.photo)
+        with self.assertRaisesRegex(TaskError, 'picture changed'):
+            self.decide('accept')
+        self.decide('discard')
+        self.assertEqual(self.view()['accepted'][0]['text'], 'Accepted in another view')

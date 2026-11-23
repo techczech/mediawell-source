@@ -7,6 +7,7 @@ import os
 import time
 
 from .organisation_store import Organisation
+from . import page_xml_import
 from .task_execution import NOT_READ
 from .recognition import MAX_TEXT as MAX_RECOGNITION_TEXT, READ_TEXT
 from .task_store import TaskError
@@ -252,6 +253,14 @@ class TaskRecordViews:
         indexes.refresh_record_item(self.place.vault_id, self.store, path)    # what was accepted is found at once
         return {'saved': True}
 
+    def importPageXml(self, path=None, xml=None):
+        check_rel(path)
+        return page_xml_import.import_page_xml(self.store, path, xml, self._watch)
+
+    def decidePageXml(self, path=None, proposalId=None, action=None, revision=None):
+        self._item_path(path)
+        return page_xml_import.decide_page_xml(self.store, self.place.vault_id, path, proposalId, action, revision, self._watch)
+
     # -- saved organisation (organisation_store.py): galleries, playlists and links, and a person's categories
     def _organisation(self):
         return Organisation(self.store, self.place.members, lambda path: indexes.refresh_record_item(self.place.vault_id, self.store, path))
@@ -344,6 +353,9 @@ class TaskRecordViews:
                     for key in ('engine', 'model_id', 'instruction_revision', 'completed_at', 'destination', 'method')
                 } | {key: capped(provenance.get(key), 200) or None for key in ('model_version', 'engine_version')}
                 accepted[-1]['recognition']['record_entry'] = capped(active.get('id'), 80)
+                details = page_xml_import.display_details(active.get('page_xml'))
+                if details is not None:
+                    accepted[-1]['pageXml'] = details
         machine_tags = dict.fromkeys(tag for entry in entries.values() for tag in (((entry or {}).get('active') or {}).get('tags') or ()))
         # Which tasks the waiting proposals came from, most first, so a link to review can open the right queue.
         # A proposal with no task is counted in `pending` only.
@@ -358,9 +370,20 @@ class TaskRecordViews:
                  and active.get('input_digest') == record.meta['fingerprint']
                  and original != 'changed' and (checked or original in ('away', 'missing'))
                  and isinstance(transcript, str) and len(transcript) <= MAX_TEXT and cues_of(transcript))
+        imported = page_xml_import.proposal_of(record)
+        import_view = None
+        if imported:
+            info = imported.get('recognition') or {}
+            import_view = {
+                'id': imported['id'], 'text': capped(imported.get('text'), MAX_RECOGNITION_TEXT),
+                'recognition': {key: info.get(key) for key in ('engine', 'model_id', 'engine_version', 'model_version',
+                                                              'method', 'completed_at', 'destination', 'instruction_revision')},
+                'details': page_xml_import.display_details(imported.get('page_xml')),
+                'activeChanged': imported.get('expected_active') != (entries.get(READ_TEXT, {}).get('active') or {}).get('id'),
+            }
         return {'transcript': {'text': transcript, 'model': capped(active.get('model'), 200)} if timed else None,
                 'path': path, 'kind': record.meta['kind'] if record else kind_for(parts[-1]), 'original': original, 'checked': checked,
-                'accepted': accepted, 'pending': len(pending), 'pendingTasks': pending_tasks,
+                'accepted': accepted, 'pending': len(pending), **({'pageXmlProposal': import_view} if import_view else {}), 'pendingTasks': pending_tasks,
                 'tags': {'person': tag_list(record.tags if record else ()), 'machine': tag_list(machine_tags)},
                 'notes': capped(record.notes if record else ''), 'revision': record._base if record else None, 'shortened': cut[0],
                 # What the record knows the original by: a saved playlist moment or link names the same fingerprint, so

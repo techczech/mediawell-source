@@ -133,8 +133,9 @@ export default function MediaWellApp() {
   /** The three places of an open vault, as commands (View menu and palette), keyless by default. */
   // Accept, Reject and Next, offered by the triage view while it shows and can act.
   const [triageCommands,setTriageCommands]=useState<Command[]>([]);
+  const [pageXmlCommands,setPageXmlCommands]=useState<Command[]>([]);
   const placeCommands: Command[]=inVault? [
-    ...(place==='models'? triageCommands:[]),
+    ...(place==='models'? triageCommands:place==='files'? pageXmlCommands:[]),
     { id: 'place-files',label: 'Show Files',shortcut: '',run: () => setPlace('files') },
     { id: 'place-process',label: 'Show Process and triage',shortcut: '',run: () => openProcess() },
     { id: 'place-explore',label: 'Show Explore',shortcut: '',run: () => { setFindQuery(''); setFindMethod('meaning'); setPlace('find'); } },
@@ -154,6 +155,7 @@ export default function MediaWellApp() {
   useEffect(() => setCameFrom(null),[openedId]);
   const waitingTasks=(vaultWork.view?.lines??[]).filter(line => line.task.review&&line.waitingCount>0);
   const sourceRoutes: SourceRoutes={
+    onPageXmlCommands: setPageXmlCommands,
     // At the task the item's waiting results came from; a record that does not say (an older engine) opens at the only task waiting, if one.
     onReview: taskId => openProcess({ at: 'triage',taskId: taskId??(waitingTasks.length===1? waitingTasks[0].task.id:undefined) }),
     returnTo: !cameFrom? null:{ label: cameFrom==='find'? 'Back to Explore':'Back to Process and triage',go: () => { app.browse.setMode('gallery'); setPlace(cameFrom); } },

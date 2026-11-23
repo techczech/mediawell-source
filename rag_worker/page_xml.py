@@ -40,6 +40,8 @@ class PageXml:
     layout: RecognitionLayout
     confidence: dict | None
     creator: str | None
+    engine: str | None
+    engine_version: str | None
     orientation_uncertain: bool
     rejected_geometry: bool
 
@@ -87,7 +89,8 @@ def _parse(data):
 
 
 def _integer(value):
-    return int(value) if value and re.fullmatch(r'[0-9]{1,9}', value) else None
+    value = value.strip() if value else ''
+    return int(value) if re.fullmatch(r'\+?[0-9]{1,9}', value) else None
 
 
 def _score(value, scope):
@@ -207,6 +210,28 @@ class _Geometry:
         return accepted
 
 
+def _producer(metadata, q):
+    if metadata is None:
+        return None, None, None
+    creator = _one(metadata, q('Creator'))
+    creator = ((creator.text or '').strip()[:200] or None) if creator is not None else None
+    # OCR-D writes the executable and its own version in recognition/text processing metadata.
+    recognition = [item for item in metadata.findall(q('MetadataItem'))
+                   if item.get('type') == 'processingStep' and item.get('name') == 'recognition/text']
+    if len(recognition) != 1:
+        return creator, None, None
+    step = recognition[0]
+    engine = step.get('value', '').strip()
+    if not engine or len(engine) > 200:
+        return creator, None, None
+    versions = {label.get('value', '').strip()
+                for group in step.findall(q('Labels'))
+                if group.get('externalModel') == 'ocrd-tool' and group.get('externalId') == 'version'
+                for label in group.findall(q('Label')) if label.get('type') == engine}
+    version = next(iter(versions)) if len(versions) == 1 else ''
+    return creator, engine, version if 0 < len(version) <= 200 else None
+
+
 def parse_page_xml(data: bytes) -> PageXml:
     root = _parse(data)
     namespace, _, name = root.tag.removeprefix('{').partition('}')
@@ -226,6 +251,9 @@ def parse_page_xml(data: bytes) -> PageXml:
     if not width or not height:
         raise PageXmlError('PAGE XML must give positive image dimensions. Export it again with its image width and height.')
 
+    structure = {'Page', 'ReadingOrder', 'TextRegion', 'TextLine', 'TextEquiv', 'Unicode', 'Coords', 'Baseline'}
+    if any(node.tag.rsplit('}', 1)[-1] in structure and not node.tag.startswith(q('')) for node in root.iter()):
+        raise PageXmlError(INVALID)
     regions, all_ids, placed_lines = {}, set(), set()
     region_names = {q(kind) for kind in REGIONS}
 
@@ -269,12 +297,12 @@ def parse_page_xml(data: bytes) -> PageXml:
     if set(root.iter(q('TextLine'))) != placed_lines or set(root.iter(q('TextRegion'))) - set(regions.values()):
         raise PageXmlError(INVALID)
     text, confidence = _text_equiv(page, q)
+    if text is None and not fragments and any(node.text for node in root.iter(q('Unicode'))):
+        raise PageXmlError('This XML has no page, region or line transcription. Export PAGE XML with line text.')
     text = '\n'.join(fragments) if text is None else text
     if len(text) > MAX_TEXT or sum(len(line['text']) for line in lines) > MAX_TEXT:
         raise PageXmlError('This PAGE XML has too much text for one reading. Export a smaller page.')
-    metadata = _one(root, q('Metadata'))
-    creator_node = _one(metadata, q('Creator')) if metadata is not None else None
-    creator = (creator_node.text or '').strip()[:200] if creator_node is not None else None
+    creator, engine, version = _producer(_one(root, q('Metadata')), q)
     orientation = page.get('orientation', '0')
     try:
         rotated = float(orientation) != 0
@@ -282,4 +310,4 @@ def parse_page_xml(data: bytes) -> PageXml:
         rotated = True
     layout = RecognitionLayout(width, height, tuple(layout_regions), tuple(lines), tuple(line['id'] for line in lines))
     return PageXml(image, namespace, text, layout, _score(confidence, 'page') or _score(page.get('conf'), 'page'),
-                   creator or None, rotated or page.get('mirrored', 'false') not in ('false', '0'), geometry.rejected)
+                   creator, engine, version, rotated or page.get('mirrored', 'false') not in ('false', '0'), geometry.rejected)

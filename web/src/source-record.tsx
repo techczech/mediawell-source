@@ -12,10 +12,13 @@ import type { Anchor } from './playlists';
 import { fieldWords, waitingWords, type RecordRead } from './files-record-reads';
 import { originalWords } from './files-record';
 import { RecognitionProvenance } from './recognition-provenance';
+import type { Command } from './session-types';
+import type { PageXmlTarget } from './page-xml-review';
 import './source-record.css';
 
 /** Where the record panel leads, given by the app: triage for a waiting result, and back to where the item was opened from. */
 export type SourceRoutes = {
+  onPageXmlCommands?: (commands: Command[]) => void;
   /** Review proposal: Process and triage, at `taskId`, the task with most of this item's waiting results, when the record names one. */
   onReview?: (taskId?: string) => void;
   /** Back to the place the item was opened from (Explore, or triage), when it was not Files. */
@@ -29,6 +32,7 @@ export type SourceRoutes = {
 /** What a viewer shows beside its evidence: the record of the item in view, and whether its original can be reached. */
 export type SourceEvidence = SourceRoutes & {
   read: RecordRead;
+  pageXml?: PageXmlTarget;
   /** The original's folder is disconnected: the evidence area says so instead of showing the original. */
   away: { folderName: string; onReconnect: () => void; reconnecting: boolean } | null;
   /** The playlists and galleries that include this item, and its links (playlists.tsx), drawn after its categories. */
@@ -57,10 +61,12 @@ export function recordStructure(record: ItemRecord): string {
 
 // ---- the panel ----
 function Machine({ record }: { record: ItemRecord }) {
-  return <section className="sr-part" data-part="machine" aria-label="Accepted from models">
-    <h3>Accepted from models <span className="sr-by machine">Made by a model</span></h3>
+  const imported = record.accepted.some(entry => entry.pageXml);
+  const label = imported ? 'Accepted results' : 'Accepted from models';
+  return <section className="sr-part" data-part="machine" aria-label={label}>
+    <h3>{label}{!imported && <span className="sr-by machine">Made by a model</span>}</h3>
     {record.accepted.length === 0
-      ? <p className="sr-none">No accepted description. No model result has been added.</p>
+      ? <p className="sr-none">{record.pageXmlProposal ? 'No accepted reading.' : 'No accepted description. No model result has been added.'}</p>
       : record.accepted.map(entry => <div key={entry.field} className="sr-entry">
         <h4>{heading(entry.field)}</h4>
         {/* Plain text: rendered as a text node, never as markup. */}
@@ -98,7 +104,7 @@ function Categories({ record }: { record: ItemRecord }) {
 }
 
 /** The readable record beside the evidence. The item's kind names it on the first line, before the record is read too. */
-export function SourceRecord({ item, evidence }: { item: CollectionItem; evidence: SourceEvidence }) {
+export function SourceRecord({ item, evidence, readingReview }: { item: CollectionItem; evidence: SourceEvidence; readingReview?: ReactNode }) {
   const { read, away, onReview, returnTo, organisation } = evidence;
   const record = read.state === 'ready' ? read.record : null;
   return <aside className="sr" aria-label="Readable record" data-part="record">
@@ -109,7 +115,8 @@ export function SourceRecord({ item, evidence }: { item: CollectionItem; evidenc
       {read.state === 'none' && <p className="sr-none">This item is not in a folder of this vault, so it has no record here.</p>}
       {record && <>
         <Machine record={record} />
-        <Waiting pending={record.pending} taskId={record.pendingTasks?.[0]?.taskId} onReview={onReview} />
+        {readingReview}
+        <Waiting pending={record.pending - (record.pageXmlProposal ? 1 : 0)} taskId={record.pendingTasks?.[0]?.taskId} onReview={onReview} />
         <Person record={record} />
         <Categories record={record} />
         {organisation}
