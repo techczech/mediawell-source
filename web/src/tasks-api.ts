@@ -98,6 +98,8 @@ export type TaskBridge = {
   /** Pause the job holding the worker. Main reads which job that is; the window names only its own vault. */
   pauseBlocking?(vault: string): Promise<{ paused: true; vaultName: string; state: string | null }>;
   models(vault: string, kind?: string): Promise<Offers>;
+  importPageXml?(vault: string, path: string): Promise<{saved?: boolean; cancelled?: boolean}>;
+  decidePageXml?(vault: string, path: string, proposal: string, action: 'accept' | 'discard', revision: string): Promise<{saved: boolean; indexPending?: boolean}>;
   find(vaults: string[], request: FindRequest): Promise<FindAnswer>;
   cancelFind(searchId: string): Promise<void>;
   itemRecord?(vault: string, path: string, page?: number): Promise<ItemRecord>;
@@ -516,9 +518,18 @@ export type RecognitionProvenance = {
   engine: string; model_id: string; model_version: string | null; instruction_revision: string; completed_at: string;
   destination: string; engine_version?: string | null; method?: string; record_entry?: string; page?: number | null; stale?: boolean | null; unavailable?: boolean;
 };
-export type AcceptedEntry = { field: string; text: string; model: string; provider: string | null; instructionVersion: string; generatedAt: string; recognition?: RecognitionProvenance };
+export type PageXmlScore = { value: number; scale: string; scope: 'page' | 'line' };
+export type PageXmlDetails = {
+  namespace: string; confidence: PageXmlScore | null; warning: string | null;
+  layout: { width_px: number; height_px: number; lines: {
+    id: string; text: string; confidence: PageXmlScore | null;
+    polygon_px: [number, number][] | null; baseline_px: [number, number][] | null;
+  }[] } | null;
+};
+export type AcceptedEntry = { field: string; text: string; model: string; provider: string | null; instructionVersion: string; generatedAt: string; recognition?: RecognitionProvenance; pageXml?: PageXmlDetails };
 export type ItemRecord = {
   transcript?: { text: string; model: string } | null;
+  pageXmlProposal?: { id: string; text: string; recognition: RecognitionProvenance; details: PageXmlDetails | null; activeChanged: boolean };
   path: string; kind: Kind; original: 'available' | 'missing' | 'changed' | 'away'; accepted: AcceptedEntry[]; pending: number;
   /** The tasks the waiting results came from, most first. A result with no task is counted in `pending` only. Absent from older engines. */
   pendingTasks?: { taskId: string; count: number }[];

@@ -3,7 +3,7 @@
 // (mediawell-browse-state); this view keeps no selection of its own. Pictures are the engine's
 // checked previews (at most 1,024 pixels); documents, recordings and other files are named
 // truthfully, with no simulated reader or player.
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { ChevronLeft, ChevronRight, FileWarning } from 'lucide-react';
 import type { CollectionItem } from './mediawell-browse-state';
 import type { PreviewQueue } from './mediawell-browse-previews';
@@ -27,15 +27,19 @@ const NO_PICTURE: Partial<Record<CollectionItem['kind'], string>> = {
   unsupported: 'MultiWell has no view for this kind of file.',
 };
 
-export function Picture({ item, queue, rootUnavailable, onReopen }: { item: CollectionItem; queue: PreviewQueue; rootUnavailable: boolean; onReopen?: () => void }) {
+export function Picture({ item, queue, rootUnavailable, onReopen, overlay }: { item: CollectionItem; queue: PreviewQueue; rootUnavailable: boolean; onReopen?: () => void; overlay?: PictureOverlay }) {
   const [attempt, setAttempt] = useState(0);
-  return <PictureAttempt key={`${item.id}:${attempt}`} item={item} queue={queue} rootUnavailable={rootUnavailable} onRetry={() => setAttempt(value => value + 1)} onReopen={onReopen} />;
+  return <PictureAttempt key={`${item.id}:${attempt}`} item={item} queue={queue} rootUnavailable={rootUnavailable} overlay={overlay} onRetry={() => setAttempt(value => value + 1)} onReopen={onReopen} />;
 }
 
-function PictureAttempt({ item, queue, rootUnavailable, onRetry, onReopen }: { item: CollectionItem; queue: PreviewQueue; rootUnavailable: boolean; onRetry: () => void; onReopen?: () => void }) {
+type PictureOverlay = (image: HTMLImageElement | null) => ReactNode;
+
+function PictureAttempt({ item, queue, rootUnavailable, onRetry, onReopen, overlay }: { item: CollectionItem; queue: PreviewQueue; rootUnavailable: boolean; onRetry: () => void; onReopen?: () => void; overlay?: PictureOverlay }) {
   const preview = usePreview(queue, item.id, item.previewUrl);
+  const [image, setImage] = useState<HTMLImageElement | null>(null);
   if (preview?.state === 'ready') return <figure className="mw-picture-figure">
-    <img src={preview.url} alt={item.name} draggable={false} />
+    <img ref={overlay ? setImage : undefined} src={preview.url} alt={item.name} draggable={false} />
+    {overlay?.(image)}
     {rootUnavailable && <figcaption className="mw-picture-cached" role="status">Cached preview. The original is unavailable while its folder is unavailable.</figcaption>}
   </figure>;
   const unreadable = item.availability !== 'available' || rootUnavailable || preview?.state === 'failed' || (item.kind === 'image' && item.previewState === 'failed');

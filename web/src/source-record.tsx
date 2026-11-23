@@ -12,6 +12,8 @@ import type { Anchor } from './playlists';
 import { fieldWords, useItemRecord, waitingWords, type RecordRead } from './files-record-reads';
 import { originalWords } from './files-record';
 import { RecognitionProvenance, readingWords } from './recognition-provenance';
+import type { Command } from './session-types';
+import type { PageXmlTarget } from './page-xml-review';
 import './source-record.css';
 
 /** Where the record panel leads, given by the app: triage for a waiting result, and back to where the item was opened from. */
@@ -26,6 +28,7 @@ export type SourceRoutes = {
   onOpenAnchor?: (anchor: Anchor) => void;
   /** A playlist or gallery that includes this item, opened where it is kept: Organise, or Explore. */
   onOpenOrganisation?: (entry: Organisation) => void;
+  onPageXmlCommands?: (commands: Command[]) => void;
 };
 
 /** What a viewer shows beside its evidence: the record of the item in view, and whether its original can be reached. */
@@ -38,6 +41,8 @@ export type SourceEvidence = SourceRoutes & {
   organisation?: ReactNode;
   /** Add to playlist… and Link to… for the place in view: a moment, a page or slide, or none for a whole item. A viewer outside a vault has none. */
   actions?: (place: SourcePlace | undefined, look: { className: string; up?: boolean; start?: boolean }) => ReactNode;
+  pageXml?: PageXmlTarget;
+  readingReview?: ReactNode;
 };
 
 // ---- words ----
@@ -60,10 +65,12 @@ export function recordStructure(record: ItemRecord): string {
 
 // ---- the panel ----
 function Machine({ record }: { record: ItemRecord }) {
-  return <section className="sr-part" data-part="machine" aria-label="Accepted from models">
-    <h3>Accepted from models <span className="sr-by machine">Made by a model</span></h3>
+  const imported = record.accepted.some(entry => entry.pageXml);
+  const label = imported ? 'Accepted results' : 'Accepted from models';
+  return <section className="sr-part" data-part="machine" aria-label={label}>
+    <h3>{label}{!imported && <span className="sr-by machine">Made by a model</span>}</h3>
     {record.accepted.length === 0
-      ? <p className="sr-none">No accepted description. No model result has been added.</p>
+      ? <p className="sr-none">{record.pageXmlProposal ? 'No accepted reading.' : 'No accepted description. No model result has been added.'}</p>
       : record.accepted.map(entry => <div key={entry.field} className="sr-entry">
         <h4>{heading(entry.field)}</h4>
         {/* Plain text: rendered as a text node, never as markup. */}
@@ -120,7 +127,8 @@ export function SourceRecord({ item, evidence, page }: { item: CollectionItem; e
       {record && <>
         {staleCitation && <p className="sr-none" role="status">The cited reading is no longer current. Search again for the current reading.</p>}
         <Machine record={record} />
-        <Waiting pending={record.pending} taskId={record.pendingTasks?.[0]?.taskId} onReview={onReview} />
+        {evidence.readingReview}
+        <Waiting pending={record.pending - (record.pageXmlProposal ? 1 : 0)} taskId={record.pendingTasks?.[0]?.taskId} onReview={onReview} />
         <Person record={record} />
         <Categories record={record} />
         {organisation}

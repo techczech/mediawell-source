@@ -140,6 +140,10 @@ class ProposalError(RecordError):
     pass
 
 
+class RecordFull(RecordError):
+    """The updated record exceeds the write size limit."""
+
+
 class TooLarge(RecordError):
     """An original is larger than the caller will read; nothing was returned."""
 
@@ -944,8 +948,13 @@ class Record:
         recorded = {e.get('id') for e in [entry.get('active') or {}, *entry.get('earlier', [])]}
         if rev['id'] not in recorded:
             raise ProposalError('the revision could not be recorded; the proposal is kept')
+        self.remove_proposal(pid)
+
+    def remove_proposal(self, pid: str) -> None:
+        """Remove a proposal after its explicit disposition."""
+        self._writable()
         proposals = self.meta['proposals']
-        proposals.remove(p)
+        proposals.remove(self._proposal(pid))
         if not proposals:
             del self.meta['proposals']
 
@@ -1198,7 +1207,9 @@ class RecordStore:
             dir_fd = _walk(root_fd, inside[:-1])
             try:
                 try:
-                    fd = os.open(inside[-1], os.O_RDONLY | os.O_NOFOLLOW | getattr(os, 'O_CLOEXEC', 0), dir_fd=dir_fd)
+                    # A regular file is unchanged by O_NONBLOCK. A substituted FIFO cannot hold this open.
+                    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0)
+                    fd = os.open(inside[-1], flags, dir_fd=dir_fd)
                 except OSError as exc:
                     if exc.errno == errno.ELOOP:
                         raise ContainmentError('original is a symlink') from exc
@@ -1435,7 +1446,7 @@ class RecordStore:
             _validate_item(record.meta, '/'.join(parts[:-1] + (parts[-1][:-3],)))
         data = _dump(record.meta, record.body)
         if len(data) > MAX_RECORD_BYTES:
-            raise RecordError('record is too large')
+            raise RecordFull('record is too large')
         beside_copy = parts[0] in self._beside_folders
         if beside_copy and not self._original_exists(record.meta['path']):
             raise ContainmentError('no copied file beside which to write')

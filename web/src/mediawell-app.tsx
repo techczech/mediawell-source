@@ -133,8 +133,9 @@ export default function MediaWellApp() {
   /** The three places of an open vault, as commands (View menu and palette), keyless by default. */
   // Accept, Reject and Next, offered by the triage view while it shows and can act.
   const [triageCommands,setTriageCommands]=useState<Command[]>([]);
+  const [pageXmlCommands,setPageXmlCommands]=useState<Command[]>([]);
   const placeCommands: Command[]=inVault? [
-    ...(place==='models'? triageCommands:[]),
+    ...(place==='models'? triageCommands:place==='files'? pageXmlCommands:[]),
     { id: 'place-files',label: 'Show Files',shortcut: '',run: () => setPlace('files') },
     { id: 'place-process',label: 'Show Process and triage',shortcut: '',run: () => openProcess() },
     { id: 'place-explore',label: 'Show Explore',shortcut: '',run: () => { setFindQuery(''); setFindMethod('meaning'); setPlace('find'); } },
@@ -162,6 +163,7 @@ export default function MediaWellApp() {
     // A link's other end opens at its place, keeping the way back the item in view had.
     onOpenAnchor: (anchor: Anchor) => { if(openedId) void openSaved(openedId,anchor,findHere,(item,hit) => showItem(item,hit,cameFrom)); },
     onOpenOrganisation: entry => { setFindQuery(''); setFindMethod('meaning'); setFindStart(entry.type==='gallery'? { gallery: entry }:{ playlist: entry.id }); app.browse.setMode('gallery'); setPlace('find'); },
+    onPageXmlCommands: setPageXmlCommands,
   };
   useEffect(() => { if(place!=='find') setFindStart(null); },[place]);
   const showItem=(item: CollectionItem,hit: FindHit|null,from: 'find'|'models'|null=null,page?: number) => {

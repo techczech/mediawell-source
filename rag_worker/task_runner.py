@@ -15,14 +15,14 @@ from .task_reports import TaskReceipts
 from .task_scope import readable
 from .task_store import TaskError, TaskStore
 from .vault_index import SearchGuard, VaultNotOpen, indexes
-from .vault_record import ConflictError, CorruptRecord, FutureSchema, RecordError, RecordStore
+from .vault_record import ConflictError, CorruptRecord, FutureSchema, RecordError, RecordFull, RecordStore
 
 # Record reads: they take the record folder and the stored folder ids, and reach an original only in a folder that is here.
 # Saved organisation is kept in the record folder, so it goes the same way: a gallery stays readable, and can be
 # changed, while one of the vault's folders is away (organisation_store.py).
 ORGANISE_VERBS = frozenset({'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories'})
 ITEM_RECORD_VERBS = frozenset({'itemRecord', 'recordStates'})
-RECORD_VERBS = ITEM_RECORD_VERBS | ORGANISE_VERBS
+RECORD_VERBS = ITEM_RECORD_VERBS | ORGANISE_VERBS | {'decidePageXml'}
 
 
 @dataclass(frozen=True)
@@ -213,6 +213,7 @@ VERBS = {'archiveItems': ('offset', 'tag', 'kinds'), 'reviewItems': ('taskId', '
          'searchPlan': (), 'searchReadiness': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',),
          'itemRecord': ('path', 'page'), 'recordStates': ('paths',),
          'organisations': (), 'saveOrganisation': ('entry', 'revision'), 'removeOrganisation': ('id', 'revision'), 'setCategories': ('path', 'tags', 'revision')}
+VERBS.update(importPageXml=('path', 'xml'), decidePageXml=('path', 'proposalId', 'action', 'revision'))
 # These reads do not admit work. Folder walks and readiness hold no control lock (browse_api).
 READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt', 'receipts'})
 
@@ -232,7 +233,7 @@ def handle(manager, place, verb, args):
     try:
         with (record_store if record_read else vault_store)(place) as store:
             watch = partial(_watch, place)
-            if record_read or verb in ('archiveItems', 'reviewItems', 'decideProposal'):
+            if record_read or verb in ('archiveItems', 'reviewItems', 'decideProposal', 'importPageXml'):
                 target = TaskRecordViews(place, store, TaskStore(store), watch)
             elif verb in ('receipt', 'receipts'):
                 target = TaskReceipts(place, store, TaskStore(store), watch)
@@ -242,8 +243,12 @@ def handle(manager, place, verb, args):
     except VaultNotOpen as error:
         raise TaskError(str(error)) from None
     except ConflictError:
+        if verb == 'importPageXml':
+            raise TaskError("This picture's record changed on disk. Try the import again.") from None
         raise TaskError('Your tasks changed on disk. Try again.') from None
     except (CorruptRecord, FutureSchema):
         raise TaskError('Your saved tasks could not be read. MultiWell has not changed them.') from None
-    except (OSError, RecordError):
+    except (OSError, RecordError) as error:
+        if verb in ('importPageXml', 'decidePageXml') and isinstance(error, RecordFull):
+            raise TaskError('The record for this picture is full.') from None
         raise TaskError('The record folder could not be used. Check that its disk is connected.') from None

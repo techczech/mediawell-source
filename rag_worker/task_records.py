@@ -7,6 +7,7 @@ import os
 import time
 
 from .organisation_store import Organisation
+from . import page_xml_import
 from .task_execution import NOT_READ
 from .recognition import MAX_TEXT as MAX_RECOGNITION_TEXT, READ_TEXT, is_reading_field, page_of_field, reading_field
 from .task_store import TaskError
@@ -280,6 +281,14 @@ class TaskRecordViews:
         indexed = indexes.refresh_record_item(self.place.vault_id, self.store, path)
         return {'saved': True, 'indexPending': not indexed} if reading else {'saved': True}
 
+    def importPageXml(self, path=None, xml=None):
+        check_rel(path)
+        return page_xml_import.import_page_xml(self.store, path, xml, self._watch)
+
+    def decidePageXml(self, path=None, proposalId=None, action=None, revision=None):
+        self._item_path(path)
+        return page_xml_import.decide_page_xml(self.store, self.place.vault_id, path, proposalId, action, revision, self._watch)
+
     # -- saved organisation (organisation_store.py): galleries, playlists and links, and a person's categories
     def _organisation(self):
         return Organisation(self.store, self.place.members, lambda path: indexes.refresh_record_item(self.place.vault_id, self.store, path))
@@ -397,6 +406,23 @@ class TaskRecordViews:
                  and active.get('input_digest') == record.meta['fingerprint']
                  and original != 'changed' and (checked or original in ('away', 'missing'))
                  and isinstance(transcript, str) and len(transcript) <= MAX_TEXT and cues_of(transcript))
+        if details := page_xml_import.display_details((entries.get(READ_TEXT, {}).get('active') or {}).get('page_xml')):
+            for entry in accepted:
+                if entry['field'] == READ_TEXT and 'recognition' in entry:
+                    entry['pageXml'] = details
+                    break
+        imported = page_xml_import.proposal_of(record)
+        import_view = None
+        if imported:
+            info = imported.get('recognition') or {}
+            import_view = {
+                'id': imported['id'], 'text': capped(imported.get('text'), MAX_RECOGNITION_TEXT),
+                'recognition': {key: info.get(key) for key in ('engine', 'model_id', 'engine_version', 'model_version',
+                                                              'method', 'completed_at', 'destination')}
+                               | {'instruction_revision': info.get('instruction_revision') or ''},
+                'details': page_xml_import.display_details(imported.get('page_xml')),
+                'activeChanged': imported.get('expected_active') != (entries.get(READ_TEXT, {}).get('active') or {}).get('id'),
+            }
         return {'transcript': {'text': transcript, 'model': capped(active.get('model'), 200)} if timed else None,
                 'path': path, 'kind': kind, 'original': original, 'checked': checked,
                 'accepted': accepted, 'pending': len(pending), 'pendingTasks': pending_tasks,
@@ -404,7 +430,8 @@ class TaskRecordViews:
                 'notes': capped(record.notes if record else ''), 'revision': record._base if record else None, 'shortened': cut[0],
                 # What the record knows the original by: a saved playlist moment or link names the same fingerprint, so
                 # the window can tell an anchor made on other bytes from one made on these (organisation_store.py).
-                'fingerprint': record.meta['fingerprint'] if record else None}
+                'fingerprint': record.meta['fingerprint'] if record else None,
+                **({'pageXmlProposal': import_view} if import_view else {})}
 
     def recordStates(self, paths=None):
         """For gallery captions: which fields each item's record has accepted, and how many results wait.

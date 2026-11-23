@@ -85,10 +85,10 @@ class RecognitionProvenance:
     model_name: str
     model_version: str | None
     connection_label: str
-    instruction_revision: str
+    instruction_revision: str | None
     completed_at: str
     source_revision: str
-    raster_revision: str
+    raster_revision: str | None
     engine_version: str | None = None
     destination: str = 'This Mac'
 
@@ -105,10 +105,11 @@ class RecognitionLayout:
 @dataclass(frozen=True)
 class RecognitionResult:
     state: Literal['complete', 'incomplete']
-    method: Literal['engine', 'vision_transcription']
+    method: Literal['engine', 'vision_transcription', 'page_xml_import']
     text: str
     provenance: RecognitionProvenance
     layout: RecognitionLayout | None = None
+    confidence: dict | None = None
 
 
 def page_of(store, identity, suffix, number=None, *, pdf=None):
