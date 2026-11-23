@@ -15,7 +15,7 @@ from .task_reports import TaskReceipts
 from .task_scope import readable
 from .task_store import TaskError, TaskStore
 from .vault_index import SearchGuard, VaultNotOpen, indexes
-from .vault_record import ConflictError, CorruptRecord, FutureSchema, RecordError, RecordStore
+from .vault_record import ConflictError, CorruptRecord, FutureSchema, RecordError, RecordFull, RecordStore
 
 # Record reads: they take the record folder and the stored folder ids, and reach an original only in a folder that is here.
 # Saved organisation is kept in the record folder, so it goes the same way: a gallery stays readable, and can be
@@ -243,8 +243,12 @@ def handle(manager, place, verb, args):
     except VaultNotOpen as error:
         raise TaskError(str(error)) from None
     except ConflictError:
+        if verb == 'importPageXml':
+            raise TaskError("This picture's record changed on disk. Try the import again.") from None
         raise TaskError('Your tasks changed on disk. Try again.') from None
     except (CorruptRecord, FutureSchema):
         raise TaskError('Your saved tasks could not be read. MultiWell has not changed them.') from None
-    except (OSError, RecordError):
+    except (OSError, RecordError) as error:
+        if verb in ('importPageXml', 'decidePageXml') and isinstance(error, RecordFull):
+            raise TaskError('The record for this picture is full.') from None
         raise TaskError('The record folder could not be used. Check that its disk is connected.') from None

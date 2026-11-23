@@ -140,6 +140,10 @@ class ProposalError(RecordError):
     pass
 
 
+class RecordFull(RecordError):
+    """The updated record exceeds the write size limit."""
+
+
 class TooLarge(RecordError):
     """An original is larger than the caller will read; nothing was returned."""
 
@@ -1442,7 +1446,7 @@ class RecordStore:
             _validate_item(record.meta, '/'.join(parts[:-1] + (parts[-1][:-3],)))
         data = _dump(record.meta, record.body)
         if len(data) > MAX_RECORD_BYTES:
-            raise RecordError('record is too large')
+            raise RecordFull('record is too large')
         beside_copy = parts[0] in self._beside_folders
         if beside_copy and not self._original_exists(record.meta['path']):
             raise ContainmentError('no copied file beside which to write')

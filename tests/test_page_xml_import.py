@@ -6,6 +6,7 @@ import json
 
 from PIL import Image
 
+from rag_worker.page_xml import MAX_XML_BYTES
 from rag_worker.task_runner import find_words, handle
 from rag_worker.task_store import TaskError
 from tests.test_task_runner import Base, ONE, TWO
@@ -103,13 +104,38 @@ class PageXmlImportTests(Base):
         self.assertEqual(reading['text'], READING)
         self.assertEqual(reading['recognition']['method'], 'page_xml_import')
         self.assertEqual(reading['pageXml']['layout']['reading_order'], ['one', 'two'])
-        entry = store.load(self.path).machine_entry('read_text')
-        self.assertEqual([revision['text'] for revision in entry['earlier']], ['Prior reading'])
+        record = store.load(self.path)
+        entry = record.machine_entry('read_text')
+        self.assertEqual([revision['text'] for revision in record.earlier_readings('read_text')], ['Prior reading'])
         self.assertEqual(b64decode(entry['active']['page_xml']['bytes_base64']), raw)
         self.assertEqual(entry['active']['page_xml']['sha256'], sha256(raw).hexdigest())
         self.assertEqual(self.photo.read_bytes(), self.original)
         hits = find_words([self.place()], 'lighthouse')['hits']
         self.assertEqual([(hit['path'], hit['match']['source']) for hit in hits], [(self.path, 'record:read_text')])
+
+    def test_seven_large_imports_keep_earlier_readings_and_bound_the_record(self):
+        store = self.store()
+        record_path = self.record / (self.path + '.md')
+        expected = []
+        sizes = []
+        for number in range(1, 8):
+            reading = f'Reading {number}'
+            raw = document(contents=f'<p:TextRegion id="region"><p:TextEquiv><p:Unicode>{reading}</p:Unicode>'
+                                    '</p:TextEquiv></p:TextRegion>')
+            raw = raw.ljust(MAX_XML_BYTES - 1)
+            expected.append((reading, sha256(raw).hexdigest()))
+            self.assertEqual(self.import_xml(raw), {'saved': True})
+            self.assertEqual(self.decide('accept'), {'saved': True, 'indexPending': False})
+            sizes.append(record_path.stat().st_size)
+
+        self.assertLess(max(sizes), 2 * 1024 * 1024, sizes)
+        record = store.load(self.path)
+        active = record.machine_entry('read_text')['active']
+        self.assertEqual((active['text'], sha256(b64decode(active['page_xml']['bytes_base64'])).hexdigest()), expected[-1])
+        earlier = record.earlier_readings('read_text')
+        self.assertCountEqual([(entry['text'], sha256(b64decode(entry['page_xml']['bytes_base64'])).hexdigest())
+                               for entry in earlier], expected[:-1])
+        print(f'Seven PAGE XML acceptances, item record bytes {sizes}', flush=True)
 
     def test_mismatched_geometry_keeps_text_and_provenance_without_overlays(self):
         metadata = '''<p:Creator>Fixture</p:Creator><p:MetadataItem type="processingStep" name="recognition/text" value="ocrd-fixture">
