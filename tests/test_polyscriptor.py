@@ -2,6 +2,9 @@
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
+import socket
+import subprocess
 from threading import Event, Thread
 from unittest.mock import patch
 from uuid import UUID
@@ -147,7 +150,9 @@ class PolyscriptorJourney(Base):
     def test_check_choose_review_and_accept_supplied_layout(self):
         row = self.add()
         task = self.task(row)
-        self.assertEqual(ps.source.ready(ModelRef(**task['model'])), None)
+        ref = ModelRef(**task['model'])
+        self.assertIsNone(ps.source.ready(ref))
+        self.assertEqual(ps.source.info(ref).recognition_version, MODEL['version'])
         run = self.start(task)
         self.assertEqual(self.work(run)['done'], 1)
         proposal = self.result(run)['result']
@@ -185,6 +190,60 @@ class PolyscriptorJourney(Base):
         self.server.models = [OFFER | {'execution': 'proxy'}, OFFER | {'id': 'line', 'accepts': ['line_image']}]
         self.assertEqual(self.settings('check', self.draft)['models'], [])
         self.assertEqual(self.server.uploads, [])
+
+    def test_accepts_a_server_with_an_established_loopback_peer(self):
+        with socket.create_connection(('127.0.0.1', self.server.server_port), timeout=2):
+            task = self.task(self.add())
+            self.assertEqual(self.work(self.start(task))['done'], 1)
+        self.assertEqual(len(self.server.uploads), 1)
+
+    def test_peer_inspection_refuses_at_check_and_before_upload(self):
+        task = self.task(self.add())
+        before = self.server.requests.copy()
+        real_run = subprocess.run
+
+        for cause in ('non-loopback', 'timeout', 'failed'):
+            def inspect(command, **kwargs):
+                if command[0] != '/usr/sbin/lsof' or '-iTCP' not in command:
+                    return real_run(command, **kwargs)
+                if cause == 'timeout':
+                    raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+                if cause == 'failed':
+                    raise subprocess.CalledProcessError(1, command)
+                fields = (f'p{os.getpid()}\nf6\nn127.0.0.1:{self.server.server_port}\nTST=LISTEN\n'
+                          'f9\nn127.0.0.1:44200->192.0.2.10:8766\nTST=ESTABLISHED\n')
+                return subprocess.CompletedProcess(command, 0, fields, '')
+
+            with self.subTest(cause=cause), patch('rag_worker.local_vision.subprocess.run', side_effect=inspect):
+                checked = self.settings('check', self.draft, 409)
+                self.assertIn('runs on this Mac', checked['detail'])
+                self.assertEqual(self.server.requests, before)
+                run = self.start(task)
+                self.assertEqual(self.work(run)['failed'], 1)
+                self.assertIn('runs on this Mac', self.result(run)['reason'])
+                self.assertEqual(self.server.requests, before + [('GET', '/api/engines')])
+                self.assertEqual(self.server.uploads, [])
+                before = self.server.requests.copy()
+
+    def test_wildcard_listener_explains_how_to_bind_to_loopback(self):
+        fields = f'p{os.getpid()}\ncPython\nf6\nn*:{self.server.server_port}\n'
+        with patch('rag_worker.local_vision.subprocess.run', return_value=subprocess.CompletedProcess([], 0, fields, '')):
+            response = self.settings('check', self.draft, 409)
+        self.assertIn('Start Polyscriptor with --host 127.0.0.1', response['detail'])
+        self.assertEqual(self.server.requests, [])
+
+    def test_damaged_catalogue_has_no_connections_or_models(self):
+        self.add()
+        catalogue = ps._catalogue()
+        for damaged in ('{', '{"connections":{"ps-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":{"models":[null]}},"history":[]}'):
+            with self.subTest(damaged=damaged):
+                catalogue.write_text(damaged)
+                listed = self.http.get(BASE).json()
+                self.assertEqual(listed['connections'], [])
+                self.assertIn('could not be read', listed['issue'])
+                self.assertEqual(ps.source.listing(None), [])
+                self.settings('save', self.draft | {'id': 'ps-' + 'b' * 32}, 409)
+                self.assertEqual(catalogue.read_text(), damaged)
 
     def test_stop_timeout_provider_failure_lost_socket_and_wrong_model_leave_no_reading(self):
         task = self.task(self.add())

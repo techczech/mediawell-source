@@ -12,8 +12,8 @@ from uuid import UUID
 
 import httpx
 
-from .desktop_config import DesktopError, private_json, read_json
-from .local_vision import forwarding, listener
+from .desktop_config import DesktopError, private_json
+from .local_vision import forwarding, listener, local_tcp_peers
 from .recognition import MAX_TEXT, READ_TEXT, RecognitionLayout, recognition_result
 from .storage import DATA, DESKTOP
 from .task_models import ItemFailed, ModelInfo, ModelRef, ModelRefused, THIS_MAC, check_picture
@@ -38,6 +38,9 @@ MAX_CONNECTIONS = 8
 LOCAL_ONLY = 'Use a Polyscriptor server running directly on this Mac at a numeric loopback address, such as http://127.0.0.1:8766.'
 INCOMPATIBLE = 'This server does not advertise the compatible Polyscriptor model-binding protocol. Check the server version.'
 NOT_RUNNING = 'Polyscriptor could not be reached. Start the local server and check the connection again.'
+WILDCARD_BINDING = 'Polyscriptor is listening on all interfaces. Start Polyscriptor with --host 127.0.0.1 and check again.'
+PEER_UNVERIFIED = 'MultiWell could not confirm that Polyscriptor runs on this Mac. Check for forwarded ports and tunnels, then try again.'
+SETTINGS_UNREADABLE = 'Saved Polyscriptor settings could not be read. Restore the settings file and reopen Settings.'
 NOT_READY = 'The selected Polyscriptor model is no longer ready. Prepare it on the server, then check the connection in Settings.'
 MISSING = 'The Polyscriptor selection changed. Check the connection in Settings and choose an offered model again.'
 BAD_RESULT = 'Polyscriptor returned an invalid reading or layout. Check the server version and try again.'
@@ -58,16 +61,21 @@ def local_origin(value):
     return value
 
 
-def _listener(origin):
+def _listener(origin, *, wildcard=False):
     host, port = local_origin(origin).removeprefix('http://').rsplit(':', 1)
-    return listener(int(port), SERVER_PROCESSES, host=host.strip('[]'))
+    return listener(int(port), SERVER_PROCESSES, host=host.strip('[]'), wildcard=wildcard)
 
 
 def _local_peer(origin):
     owner = _listener(origin)
     if not owner:
-        raise DesktopError(NOT_RUNNING)
+        raise DesktopError(WILDCARD_BINDING if _listener(origin, wildcard=True) else NOT_RUNNING)
     return owner
+
+
+def _confirm_local(owner, origin):
+    if not local_tcp_peers(owner, local_origin(origin).removeprefix('http://')):
+        raise DesktopError(PEER_UNVERIFIED)
 
 
 def _text(value, limit):
@@ -97,18 +105,50 @@ def _catalogue():
 
 
 def _settings():
-    state = read_json(_catalogue(), {})
-    return state if isinstance(state, dict) else {}
+    try:
+        with _catalogue().open('rb') as stream:
+            raw = stream.read(MAX_REPLY + 1)
+        if len(raw) > MAX_REPLY:
+            return None
+        state = json.loads(raw)
+        rows, entries = state['connections'], state['history']
+        if not isinstance(rows, dict) or len(rows) > MAX_CONNECTIONS or not isinstance(entries, list) or len(entries) > 100:
+            return None
+        if any(not _valid_connection(id, row) for id, row in rows.items()):
+            return None
+        if any(not isinstance(entry, dict) or type(entry.get('time')) not in (int, float)
+               or not 0 <= entry['time'] < float('inf') for entry in entries):
+            return None
+        return state
+    except FileNotFoundError:
+        return {'connections': {}, 'history': []}
+    except (OSError, KeyError, TypeError, ValueError, RecursionError, DesktopError):
+        return None
+
+
+def _valid_connection(id, row):
+    if (not CONNECTION_ID.fullmatch(id) or not isinstance(row, dict)
+            or row.keys() != {'id', 'label', 'origin', 'local', 'has_key', 'models'}
+            or row['id'] != id or row['local'] is not True or type(row['has_key']) is not bool
+            or not _text(row['label'], 80) or not isinstance(row['models'], list) or len(row['models']) > MAX_MODELS):
+        return False
+    local_origin(row['origin'])
+    for model in row['models']:
+        if not isinstance(model, dict) or not isinstance(model.get('engine'), str) or model['engine'] not in LOCAL_ENGINES:
+            return False
+        if _model_details(model) != model:
+            return False
+    return True
 
 
 def connections():
-    rows = _settings().get('connections')
-    return rows if isinstance(rows, dict) else {}
+    state = _settings()
+    return state['connections'] if state is not None else {}
 
 
 def history():
-    entries = _settings().get('history')
-    return entries if isinstance(entries, list) else []
+    state = _settings()
+    return state['history'] if state is not None else []
 
 
 def _snapshot(connection):
@@ -117,7 +157,10 @@ def _snapshot(connection):
 
 
 def saved_connections():
-    return {'connections': [_snapshot(row) for row in connections().values()]}
+    state = _settings()
+    if state is None:
+        return {'connections': [], 'issue': SETTINGS_UNREADABLE}
+    return {'connections': [_snapshot(row) for row in state['connections'].values()]}
 
 
 def _connection(id):
@@ -182,6 +225,18 @@ def _client(key=None):
     return httpx.AsyncClient(follow_redirects=False, trust_env=False, headers=headers)
 
 
+def _model_details(model):
+    id, version, name, ready = (model.get(field) for field in ('id', 'version', 'name', 'ready'))
+    if (not isinstance(id, str) or not MODEL_ID.fullmatch(id) or not isinstance(version, str)
+            or not MODEL_ID.fullmatch(version) or not _text(name, 120) or type(ready) is not bool):
+        raise DesktopError(INCOMPATIBLE)
+    material = model.get('material') if isinstance(model.get('material'), list) else []
+    scripts = model.get('scripts') if isinstance(model.get('scripts'), list) else []
+    return {'id': id, 'version': version, 'name': name, 'engine': model['engine'], 'ready': ready,
+            'material': [kind for kind in ('print', 'handwriting') if kind in material],
+            'scripts': [script for script in scripts[:12] if _text(script, 40)]}
+
+
 def _inventory(value):
     if (not isinstance(value, dict) or value.get('protocol') != PROTOCOL or value.get('revision') != UPSTREAM_REVISION
             or not isinstance(value.get('models'), list) or len(value['models']) > MAX_MODELS):
@@ -195,15 +250,7 @@ def _inventory(value):
                 or forwarding(model) or not isinstance(accepts, list) or 'page_image' not in accepts
                 or not isinstance(formats, list) or 'structured' not in formats):
             continue
-        id, version, name, ready = (model.get(field) for field in ('id', 'version', 'name', 'ready'))
-        if (not isinstance(id, str) or not MODEL_ID.fullmatch(id) or not isinstance(version, str)
-                or not MODEL_ID.fullmatch(version) or not _text(name, 120) or type(ready) is not bool):
-            raise DesktopError(INCOMPATIBLE)
-        material = model.get('material') if isinstance(model.get('material'), list) else []
-        scripts = model.get('scripts') if isinstance(model.get('scripts'), list) else []
-        models.append({'id': id, 'version': version, 'name': name, 'engine': engine, 'ready': ready,
-                       'material': [kind for kind in ('print', 'handwriting') if kind in material],
-                       'scripts': [script for script in scripts[:12] if _text(script, 40)]})
+        models.append(_model_details(model))
     if len({(row['engine'], row['id'], row['version']) for row in models}) != len(models):
         raise DesktopError(INCOMPATIBLE)
     return models
@@ -249,15 +296,20 @@ def check(label, origin, local, key=None):
         raise DesktopError('Give the engine server a short connection name.')
 
     async def probe():
+        owner = _local_peer(origin)
+        _confirm_local(owner, origin)
         async with _client(key) as client:
-            return await _discover(client, origin, owner=_local_peer(origin))
+            return await _discover(client, origin, owner=owner)
     return {'label': label, 'origin': origin, 'local': True, 'has_key': key is not None, 'models': asyncio.run(probe())}
 
 
 def save(id, label, origin, local, has_key):
     if local is not True:
         raise DesktopError(LOCAL_ONLY)
-    rows = connections()
+    state = _settings()
+    if state is None:
+        raise DesktopError(SETTINGS_UNREADABLE)
+    rows = state['connections']
     if id in rows or len(rows) >= MAX_CONNECTIONS:
         raise DesktopError('Remove an unused engine server connection before adding another.')
     connection = {'id': id, 'origin': local_origin(origin), 'has_key': has_key}
@@ -382,6 +434,8 @@ async def _read(ref, request, connection, model):
         raster = page.read_raster()
         check_picture(len(raster))
         name = 'page.png' if page.mime == 'image/png' else 'page.jpg'
+        check()
+        _confirm_local(owner, origin)
         status, uploaded = await send('POST', '/api/image/upload', files={'file': (name, raster, page.mime)})
         size = (uploaded.get('width'), uploaded.get('height')) if isinstance(uploaded, dict) else ()
         if (status != 200 or size != (page.width_px, page.height_px) or any(type(side) is not int for side in size)):
@@ -442,6 +496,7 @@ class PolyscriptorSource:
     def info(self, ref):
         row, model = _selected(ref)
         return ModelInfo(model['name'], frozenset({'image'}), THIS_MAC, outputs=frozenset({READ_TEXT}),
+                         recognition_version=model['version'],
                          recognition_connection={'id': row['id'], 'label': row['label'],
                                                  **{field: model[field] for field in ('engine', 'material', 'scripts')}})
 

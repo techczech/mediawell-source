@@ -8,7 +8,7 @@ type Model = {
 type Draft = { label: string; origin: string; local: boolean; key?: string };
 type Probe = Omit<Draft, 'key'> & { has_key: boolean; models: Model[] };
 type Connection = Probe & { id: string };
-type Connections = { connections: Connection[] };
+type Connections = { connections: Connection[]; issue?: string };
 
 export type PolyscriptorBridge = {
   (action: 'list'): Promise<Connections>;
@@ -35,9 +35,15 @@ export function PolyscriptorSettings({ api, startAdding }: { api: PolyscriptorBr
   const [removing, setRemoving] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
+  const [catalogueIssue, setCatalogueIssue] = useState('');
   useEffect(() => {
     let open = true;
-    void api('list').then(value => { if (open) setRows(value.connections); },
+    void api('list').then(value => {
+      if (open) {
+        setRows(value.connections);
+        setCatalogueIssue(value.issue ?? '');
+      }
+    },
       error => { if (open) setError(vaultRefusal(error, 'Engine servers could not be listed. Reopen Settings and try again.')); });
     return () => { open = false; };
   }, [api]);
@@ -58,6 +64,7 @@ export function PolyscriptorSettings({ api, startAdding }: { api: PolyscriptorBr
 
   return <section className="mw-model-purpose" data-purpose="engine-servers">
     <h3>Engine servers</h3>
+    {catalogueIssue && <p role="alert">{catalogueIssue}</p>}
     {error && <p role="alert">{error}</p>}
     {rows?.map(row => <article key={row.id} className="mw-model-setting">
       <div>
@@ -79,8 +86,8 @@ export function PolyscriptorSettings({ api, startAdding }: { api: PolyscriptorBr
         </> : <button disabled={busy} onClick={() => setRemoving(row.id)}>Remove…</button>}
       </div>
     </article>)}
-    {!draft && rows && <button disabled={busy} onClick={() => { setDraft(DEFAULT); setError(''); }}>Add engine server…</button>}
-    {draft && <div className="mw-model-setting mw-recognition-add">
+    {!draft && rows && !catalogueIssue && <button disabled={busy} onClick={() => { setDraft(DEFAULT); setError(''); }}>Add engine server…</button>}
+    {draft && !catalogueIssue && <div className="mw-model-setting mw-recognition-add">
       <div>
         <b>Polyscriptor</b>
         <label>Connection name<input value={draft.label} maxLength={80} disabled={busy} onChange={event => edit({ label: event.target.value })} /></label>
@@ -88,7 +95,7 @@ export function PolyscriptorSettings({ api, startAdding }: { api: PolyscriptorBr
         <label>API key (optional)<input type="password" autoComplete="off" value={draft.key ?? ''} maxLength={1024} disabled={busy}
           onChange={event => edit({ key: event.target.value || undefined })} /></label>
         <label><input type="checkbox" checked={draft.local} disabled={busy} onChange={event => edit({ local: event.target.checked })} />
-          This server and its recognition models run directly on this Mac.</label>
+          This server and its recognition models run directly on this Mac. A forwarded port or tunnel to another computer does not count.</label>
         <p>Prepare models on the server first. Checking the connection sends no pictures.</p>
         {probe && <div role="status" aria-label="Polyscriptor models"><Inventory models={probe.models} /></div>}
       </div>

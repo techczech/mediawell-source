@@ -118,6 +118,7 @@ class ModelInfo:
     outputs: frozenset[str] = DEFAULT_OUTPUTS
     recognition_connection: dict | None = field(default=None, kw_only=True)
     packages_ready: bool | None = None
+    recognition_version: str | None = None
 
 
 @dataclass(frozen=True)
