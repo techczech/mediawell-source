@@ -86,6 +86,12 @@ async function checkFixture(fixture, index, { chrome, dist, scratch, env }) {
 
   const page = pathToFileURL(join(dist, fixture));
   page.hash = 'check';
+  if (fixture === 'src/vault-screens.test.html') {
+    const runner = join(root, 'desktop/tests/document-screen.browser.cjs');
+    return (await run(process.execPath, [runner, '--check-vault', page.href, join(scratch, `profile-${index}`)], {
+      cwd: root, env, timeout: 140_000,
+    })).trim();
+  }
   const html = await run(chrome, [
     `--user-data-dir=${join(scratch, `profile-${index}`)}`,
     '--allow-file-access-from-files',

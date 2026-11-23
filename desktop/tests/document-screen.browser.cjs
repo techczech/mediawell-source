@@ -110,8 +110,8 @@ function remoteServer() {
   return new Promise(resolve => server.listen(0, '127.0.0.1', () => resolve({ server, hits, port: server.address().port })));
 }
 
-async function browser(profile) {
-  const child = spawn(chromeShell(), ['--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--disable-gpu', '--window-size=1440,960', 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
+async function browser(profile, extra = []) {
+  const child = spawn(chromeShell(), ['--remote-debugging-port=0', `--user-data-dir=${profile}`, '--no-first-run', '--disable-gpu', '--window-size=1440,960', ...extra, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'] });
   const socketUrl = await new Promise((resolve, reject) => {
     let text = '';
     child.stderr.on('data', chunk => { text += chunk; const found = text.match(/DevTools listening on (ws:\S+)/); if (found) resolve(found[1]); });
@@ -390,4 +390,23 @@ async function main() {
     fs.rmSync(scratch, { recursive: true, force: true });
   }
 }
-main().catch(error => { process.stderr.write(error.stack + '\n'); process.exitCode = 1; });
+// The Files-to-PDF journey waits on a real PDF.js worker too. Chrome's virtual clock can
+// exhaust the renderer's page deadlines before that worker has had time on the CPU.
+async function checkVault(pageUrl, profile) {
+  const chrome = await browser(profile, ['--allow-file-access-from-files']);
+  try {
+    await chrome.page('Page.navigate', { url: pageUrl });
+    const result = await chrome.until(`(() => {
+      const node = document.getElementById('result');
+      return node?.dataset.state === 'done' ? node.textContent.trim() : null;
+    })()`, 'Vault renderer fixture', 120_000);
+    process.stdout.write(result + '\n');
+  } finally {
+    chrome.stop();
+  }
+}
+
+const entry = process.argv[2] === '--check-vault'
+  ? checkVault(process.argv[3], process.argv[4])
+  : main();
+entry.catch(error => { process.stderr.write(error.stack + '\n'); process.exitCode = 1; });
