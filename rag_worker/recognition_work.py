@@ -157,10 +157,14 @@ def active_reading(record, field):
     return ((record.machine_entry(field) or {}).get('active') or {}) if record else {}
 
 
-def run_kept(record, field, run_id):
+def run_kept(record, field, run_id, *, resumed=False):
     entry = (record.machine_entry(field) or {}) if record else {}
-    return any(candidate.get('recognition_run') == run_id and candidate.get('field', field) == field
-               for candidate in [entry.get('active') or {}, *entry.get('earlier', []), *(record.proposals if record else [])])
+    found = any(candidate.get('recognition_run') == run_id and candidate.get('field', field) == field
+                for candidate in [entry.get('active') or {}, *entry.get('earlier', []), *(record.proposals if record else [])])
+    if found or not resumed or record is None:
+        return found
+    from .recognition_storage import archived_run
+    return archived_run(record, field, run_id)
 
 
 def keep_proposal(store, identity, run, field, result, check, record=None):

@@ -134,20 +134,33 @@ def archive(record, field, revision, *, discarded=False):
     _write(record, directory, ident + '.json', value)
 
 
+def _archive_entries(record, directory):
+    try:
+        with _shelf(record, directory) as fd:
+            for name in sorted(os.listdir(fd)):
+                if not name.endswith('.json') or not _ID.fullmatch(name[:-5]):
+                    continue
+                raw = _read_at(fd, name)
+                if raw is not None:
+                    revision = _read_json(raw)
+                    if revision.get('id') != name[:-5]:
+                        raise CorruptRecord('invalid reading revision identity')
+                    yield revision
+    except FileNotFoundError:
+        pass
+
+
+def archived_run(record, field, run_id):
+    """A resumed plan can find decisions already moved out of the item record."""
+    return any(revision.get('recognition_run') == run_id
+               for prefix in ('accepted-', 'discarded-')
+               for revision in _archive_entries(record, prefix + field))
+
+
 def earlier_readings(record, field, entry, *, with_bodies=True):
     """Recover earlier accepted readings, including ones in older inline records."""
     current = (entry.get('active') or {}).get('id')
     earlier = {revision['id']: revision for revision in entry.get('earlier', [])}
-    try:
-        with _shelf(record, 'accepted-' + field) as fd:
-            for name in sorted(os.listdir(fd)):
-                if name.endswith('.json') and _ID.fullmatch(name[:-5]) and name[:-5] != current:
-                    raw = _read_at(fd, name)
-                    if raw is not None:
-                        revision = _read_json(raw)
-                        if revision.get('id') == name[:-5]:
-                            earlier[revision['id']] = revision
-    except FileNotFoundError:
-        pass
+    earlier.update((revision['id'], revision) for revision in _archive_entries(record, 'accepted-' + field))
     values = [revision for ident, revision in earlier.items() if ident != current]
     return [reading_value(record, revision) for revision in values] if with_bodies else values

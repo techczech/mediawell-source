@@ -244,7 +244,7 @@ class ItemResult:
     reason: str | None = None
 
 
-def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None):
+def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None, resumed=False):
     """One item. Returns what the ledger should say; an exception is a failure of this item, except
     the ones that stop the run."""
     candidate = run['plan']['candidates'][row['candidate']]
@@ -304,7 +304,7 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None):
             raise ItemFailed('The PDF changed after these pages were selected. Start a new run.')
         field = reading_field(number)
         record = store.load(identity.path)
-        if not sample and recognition_work.run_kept(record, field, run['id']):
+        if not sample and recognition_work.run_kept(record, field, run['id'], resumed=resumed):
             return ItemResult('done')
         accepted = recognition_work.active_reading(record, field)
         force = number is not None and run['plan']['scope'].get('pages') == [number]
@@ -422,7 +422,8 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
 
 def _run_items(store, run, cancelled, update, revoked, pdf):
     run_id = run['id']
-    if not run['planned']:
+    resumed = bool(run['planned'])
+    if not resumed:
 
         def halt_planning():
             if pdf is None:
@@ -455,7 +456,7 @@ def _run_items(store, run, cancelled, update, revoked, pdf):
             return
         update(state='processing', phase='task', completed=finished, queued=total)
         try:
-            attempt = _do_item(store, run, row, revoked, cancelled, pdf)
+            attempt = _do_item(store, run, row, revoked, cancelled, pdf, resumed)
             ledger.finish_item(row, attempt.state, attempt.reason, result=attempt.result)
         except _Paused:
             ledger.set_state(run_id, 'paused')
