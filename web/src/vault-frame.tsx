@@ -218,7 +218,8 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
   const focused = open.view.folders.find(folder => folder.state === 'available' && folder.location?.locationId === group?.focus);
   const shown = whole && (whole.counts.media > 0 || whole.phase === 'done') ? plural(whole.counts.media, 'item') + (whole.phase === 'looking' ? ' so far' : '') + (away.length > 0 && !group?.focus ? ' shown' : '') : null;
   // Files: records are read again when the job running here moves on.
-  const refresh = files?.running ? `${files.running.name}:${files.running.done}` : '';
+  const [readingChange, setReadingChange] = useState(0);
+  const refresh = `${readingChange}:${files?.running ? `${files.running.name}:${files.running.done}` : ''}`;
   const captions = useRecordCaptions(open.view.vaultId, open.view, refresh);
   const single = browse.selection.length === 1 ? browse.selected : null;
   const read = useItemRecord(open.view.vaultId, single ? vaultPath(open.view, single) : null, refresh);
@@ -236,11 +237,16 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
   const find = (path: string) => locate(browse, open.view as never, path);
   const itemPath = single ? vaultPath(open.view, single) : null;
   const source: VaultFrame['source'] = item => single && item.id === single.id ? {
-    read, onReview: routes?.onReview, returnTo: routes?.returnTo ?? null,
+    read, readingAnchor: routes?.readingAnchor, onReview: routes?.onReview, returnTo: routes?.returnTo ?? null,
     away: disconnected && home ? { folderName: home.name, onReconnect: () => void session.relocate(home.folderId), reconnecting: !!session.opening } : null,
+    ...(itemPath ? { recordTarget: { vaultId: open.view.vaultId, path: itemPath, refresh } } : {}),
     ...(itemPath && organised.available ? {
       actions: (place, look) => <SourceActions vault={open.view.vaultId} organised={organised} anchor={{ path: itemPath, ...(place ? { place } : {}) }} find={find} look={look} />,
       organisation: <RecordOrganisation organised={organised} path={itemPath} record={read.state === 'ready' ? read.record : null} find={find} onOpenAnchor={routes?.onOpenAnchor} onOpenEntry={routes?.onOpenOrganisation} />,
+    } : {}),
+    onPageXmlCommands: routes?.onPageXmlCommands,
+    ...(itemPath && item.kind === 'image' ? {
+      pageXml: { vault: open.view.vaultId, path: itemPath, refresh: () => setReadingChange(count => count + 1) },
     } : {}),
   } : null;
   return {

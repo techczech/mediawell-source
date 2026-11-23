@@ -69,7 +69,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   runtime.on('state', sweepKeptCopies);
   sweepKeptCopies();
   // Tasks in an open vault, and the schedules that start them. The window names a vault; main says where it is.
-  const tasks = createTaskAuthority({ runtime, vaults, dialog: electron.dialog, window: mainWindow, idleSeconds: () => electron.powerMonitor.getSystemIdleTime() });
+  const tasks = createTaskAuthority({ runtime, vaults, leased, dialog: electron.dialog, window: mainWindow, idleSeconds: () => electron.powerMonitor.getSystemIdleTime() });
   tasks.startSchedule();
   // Keys for the external services, in the Keychain. Hidden tests never reach the Keychain.
   const keychain = hidden ? noKeychain : createKeychain();

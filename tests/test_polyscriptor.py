@@ -1,11 +1,16 @@
 """Settings and Read text task journeys against a synthetic HTTP server."""
 from contextlib import contextmanager
+from email import policy
+from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 import json
 import os
 import socket
 import subprocess
+import sys
 from threading import Event, Thread
+from unittest import skipUnless
 from unittest.mock import patch
 from uuid import UUID
 
@@ -77,8 +82,12 @@ def fake_server():
             if self.headers.get('Cookie') != 'polyscriptor_session=fixture':
                 self.reply(403, {})
             elif self.path == '/api/image/upload':
-                server.uploads.append((self.headers['Content-Type'], data))
-                self.reply(200, {'image_id': IMAGE, 'width': 160, 'height': 100})
+                content_type = self.headers['Content-Type']
+                server.uploads.append((content_type, data))
+                form = BytesParser(policy=policy.default).parsebytes(f'Content-Type: {content_type}\r\n\r\n'.encode() + data)
+                with Image.open(BytesIO(next(form.iter_parts()).get_payload(decode=True))) as raster:
+                    width, height = raster.size
+                self.reply(200, {'image_id': IMAGE, 'width': width, 'height': height})
             elif self.path == '/api/v1/jobs':
                 server.submissions.append(json.loads(data))
                 self.reply(202, {'job_id': JOB, 'status': 'queued'})
@@ -173,6 +182,33 @@ class PolyscriptorJourney(Base):
         self.assertEqual(active['recognition']['model_version'], MODEL['version'])
         self.assertEqual(active['recognition']['layout'], proposal['layout'])
         self.assertEqual(self.photo.read_bytes(), self.original)
+
+    @skipUnless(sys.platform == 'darwin', 'The prepared PDF reader uses macOS PDFKit')
+    def test_full_run_skips_a_pdf_page_accepted_with_the_same_checkpoint(self):
+        from rag_worker.recognition import reading_field
+
+        pdf = self.one / 'scan.pdf'
+        Image.new('RGB', (160, 100), 'white').save(pdf)
+        path = f'{ONE}/{pdf.name}'
+        connection = self.add()
+        task = self.verb('create', spec=spec(name='Read scan', scope={'type': 'item', 'path': path},
+                                           model=connection['models'][0]['ref'], output={'kind': 'read_text'}))
+
+        first = self.verb('run', taskId=task['id'])
+        self.assertEqual(self.work(first['runId'])['done'], 1)
+        item, = self.verb('reviewItems', taskId=task['id'])['items']
+        proposal, = item['proposals']
+        self.verb('decideProposal', taskId=task['id'], path=path, proposalId=proposal['id'],
+                  action='accept', revision=item['revision'])
+        active = self.store().load(path).machine_entry(reading_field(1))['active']
+        self.assertEqual(active['recognition']['model_version'], MODEL['version'])
+        requests = self.server.requests.copy()
+
+        second = self.verb('run', taskId=task['id'])
+        completed = self.work(second['runId'])
+        self.assertEqual((completed['done'], completed['skipped']), (0, 1))
+        self.assertEqual(self.server.requests, requests)
+        self.assertEqual(len(self.server.uploads), 1)
 
     def test_refuses_nonlocal_and_unbound_servers_before_media(self):
         for changes in ({'origin': 'http://localhost:8766'}, {'origin': 'http://192.0.2.1:8766'}, {'local': False}):

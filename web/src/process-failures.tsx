@@ -35,14 +35,16 @@ export const retryCount = (n: number) => `${noun(n, 'displayed item')} selected 
 /** `runId` null: the task's outstanding failures. */
 export type RetryAsk = { taskId: string; runId: string | null; paths: string[] };
 
-export function FailuresView({ vault, work, view, back, original, onRetry }: {
+export function FailuresView({ vault, work, view, back, original, onRetry, onReadText }: {
   vault: string; work: ModelWork; view: ProcessView; back: () => void;
   /** The original behind a vault path, when a folder of this vault lists it now. */
   original?: (path: string) => Original | null;
   /** Review the checked items in Choose files, then retry what is confirmed there. */
   onRetry?: (ask: RetryAsk) => void;
+  onReadText?: (taskId: string) => void;
 }) {
   const task = work.tasks.find(entry => entry.id === view.taskId) ?? (view.runId ? work.tasks.find(entry => entry.lastRun?.runId === view.runId) : undefined);
+  const reading = task?.output.kind === 'read_text';
   const runId = view.runId ?? null;     // null: the task's outstanding failures
   const last = runId && task?.lastRun && task.lastRun.runId === runId ? task.lastRun : null;
   const lastFailed = runId ? last ? last.failed : null : task?.outstandingFailed ?? null;
@@ -79,13 +81,13 @@ export function FailuresView({ vault, work, view, back, original, onRetry }: {
   const total = groups?.length ? groups.reduce((sum, entry) => sum + entry.count, 0) : lastFailed;
   const shown = group ? group.count : total;
   const kinds = [...new Set((page ?? []).map(item => item.kind).filter(Boolean))] as Kind[];
-  const [one, many] = kinds.length ? unitOf(kinds) : ['item', 'items'];
+  const [one, many] = !reading && kinds.length ? unitOf(kinds) : ['item', 'items'];
   const choose = (key: string | null) => { setChosen(key); setOffset(0); };
   const rows = page ?? [];
   const selected = rows.filter(item => checked.has(item.path));
   const toggle = (path: string) => setChecked(was => { const next = new Set(was); if (next.has(path)) next.delete(path); else next.add(path); return next; });
   const going = !!task?.lastRun && [...ACTIVE, 'queued'].includes(task.lastRun.state);
-  const canRetry = !!onRetry && !!task && work.available && !going && !!taskBridge()?.retryItems;
+  const canRetry = !reading && !!onRetry && !!task && work.available && !going && !!taskBridge()?.retryItems;
   const review = () => { if (canRetry && selected.length) onRetry!({ taskId: task!.id, runId, paths: selected.map(item => item.path) }); };
   const nameOf = (path: string) => original?.(path)?.name ?? (path.split('/').pop() || path);
 
@@ -103,16 +105,17 @@ export function FailuresView({ vault, work, view, back, original, onRetry }: {
         {!page && !error && <p role="status">Reading the failed items…</p>}
         {page && !page.length && <p role="status">No failed items {group ? 'with this reason' : runId ? 'in this run' : 'that have not been done since'}.</p>}
         {page && page.length > 0 && <>
-          <div className="pt-actions pf-select">
+          {!reading && <div className="pt-actions pf-select">
             <button type="button" className="vs-btn" disabled={selected.length === rows.length} onClick={() => setChecked(new Set(rows.map(item => item.path)))}>Check all {count(rows.length)} shown</button>
             <button type="button" className="vs-btn" disabled={!selected.length} onClick={() => setChecked(new Set())}>Clear checks</button>
-          </div>
+          </div>}
           <ol className="pt-failures pf-rows" start={offset + 1}>{rows.map((item, n) => {
             const at = original?.(item.path) ?? null;
             return <li key={`${item.path}:${n}`} className="pf-row" data-failure-row data-unreported={unreported(item.reason) || undefined}>
-              <label><input type="checkbox" checked={checked.has(item.path)} onChange={() => toggle(item.path)} data-retry-item /> <b>{nameOf(item.path)}</b></label>
+              {reading ? <b>{nameOf(item.path)}{item.page != null ? ` · page ${item.page}` : ''}</b>
+                : <label><input type="checkbox" checked={checked.has(item.path)} onChange={() => toggle(item.path)} data-retry-item /> <b>{nameOf(item.path)}</b></label>}
               <small>{reasonWords(item.reason)}</small>
-              <button type="button" className="vs-btn sm" disabled={!at} title={at ? undefined : 'Not listed in a connected folder of this vault now.'} onClick={() => at?.open()}>Open original</button>
+              <button type="button" className="vs-btn sm" disabled={!at} title={at ? undefined : 'Not listed in a connected folder of this vault now.'} onClick={() => at?.open(item.page ?? undefined)}>{item.page != null ? `Open page ${item.page}` : 'Open original'}</button>
             </li>;
           })}</ol>
         </>}
@@ -122,12 +125,18 @@ export function FailuresView({ vault, work, view, back, original, onRetry }: {
         </div>
       </section>
       <aside className="pt-next" aria-label="Recover this selection" data-part="4">
+        {reading && task ? <>
+          <h3>Try Read text again</h3>
+          <p>Open the task to try the failed page on its own or start another run.</p>
+          {onReadText && <button type="button" className="vs-btn pri" onClick={() => onReadText(task.id)}>Open Read text task</button>}
+        </> : <>
         <h3>Recover this selection</h3>
         {last && <p>{last.done ? `${noun(last.done, 'result')} ${last.done === 1 ? 'was' : 'were'} produced in this run; a retry keeps ${last.done === 1 ? 'it' : 'them'}.` : 'No results were produced in this run.'}</p>}
         <p className="pt-big" data-retry-count role="status">{retryCount(selected.length)}</p>
         <button type="button" className="vs-btn pri" data-retry-confirm disabled={!canRetry || !selected.length || !!work.busy} onClick={review}>Review selected retry</button>
         {going ? <p>{task!.name} is running or waiting to run. Retry when it has finished.</p>
           : <p>Retry runs this task again on the checked items only, after you review them. It does not rerun the whole scope.</p>}
+        </>}
         <details className="pf-details"><summary>Details</summary>
           <p>Where the run did not report a cause, MultiWell does not guess one. A reason applies to the item it is shown with.</p>
           <p>{runId ? <>Run <code>{runId}</code></> : 'Each item is listed by its latest attempt in any run of this task at its current instructions; one done since is not listed.'}</p>

@@ -10,6 +10,7 @@
 // the engine's own numbers. The page can neither answer it nor see the nonce the engine binds to
 // what was shown, the way it cannot answer Turn off Local only. So there is no verb that says yes.
 import { BrowseRefused, engineJson } from './mediawell-browse.mjs';
+import { readPageXml } from './mediawell-page-xml.mjs';
 
 export const TICK_MS = 120_000;
 const PREPARE_POLL_MS = 1000;
@@ -29,21 +30,22 @@ const VERBS = {
   acceptSample: ['runId'],
   archiveItems: ['offset', 'tag', 'kinds'],
   reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
-  list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId', 'runId'], sample: ['taskId', 'candidates'],
+  list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId', 'runId'], sample: ['taskId', 'candidates', 'sampleTarget'],
   status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset', 'reason'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], receipt: ['taskId'], receipts: [], reask: ['taskId', 'path'],
   failureReasons: ['runId'], retryItems: ['taskId', 'runId', 'paths'], outstandingFailures: ['taskId', 'offset', 'reason'], outstandingReasons: ['taskId'],
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
-  itemRecord: ['path'], recordStates: ['paths'],
+  itemRecord: ['path', 'page'], recordStates: ['paths'],
   organisations: [], saveOrganisation: ['entry', 'revision'], removeOrganisation: ['id', 'revision'], setCategories: ['path', 'tags', 'revision'],
+  decidePageXml: ['path', 'proposalId', 'action', 'revision'],
 };
 const RECORD_READS = ['itemRecord', 'recordStates'];
 // Saved organisation lives in the record folder (rag_worker/organisation_store.py), so these go where a record read
 // goes: a gallery stays readable, and changeable, while one of the vault's folders is away.
-export const RECORD_PLACE = [...RECORD_READS, 'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories'];
+export const RECORD_PLACE = [...RECORD_READS, 'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories', 'decidePageXml'];
 // Replies tied to the captured grant are checked again after decoding.
 export const STILL_HELD = ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations',
   'failures', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt', 'receipts', 'status',
-  'run', 'sample', 'retryItems', 'sampleResults', 'acceptSample'];
+  'run', 'sample', 'retryItems', 'sampleResults', 'acceptSample', 'importPageXml', 'decidePageXml'];
 const MAX_RETRY = 512;
 const MAX_PATH = 4096;
 
@@ -96,7 +98,7 @@ export function rebuildQuestion({ vaultName, needed, items, vectors, time, cost 
   };
 }
 
-export function createTaskAuthority({ runtime, vaults, dialog = null, window = null, idleSeconds = () => 0, every = TICK_MS, pollMs = PREPARE_POLL_MS }) {
+export function createTaskAuthority({ runtime, vaults, dialog = null, window = null, idleSeconds = () => 0, every = TICK_MS, pollMs = PREPARE_POLL_MS, leased = work => work() }) {
   let timer = null, ticking = null, asking = false;
   let nameSearch = null;
   const following = new Set();
@@ -231,6 +233,29 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     return call(id, verb, args);
   }]));
 
+  async function importPageXml(id, path) {
+    if (typeof path !== 'string' || !path.length || path.length > MAX_PATH) throw new TypeError('Invalid task request.');
+    if (!dialog?.showOpenDialog) throw new BrowseRefused('The PAGE XML file picker is unavailable.');
+    if (asking) throw new BrowseRefused(ONE_QUESTION);
+    asking = true;
+    try {
+      const place = await vaults.workPlace(id);
+      if (!place) throw new BrowseRefused(AWAY);
+      const { epoch } = place;
+      const choice = await dialog.showOpenDialog(window, {
+        title: 'Import PAGE XML for this picture', properties: ['openFile'],
+        filters: [{ name: 'PAGE XML', extensions: ['xml'] }],
+      });
+      if (choice.canceled) return { cancelled: true };
+      stillAsking(id, epoch);
+      if (choice.filePaths?.length !== 1) throw new BrowseRefused('Choose one local PAGE XML file.');
+      const xml = await readPageXml(choice.filePaths[0]);
+      return (await send(id, 'importPageXml', { path, xml }, () => stillAsking(id, epoch))).result;
+    } finally {
+      asking = false;
+    }
+  }
+
   // Destroying vectors is the person's own answer, in main's window. The window can only start this:
   // the verb and its nonce do not reach it, and the yes holds for this vault's index as it was shown.
   async function rebuildIndex(id) {
@@ -294,6 +319,8 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
 
   return {
     ...verbs,
+    importPageXml: (id, path) => leased(() => importPageXml(id, path)),
+    decidePageXml: (...args) => leased(() => verbs.decidePageXml(...args)),
     searchReadiness: id => described(id, 'searchReadiness'),
     searchPlan: id => described(id, 'searchPlan'),
     pauseBlocking,
@@ -303,7 +330,9 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     cancelFind,
     // With a run id, Resume of that run (a recovery view); without, Run of the task's whole scope.
     run: (id, taskId, runId) => confirmed(id, 'askRun', runId === undefined ? { taskId } : { taskId, runId }, () => verbs.run(id, taskId, runId)),
-    sample: (id, taskId, candidates) => confirmed(id, 'askSample', candidates === undefined ? { taskId } : { taskId, candidates }, () => verbs.sample(id, taskId, candidates)),
+    sample: (id, taskId, candidates, sampleTarget) => confirmed(id, 'askSample', {
+      taskId, ...(candidates === undefined ? {} : { candidates }), ...(sampleTarget === undefined ? {} : { sampleTarget }),
+    }, () => verbs.sample(id, taskId, candidates, sampleTarget)),
     // A retry starts a run, so it is asked about like Run: main's own question governs a model outside this Mac.
     retryItems: async (id, ...values) => { const args = retryArgs(...values); return confirmed(id, 'askRetry', args, () => call(id, 'retryItems', args)); },
     tick,
@@ -316,12 +345,15 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
 // trusted main frame. The tick is not one of them, and these are not in BROWSE_ACTIONS, so the
 // headless content broker does not reach them.
 export function installTaskIpc({ ipcMain, validateMain, authority }) {
-  const channels = [['rebuildIndex', []], ['pauseBlocking', []], ['find', ['request']], ['cancelFind', []], ...Object.entries(VERBS)];
+  const channels = [['rebuildIndex', []], ['pauseBlocking', []], ['find', ['request']], ['cancelFind', []], ['importPageXml', ['path']], ...Object.entries(VERBS)];
   return channels.map(([verb, names]) => {
     const channel = `mediawell:task-${verb}`;
     ipcMain.handle(channel, (event, ...args) => {
       validateMain(event);
       if (args.length < 1 || args.length > names.length + 1) throw new TypeError('Invalid task request.');
+      if (verb === 'itemRecord' && args[2] !== undefined && (!Number.isInteger(args[2]) || args[2] < 1 || args[2] > 10_000)) {
+        throw new TypeError('Invalid task request.');
+      }
       return authority[verb](...args);
     });
     return channel;

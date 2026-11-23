@@ -10,7 +10,7 @@ import { previewNote, usePreview } from './mediawell-source-grid';
 import type { ItemRecord } from './tasks-api';
 import { plural } from './vault-api';
 import { fieldWords, waitingWords as waiting, type RecordRead } from './files-record-reads';
-import { RecognitionProvenance } from './recognition-provenance';
+import { RecognitionProvenance, readingWords } from './recognition-provenance';
 import './files-record.css';
 
 /** Where Files hands over to work: the Process place, and the job that is running now, if any. */
@@ -49,12 +49,12 @@ function Accepted({ record }: { record: ItemRecord }) {
   return <>
     {record.accepted.length === 0
       ? <p className="fr-line">No accepted description. {record.pending ? `${waiting(record.pending)}.` : 'No model result has been added.'}</p>
-      : <section className="fr-accepted" aria-label="Accepted from models">
+      : <section className="fr-accepted" aria-label={record.accepted.some(entry => entry.pageXml) ? 'Accepted results' : 'Accepted from models'}>
         {record.accepted.map(entry => <div key={entry.field} className="fr-entry">
           <h4>{fieldWords(entry.field)[0].toUpperCase() + fieldWords(entry.field).slice(1)}</h4>
           {/* Plain text: rendered as a text node, never as markup. */}
-          <p>{entry.recognition && !entry.text ? 'No text found' : entry.text}</p>
-          {entry.recognition && record.original === 'changed' && <p>Original changed since this reading.</p>}
+          <p>{entry.recognition ? readingWords(entry.text, entry.recognition.unavailable) : entry.text}</p>
+          {entry.recognition && (entry.recognition.stale ?? (record.original === 'changed')) && <p>Original changed since this reading.</p>}
           {entry.recognition ? <RecognitionProvenance value={entry.recognition} /> : <small>{provenanceWords(entry)}</small>}
         </div>)}
         {record.pending > 0 && <p className="fr-line">{waiting(record.pending)}.</p>}

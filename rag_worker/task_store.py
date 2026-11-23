@@ -14,9 +14,9 @@ import unicodedata
 
 from .desktop_config import DesktopError
 from .embedding_space import makes_vectors
-from .vault_record import KIND_EXTENSIONS, MAX_TAG_CHARS, CorruptRecord, check_rel, _now
+from .vault_record import KIND_EXTENSIONS, MAX_TAG_CHARS, CorruptRecord, check_rel, kind_for, _now
 
-from .recognition import READ_TEXT, VISION_INSTRUCTION
+from .recognition import READ_TEXT, VISION_INSTRUCTION, is_reading_field
 
 SCHEDULES = ('now', 'idle', 'arrival', 'manual')
 SCOPES = ('vault', 'folder', 'kind', 'tag', 'selection', 'item')
@@ -58,8 +58,17 @@ def clean_scope(scope):
         if kind == 'tag':
             return {'type': kind, 'tag': _text(scope.get('tag'), MAX_TAG_CHARS, 'Choose a tag.')}
         if kind == 'item':
-            check_rel(scope.get('path'))
-            return {'type': kind, 'path': scope['path']}
+            path = scope.get('path')
+            check_rel(path)
+            pages = scope.get('pages')
+            if pages is None:
+                return {'type': kind, 'path': path}
+            from .pdf_pages import MAX_PAGES
+            if (kind_for(path.rsplit('/', 1)[-1]) != 'pdf' or not isinstance(pages, list)
+                    or not 1 <= len(pages) <= MAX_PAGES
+                    or any(type(page) is not int or not 1 <= page <= MAX_PAGES for page in pages)):
+                raise TaskError('Choose PDF page numbers from 1 to 10,000.')
+            return {'type': kind, 'path': path, 'pages': sorted(set(pages))}
         paths = scope.get('paths')
         if not isinstance(paths, list) or not paths:
             raise TaskError('Choose some items.')
@@ -103,7 +112,10 @@ def _output(value, task_id):
         return {'kind': kind, 'field': FIXED_FIELDS.get(kind, kind)} | frames
     name = _text(value.get('name'), MAX_NAME, 'Give the field a name.')
     slug = _slug(name)
-    return {'kind': kind, 'name': name, 'field': slug if slug[:1].isalpha() else f'field-{task_id}'} | frames
+    field = slug if slug[:1].isalpha() else f'field-{task_id}'
+    if is_reading_field(field):
+        raise TaskError('Choose another name for this field. Read text uses that name.')
+    return {'kind': kind, 'name': name, 'field': field} | frames
 
 
 def _frames(value):
@@ -193,8 +205,12 @@ class TaskStore:
 
     @staticmethod
     def _recognition_scope(task):
-        if task['versions'][-1]['output']['kind'] == READ_TEXT and task['schedule'] != 'manual':
-            raise TaskError('Try Read text on one picture manually.')
+        if task['versions'][-1]['output']['kind'] == READ_TEXT:
+            if task['schedule'] != 'manual':
+                raise TaskError('Start Read text manually when you are ready.')
+            task['review'] = True
+        elif task['scope'].get('pages') is not None:
+            raise TaskError('Only Read text can work on individual PDF pages.')
 
     @staticmethod
     def _version(number, instruction, model, output):

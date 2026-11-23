@@ -290,14 +290,15 @@ export function DocumentScreen({ browse, shell, documents, active, title, notice
     {evidence?.away
       ? <div className="do" role="group" aria-label="Document">{notices}<div className="do-body">
           <section className="do-mid still" data-part="page"><SourceAway away={evidence.away} /></section>
-          <SourceRecord item={active} evidence={evidence} />
+          <SourceRecord item={active} evidence={evidence} page={active.name.toLowerCase().endsWith('.pdf') ? browse.leaf?.page ?? 1 : undefined} />
         </div></div>
       : <Reading key={`${active.id}:${active.revision}`} item={active} browse={browse} notices={notices} onBack={back}
-          aside={evidence ? <SourceRecord item={active} evidence={evidence} /> : null} actions={evidence?.actions} />}
+          evidence={evidence} />}
   </AppWindow>;
 }
 
-function Reading({ item, browse, notices, onBack, aside, actions }: { item: CollectionItem; browse: BrowseController; notices?: ReactNode; onBack: () => void; aside?: ReactNode; actions?: SourceEvidence['actions'] }) {
+function Reading({ item, browse, notices, onBack, evidence }: { item: CollectionItem; browse: BrowseController; notices?: ReactNode; onBack: () => void; evidence?: SourceEvidence | null }) {
+  const actions = evidence?.actions;
   const { reading, unlock, failed } = useReading(item, browse.recheck);
   const view = useRef<HTMLDivElement>(null);
   const asked = browse.leaf?.id === item.id ? browse.leaf : null;
@@ -341,9 +342,11 @@ function Reading({ item, browse, notices, onBack, aside, actions }: { item: Coll
       </div>
     </div>
     {open?.scanned && <div className="do-scan" data-state="scan" role="status">
-      <TriangleAlert size={15} aria-hidden="true" /><span>This is a scan, so its words cannot be searched yet.</span>
+      <TriangleAlert size={15} aria-hidden="true" /><span>{evidence ? 'This PDF appears to be scanned. Accepted recognised text is available in Exact words.' : 'This is a scan, so its words cannot be searched yet.'}</span>
       <button type="button" className="do-link" disabled title="Making a folder searchable arrives with the Searchable screen.">Make this folder searchable…</button>
     </div>}
+    {pages > 0 && asked?.page === evidence?.readingAnchor?.page && shown !== asked?.page &&
+      <p className="do-scan" role="status">The cited page is no longer in this PDF. Search again for the current reading.</p>}
     {reading.state === 'text' && <TextNotes reader={reading.reader} cut={cut} note={reading.note} />}
     <div className="do-body">
       {reading.state === 'text' ? <TextSheet reader={reading.reader} onCut={markCut} onFailed={failed} /> : open ? <>
@@ -361,7 +364,7 @@ function Reading({ item, browse, notices, onBack, aside, actions }: { item: Coll
           {reading.state === 'failed' && <div className="do-failed" role="alert"><FileWarning size={26} aria-hidden="true" /><b>{reading.message}</b></div>}
         </section>
       </>}
-      {aside}
+      {evidence && <SourceRecord item={item} evidence={evidence} page={item.name.toLowerCase().endsWith('.pdf') ? shown : undefined} />}
     </div>
   </div>;
 }

@@ -99,7 +99,7 @@ class OllamaRecognitionSource:
 
     def info(self, ref):
         return ModelInfo(ref.id, frozenset({'image'}), THIS_MAC, pictures=local_pictures(),
-                         outputs=frozenset({READ_TEXT}))
+                         outputs=frozenset({READ_TEXT}), recognition_version=self._listed().get(ref.id, (None,))[0])
 
     def ready(self, ref):
         return None if ref.id in self._listed() else NOT_READY
