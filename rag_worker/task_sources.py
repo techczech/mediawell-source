@@ -306,11 +306,10 @@ class ExternalSource:
             raise ModelUnavailable(f'{company} did not answer. Check the connection, then run the task again.') from None
         if reading and 400 <= status < 500:
             permit.reject()
-        unavailable = ItemFailed if reading else ModelUnavailable
         if status in (401, 403):
-            raise unavailable(f'{company} did not accept your key. Check it on the Model shelf, then run the task again.')
+            raise ModelUnavailable(f'{company} did not accept your key. Check it on the Model shelf, then run the task again.')
         if status == 429:
-            raise unavailable(f'{company} says this key has reached its limit for now. Run the task again later.')
+            raise ModelUnavailable(f'{company} says this key has reached its limit for now. Run the task again later.')
         if status != 200 and 400 <= status < 500:
             raise ItemFailed(f'{company} could not use this item.')
         if status != 200:

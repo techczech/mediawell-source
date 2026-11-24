@@ -244,20 +244,23 @@ def revoke_page_grant(run_id):
 
 
 def retried_page(run, rows):
-    """Whether an upload may repeat an earlier attempt at this page."""
+    """Whether an upload may repeat an earlier attempt at this page.
+
+    A rejected retry cannot settle an older unconfirmed submission.
+    """
     wanted = {(row['path'], json.loads(row['page_scope'])['page'], row['source'], row['model']) for row in rows}
     with _db() as db:
-        history = db.execute("""SELECT slot.path,item.page,slot.source,slot.model,item.state,slot.job_id,slot.submission_rejected
+        history = db.execute("""SELECT slot.path,item.page,slot.source,slot.model,item.state,slot.job_id
             FROM task_send_items slot JOIN task_runs history ON history.id=slot.run_id
             JOIN task_run_items item USING(run_id,seq,candidate)
             WHERE history.task_id=? AND json_extract(history.plan,'$.vault_id')=?
-              AND slot.page_scope IS NOT NULL AND slot.sent=1 ORDER BY history.rowid DESC""",
+              AND slot.page_scope IS NOT NULL AND slot.sent=1 AND slot.submission_rejected=0
+            ORDER BY history.rowid DESC""",
                              (run['task_id'], run['plan']['vault_id']))
         for row in history:
             key = (row['path'], row['page'], row['source'], row['model'])
             if key in wanted:
-                if (not row['submission_rejected'] and row['state'] not in ('done', 'skipped', 'incomplete')
-                        and row['job_id'] != ''):
+                if row['state'] not in ('done', 'skipped', 'incomplete') and row['job_id'] != '':
                     return True
                 wanted.remove(key)
                 if not wanted:

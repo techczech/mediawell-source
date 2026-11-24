@@ -147,25 +147,74 @@ class RemoteReadText(fixture.PolyscriptorFixture):
             _, fresh = self.prepare(taskId=task['id'])
             self.assertEqual(fresh['sends'][0]['destinationClasses'], ['loopback', 'public'])
 
-    def test_external_vision_rejection_and_uncertain_response_lead_to_different_prompts(self):
-        status = 429
-        service = Recorder(lambda _handler: (status, {'error': 'private provider error'}))
+    def test_external_vision_waits_at_the_first_key_or_rate_limit_refusal(self):
+        self.main.keys['openai'] = MARKER
+        paths = [self.path]
+        for number in (2, 3):
+            photo = self.one / f'page-{number}.jpg'
+            Image.new('RGB', (160, 100), 'white').save(photo)
+            paths.append(f'{fixture.ONE}/{photo.name}')
+
+        for status, reason in ((401, 'did not accept your key'), (403, 'did not accept your key'),
+                               (429, 'reached its limit')):
+            with self.subTest(status=status):
+                service = Recorder(lambda _handler: (status, {'error': 'private provider error'}))
+                self.addCleanup(service.close)
+                with patch.dict(task_sources.BASES, openai=service.url):
+                    task = self.verb('create', spec=spec(name=f'Vision refusal {status}', model=VISION,
+                                      output={'kind': 'read_text'}, scope={'type': 'selection', 'paths': paths}))
+                    run, question = self.prepare(ask='askRun', count=3, taskId=task['id'])
+                    self.confirm(question)
+                    view = self.work(run)
+                    self.assertEqual((view['state'], view['sent'], view['failed']), ('waiting', 1, 0))
+                    self.assertIn(reason, view['reason'])
+                    self.assertEqual([req['method'] for req in service.requests], ['POST'])
+
+    def test_rejected_vision_retry_preserves_warning_for_earlier_unconfirmed_submission(self):
+        status = 422
+        release = Event()
+
+        def reply(_handler):
+            if status is None:
+                release.wait(5)
+                return 503, b''
+            return status, {'error': 'private provider error'}
+
+        service = Recorder(reply)
         self.addCleanup(service.close)
         self.main.keys['openai'] = MARKER
         with patch.dict(task_sources.BASES, openai=service.url):
             task = self.verb('create', spec=spec(model=VISION, output={'kind': 'read_text'},
                                   scope={'type': 'item', 'path': self.path}))
+
+            # A clear refusal by itself does not carry a duplicate-work warning.
             rejected, question = self.prepare(taskId=task['id'])
             self.confirm(question)
             self.assertEqual(self.work(rejected)['failed'], 1)
-            self.assertIn('reached its limit', self.result(rejected)['reason'])
+            self.assertIn('could not use this item', self.result(rejected)['reason'])
 
             uncertain, question = self.prepare(taskId=task['id'])
             self.assertFalse(question['retry'])
-            status = 503
+            status = None
             self.confirm(question)
-            self.assertEqual(self.work(uncertain)['failed'], 1)
+            exchange = task_sources._exchange
+
+            def short_deadline(*args, **kwargs):
+                return exchange(*args, **(kwargs | {'seconds': 1}))
+
+            try:
+                with patch.object(task_sources, '_exchange', side_effect=short_deadline):
+                    self.assertEqual(self.work(uncertain)['failed'], 1)
+            finally:
+                release.set()
+            self.assertEqual(len(service.requests), 2, 'the provider received the timed-out submission')
             self.assertEqual(self.result(uncertain)['reason'], AMBIGUOUS)
+
+            rejected, question = self.prepare(taskId=task['id'])
+            self.assertTrue(question['retry'])
+            status = 422
+            self.confirm(question)
+            self.assertEqual(self.work(rejected)['failed'], 1)
             _, question = self.prepare(taskId=task['id'])
             self.assertTrue(question['retry'])
 
