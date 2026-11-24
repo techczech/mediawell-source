@@ -474,7 +474,7 @@ def _run_items(store, run, cancelled, update, revoked, pdf):
             ledger.set_state(run_id, cancelled_state)
             update(state='idle', phase='', completed=finished, queued=total)
             return
-        except _Revoked:
+        except (_Revoked, read_text_consent.StopRequested):
             sent = pdf is not None and ledger.sent(run_id)
             reason = REVOKED + (' ' + read_text_consent.REMOTE_UNCONFIRMED if sent else '')
             ledger.set_state(run_id, 'paused', reason)

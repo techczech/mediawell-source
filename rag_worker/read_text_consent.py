@@ -12,6 +12,10 @@ AMBIGUOUS = 'The server did not confirm whether it received this page or started
 REMOTE_UNCONFIRMED = 'Remote completion or deletion could not be confirmed.'
 
 
+class StopRequested(Exception):
+    """The controller has closed this grant to further reading."""
+
+
 def policy(vault_id):
     access = task_models.vault_access(vault_id, 'read-text-policy')
     if access.local_only or not access.revision:
@@ -59,6 +63,8 @@ class PagePermit:
             raise ModelRefused(NOT_CONFIRMED)
         slot = ledger.page_send(row, self.use.ref, self.scope)
         if slot is None:
+            if ledger.send_state(row['run_id']) == 'stopping':
+                raise StopRequested
             raise ModelRefused(NOT_CONFIRMED)
         return slot
 

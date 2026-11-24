@@ -492,7 +492,11 @@ class TaskRuns:
     def stop(self, runId):
         """The run ends. Results made so far are kept."""
         run = self._own_settled_run(runId)
+        reading = run['plan']['candidates'][0]['output']['kind'] == READ_TEXT
         if self._holds(run['id']):
+            if reading:
+                # Close uploads and polls while the worker still owns its HTTP session.
+                ledger.set_send_state(runId, 'live', 'stopping')
             self.manager.stop()
         if run['state'] in (*ledger.ACTIVE, *ledger.RESUMABLE, 'asking'):
             pending = {(row['seq'], row['candidate']) for row in ledger.pending(runId)}
@@ -505,7 +509,7 @@ class TaskRuns:
             if sent:
                 reason = REMOTE_UNCONFIRMED if any(row['job_id'] != '' for row in sent) else (
                     'The server cancelled the job. Deletion of the uploaded page could not be confirmed.')
-            if run['plan']['candidates'][0]['output']['kind'] == READ_TEXT:
+            if reading:
                 ledger.revoke_page_grant(runId)
             else:
                 ledger.drop_send(runId)

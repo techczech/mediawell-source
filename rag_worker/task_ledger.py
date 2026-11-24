@@ -301,7 +301,7 @@ def send_state(run_id):
 
 def set_send_state(run_id, was, now):
     with _db() as db:
-        db.execute('UPDATE task_send_asks SET state=? WHERE run_id=? AND state=?', (now, run_id, was))
+        return db.execute('UPDATE task_send_asks SET state=? WHERE run_id=? AND state=?', (now, run_id, was)).rowcount == 1
 
 
 def send_fingerprint(row):
@@ -337,11 +337,11 @@ def _page_slot(row, ref, scope):
     return row['run_id'], row['seq'], row['candidate'], row['path'], ref.source, ref.id, scope
 
 
-def page_send(row, ref, scope):
+def page_send(row, ref, scope, *, state='live'):
     with _db() as db:
         return db.execute(f"""SELECT sent,image_id,job_id FROM task_send_items WHERE {_PAGE_SLOT}
-            AND EXISTS (SELECT 1 FROM task_send_asks WHERE run_id=? AND state='live')""",
-                          (*_page_slot(row, ref, scope), row['run_id'])).fetchone()
+            AND EXISTS (SELECT 1 FROM task_send_asks WHERE run_id=? AND state=?)""",
+                          (*_page_slot(row, ref, scope), row['run_id'], state)).fetchone()
 
 
 def advance_page_send(row, ref, scope, step, *, image_id=None, job_id=None):
@@ -353,10 +353,15 @@ def advance_page_send(row, ref, scope, step, *, image_id=None, job_id=None):
         'cancel': ("job_id=''", (), 'sent=1 AND image_id=? AND job_id=?', (image_id, job_id)),
     }
     setting, values, required, current = changes[step]
+    # A job ID already returned can still be bound after Stop closes uploads.
+    states = {
+        'bind': ('live', 'stopping'),
+        'cancel': ('cancelling', 'cancelling'),
+    }.get(step, ('live', 'live'))
     with _db() as db:
         return db.execute(f"""UPDATE task_send_items SET {setting} WHERE {_PAGE_SLOT} AND {required}
-            AND EXISTS (SELECT 1 FROM task_send_asks WHERE run_id=? AND state='live')""",
-                          (*values, *_page_slot(row, ref, scope), *current, row['run_id'])).rowcount == 1
+            AND EXISTS (SELECT 1 FROM task_send_asks WHERE run_id=? AND state IN (?,?))""",
+                          (*values, *_page_slot(row, ref, scope), *current, row['run_id'], *states)).rowcount == 1
 
 
 def sent(run_id):

@@ -9,7 +9,7 @@ import json
 import logging
 import os
 import sys
-from threading import Event
+from threading import Event, Thread
 from unittest import skipUnless
 from unittest.mock import patch
 
@@ -142,28 +142,52 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         self.assertIn(REMOTE_UNCONFIRMED, self.verb('stop', runId=run)['reason'])
         self.assertNotIn(('DELETE', fixture.JOB_PATH), self.server.requests)
 
-    def test_user_stop_sends_one_delete_for_the_bound_job(self):
+    def test_user_stop_sends_one_delete_with_the_bound_jobs_session(self):
         task = self.task(self.add())
-        run, question = self.prepare(taskId=task['id'])
-        self.confirm(question)
         self.server.mode = 'queued'
-        self.manager.is_busy = True
+        self.server.cancel_needs_cookie = True
+        for answer in ('cancelled', 'cancelling'):
+            with self.subTest(answer=answer):
+                self.server.cancel_status = answer
+                self.server.polled.clear()
+                before, uploads = len(self.server.requests), len(self.server.uploads)
+                run, question = self.prepare(taskId=task['id'])
+                self.confirm(question)
+                self.manager.is_busy = True
+                signal_stop, release_poll = Event(), Event()
+                self.server.before_poll = lambda: release_poll.wait(8)
+                payload = self.manager.started[-1]
+                worker = Thread(target=task_runner.run_job, args=(payload, signal_stop.is_set, lambda **_: None),
+                                kwargs={'revoked': signal_stop.is_set}, daemon=True)
 
-        def stop_worker():
-            task_runner.run_job(self.manager.started[-1], self.server.polled.is_set, lambda **_: None,
-                                revoked=self.server.polled.is_set)
-            self.manager.is_busy = False
+                def stop_worker():
+                    signal_stop.set()
+                    release_poll.set()
+                    worker.join(8)
+                    self.assertFalse(worker.is_alive())
+                    self.manager.is_busy = False
 
-        with patch.object(self.manager, 'stop', side_effect=stop_worker):
-            view = self.verb('stop', runId=run)
-        self.assertEqual(view['state'], 'stopped')
-        self.assertIn('The server cancelled the job', view['reason'])
-        self.assertIn('Deletion', view['reason'])
-        self.verb('stop', runId=run)
-        self.assertEqual([request for request in self.server.requests if request[0] == 'DELETE'],
-                         [('DELETE', fixture.JOB_PATH)])
-        self.assertEqual(self.server.requests.count(('GET', fixture.JOB_PATH)), 1)
-        self.assertEqual(len(self.server.uploads), 1)
+                worker.start()
+                try:
+                    self.assertTrue(self.server.polled.wait(8))
+                    with patch.object(self.manager, 'stop', side_effect=stop_worker):
+                        view = self.verb('stop', runId=run)
+                finally:
+                    signal_stop.set()
+                    release_poll.set()
+                    worker.join(8)
+                    self.manager.is_busy = False
+                self.assertEqual(view['state'], 'stopped')
+                if answer == 'cancelled':
+                    self.assertIn('The server cancelled the job', view['reason'])
+                    self.assertIn('Deletion', view['reason'])
+                else:
+                    self.assertIn(REMOTE_UNCONFIRMED, view['reason'])
+                self.verb('stop', runId=run)
+                made = self.server.requests[before:]
+                self.assertEqual([request for request in made if request[0] == 'DELETE'], [('DELETE', fixture.JOB_PATH)])
+                self.assertEqual(made.count(('GET', fixture.JOB_PATH)), 1)
+                self.assertEqual(len(self.server.uploads) - uploads, 1)
 
     def test_stop_can_cancel_a_paused_job_while_policy_still_permits_it(self):
         task = self.task(self.add())

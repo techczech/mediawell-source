@@ -561,38 +561,59 @@ async def _read(ref, request, connection, model):
                 except (DesktopError, ModelRefused, ExchangeFailed):
                     pass
 
+            if permit and not finished and ledger.send_state(permit.send.run_id) == 'stopping':
+                # A credentialless job may be owned by the cookie on this client.
+                await _cancel_remote(client, permit.use.vault_id, permit.send.row, ref, permit.scope,
+                                     image_id, job_id, destination, permit.send.unchanged, 'stopping')
+
+
+async def _cancel_remote(client, vault_id, slot, ref, raw_scope, image_id, job_id, destination, unchanged, state):
+    scope = json.loads(raw_scope)
+
+    def check(expected):
+        unchanged()
+        if _destination(*_selected(ref)) != destination or policy(vault_id) != scope['policy']:
+            raise ModelRefused(NOT_CONFIRMED)
+        require_job(ledger.page_send(slot, ref, raw_scope, state=expected), image_id, job_id)
+
+    try:
+        check(state)
+        if not ledger.set_send_state(slot['run_id'], state, 'cancelling'):
+            return False
+        status, answer = await _exchange(client, destination.origin, 'DELETE', '/api/v1/jobs/' + job_id,
+                                         seconds=1, check=lambda: check('cancelling'))
+        if (status == 200 and isinstance(answer, dict) and not unsolicited_location(answer)
+                and answer.get('job_id') == job_id and answer.get('status') == 'cancelled'):
+            return ledger.advance_page_send(slot, ref, raw_scope, 'cancel', image_id=image_id, job_id=job_id)
+    except (DesktopError, ModelRefused, ExchangeFailed):
+        pass
+    return False
+
 
 def cancel_bound_job(vault_id, slot, unchanged):
-    """Stop can cancel a recorded remote job once the worker has released it."""
+    """Try a recorded job the worker has released without attempting cancellation."""
     ref = ModelRef(slot['source'], slot['model'])
     try:
+        state = ledger.send_state(slot['run_id'])
+        if state not in ('live', 'stopping'):
+            return False
         raw_scope = slot['page_scope']
         scope = json.loads(raw_scope)
         image_id, job_id = _object_id(slot['image_id']), _object_id(slot['job_id'])
         connection, model = _selected(ref)
         destination = _destination(connection, model)
-        if connection['local'] or scope['output'] != READ_TEXT or scope['connection'] != asdict(destination):
+        if (connection['local'] or scope['output'] != READ_TEXT or scope['connection'] != asdict(destination)
+                or policy(vault_id) != scope['policy']):
             return False
 
-        def check():
-            unchanged()
-            if _destination(*_selected(ref)) != destination or policy(vault_id) != scope['policy']:
-                raise ModelRefused(NOT_CONFIRMED)
-            require_job(ledger.page_send(slot, ref, raw_scope), image_id, job_id)
-
         async def cancel():
-            check()
             async with _client(await _saved_key(connection)) as client:
-                return await _exchange(client, destination.origin, 'DELETE', '/api/v1/jobs/' + job_id,
-                                       seconds=1, check=check)
+                return await _cancel_remote(client, vault_id, slot, ref, raw_scope, image_id, job_id,
+                                            destination, unchanged, state)
 
-        status, answer = asyncio.run(cancel())
-        if (status == 200 and isinstance(answer, dict) and not unsolicited_location(answer)
-                and answer.get('job_id') == job_id and answer.get('status') == 'cancelled'):
-            return ledger.advance_page_send(slot, ref, raw_scope, 'cancel', image_id=image_id, job_id=job_id)
-    except (DesktopError, ModelRefused, ExchangeFailed, ItemFailed, KeyError, TypeError, ValueError):
-        pass
-    return False
+        return asyncio.run(cancel())
+    except (DesktopError, ModelRefused, ItemFailed, KeyError, TypeError, ValueError):
+        return False
 
 
 class PolyscriptorSource:

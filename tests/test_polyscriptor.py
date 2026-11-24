@@ -106,7 +106,10 @@ def fake_server():
 
         def do_DELETE(self):
             server.requests.append(('DELETE', self.path))
-            self.reply(200, {'job_id': JOB, 'status': 'cancelled'})
+            if server.cancel_needs_cookie and self.headers.get('Cookie') != 'polyscriptor_session=fixture':
+                self.reply(403, {})
+                return
+            self.reply(200, {'job_id': JOB, 'status': server.cancel_status})
 
     with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         server.mode = 'success'
@@ -114,6 +117,8 @@ def fake_server():
         server.requests, server.uploads, server.submissions, server.inventory_keys = [], [], [], []
         server.polled = Event()
         server.before_poll = None
+        server.cancel_needs_cookie = False
+        server.cancel_status = 'cancelled'
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
