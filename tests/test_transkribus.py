@@ -95,13 +95,14 @@ class TranskribusJourney(Base):
             return httpx.Response(404)
         return httpx.Response(200, content=RESULT, headers={'Content-Type': 'application/xml'})
 
-    def prepare(self, run_id=None):
+    def prepare(self, run_id=None, *, batch=False):
         new = run_id is None
         if new:
             task = self.verb('create', spec=spec(scope={'type': 'item', 'path': self.path},
                                                model=MODEL, output={'kind': 'read_text'}))
             self.task_id = task['id']
-        asked = self.verb('askSample', taskId=self.task_id) if new else self.verb('askRun', taskId=self.task_id, runId=run_id)
+        asked = (self.verb('askSample', taskId=self.task_id) if new and not batch
+                 else self.verb('askRun', taskId=self.task_id, runId=run_id))
         run = asked['runId']
         task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
         question = self.verb('askStatus', runId=run)
@@ -155,9 +156,10 @@ class TranskribusJourney(Base):
         run = self.prepare()
         self.assertEqual(self.work(run)['failed'], 1)
         self.assertEqual(self.result(run)['reason'], AMBIGUOUS)
+        self.work(run)
         self.assertEqual(len(self.uploads), 1)
         self.mode = 'lost'
-        run = self.prepare()
+        run = self.prepare(batch=True)
         self.assertEqual(self.work(run)['state'], 'waiting')
         self.mode = 'success'
         self.prepare(run)
