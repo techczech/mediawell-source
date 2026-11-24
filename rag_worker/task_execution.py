@@ -32,7 +32,7 @@ import sys
 import time
 
 from . import task_ledger as ledger
-from . import read_text_consent, recognition_work
+from . import read_text_consent, recognition_work, transkribus
 from . import task_sources  # noqa: F401 - registers LM Studio and the external services
 from .desktop_config import DesktopError
 from .task_embedding import EmbedWork
@@ -279,6 +279,15 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None, resume
         still_ours()
         if cancelled():
             raise _Paused
+
+    def current():
+        between()
+        if identity.kind == 'pdf' and pdf:
+            pdf.check(identity.path)
+        elif store.identify(identity.path).fingerprint != identity.fingerprint:
+            raise ItemFailed('The original changed during Read text. Try again.')
+        between()
+
     job = Job(store, identity, candidate, run['plan']['review'], run['task_id'], still_ours, between, seen, started)
     sample = run['mode'] == 'sample'
     if not recognition and not sample and work.already_done(job):
@@ -315,8 +324,20 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None, resume
         if not sample and (skip := _recognition_skip(run, row, identity, ref, record)):
             return ItemResult('skipped', reason=skip)
         active = accepted.get('id')
+        if not sample and (cached := _transkribus_sample(run, row, identity, ref)):
+            def current_sample():
+                current()
+                send.unchanged()
+                read_text_consent.policy(run['plan']['vault_id'])
+
+            recognition_work.keep_proposal(store, identity, run, field, cached | {'expectedActive': active},
+                                           current_sample, record)
+            return ItemResult('done')
         page = _recognition_page(store, run, row, identity, suffix, pdf)
-        page.read_raster()
+        if ref.source == transkribus.SOURCE:
+            transkribus.checked_raster(page)
+        else:
+            page.read_raster()
         between()
         if comparison and row['candidate'] == 0:
             ledger.save_comparison_page(run['id'], identity.fingerprint, page.prepared)
@@ -344,16 +365,14 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None, resume
                   'recognition': asdict(reading.provenance), 'method': reading.method,
                   'recognitionState': state, 'layout': asdict(reading.layout) if reading.layout else None,
                   'expectedActive': active, 'page': page.page_number}
+        if reading.page_xml is not None:
+            result['pageXmlEvidence'] = reading.page_xml
+            if sample and ref.source == transkribus.SOURCE:
+                result['recognition_request'] = recognition_work.request_key(candidate)
+            if reading.confidence is not None:
+                result['recognition']['confidence'] = reading.confidence
         if state == 'incomplete':
             return ItemResult('incomplete', result if sample else None, 'The reading was cut off. Try another model.')
-
-        def current():
-            between()
-            if identity.kind == 'pdf' and pdf:
-                pdf.check(identity.path)
-            elif store.identify(identity.path).fingerprint != identity.fingerprint:
-                raise ItemFailed('The original changed during Read text. Try again.')
-            between()
 
         if sample:
             current()
@@ -515,6 +534,18 @@ def _recognition_skip(run, row, identity, ref, record):
     return None
 
 
+def _transkribus_sample(run, row, identity, ref):
+    if ref.source != transkribus.SOURCE:
+        return None
+    plan = run['plan']
+    candidate = plan['candidates'][row['candidate']]
+    found = ledger.completed_sample(plan['vault_id'], run['task_id'], identity.path, row['page'],
+                                    identity.fingerprint, recognition_work.request_key(candidate), plan.get('sample_of'))
+    if found is None and 'sample_of' in plan:
+        raise ItemFailed('This Transkribus sample is no longer available for this page. Start a new Read text run to send it again.')
+    return found
+
+
 def _recognition_page(store, run, row, identity, suffix, pdf):
     if run['plan'].get('compare_readings') and row['candidate'] == 1:
         prepared = recognition_work.comparison_page(identity, run['id'])
@@ -538,9 +569,11 @@ def _page_going(store, run, row, ref, info, pdf, resolutions):
         record = store.load(path)
         if recognition_work.run_kept(record, reading_field(number), run['id'], resumed=True):
             return None
-        if _recognition_skip(run, row, identity, ref, record):
+        if _recognition_skip(run, row, identity, ref, record) or _transkribus_sample(run, row, identity, ref):
             return None
     page = _recognition_page(store, run, row, identity, os.path.splitext(path)[1].lower(), pdf)
+    if ref.source == transkribus.SOURCE:
+        transkribus.checked_raster(page)
     revision = read_text_consent.policy(run['plan']['vault_id'])
     origin = info.read_text_destination.origin
     if origin not in resolutions:

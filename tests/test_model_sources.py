@@ -89,6 +89,8 @@ class FakeMain(Recorder):
         super().__init__(self.access)
 
     def access(self, handler):
+        if handler.path != '/model-access':
+            return 403, {}
         asked = json.loads(self.requests[-1]['body'])
         local = self.local_only.get(asked['vaultId'], True)
         if asked['provider'] == 'read-text-policy':

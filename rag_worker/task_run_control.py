@@ -198,13 +198,14 @@ class TaskRuns:
                 scope = json.loads(row['page_scope'])
                 connection = scope['connection']
                 classes = tuple((scope.get('resolution') or {}).get('classes', ()))
-                key = (scope['label'], connection['origin'], connection['model'], bool(scope['instruction']), classes)
+                source = row['source']
+                key = (scope['label'], connection['origin'], connection['model'], bool(scope['instruction']), classes, source)
                 # OpenRouter chooses the host at request time. The model namespace identifies
                 # the model's author, and the app has no provider routing information.
-                upstream = {'upstreamProvider': None} if row['source'] == 'openrouter' else {}
+                upstream = {'upstreamProvider': None} if source == 'openrouter' else {}
                 line = sends.setdefault(key, {'company': key[0], 'destination': key[1], 'model': key[2],
                                               'instruction': key[3], 'destinationClasses': list(classes),
-                                              'items': 0, 'kinds': set(), **upstream})
+                                              'source': source, 'items': 0, 'kinds': set(), **upstream})
                 line['items'] += 1
                 line['kinds'].add(row['kind'])
                 continue
@@ -661,7 +662,12 @@ class TaskRuns:
         run = self._history_run(runId, settle=True)
         if run['mode'] != 'sample':
             raise TaskError('This run is not a sample.')
-        return {**self._view(run), 'candidates': run['plan']['candidates'], 'items': ledger.items(runId)}
+        items = ledger.items(runId)
+        for item in items:
+            if item['result']:
+                item['result'].pop('pageXmlEvidence', None)
+                item['result'].pop('recognition_request', None)
+        return {**self._view(run), 'candidates': run['plan']['candidates'], 'items': items}
 
     def acceptSample(self, runId):
         from .recognition_record import accept_sample

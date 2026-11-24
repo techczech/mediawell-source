@@ -4,7 +4,7 @@ import type { OfferedModel, TaskSpec } from './tasks-api';
 type ModelRef = TaskSpec['model'];
 const keyOf = (model: ModelRef) => `${model.source}:${model.id}`;
 const SOURCE_NAMES: Record<string, string> = {
-  'mlx-recognition': 'MLX-VLM', lmstudio: 'LM Studio', ollama: 'Ollama', polyscriptor: 'Polyscriptor',
+  'mlx-recognition': 'MLX-VLM', lmstudio: 'LM Studio', ollama: 'Ollama', polyscriptor: 'Polyscriptor', transkribus: 'Transkribus',
 };
 
 export function ReadTextModelPicker({ offers, model, change, unavailableName }: {
@@ -15,7 +15,9 @@ export function ReadTextModelPicker({ offers, model, change, unavailableName }: 
   const connectionOf = (offer: OfferedModel) => offer.recognition_connection?.id ?? (offer.runs === 'leaves-this-mac' ? offer.source : '');
   const connections = new Map(offers.filter(offer => connectionOf(offer)).map(offer => [
     connectionOf(offer), {
-      label: offer.recognition_connection ? `${offer.recognition_connection.label} · Polyscriptor` : offer.provider ?? offer.source,
+      label: offer.recognition_connection
+        ? offer.source === 'polyscriptor' ? `${offer.recognition_connection.label} · Polyscriptor` : offer.recognition_connection.label
+        : offer.provider ?? offer.source,
       remote: offer.runs === 'leaves-this-mac',
     },
   ]));

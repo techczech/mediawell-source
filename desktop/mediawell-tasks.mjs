@@ -94,9 +94,12 @@ export function sendQuestion({ taskName, items, leftOut, sends, readText, retry 
         : 'MultiWell does not know which provider will receive the page from OpenRouter.'] : []),
       ...(line.destination.startsWith('http://') ? [line.items === 1 ? 'The page will travel unencrypted.' : 'These pages will travel unencrypted.'] : []),
     ]);
+    const paid = sends.some(line => line.source === 'transkribus');
     return {
       type: 'warning', noLink: true, message: `Send ${count(items)} to ${joined(destinations)}?`,
-      detail: ['This run sends page images off this Mac.', ...facts, 'This approval covers this run only.',
+      detail: ['This run sends page images off this Mac.', ...facts,
+        ...(paid ? ['Transkribus is a paid service. Each page sent to Transkribus uses credits from your READ-COOP account.'] : []),
+        'This approval covers this run only.',
         ...(retry ? ['An earlier submission was unconfirmed. Sending again may duplicate work or charges.'] : []),
         ...leftOut.map(({ items: n, reason }) => `Left out: ${count(n)}. ${reason}`)].join('\n'),
       buttons: ['Cancel', retry ? 'Send again' : items === 1 ? 'Send one page' : `Send ${items} pages`], defaultId: 0, cancelId: 0,

@@ -26,16 +26,16 @@ export async function startSettingsBroker(store, slots) {
   let active = Promise.resolve();
   // What may a vault do with models, and the key if it may send (mediawell-model-keys.mjs). Set once
   // vaults exist. Until then the broker refuses, and the engine counts every vault as Local only.
-  let models = null, polyscriptorKeys = null;
+  let models = null, polyscriptorKeys = null, transkribus = null;
   const server = http.createServer((request, response) => {
     const supplied = Buffer.from(request.headers.authorization || '');
     const expected = Buffer.from('Bearer ' + token);
-    const known = (request.method === 'GET' && request.url === '/settings') || (request.method === 'POST' && ['/model-access', '/polyscriptor-key'].includes(request.url));
+    const known = (request.method === 'GET' && request.url === '/settings') || (request.method === 'POST' && ['/model-access', '/polyscriptor-key', '/transkribus'].includes(request.url));
     if (!known || request.headers.origin || supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) {
       response.writeHead(403); response.end(); return;
     }
     if (request.method === 'POST') {
-      void modelAccess(request, response, request.url === '/model-access' ? models : polyscriptorKeys);
+      void modelAccess(request, response, request.url === '/model-access' ? models : request.url === '/polyscriptor-key' ? polyscriptorKeys : transkribus);
       return;
     }
     // Serialize reloads; the shared store always reads under its own file lock.
@@ -66,6 +66,7 @@ export async function startSettingsBroker(store, slots) {
   await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
   return { origin: `http://127.0.0.1:${server.address().port}`, token, serveModels(answer) { models = asked => answer(asked.vaultId, asked.provider); },
     servePolyscriptorKeys(answer) { polyscriptorKeys = answer; },
+    serveTranskribus(answer) { transkribus = answer; },
     close: async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); await active.catch(() => {}); },
   };
 }

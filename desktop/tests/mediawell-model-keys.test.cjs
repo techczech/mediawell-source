@@ -138,7 +138,7 @@ function engine({ asked = null, grant = { runId: 'run', state: 'starting' } } = 
   const calls = [];
   const runtime = { state: { status: 'ready' }, async browseControl(operation, body) {
     calls.push(body.verb);
-    if (body.verb === 'askRun' || body.verb === 'askSample') return Response.json(asked ?? { asks: false });
+    if (['askRun', 'askSample', 'askRetry'].includes(body.verb)) return Response.json(asked ?? { asks: false });
     if (body.verb === 'grantSend') return Response.json({ ...grant, nonce: body.args.nonce });
     if (body.verb === 'cancelSend') return Response.json({ runId: body.args.runId, state: 'stopped' });
     return Response.json({ runId: 'run', state: 'starting', verb: body.verb });
@@ -354,10 +354,39 @@ test('native Read text consent names the pages, data and destination for samples
     assert.match(shown.detail, /Reading desk.*receives.*and the selected model \(reader\)/);
     assert.equal(shown.detail.includes('transcription instruction'), instruction);
     assert.equal(shown.detail.includes('may duplicate work or charges'), retry);
+    assert.doesNotMatch(shown.detail, /READ-COOP account/);
     assert.equal(shown.detail.includes(items === 1 ? 'The page will travel unencrypted.' : 'These pages will travel unencrypted.'),
       origin.startsWith('http://'));
     assert.equal(shown.buttons[1], retry ? 'Send again' : items === 1 ? 'Send one page' : 'Send 3 pages');
     assert.equal(JSON.stringify(shown).includes(ASKED.nonce), false);
+  }
+});
+
+test('each native Transkribus upload confirmation discloses the READ-COOP page charge', async t => {
+  const { createTaskAuthority } = await tasks();
+  for (const [name, verb, invoke, retry, items] of [
+    ['sample', 'askSample', a => a.sample(VAULT, 'task'), false, 1],
+    ['comparison', 'askSample', a => a.sample(VAULT, 'task',
+      [{ model: { source: 'transkribus', id: 'model' }, instruction: 'Read the page' }], { compareRunId: 'b'.repeat(32) }), false, 1],
+    ['batch', 'askRun', a => a.run(VAULT, 'task'), false, 3],
+    ['retry', 'askRetry', a => a.retryItems(VAULT, 'task', 'failed-run', ['synthetic.jpg']), false, 1],
+    ['Send again', 'askRun', a => a.run(VAULT, 'task', 'waiting-run'), true, 1],
+    ['Run on this page', 'askRun', a => a.run(VAULT, 'task', { sampleRunId: 'a'.repeat(32) }), false, 1],
+  ]) {
+    await t.test(name, async () => {
+      const { calls, runtime, vaults } = engine({ asked: { ...ASKED, readText: true, retry, items, leftOut: [],
+        sends: [{ company: 'Transkribus · READ-COOP', source: 'transkribus', destination: 'https://api.transkribus.org',
+          model: '579509', kinds: ['image'], instruction: false, destinationClasses: ['public'], items }] } });
+      const dialog = { async showMessageBox(_window, options) {
+        assert.match(options.detail, /a public network address/);
+        assert.match(options.detail, /Transkribus is a paid service\. Each page sent to Transkribus uses credits from your READ-COOP account\./);
+        assert.equal(options.detail.includes('may duplicate work or charges'), retry);
+        assert.equal(options.buttons[1], retry ? 'Send again' : items === 1 ? 'Send one page' : 'Send 3 pages');
+        return { response: 1 };
+      } };
+      await invoke(createTaskAuthority({ runtime, vaults, dialog }));
+      assert.deepEqual(calls, [verb, 'grantSend']);
+    });
   }
 });
 

@@ -14,6 +14,7 @@ import { createVaultAuthority, installVaultIpc } from './mediawell-vaults.mjs';
 import { createTaskAuthority, installTaskIpc } from './mediawell-tasks.mjs';
 import { createKeychain, createModelKeys, installModelIpc, modelAccess, noKeychain } from './mediawell-model-keys.mjs';
 
+import { createTranskribus } from './mediawell-transkribus.mjs';
 import polyscriptor from './archive-polyscriptor.cjs';
 
 export async function installMediaWellShell({ electron, mainWindow, runtime, support, hidden, validateMain, teachingAssets = null, beforeProjectSwitch = () => {} }) {
@@ -75,7 +76,13 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   const keychain = hidden ? noKeychain : createKeychain();
   const modelKeys = createModelKeys({ keychain, runtime });
   broker.servePolyscriptorKeys(polyscriptor.polyscriptorKey(keychain));
-  broker.serveModels(modelAccess({ keys: modelKeys, vaults }));
+  const modelPolicy = modelAccess({ keys: modelKeys, vaults });
+  broker.serveModels(modelPolicy);
+  const transkribus = createTranskribus({
+    keychain, enabled: !hidden && process.env.MULTIWELL_TRANSKRIBUS_LIVE === '1',
+    allowedVault: async id => (await modelPolicy(id, 'read-text-policy')).revision,
+  });
+  broker.serveTranskribus(transkribus.broker);
   let contentBroker = null;
   try {
     contentBroker = await startContentBroker({ support, runtime, teaching, setup: runtimeSetup, browse });
@@ -101,6 +108,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   let context = { selected: false, available: [] };
   const sendCommand = id => {
     if (id === 'desktop-models') { host.openSettingsWindow('models'); return; }
+    if (id === 'desktop-add-recognition-api') { host.openSettingsWindow('recognition-api'); return; }
     if (id === 'desktop-add-engine-server') { host.openSettingsWindow('engine-server'); return; }
     if (id === 'settings') { host.openSettingsWindow(); return; }
     if (id === 'export-settings') { void host.exportSettings(); return; }
@@ -120,7 +128,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     app, appName: 'MultiWell', store, schema: (await import('../shared/mediawell-shell.mjs')).schema,
     registry, menus, slots: privateSlots(slots, () => host?.slotsChanged(), id => { const current = values(store.view()); return id === 'ollama_token' ? { url: current.ollama_url, model: current.ollama_model, digest: current.ollama_digest } : current.remote_url; }, () => inferenceChangeProblem(support)),
     openMain: () => { if (!hidden) { mainWindow.show(); mainWindow.focus(); } }, sendCommand,
-    menuContext: () => context, appInfo: { cli: 'mediawell', icon: 'layers' }, extraSections: ['connection', 'models', 'storage', 'engine-server'],
+    menuContext: () => context, appInfo: { cli: 'mediawell', icon: 'layers' }, extraSections: ['connection', 'models', 'storage', 'engine-server', 'recognition-api'],
     window: { url: settingsURL, preload: path.join(path.dirname(settingsPage), 'mediawell-settings-preload.cjs'), showOnReady: !hidden, title: 'MultiWell Settings' },
   });
   mainWindow.webContents.on('did-start-loading', () => { context = { selected: false, available: [] }; host.rebuildMenu(); });
@@ -131,7 +139,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     event.returnValue = false;
     if (!host.isSettingsWindowSender(event) || args.length !== 1 || typeof args[0] !== 'string' || args[0].length > 20) return;
     const id = registry.commandForChord(registry.bindingsOf(store.view().keys), args[0]);
-    if (!['settings', 'cheat', 'export-settings', 'import-settings', 'palette', 'desktop-processing-setup', 'desktop-add-engine-server'].includes(id)) return;
+    if (!['settings', 'cheat', 'export-settings', 'import-settings', 'palette', 'desktop-processing-setup', 'desktop-add-engine-server', 'desktop-add-recognition-api'].includes(id)) return;
     event.returnValue = true;
     sendCommand(id);
   };
@@ -150,6 +158,20 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   }, changed: () => {
     if (!mainWindow.isDestroyed()) mainWindow.webContents.send('mediawell:models-changed');
   } }));
+  handle('mediawell:settings-transkribus', event => {
+    if (!host.isSettingsWindowSender(event)) throw new BrowseRefused('Open Models in Settings.');
+  }, async (action, input, ...extra) => {
+    noArgs(extra);
+    const changes = action === 'save' || action === 'disconnect';
+    const previous = changes && (await transkribus.settings('list')).connection ? 'connected' : 'missing';
+    const value = await transkribus.settings(action, input);
+    if (changes) {
+      const status = value.connection ? 'connected' : 'missing';
+      await store.recordSecret('transkribus_account', previous, status);
+      if (!mainWindow.isDestroyed()) mainWindow.webContents.send('mediawell:models-changed');
+    }
+    return value;
+  });
   let lastModelAvailability;
   handle('mediawell:settings-models', event => { if (!host.isSettingsWindowSender(event)) throw new Error('Open Models in Settings.'); }, async (action, id, ...args) => {
     noArgs(args);
@@ -216,7 +238,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     return store.rebind(id, chord);
   });
   handle('mediawell:frame-command', validateMain, (id, ...args) => {
-    noArgs(args); if (!['export-settings', 'import-settings', 'desktop-inference', 'desktop-test', 'desktop-local', 'desktop-add-engine-server'].includes(id)) throw new TypeError('Unknown desktop command.');
+    noArgs(args); if (!['export-settings', 'import-settings', 'desktop-inference', 'desktop-test', 'desktop-local', 'desktop-add-engine-server', 'desktop-add-recognition-api'].includes(id)) throw new TypeError('Unknown desktop command.');
     sendCommand(id);
   });
   handle('mediawell:command-context', validateMain, (next, ...args) => {

@@ -50,6 +50,7 @@ export function requirementOf(model: TaskSpec['model'], models: DesktopModelRow[
     if (row.packages_ready === false) return { state: 'needs', name, says: `${name} is on this Mac, but the processing packages that run it are not ready${row.package_detail ? `: ${row.package_detail}` : ''}.` };
     return { state: 'ready', name, where: 'this-mac', provider: null };
   }
+  if (!offer && model.source === 'transkribus') return { state: 'needs', name: 'Transkribus model unavailable', says: 'Check the recognition API in Settings and that this vault allows remote models, then choose an offered model again.' };
   if (!offer && model.source === 'polyscriptor') return { state: 'needs', name: 'Polyscriptor model unavailable', says: 'Check the engine server in Settings, then choose an offered model again.' };
   if (!offer) return { state: 'needs', name: model.id, says: model.source === 'lmstudio' ? `LM Studio does not list ${model.id} right now.` : `${model.id} is not offered to this vault right now.` };
   if (offer.issue) return { state: 'needs', name: offer.name, says: offer.issue };

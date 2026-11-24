@@ -936,7 +936,7 @@ class Record:
             extra.update({'edited_by_person': True, 'proposed_text': p['text']})
         variant = text if edited else None
         if is_reading_field(p['field']) and p.get('recognition_run'):
-            extra.update({key: p[key] for key in ('recognition', 'recognition_run', 'task', 'recognition_request', 'reading_body')
+            extra.update({key: p[key] for key in ('recognition', 'recognition_run', 'task', 'recognition_request', 'reading_body', 'reading_xml_ref')
                           if key in p})
             variant = p['recognition_run']
         self.add_machine_revision(p['field'], text, model=p['model'], provider=p.get('provider'),

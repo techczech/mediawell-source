@@ -582,6 +582,22 @@ def items(run_id):
     return [_with_page(row) | {'result': json.loads(row['result']) if row['result'] else None} for row in rows]
 
 
+def completed_sample(vault_id, task_id, path, page, fingerprint, request_key, sample_id=None):
+    """A locally cached reading for these source bytes and this exact recognition request."""
+    with _db() as db:
+        row = db.execute("""SELECT item.result FROM task_runs sample
+            JOIN task_run_items item ON item.run_id=sample.id
+            WHERE sample.task_id=? AND json_extract(sample.plan, '$.vault_id')=?
+                AND sample.mode='sample' AND sample.state IN ('finished','paused','stopped')
+                AND (? IS NULL OR sample.id=?) AND item.path=? AND item.page IS ? AND item.state='done'
+                AND json_extract(item.result, '$.recognitionState')='complete'
+                AND json_extract(item.result, '$.recognition.source_revision')=?
+                AND json_extract(item.result, '$.recognition_request')=?
+            ORDER BY sample.rowid DESC, item.candidate LIMIT 1""",
+            (task_id, vault_id, sample_id, sample_id, path, page, fingerprint, request_key)).fetchone()
+    return json.loads(row['result']) if row else None
+
+
 def measure(model, kind, seconds):
     with _db() as db:
         db.execute('INSERT INTO task_measures VALUES(?,?,?,?)', (model, kind, seconds, _now()))
