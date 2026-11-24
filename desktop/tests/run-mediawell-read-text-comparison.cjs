@@ -22,7 +22,10 @@ async function main() {
   await fs.mkdir(engine, { recursive: true });
   await fs.mkdir(profile, { mode: 0o700 });
   await fs.symlink(shippedRuntime, path.join(resources, 'runtime'));
-  await fs.symlink(path.join(repo, 'rag_worker'), path.join(engine, 'rag_worker'));
+  // The engine resolves its web bundle relative to the real Python source path.
+  await fs.cp(path.join(repo, 'rag_worker'), path.join(engine, 'rag_worker'), {
+    recursive: true, filter: filename => path.basename(filename) !== '__pycache__',
+  });
   await fs.copyFile(path.join(repo, 'desktop-runtime/requirements-desktop.txt'), path.join(engine, 'requirements-desktop.txt'));
   const { build } = await import('../../web/node_modules/vite/dist/node/index.js');
   await build({ root: path.join(repo, 'web'), build: { outDir: path.join(engine, 'web/dist'), emptyOutDir: false } });
