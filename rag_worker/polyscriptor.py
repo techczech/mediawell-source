@@ -18,7 +18,9 @@ from .desktop_config import DesktopError, private_json
 from .local_vision import forwarding, listener, local_tcp_peers
 from .recognition import MAX_TEXT, READ_TEXT, RecognitionLayout, recognition_result
 from .storage import DATA, DESKTOP
-from .read_text_consent import AMBIGUOUS, REMOTE_UNCONFIRMED, policy, require_job, unsolicited_location
+from .read_text_consent import (
+    AMBIGUOUS, REMOTE_UNCONFIRMED, AsyncReadTextTransport, check_resolution, policy, require_job, unsolicited_location,
+)
 from .task_models import ItemFailed, LEAVES, NOT_CONFIRMED, ModelInfo, ModelRef, ModelRefused, ModelUnavailable, ReadTextDestination, THIS_MAC, check_picture
 
 SOURCE = 'polyscriptor'
@@ -205,7 +207,7 @@ def _record(rows, action, connection):
     private_json(_catalogue(), {'connections': rows, 'history': [*history(), entry][-100:]})
 
 
-async def _exchange(client, origin, method, route, *, seconds=CALL_SECONDS, check=None, owner=None, **kwargs):
+async def _exchange(client, origin, method, route, *, seconds=CALL_SECONDS, check=None, owner=None, submission=False, **kwargs):
     # A checked literal origin per request and fixed relative routes. No proxy,
     # redirects or decoded compressed responses from this independently run server.
     server_origin(origin)
@@ -215,6 +217,8 @@ async def _exchange(client, origin, method, route, *, seconds=CALL_SECONDS, chec
     async def receive():
         async with asyncio.timeout(seconds):
             async with client.stream(method, origin + route, **kwargs) as response:
+                if submission and 400 <= response.status_code < 500:
+                    return response.status_code, None
                 if (300 <= response.status_code < 400 or 'location' in response.headers
                         or response.headers.get('content-encoding', 'identity') != 'identity'):
                     raise ExchangeFailed()
@@ -247,13 +251,13 @@ async def _exchange(client, origin, method, route, *, seconds=CALL_SECONDS, chec
         raise ExchangeFailed() from None
 
 
-def _client(key=None):
+def _client(key=None, *, transport=None):
     headers = {'Accept-Encoding': 'identity'}
     if key is not None:
         if not isinstance(key, str) or not KEY.fullmatch(key):
             raise DesktopError(KEY_UNAVAILABLE)
         headers['X-API-Key'] = key
-    return httpx.AsyncClient(follow_redirects=False, trust_env=False, headers=headers)
+    return httpx.AsyncClient(follow_redirects=False, trust_env=False, headers=headers, transport=transport)
 
 
 def _model_details(model):
@@ -458,7 +462,7 @@ async def _read(ref, request, connection, model):
         check()
         try:
             status, answer = await _exchange(client, origin, method, path, seconds=min(CALL_SECONDS, deadline - clock()),
-                                             check=check, owner=owner, **kwargs)
+                                             check=check, owner=owner, submission=permit is not None and ambiguous, **kwargs)
             if permit and unsolicited_location(answer):
                 raise ExchangeFailed()
             return status, answer
@@ -475,7 +479,8 @@ async def _read(ref, request, connection, model):
     job = permit.job(destination) if permit else None
     key = await _saved_key(connection)
     check()
-    async with _client(key) as client:
+    transport = AsyncReadTextTransport(permit.addresses) if permit else None
+    async with _client(key, transport=transport) as client:
         live = await _discover(client, origin, seconds=min(CALL_SECONDS, deadline - clock()), check=check, owner=owner)
         selected = next((row for row in live if _model_ref(connection, row) == ref), None)
         if not selected or not selected['ready']:
@@ -490,6 +495,9 @@ async def _read(ref, request, connection, model):
             else:
                 permit.upload(destination, raster)
             status, uploaded = await send('POST', '/api/image/upload', ambiguous=True, files={'file': (name, raster, page.mime)})
+            if permit and 400 <= status < 500:
+                permit.reject()
+                raise ItemFailed('Polyscriptor refused the prepared page. Check the server and try again.')
             size = (uploaded.get('width'), uploaded.get('height')) if isinstance(uploaded, dict) else ()
             if (status != 200 or size != (page.width_px, page.height_px) or any(type(side) is not int for side in size)):
                 raise ItemFailed(AMBIGUOUS if permit else 'Polyscriptor could not use the prepared page. Check the server and try again.')
@@ -503,9 +511,12 @@ async def _read(ref, request, connection, model):
                 permit.submit(destination, image_id)
             status, queued = await send('POST', '/api/v1/jobs', ambiguous=True, json={
                 'image_id': image_id, 'model_id': model['id'], 'model_version': model['version']})
+            refused = 'Polyscriptor refused the job. Check that the model is ready and the server has capacity.'
+            if permit and 400 <= status < 500:
+                permit.reject()
+                raise ItemFailed(refused)
             if status != 202 or not isinstance(queued, dict):
-                raise ItemFailed(AMBIGUOUS if permit else
-                                 'Polyscriptor refused the job. Check that the model is ready and the server has capacity.')
+                raise ItemFailed(AMBIGUOUS if permit else refused)
             try:
                 job_id = _object_id(queued.get('job_id'))
             except ItemFailed:
@@ -606,8 +617,10 @@ def cancel_bound_job(vault_id, slot, unchanged):
                 or policy(vault_id) != scope['policy']):
             return False
 
+        addresses = check_resolution(destination.origin, scope.get('resolution'))
+
         async def cancel():
-            async with _client(await _saved_key(connection)) as client:
+            async with _client(await _saved_key(connection), transport=AsyncReadTextTransport(addresses)) as client:
                 return await _cancel_remote(client, vault_id, slot, ref, raw_scope, image_id, job_id,
                                             destination, unchanged, state)
 

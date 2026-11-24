@@ -8,6 +8,7 @@ from io import BytesIO, StringIO
 import json
 import logging
 import os
+import socket
 import sys
 from threading import Event, Thread
 from unittest import skipUnless
@@ -109,6 +110,79 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         self.confirm(offer)
         self.assertEqual(self.work(again)['done'], 1)
         self.assertEqual(len(self.server.uploads), 2)
+
+    def test_definite_job_rejection_does_not_warn_on_a_new_upload(self):
+        task = self.task(self.add())
+        run, question = self.prepare(taskId=task['id'])
+        self.confirm(question)
+        self.server.mode = 'reject-job'
+        self.assertEqual(self.work(run)['failed'], 1)
+        self.assertIn('refused the job', self.result(run)['reason'])
+        _, again = self.prepare(taskId=task['id'])
+        self.assertFalse(again['retry'])
+
+    def test_resolution_class_change_blocks_upload_but_loopback_rotation_does_not(self):
+        host = 'reader.example.test'
+        self.draft['origin'] = self.origin.replace('127.0.0.1', host)
+        actual_lookup = socket.getaddrinfo
+        addresses = ['127.0.0.1']
+
+        def lookup(name, port, *args, **kwargs):
+            if name in (host, host.encode()):
+                return [entry for address in addresses for entry in actual_lookup(address, port, *args, **kwargs)]
+            return actual_lookup(name, port, *args, **kwargs)
+
+        with patch.object(socket, 'getaddrinfo', side_effect=lookup):
+            task = self.task(self.add())
+            run, question = self.prepare(taskId=task['id'])
+            self.confirm(question)
+            addresses[:] = ['127.0.0.2', '127.0.0.1']
+            self.assertEqual(self.work(run)['done'], 1)
+
+            run, question = self.prepare(taskId=task['id'])
+            self.confirm(question)
+            addresses.append('192.0.2.1')
+            self.assertEqual(self.work(run)['state'], 'refused')
+            self.assertEqual(len(self.server.uploads), 1)
+            _, fresh = self.prepare(taskId=task['id'])
+            self.assertEqual(fresh['sends'][0]['destinationClasses'], ['loopback', 'public'])
+
+    def test_external_vision_rejection_and_uncertain_response_lead_to_different_prompts(self):
+        status = 429
+        service = Recorder(lambda _handler: (status, {'error': 'private provider error'}))
+        self.addCleanup(service.close)
+        self.main.keys['openai'] = MARKER
+        with patch.dict(task_sources.BASES, openai=service.url):
+            task = self.verb('create', spec=spec(model=VISION, output={'kind': 'read_text'},
+                                  scope={'type': 'item', 'path': self.path}))
+            rejected, question = self.prepare(taskId=task['id'])
+            self.confirm(question)
+            self.assertEqual(self.work(rejected)['failed'], 1)
+            self.assertIn('reached its limit', self.result(rejected)['reason'])
+
+            uncertain, question = self.prepare(taskId=task['id'])
+            self.assertFalse(question['retry'])
+            status = 503
+            self.confirm(question)
+            self.assertEqual(self.work(uncertain)['failed'], 1)
+            self.assertEqual(self.result(uncertain)['reason'], AMBIGUOUS)
+            _, question = self.prepare(taskId=task['id'])
+            self.assertTrue(question['retry'])
+
+    def test_openrouter_does_not_infer_a_hosting_provider_from_the_model_namespace(self):
+        service = Recorder()
+        self.addCleanup(service.close)
+        self.main.keys['openrouter'] = MARKER
+        model = {'source': 'openrouter', 'id': 'openai/gpt-4o-mini'}
+        with patch.dict(task_sources.BASES, openrouter=service.url):
+            task = self.verb('create', spec=spec(model=model, output={'kind': 'read_text'},
+                                  scope={'type': 'item', 'path': self.path}))
+            _, question = self.prepare(taskId=task['id'])
+            self.assertEqual(question['sends'][0]['company'], 'OpenRouter')
+            self.assertEqual(question['sends'][0]['model'], model['id'])
+            self.assertIn('upstreamProvider', question['sends'][0])
+            self.assertIsNone(question['sends'][0]['upstreamProvider'])
+            self.assertEqual(service.requests, [])
 
     def test_policy_revocation_stops_a_queued_run_and_an_active_job(self):
         task = self.task(self.add())

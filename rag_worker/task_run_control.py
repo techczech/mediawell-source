@@ -142,9 +142,9 @@ class TaskRuns:
         return run_id
 
     # -- what leaves this Mac, for main's question
-    def _may_send(self, candidates, *, reading=False):
+    def _may_send(self, candidates):
         """Whether these need the question. In a Local only vault they do not: they are refused."""
-        if not reading:
+        if candidates[0]['output']['kind'] != READ_TEXT:
             return any(model_leaves(ModelRef(**entry['model'])) for entry in candidates) and not vault_access(self.place.vault_id).local_only
         for entry in candidates:
             try:
@@ -197,9 +197,14 @@ class TaskRuns:
             if reading:
                 scope = json.loads(row['page_scope'])
                 connection = scope['connection']
-                key = (scope['label'], connection['origin'], connection['model'], bool(scope['instruction']))
+                classes = tuple((scope.get('resolution') or {}).get('classes', ()))
+                key = (scope['label'], connection['origin'], connection['model'], bool(scope['instruction']), classes)
+                # OpenRouter chooses the host at request time. The model namespace identifies
+                # the model's author, and the app has no provider routing information.
+                upstream = {'upstreamProvider': None} if row['source'] == 'openrouter' else {}
                 line = sends.setdefault(key, {'company': key[0], 'destination': key[1], 'model': key[2],
-                                              'instruction': key[3], 'items': 0, 'kinds': set()})
+                                              'instruction': key[3], 'destinationClasses': list(classes),
+                                              'items': 0, 'kinds': set(), **upstream})
                 line['items'] += 1
                 line['kinds'].add(row['kind'])
                 continue
@@ -224,9 +229,8 @@ class TaskRuns:
         task = self.tasks.get(taskId)
         if sampleRunId is not None and (runId is not None or task['output']['kind'] != READ_TEXT):
             raise TaskError('Choose a reading from this task’s sample.')
-        reading = task['output']['kind'] == READ_TEXT
         target = self._task_run(task, runId) if runId is not None else None
-        if not self._may_send([_current(task)], reading=reading):
+        if not self._may_send([_current(task)]):
             return {'asks': False}
         if sampleRunId is not None:
             marks = self._sample_run_marks(task, sampleRunId)
@@ -256,13 +260,13 @@ class TaskRuns:
         reading = task['output']['kind'] == READ_TEXT
         if reading and isinstance(sampleTarget, dict) and set(sampleTarget) == {'compareRunId'}:
             run, candidate = self._comparison_candidate(task, sampleTarget['compareRunId'], candidates)
-            if not self._may_send([candidate], reading=True):
+            if not self._may_send([candidate]):
                 return {'asks': False}
             self._free()
             self._add_comparison(run['id'], candidate)
             return self._prepare(run['id'])
         plan = self._sample_plan(task, candidates, sampleTarget)
-        if not self._may_send(plan['candidates'], reading=reading):
+        if not self._may_send(plan['candidates']):
             return {'asks': False}
         self._free()
         return self._prepare(ledger.new_run(task['id'], 'sample', plan, 'preparing'))

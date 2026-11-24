@@ -360,3 +360,15 @@ test('native Read text consent names the pages, data and destination for samples
     assert.equal(JSON.stringify(shown).includes(ASKED.nonce), false);
   }
 });
+
+test('native Read text consent discloses OpenRouter routing and the network class', async () => {
+  const { sendQuestion } = await tasks();
+  const question = { readText: true, items: 1, leftOut: [], sends: [{
+    company: 'OpenRouter', model: 'openai/gpt-4o-mini', items: 1, kinds: ['image'], instruction: true,
+    destination: 'https://openrouter.ai', destinationClasses: ['public'], upstreamProvider: null,
+  }] };
+  const shown = sendQuestion(question);
+  assert.match(shown.detail, /OpenRouter .* receives one page image .*openai\/gpt-4o-mini/);
+  assert.match(shown.detail, /a public network address/);
+  assert.match(shown.detail, /does not know which provider will receive the page from OpenRouter/);
+});

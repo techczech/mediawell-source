@@ -85,8 +85,13 @@ export function sendQuestion({ taskName, items, leftOut, sends, readText, retry 
   if (readText) {
     const count = n => n === 1 ? 'one page image' : `${n} page images`;
     const destinations = [...new Set(sends.map(line => line.destination))];
+    const networks = { loopback: 'a loopback address (which can be a tunnel)', private: 'a private network address', public: 'a public network address' };
     const facts = sends.flatMap(line => [
       `${line.company} (${line.destination}) receives ${count(line.items)} and the selected model (${line.model})${line.instruction ? ', with the transcription instruction' : ''}.`,
+      ...(line.destinationClasses?.length ? [`The address can resolve to ${joined(line.destinationClasses.map(kind => networks[kind]))}.`] : []),
+      ...(Object.hasOwn(line, 'upstreamProvider') ? [line.upstreamProvider
+        ? `OpenRouter will send the page to ${line.upstreamProvider}.`
+        : 'MultiWell does not know which provider will receive the page from OpenRouter.'] : []),
       ...(line.destination.startsWith('http://') ? [line.items === 1 ? 'The page will travel unencrypted.' : 'These pages will travel unencrypted.'] : []),
     ]);
     return {
