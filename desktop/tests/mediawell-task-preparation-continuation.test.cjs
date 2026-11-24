@@ -12,7 +12,7 @@ test('task-bound real planner and installer retain downloads, activate explicitl
  const python=path.join(root,'desktop/resources/runtime/python/bin/python3'),uv=path.join(root,'desktop/resources/runtime/bin/uv');
  const safeSpawn=(exe,args,options)=>{
    const safe={...options,env:{...options.env,...Object.fromEntries(Object.entries(env).filter(([k])=>k.startsWith('SESSION_SEARCH_')||['HOME','TMPDIR','PYTHONPYCACHEPREFIX','PYTHONDONTWRITEBYTECODE'].includes(k)))}};
-   if(exe===python&&args.includes('-c')){args=[...args];const i=args.indexOf('-c')+1;args[i]="import queue,sysconfig,pathlib; assert pathlib.Path(queue.__file__).resolve()==pathlib.Path(sysconfig.get_path('stdlib'))/'queue.py'\n"+args[i];}
+   if(exe===python&&args.includes('-c')){args=[...args];const i=args.indexOf('-c')+1;args[i]="import queue,sysconfig,pathlib; assert pathlib.Path(queue.__file__).resolve()==pathlib.Path(sysconfig.get_path('stdlib')).resolve()/'queue.py'\n"+args[i];}
    return spawn(exe,args,safe);
  };
  async function stop(){if(engine&&engine.exitCode===null){engine.kill('SIGTERM');await once(engine,'exit');assert.equal(engine.exitCode,0,output);}engine=null;}
