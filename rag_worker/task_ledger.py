@@ -18,6 +18,10 @@ import stat
 from .storage import CATALOGUE, database, index_root
 from .vault_record import _now
 
+COMPARISON_PAGE = '''CREATE TABLE IF NOT EXISTS task_comparison_page (
+    run_id TEXT PRIMARY KEY NOT NULL REFERENCES task_runs(id), fingerprint TEXT NOT NULL,
+    raster BLOB NOT NULL, mime TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL)'''
+
 SCHEMA = (
     '''CREATE TABLE IF NOT EXISTS task_runs (
         id TEXT PRIMARY KEY, task_id TEXT NOT NULL, mode TEXT NOT NULL, state TEXT NOT NULL, reason TEXT,
@@ -28,9 +32,7 @@ SCHEMA = (
         PRIMARY KEY (run_id, seq, candidate))''',
     'CREATE INDEX IF NOT EXISTS task_run_item_state ON task_run_items(run_id, state)',
     'CREATE TABLE IF NOT EXISTS task_pdf_counts (path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, pages INTEGER NOT NULL)',
-    '''CREATE TABLE IF NOT EXISTS task_comparison_page (
-        slot INTEGER PRIMARY KEY CHECK (slot = 1), run_id TEXT NOT NULL REFERENCES task_runs(id),
-        fingerprint TEXT NOT NULL, raster BLOB NOT NULL, mime TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL)''',
+    COMPARISON_PAGE,
     'CREATE TABLE IF NOT EXISTS task_measures (model TEXT NOT NULL, kind TEXT NOT NULL, seconds REAL NOT NULL, at TEXT NOT NULL)',
     'CREATE INDEX IF NOT EXISTS task_measure_model ON task_measures(model, kind)',
     'CREATE TABLE IF NOT EXISTS task_seen (task_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (task_id, path))',
@@ -74,8 +76,19 @@ def _db():
                 db.execute('ALTER TABLE task_run_items ADD COLUMN page INTEGER')
                 db.execute('ALTER TABLE task_run_items ADD COLUMN source_revision TEXT')
             db.execute('COMMIT')
+        if _has_comparison_slot(db):
+            db.execute('BEGIN IMMEDIATE')
+            if _has_comparison_slot(db):
+                # A sample view cannot survive an upgrade. Keep its readings and discard its old raster.
+                db.execute('DROP TABLE task_comparison_page')
+                db.execute(COMPARISON_PAGE)
+            db.commit()
         db.execute('CREATE INDEX IF NOT EXISTS task_run_item_attempt ON task_run_items(attempt)')
         yield db
+
+
+def _has_comparison_slot(db):
+    return any(column['name'] == 'slot' for column in db.execute('PRAGMA table_info(task_comparison_page)'))
 
 
 # `attempt` rises each time an item settles. Pending items have no attempt. An index from before it
@@ -197,11 +210,11 @@ def add_comparison_candidate(run_id, candidate):
 
 
 def save_comparison_page(run_id, fingerprint, prepared):
-    """Hold one bounded, private raster per vault between the two sample jobs."""
+    """Hold the checked raster between the two sides of this comparison."""
     raster, mime, (width, height) = prepared
     with _db() as db:
         db.execute("""INSERT OR REPLACE INTO task_comparison_page
-            SELECT 1,id,?,?,?,?,? FROM task_runs WHERE id=? AND state='running'""",
+            SELECT id,?,?,?,?,? FROM task_runs WHERE id=? AND state='running'""",
                    (fingerprint, raster, mime, width, height, run_id))
 
 

@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from rag_worker import recognition, task_models, task_runner, task_sources
+from rag_worker import recognition, task_ledger, task_models, task_runner, task_sources
 from rag_worker.read_text_consent import AMBIGUOUS, REMOTE_UNCONFIRMED
 from rag_worker.task_store import TaskError
 from rag_worker.vault_index import indexes
@@ -486,6 +486,24 @@ class RemoteReadText(fixture.PolyscriptorFixture):
                       action='reject', revision=proposal['revision'])
             _, fresh = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=run)
             self.assertEqual(fresh['sends'][0]['destination'], self.origin)
+
+    def test_running_a_finished_remote_first_side_releases_the_comparison_raster(self):
+        task = self.task(self.add())
+        sample, question = self.prepare(taskId=task['id'], sampleTarget={'path': self.path, 'compare': True})
+        self.confirm(question)
+        self.assertEqual(self.work(sample)['done'], 1)
+        with indexes.using(VAULT):
+            self.assertIsNotNone(task_ledger.comparison_page(sample))
+
+        page_run, fresh = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=sample)
+        self.assertNotEqual(page_run, sample)
+        self.assertEqual(fresh['sends'][0]['destination'], self.origin)
+        self.assertEqual(len(self.server.uploads), 1)
+        with indexes.using(VAULT):
+            self.assertIsNone(task_ledger.comparison_page(sample))
+        self.confirm(fresh)
+        self.assertEqual(self.work(page_run)['done'], 1)
+        self.assertEqual(len(self.server.uploads), 2)
 
     def test_refusing_a_remote_first_candidate_still_allows_a_local_comparison(self):
         task = self.task(self.add())

@@ -255,15 +255,12 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
         if (alive.current) setSample(updated);
       })}
       back={() => void act(async () => {
-        try {
-          if (sampleId) await bridge.stop(vault, sampleId);
-        } finally {
-          if (alive.current) {
-            comparisonRun.current = null;
-            setReadingSample(null);
-            setSampleId(null);
-            setSample(null);
-          }
+        if (sampleId) await bridge.stop(vault, sampleId);
+        if (alive.current) {
+          comparisonRun.current = null;
+          setReadingSample(null);
+          setSampleId(null);
+          setSample(null);
         }
       }, false)}
       stop={() => void act(async () => {
