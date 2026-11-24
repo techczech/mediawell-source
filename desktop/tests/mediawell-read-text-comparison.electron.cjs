@@ -102,8 +102,9 @@ async function compare({ window, runtime, support, root }) {
   await select('.pt-task-main select:has(option[value="read_text"])', 'read_text');
   await select('.pt-task-needs label:first-of-type select', models[0].id.split('/')[0]);
   await select('.pt-task-needs label:last-of-type select', `${models[0].source}:${models[0].id}`);
-  await until(`[...document.querySelectorAll('.pt-task-main select option')].some(option => option.textContent === 'sample.png')`, 'the sample in the vault');
-  const picture = await js(`[...document.querySelectorAll('.pt-task-main select option')].find(option => option.textContent === 'sample.png')?.value`);
+  const samplePath = `[...document.querySelectorAll('.pt-task-main select option')].find(option => option.value.endsWith('/sample.png'))?.value`;
+  await until(samplePath, 'the sample in the vault');
+  const picture = await js(samplePath);
   assert.ok(picture?.endsWith('/sample.png'));
   await select('.pt-task-main select:has(option[value=' + JSON.stringify(picture) + '])', picture);
 
