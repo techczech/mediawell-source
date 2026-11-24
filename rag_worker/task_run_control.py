@@ -254,7 +254,10 @@ class TaskRuns:
         if target is not None:
             return {'asks': False}      # nothing to resume: `run` says why
         self._free()
-        return self._prepare(ledger.new_run(task['id'], 'run', self._plan(task, [_current(task)]) | marks, 'preparing'))
+        prepared = self._prepare(ledger.new_run(task['id'], 'run', self._plan(task, [_current(task)]) | marks, 'preparing'))
+        if sampleRunId is not None:
+            ledger.drop_comparison_page(sampleRunId)
+        return prepared
 
     def askSample(self, taskId, candidates=None, sampleTarget=None):
         task = self.tasks.get(taskId)
@@ -791,7 +794,8 @@ class TaskRuns:
         held = {run['task_id'] for run in self._runs(states=[*ledger.ACTIVE, *ledger.RESUMABLE])}
         ran, refused = set(), set()
         for run in self._runs(mode='run'):
-            (refused if run['state'] == 'refused' else ran).add(run['plan']['label'])
+            if 'sample_of' not in run['plan']:
+                (refused if run['state'] == 'refused' else ran).add(run['plan']['label'])
         for task in self.tasks.list():
             if task['id'] in held or task['label'] in refused:
                 continue

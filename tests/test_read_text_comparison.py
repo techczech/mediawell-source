@@ -6,10 +6,12 @@ from unittest import mock, skipUnless
 
 from PIL import Image
 
-from rag_worker import recognition, recognition_work, task_models
+from rag_worker import recognition, recognition_work, task_ledger, task_models
+from rag_worker.storage import database
 from rag_worker.task_runner import handle
 from rag_worker.task_store import TaskError
-from tests.test_task_runner import Base, FAKE, ONE, TWO, FakeModel, spec
+from rag_worker.vault_index import indexes
+from tests.test_task_runner import Base, FAKE, ONE, TWO, VAULT, FakeModel, spec
 
 
 OTHER = {'source': 'second-reader', 'id': 'reader'}
@@ -79,6 +81,64 @@ class ReadTextComparisonTests(Base):
                          [(FAKE['source'], True), (OTHER['source'], True)])
         self.assertEqual(rows[0]['result']['recognition']['raster_revision'],
                          rows[1]['result']['recognition']['raster_revision'])
+
+    def test_interleaved_comparisons_keep_their_own_raster_until_stop_or_completion(self):
+        with mock.patch.object(recognition, '_raster', wraps=recognition._raster) as render:
+            first = self.start()
+            second_picture = self.one / 'other.png'
+            Image.new('RGB', (40, 30), 'black').save(second_picture)
+            self.target = {'path': f'{ONE}/{second_picture.name}', 'compare': True}
+            second = self.start()
+            with indexes.using(VAULT):
+                self.assertIsNotNone(task_ledger.comparison_page(first))
+                self.assertIsNotNone(task_ledger.comparison_page(second))
+            self.verb('stop', runId=second)  # Back to task after the first reading finished.
+            with indexes.using(VAULT):
+                self.assertIsNone(task_ledger.comparison_page(second))
+            a, b = self.compare(first)
+            self.assertEqual([a['state'], b['state']], ['done', 'done'])
+            self.assertEqual(render.call_count, 2)
+            self.assertEqual(self.calls[0][1], self.calls[2][1])
+            self.assertNotEqual(self.calls[0][1], self.calls[1][1])
+        with indexes.using(VAULT):
+            self.assertIsNone(task_ledger.comparison_page(first))
+
+    def test_upgrading_the_single_slot_keeps_the_reading_and_drops_the_old_raster(self):
+        run = self.start()
+        with indexes.using(VAULT), database() as db:
+            db.execute('ALTER TABLE task_comparison_page RENAME TO comparison_before_upgrade')
+            db.execute("""CREATE TABLE task_comparison_page (
+                slot INTEGER PRIMARY KEY CHECK (slot = 1), run_id TEXT NOT NULL REFERENCES task_runs(id),
+                fingerprint TEXT NOT NULL, raster BLOB NOT NULL, mime TEXT NOT NULL,
+                width INTEGER NOT NULL, height INTEGER NOT NULL)""")
+            db.execute('INSERT INTO task_comparison_page SELECT 1,* FROM comparison_before_upgrade')
+            db.execute('DROP TABLE comparison_before_upgrade')
+
+        self.assertEqual(self.verb('sampleResults', runId=run)['items'][0]['result']['text'], 'First line\nSecond line')
+        with indexes.using(VAULT):
+            self.assertIsNone(task_ledger.comparison_page(run))
+        self.assertNotEqual(self.start(), run)
+
+    def test_page_run_does_not_satisfy_schedule_for_a_preexisting_scheduled_task(self):
+        other_picture = self.one / 'other.png'
+        Image.new('RGB', (20, 20), 'black').save(other_picture)
+        comparison = self.start()
+        trial = self.verb('run', taskId=self.task_id, sampleRunId=comparison)['runId']
+        self.assertEqual(self.work(trial)['done'], 1)
+        with indexes.using(VAULT):
+            self.assertIsNone(task_ledger.comparison_page(comparison))
+
+        # Read text saves require a manual schedule. Exercise the scheduler with a legacy
+        # definition, which the store can still load.
+        store = self.store()
+        definitions = store.load_vault_file('tasks')
+        definitions.meta['entries'][0]['schedule'] = 'now'
+        store.save(definitions)
+        whole = self.verb('tick', idleSeconds=0)['started']
+        self.assertIsNotNone(whole)
+        result = self.work(whole)
+        self.assertEqual((result['done'], result['skipped']), (1, 1))
+        self.assertIsNone(self.verb('tick', idleSeconds=0)['started'])
 
     def test_no_layout_does_not_hide_text_and_layout_order_is_preserved(self):
         first, second = self.compare(self.start())

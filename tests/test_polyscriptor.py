@@ -34,7 +34,7 @@ JOB_PATH = '/api/v1/jobs/' + JOB
 
 
 @contextmanager
-def fake_server():
+def fake_server(offer=OFFER, first_line="Amber lighthouse"):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -72,11 +72,11 @@ def fake_server():
                     self.connection.close()
                     return
                 status = {'queued': 'running', 'error': 'error'}.get(server.mode, 'done')
-                self.reply(200, {'job_id': JOB, 'image_id': IMAGE, 'status': status, 'engine': OFFER['engine'],
-                                 'model_id': 'another-model' if server.mode == 'mismatch' else MODEL['id'],
-                                 'model_version': MODEL['version'], 'error': 'private provider error',
+                self.reply(200, {'job_id': JOB, 'image_id': IMAGE, 'status': status, 'engine': offer['engine'],
+                                 'model_id': 'another-model' if server.mode == 'mismatch' else offer['id'],
+                                 'model_version': offer['version'], 'error': 'private provider error',
                                  'lines': [{'index': 1, 'region': 0, 'text': 'Paper boat', 'bbox': [2, 22, 90, 40]},
-                                           {'index': 0, 'region': 0, 'text': 'Amber lighthouse',
+                                           {'index': 0, 'region': 0, 'text': first_line,
                                             'bbox': [2, 2, 110, 20], 'confidence': 0.8}]})
             else:
                 self.reply(404, {})
@@ -115,7 +115,7 @@ def fake_server():
 
     with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         server.mode = 'success'
-        server.models = [OFFER]
+        server.models = [offer]
         server.requests, server.uploads, server.submissions, server.inventory_keys = [], [], [], []
         server.polled = Event()
         server.before_poll = None
