@@ -248,6 +248,11 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         self.assertEqual(self.verb('askSample', taskId=task['id']), {'asks': False})
         self.assertEqual(self.verb('status', runId=self.start(task))['state'], 'refused')
         self.settings('check', self.draft | {'local': None}, 422)
+        catalogue = fixture.ps._catalogue()
+        settings = json.loads(catalogue.read_text())
+        settings['connections'][saved['id']]['origin'] = {'unknown': 'origin'}
+        catalogue.write_text(json.dumps(settings))
+        self.assertEqual(self.http.get(fixture.BASE).json()['connections'], [])
         self.assertEqual(self.server.uploads, [])
 
     def test_second_candidate_only_is_asked_and_refusal_keeps_the_local_reading(self):

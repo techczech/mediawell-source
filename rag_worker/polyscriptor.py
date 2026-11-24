@@ -66,11 +66,11 @@ def local_origin(value):
 def server_origin(value):
     """An HTTP origin with no credentials, path, query or fragment."""
     try:
-        parts = urlsplit(value)
         if (isinstance(value, str) and len(value) <= 64
-                and re.fullmatch(r'https?://(?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:]+\])(?::[1-9][0-9]{0,4})?', value)
-                and parts.hostname and parts.port != 0):
-            return value
+                and re.fullmatch(r'https?://(?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:]+\])(?::[1-9][0-9]{0,4})?', value)):
+            parts = urlsplit(value)
+            if parts.hostname and parts.port != 0:
+                return value
     except (TypeError, ValueError):
         pass
     raise DesktopError('Enter the HTTP or HTTPS origin of the Polyscriptor server.')
