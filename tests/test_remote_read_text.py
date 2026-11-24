@@ -288,7 +288,7 @@ class RemoteReadText(fixture.PolyscriptorFixture):
             proposal = self.verb('reviewItems', taskId=task['id'])['items'][0]
             unread = proposal['proposals'][0]
             self.verb('decideProposal', taskId=task['id'], path=self.path, proposalId=unread['id'],
-                      action='discard', revision=proposal['revision'])
+                      action='reject', revision=proposal['revision'])
             _, fresh = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=run)
             self.assertEqual(fresh['sends'][0]['destination'], self.origin)
 
