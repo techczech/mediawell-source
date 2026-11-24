@@ -1,5 +1,6 @@
 """Remote Read text via the Settings, task control, and worker entry points."""
 import base64
+from contextlib import redirect_stderr
 from dataclasses import replace
 from email import policy
 from email.parser import BytesParser
@@ -16,6 +17,7 @@ from PIL import Image
 from rag_worker import recognition, task_models, task_runner, task_sources
 from rag_worker.read_text_consent import AMBIGUOUS, REMOTE_UNCONFIRMED
 from rag_worker.task_store import TaskError
+from rag_worker.vault_index import indexes
 from tests import test_polyscriptor as fixture
 from tests.test_model_sources import FakeMain, Recorder
 from tests.test_task_runner import FAKE, VAULT, spec
@@ -153,6 +155,8 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         with self.assertRaises(TaskError):
             self.verb('grantSend', runId=other, nonce=question['nonce'])
         alternative = replace(self.place(), vault_id='b' * 32)
+        indexes.open(alternative.vault_id)
+        self.addCleanup(indexes.close, alternative.vault_id)
         with self.assertRaises(TaskError):
             task_runner.handle(self.manager, alternative, 'grantSend', {'runId': run, 'nonce': question['nonce']})
         self.confirm(question)
@@ -162,7 +166,7 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         self.assertEqual(len(self.server.uploads), 1)
         self.assertNotEqual(second['nonce'], question['nonce'])
 
-    def test_grant_refuses_changed_page_payload_or_model(self):
+    def test_grant_refuses_changed_page_payload_model_or_output(self):
         task = self.task(self.add())
         run, question = self.prepare(taskId=task['id'])
         self.confirm(question)
@@ -183,6 +187,11 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         self.assertEqual(self.work(run)['state'], 'refused')
         self.assertEqual(self.server.uploads, [])
 
+        _, question = self.prepare(taskId=task['id'])
+        self.verb('edit', taskId=task['id'], changes={'output': {'kind': 'description'}})
+        with self.assertRaises(TaskError):
+            self.confirm(question)
+        self.verb('edit', taskId=task['id'], changes={'output': {'kind': 'read_text'}})
         _, question = self.prepare(taskId=task['id'])
         self.verb('edit', taskId=task['id'], changes={'model': FAKE})
         with self.assertRaises(TaskError):
@@ -364,3 +373,32 @@ class RemoteReadText(fixture.PolyscriptorFixture):
             result = self.result(run)['result']
             self.assertEqual(result['method'], 'vision_transcription')
             self.assertEqual(result['recognition']['destination'], service.url)
+
+
+    def test_provider_echo_does_not_put_key_text_page_bytes_or_signed_url_in_diagnostics(self):
+        private_words = 'fixture-private-recognition'
+        private_url = 'https://example.invalid/result?signature=fixture-signed-url'
+        echoed = []
+
+        def answer(handler):
+            body = json.loads(service.requests[-1]['body'])
+            raster = body['messages'][0]['content'][1]['image_url']['url'].split(',', 1)[1]
+            echoed.extend((MARKER, raster, private_words, private_url))
+            return 200, {'choices': [{'message': {'content': ' '.join(echoed)}, 'finish_reason': 'stop'}]}
+
+        service = Recorder(answer)
+        self.addCleanup(service.close)
+        self.main.keys['openai'] = MARKER
+        with patch.dict(task_sources.BASES, openai=service.url):
+            task = self.verb('create', spec=spec(model=VISION, output={'kind': 'read_text'},
+                                 scope={'type': 'item', 'path': self.path}))
+            run, question = self.prepare(taskId=task['id'])
+            self.confirm(question)
+            stderr = StringIO()
+            with redirect_stderr(stderr), self.assertLogs('httpx', level='INFO') as transport:
+                self.assertEqual(self.work(run)['failed'], 1)
+            self.assertEqual(len(echoed), 4)
+            diagnostic = str(self.result(run)) + stderr.getvalue() + '\n'.join(transport.output)
+            for private in echoed:
+                self.assertFalse(private in diagnostic, 'A provider echo reached diagnostics.')
+            self.assertIsNone(self.result(run)['result'])
