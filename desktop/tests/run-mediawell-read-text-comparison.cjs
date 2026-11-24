@@ -8,12 +8,14 @@ const { launchBounded } = require('../tools/smoke-launch.cjs');
 const repo = path.resolve(__dirname, '../..');
 
 async function main() {
-  const [scratch, shippedRuntime] = process.argv.slice(2);
-  assert.ok(path.isAbsolute(scratch ?? '') && path.isAbsolute(shippedRuntime ?? ''),
+  const [requestedScratch, shippedRuntime] = process.argv.slice(2);
+  assert.ok(path.isAbsolute(requestedScratch ?? '') && path.isAbsolute(shippedRuntime ?? ''),
     'Supply an absolute empty scratch directory and an absolute staged runtime directory.');
-  assert.deepEqual(await fs.readdir(scratch), [], 'Use a fresh scratch directory.');
-  const mode = await fs.lstat(scratch);
+  const mode = await fs.lstat(requestedScratch);
   assert.ok(mode.isDirectory() && mode.uid === process.getuid() && !(mode.mode & 0o077));
+  // The vault authority requires a canonical original path. macOS /tmp is a link.
+  const scratch = await fs.realpath(requestedScratch);
+  assert.deepEqual(await fs.readdir(scratch), [], 'Use a fresh scratch directory.');
   assert.ok(Buffer.byteLength(path.join(scratch, 'profile/support/cli/socket')) <= 103, 'Use a short scratch path.');
 
   const resources = path.join(scratch, 'resources');
