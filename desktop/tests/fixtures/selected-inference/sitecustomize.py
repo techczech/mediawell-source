@@ -5,7 +5,7 @@ import queue
 import sysconfig
 assert os.environ['SESSION_SEARCH_DESKTOP'] == '1'
 assert pathlib.Path(os.environ['SESSION_SEARCH_DATA']).is_absolute()
-assert pathlib.Path(queue.__file__).resolve() == pathlib.Path(sysconfig.get_path('stdlib')) / 'queue.py'
+assert pathlib.Path(queue.__file__).resolve() == pathlib.Path(sysconfig.get_path('stdlib')).resolve() / 'queue.py'
 owned = pathlib.Path(__file__).resolve().parents[4] / '.build' / 'ticket06'
 assert any(pathlib.Path(os.environ['SESSION_SEARCH_DATA']).resolve().is_relative_to(owned / name) for name in ('interface', 'panel-qualification', 'registration-journey'))
 import time

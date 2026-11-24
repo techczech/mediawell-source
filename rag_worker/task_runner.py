@@ -192,7 +192,7 @@ def run_job(request, cancelled, update, revoked=lambda: False):
     """The worker's side, under the job leases. Its catalogue stays the engine's; only this
     vault's index and record are written."""
     place = place_from(request['place'])
-    indexes.open(place.vault_id)
+    indexes.open(place.vault_id, worker=True)
     work = task_execution.prepare_send if request.get('prepare') else task_execution.run_items
     with vault_store(place) as store:
         from .task_ledger import run

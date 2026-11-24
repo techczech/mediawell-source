@@ -251,8 +251,19 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     asking = true;
     try {
       // The ask and the native answer can return a run view without calling the plain verb.
-      const { result: asked, epoch } = await send(id, ask, args);
+      let { result: asked, epoch } = await send(id, ask, args);
       stillAsking(id, epoch);
+      // A declined page run must return to the comparison, which still holds its raster.
+      if (asked?.preparing === true && args.sampleRunId !== undefined) {
+        const { runId } = asked;
+        do {
+          await new Promise(resolve => setTimeout(resolve, pollMs));
+          stillAsking(id, epoch);
+          asked = await call(id, 'askStatus', { runId });
+          stillAsking(id, epoch);
+        } while (asked?.preparing === true);
+        if (asked?.ended) throw new BrowseRefused(asked.view?.reason || 'The page run could not be prepared.');
+      }
       if (asked?.preparing === true) { follow(id, asked.runId); return { ...asked.view, preparing: true }; }
       if (asked?.asks !== true) return asked?.view ?? go();
       const { result, epoch: answerEpoch } = await question(id, asked);

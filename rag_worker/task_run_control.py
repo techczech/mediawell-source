@@ -120,6 +120,11 @@ class TaskRuns:
         except ModelRefused as error:
             ledger.set_state(run_id, 'refused', str(error))
             return
+        # Page runs take their own checked input. Keep the sample usable until admission,
+        # which for a remote model requires the confirmed send grant above.
+        sample_id = run['plan'].get('sample_of')
+        if sample_id is not None:
+            ledger.drop_comparison_page(sample_id)
         if self.manager.busy():
             ledger.set_state(run_id, 'queued', 'Another task is running. This one starts next.')
             return
@@ -254,10 +259,7 @@ class TaskRuns:
         if target is not None:
             return {'asks': False}      # nothing to resume: `run` says why
         self._free()
-        prepared = self._prepare(ledger.new_run(task['id'], 'run', self._plan(task, [_current(task)]) | marks, 'preparing'))
-        if sampleRunId is not None:
-            ledger.drop_comparison_page(sampleRunId)
-        return prepared
+        return self._prepare(ledger.new_run(task['id'], 'run', self._plan(task, [_current(task)]) | marks, 'preparing'))
 
     def askSample(self, taskId, candidates=None, sampleTarget=None):
         task = self.tasks.get(taskId)
@@ -419,7 +421,6 @@ class TaskRuns:
                 if other['state'] in ledger.RESUMABLE:
                     self._launch(other['id'])
                     return self.status(other['id'])
-        ledger.drop_comparison_page(sample_id)
         return self.status(self._new_run(task, marks=marks))
 
     def sample(self, taskId, candidates=None, sampleTarget=None):

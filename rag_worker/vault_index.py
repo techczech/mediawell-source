@@ -190,7 +190,7 @@ class VaultIndexes:
         if not stat.S_ISDIR(seen.st_mode) or seen.st_uid != os.getuid() or seen.st_mode & 0o022:
             raise VaultNotOpen('This vault index cannot be opened safely.')
 
-    def open(self, vault_id):
+    def open(self, vault_id, *, worker=False):
         """Open one index beside any others, creating an empty one if this vault has none yet."""
         root = self._root(vault_id)
         with self._lock:
@@ -205,6 +205,9 @@ class VaultIndexes:
                 with database() as db:
                     from .index_places import ensure
                     ensure(db)
+                if not worker:
+                    from .task_ledger import sweep_comparison_pages
+                    sweep_comparison_pages()
             self._open[vault_id] = root
         return root
 

@@ -1,7 +1,7 @@
 """Owned synthetic engine for preparation continuation; real API and job manager."""
 import os, pathlib, queue, sysconfig
 assert os.environ['SESSION_SEARCH_DESKTOP']=='1'
-assert pathlib.Path(queue.__file__).resolve()==pathlib.Path(sysconfig.get_path('stdlib'))/'queue.py'
+assert pathlib.Path(queue.__file__).resolve()==pathlib.Path(sysconfig.get_path('stdlib')).resolve()/'queue.py'
 from rag_worker import storage
 from PIL import Image
 import hashlib, json, signal

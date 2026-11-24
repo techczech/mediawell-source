@@ -5,7 +5,7 @@ import queue
 import sysconfig
 assert os.environ['SESSION_SEARCH_DESKTOP'] == '1'
 assert pathlib.Path(os.environ['SESSION_SEARCH_DATA']).is_absolute()
-assert pathlib.Path(queue.__file__).resolve() == pathlib.Path(sysconfig.get_path('stdlib')) / 'queue.py'
+assert pathlib.Path(queue.__file__).resolve() == pathlib.Path(sysconfig.get_path('stdlib')).resolve() / 'queue.py'
 assert '.build/r6-' in os.environ['SESSION_SEARCH_DATA']
 import time
 import numpy as np

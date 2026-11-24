@@ -10,7 +10,7 @@ from rag_worker import recognition, recognition_work, task_ledger, task_models
 from rag_worker.storage import database
 from rag_worker.task_runner import handle
 from rag_worker.task_store import TaskError
-from rag_worker.vault_index import indexes
+from rag_worker.vault_index import VaultIndexes, indexes
 from tests.test_task_runner import Base, FAKE, ONE, TWO, VAULT, FakeModel, spec
 
 
@@ -102,6 +102,39 @@ class ReadTextComparisonTests(Base):
             self.assertNotEqual(self.calls[0][1], self.calls[1][1])
         with indexes.using(VAULT):
             self.assertIsNone(task_ledger.comparison_page(first))
+
+    def test_reopening_the_vault_drops_abandoned_rasters_but_preserves_work(self):
+        page_run = self.verb('run', taskId=self.task_id, sampleRunId=self.start())['runId']
+        self.assertEqual(self.work(page_run)['done'], 1)
+        finished = self.start()
+        interrupted = self.start()
+        review = self.verb('reviewItems', taskId=self.task_id)['items']
+        before = self.verb('sampleResults', runId=finished)
+        with indexes.using(VAULT):
+            task_ledger.set_state(interrupted, 'running')
+            task_ledger.prepared_send(interrupted, [], [])
+            task_ledger.ask_send(interrupted, 'fixture-digest', 'fixture-binding')
+            self.assertTrue(task_ledger.grant_send(interrupted, 'fixture-digest', 'fixture-binding'))
+            self.assertEqual(task_ledger.send_state(interrupted), 'granted')
+            interrupted_run = task_ledger.run(interrupted)
+
+        # A repeated open and the worker's separate index instance both preserve live samples.
+        indexes.open(VAULT)
+        worker = VaultIndexes(indexes._base)
+        worker.open(VAULT, worker=True)
+        with worker.using(VAULT):
+            self.assertIsNotNone(task_ledger.comparison_page(finished))
+            self.assertIsNotNone(task_ledger.comparison_page(interrupted))
+
+        indexes.close(VAULT)
+        indexes.open(VAULT)
+        with indexes.using(VAULT):
+            self.assertIsNone(task_ledger.comparison_page(finished))
+            self.assertIsNone(task_ledger.comparison_page(interrupted))
+            self.assertEqual(task_ledger.run(interrupted), interrupted_run)
+            self.assertEqual(task_ledger.send_state(interrupted), 'granted')
+        self.assertEqual(self.verb('sampleResults', runId=finished), before)
+        self.assertEqual(self.verb('reviewItems', taskId=self.task_id)['items'], review)
 
     def test_upgrading_the_single_slot_keeps_the_reading_and_drops_the_old_raster(self):
         run = self.start()

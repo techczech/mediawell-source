@@ -131,7 +131,9 @@ class VaultIndexRequest(BaseModel):
 async def index_open(request: Request):
     _authorised(request)
     body = await _body(request, VaultIndexRequest)
-    await run_in_threadpool(indexes.open, body.vaultId)
+    from .desktop_api import safe_control
+    # A reopen must wait for index-close to stop the previous worker before sweeping.
+    await run_in_threadpool(safe_control, lambda: indexes.open(body.vaultId))
     return {'vaultId': body.vaultId, 'open': True}
 
 

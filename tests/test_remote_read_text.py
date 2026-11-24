@@ -500,10 +500,37 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         self.assertEqual(fresh['sends'][0]['destination'], self.origin)
         self.assertEqual(len(self.server.uploads), 1)
         with indexes.using(VAULT):
-            self.assertIsNone(task_ledger.comparison_page(sample))
+            self.assertIsNotNone(task_ledger.comparison_page(sample))
         self.confirm(fresh)
+        with indexes.using(VAULT):
+            self.assertIsNone(task_ledger.comparison_page(sample))
         self.assertEqual(self.work(page_run)['done'], 1)
         self.assertEqual(len(self.server.uploads), 2)
+
+    def test_declining_page_run_keeps_the_checked_raster_for_the_other_reader(self):
+        task = self.task(self.add())
+        sample, question = self.prepare(taskId=task['id'], sampleTarget={'path': self.path, 'compare': True})
+        self.confirm(question)
+        self.assertEqual(self.work(sample)['done'], 1)
+        page_run, _ = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=sample)
+        self.verb('cancelSend', runId=page_run)
+        self.assertEqual(len(self.server.uploads), 1)
+        self.assertEqual(self.verb('reviewItems', taskId=task['id'])['items'], [])
+
+        info = replace(self.model.info(None), outputs=frozenset({'read_text'}))
+
+        def read(ref, request):
+            request.page.read_raster()
+            return recognition.recognition_result(request, 'Local reading', engine='Fixture', model_id=ref.id, model_name='Local')
+
+        with patch.object(self.model, 'info', return_value=info), patch.object(self.model, 'call', side_effect=read):
+            self.verb('sample', taskId=task['id'], sampleTarget={'compareRunId': sample},
+                      candidates=[{'model': FAKE, 'instruction': task['instruction']}])
+            self.assertEqual(self.work(sample)['done'], 2)
+        first, second = self.verb('sampleResults', runId=sample)['items']
+        self.assertEqual(second['result']['text'], 'Local reading')
+        self.assertEqual(first['result']['recognition']['raster_revision'], second['result']['recognition']['raster_revision'])
+        self.assertEqual(len(self.server.uploads), 1)
 
     def test_refusing_a_remote_first_candidate_still_allows_a_local_comparison(self):
         task = self.task(self.add())
