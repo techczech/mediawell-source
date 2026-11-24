@@ -32,7 +32,7 @@ import sys
 import time
 
 from . import task_ledger as ledger
-from . import recognition_work
+from . import read_text_consent, recognition_work
 from . import task_sources  # noqa: F401 - registers LM Studio and the external services
 from .desktop_config import DesktopError
 from .task_embedding import EmbedWork
@@ -258,7 +258,8 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None, resume
     kind = kind_for(row['path'].rsplit('/', 1)[-1])
     ref = ModelRef(**candidate['model'])
     comparison = run['plan'].get('compare_readings', False)
-    if recognition and kind == 'pdf' or not comparison and model_leaves(ref):
+    leaves = model_leaves(ref)
+    if recognition and kind == 'pdf' or not recognition and leaves:
         check_size(kind, row['path'], store.size_of(row['path']))
     started = time.monotonic()
     seen = store.seen(row['path'])
@@ -269,6 +270,8 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None, resume
     def still_ours():
         if revoked():
             raise _Revoked
+        if recognition and leaves and store.seen(row['path']) != seen:
+            raise ItemFailed(ITEM_CHANGED)
         if speech and before != store.file_key(row['path']):
             raise ItemFailed('This recording changed during transcription. Nothing was written.')
 
@@ -283,7 +286,6 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None, resume
 
     suffix = os.path.splitext(identity.path)[1].lower()
     send = RunSend(run['id'], 'live', row, _still_confirmed(store, run, row), identity.fingerprint)
-    leaves = model_leaves(ref)
     if hasattr(work, 'embed'):
         return _embedded(work, job, ref, run, send, sample, still_ours)
     parts = []
@@ -310,19 +312,10 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None, resume
         if not sample and recognition_work.run_kept(record, field, run['id'], resumed=resumed):
             return ItemResult('done')
         accepted = recognition_work.active_reading(record, field)
-        force = number is not None and run['plan']['scope'].get('pages') == [number]
-        if not sample and not force and accepted:
-            version = model_info(ref).recognition_version
-            if recognition_work.same_reading(accepted, candidate, identity, version):
-                return ItemResult('skipped', reason=recognition_work.ALREADY_READ)
-        if not sample and record and any(p.get('field') == field for p in record.pending_proposals()):
-            return ItemResult('skipped', reason='A reading for this page is waiting for review.')
+        if not sample and (skip := _recognition_skip(run, row, identity, ref, record)):
+            return ItemResult('skipped', reason=skip)
         active = accepted.get('id')
-        if comparison and row['candidate'] == 1:
-            prepared = recognition_work.comparison_page(identity, run['id'])
-            page = RecognitionPage(identity.path, identity.fingerprint, lambda: prepared, number)
-        else:
-            page = page_of(store, identity, suffix, number, pdf=pdf if number is not None else None)
+        page = _recognition_page(store, run, row, identity, suffix, pdf)
         page.read_raster()
         between()
         if comparison and row['candidate'] == 0:
@@ -482,14 +475,19 @@ def _run_items(store, run, cancelled, update, revoked, pdf):
             update(state='idle', phase='', completed=finished, queued=total)
             return
         except _Revoked:
-            ledger.set_state(run_id, 'paused', REVOKED)
+            sent = pdf is not None and ledger.sent(run_id)
+            reason = REVOKED + (' ' + read_text_consent.REMOTE_UNCONFIRMED if sent else '')
+            ledger.set_state(run_id, 'paused', reason)
             update(state='idle', phase='', completed=finished, queued=total)
             return
         except (ModelRefused, ModelUnavailable) as error:
+            reason = str(error)
+            if pdf is not None and isinstance(error, ModelRefused) and ledger.sent(run_id):
+                reason = 'Read text stopped. ' + read_text_consent.REMOTE_UNCONFIRMED
             if run['plan'].get('compare_readings'):
-                ledger.finish_item(row, 'failed', str(error))
+                ledger.finish_item(row, 'failed', reason)
             else:
-                ledger.set_state(run_id, 'refused' if isinstance(error, ModelRefused) else 'waiting', str(error))
+                ledger.set_state(run_id, 'refused' if isinstance(error, ModelRefused) else 'waiting', reason)
                 update(state='idle', phase='', completed=finished, queued=total)
                 return
         except Exception as error:  # noqa: BLE001 - one item must never stop the rest
@@ -503,6 +501,48 @@ def _run_items(store, run, cancelled, update, revoked, pdf):
                 work.finish(store, run)
     ledger.set_state(run_id, 'finished')
     update(state='idle', phase='', completed=finished, queued=total)
+
+
+def _recognition_skip(run, row, identity, ref, record):
+    field = reading_field(row['page'])
+    accepted = recognition_work.active_reading(record, field)
+    force = row['page'] is not None and run['plan']['scope'].get('pages') == [row['page']]
+    candidate = run['plan']['candidates'][row['candidate']]
+    if not force and accepted and recognition_work.same_reading(accepted, candidate, identity, model_info(ref).recognition_version):
+        return recognition_work.ALREADY_READ
+    if record and any(p.get('field') == field for p in record.pending_proposals()):
+        return 'A reading for this page is waiting for review.'
+    return None
+
+
+def _recognition_page(store, run, row, identity, suffix, pdf):
+    if run['plan'].get('compare_readings') and row['candidate'] == 1:
+        prepared = recognition_work.comparison_page(identity, run['id'])
+        if prepared is not None:
+            return RecognitionPage(identity.path, identity.fingerprint, lambda: prepared, row['page'])
+    return page_of(store, identity, suffix, row['page'], pdf=pdf if row['page'] is not None else None)
+
+
+def _page_going(store, run, row, ref, info, pdf):
+    path, number = row['path'], row['page']
+    if row['reason']:
+        raise ItemFailed(row['reason'])
+    if row['kind'] == 'pdf':
+        check_size('pdf', path, store.size_of(path))
+    identity = pdf.identity(path) if number is not None else store.identify(path)
+    if identity.kind != ('image' if number is None else 'pdf'):
+        raise ItemFailed('Choose a picture or a PDF page.')
+    if row['source_revision'] not in (None, identity.fingerprint):
+        raise ItemFailed(ITEM_CHANGED)
+    if run['mode'] != 'sample':
+        record = store.load(path)
+        if recognition_work.run_kept(record, reading_field(number), run['id'], resumed=True):
+            return None
+        if _recognition_skip(run, row, identity, ref, record):
+            return None
+    page = _recognition_page(store, run, row, identity, os.path.splitext(path)[1].lower(), pdf)
+    revision = read_text_consent.policy(run['plan']['vault_id'])
+    return identity, read_text_consent.scope_for(info, page, revision)
 
 
 def _going(store, run, row, candidate, info):
@@ -547,14 +587,35 @@ def prepare_send(store, run_id, cancelled, update, revoked=lambda: False, second
     if run is None or run['state'] != 'preparing':
         return
     end = clock() + seconds
+    reading = run['plan']['candidates'][0]['output']['kind'] == READ_TEXT
+    pdf = recognition_work.PdfRun(store) if reading else None
+    try:
+        _prepare_send(store, run, cancelled, update, revoked, end, clock, pdf)
+    finally:
+        if pdf:
+            pdf.close()
+
+
+def _prepare_send(store, run, cancelled, update, revoked, end, clock, pdf):
+    run_id = run['id']
 
     def halt(reason=None):
         ledger.set_state(run_id, 'paused', reason)
         update(state='idle', phase='', completed=0, queued=0)
+    def checkpoint():
+        if cancelled() or revoked() or clock() > end:
+            raise _Paused
+
     if not run['planned']:
-        ledger.plan_items(run_id, _planned_entries(store, run), len(run['plan']['candidates']), run['task_id'] if run['plan'].get('paths') is not None else None)
+        try:
+            entries = _planned_entries(store, run, checkpoint, pdf)
+        except _Paused:
+            return halt(PREPARE_LATE if clock() > end else None)
+        ledger.plan_items(run_id, entries, len(run['plan']['candidates']), run['task_id'] if run['plan'].get('paths') is not None else None)
     rows, left = [], {}
     pending = ledger.pending(run_id)
+    if pdf:
+        pdf.plan(pending)
     for number, row in enumerate(pending):
         if cancelled() or revoked():
             return halt()
@@ -567,16 +628,20 @@ def prepare_send(store, run_id, cancelled, update, revoked=lambda: False, second
             info = model_info(ref)
         except ModelRefused:    # the run is refused for this before anything goes
             continue
-        if info.runs != LEAVES:
+        if info.runs != LEAVES or pdf and (READ_TEXT not in info.outputs or info.read_text_destination is None):
             continue
         try:
-            going = _going(store, run, row, candidate, info)
-        except ItemFailed as error:
-            left[str(error)] = left.get(str(error), 0) + 1
+            going = _page_going(store, run, row, ref, info, pdf) if pdf else _going(store, run, row, candidate, info)
+        except ModelRefused as error:
+            return halt(str(error))
+        except Exception as error:
+            reason = _reason(error)
+            left[reason] = left.get(reason, 0) + 1
             continue
         if going is not None:
             rows.append({'seq': row['seq'], 'candidate': row['candidate'], 'path': row['path'], 'kind': row['kind'],
-                         'source': ref.source, 'model': ref.id, 'fingerprint': going[0].fingerprint, 'content_digest': going[1]})
+                         'source': ref.source, 'model': ref.id, 'fingerprint': going[0].fingerprint,
+                         'page_scope' if pdf else 'content_digest': going[1]})
     if cancelled() or revoked():    # the last read may have outlasted either: no question from late work
         return halt()
     if clock() > end:

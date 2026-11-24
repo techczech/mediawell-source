@@ -156,7 +156,7 @@ def _raster(data, suffix):
 
 def recognition_result(request, text, *, engine, model_id, model_name, model_version=None,
                        engine_version=None, method='vision_transcription', instruction_revision=VISION_REVISION,
-                       truncated=False, connection_label=None):
+                       truncated=False, connection_label=None, destination='This Mac'):
     from .task_models import ItemFailed, ModelResult
 
     if not isinstance(text, str) or len(text) > MAX_TEXT or '\x00' in text:
@@ -164,6 +164,6 @@ def recognition_result(request, text, *, engine, model_id, model_name, model_ver
     page = request.page
     provenance = RecognitionProvenance(engine, model_id, model_name, model_version, connection_label or engine, instruction_revision,
                                        datetime.now(timezone.utc).isoformat(), page.source_revision,
-                                       page.raster_revision, engine_version)
+                                       page.raster_revision, engine_version, destination)
     payload = RecognitionResult('incomplete' if truncated else 'complete', method, text, provenance)
     return ModelResult(text, truncated=truncated, payload=payload)

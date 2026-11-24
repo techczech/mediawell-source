@@ -1095,6 +1095,7 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
     // asks this while it may hold its control lock, and a queued job here can be waiting on that
     // lock, so this is not queued: a read sees the store from before or after a rename.
     // It stays Local only while a stop is owed, so that vault gets no key meanwhile; each ask retries.
+    modelPolicyRevision: id => grants.has(id) ? (accessChanged.get(id) ?? 0) : null,
     localOnly: async id => {
       if (stopsOwed.has(id)) { retryStops(); return true; }
       try { return vaultIn(await file.read(), vaultId(id)).localOnly !== false; } catch { return true; }

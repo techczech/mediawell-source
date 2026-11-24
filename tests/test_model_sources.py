@@ -85,11 +85,14 @@ class FakeMain(Recorder):
 
     def __init__(self):
         self.local_only, self.keys = {}, {}
+        self.policy_revision = None
         super().__init__(self.access)
 
     def access(self, handler):
         asked = json.loads(self.requests[-1]['body'])
         local = self.local_only.get(asked['vaultId'], True)
+        if asked['provider'] == 'read-text-policy':
+            return 200, {'localOnly': local, 'services': [], 'revision': self.policy_revision}
         key = self.keys.get(asked['provider'])
         return 200, {'localOnly': local, 'services': sorted(self.keys), **({'key': key} if key and not local else {})}
 

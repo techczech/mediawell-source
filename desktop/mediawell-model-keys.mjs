@@ -12,6 +12,7 @@
 //
 // `modelAccess` is what the engine asks before an item leaves, through the settings broker. It
 // reads the vault's Local only now, and hands over a key only for a vault that may send.
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { BrowseRefused, engineJson } from './mediawell-browse.mjs';
 
@@ -101,8 +102,15 @@ export function createModelKeys({ keychain, runtime }) {
 // The broker's answer to the engine. `key` appears only for a vault whose Local only is off now, so
 // a vault that is Local only has nothing to send with, whatever else went wrong.
 export function modelAccess({ keys, vaults }) {
+  const session = randomUUID();
   return async (vaultId, provider) => {
-    const localOnly = typeof vaultId === 'string' && ID.test(vaultId) ? await vaults.localOnly(vaultId) : true;
+    const validVault = typeof vaultId === 'string' && ID.test(vaultId);
+    if (provider === 'read-text-policy') {
+      const revision = validVault ? vaults.modelPolicyRevision(vaultId) : null;
+      const open = revision !== null && !await vaults.localOnly(vaultId) && vaults.modelPolicyRevision(vaultId) === revision;
+      return { localOnly: !open, services: [], ...(open ? { revision: `${session}:${revision}` } : {}) };
+    }
+    const localOnly = validVault ? await vaults.localOnly(vaultId) : true;
     if (isService(provider)) {
       const key = localOnly ? null : await keys.get(provider);
       // Reading the key takes a moment, in which the setting can be saved and reported as on.

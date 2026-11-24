@@ -18,7 +18,8 @@ export type PolyscriptorBridge = {
   (action: 'remove', input: { id: string }): Promise<Connections>;
 };
 
-const DEFAULT: Draft = { label: 'Polyscriptor', origin: 'http://127.0.0.1:8766', local: false };
+type Form = Omit<Draft, 'local'> & { local: boolean | null };
+const DEFAULT: Form = { label: 'Polyscriptor', origin: 'http://127.0.0.1:8766', local: null };
 
 function Inventory({ models }: { models: Model[] }) {
   return models.length ? <ul>{models.map(model => <li key={JSON.stringify([model.engine, model.id, model.version])}>
@@ -30,7 +31,7 @@ function Inventory({ models }: { models: Model[] }) {
 
 export function PolyscriptorSettings({ api, startAdding }: { api: PolyscriptorBridge; startAdding: boolean }) {
   const [rows, setRows] = useState<Connection[] | null>(null);
-  const [draft, setDraft] = useState<Draft | null>(startAdding ? DEFAULT : null);
+  const [draft, setDraft] = useState<Form | null>(startAdding ? DEFAULT : null);
   const [probe, setProbe] = useState<Probe | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -48,7 +49,7 @@ export function PolyscriptorSettings({ api, startAdding }: { api: PolyscriptorBr
     return () => { open = false; };
   }, [api]);
 
-  const edit = (field: Partial<Draft>) => {
+  const edit = (field: Partial<Form>) => {
     if (draft) setDraft({ ...draft, ...field });
     setProbe(null);
     setError('');
@@ -69,7 +70,7 @@ export function PolyscriptorSettings({ api, startAdding }: { api: PolyscriptorBr
     {rows?.map(row => <article key={row.id} className="mw-model-setting">
       <div>
         <b>{row.label}</b>
-        <small>Polyscriptor · {row.origin} · This Mac{row.has_key ? ' · Key saved in macOS Keychain' : ''}</small>
+        <small>Polyscriptor · {row.origin} · {row.local ? 'This Mac' : 'Leaves this Mac'}{row.has_key ? ' · Key saved in macOS Keychain' : ''}</small>
         <Inventory models={row.models} />
       </div>
       <div>
@@ -94,18 +95,24 @@ export function PolyscriptorSettings({ api, startAdding }: { api: PolyscriptorBr
         <label>Server address<input value={draft.origin} maxLength={64} disabled={busy} onChange={event => edit({ origin: event.target.value })} /></label>
         <label>API key (optional)<input type="password" autoComplete="off" value={draft.key ?? ''} maxLength={1024} disabled={busy}
           onChange={event => edit({ key: event.target.value || undefined })} /></label>
-        <label><input type="checkbox" checked={draft.local} disabled={busy} onChange={event => edit({ local: event.target.checked })} />
-          This server and its recognition models run directly on this Mac. A forwarded port or tunnel to another computer does not count.</label>
+        <label>Where the engine runs<select value={draft.local === null ? '' : draft.local ? 'local' : 'remote'} disabled={busy}
+          onChange={event => edit({ local: event.target.value === 'local' })}>
+          <option value="" disabled>Choose where it runs</option>
+          <option value="local">On this Mac</option>
+          <option value="remote">On another machine</option>
+        </select></label>
+        <p>Choose another machine for a forwarded port or tunnel.</p>
         <p>Prepare models on the server first. Checking the connection sends no pictures.</p>
         {probe && <div role="status" aria-label="Polyscriptor models"><Inventory models={probe.models} /></div>}
       </div>
       <div>
-        <button disabled={busy || rows === null || !draft.local || !draft.label.trim() || !draft.origin.trim()} onClick={() => void act(async () => {
+        <button disabled={busy || rows === null || draft.local === null || !draft.label.trim() || !draft.origin.trim()} onClick={() => void act(async () => {
           setProbe(null);
-          setProbe(await api('check', draft));
+          if (draft.local !== null) setProbe(await api('check', { ...draft, local: draft.local }));
         })}>Check connection</button>
         <button disabled={busy || !probe?.models.length} onClick={() => void act(async () => {
-          const saved = await api('save', draft);
+          if (draft.local === null) return;
+          const saved = await api('save', { ...draft, local: draft.local });
           setRows(current => [...(current ?? []), saved]);
           setDraft(null);
           setProbe(null);

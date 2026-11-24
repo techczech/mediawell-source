@@ -1,0 +1,366 @@
+"""Remote Read text via the Settings, task control, and worker entry points."""
+import base64
+from dataclasses import replace
+from email import policy
+from email.parser import BytesParser
+from io import BytesIO, StringIO
+import json
+import logging
+import os
+import sys
+from unittest import skipUnless
+from unittest.mock import patch
+
+from PIL import Image
+
+from rag_worker import recognition, task_models, task_runner, task_sources
+from rag_worker.read_text_consent import AMBIGUOUS, REMOTE_UNCONFIRMED
+from rag_worker.task_store import TaskError
+from tests import test_polyscriptor as fixture
+from tests.test_model_sources import FakeMain, Recorder
+from tests.test_task_runner import FAKE, VAULT, spec
+
+VISION = {'source': 'openai', 'id': 'gpt-4o-mini'}
+MARKER = 'synthetic-broker-fixture'
+
+
+class RemoteReadText(fixture.PolyscriptorFixture):
+    def setUp(self):
+        super().setUp()
+        self.draft['local'] = False
+        self.main = FakeMain()
+        self.main.local_only[VAULT] = False
+        self.main.policy_revision = 'fixture-policy-1'
+        self.addCleanup(self.main.close)
+        self.enterContext(patch.dict(os.environ, SESSION_SEARCH_SETTINGS_ORIGIN=self.main.url,
+                                     SESSION_SEARCH_SETTINGS_TOKEN='synthetic-settings-fixture'))
+
+    def prepare(self, ask='askSample', count=1, **args):
+        prepared = self.verb(ask, **args)
+        self.assertTrue(prepared['preparing'])
+        run = prepared['runId']
+        uploads = len(self.server.uploads)
+        task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
+        question = self.verb('askStatus', runId=run)
+        if count:
+            self.assertTrue(question['asks'])
+            self.assertEqual(question['items'], count)
+            self.assertEqual(question['runId'], run)
+        else:
+            self.assertFalse(question['asks'])
+        self.assertEqual(len(self.server.uploads), uploads)
+        return run, question
+
+    def confirm(self, question):
+        return self.verb('grantSend', runId=question['runId'], nonce=question['nonce'])
+
+    def test_credentialless_page_requires_grant_and_follows_up_on_one_slot(self):
+        task = self.task(self.add())
+        unconfirmed = self.start(task)
+        self.assertEqual(self.verb('status', runId=unconfirmed)['state'], 'paused')
+        self.assertEqual(self.server.uploads, [])
+        run, question = self.prepare(taskId=task['id'])
+        self.assertEqual(question['sends'][0]['destination'], self.origin)
+        self.confirm(question)
+        status = self.work(run)
+        self.assertEqual((status['done'], status['sent']), (1, 1))
+        self.assertEqual(len(self.server.uploads), 1)
+        self.assertEqual(len(self.server.submissions), 1)
+        self.assertIn(('GET', fixture.JOB_PATH), self.server.requests)
+        self.assertTrue(all(key is None for key in self.server.inventory_keys))
+        self.assertEqual(self.result(run)['result']['recognition']['destination'], self.origin)
+
+    def test_denial_exhausted_slot_and_known_job_resume(self):
+        task = self.task(self.add())
+        denied, question = self.prepare(taskId=task['id'])
+        self.verb('cancelSend', runId=denied)
+        with self.assertRaises(TaskError):
+            self.confirm(question)
+        self.assertEqual(self.server.uploads, [])
+        run, question = self.prepare(ask='askRun', taskId=task['id'])
+        self.confirm(question)
+        self.server.mode = 'gone'
+        self.assertEqual(self.work(run)['state'], 'waiting')
+        self.assertEqual(len(self.server.uploads), 1)
+        self.server.mode = 'success'
+        self.assertEqual(self.prepare(ask='askRun', count=0, taskId=task['id'], runId=run)[0], run)
+        self.assertEqual(self.work(run)['done'], 1)
+        self.assertEqual(len(self.server.uploads), 1)
+        self.assertEqual(len(self.server.submissions), 1)
+
+    def test_fresh_grant_required_after_ambiguous_submission(self):
+        task = self.task(self.add())
+        run, question = self.prepare(taskId=task['id'])
+        self.confirm(question)
+        self.server.mode = 'missing-job'
+        self.assertEqual(self.work(run)['failed'], 1)
+        self.assertEqual(self.result(run)['reason'], AMBIGUOUS)
+        for _ in range(2):
+            with self.assertRaises(TaskError):
+                self.confirm(question)
+        self.work(run)
+        self.assertEqual(len(self.server.uploads), 1)
+        again, offer = self.prepare(taskId=task['id'])
+        self.assertTrue(offer['retry'])
+        self.server.mode = 'success'
+        self.confirm(offer)
+        self.assertEqual(self.work(again)['done'], 1)
+        self.assertEqual(len(self.server.uploads), 2)
+
+    def test_policy_revocation_stops_a_queued_run_and_an_active_job(self):
+        task = self.task(self.add())
+        run, question = self.prepare(ask='askRun', taskId=task['id'])
+        self.manager.is_busy = True
+        self.assertEqual(self.confirm(question)['state'], 'queued')
+        self.main.policy_revision = 'fixture-policy-2'
+        self.manager.is_busy = False
+        self.assertIsNone(self.verb('tick', idleSeconds=0)['started'])
+        self.assertEqual(self.verb('status', runId=run)['state'], 'refused')
+        self.assertEqual(self.server.uploads, [])
+
+        run, question = self.prepare(taskId=task['id'])
+        self.confirm(question)
+        self.server.mode = 'queued'
+
+        def revoke():
+            self.main.local_only[VAULT] = True
+        self.server.before_poll = revoke
+        status = self.work(run)
+        self.assertEqual(status['state'], 'refused')
+        self.assertIn(REMOTE_UNCONFIRMED, status['reason'])
+        self.assertEqual(self.server.requests.count(('GET', fixture.JOB_PATH)), 1)
+        self.assertNotIn(('DELETE', fixture.JOB_PATH), self.server.requests)
+
+    def test_cancellation_sends_delete_only_for_the_bound_job(self):
+        task = self.task(self.add())
+        run, question = self.prepare(taskId=task['id'])
+        self.confirm(question)
+        self.server.mode = 'queued'
+        task_runner.run_job(self.manager.started[-1], self.server.polled.is_set, lambda **_: None,
+                            revoked=self.server.polled.is_set)
+        self.assertEqual(self.server.requests[-1], ('DELETE', fixture.JOB_PATH))
+        self.assertEqual(self.server.requests.count(('GET', fixture.JOB_PATH)), 1)
+        view = self.verb('stop', runId=run)
+        self.assertEqual(view['state'], 'stopped')
+        self.assertIn('The server cancelled the job', view['reason'])
+        self.assertIn('Deletion', view['reason'])
+        self.assertEqual(len(self.server.uploads), 1)
+
+    def test_grant_binds_vault_and_run_and_nonce_once(self):
+        task = self.task(self.add())
+        run, question = self.prepare(taskId=task['id'])
+        other, second = self.prepare(taskId=task['id'])
+        with self.assertRaises(TaskError):
+            self.verb('grantSend', runId=other, nonce=question['nonce'])
+        alternative = replace(self.place(), vault_id='b' * 32)
+        with self.assertRaises(TaskError):
+            task_runner.handle(self.manager, alternative, 'grantSend', {'runId': run, 'nonce': question['nonce']})
+        self.confirm(question)
+        with self.assertRaises(TaskError):
+            self.confirm(question)
+        self.assertEqual(self.work(run)['done'], 1)
+        self.assertEqual(len(self.server.uploads), 1)
+        self.assertNotEqual(second['nonce'], question['nonce'])
+
+    def test_grant_refuses_changed_page_payload_or_model(self):
+        task = self.task(self.add())
+        run, question = self.prepare(taskId=task['id'])
+        self.confirm(question)
+        original_raster = recognition._raster
+
+        def changed_raster(data, suffix):
+            pixels = BytesIO()
+            Image.new('RGB', (160, 100), 'red').save(pixels, 'JPEG')
+            return original_raster(pixels.getvalue(), suffix)
+
+        with patch.object(recognition, '_raster', side_effect=changed_raster):
+            self.assertEqual(self.work(run)['state'], 'refused')
+        self.assertEqual(self.server.uploads, [])
+
+        run, question = self.prepare(taskId=task['id'])
+        self.confirm(question)
+        Image.new('RGB', (160, 100), 'blue').save(self.photo)
+        self.assertEqual(self.work(run)['state'], 'refused')
+        self.assertEqual(self.server.uploads, [])
+
+        _, question = self.prepare(taskId=task['id'])
+        self.verb('edit', taskId=task['id'], changes={'model': FAKE})
+        with self.assertRaises(TaskError):
+            self.confirm(question)
+        self.assertEqual(self.server.uploads, [])
+
+    def test_connection_revision_and_origin_changes_require_new_confirmation(self):
+        saved = self.add()
+        task = self.task(saved)
+        run, question = self.prepare(taskId=task['id'])
+        self.confirm(question)
+        self.settings('remove', {'id': saved['id']})
+        self.settings('save', self.draft | {'id': saved['id'], 'label': 'Other connection'})
+        self.assertEqual(self.work(run)['state'], 'refused')
+        self.assertEqual(self.server.uploads, [])
+
+        run, question = self.prepare(taskId=task['id'])
+        self.confirm(question)
+        replacement, address = self.enterContext(fixture.fake_server())
+        self.settings('remove', {'id': saved['id']})
+        self.settings('save', self.draft | {'id': saved['id'], 'origin': address})
+        self.assertEqual(self.work(run)['state'], 'refused')
+        self.assertEqual((self.server.uploads, replacement.uploads), ([], []))
+
+    def test_unrequested_locations_and_redirects_never_become_requests_or_diagnostics(self):
+        task = self.task(self.add())
+        for mode in ('unsolicited', 'redirect-poll'):
+            with self.subTest(mode=mode):
+                run, question = self.prepare(taskId=task['id'])
+                self.confirm(question)
+                self.server.mode = mode
+                output = StringIO()
+                log = logging.StreamHandler(output)
+                logger = logging.getLogger('httpx')
+                level = logger.level
+                logger.setLevel(logging.INFO)
+                logger.addHandler(log)
+                try:
+                    self.work(run)
+                finally:
+                    logger.removeHandler(log)
+                    logger.setLevel(level)
+                row = self.result(run)
+                self.assertIsNone(row['result'])
+                self.assertNotIn('private-fixture', str(row) + output.getvalue())
+        self.assertFalse(any('/unsolicited' in route for _, route in self.server.requests))
+
+    def test_local_only_hides_remote_loopback_and_unclassified_connections_refuse(self):
+        saved = self.add()
+        task = self.task(saved)
+        self.assertIn(saved['models'][0]['ref']['id'], {row['id'] for row in self.verb('models')['models']})
+        self.main.local_only[VAULT] = True
+        self.assertNotIn(saved['models'][0]['ref']['id'], {row['id'] for row in self.verb('models')['models']})
+        self.assertEqual(self.verb('askSample', taskId=task['id']), {'asks': False})
+        self.assertEqual(self.verb('status', runId=self.start(task))['state'], 'refused')
+        self.settings('check', self.draft | {'local': None}, 422)
+        self.assertEqual(self.server.uploads, [])
+
+    def test_second_candidate_only_is_asked_and_refusal_keeps_the_local_reading(self):
+        remote = self.add()['models'][0]['ref']
+
+        def read(ref, request):
+            return recognition.recognition_result(request, 'Local reading', engine='Fixture', model_id=ref.id, model_name='Local')
+
+        info = replace(self.model.info(None), outputs=frozenset({'read_text'}))
+        with patch.object(self.model, 'info', return_value=info), patch.object(self.model, 'call', side_effect=read):
+            task = self.verb('create', spec=spec(scope={'type': 'item', 'path': self.path}, output={'kind': 'read_text'}))
+            args = {'taskId': task['id'], 'sampleTarget': {'path': self.path, 'compare': True}}
+            self.assertEqual(self.verb('askSample', **args), {'asks': False})
+            run = self.verb('sample', **args)['runId']
+            self.assertEqual(self.work(run)['done'], 1)
+            second = {'taskId': task['id'], 'candidates': [{'model': remote, 'instruction': task['instruction']}],
+                      'sampleTarget': {'compareRunId': run}}
+            self.assertEqual(self.prepare(**second)[0], run)
+            self.verb('cancelSend', runId=run)
+            local, refused = self.verb('sampleResults', runId=run)['items']
+            self.assertEqual(local['result']['text'], 'Local reading')
+            self.assertIn('Cancelled', refused['reason'])
+            self.assertEqual(self.server.uploads, [])
+            trial = self.verb('run', taskId=task['id'], sampleRunId=run)
+            self.assertEqual(self.work(trial['runId'])['done'], 1)
+
+            run = self.verb('sample', **args)['runId']
+            self.assertEqual(self.work(run)['done'], 1)
+            second['sampleTarget'] = {'compareRunId': run}
+            _, question = self.prepare(**second)
+            self.confirm(question)
+            self.assertEqual(self.work(run)['done'], 2)
+            first, last = self.verb('sampleResults', runId=run)['items']
+            self.assertEqual(first['result']['recognition']['raster_revision'], last['result']['recognition']['raster_revision'])
+            self.assertEqual(len(self.server.uploads), 1)
+            # Selecting the remote candidate and re-running asks for the upload again.
+            self.verb('edit', taskId=task['id'], changes={'model': remote})
+            proposal = self.verb('reviewItems', taskId=task['id'])['items'][0]
+            unread = proposal['proposals'][0]
+            self.verb('decideProposal', taskId=task['id'], path=self.path, proposalId=unread['id'],
+                      action='discard', revision=proposal['revision'])
+            _, fresh = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=run)
+            self.assertEqual(fresh['sends'][0]['destination'], self.origin)
+
+    def test_refusing_a_remote_first_candidate_still_allows_a_local_comparison(self):
+        task = self.task(self.add())
+        run, question = self.prepare(taskId=task['id'], sampleTarget={'path': self.path, 'compare': True})
+        self.verb('cancelSend', runId=run)
+        args = {'taskId': task['id'], 'sampleTarget': {'compareRunId': run},
+                'candidates': [{'model': FAKE, 'instruction': task['instruction']}]}
+        info = replace(self.model.info(None), outputs=frozenset({'read_text'}))
+
+        def read(ref, request):
+            return recognition.recognition_result(request, 'Local reading', engine='Fixture', model_id=ref.id, model_name='Local')
+
+        with patch.object(self.model, 'info', return_value=info), patch.object(self.model, 'call', side_effect=read):
+            self.assertEqual(self.verb('askSample', **args), {'asks': False})
+            self.verb('sample', **args)
+            self.assertEqual(self.work(run)['done'], 1)
+        refused, local = self.verb('sampleResults', runId=run)['items']
+        self.assertIn('Cancelled', refused['reason'])
+        self.assertEqual(local['result']['text'], 'Local reading')
+        self.assertEqual(self.server.uploads, [])
+
+    @skipUnless(sys.platform == 'darwin', 'The prepared PDF reader uses macOS PDFKit')
+    def test_remote_pdf_batch_sends_each_selected_raster_and_no_pdf_or_surrounding_text(self):
+        source = self.one / 'synthetic-scan.pdf'
+        pages = [Image.new('RGB', (160, 100), colour) for colour in ('red', 'green', 'blue')]
+        pages[0].save(source, save_all=True, append_images=pages[1:], title='private-surrounding-text')
+        model = self.add()['models'][0]['ref']
+        task = self.verb('create', spec=spec(model=model, output={'kind': 'read_text'},
+                        scope={'type': 'item', 'path': f'{fixture.ONE}/{source.name}', 'pages': [1, 3]}))
+        run, question = self.prepare(ask='askRun', count=2, taskId=task['id'])
+        self.assertEqual(question['sends'][0]['kinds'], ['pdf'])
+        self.confirm(question)
+        self.assertEqual(self.work(run)['done'], 2)
+        self.assertEqual(len(self.server.uploads), 2)
+        for channel, (content_type, body) in zip((0, 2), self.server.uploads, strict=True):
+            for fragment in (b'%PDF-', source.name.encode(), b'private-surrounding-text', VAULT.encode()):
+                self.assertNotIn(fragment, body)
+            form = BytesParser(policy=policy.default).parsebytes(f'Content-Type: {content_type}\r\n\r\n'.encode() + body)
+            part, = form.iter_parts()
+            self.assertEqual(part.get_filename(), 'page.jpg')
+            with Image.open(BytesIO(part.get_payload(decode=True))) as image:
+                colour = image.getpixel((image.width // 2, image.height // 2))
+                self.assertEqual(max(range(3), key=colour.__getitem__), channel)
+
+    def test_external_vision_uses_page_scope_and_only_the_fixed_instruction(self):
+        def answer(handler):
+            if handler.command == 'GET':
+                return 200, {'data': [{'id': VISION['id']}, {'id': 'gpt-3.5-turbo'}]}
+            return Recorder.answer(handler)
+        service = Recorder(answer)
+        self.addCleanup(service.close)
+        self.main.keys['openai'] = MARKER
+        with patch.dict(task_sources.BASES, openai=service.url):
+            tasks = self.verb('models', kind='image')['models']
+            self.assertIn('read_text', next(row for row in tasks if row['id'] == VISION['id'])['outputs'])
+            self.assertNotIn('read_text', next(row for row in tasks if row['id'] == 'gpt-3.5-turbo')['outputs'])
+            task = self.verb('create', spec=spec(model=VISION, instruction='private user instruction',
+                                    output={'kind': 'read_text'}, scope={'type': 'item', 'path': self.path}))
+            direct = self.start(task)
+            self.assertEqual(self.verb('status', runId=direct)['state'], 'paused')
+            run, question = self.prepare(taskId=task['id'])
+            self.assertTrue(question['sends'][0]['instruction'])
+            self.confirm(question)
+            self.assertEqual(self.work(run)['done'], 1)
+            after = [row for row in service.requests if row['method'] == 'POST']
+            self.assertEqual(len(after), 1)
+            body = json.loads(after[0]['body'])
+            self.assertEqual(set(body), {'model', 'messages', 'stream'})
+            self.assertEqual(body['model'], VISION['id'])
+            message, = body['messages']
+            self.assertEqual(len(message['content']), 2)
+            words, image = message['content']
+            self.assertEqual(words['text'], recognition.VISION_INSTRUCTION)
+            prefix, raster = image['image_url']['url'].split(',', 1)
+            self.assertEqual(prefix, 'data:image/jpeg;base64')
+            with Image.open(BytesIO(base64.b64decode(raster))) as page:
+                self.assertEqual(page.size, (160, 100))
+            self.assertNotIn(self.photo.name.encode(), after[0]['body'])
+            self.assertNotIn(b'private user instruction', after[0]['body'])
+            result = self.result(run)['result']
+            self.assertEqual(result['method'], 'vision_transcription')
+            self.assertEqual(result['recognition']['destination'], service.url)

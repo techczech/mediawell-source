@@ -37,8 +37,13 @@ def sample_target(value):
 
 
 def comparison_page(identity, run_id):
-    saved = ledger.take_comparison_page(run_id)
+    saved = ledger.comparison_page(run_id)
     if saved is None:
+        # A refused first candidate may have ended before a page was prepared.
+        # A completed candidate must still have the exact raster it saw.
+        first = next((row for row in ledger.items(run_id) if row['candidate'] == 0), None)
+        if first is not None and first['state'] == 'failed' and first['result'] is None:
+            return None
         raise ItemFailed('The sample page is no longer ready. Try the sample again.')
     fingerprint, prepared = saved
     if fingerprint != identity.fingerprint:

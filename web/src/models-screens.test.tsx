@@ -89,6 +89,11 @@ function world(name: string): World {
           recognition: { engine: 'MLX-VLM', model_id: OCR_MODEL.repo, model_version: OCR_REVISION,
             instruction_revision: 'paddleocr_vl-text-1', destination: 'This Mac', completed_at: '2026-11-22T12:00:00Z' } } }] };
   }
+  if (name === 'task-remote-read-text') {
+    w.localOnly = false;
+    w.offered.push({ source: 'openai', id: 'gpt-4o-mini', name: 'Fixture vision', reads: ['image'],
+      runs: 'leaves-this-mac', provider: 'OpenAI', issue: null, outputs: ['read_text'] });
+  }
   if (name === 'task-polyscriptor') {
     const { name, engine, material, scripts } = PS_INVENTORY[0];
     w.offered.push({ ...PS_MODEL, name, reads: ['image'], runs: 'this-mac', provider: null, issue: null,
@@ -575,7 +580,9 @@ async function checks() {
     'Engine server requires classification and a check before saving');
   const engineForm = document.querySelector('[data-purpose="engine-servers"]')!;
   setValue(engineForm.querySelector('input')!, 'Reading desk');
-  engineForm.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+  const location = engineForm.querySelector<HTMLSelectElement>('select')!;
+  location.value = 'local';
+  location.dispatchEvent(new Event('change', { bubbles: true }));
   await delay(60);
   await click('Check connection');
   check(text().includes('Church Slavonic') && text().includes('Ready when checked'), 'Check shows the offered model and readiness');
@@ -612,6 +619,18 @@ async function checks() {
   await click('Save for later');
   check(W.tasks.some(task => task.output.kind === 'read_text' && task.model.source === PS_MODEL.source && task.model.id === PS_MODEL.id),
     'The saved task carries the exact Polyscriptor model reference');
+
+  await scene('task-remote-read-text', 'Define the work');
+  select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
+  check(await until(() => text().includes('OpenAI · Leaves this Mac')), 'Read text labels the external vision connection');
+  const [remoteConnection, remoteModel] = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-needs select')];
+  select(remoteConnection, 'openai');
+  await delay(60);
+  select(remoteModel, 'openai:gpt-4o-mini');
+  await delay(60);
+  await click('Save for later');
+  check(W.tasks.some(task => task.output.kind === 'read_text' && task.model.source === 'openai'),
+    'An eligible external vision model can be saved for Read text');
 
   await scene('task-read-text', 'Define the work');
   await until(() => document.querySelectorAll('.pt-task-needs select option').length > 1);

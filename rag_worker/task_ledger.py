@@ -55,6 +55,14 @@ def _db():
             db.execute(statement)
         if not any(column['name'] == 'content_digest' for column in db.execute('PRAGMA table_info(task_send_items)')):
             db.execute('ALTER TABLE task_send_items ADD COLUMN content_digest TEXT')
+        columns = {column['name'] for column in db.execute('PRAGMA table_info(task_send_items)')}
+        if 'page_scope' not in columns:
+            db.execute('BEGIN IMMEDIATE')
+            columns = {column['name'] for column in db.execute('PRAGMA table_info(task_send_items)')}
+            for column in ('page_scope', 'image_id', 'job_id'):
+                if column not in columns:
+                    db.execute(f'ALTER TABLE task_send_items ADD COLUMN {column} TEXT')
+            db.commit()
         if not any(column['name'] == 'attempt' for column in db.execute('PRAGMA table_info(task_run_items)')):
             _add_attempts(db)
         if not any(column['name'] == 'page' for column in db.execute('PRAGMA table_info(task_run_items)')):
@@ -194,12 +202,10 @@ def save_comparison_page(run_id, fingerprint, prepared):
                    (fingerprint, raster, mime, width, height, run_id))
 
 
-def take_comparison_page(run_id):
+def comparison_page(run_id):
     with _db() as db:
-        db.execute('BEGIN IMMEDIATE')
         row = db.execute('SELECT * FROM task_comparison_page WHERE run_id=?', (run_id,)).fetchone()
         if row is not None:
-            db.execute('DELETE FROM task_comparison_page WHERE run_id=?', (run_id,))
             return row['fingerprint'], (row['raster'], row['mime'], (row['width'], row['height']))
 
 
@@ -209,13 +215,50 @@ def drop_comparison_page(run_id):
 
 
 def prepared_send(run_id, rows, left_out):
-    """What the worker found would leave. Any earlier question for this run is gone with it."""
+    """Replace the question. A matching spent page retains its provider IDs."""
     with _db() as db:
         db.execute('BEGIN IMMEDIATE')
+        before = {(row['seq'], row['candidate']): dict(row)
+                  for row in db.execute('SELECT * FROM task_send_items WHERE run_id=? AND sent=1 AND page_scope IS NOT NULL', (run_id,))}
         drop_send(run_id, db)
         db.execute('INSERT INTO task_send_asks VALUES(?,?,?,?,?,?)', (run_id, '', '', 'prepared', json.dumps(left_out), _now()))
-        db.executemany('INSERT INTO task_send_items(run_id,seq,candidate,path,kind,source,model,fingerprint,content_digest) VALUES(?,?,?,?,?,?,?,?,?)',
-                       [(run_id, row['seq'], row['candidate'], row['path'], row['kind'], row['source'], row['model'], row['fingerprint'], row.get('content_digest')) for row in rows])
+        # A re-preparation can add unspent pages, but cannot rewrite a spent slot.
+        fresh = {(row['seq'], row['candidate']): row for row in rows}
+        for row in (fresh | before).values():
+            db.execute("""INSERT INTO task_send_items
+                (run_id,seq,candidate,path,kind,source,model,fingerprint,content_digest,page_scope,sent,image_id,job_id)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                       (run_id, row['seq'], row['candidate'], row['path'], row['kind'], row['source'], row['model'],
+                        row['fingerprint'], row.get('content_digest'), row.get('page_scope'),
+                        row.get('sent', 0),
+                        row.get('image_id'), row.get('job_id')))
+
+
+def revoke_page_grant(run_id):
+    """Invalidate the grant while preserving which pages may already have left."""
+    with _db() as db:
+        db.execute("UPDATE task_send_asks SET state='revoked',nonce='' WHERE run_id=?", (run_id,))
+
+
+def retried_page(run, rows):
+    """Whether an upload may repeat an earlier attempt at this page."""
+    wanted = {(row['path'], json.loads(row['page_scope'])['page'], row['source'], row['model']) for row in rows}
+    with _db() as db:
+        history = db.execute("""SELECT slot.path,item.page,slot.source,slot.model,item.state,slot.job_id
+            FROM task_send_items slot JOIN task_runs history ON history.id=slot.run_id
+            JOIN task_run_items item USING(run_id,seq,candidate)
+            WHERE history.task_id=? AND json_extract(history.plan,'$.vault_id')=?
+              AND slot.page_scope IS NOT NULL AND slot.sent=1 ORDER BY history.rowid DESC""",
+                             (run['task_id'], run['plan']['vault_id']))
+        for row in history:
+            key = (row['path'], row['page'], row['source'], row['model'])
+            if key in wanted:
+                if row['state'] not in ('done', 'skipped', 'incomplete') and row['job_id'] != '':
+                    return True
+                wanted.remove(key)
+                if not wanted:
+                    break
+    return False
 
 
 def ask_send(run_id, nonce, binding):
@@ -283,8 +326,37 @@ def claim_send(row, kind, source, model, fingerprint):
         db.execute('BEGIN IMMEDIATE')
         live = db.execute("SELECT 1 FROM task_send_asks WHERE run_id=? AND state='live'", (row['run_id'],)).fetchone()
         return live is not None and db.execute(
-            'UPDATE task_send_items SET sent=1 WHERE run_id=? AND seq=? AND candidate=? AND sent=0 AND path=? AND kind=? AND source=? AND model=? AND fingerprint=?',
+            'UPDATE task_send_items SET sent=1 WHERE run_id=? AND seq=? AND candidate=? AND sent=0 AND page_scope IS NULL AND path=? AND kind=? AND source=? AND model=? AND fingerprint=?',
             (row['run_id'], row['seq'], row['candidate'], row['path'], kind, source, model, fingerprint)).rowcount == 1
+
+
+_PAGE_SLOT = 'run_id=? AND seq=? AND candidate=? AND path=? AND source=? AND model=? AND page_scope=?'
+
+
+def _page_slot(row, ref, scope):
+    return row['run_id'], row['seq'], row['candidate'], row['path'], ref.source, ref.id, scope
+
+
+def page_send(row, ref, scope):
+    with _db() as db:
+        return db.execute(f"""SELECT sent,image_id,job_id FROM task_send_items WHERE {_PAGE_SLOT}
+            AND EXISTS (SELECT 1 FROM task_send_asks WHERE run_id=? AND state='live')""",
+                          (*_page_slot(row, ref, scope), row['run_id'])).fetchone()
+
+
+def advance_page_send(row, ref, scope, step, *, image_id=None, job_id=None):
+    """Spend once, submit once, then attach the returned ID to that exact slot."""
+    changes = {
+        'upload': ('sent=1', (), 'sent=0', ()),
+        'submit': ('image_id=?', (image_id,), 'sent=1 AND image_id IS NULL', ()),
+        'bind': ('job_id=?', (job_id,), 'sent=1 AND image_id=? AND job_id IS NULL', (image_id,)),
+        'cancel': ("job_id=''", (), 'sent=1 AND image_id=? AND job_id=?', (image_id, job_id)),
+    }
+    setting, values, required, current = changes[step]
+    with _db() as db:
+        return db.execute(f"""UPDATE task_send_items SET {setting} WHERE {_PAGE_SLOT} AND {required}
+            AND EXISTS (SELECT 1 FROM task_send_asks WHERE run_id=? AND state='live')""",
+                          (*values, *_page_slot(row, ref, scope), *current, row['run_id'])).rowcount == 1
 
 
 def sent(run_id):
