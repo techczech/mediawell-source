@@ -16,8 +16,8 @@ import sys
 from threading import Event
 sys.path.insert(0, sys.argv[1])
 from tests.test_polyscriptor import fake_server, OFFER
-with fake_server(OFFER | {'name': 'Reader A'}, 'Amber lighthouse') as (_, a):
-    with fake_server(OFFER | {'name': 'Reader B'}, 'Cobalt harbour') as (_, b):
+with fake_server(OFFER | {'id': 'reader-a', 'name': 'Reader A'}, 'Amber lighthouse') as (_, a):
+    with fake_server(OFFER | {'id': 'reader-b', 'name': 'Reader B'}, 'Cobalt harbour') as (_, b):
         print(json.dumps([a, b]), flush=True)
         Event().wait()
 `, repo], { ...runtime.spec.env, SESSION_SEARCH_DATA: path.join(root, 'fake-data') });

@@ -72,9 +72,9 @@ def fake_server(offer=OFFER, first_line="Amber lighthouse"):
                     self.connection.close()
                     return
                 status = {'queued': 'running', 'error': 'error'}.get(server.mode, 'done')
-                self.reply(200, {'job_id': JOB, 'image_id': IMAGE, 'status': status, 'engine': OFFER['engine'],
-                                 'model_id': 'another-model' if server.mode == 'mismatch' else MODEL['id'],
-                                 'model_version': MODEL['version'], 'error': 'private provider error',
+                self.reply(200, {'job_id': JOB, 'image_id': IMAGE, 'status': status, 'engine': offer['engine'],
+                                 'model_id': 'another-model' if server.mode == 'mismatch' else offer['id'],
+                                 'model_version': offer['version'], 'error': 'private provider error',
                                  'lines': [{'index': 1, 'region': 0, 'text': 'Paper boat', 'bbox': [2, 22, 90, 40]},
                                            {'index': 0, 'region': 0, 'text': first_line,
                                             'bbox': [2, 2, 110, 20], 'confidence': 0.8}]})
