@@ -7,10 +7,11 @@ from unittest import mock, skipUnless
 from PIL import Image
 
 from rag_worker import recognition, recognition_work, task_ledger, task_models
+from rag_worker.storage import database
 from rag_worker.task_runner import handle
 from rag_worker.task_store import TaskError
-from tests.test_task_runner import Base, FAKE, ONE, TWO, VAULT, FakeModel, spec
 from rag_worker.vault_index import indexes
+from tests.test_task_runner import Base, FAKE, ONE, TWO, VAULT, FakeModel, spec
 
 
 OTHER = {'source': 'second-reader', 'id': 'reader'}
@@ -101,6 +102,22 @@ class ReadTextComparisonTests(Base):
             self.assertNotEqual(self.calls[0][1], self.calls[1][1])
         with indexes.using(VAULT):
             self.assertIsNone(task_ledger.comparison_page(first))
+
+    def test_upgrading_the_single_slot_keeps_the_reading_and_drops_the_old_raster(self):
+        run = self.start()
+        with indexes.using(VAULT), database() as db:
+            db.execute('ALTER TABLE task_comparison_page RENAME TO comparison_before_upgrade')
+            db.execute("""CREATE TABLE task_comparison_page (
+                slot INTEGER PRIMARY KEY CHECK (slot = 1), run_id TEXT NOT NULL REFERENCES task_runs(id),
+                fingerprint TEXT NOT NULL, raster BLOB NOT NULL, mime TEXT NOT NULL,
+                width INTEGER NOT NULL, height INTEGER NOT NULL)""")
+            db.execute('INSERT INTO task_comparison_page SELECT 1,* FROM comparison_before_upgrade')
+            db.execute('DROP TABLE comparison_before_upgrade')
+
+        self.assertEqual(self.verb('sampleResults', runId=run)['items'][0]['result']['text'], 'First line\nSecond line')
+        with indexes.using(VAULT):
+            self.assertIsNone(task_ledger.comparison_page(run))
+        self.assertNotEqual(self.start(), run)
 
     def test_page_run_does_not_satisfy_schedule_for_a_preexisting_scheduled_task(self):
         other_picture = self.one / 'other.png'

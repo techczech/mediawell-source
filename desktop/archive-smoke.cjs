@@ -12,7 +12,7 @@ async function waitFor(check, timeout = 30_000) {
   throw new Error('The hidden desktop check timed out.');
 }
 
-const MODES = ['bootstrap', 'engine', 'recovery', 'journeys', 'restart', 'migration', 'migrated-engine', 'models', 'runtime-setup', 'runtime-setup-restart'];
+const MODES = ['bootstrap', 'engine', 'recovery', 'journeys', 'restart', 'migration', 'migrated-engine', 'models', 'runtime-setup', 'runtime-setup-restart', 'read-text-comparison'];
 // The exact bridge the renderer may hold (archive-preload.cjs); any other name is a failure.
 const BRIDGE = ['browse', 'chooseSources', 'commandContext', 'frameCommand', 'modelShelf', 'onCommand', 'onModelsChanged', 'onShellChanged', 'openSettings', 'prepareRuntime', 'rebindCommand', 'retryRuntime', 'runtimeSetup', 'runtimeStatus', 'saveExport', 'saveResearch', 'shellState', 'tasks', 'teaching', 'vaults', 'version'];
 const TASK_BRIDGE = Object.entries(require('./mediawell-task-bridge-contract.json'))
@@ -280,6 +280,11 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
   if (mode === 'migrated-engine') { stage('migrated-engine'); journey = await journeys.migratedEngine({ runtime, support }); }
   if (mode === 'runtime-setup') { stage('runtime-setup'); journey = await require('./mediawell-smoke-runtime-setup.cjs').runtimeSetup({ window, runtime, support, root, stage }); }
   if (mode === 'runtime-setup-restart') { stage('runtime-setup-restart'); journey = await require('./mediawell-smoke-runtime-setup.cjs').restart({ window, runtime, support, stage }); }
+  if (mode === 'read-text-comparison') {
+    assert.equal(packaged, false, 'Use the development checkout for this test.');
+    stage(mode);
+    journey = await require('./tests/mediawell-read-text-comparison.electron.cjs').compare({ window, runtime, support, root });
+  }
   if (mode === 'models') {
     // The model journey needs every optional package; the basic engine has none, so the
     // three roles are prepared and activated through the same bridge and CLI first.

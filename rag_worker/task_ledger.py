@@ -164,6 +164,8 @@ def set_state(run_id, state, reason=None):
     finished = _now() if state in ('finished', 'stopped', 'refused') else None
     with _db() as db:
         db.execute('UPDATE task_runs SET state=?,reason=?,finished_at=? WHERE id=?', (state, reason, finished, run_id))
+        if state in ('stopped', 'refused'):
+            db.execute('DELETE FROM task_comparison_page WHERE run_id=?', (run_id,))
 
 
 def set_trigger(run_id, trigger):
