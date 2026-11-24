@@ -50,9 +50,8 @@ class PagePermit:
         self.scope = scope_for(use.info, self.page, self.revision)
         self.check(self.destination)
 
-    def check(self, destination, *, cancelling=False):
-        if not cancelling:
-            self.checkpoint()
+    def check(self, destination):
+        self.checkpoint()
         self.send.unchanged()
         row = self.send.row
         if (destination != self.destination or row['path'] != self.page.item_id
@@ -96,10 +95,10 @@ class PagePermit:
         if not ledger.advance_page_send(self.send.row, self.use.ref, self.scope, 'bind', image_id=image_id, job_id=job_id):
             raise ModelRefused(NOT_CONFIRMED)
 
-    def follow(self, destination, image_id, job_id, *, cancelling=False):
-        slot = self.check(destination, cancelling=cancelling)
-        if (slot['image_id'], slot['job_id']) != (image_id, job_id):
-            raise ModelRefused(NOT_CONFIRMED)
+    def follow(self, destination, image_id, job_id):
+        require_job(self.check(destination), image_id, job_id)
 
-    def cancelled(self, image_id, job_id):
-        ledger.advance_page_send(self.send.row, self.use.ref, self.scope, 'cancel', image_id=image_id, job_id=job_id)
+
+def require_job(slot, image_id, job_id):
+    if slot is None or (slot['image_id'], slot['job_id']) != (image_id, job_id):
+        raise ModelRefused(NOT_CONFIRMED)

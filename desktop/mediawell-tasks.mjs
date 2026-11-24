@@ -85,7 +85,10 @@ export function sendQuestion({ taskName, items, leftOut, sends, readText, retry 
   if (readText) {
     const count = n => n === 1 ? 'one page image' : `${n} page images`;
     const destinations = [...new Set(sends.map(line => line.destination))];
-    const facts = sends.map(line => `${line.company} (${line.destination}) receives ${count(line.items)} and the selected model (${line.model})${line.instruction ? ', with the transcription instruction' : ''}.`);
+    const facts = sends.flatMap(line => [
+      `${line.company} (${line.destination}) receives ${count(line.items)} and the selected model (${line.model})${line.instruction ? ', with the transcription instruction' : ''}.`,
+      ...(line.destination.startsWith('http://') ? [line.items === 1 ? 'The page will travel unencrypted.' : 'These pages will travel unencrypted.'] : []),
+    ]);
     return {
       type: 'warning', noLink: true, message: `Send ${count(items)} to ${joined(destinations)}?`,
       detail: ['This run sends page images off this Mac.', ...facts, 'This approval covers this run only.',

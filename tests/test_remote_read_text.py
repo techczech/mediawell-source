@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import sys
+from threading import Event
 from unittest import skipUnless
 from unittest.mock import patch
 
@@ -124,29 +125,71 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         self.confirm(question)
         self.server.mode = 'queued'
 
+        revoked = Event()
+
         def revoke():
             self.main.local_only[VAULT] = True
+            self.main.policy_revision = 'fixture-policy-3'
+            revoked.set()
+
         self.server.before_poll = revoke
-        status = self.work(run)
-        self.assertEqual(status['state'], 'refused')
+        task_runner.run_job(self.manager.started[-1], revoked.is_set, lambda **_: None, revoked=revoked.is_set)
+        status = self.verb('status', runId=run)
+        self.assertEqual(status['state'], 'paused')
         self.assertIn(REMOTE_UNCONFIRMED, status['reason'])
         self.assertEqual(self.server.requests.count(('GET', fixture.JOB_PATH)), 1)
+        self.main.local_only[VAULT] = False
+        self.assertIn(REMOTE_UNCONFIRMED, self.verb('stop', runId=run)['reason'])
         self.assertNotIn(('DELETE', fixture.JOB_PATH), self.server.requests)
 
-    def test_cancellation_sends_delete_only_for_the_bound_job(self):
+    def test_user_stop_sends_one_delete_for_the_bound_job(self):
         task = self.task(self.add())
         run, question = self.prepare(taskId=task['id'])
         self.confirm(question)
         self.server.mode = 'queued'
-        task_runner.run_job(self.manager.started[-1], self.server.polled.is_set, lambda **_: None,
-                            revoked=self.server.polled.is_set)
-        self.assertEqual(self.server.requests[-1], ('DELETE', fixture.JOB_PATH))
-        self.assertEqual(self.server.requests.count(('GET', fixture.JOB_PATH)), 1)
-        view = self.verb('stop', runId=run)
+        self.manager.is_busy = True
+
+        def stop_worker():
+            task_runner.run_job(self.manager.started[-1], self.server.polled.is_set, lambda **_: None,
+                                revoked=self.server.polled.is_set)
+            self.manager.is_busy = False
+
+        with patch.object(self.manager, 'stop', side_effect=stop_worker):
+            view = self.verb('stop', runId=run)
         self.assertEqual(view['state'], 'stopped')
         self.assertIn('The server cancelled the job', view['reason'])
         self.assertIn('Deletion', view['reason'])
+        self.verb('stop', runId=run)
+        self.assertEqual([request for request in self.server.requests if request[0] == 'DELETE'],
+                         [('DELETE', fixture.JOB_PATH)])
+        self.assertEqual(self.server.requests.count(('GET', fixture.JOB_PATH)), 1)
         self.assertEqual(len(self.server.uploads), 1)
+
+    def test_stop_can_cancel_a_paused_job_while_policy_still_permits_it(self):
+        task = self.task(self.add())
+        run, question = self.prepare(ask='askRun', taskId=task['id'])
+        self.confirm(question)
+        self.server.mode = 'queued'
+        self.assertEqual(self.work(run, cancelled=self.server.polled.is_set)['state'], 'paused')
+        self.assertNotIn(('DELETE', fixture.JOB_PATH), self.server.requests)
+        self.assertIn('The server cancelled the job', self.verb('stop', runId=run)['reason'])
+        self.assertEqual(self.server.requests[-1], ('DELETE', fixture.JOB_PATH))
+        self.assertEqual(len(self.server.uploads), 1)
+
+    def test_stop_refuses_to_cancel_at_a_changed_destination(self):
+        saved = self.add()
+        task = self.task(saved)
+        run, question = self.prepare(ask='askRun', taskId=task['id'])
+        self.confirm(question)
+        self.server.mode = 'queued'
+        self.assertEqual(self.work(run, cancelled=self.server.polled.is_set)['state'], 'paused')
+        replacement, address = self.enterContext(fixture.fake_server())
+        self.settings('remove', {'id': saved['id']})
+        self.settings('save', self.draft | {'id': saved['id'], 'origin': address})
+        self.assertIn(REMOTE_UNCONFIRMED, self.verb('stop', runId=run)['reason'])
+        self.assertNotIn(('DELETE', fixture.JOB_PATH), self.server.requests)
+        self.assertNotIn(('DELETE', fixture.JOB_PATH), replacement.requests)
+        self.assertEqual((len(self.server.uploads), len(replacement.uploads)), (1, 0))
 
     def test_grant_binds_vault_and_run_and_nonce_once(self):
         task = self.task(self.add())

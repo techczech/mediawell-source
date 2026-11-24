@@ -4,7 +4,7 @@ import hashlib
 import json
 import secrets
 
-from . import task_ledger as ledger
+from . import polyscriptor, task_ledger as ledger
 from .desktop_config import DesktopError
 from .embedding_space import ask_rebuild, makes_vectors, places_status, rebuild_places
 from .index_places import held as held_places
@@ -12,7 +12,7 @@ from .task_embedding import (
     REBUILD_COST, blocked as search_blocked, coverage as search_coverage,
     plan as search_plan, readiness as search_readiness, task_spec as search_task,
 )
-from .task_execution import REVOKED, SEND_CHANGED, RunSend, _binding, _current, _plan_of, _runs_of, plan_matches
+from .task_execution import REVOKED, SEND_CHANGED, RunSend, _binding, _current, _plan_of, _runs_of, _still_confirmed, plan_matches
 from .task_models import LEAVES, ModelRef, ModelRefused, NeedsConfirmation, model_info, model_issue, model_leaves, offers, vault_access
 from .task_records import MAX_ITEM_PATH
 from .task_reports import _changed_proposals, _coalesced, _view_of
@@ -498,6 +498,9 @@ class TaskRuns:
             pending = {(row['seq'], row['candidate']) for row in ledger.pending(runId)}
             sent = [row for row in ledger.send_rows(runId) if row['page_scope'] and row['sent']
                     and (row['seq'], row['candidate']) in pending]
+            job = next((row for row in sent if row['source'] == polyscriptor.SOURCE and row['job_id']), None)
+            if job and polyscriptor.cancel_bound_job(self.place.vault_id, job, _still_confirmed(self.store, run, job)):
+                job['job_id'] = ''
             reason = None
             if sent:
                 reason = REMOTE_UNCONFIRMED if any(row['job_id'] != '' for row in sent) else (

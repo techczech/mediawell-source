@@ -1,7 +1,7 @@
 """Polyscriptor discovery, model binding and one-raster job protocol."""
 import asyncio
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import sha256
 import json
 import os
@@ -13,12 +13,13 @@ from uuid import UUID
 
 import httpx
 
+from . import task_ledger as ledger
 from .desktop_config import DesktopError, private_json
 from .local_vision import forwarding, listener, local_tcp_peers
 from .recognition import MAX_TEXT, READ_TEXT, RecognitionLayout, recognition_result
 from .storage import DATA, DESKTOP
-from .read_text_consent import AMBIGUOUS, REMOTE_UNCONFIRMED, policy, unsolicited_location
-from .task_models import ItemFailed, LEAVES, ModelInfo, ModelRef, ModelRefused, ModelUnavailable, ReadTextDestination, THIS_MAC, check_picture
+from .read_text_consent import AMBIGUOUS, REMOTE_UNCONFIRMED, policy, require_job, unsolicited_location
+from .task_models import ItemFailed, LEAVES, NOT_CONFIRMED, ModelInfo, ModelRef, ModelRefused, ModelUnavailable, ReadTextDestination, THIS_MAC, check_picture
 
 SOURCE = 'polyscriptor'
 UPSTREAM_REVISION = '52524ed1f7b32c3b983e6533c442cbe197e34fb0'
@@ -517,7 +518,6 @@ async def _read(ref, request, connection, model):
             image_id, job_id = job
         path = '/api/v1/jobs/' + job_id
         finished = False
-        cancelling = False
         try:
             if job is None and queued.get('status') != 'queued':
                 raise ItemFailed(BAD_IDENTITY)
@@ -553,23 +553,46 @@ async def _read(ref, request, connection, model):
                     method='engine', instruction_revision=PROTOCOL, connection_label=connection['label'],
                     destination='This Mac' if local else origin)
                 return replace(result, payload=replace(result.payload, layout=layout))
-        except BaseException as error:
-            from .task_execution import _Revoked
-            cancelling = isinstance(error, _Revoked)
-            raise
         finally:
-            if not finished and (local or cancelling):
-                # Same origin and job only. The server may already have finished or
-                # gone away. Local cancellation never waits for server completion.
+            if local and not finished:
                 try:
                     current()
-                    if permit:
-                        permit.follow(destination, image_id, job_id, cancelling=True)
-                    status, answer = await _exchange(client, origin, 'DELETE', path, seconds=1, owner=owner)
-                    if permit and status == 200 and isinstance(answer, dict) and answer.get('job_id') == job_id and answer.get('status') == 'cancelled':
-                        permit.cancelled(image_id, job_id)
+                    await _exchange(client, origin, 'DELETE', path, seconds=1, owner=owner)
                 except (DesktopError, ModelRefused, ExchangeFailed):
                     pass
+
+
+def cancel_bound_job(vault_id, slot, unchanged):
+    """Stop can cancel a recorded remote job once the worker has released it."""
+    ref = ModelRef(slot['source'], slot['model'])
+    try:
+        raw_scope = slot['page_scope']
+        scope = json.loads(raw_scope)
+        image_id, job_id = _object_id(slot['image_id']), _object_id(slot['job_id'])
+        connection, model = _selected(ref)
+        destination = _destination(connection, model)
+        if connection['local'] or scope['output'] != READ_TEXT or scope['connection'] != asdict(destination):
+            return False
+
+        def check():
+            unchanged()
+            if _destination(*_selected(ref)) != destination or policy(vault_id) != scope['policy']:
+                raise ModelRefused(NOT_CONFIRMED)
+            require_job(ledger.page_send(slot, ref, raw_scope), image_id, job_id)
+
+        async def cancel():
+            check()
+            async with _client(await _saved_key(connection)) as client:
+                return await _exchange(client, destination.origin, 'DELETE', '/api/v1/jobs/' + job_id,
+                                       seconds=1, check=check)
+
+        status, answer = asyncio.run(cancel())
+        if (status == 200 and isinstance(answer, dict) and not unsolicited_location(answer)
+                and answer.get('job_id') == job_id and answer.get('status') == 'cancelled'):
+            return ledger.advance_page_send(slot, ref, raw_scope, 'cancel', image_id=image_id, job_id=job_id)
+    except (DesktopError, ModelRefused, ExchangeFailed, ItemFailed, KeyError, TypeError, ValueError):
+        pass
+    return False
 
 
 class PolyscriptorSource:
