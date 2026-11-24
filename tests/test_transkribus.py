@@ -3,6 +3,7 @@ from base64 import b64decode
 from io import BytesIO
 import json
 import os
+from random import Random
 from threading import Event, Thread
 from unittest.mock import patch
 
@@ -17,7 +18,8 @@ from tests.test_task_runner import Base, ONE, VAULT, spec
 
 CONNECTION = 'tr-' + '1' * 32
 MODEL = {'source': 'transkribus', 'id': CONNECTION + '/579509'}
-CATALOGUE = {'id': CONNECTION, 'models': [{'id': '579509', 'name': 'Text Titan II'}]}
+CATALOGUE = {'id': CONNECTION, 'models': [{'id': '579509', 'name': 'Text Titan II'},
+                                          {'id': '38230', 'name': 'Kurrent fixture'}]}
 JOB = '/v2/processes/42'
 RESULT = b'''<PcGts xmlns="http://schema.primaresearch.org/PAGE/gts/pagecontent/2013-07-15">
 <Page imageFilename="provider-page.jpg" imageWidth="160" imageHeight="100">
@@ -37,10 +39,12 @@ class TranskribusJourney(Base):
         self.enterContext(patch.dict(os.environ, SESSION_SEARCH_SETTINGS_ORIGIN=self.main.url,
                                      SESSION_SEARCH_SETTINGS_TOKEN='synthetic-settings'))
         self.photo = self.one / 'private-original.jpg'
-        Image.new('RGB', (160, 100), 'white').save(self.photo)
+        self.size = (160, 100)
+        Image.new('RGB', self.size, 'white').save(self.photo)
         self.path = f'{ONE}/{self.photo.name}'
         self.requests = []
         self.uploads = []
+        self.timeouts = []
         self.mode = 'success'
         self.on_poll = lambda: None
         self.token = 'mock-access-one'
@@ -64,6 +68,7 @@ class TranskribusJourney(Base):
 
         self.assertEqual(request.url.scheme + '://' + request.url.host, transkribus.ORIGIN)
         self.requests.append((request.method, request.url.path))
+        self.timeouts.append(request.extensions['timeout']['write'])
         self.assertEqual(request.headers['Authorization'], 'Bearer ' + self.token)
         if request.method == 'POST':
             self.assertEqual(request.url.path, '/v2/processes')
@@ -72,7 +77,7 @@ class TranskribusJourney(Base):
             self.assertEqual(data['config'], {'textRecognition': {'htrId': 579509}})
             self.assertEqual(set(data['image']), {'base64'})
             with Image.open(BytesIO(b64decode(data['image']['base64'], validate=True))) as image:
-                self.assertEqual(image.size, (160, 100))
+                self.assertEqual(image.size, self.size)
             self.assertNotIn(self.path, request.content.decode())
             self.uploads.append(data)
             if self.mode == 'unconfirmed':
@@ -95,13 +100,14 @@ class TranskribusJourney(Base):
             return httpx.Response(404)
         return httpx.Response(200, content=RESULT, headers={'Content-Type': 'application/xml'})
 
-    def prepare(self, run_id=None, *, batch=False):
+    def prepare(self, run_id=None, *, batch=False, compare=False):
         new = run_id is None
         if new:
             task = self.verb('create', spec=spec(scope={'type': 'item', 'path': self.path},
                                                model=MODEL, output={'kind': 'read_text'}))
             self.task_id = task['id']
-        asked = (self.verb('askSample', taskId=self.task_id) if new and not batch
+        target = {'sampleTarget': {'path': self.path, 'compare': True}} if compare else {}
+        asked = (self.verb('askSample', taskId=self.task_id, **target) if new and not batch
                  else self.verb('askRun', taskId=self.task_id, runId=run_id))
         run = asked['runId']
         task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
@@ -110,6 +116,7 @@ class TranskribusJourney(Base):
             self.assertEqual(question['items'], 1)
             self.assertEqual(question['sends'][0]['destination'], transkribus.ORIGIN)
             self.assertEqual(question['sends'][0]['model'], '579509')
+            self.assertEqual(question['sends'][0]['source'], 'transkribus')
             self.assertFalse(question['sends'][0]['instruction'])
             self.verb('grantSend', runId=run, nonce=question['nonce'])
         else:
@@ -126,7 +133,7 @@ class TranskribusJourney(Base):
         self.assertNotIn('transkribus', {row['source'] for row in task_models.offers(VAULT, 'image')['models']})
         self.main.local_only[VAULT] = False
         self.mode = 'expired-token'
-        run = self.prepare()
+        run = self.prepare(compare=True)
         self.assertEqual(self.requests, [])
         self.assertEqual(self.work(run)['done'], 1)
         self.assertEqual(self.requests, [('POST', '/v2/processes'), ('GET', JOB), ('GET', JOB), ('GET', JOB + '/page')])
@@ -137,12 +144,14 @@ class TranskribusJourney(Base):
         self.assertEqual(self.records(), [])
         with self.assertRaisesRegex(TaskError, 'accept the reading in Review'):
             self.verb('acceptSample', runId=run)
-        asked = self.verb('askRun', taskId=self.task_id)
+        asked = self.verb('askRun', taskId=self.task_id, sampleRunId=run)
         batch = asked['runId']
         task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
         question = self.verb('askStatus', runId=batch)
-        self.verb('grantSend', runId=batch, nonce=question['nonce'])
+        self.assertFalse(question['asks'])
         self.assertEqual(self.work(batch)['done'], 1)
+        self.assertEqual(len(self.uploads), 1)
+        self.assertEqual(len(self.requests), 4)
         item, = self.verb('reviewItems', taskId=self.task_id)['items']
         self.assertIsNone(self.store().load(self.path).machine_entry('read_text'))
         self.verb('decideProposal', taskId=self.task_id, path=self.path, proposalId=item['proposals'][0]['id'],
@@ -206,7 +215,7 @@ class TranskribusJourney(Base):
         run = self.prepare()
         with patch.object(transkribus, 'MAX_IMAGE', 1):
             self.assertEqual(self.work(run)['failed'], 1)
-        self.assertIn('up to 20 MB', self.result(run)['reason'])
+        self.assertIn('8 MB limit for Transkribus', self.result(run)['reason'])
         self.assertEqual(self.requests, [])
         for self.mode, reason in [('failed', 'failed to read'), ('cancelled', 'cancelled'),
                                   ('expired', 'may have expired')]:
@@ -222,3 +231,57 @@ class TranskribusJourney(Base):
         run = self.prepare()
         self.assertEqual(self.work(run)['state'], 'waiting')
         self.assertEqual(self.requests, [('POST', '/v2/processes'), ('GET', JOB)])
+
+
+    def prepare_large_picture(self, size):
+        self.size = size
+        self.photo = self.one / f'synthetic-noise-{size[0]}.png'
+        self.path = f'{ONE}/{self.photo.name}'
+        raw = Random(31).randbytes(3 * size[0] * size[1])
+        Image.frombytes('RGB', size, raw).save(self.photo)
+
+    def test_upload_budget_scales_and_prepared_images_over_eight_mb_never_leave(self):
+        self.prepare_large_picture((1500, 1400))
+        run = self.prepare()
+        self.assertEqual(self.work(run)['done'], 1)
+        n = len(self.uploads[0]['image']['base64'])
+        self.assertGreater(n, 8_000_000)
+        self.assertEqual(self.timeouts, [30 + (n + 250 * 1024 - 1) // (250 * 1024), 20, 20])
+        self.assertEqual(transkribus._upload_seconds(100_000_000), 180)
+
+        self.prepare_large_picture((1700, 1700))
+        task = self.verb('create', spec=spec(scope={'type': 'item', 'path': self.path}, model=MODEL,
+                                           output={'kind': 'read_text'}))
+        new = self.verb('askSample', taskId=task['id'])['runId']
+        task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
+        self.assertFalse(self.verb('askStatus', runId=new)['asks'])
+        self.assertEqual(self.work(new)['failed'], 1)
+        self.assertIn('8 MB limit for Transkribus', self.result(new)['reason'])
+        self.assertEqual(len(self.uploads), 1)
+
+    def test_batch_reuses_paid_sample_only_for_same_request(self):
+        sample = self.prepare()
+        self.assertEqual(self.work(sample)['done'], 1)
+        with self.assertRaisesRegex(TaskError, 'accept the reading in Review'):
+            self.verb('acceptSample', runId=sample)
+
+        def would_send():
+            fresh = self.verb('askRun', taskId=self.task_id)['runId']
+            task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
+            self.assertTrue(self.verb('askStatus', runId=fresh)['asks'])
+            self.verb('cancelSend', runId=fresh)
+
+        self.verb('edit', taskId=self.task_id, changes={'model': MODEL | {'id': CONNECTION + '/38230'}})
+        would_send()
+        self.verb('edit', taskId=self.task_id, changes={'model': MODEL})
+        original = self.photo.read_bytes()
+        Image.new('RGB', self.size, 'grey').save(self.photo)
+        would_send()
+        self.photo.write_bytes(original)
+
+        reuse = self.verb('askRun', taskId=self.task_id)['runId']
+        task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
+        self.assertFalse(self.verb('askStatus', runId=reuse)['asks'])
+        self.assertEqual(self.work(reuse)['done'], 1)
+        self.assertEqual(len(self.uploads), 1)
+        self.assertIsNone(self.store().load(self.path).machine_entry('read_text'))

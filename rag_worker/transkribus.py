@@ -2,6 +2,7 @@
 from base64 import b64encode
 from dataclasses import replace
 from hashlib import sha256
+from math import ceil
 import os
 import re
 from time import monotonic, sleep
@@ -21,7 +22,8 @@ MODEL_ID = re.compile(r'[1-9][0-9]{0,9}')
 PROCESS_ID = re.compile(r'(?:[1-9][0-9]{0,18}|[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})')
 TOKEN = re.compile(r'[A-Za-z0-9._~+/=-]{1,16384}')
 PENDING = {'CREATED', 'WAITING', 'RUNNING'}
-MAX_IMAGE = 20_000_000
+MAX_IMAGE = 8_000_000
+FETCH_SECONDS = 20
 POLL_INTERVAL = 3
 JOB_SECONDS = 180
 PROVIDER = 'Transkribus · READ-COOP'
@@ -82,7 +84,7 @@ def _process_id(value):
     return value if isinstance(value, str) and PROCESS_ID.fullmatch(value) else None
 
 
-def _send(method, path, token, *, check, deadline, payload=None, raw_limit=None):
+def _send(method, path, token, *, check, seconds, payload=None, raw_limit=None):
     from .task_sources import _exchange
 
     if not (method == 'POST' and path == PROCESSES or method == 'GET'
@@ -92,8 +94,21 @@ def _send(method, path, token, *, check, deadline, payload=None, raw_limit=None)
     return _exchange(ORIGIN, method, path,
                      headers={'Authorization': 'Bearer ' + token, 'Accept-Encoding': 'identity',
                               'Accept': 'application/xml' if raw_limit is not None else 'application/json'},
-                     payload=payload, seconds=max(0.001, min(20, deadline - monotonic())),
+                     payload=payload, seconds=seconds,
                      check=check, raw_limit=raw_limit)
+
+
+def checked_raster(page):
+    raster = page.read_raster()
+    if len(raster) > MAX_IMAGE:
+        raise ItemFailed('This page image exceeds MultiWell’s 8 MB limit for Transkribus. Choose a smaller page image.')
+    if page.mime not in ('image/png', 'image/jpeg'):
+        raise ItemFailed('Transkribus needs a prepared JPEG or PNG page.')
+    return raster
+
+
+def _upload_seconds(base64_bytes):
+    return min(180, 30 + ceil(base64_bytes / (250 * 1024)))
 
 
 def _account_error(status, *, submitted=False):
@@ -157,11 +172,7 @@ class TranskribusSource:
 
         job = permit.job(destination)
         if job is None:
-            raster = page.read_raster()
-            if len(raster) > MAX_IMAGE:
-                raise ItemFailed('Transkribus accepts images up to 20 MB. Choose a smaller page image.')
-            if page.mime not in ('image/png', 'image/jpeg'):
-                raise ItemFailed('Transkribus needs a prepared JPEG or PNG page.')
+            raster = checked_raster(page)
             payload = {'config': {'textRecognition': {'htrId': int(model['id'])}},
                        'image': {'base64': b64encode(raster).decode('ascii')}}
             token = access()
@@ -171,7 +182,8 @@ class TranskribusSource:
             permit.upload(destination, raster)
             permit.submit(destination, image_id)
             try:
-                status, reply = _send('POST', PROCESSES, token, check=check, deadline=deadline, payload=payload)
+                status, reply = _send('POST', PROCESSES, token, check=lambda: permit.check(destination),
+                                      seconds=_upload_seconds(len(payload['image']['base64'])), payload=payload)
             except _NoAnswer:
                 raise ItemFailed(AMBIGUOUS) from None
             finally:
@@ -185,6 +197,7 @@ class TranskribusSource:
             if job_id is None:
                 raise ItemFailed(AMBIGUOUS)
             permit.bind(image_id, job_id)
+            deadline = monotonic() + JOB_SECONDS
         else:
             image_id, job_id = job
 
@@ -195,13 +208,17 @@ class TranskribusSource:
                 check()
                 permit.follow(destination, image_id, job_id)
 
+            def get(token):
+                seconds = max(0.001, min(FETCH_SECONDS, deadline - monotonic()))
+                return _send('GET', route, token, check=check_job, seconds=seconds, raw_limit=raw_limit)
+
             check_job()
             token = access()
             try:
-                status, answer = _send('GET', route, token, check=check_job, deadline=deadline, raw_limit=raw_limit)
+                status, answer = get(token)
                 if status == 401:
                     token = access(token)
-                    status, answer = _send('GET', route, token, check=check_job, deadline=deadline, raw_limit=raw_limit)
+                    status, answer = get(token)
             except _NoAnswer:
                 raise ModelUnavailable(UNREACHABLE + ' ' + REMOTE_UNCONFIRMED) from None
             _account_error(status)

@@ -197,9 +197,9 @@ class TaskRuns:
             if reading:
                 scope = json.loads(row['page_scope'])
                 connection = scope['connection']
-                key = (scope['label'], connection['origin'], connection['model'], bool(scope['instruction']))
+                key = (scope['label'], connection['origin'], connection['model'], bool(scope['instruction']), row['source'])
                 line = sends.setdefault(key, {'company': key[0], 'destination': key[1], 'model': key[2],
-                                              'instruction': key[3], 'items': 0, 'kinds': set()})
+                                              'instruction': key[3], 'source': key[4], 'items': 0, 'kinds': set()})
                 line['items'] += 1
                 line['kinds'].add(row['kind'])
                 continue
@@ -657,7 +657,12 @@ class TaskRuns:
         run = self._history_run(runId, settle=True)
         if run['mode'] != 'sample':
             raise TaskError('This run is not a sample.')
-        return {**self._view(run), 'candidates': run['plan']['candidates'], 'items': ledger.items(runId)}
+        items = ledger.items(runId)
+        for item in items:
+            if item['result']:
+                item['result'].pop('pageXmlEvidence', None)
+                item['result'].pop('recognition_request', None)
+        return {**self._view(run), 'candidates': run['plan']['candidates'], 'items': items}
 
     def acceptSample(self, runId):
         from .recognition_record import accept_sample
