@@ -81,7 +81,22 @@ const asSent = kinds => joined([
 ]);
 
 // The words of the question, from what the engine fixed. Each line is what one run will do.
-export function sendQuestion({ taskName, items, leftOut, sends }) {
+export function sendQuestion({ taskName, items, leftOut, sends, readText, retry }) {
+  if (readText) {
+    const count = n => n === 1 ? 'one page image' : `${n} page images`;
+    const destinations = [...new Set(sends.map(line => line.destination))];
+    const facts = sends.flatMap(line => [
+      `${line.company} (${line.destination}) receives ${count(line.items)} and the selected model (${line.model})${line.instruction ? ', with the transcription instruction' : ''}.`,
+      ...(line.destination.startsWith('http://') ? [line.items === 1 ? 'The page will travel unencrypted.' : 'These pages will travel unencrypted.'] : []),
+    ]);
+    return {
+      type: 'warning', noLink: true, message: `Send ${count(items)} to ${joined(destinations)}?`,
+      detail: ['This run sends page images off this Mac.', ...facts, 'This approval covers this run only.',
+        ...(retry ? ['An earlier submission was unconfirmed. Sending again may duplicate work or charges.'] : []),
+        ...leftOut.map(({ items: n, reason }) => `Left out: ${count(n)}. ${reason}`)].join('\n'),
+      buttons: ['Cancel', retry ? 'Send again' : items === 1 ? 'Send one page' : `Send ${items} pages`], defaultId: 0, cancelId: 0,
+    };
+  }
   const companies = [...new Set(sends.map(line => line.company))];
   const kinds = [...new Set(sends.flatMap(line => line.kinds))];
   const facts = sends.map(line => `${line.company}, ${line.model}: ${counted(line.items, line.kinds)}, ${asSent(line.kinds)}`);

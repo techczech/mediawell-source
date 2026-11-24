@@ -63,6 +63,11 @@ def fake_server():
                                      'models': models}, **{'Set-Cookie': 'polyscriptor_session=fixture; Path=/'})
             elif self.path == JOB_PATH:
                 server.polled.set()
+                if server.before_poll:
+                    server.before_poll()
+                if server.mode == 'redirect-poll':
+                    self.reply(307, {}, Location='/unsolicited?marker=private-fixture')
+                    return
                 if server.mode == 'gone':
                     self.connection.close()
                     return
@@ -90,19 +95,30 @@ def fake_server():
                 self.reply(200, {'image_id': IMAGE, 'width': width, 'height': height})
             elif self.path == '/api/v1/jobs':
                 server.submissions.append(json.loads(data))
-                self.reply(202, {'job_id': JOB, 'status': 'queued'})
+                if server.mode == 'missing-job':
+                    self.reply(202, {'status': 'queued'})
+                elif server.mode == 'unsolicited':
+                    self.reply(202, {'job_id': JOB, 'status': 'queued', 'result_url': '/unsolicited?marker=private-fixture'})
+                else:
+                    self.reply(202, {'job_id': JOB, 'status': 'queued'})
             else:
                 self.reply(404, {})
 
         def do_DELETE(self):
             server.requests.append(('DELETE', self.path))
-            self.reply(200, {'job_id': JOB, 'status': 'cancelled'})
+            if server.cancel_needs_cookie and self.headers.get('Cookie') != 'polyscriptor_session=fixture':
+                self.reply(403, {})
+                return
+            self.reply(200, {'job_id': JOB, 'status': server.cancel_status})
 
     with ThreadingHTTPServer(('127.0.0.1', 0), Handler) as server:
         server.mode = 'success'
         server.models = [OFFER]
         server.requests, server.uploads, server.submissions, server.inventory_keys = [], [], [], []
         server.polled = Event()
+        server.before_poll = None
+        server.cancel_needs_cookie = False
+        server.cancel_status = 'cancelled'
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -112,7 +128,7 @@ def fake_server():
             thread.join()
 
 
-class PolyscriptorJourney(Base):
+class PolyscriptorFixture(Base):
     def setUp(self):
         super().setUp()
         root = self.base_path / 'settings'
@@ -156,6 +172,8 @@ class PolyscriptorJourney(Base):
     def result(self, run):
         return self.verb('sampleResults', runId=run)['items'][0]
 
+
+class PolyscriptorJourney(PolyscriptorFixture):
     def test_check_choose_review_and_accept_supplied_layout(self):
         row = self.add()
         task = self.task(row)
@@ -211,8 +229,8 @@ class PolyscriptorJourney(Base):
         self.assertEqual(len(self.server.uploads), 1)
 
     def test_refuses_nonlocal_and_unbound_servers_before_media(self):
-        for changes in ({'origin': 'http://localhost:8766'}, {'origin': 'http://192.0.2.1:8766'}, {'local': False}):
-            self.settings('check', self.draft | changes, 409)
+        for changes in ({'origin': 'http://localhost:8766'}, {'origin': 'http://192.0.2.1:8766'}, {'local': None}):
+            self.settings('check', self.draft | changes, 422 if changes.get('local', True) is None else 409)
         with patch.object(ps, 'listener', return_value=None):
             self.settings('check', self.draft, 409)
         self.assertEqual(self.server.requests, [])

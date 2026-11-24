@@ -1411,6 +1411,9 @@ test('a locked vault stays Local only, keyed on its id, and no verb lifts the lo
   await assert.rejects(authority.setLocalOnly(locked.vaultId, false), /stays Local only/);
   await assert.rejects(make().setLocalOnly(locked.vaultId, false), /stays Local only/);
   assert.equal(await authority.localOnly(locked.vaultId), true);
+  const { modelAccess } = await import('../mediawell-model-keys.mjs');
+  const pagePolicy = modelAccess({ vaults: authority });
+  assert.deepEqual(await pagePolicy(locked.vaultId, 'read-text-policy'), { localOnly: true, services: [] });
   // A rename changes nothing, and a vault merely called CARE is not locked.
   await authority.rename(locked.vaultId, 'Renamed');
   await assert.rejects(authority.setLocalOnly(locked.vaultId, false), /stays Local only/);
@@ -1421,6 +1424,16 @@ test('a locked vault stays Local only, keyed on its id, and no verb lifts the lo
   assert.deepEqual([entry.localOnly, entry.localOnlyLocked], [true, true]);
   assert.equal((await authority.list()).vaults.find(vault => vault.vaultId === locked.vaultId).localOnlyLocked, true);
   assert.equal(Object.hasOwn((await authority.list()).vaults.find(vault => vault.vaultId === other.vaultId), 'localOnlyLocked'), false);
+
+  // The credentialless grant has the same vault policy and a revision that cannot outlive revocation.
+  await authority.open(other.vaultId);
+  const allowed = await pagePolicy(other.vaultId, 'read-text-policy');
+  assert.equal(allowed.localOnly, false);
+  assert.ok(allowed.revision);
+  await authority.setLocalOnly(other.vaultId, true);
+  assert.deepEqual(await pagePolicy(other.vaultId, 'read-text-policy'), { localOnly: true, services: [] });
+  await authority.setLocalOnly(other.vaultId, false);
+  assert.notEqual((await pagePolicy(other.vaultId, 'read-text-policy')).revision, allowed.revision);
 
   // Locking a vault with Local only off turns it on, and a store that says otherwise is refused whole.
   await lockLocalOnly(support, other.vaultId);

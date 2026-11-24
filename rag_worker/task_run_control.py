@@ -1,9 +1,10 @@
 """Task admission, run ownership, failure recovery and scheduling."""
 
 import hashlib
+import json
 import secrets
 
-from . import task_ledger as ledger
+from . import polyscriptor, task_ledger as ledger
 from .desktop_config import DesktopError
 from .embedding_space import ask_rebuild, makes_vectors, places_status, rebuild_places
 from .index_places import held as held_places
@@ -11,12 +12,13 @@ from .task_embedding import (
     REBUILD_COST, blocked as search_blocked, coverage as search_coverage,
     plan as search_plan, readiness as search_readiness, task_spec as search_task,
 )
-from .task_execution import REVOKED, SEND_CHANGED, RunSend, _binding, _current, _plan_of, _runs_of, plan_matches
-from .task_models import ModelRef, ModelRefused, NeedsConfirmation, model_info, model_issue, model_leaves, offers, vault_access
+from .task_execution import REVOKED, SEND_CHANGED, RunSend, _binding, _current, _plan_of, _runs_of, _still_confirmed, plan_matches
+from .task_models import LEAVES, ModelRef, ModelRefused, NeedsConfirmation, model_info, model_issue, model_leaves, offers, vault_access
 from .task_records import MAX_ITEM_PATH
 from .task_reports import _changed_proposals, _coalesced, _view_of
 from .task_scope import coverage, listed, new_items, resolve, time_range
 from .recognition import READ_TEXT
+from .read_text_consent import REMOTE_UNCONFIRMED, policy
 from .recognition_work import sample_target
 from .task_store import TaskError, TaskStore, clean_candidate, clean_scope
 from .vault_index import indexes
@@ -74,7 +76,10 @@ class TaskRuns:
     def _settled(self, run):
         """A run that says it is going, with no job behind it, was interrupted."""
         if run['state'] in ledger.ACTIVE and not self._holds(run['id']):
-            ledger.set_state(run['id'], 'paused', INTERRUPTED)
+            reason = INTERRUPTED
+            if any(row['page_scope'] and row['sent'] for row in ledger.send_rows(run['id'])):
+                reason += ' ' + REMOTE_UNCONFIRMED
+            ledger.set_state(run['id'], 'paused', reason)
             return ledger.run(run['id'])
         return run
 
@@ -96,6 +101,13 @@ class TaskRuns:
             return
         try:
             # Comparison sides report readiness and refusals individually through call_model.
+            if run['plan']['candidates'][0]['output']['kind'] == READ_TEXT:
+                pending = {(row['seq'], row['candidate']) for row in ledger.pending(run_id)}
+                scopes = [json.loads(row['page_scope']) for row in ledger.send_rows(run_id)
+                          if row['page_scope'] and (row['seq'], row['candidate']) in pending]
+                revision = policy(self.place.vault_id) if scopes else None
+                if any(scope['policy'] != revision for scope in scopes):
+                    raise ModelRefused(SEND_CHANGED)
             columns = () if run['plan'].get('compare_readings') else run['plan']['candidates']
             for candidate in columns:
                 issue = model_issue(ModelRef(**candidate['model']), self.place.vault_id, send=RunSend(run_id, 'granted'), output=candidate['output']['kind'])
@@ -130,9 +142,22 @@ class TaskRuns:
         return run_id
 
     # -- what leaves this Mac, for main's question
-    def _may_send(self, candidates):
+    def _may_send(self, candidates, *, reading=False):
         """Whether these need the question. In a Local only vault they do not: they are refused."""
-        return any(model_leaves(ModelRef(**entry['model'])) for entry in candidates) and not vault_access(self.place.vault_id).local_only
+        if not reading:
+            return any(model_leaves(ModelRef(**entry['model'])) for entry in candidates) and not vault_access(self.place.vault_id).local_only
+        for entry in candidates:
+            try:
+                info = model_info(ModelRef(**entry['model']))
+            except ModelRefused:
+                continue
+            if info.read_text_destination and READ_TEXT in info.outputs and info.runs == LEAVES:
+                try:
+                    policy(self.place.vault_id)
+                    return True
+                except ModelRefused:
+                    return False
+        return False
 
     @staticmethod
     def _digest(nonce):
@@ -141,7 +166,8 @@ class TaskRuns:
     def _prepare(self, run_id):
         """Hands the reading of what would leave to a worker, under the job path: it can be stopped,
         and it holds nothing here. One job runs at a time, so a busy engine says so."""
-        ledger.drop_send(run_id)
+        ledger.set_send_state(run_id, 'live', 'preparing')
+        ledger.set_send_state(run_id, 'granted', 'preparing')
         ledger.set_state(run_id, 'preparing')
         place, task = self.place, self._task_of(ledger.run(run_id))
         try:
@@ -160,17 +186,29 @@ class TaskRuns:
         rows = ledger.send_rows(run['id'])
         nonce = secrets.token_hex(32)
         ledger.ask_send(run['id'], self._digest(nonce), _binding(run, rows))
-        if not rows:    # nothing would leave, so there is nothing to ask
+        reading = task['output']['kind'] == READ_TEXT
+        uploads = [row for row in rows if not reading or not row['sent']]
+        if not uploads:    # no new upload: a known job can still need polling
             ledger.grant_send(run['id'], self._digest(nonce), _binding(run, rows))
             self._launch(run['id'])
             return {'asks': False, 'view': self.status(run['id'])}
         sends = {}
-        for row in rows:
+        for row in uploads:
+            if reading:
+                scope = json.loads(row['page_scope'])
+                connection = scope['connection']
+                key = (scope['label'], connection['origin'], connection['model'], bool(scope['instruction']))
+                line = sends.setdefault(key, {'company': key[0], 'destination': key[1], 'model': key[2],
+                                              'instruction': key[3], 'items': 0, 'kinds': set()})
+                line['items'] += 1
+                line['kinds'].add(row['kind'])
+                continue
             company = model_info(ModelRef(row['source'], row['model'])).provider
             line = sends.setdefault((company, row['model']), {'company': company, 'model': row['model'], 'items': 0, 'kinds': set()})
             line['items'] += 1
             line['kinds'].add(row['kind'])
-        return {'asks': True, 'runId': run['id'], 'nonce': nonce, 'taskName': task['name'], 'items': len(rows), 'leftOut': ledger.send_left_out(run['id']),
+        return {'asks': True, 'runId': run['id'], 'nonce': nonce, 'taskName': task['name'], 'items': len(uploads), 'leftOut': ledger.send_left_out(run['id']),
+                **({'readText': True, 'retry': ledger.retried_page(run, uploads)} if reading else {}),
                 'sends': [line | {'kinds': sorted(line['kinds'])} for line in sends.values()]}
 
     def _ask(self, run, task):
@@ -186,12 +224,17 @@ class TaskRuns:
         task = self.tasks.get(taskId)
         if sampleRunId is not None and (runId is not None or task['output']['kind'] != READ_TEXT):
             raise TaskError('Choose a reading from this task’s sample.')
-        if task['output']['kind'] == READ_TEXT:
-            return {'asks': False}
+        reading = task['output']['kind'] == READ_TEXT
         target = self._task_run(task, runId) if runId is not None else None
-        if not self._may_send([_current(task)]):
+        if not self._may_send([_current(task)], reading=reading):
             return {'asks': False}
-        for run in [target] if target else self._runs(task['id'], mode='run'):
+        if sampleRunId is not None:
+            marks = self._sample_run_marks(task, sampleRunId)
+            choices = [run for run in self._runs(task['id'], mode='run') if run['plan'].get('sample_of') == sampleRunId]
+        else:
+            marks = {}
+            choices = [target] if target else [run for run in self._runs(task['id'], mode='run') if 'sample_of' not in run['plan']]
+        for run in choices:
             run = self._settled(run)
             if run['state'] == 'preparing':
                 return self._preparing(run)
@@ -206,18 +249,23 @@ class TaskRuns:
         if target is not None:
             return {'asks': False}      # nothing to resume: `run` says why
         self._free()
-        return self._prepare(ledger.new_run(task['id'], 'run', self._plan(task, [_current(task)]), 'preparing'))
+        return self._prepare(ledger.new_run(task['id'], 'run', self._plan(task, [_current(task)]) | marks, 'preparing'))
 
     def askSample(self, taskId, candidates=None, sampleTarget=None):
         task = self.tasks.get(taskId)
-        # Read text transfers require a separately qualified page-scoped send path.
-        if task['output']['kind'] == READ_TEXT:
-            return {'asks': False}
-        columns = self._columns(task, candidates)
-        if not self._may_send(columns):
+        reading = task['output']['kind'] == READ_TEXT
+        if reading and isinstance(sampleTarget, dict) and set(sampleTarget) == {'compareRunId'}:
+            run, candidate = self._comparison_candidate(task, sampleTarget['compareRunId'], candidates)
+            if not self._may_send([candidate], reading=True):
+                return {'asks': False}
+            self._free()
+            self._add_comparison(run['id'], candidate)
+            return self._prepare(run['id'])
+        plan = self._sample_plan(task, candidates, sampleTarget)
+        if not self._may_send(plan['candidates'], reading=reading):
             return {'asks': False}
         self._free()
-        return self._prepare(ledger.new_run(task['id'], 'sample', self._plan(task, columns), 'preparing'))
+        return self._prepare(ledger.new_run(task['id'], 'sample', plan, 'preparing'))
 
     def _free(self):
         if self.manager.busy():
@@ -249,7 +297,12 @@ class TaskRuns:
         """No: nothing is sent, and a run that existed only for this question ends."""
         run = self._own_settled_run(runId)
         ledger.drop_send(run['id'])
-        if run['state'] == 'asking':
+        if run['state'] == 'asking' and run['plan'].get('compare_readings'):
+            for row in ledger.pending(run['id']):
+                ledger.finish_item(row, 'failed', SEND_CANCELLED)
+            ledger.drop_comparison_page(run['id'])
+            ledger.set_state(run['id'], 'finished', SEND_CANCELLED)
+        elif run['state'] == 'asking':
             tally = ledger.counts(run['id'])
             begun = sum(tally.values()) > tally['pending']
             ledger.set_state(run['id'], 'paused' if begun else 'stopped', SEND_CANCELLED)
@@ -336,7 +389,7 @@ class TaskRuns:
             raise TaskError('Choose a reading from this task’s sample.')
         return run
 
-    def _run_sample_page(self, task, sample_id):
+    def _sample_run_marks(self, task, sample_id):
         run = self._comparison(task, sample_id)
         plan = run['plan']
         if run['state'] not in ('finished', 'stopped', 'paused') or task['scope'] != plan['scope']:
@@ -345,6 +398,11 @@ class TaskRuns:
                        all(plan['candidates'][row['candidate']][key] == task[key] for key in ('model', 'instruction'))), None)
         if chosen is None:
             raise TaskError('Choose a completed reading for this task.')
+        return {'sample_of': sample_id, 'sample_target': plan['sample_target'],
+                'sample_revision': chosen['result']['recognition']['source_revision']}
+
+    def _run_sample_page(self, task, sample_id):
+        marks = self._sample_run_marks(task, sample_id)
         for other in self._runs(task['id'], mode='run'):
             other = self._settled(other)
             if other['plan'].get('sample_of') == sample_id and plan_matches(other, task):
@@ -354,8 +412,6 @@ class TaskRuns:
                     self._launch(other['id'])
                     return self.status(other['id'])
         ledger.drop_comparison_page(sample_id)
-        marks = {'sample_of': sample_id, 'sample_target': plan['sample_target'],
-                 'sample_revision': chosen['result']['recognition']['source_revision']}
         return self.status(self._new_run(task, marks=marks))
 
     def sample(self, taskId, candidates=None, sampleTarget=None):
@@ -363,6 +419,12 @@ class TaskRuns:
         task = self.tasks.get(taskId)
         if task['output']['kind'] == READ_TEXT and isinstance(sampleTarget, dict) and set(sampleTarget) == {'compareRunId'}:
             return self._compare_sample(task, sampleTarget['compareRunId'], candidates)
+        plan = self._sample_plan(task, candidates, sampleTarget)
+        run_id = ledger.new_run(task['id'], 'sample', plan, 'queued')
+        self._launch(run_id)
+        return self.status(run_id)
+
+    def _sample_plan(self, task, candidates, sampleTarget):
         plan = self._plan(task, self._columns(task, candidates))
         if sampleTarget is not None:
             if task['output']['kind'] != READ_TEXT:
@@ -371,11 +433,9 @@ class TaskRuns:
                 plan['compare_readings'] = True
                 sampleTarget = {key: value for key, value in sampleTarget.items() if key != 'compare'}
             plan['sample_target'] = sample_target(sampleTarget)
-        run_id = ledger.new_run(task['id'], 'sample', plan, 'queued')
-        self._launch(run_id)
-        return self.status(run_id)
+        return plan
 
-    def _compare_sample(self, task, run_id, candidates):
+    def _comparison_candidate(self, task, run_id, candidates):
         run = self._comparison(task, run_id)
         if not plan_matches(run, task):
             raise TaskError(TASK_CHANGED)
@@ -384,10 +444,17 @@ class TaskRuns:
         candidate = clean_candidate(candidates[0])
         if candidate['model'] == task['model'] or candidate['instruction'] != task['instruction']:
             raise TaskError('Choose another model for this sample.')
-        if not ledger.add_comparison_candidate(run_id, _current(task) | candidate):
+        return run, _current(task) | candidate
+
+    def _add_comparison(self, run_id, candidate):
+        if not ledger.add_comparison_candidate(run_id, candidate):
             raise TaskError('Try on a sample again before comparing another model.')
-        self._launch(run_id)
-        return self.status(run_id)
+
+    def _compare_sample(self, task, run_id, candidates):
+        run, candidate = self._comparison_candidate(task, run_id, candidates)
+        self._add_comparison(run['id'], candidate)
+        self._launch(run['id'])
+        return self.status(run['id'])
 
     def _columns(self, task, candidates):
         if candidates is None:
@@ -425,11 +492,30 @@ class TaskRuns:
     def stop(self, runId):
         """The run ends. Results made so far are kept."""
         run = self._own_settled_run(runId)
+        reading = run['plan']['candidates'][0]['output']['kind'] == READ_TEXT
         if self._holds(run['id']):
+            if reading:
+                # Close uploads and polls while the worker still owns its HTTP session.
+                ledger.set_send_state(runId, 'live', 'stopping')
             self.manager.stop()
         if run['state'] in (*ledger.ACTIVE, *ledger.RESUMABLE, 'asking'):
-            ledger.drop_send(run['id'])
-            ledger.set_state(run['id'], 'stopped')
+            pending = {(row['seq'], row['candidate']) for row in ledger.pending(runId)}
+            sent = [row for row in ledger.send_rows(runId) if row['page_scope'] and row['sent']
+                    and (row['seq'], row['candidate']) in pending]
+            job = next((row for row in sent if row['source'] == polyscriptor.SOURCE and row['job_id']), None)
+            if job and polyscriptor.cancel_bound_job(self.place.vault_id, job, _still_confirmed(self.store, run, job)):
+                job['job_id'] = ''
+            reason = None
+            if sent:
+                reason = REMOTE_UNCONFIRMED if any(row['job_id'] != '' for row in sent) else (
+                    'The server cancelled the job. Deletion of the uploaded page could not be confirmed.')
+            if reading:
+                ledger.revoke_page_grant(runId)
+            else:
+                ledger.drop_send(runId)
+            ledger.set_state(run['id'], 'stopped', reason)
+        if run['plan'].get('compare_readings'):
+            ledger.drop_comparison_page(runId)
         return self.status(runId)
 
     def failures(self, runId, offset=0, reason=_ALL):

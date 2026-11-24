@@ -111,12 +111,12 @@ class ReadTextComparisonTests(Base):
         self.assertEqual(second['reason'], task_models.LOCAL_ONLY)
         self.assertEqual(len(self.calls), 1)
 
-    def test_read_text_remote_side_remains_refused_when_local_only_is_off(self):
+    def test_unclassified_remote_side_remains_refused_when_local_only_is_off(self):
         self.second.runs, self.second.provider = task_models.LEAVES, 'External fixture'
         with mock.patch.object(task_models, 'vault_access', return_value=task_models.Access(False)):
             first, second = self.compare(self.start())
         self.assertEqual(first['state'], 'done')
-        self.assertEqual(second['reason'], 'Read text currently uses models on this Mac.')
+        self.assertEqual(second['reason'], task_models.NOT_HERE)
         self.assertEqual(len(self.calls), 1)
 
     def test_a_comparison_cannot_accept_directly_and_chosen_model_runs_only_on_the_sample(self):

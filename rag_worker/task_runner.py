@@ -195,6 +195,10 @@ def run_job(request, cancelled, update, revoked=lambda: False):
     indexes.open(place.vault_id)
     work = task_execution.prepare_send if request.get('prepare') else task_execution.run_items
     with vault_store(place) as store:
+        from .task_ledger import run
+        admitted = run(request['run_id'])
+        if admitted is None or admitted['plan'].get('vault_id') != place.vault_id:
+            return
         work(store, request['run_id'], cancelled, update, revoked)
 
 

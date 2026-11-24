@@ -32,6 +32,7 @@ from .recognition import READ_TEXT, RecognitionPage, RecognitionResult, VISION_I
 
 if TYPE_CHECKING:
     from numpy.typing import NDArray
+    from .read_text_consent import PagePermit
 
 THIS_MAC = 'this-mac'
 LEAVES = 'leaves-this-mac'
@@ -119,6 +120,16 @@ class ModelInfo:
     recognition_connection: dict | None = field(default=None, kw_only=True)
     packages_ready: bool | None = None
     recognition_version: str | None = None
+    read_text_destination: "ReadTextDestination | None" = field(default=None, kw_only=True)
+
+
+@dataclass(frozen=True)
+class ReadTextDestination:
+    origin: str
+    revision: str
+    model: str
+    instruction: bool
+    vault_key: bool = False
 
 
 @dataclass(frozen=True)
@@ -139,6 +150,7 @@ class ModelRequest:
     pictures: Callable[[], tuple] = tuple       # the `Picture`s of a PDF or a video (task_input)
     speech: Callable | None = None             # run the local decoder on a checked recording
     page: RecognitionPage | None = None
+    page_permit: "PagePermit | None" = field(default=None, repr=False)
     checkpoint: Callable[[], None] = lambda: None  # runner pause and ownership check
 
 
@@ -198,6 +210,7 @@ class Access:
     local_only: bool = True
     services: frozenset = frozenset()
     key: str | None = None
+    revision: str | None = None
 
 
 def vault_access(vault_id, provider=None):
@@ -221,7 +234,8 @@ def vault_access(vault_id, provider=None):
             value = json.loads(response.read(16385))
         key = value.get('key')
         if value.get('localOnly') is False and (key is None or isinstance(key, str)):
-            return Access(False, frozenset(value['services']), key)
+            revision = value.get('revision')
+            return Access(False, frozenset(value['services']), key, revision if isinstance(revision, str) and revision else None)
         return Access(True, frozenset(value['services']))
     except Exception:  # noqa: BLE001 - whatever went wrong, the answer is no
         return Access()
@@ -239,7 +253,7 @@ def check_model_use(use, output=None):
         return
     if use.info.runs != LEAVES or not use.info.provider:
         raise ModelRefused(NOT_HERE)
-    if vault_access(use.vault_id).local_only:
+    if vault_access(use.vault_id, 'read-text-policy' if output == READ_TEXT else None).local_only:
         raise ModelRefused(LOCAL_ONLY)
     if output == READ_TEXT:
         _check_output(use.info, output)
@@ -283,8 +297,8 @@ def _permit(use):
 
 
 def _check_output(info, output):
-    if output == READ_TEXT and info.runs != THIS_MAC:
-        raise ModelRefused('Read text currently uses models on this Mac.')
+    if output == READ_TEXT and info.runs == LEAVES and info.read_text_destination is None:
+        raise ModelRefused(NOT_HERE)
     if output is None or output in info.outputs:
         return
     # General sources retain their existing extension point for work registered
@@ -308,9 +322,15 @@ def call_model(ref, request, *, vault_id, send=None, clock=time.monotonic):
     if issue:
         raise ModelUnavailable(issue)
     if info.runs == LEAVES:
-        request = replace(request, permit=lambda: _permit(use))
+        if request.output == READ_TEXT:
+            from .read_text_consent import PagePermit
+            request = replace(request, page_permit=PagePermit(use, request))
+        else:
+            request = replace(request, permit=lambda: _permit(use))
     started = clock()
     result = source.call(ref, request)
+    if request.page_permit is not None:
+        request.page_permit.check(source.info(ref).read_text_destination)
     elapsed = clock() - started
     if info.record_name is not None:
         info = replace(info, name=info.record_name)
@@ -322,6 +342,7 @@ def offers(vault_id=None, kind=None):
     which is the same as a Local only vault's: no external model. Sources without a list are ones
     tests plant, and are not offered."""
     rows, states = [], {}
+    policy = None
     for name, source in list(_sources.items()):
         if not hasattr(source, 'listing'):
             continue
@@ -332,6 +353,14 @@ def offers(vault_id=None, kind=None):
                 info = source.info(ref)
             except ModelRefused:
                 continue
+            if READ_TEXT in info.outputs and info.runs == LEAVES:
+                if policy is None:
+                    policy = vault_access(vault_id, 'read-text-policy')
+                if policy.local_only or not policy.revision or info.read_text_destination is None:
+                    remaining = info.outputs - {READ_TEXT}
+                    if not remaining:
+                        continue
+                    info = replace(info, outputs=remaining)
             if kind is None or kind in info.reads:
                 rows.append({'source': ref.source, 'id': ref.id, 'name': info.name, 'reads': sorted(info.reads),
                              'runs': info.runs, 'provider': info.provider, 'outputs': sorted(info.outputs), 'packages_ready': info.packages_ready,

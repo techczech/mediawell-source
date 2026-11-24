@@ -184,7 +184,7 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
     if (alive.current) { setSaved(value); setSavedSpec(currentSpec); } return value;
   };
   const eligibleModels = work.offered.filter(model => recognition
-    ? model.outputs?.includes('read_text') && model.runs === 'this-mac'
+    ? model.outputs?.includes('read_text') && ['this-mac', 'leaves-this-mac'].includes(model.runs)
     : !model.outputs || model.outputs.includes(spec.output.kind));
   const eligibleOffer = eligibleModels.find(model => model.source === spec.model.source && model.id === spec.model.id);
   const need = requirementOf(spec.model, work.models, work.offered);
@@ -242,7 +242,7 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
   });
 
   if (readingSample) {
-    const pending = !!sampleId && (!sample || ['starting', 'running', 'queued', 'waiting', 'paused'].includes(sample.state));
+    const pending = !!sampleId && (!sample || ['preparing', 'asking', 'starting', 'running', 'queued', 'waiting', 'paused'].includes(sample.state));
     return <RecognitionSample sample={sample} target={readingSample.target} primary={readingSample.primary}
       original={original} offers={eligibleModels} selected={chosenReading} busy={busy} pending={pending} error={error}
       choose={model => { setChosenReading(model); setSpec(current => ({ ...current, model })); }}

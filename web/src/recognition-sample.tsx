@@ -60,7 +60,7 @@ export function RecognitionSample({ sample, target, primary, original, offers, s
   const a = sample?.items.find(item => item.candidate === 0);
   const b = sample?.items.find(item => item.candidate === 1);
   const stopped = sample?.state === 'stopped';
-  const status = stopped ? 'The sample was cancelled.' : 'Reading the source…';
+  const status = stopped ? 'The sample was cancelled.' : sample?.state === 'asking' ? 'Waiting for send confirmation.' : 'Reading the source…';
   const canCompare = !!alternative && !compared && !!a && sample?.state === 'finished' && !busy;
   const chosen = selected ? offerOf(selected) : null;
   const chosenName = chosen?.name ?? (selected && (keyOf(selected) === primaryKey ? a : b)?.result?.recognition?.model_name);
@@ -74,7 +74,7 @@ export function RecognitionSample({ sample, target, primary, original, offers, s
         disabled={!canCompare} onChange={event => setWanted(event.target.value)}>
         {!alternatives.length && <option value="" />}
         {alternatives.map(offer => <option key={keyOf(offer)} value={keyOf(offer)}>
-          {[offer.name, offer.recognition_connection?.engine, offer.recognition_connection?.label].filter(Boolean).join(' · ')}
+          {[offer.name, offer.recognition_connection?.engine, offer.recognition_connection?.label ?? offer.provider, offer.runs === 'leaves-this-mac' ? 'Leaves this Mac' : null].filter(Boolean).join(' · ')}
         </option>)}
       </select></label>
       <button type="button" className="vs-btn" disabled={!canCompare}

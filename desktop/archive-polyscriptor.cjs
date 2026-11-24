@@ -4,15 +4,22 @@ const { createHash, randomUUID } = require('node:crypto');
 const BASE = '/api/desktop/polyscriptor';
 const CONNECTION = /^ps-[a-f0-9]{32}$(?![\s\S])/;
 const LOCAL = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})$/;
+const REMOTE = /^https?:\/\/(?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:]+\])(?::[1-9][0-9]{0,4})?$(?![\s\S])/;
 const KEY = /^[A-Za-z0-9._~+/=:-]{8,1024}$(?![\s\S])/;
 const REFUSED = 'Use a Polyscriptor server running directly on this Mac at a numeric loopback address, such as http://127.0.0.1:8766.';
 const KEY_ERROR = 'The Polyscriptor key could not be saved in macOS Keychain.';
 const account = (id, origin) => id + '-' + createHash('sha256').update(origin).digest('hex').slice(0, 32);
 
-function validOrigin(origin) {
+function localOrigin(origin) {
   if (typeof origin !== 'string') return false;
   const match = LOCAL.exec(origin);
   return !!match && match[0] === origin && Number(match[1]) <= 65535;
+}
+
+function validOrigin(origin) {
+  if (typeof origin !== 'string' || origin.length > 64 || !REMOTE.test(origin)) return false;
+  try { return Boolean(new URL(origin).hostname); }
+  catch { return false; }
 }
 
 function polyscriptorKey(keychain) {
@@ -24,7 +31,12 @@ function polyscriptorKey(keychain) {
 }
 
 function draft(input, BrowseRefused) {
-  if (!validOrigin(input.origin) || input.local !== true) throw new BrowseRefused(REFUSED);
+  if (input.local === true && !localOrigin(input.origin)) throw new BrowseRefused(REFUSED);
+  if (input.local !== true && input.local !== false) throw new BrowseRefused('Choose where this Polyscriptor server runs.');
+  if (!validOrigin(input.origin)) throw new BrowseRefused('Enter the HTTP or HTTPS origin of the Polyscriptor server.');
+  if (input.key && !input.origin.startsWith('https://') && !localOrigin(input.origin)) {
+    throw new BrowseRefused('Use HTTPS for an API key on a remote Polyscriptor server.');
+  }
   if (Object.keys(input).some(key => !['label', 'origin', 'local', 'key'].includes(key)) ||
       typeof input.label !== 'string' || !input.label.trim() || input.label.length > 80) {
     throw new BrowseRefused('Give the engine server a short connection name.');

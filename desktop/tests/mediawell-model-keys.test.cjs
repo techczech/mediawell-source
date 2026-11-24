@@ -326,3 +326,37 @@ test('the words in the question agree when one item, several kinds or two compan
   const made = sendQuestion({ taskName: 'T', items: 2, leftOut: [], sends: [{ company: 'Google', model: 'm', items: 2, kinds: ['pdf', 'video'] }] }).detail;
   assert.ok(made.includes('PDFs as their text and pictures of scanned pages and video as frames sampled from it') && !made.includes('the whole files'), 'a PDF or a video does not leave as its file');
 });
+
+test('native Read text consent names the pages, data and destination for samples, comparisons, retries and batches', async () => {
+  const { createTaskAuthority } = await tasks();
+  for (const [caseName, items, instruction, retry, response, origin] of [
+    ['sample', 1, true, false, 1, 'https://vision.example.test'],
+    ['comparison', 1, false, false, 0, 'http://127.0.0.1:8766'],
+    ['retry', 1, false, true, 1, 'https://reader.example.test'],
+    ['batch', 3, false, false, 1, 'http://reader.example.test'],
+  ]) {
+    const destination = origin;
+    const asked = { ...ASKED, readText: true, retry, items, leftOut: [],
+      sends: [{ company: 'Reading desk', model: 'reader', items, kinds: ['pdf'], instruction, destination }] };
+    const { calls, runtime, vaults } = engine({ asked });
+    let shown;
+    const dialog = { showMessageBox: async (_window, options) => {
+      shown = options;
+      return { response };
+    } };
+    const authority = createTaskAuthority({ runtime, vaults, dialog });
+    const sample = caseName === 'sample' || caseName === 'comparison';
+    if (sample) await authority.sample(VAULT, 'task', undefined, caseName === 'comparison' ? { compareRunId: 'first' } : undefined);
+    else await authority.run(VAULT, 'task');
+    assert.deepEqual(calls, [sample ? 'askSample' : 'askRun', response === 1 ? 'grantSend' : 'cancelSend']);
+    assert.match(shown.message, items === 1 ? /Send one page image/ : /Send 3 page images/);
+    assert.ok(shown.message.includes(destination));
+    assert.match(shown.detail, /Reading desk.*receives.*and the selected model \(reader\)/);
+    assert.equal(shown.detail.includes('transcription instruction'), instruction);
+    assert.equal(shown.detail.includes('may duplicate work or charges'), retry);
+    assert.equal(shown.detail.includes(items === 1 ? 'The page will travel unencrypted.' : 'These pages will travel unencrypted.'),
+      origin.startsWith('http://'));
+    assert.equal(shown.buttons[1], retry ? 'Send again' : items === 1 ? 'Send one page' : 'Send 3 pages');
+    assert.equal(JSON.stringify(shown).includes(ASKED.nonce), false);
+  }
+});

@@ -17,6 +17,7 @@ several pictures like one, and a kind they do not declare fails for that item al
 """
 import base64
 from dataclasses import dataclass
+from hashlib import sha256
 import ipaddress
 import json
 import re
@@ -29,8 +30,9 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from .local_vision import forwarding, listener
+from .read_text_consent import AMBIGUOUS, unsolicited_location
 from .recognition import READ_TEXT, recognition_result
-from .task_models import (DEFAULT_OUTPUTS, LEAVES, READS_ALONE, READS_PICTURES, THIS_MAC, ItemFailed, ModelInfo, ModelRef, ModelRefused, ModelResult, ModelUnavailable, check_picture,
+from .task_models import (DEFAULT_OUTPUTS, LEAVES, READS_ALONE, READS_PICTURES, THIS_MAC, ItemFailed, ModelInfo, ModelRef, ModelRefused, ModelResult, ModelUnavailable, ReadTextDestination, check_picture,
                           item_pictures, item_prompt, register_source, vault_access)
 
 LM_STUDIO_ORIGIN = 'http://127.0.0.1:1234'
@@ -65,7 +67,7 @@ def loopback_origin(value):
     return value
 
 
-def _exchange(base, method, path, *, headers=None, payload=None, seconds=600):
+def _exchange(base, method, path, *, headers=None, payload=None, seconds=600, check=None):
     """(status, parsed body or None), within `seconds` for the whole exchange. A timeout on the
     socket is per read, so a server that trickles would hold it for ever, in the headers as well as
     the body. The exchange has its own thread, and at the deadline its socket is shut, which ends
@@ -81,16 +83,24 @@ def _exchange(base, method, path, *, headers=None, payload=None, seconds=600):
 
     def exchange():
         try:
-            answers.append(_fetch(base, method, path, headers, payload, seconds, time.monotonic() + seconds, trace))
+            answers.append(_fetch(base, method, path, headers, payload, seconds, time.monotonic() + seconds, trace, strict=check is not None))
         except Exception:  # noqa: BLE001 - its text may carry anything the server or the transport held
             pass
+    if check:
+        check()
     worker = threading.Thread(target=exchange, daemon=True)
+    end = time.monotonic() + seconds
     worker.start()
-    worker.join(seconds)
-    if worker.is_alive():
-        late.set()
-        _shut(sockets)
-        worker.join(1)
+    try:
+        while worker.is_alive() and time.monotonic() < end:
+            worker.join(min(0.1 if check else seconds, max(0, end - time.monotonic())))
+            if check:
+                check()
+    finally:
+        if worker.is_alive():
+            late.set()
+            _shut(sockets)
+            worker.join(1)
     if not answers:
         raise _NoAnswer
     return answers[0]
@@ -104,9 +114,12 @@ def _shut(sockets):
             pass
 
 
-def _fetch(base, method, path, headers, payload, seconds, end, trace):
+def _fetch(base, method, path, headers, payload, seconds, end, trace, *, strict=False):
     with httpx.Client(base_url=base, timeout=httpx.Timeout(seconds, connect=min(seconds, 10)), trust_env=False, follow_redirects=False) as client:
         with client.stream(method, path, headers=headers, extensions={'trace': trace}, **({} if payload is None else {'json': payload})) as response:
+            if strict and (300 <= response.status_code < 400 or 'location' in response.headers
+                           or response.headers.get('content-encoding', 'identity') != 'identity'):
+                raise _NoAnswer
             raw, total = [], 0
             for chunk in response.iter_bytes():
                 total += len(chunk)
@@ -210,6 +223,22 @@ def check_key(provider, key):
     return 'accepted' if status == 200 else 'refused' if status in (400, 401, 403) else 'unknown'
 
 
+# Several provider list APIs return only IDs. Offer Read text for known
+# image-input families, leaving existing general task offers as they were.
+_VISION_MODELS = {
+    'openai': r'(?:gpt-4o(?:-mini)?|gpt-4\.1(?:-mini|-nano)?|gpt-5(?:\.[1-9])?(?:-mini|-nano)?)(?:-\d{4}-\d{2}-\d{2})?',
+    'anthropic': r'claude-(?:3-(?:opus|sonnet|haiku)|3-5-(?:sonnet|haiku)|3-7-sonnet|(?:opus|sonnet|haiku)-4(?:-[0-9])?)(?:-\d{8}|-latest)?',
+    'google': r'gemini-(?:2\.[05]-(?:flash(?:-lite)?|pro|flash-exp)|3(?:\.[0-9])?-(?:flash|pro)(?:-preview)?)(?:-00[1-9])?',
+}
+
+
+def _vision(provider, model):
+    if provider == 'openrouter':
+        namespace, sep, name = model.partition('/')
+        return bool(sep and namespace in _VISION_MODELS and _vision(namespace, name))
+    return re.fullmatch(_VISION_MODELS[provider], model) is not None
+
+
 class ExternalSource:
     def __init__(self, name):
         self.name, self.service = name, SERVICES[name]
@@ -217,7 +246,14 @@ class ExternalSource:
     def info(self, ref):
         if not MODEL_ID.fullmatch(ref.id):
             raise ModelRefused('This model is not one MultiWell can use.')
-        return ModelInfo(ref.id, READS_PICTURES, LEAVES, self.service.company, frozenset(PICTURES))
+        vision = _vision(self.name, ref.id)
+        return ModelInfo(ref.id, READS_PICTURES, LEAVES, self.service.company, frozenset(PICTURES),
+                         outputs=DEFAULT_OUTPUTS | {READ_TEXT} if vision else DEFAULT_OUTPUTS,
+                         read_text_destination=self._destination(ref, BASES[self.name]) if vision else None)
+
+    def _destination(self, ref, origin):
+        fields = ['external-vision-1', self.name, origin, self.service.send_path(ref.id)]
+        return ReadTextDestination(origin, sha256(json.dumps(fields).encode()).hexdigest(), ref.id, True, vault_key=True)
 
     def ready(self, ref):
         if self.name not in vault_access(None).services:
@@ -239,15 +275,31 @@ class ExternalSource:
                 if isinstance(value, str) and MODEL_ID.fullmatch(value) and not NOT_TEXT_MODEL.search(value)]
 
     def call(self, ref, request):
-        if request.permit is None:
+        reading = request.output == READ_TEXT
+        permit = request.page_permit
+        if (reading and permit is None) or (not reading and request.permit is None):
             raise ModelRefused('This item may not be sent.')
+        origin = BASES[self.name]
+        path = self.service.send_path(ref.id)
+        destination = self._destination(ref, origin) if reading else None
         words, wants_picture = item_prompt(request)
         body = self.service.ask(ref.id, words, _pictures(request) if wants_picture else [])
-        key = request.permit()      # the last step: nothing after this can fail for a local reason
         company = self.service.company
+        bounds = {}
+        if reading:
+            permit.job(destination)
+            key = permit.upload(destination, request.page.read_raster())
+            bounds = {'seconds': 120, 'check': lambda: permit.check(self._destination(ref, BASES[self.name]))}
+        else:
+            key = request.permit()
+        headers = self.service.headers(key)
+        if reading:
+            headers['Accept-Encoding'] = 'identity'
         try:
-            status, answer = _exchange(BASES[self.name], 'POST', self.service.send_path(ref.id), headers=self.service.headers(key), payload=body)
+            status, answer = _exchange(origin, 'POST', path, headers=headers, payload=body, **bounds)
         except _NoAnswer:
+            if reading:
+                raise ItemFailed(AMBIGUOUS) from None
             raise ModelUnavailable(f'{company} did not answer. Check the connection, then run the task again.') from None
         if status in (401, 403):
             raise ModelUnavailable(f'{company} did not accept your key. Check it on the Model shelf, then run the task again.')
@@ -256,8 +308,16 @@ class ExternalSource:
         if status != 200 and 400 <= status < 500:
             raise ItemFailed(f'{company} could not use this item.')
         if status != 200:
+            if reading:
+                raise ItemFailed(AMBIGUOUS)
             raise ModelUnavailable(f'{company} did not answer. Check the connection, then run the task again.')
-        return _result(self.service.answer, answer, key)
+        if reading and unsolicited_location(answer):
+            raise ItemFailed(AMBIGUOUS)
+        result = _result(self.service.answer, answer, key)
+        if reading:
+            return recognition_result(request, result.text, engine=company, model_id=ref.id, model_name=ref.id,
+                                      truncated=result.truncated, destination=origin)
+        return result
 
 
 def _result(read, body, key=None):
