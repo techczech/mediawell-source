@@ -59,6 +59,7 @@ const definitions = [
   ['desktop-archive', 'Manage archive and processing queue', 'Sources', ''],
   ['desktop-processing-setup', 'Processing setup', 'Models', ''],
   ['desktop-models', 'Manage models on this Mac', 'Models', ''],
+  ['desktop-add-recognition-api', 'Add recognition API…', 'Models', ''],
   ['desktop-add-engine-server', 'Add engine server…', 'Models', ''],
   ['desktop-inference', 'Configure local or remote inference', 'Models', ''],
   ['desktop-import-review', 'Review selected media files', 'Sources', ''],
@@ -126,11 +127,12 @@ export const schema = defineSchema({ app: 'mediawell', sections: [
   { key: 'ollama_model', label: 'Installed Ollama generation model', section: 'inference', group: 'Ollama server', type: 'text', default: '', importable: false, validate: value => value.length <= 256 && !/\s/.test(value) ? null : 'Use an installed model name without whitespace.', help: 'Use the exact installed model name and tag. Test the connection to discover generation, vision and context support. Cloud and delegated models are refused.' },
   { key: 'ollama_digest', label: 'Tested Ollama model identity', section: 'inference', group: 'Ollama server', type: 'text', default: '', importable: false, validate: value => !value || /^[a-f0-9]{64}$/.test(value) ? null : 'Test the connection to pin the SHA-256 model identity.', help: 'Connection testing pins the installed model manifest. Turn off generation consent before testing a replacement. Changing the generation model does not invalidate search embeddings.' },
   { key: 'ollama_token', label: 'Ollama server credential (optional)', section: 'accounts', type: 'secret', default: null, help: 'For authentication on your server. Encrypted by macOS and bound to this server and selected model identity. Never shown, exported or included in history.' },
+  { key: 'transkribus_account', label: 'Transkribus account', section: 'accounts', type: 'secret', default: null },
   { key: 'remote_token', label: 'Worker credential', section: 'accounts', type: 'secret', default: null, help: 'Encrypted by macOS. The credential is sent only to the configured worker and never returned to a window or exported.' },
 ] });
 // What the Settings window shows: the full schema without the Get started button value.
 // The stored value, its history and the CLI are unchanged; only the window leaves it out.
-const hiddenFromWindow = new Set(['getStartedVisible']);
+const hiddenFromWindow = new Set(['getStartedVisible', 'transkribus_account']);
 export const windowSchema = defineSchema({ app: schema.app,
   sections: schema.sections.filter(s => !s.shared && s.id !== 'onboarding').map(({ id, label, icon }) => ({ id, label, icon })),
   settings: schema.settings.filter(d => !hiddenFromWindow.has(d.key)) });

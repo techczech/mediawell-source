@@ -69,7 +69,13 @@ def _write(record, directory, name, value):
 
 
 def save_body(record, revision):
-    """Move a new PDF reading's text and optional geometry out of the item YAML."""
+    """Store private XML evidence and move PDF reading bodies out of the item YAML."""
+    xml = revision.pop('reading_xml', None)
+    if xml is not None:
+        payload = {'bytes_base64': xml}
+        key = f"{revision['id']}-{digest_of(_encode(payload))}"
+        _write(record, 'page-xml', key + '.json', payload)
+        revision['reading_xml_ref'] = key
     provenance = revision['recognition']
     if provenance.get('page') is None or 'reading_body' in revision:
         return
@@ -84,8 +90,8 @@ def save_body(record, revision):
     provenance.pop('layout', None)
 
 
-def _body_name(revision):
-    key = revision.get('reading_body')
+def _body_name(revision, reference='reading_body'):
+    key = revision.get(reference)
     ident = revision.get('id')
     if not isinstance(ident, str) or not isinstance(key, str) or not _BODY.fullmatch(key) or key[:20] != ident:
         raise CorruptRecord('invalid reading attachment')
@@ -116,27 +122,25 @@ def reading_value(record, revision):
 
 def discard_audit(revision):
     audit = {key: value for key, value in revision.items() if key not in
-             ('text', 'edited_text', 'proposed_text', 'layout', 'reading_body', 'expected_active')}
+             ('text', 'edited_text', 'proposed_text', 'layout', 'reading_body', 'reading_xml_ref', 'expected_active')}
     audit['recognition'] = {key: value for key, value in revision['recognition'].items() if key != 'layout'}
     return audit
 
 
 def forget_discarded_body(record, revision):
     """Only after the compact discard has been saved, remove its own staged body."""
-    if 'reading_body' not in revision:
-        return
-    try:
-        key, name = _body_name(revision)
-        with _shelf(record, 'bodies') as fd:
-            try:
+    for directory, reference in (('bodies', 'reading_body'), ('page-xml', 'reading_xml_ref')):
+        if reference not in revision:
+            continue
+        try:
+            key, name = _body_name(revision, reference)
+            with _shelf(record, directory) as fd:
                 raw = _read_at(fd, name)
-            except (OSError, RecordError):
-                return  # leave an unreadable attachment where it is
-            if raw is not None and digest_of(raw) == key[21:]:
-                os.unlink(name, dir_fd=fd)
-                _fsync(fd)
-    except (FileNotFoundError, RecordError):
-        pass
+                if raw is not None and digest_of(raw) == key[21:]:
+                    os.unlink(name, dir_fd=fd)
+                    _fsync(fd)
+        except (OSError, RecordError):
+            pass  # leave an unreadable attachment where it is
 
 
 def archive(record, field, revision, *, discarded=False):

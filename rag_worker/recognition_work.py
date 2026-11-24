@@ -197,7 +197,9 @@ def keep_proposal(store, identity, run, field, result, check, record=None):
                        input_digest=identity.fingerprint, generated_at=provenance['completed_at'], task=run['task_id'],
                        extra={'recognition': provenance, 'recognition_run': run['id'],
                               'expected_active': result['expectedActive'],
-                              'recognition_request': request_key(candidate)}, variant=run['id'])
+                              'recognition_request': request_key(candidate),
+                              **({'reading_xml': result['pageXmlEvidence']} if 'pageXmlEvidence' in result else {})},
+                       variant=run['id'])
         try:
             store.save(record, check)
             return

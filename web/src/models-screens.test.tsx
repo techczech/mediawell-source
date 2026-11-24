@@ -525,6 +525,17 @@ function draw(scene: string) {
     const checked = { ...input, has_key: false, models: PS_INVENTORY };
     return action === 'save' ? { ...checked, id: PS_CONNECTION } : checked;
   }) as NonNullable<typeof window.mediawellModels.polyscriptor> : undefined;
+  let transkribus: { id: string; email: string; models: { id: string; name: string }[] } | null = null;
+  window.mediawellModels.transkribus = scene.startsWith('models-transkribus') ? (async (action: string, input?: unknown) => {
+    if (action === 'check') {
+      const account = input as { email: string; modelIds: string[]; planConfirmed: boolean };
+      calls.push('transkribus:check:' + account.modelIds.join(',') + ':' + account.planConfirmed);
+      transkribus = { id: 'tr-' + '1'.repeat(32), email: account.email, models: [{ id: '579509', name: 'Text Titan II' }] };
+      return transkribus;
+    }
+    if (action === 'save') calls.push('transkribus:save:' + input);
+    return { enabled: scene === 'models-transkribus', connection: action === 'save' ? transkribus : null };
+  }) as NonNullable<typeof window.mediawellModels.transkribus> : undefined;
   offered = [];
   FOUND = found(scene);
   WORDS = words(scene);
@@ -574,6 +585,23 @@ async function checks() {
   const rowText = (id: string) => (row(id)?.textContent ?? '').replace(/\s+/g, ' ');
   const act = async (id: string, label: string) => { const b = [...(row(id)?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(entry => entry.textContent === label); if (!b) throw new Error(`no ${label} on ${id}`); b.click(); await delay(100); };
   const status = () => (document.querySelector('.aw-status-l')?.textContent ?? '').replace(/\s+/g, ' ');
+  await scene('models-transkribus-off', 'Live Transkribus access is off.');
+  check(buttons('Add recognition API…').length === 0, 'Live access is off by default');
+  await scene('models-transkribus', 'Add recognition API');
+  await click('Add recognition API…');
+  const recognitionApi = document.querySelector('[data-purpose="recognition-apis"]')!;
+  check(buttons('Sign in and check access')[0].disabled, 'Account plan confirmation is required before sign-in');
+  setValue(recognitionApi.querySelector('input[type="email"]')!, 'fixture@example.invalid');
+  setValue(recognitionApi.querySelector('input[type="password"]')!, 'synthetic-fixture');
+  recognitionApi.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
+  await delay(60);
+  await click('Sign in and check access');
+  check(text().includes('Text Titan II') && calls.includes('transkribus:check:579509:true') &&
+    !calls.some(call => call.startsWith('transkribus:save:')), 'Sign-in shows the checked model and awaits Save connection');
+  await click('Save connection');
+  check(text().includes('Session saved in macOS Keychain') && calls.includes('transkribus:save:tr-' + '1'.repeat(32)),
+    'Saving the checked connection shows the READ-COOP account');
+
   await scene('models-polyscriptor', 'Add engine server');
   await click('Add engine server…');
   check(buttons('Check connection')[0].disabled && buttons('Save connection')[0].disabled,

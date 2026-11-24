@@ -7,10 +7,11 @@ from .vault_index import indexes
 
 
 def accept_sample(store, vault_id, run, watch):
-    if run['plan'].get('compare_readings'):
+    candidate = run['plan']['candidates'][0]
+    if run['plan'].get('compare_readings') or candidate['model']['source'] == 'transkribus':
         raise TaskError('Run on this page, then accept the reading in Review.')
     if (run['mode'] != 'sample' or run['state'] != 'finished' or
-            run['plan']['candidates'][0]['output']['kind'] != READ_TEXT):
+            candidate['output']['kind'] != READ_TEXT):
         raise TaskError('Choose a finished Read text sample.')
     rows = ledger.items(run['id'])
     if len(rows) != 1 or rows[0]['state'] != 'done' or not rows[0]['result']:
@@ -35,7 +36,6 @@ def accept_sample(store, vault_id, run, watch):
     if not any(revision.get('recognition_run') == run['id'] for revision in known):
         if active.get('id') != result['expectedActive']:
             raise TaskError('The accepted reading changed. Try Read text again before replacing it.')
-        candidate = run['plan']['candidates'][0]
         label = candidate['label']
         record.add_machine_revision(field, result['text'], model=result['model'], instruction_version=label,
                                     input_digest=identity.fingerprint, generated_at=provenance['completed_at'],

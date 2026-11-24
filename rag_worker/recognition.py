@@ -110,6 +110,7 @@ class RecognitionResult:
     provenance: RecognitionProvenance
     layout: RecognitionLayout | None = None
     confidence: dict | None = None
+    page_xml: str | None = None
 
 
 def page_of(store, identity, suffix, number=None, *, pdf=None):

@@ -67,7 +67,7 @@ def loopback_origin(value):
     return value
 
 
-def _exchange(base, method, path, *, headers=None, payload=None, seconds=600, check=None):
+def _exchange(base, method, path, *, headers=None, payload=None, seconds=600, check=None, raw_limit=None):
     """(status, parsed body or None), within `seconds` for the whole exchange. A timeout on the
     socket is per read, so a server that trickles would hold it for ever, in the headers as well as
     the body. The exchange has its own thread, and at the deadline its socket is shut, which ends
@@ -83,7 +83,7 @@ def _exchange(base, method, path, *, headers=None, payload=None, seconds=600, ch
 
     def exchange():
         try:
-            answers.append(_fetch(base, method, path, headers, payload, seconds, time.monotonic() + seconds, trace, strict=check is not None))
+            answers.append(_fetch(base, method, path, headers, payload, seconds, time.monotonic() + seconds, trace, strict=check is not None, raw_limit=raw_limit))
         except Exception:  # noqa: BLE001 - its text may carry anything the server or the transport held
             pass
     if check:
@@ -114,19 +114,21 @@ def _shut(sockets):
             pass
 
 
-def _fetch(base, method, path, headers, payload, seconds, end, trace, *, strict=False):
+def _fetch(base, method, path, headers, payload, seconds, end, trace, *, strict=False, raw_limit=None):
     with httpx.Client(base_url=base, timeout=httpx.Timeout(seconds, connect=min(seconds, 10)), trust_env=False, follow_redirects=False) as client:
         with client.stream(method, path, headers=headers, extensions={'trace': trace}, **({} if payload is None else {'json': payload})) as response:
-            if strict and (300 <= response.status_code < 400 or 'location' in response.headers
+            if (strict or raw_limit is not None) and (300 <= response.status_code < 400 or 'location' in response.headers
                            or response.headers.get('content-encoding', 'identity') != 'identity'):
                 raise _NoAnswer
             raw, total = [], 0
             for chunk in response.iter_bytes():
                 total += len(chunk)
-                if total > MAX_ANSWER_BYTES or time.monotonic() > end:
+                if total > (MAX_ANSWER_BYTES if raw_limit is None else raw_limit) or time.monotonic() > end:
                     raise _NoAnswer
                 raw.append(chunk)
             status = response.status_code
+    if raw_limit is not None:
+        return status, b''.join(raw)
     try:
         return status, json.loads(b''.join(raw))
     except ValueError:
@@ -434,3 +436,6 @@ register_source(OLLAMA_RECOGNITION, OllamaRecognitionSource())
 from .polyscriptor import SOURCE as POLYSCRIPTOR, source as polyscriptor_source
 
 register_source(POLYSCRIPTOR, polyscriptor_source)
+
+from .transkribus import SOURCE as TRANSKRIBUS, TranskribusSource
+register_source(TRANSKRIBUS, TranskribusSource())

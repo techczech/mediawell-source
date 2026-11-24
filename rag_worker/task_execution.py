@@ -344,6 +344,11 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None, resume
                   'recognition': asdict(reading.provenance), 'method': reading.method,
                   'recognitionState': state, 'layout': asdict(reading.layout) if reading.layout else None,
                   'expectedActive': active, 'page': page.page_number}
+        if reading.page_xml is not None:
+            if not sample:
+                result['pageXmlEvidence'] = reading.page_xml
+            if reading.confidence is not None:
+                result['recognition']['confidence'] = reading.confidence
         if state == 'incomplete':
             return ItemResult('incomplete', result if sample else None, 'The reading was cut off. Try another model.')
 
