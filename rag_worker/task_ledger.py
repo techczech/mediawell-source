@@ -56,12 +56,15 @@ def _db():
         if not any(column['name'] == 'content_digest' for column in db.execute('PRAGMA table_info(task_send_items)')):
             db.execute('ALTER TABLE task_send_items ADD COLUMN content_digest TEXT')
         columns = {column['name'] for column in db.execute('PRAGMA table_info(task_send_items)')}
-        if 'page_scope' not in columns:
+        if 'submission_rejected' not in columns:
             db.execute('BEGIN IMMEDIATE')
             columns = {column['name'] for column in db.execute('PRAGMA table_info(task_send_items)')}
-            for column in ('page_scope', 'image_id', 'job_id'):
+            for column, declaration in (
+                ('page_scope', 'TEXT'), ('image_id', 'TEXT'), ('job_id', 'TEXT'),
+                ('submission_rejected', 'INTEGER NOT NULL DEFAULT 0'),
+            ):
                 if column not in columns:
-                    db.execute(f'ALTER TABLE task_send_items ADD COLUMN {column} TEXT')
+                    db.execute(f'ALTER TABLE task_send_items ADD COLUMN {column} {declaration}')
             db.commit()
         if not any(column['name'] == 'attempt' for column in db.execute('PRAGMA table_info(task_run_items)')):
             _add_attempts(db)
@@ -226,12 +229,12 @@ def prepared_send(run_id, rows, left_out):
         fresh = {(row['seq'], row['candidate']): row for row in rows}
         for row in (fresh | before).values():
             db.execute("""INSERT INTO task_send_items
-                (run_id,seq,candidate,path,kind,source,model,fingerprint,content_digest,page_scope,sent,image_id,job_id)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (run_id,seq,candidate,path,kind,source,model,fingerprint,content_digest,page_scope,sent,image_id,job_id,submission_rejected)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                        (run_id, row['seq'], row['candidate'], row['path'], row['kind'], row['source'], row['model'],
                         row['fingerprint'], row.get('content_digest'), row.get('page_scope'),
                         row.get('sent', 0),
-                        row.get('image_id'), row.get('job_id')))
+                        row.get('image_id'), row.get('job_id'), row.get('submission_rejected', 0)))
 
 
 def revoke_page_grant(run_id):
@@ -241,14 +244,18 @@ def revoke_page_grant(run_id):
 
 
 def retried_page(run, rows):
-    """Whether an upload may repeat an earlier attempt at this page."""
+    """Whether an upload may repeat an earlier attempt at this page.
+
+    A rejected retry cannot settle an older unconfirmed submission.
+    """
     wanted = {(row['path'], json.loads(row['page_scope'])['page'], row['source'], row['model']) for row in rows}
     with _db() as db:
         history = db.execute("""SELECT slot.path,item.page,slot.source,slot.model,item.state,slot.job_id
             FROM task_send_items slot JOIN task_runs history ON history.id=slot.run_id
             JOIN task_run_items item USING(run_id,seq,candidate)
             WHERE history.task_id=? AND json_extract(history.plan,'$.vault_id')=?
-              AND slot.page_scope IS NOT NULL AND slot.sent=1 ORDER BY history.rowid DESC""",
+              AND slot.page_scope IS NOT NULL AND slot.sent=1 AND slot.submission_rejected=0
+            ORDER BY history.rowid DESC""",
                              (run['task_id'], run['plan']['vault_id']))
         for row in history:
             key = (row['path'], row['page'], row['source'], row['model'])
@@ -337,9 +344,16 @@ def _page_slot(row, ref, scope):
     return row['run_id'], row['seq'], row['candidate'], row['path'], ref.source, ref.id, scope
 
 
+def page_scope(row):
+    with _db() as db:
+        slot = db.execute('SELECT page_scope FROM task_send_items WHERE run_id=? AND seq=? AND candidate=?',
+                          (row['run_id'], row['seq'], row['candidate'])).fetchone()
+        return None if slot is None else slot['page_scope']
+
+
 def page_send(row, ref, scope, *, state='live'):
     with _db() as db:
-        return db.execute(f"""SELECT sent,image_id,job_id FROM task_send_items WHERE {_PAGE_SLOT}
+        return db.execute(f"""SELECT sent,image_id,job_id,submission_rejected FROM task_send_items WHERE {_PAGE_SLOT}
             AND EXISTS (SELECT 1 FROM task_send_asks WHERE run_id=? AND state=?)""",
                           (*_page_slot(row, ref, scope), row['run_id'], state)).fetchone()
 
@@ -348,14 +362,16 @@ def advance_page_send(row, ref, scope, step, *, image_id=None, job_id=None):
     """Spend once, submit once, then attach the returned ID to that exact slot."""
     changes = {
         'upload': ('sent=1', (), 'sent=0', ()),
-        'submit': ('image_id=?', (image_id,), 'sent=1 AND image_id IS NULL', ()),
-        'bind': ('job_id=?', (job_id,), 'sent=1 AND image_id=? AND job_id IS NULL', (image_id,)),
+        'submit': ('image_id=?', (image_id,), 'sent=1 AND image_id IS NULL AND submission_rejected=0', ()),
+        'reject': ('submission_rejected=1', (), 'sent=1 AND job_id IS NULL', ()),
+        'bind': ('job_id=?', (job_id,), 'sent=1 AND image_id=? AND job_id IS NULL AND submission_rejected=0', (image_id,)),
         'cancel': ("job_id=''", (), 'sent=1 AND image_id=? AND job_id=?', (image_id, job_id)),
     }
     setting, values, required, current = changes[step]
     # A job ID already returned can still be bound after Stop closes uploads.
     states = {
         'bind': ('live', 'stopping'),
+        'reject': ('live', 'stopping'),
         'cancel': ('cancelling', 'cancelling'),
     }.get(step, ('live', 'live'))
     with _db() as db:
