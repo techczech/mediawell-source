@@ -120,7 +120,7 @@ async function compare({ window, runtime, support, root }) {
   await until(`!!document.querySelector('[aria-label="Define the work"]')`, 'returning to the task');
   assert.equal(rasterCount(), 0, 'Back releases the first comparison raster.');
   await firstReading();
-  await select('.pt-recognition-controls select', `${models[1].source}:${models[1].id}`);
+  await select('.pt-recognition-controls select', JSON.stringify([models[1].source, models[1].id]));
   await click('Compare another model');
   await until(`document.querySelector('[aria-labelledby="sample-candidate-B"]')?.textContent.includes('Cobalt harbour')`, 'the second reading');
   assert.ok(await js(`document.querySelector('[aria-labelledby="sample-candidate-A"]')?.textContent.includes('Amber lighthouse')`));
