@@ -101,7 +101,7 @@ function signInInput(input) {
   return { email, password, modelIds };
 }
 
-export function createTranskribus({ keychain, allowedVault, enabled, http = httpsJson }) {
+export function createTranskribus({ keychain, allowedVault, enabled = false, http = httpsJson }) {
   let active = Promise.resolve(), cached = null, draft = null, draftTimer;
   const clearDraft = () => { clearTimeout(draftTimer); draft = null; };
   const serial = work => {
