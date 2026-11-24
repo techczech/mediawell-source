@@ -95,7 +95,9 @@ def fake_server():
                 self.reply(200, {'image_id': IMAGE, 'width': width, 'height': height})
             elif self.path == '/api/v1/jobs':
                 server.submissions.append(json.loads(data))
-                if server.mode == 'missing-job':
+                if server.mode == 'reject-job':
+                    self.reply(422, {'error': 'private provider error'})
+                elif server.mode == 'missing-job':
                     self.reply(202, {'status': 'queued'})
                 elif server.mode == 'unsolicited':
                     self.reply(202, {'job_id': JOB, 'status': 'queued', 'result_url': '/unsolicited?marker=private-fixture'})

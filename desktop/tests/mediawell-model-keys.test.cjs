@@ -362,7 +362,6 @@ test('native Read text consent names the pages, data and destination for samples
   }
 });
 
-
 test('each native Transkribus upload confirmation discloses the READ-COOP page charge', async t => {
   const { createTaskAuthority } = await tasks();
   for (const [name, verb, invoke, retry, items] of [
@@ -377,8 +376,9 @@ test('each native Transkribus upload confirmation discloses the READ-COOP page c
     await t.test(name, async () => {
       const { calls, runtime, vaults } = engine({ asked: { ...ASKED, readText: true, retry, items, leftOut: [],
         sends: [{ company: 'Transkribus · READ-COOP', source: 'transkribus', destination: 'https://api.transkribus.org',
-          model: '579509', kinds: ['image'], instruction: false, items }] } });
+          model: '579509', kinds: ['image'], instruction: false, destinationClasses: ['public'], items }] } });
       const dialog = { async showMessageBox(_window, options) {
+        assert.match(options.detail, /a public network address/);
         assert.match(options.detail, /Transkribus is a paid service\. Each page sent to Transkribus uses credits from your READ-COOP account\./);
         assert.equal(options.detail.includes('may duplicate work or charges'), retry);
         assert.equal(options.buttons[1], retry ? 'Send again' : items === 1 ? 'Send one page' : 'Send 3 pages');
@@ -388,4 +388,16 @@ test('each native Transkribus upload confirmation discloses the READ-COOP page c
       assert.deepEqual(calls, [verb, 'grantSend']);
     });
   }
+});
+
+test('native Read text consent discloses OpenRouter routing and the network class', async () => {
+  const { sendQuestion } = await tasks();
+  const question = { readText: true, items: 1, leftOut: [], sends: [{
+    company: 'OpenRouter', model: 'openai/gpt-4o-mini', items: 1, kinds: ['image'], instruction: true,
+    destination: 'https://openrouter.ai', destinationClasses: ['public'], upstreamProvider: null,
+  }] };
+  const shown = sendQuestion(question);
+  assert.match(shown.detail, /OpenRouter .* receives one page image .*openai\/gpt-4o-mini/);
+  assert.match(shown.detail, /a public network address/);
+  assert.match(shown.detail, /does not know which provider will receive the page from OpenRouter/);
 });

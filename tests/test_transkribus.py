@@ -4,6 +4,7 @@ from io import BytesIO
 import json
 import os
 from random import Random
+import socket
 from threading import Event, Thread
 from unittest.mock import patch
 
@@ -20,6 +21,7 @@ CONNECTION = 'tr-' + '1' * 32
 MODEL = {'source': 'transkribus', 'id': CONNECTION + '/579509'}
 CATALOGUE = {'id': CONNECTION, 'models': [{'id': '579509', 'name': 'Text Titan II'},
                                           {'id': '38230', 'name': 'Kurrent fixture'}]}
+HOST = 'api.transkribus.org'
 JOB = '/v2/processes/42'
 RESULT = b'''<PcGts xmlns="http://schema.primaresearch.org/PAGE/gts/pagecontent/2013-07-15">
 <Page imageFilename="provider-page.jpg" imageWidth="160" imageHeight="100">
@@ -46,15 +48,27 @@ class TranskribusJourney(Base):
         self.uploads = []
         self.timeouts = []
         self.mode = 'success'
+        self.address = '192.0.2.42'
+        self.refusal = None
         self.on_poll = lambda: None
         self.token = 'mock-access-one'
-        real_client = httpx.Client
-        self.enterContext(patch('httpx.Client', side_effect=lambda *args, **kwargs: real_client(
-            *args, **kwargs, transport=httpx.MockTransport(self.respond))))
+        lookup = socket.getaddrinfo
+
+        def resolve(name, port, *args, **kwargs):
+            return lookup(self.address if name == HOST else name, port, *args, **kwargs)
+
+        def mock_http(_transport, request):
+            # Inspect the streaming request after the transport pins its URL.
+            request.read()
+            return self.respond(request)
+
+        self.enterContext(patch.object(socket, 'getaddrinfo', side_effect=resolve))
+        self.enterContext(patch.object(httpx.HTTPTransport, 'handle_request', new=mock_http))
         self.enterContext(patch.object(transkribus, 'POLL_INTERVAL', 0.1))
 
     def respond(self, request):
         if str(request.url) == self.main.url + '/transkribus':
+            self.assertNotIn('sni_hostname', request.extensions)
             query = json.loads(request.content)
             if query['action'] == 'catalogue':
                 return httpx.Response(200, json={'connection': CATALOGUE})
@@ -66,7 +80,10 @@ class TranskribusJourney(Base):
                 self.token = 'mock-access-two'
             return httpx.Response(200, json={'access': self.token})
 
-        self.assertEqual(request.url.scheme + '://' + request.url.host, transkribus.ORIGIN)
+        self.assertEqual(request.url.scheme, 'https')
+        self.assertEqual(request.url.host, self.address)
+        self.assertEqual(request.headers['Host'], HOST)
+        self.assertEqual(request.extensions['sni_hostname'], HOST)
         self.requests.append((request.method, request.url.path))
         self.timeouts.append(request.extensions['timeout']['write'])
         self.assertEqual(request.headers['Authorization'], 'Bearer ' + self.token)
@@ -80,6 +97,9 @@ class TranskribusJourney(Base):
                 self.assertEqual(image.size, self.size)
             self.assertNotIn(self.path, request.content.decode())
             self.uploads.append(data)
+            if self.refusal is not None:
+                return httpx.Response(self.refusal, headers={'Content-Encoding': 'gzip'},
+                                      stream=httpx.ByteStream(b'private non-JSON refusal'))
             if self.mode == 'unconfirmed':
                 raise httpx.ReadError('private provider response')
             return httpx.Response(200, json={'processId': 42, 'status': 'CREATED',
@@ -117,6 +137,7 @@ class TranskribusJourney(Base):
             self.assertEqual(question['sends'][0]['destination'], transkribus.ORIGIN)
             self.assertEqual(question['sends'][0]['model'], '579509')
             self.assertEqual(question['sends'][0]['source'], 'transkribus')
+            self.assertEqual(question['sends'][0]['destinationClasses'], ['public'])
             self.assertFalse(question['sends'][0]['instruction'])
             self.verb('grantSend', runId=run, nonce=question['nonce'])
         else:
@@ -134,6 +155,7 @@ class TranskribusJourney(Base):
         self.main.local_only[VAULT] = False
         self.mode = 'expired-token'
         run = self.prepare(compare=True)
+        self.address = '192.0.2.43'
         self.assertEqual(self.requests, [])
         self.assertEqual(self.work(run)['done'], 1)
         self.assertEqual(self.requests, [('POST', '/v2/processes'), ('GET', JOB), ('GET', JOB), ('GET', JOB + '/page')])
@@ -285,3 +307,40 @@ class TranskribusJourney(Base):
         self.assertEqual(self.work(reuse)['done'], 1)
         self.assertEqual(len(self.uploads), 1)
         self.assertIsNone(self.store().load(self.path).machine_entry('read_text'))
+
+
+    def test_changed_network_class_refuses_before_upload(self):
+        run = self.prepare()
+        self.address = '127.0.0.1'
+        view = self.work(run)
+        self.assertEqual(view['state'], 'refused')
+        self.assertIn('different kind of network address', view['reason'])
+        self.assertEqual(self.requests, [])
+
+    def test_definite_submission_refusals_do_not_warn_on_fresh_consent(self):
+        second = self.one / 'page-two.jpg'
+        Image.new('RGB', self.size, 'white').save(second)
+        for status in (400, 401, 403, 404, 413, 429):
+            with self.subTest(status=status):
+                self.refusal = status
+                self.requests.clear()
+                waits = status in (401, 403, 429)
+                scope = {'type': 'selection', 'paths': [self.path, f'{ONE}/{second.name}']} if waits else {
+                    'type': 'item', 'path': self.path}
+                task = self.verb('create', spec=spec(scope=scope, model=MODEL, output={'kind': 'read_text'}))
+                run = self.verb('askRun', taskId=task['id'])['runId']
+                task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
+                question = self.verb('askStatus', runId=run)
+                self.assertEqual(question['items'], 2 if waits else 1)
+                self.verb('grantSend', runId=run, nonce=question['nonce'])
+                view = self.work(run)
+                self.assertEqual((view['state'], view['sent'], view['failed']),
+                                 ('waiting' if waits else 'finished', 1, 0 if waits else 1))
+                self.assertEqual(self.requests, [('POST', '/v2/processes')])
+
+                fresh = self.verb('askSample', taskId=task['id'])['runId']
+                task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
+                again = self.verb('askStatus', runId=fresh)
+                self.assertTrue(again['asks'])
+                self.assertFalse(again['retry'])
+                self.verb('cancelSend', runId=fresh)

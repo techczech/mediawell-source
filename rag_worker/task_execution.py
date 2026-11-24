@@ -554,7 +554,7 @@ def _recognition_page(store, run, row, identity, suffix, pdf):
     return page_of(store, identity, suffix, row['page'], pdf=pdf if row['page'] is not None else None)
 
 
-def _page_going(store, run, row, ref, info, pdf):
+def _page_going(store, run, row, ref, info, pdf, resolutions):
     path, number = row['path'], row['page']
     if row['reason']:
         raise ItemFailed(row['reason'])
@@ -575,7 +575,10 @@ def _page_going(store, run, row, ref, info, pdf):
     if ref.source == transkribus.SOURCE:
         transkribus.checked_raster(page)
     revision = read_text_consent.policy(run['plan']['vault_id'])
-    return identity, read_text_consent.scope_for(info, page, revision)
+    origin = info.read_text_destination.origin
+    if origin not in resolutions:
+        resolutions[origin] = read_text_consent.resolve_destination(origin)
+    return identity, read_text_consent.scope_for(info, page, revision, resolutions[origin])
 
 
 def _going(store, run, row, candidate, info):
@@ -645,7 +648,7 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, pdf):
         except _Paused:
             return halt(PREPARE_LATE if clock() > end else None)
         ledger.plan_items(run_id, entries, len(run['plan']['candidates']), run['task_id'] if run['plan'].get('paths') is not None else None)
-    rows, left = [], {}
+    rows, left, resolutions = [], {}, {}
     pending = ledger.pending(run_id)
     if pdf:
         pdf.plan(pending)
@@ -664,7 +667,8 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, pdf):
         if info.runs != LEAVES or pdf and (READ_TEXT not in info.outputs or info.read_text_destination is None):
             continue
         try:
-            going = _page_going(store, run, row, ref, info, pdf) if pdf else _going(store, run, row, candidate, info)
+            going = (_page_going(store, run, row, ref, info, pdf, resolutions) if pdf
+                     else _going(store, run, row, candidate, info))
         except ModelRefused as error:
             return halt(str(error))
         except Exception as error:

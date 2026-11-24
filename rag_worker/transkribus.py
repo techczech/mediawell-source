@@ -9,7 +9,7 @@ from time import monotonic, sleep
 from urllib.parse import urlsplit
 
 from .page_xml import MAX_XML_BYTES, PageXmlError, parse_page_xml
-from .read_text_consent import AMBIGUOUS, REMOTE_UNCONFIRMED
+from .read_text_consent import AMBIGUOUS, REMOTE_UNCONFIRMED, ReadTextTransport
 from .recognition import READ_TEXT, recognition_result
 from .task_models import (ItemFailed, LEAVES, ModelInfo, ModelRef, ModelRefused, ModelUnavailable,
                           NOT_CONFIRMED, ReadTextDestination, vault_access)
@@ -22,6 +22,7 @@ MODEL_ID = re.compile(r'[1-9][0-9]{0,9}')
 PROCESS_ID = re.compile(r'(?:[1-9][0-9]{0,18}|[a-f0-9]{8}-[a-f0-9]{4}-7[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})')
 TOKEN = re.compile(r'[A-Za-z0-9._~+/=-]{1,16384}')
 PENDING = {'CREATED', 'WAITING', 'RUNNING'}
+DEFINITE_REFUSALS = {400, 401, 403, 404, 413, 429}
 MAX_IMAGE = 8_000_000
 FETCH_SECONDS = 20
 POLL_INTERVAL = 3
@@ -84,7 +85,7 @@ def _process_id(value):
     return value if isinstance(value, str) and PROCESS_ID.fullmatch(value) else None
 
 
-def _send(method, path, token, *, check, seconds, payload=None, raw_limit=None):
+def _send(method, path, token, *, addresses, check, seconds, payload=None, raw_limit=None):
     from .task_sources import _exchange
 
     if not (method == 'POST' and path == PROCESSES or method == 'GET'
@@ -95,7 +96,7 @@ def _send(method, path, token, *, check, seconds, payload=None, raw_limit=None):
                      headers={'Authorization': 'Bearer ' + token, 'Accept-Encoding': 'identity',
                               'Accept': 'application/xml' if raw_limit is not None else 'application/json'},
                      payload=payload, seconds=seconds,
-                     check=check, raw_limit=raw_limit)
+                     check=check, transport=ReadTextTransport(addresses), raw_limit=raw_limit)
 
 
 def checked_raster(page):
@@ -111,13 +112,13 @@ def _upload_seconds(base64_bytes):
     return min(180, 30 + ceil(base64_bytes / (250 * 1024)))
 
 
-def _account_error(status, *, submitted=False):
+def _account_error(status):
     if status == 401:
-        raise (ItemFailed if submitted else ModelUnavailable)(SIGN_IN)
+        raise ModelUnavailable(SIGN_IN)
     if status == 403:
-        raise ItemFailed(FORBIDDEN)
+        raise ModelUnavailable(FORBIDDEN)
     if status == 429:
-        raise (ItemFailed if submitted else ModelUnavailable)(CREDITS)
+        raise ModelUnavailable(CREDITS)
 
 
 def _wait(check, until):
@@ -182,13 +183,15 @@ class TranskribusSource:
             permit.upload(destination, raster)
             permit.submit(destination, image_id)
             try:
-                status, reply = _send('POST', PROCESSES, token, check=lambda: permit.check(destination),
+                status, reply = _send('POST', PROCESSES, token, addresses=permit.addresses, check=lambda: permit.check(destination),
                                       seconds=_upload_seconds(len(payload['image']['base64'])), payload=payload)
             except _NoAnswer:
                 raise ItemFailed(AMBIGUOUS) from None
             finally:
                 del payload
-            _account_error(status, submitted=True)
+            if status in DEFINITE_REFUSALS:
+                permit.reject()
+            _account_error(status)
             if status == 404:
                 raise ItemFailed('Transkribus could not find this recognition model. Check its availability in Settings.')
             if status in (400, 413):
@@ -210,7 +213,7 @@ class TranskribusSource:
 
             def get(token):
                 seconds = max(0.001, min(FETCH_SECONDS, deadline - monotonic()))
-                return _send('GET', route, token, check=check_job, seconds=seconds, raw_limit=raw_limit)
+                return _send('GET', route, token, addresses=permit.addresses, check=check_job, seconds=seconds, raw_limit=raw_limit)
 
             check_job()
             token = access()

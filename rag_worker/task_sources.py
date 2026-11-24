@@ -30,7 +30,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from .local_vision import forwarding, listener
-from .read_text_consent import AMBIGUOUS, unsolicited_location
+from .read_text_consent import AMBIGUOUS, ReadTextTransport, unsolicited_location
 from .recognition import READ_TEXT, recognition_result
 from .task_models import (DEFAULT_OUTPUTS, LEAVES, READS_ALONE, READS_PICTURES, THIS_MAC, ItemFailed, ModelInfo, ModelRef, ModelRefused, ModelResult, ModelUnavailable, ReadTextDestination, check_picture,
                           item_pictures, item_prompt, register_source, vault_access)
@@ -67,7 +67,7 @@ def loopback_origin(value):
     return value
 
 
-def _exchange(base, method, path, *, headers=None, payload=None, seconds=600, check=None, raw_limit=None):
+def _exchange(base, method, path, *, headers=None, payload=None, seconds=600, check=None, transport=None, raw_limit=None):
     """(status, parsed body or None), within `seconds` for the whole exchange. A timeout on the
     socket is per read, so a server that trickles would hold it for ever, in the headers as well as
     the body. The exchange has its own thread, and at the deadline its socket is shut, which ends
@@ -83,7 +83,8 @@ def _exchange(base, method, path, *, headers=None, payload=None, seconds=600, ch
 
     def exchange():
         try:
-            answers.append(_fetch(base, method, path, headers, payload, seconds, time.monotonic() + seconds, trace, strict=check is not None, raw_limit=raw_limit))
+            answers.append(_fetch(base, method, path, headers, payload, seconds, time.monotonic() + seconds, trace,
+                                  strict=check is not None, transport=transport, raw_limit=raw_limit))
         except Exception:  # noqa: BLE001 - its text may carry anything the server or the transport held
             pass
     if check:
@@ -114,9 +115,12 @@ def _shut(sockets):
             pass
 
 
-def _fetch(base, method, path, headers, payload, seconds, end, trace, *, strict=False, raw_limit=None):
-    with httpx.Client(base_url=base, timeout=httpx.Timeout(seconds, connect=min(seconds, 10)), trust_env=False, follow_redirects=False) as client:
+def _fetch(base, method, path, headers, payload, seconds, end, trace, *, strict=False, transport=None, raw_limit=None):
+    with httpx.Client(base_url=base, timeout=httpx.Timeout(seconds, connect=min(seconds, 10)), trust_env=False,
+                      follow_redirects=False, transport=transport) as client:
         with client.stream(method, path, headers=headers, extensions={'trace': trace}, **({} if payload is None else {'json': payload})) as response:
+            if strict and 400 <= response.status_code < 500:
+                return response.status_code, None
             if (strict or raw_limit is not None) and (300 <= response.status_code < 400 or 'location' in response.headers
                            or response.headers.get('content-encoding', 'identity') != 'identity'):
                 raise _NoAnswer
@@ -291,7 +295,8 @@ class ExternalSource:
         if reading:
             permit.job(destination)
             key = permit.upload(destination, request.page.read_raster())
-            bounds = {'seconds': 120, 'check': lambda: permit.check(self._destination(ref, BASES[self.name]))}
+            bounds = {'seconds': 120, 'check': lambda: permit.check(self._destination(ref, BASES[self.name])),
+                      'transport': ReadTextTransport(permit.addresses)}
         else:
             key = request.permit()
         headers = self.service.headers(key)
@@ -303,6 +308,8 @@ class ExternalSource:
             if reading:
                 raise ItemFailed(AMBIGUOUS) from None
             raise ModelUnavailable(f'{company} did not answer. Check the connection, then run the task again.') from None
+        if reading and 400 <= status < 500:
+            permit.reject()
         if status in (401, 403):
             raise ModelUnavailable(f'{company} did not accept your key. Check it on the Model shelf, then run the task again.')
         if status == 429:
