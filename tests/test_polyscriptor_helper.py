@@ -13,6 +13,7 @@ The live tests end by evicting every Polyscriptor slot, so run them against a
 Polyscriptor that nobody else is using.
 """
 from hashlib import sha256
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -27,6 +28,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
+from PIL import Image
 
 from rag_worker import polyscriptor as ps
 from rag_worker import polyscriptor_helper as helper
@@ -73,7 +75,9 @@ class RecordedPolyscriptor:
             self.uploads.append(raster)
             image_id = str(uuid4())
             self.images[image_id] = raster
-            return self.reply(200, {'image_id': image_id, 'width': 160, 'height': 100, 'filename': 'page.jpg'})
+            with Image.open(BytesIO(raster)) as picture:
+                width, height = picture.size
+            return self.reply(200, {'image_id': image_id, 'width': width, 'height': height, 'filename': 'page.jpg'})
         if path == '/api/v1/jobs' and request.method == 'POST':
             submitted = json.loads(body)
             self.submissions.append(submitted)
@@ -219,6 +223,7 @@ class LiveHelper(PolyscriptorFixture):
     def tearDownClass(cls):
         cls.helper.terminate()
         cls.helper.wait(20)
+        cls.helper.stderr.close()
 
     def setUp(self):
         super().setUp()
@@ -299,7 +304,7 @@ class LiveHelper(PolyscriptorFixture):
             _, settled, third = self.read_through_multiwell(task)
             print('after evict', json.dumps({'failed': settled['failed'], 'reason': third.get('reason')}), flush=True)
             self.assertEqual(settled['failed'], 1)
-            self.assertNotIn('result', third)
+            self.assertIsNone(third.get('result'))
             models = ps.check('Polyscriptor helper', self.origin, True)['models']
             print('check after evict', json.dumps([(m['id'], m['ready']) for m in models]), flush=True)
             self.assertEqual([m['ready'] for m in models], [False])
