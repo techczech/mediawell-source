@@ -8,12 +8,15 @@ const base = require('./archive-builder.cjs');
 
 module.exports = {
   ...base,
+  // Fail rather than ship unsigned when the Developer ID certificate is missing.
+  forceCodeSigning: true,
   mac: {
     ...base.mac,
     identity: process.env.MULTIWELL_SIGNING_IDENTITY || undefined,
+    type: 'distribution',
     hardenedRuntime: true,
     gatekeeperAssess: false,
     notarize: false,
-    extendInfo: { ...base.mac.extendInfo, NSHumanReadableCopyright: 'MultiWell preview. Developer ID signed and notarised.' },
+    extendInfo: { ...base.mac.extendInfo, NSHumanReadableCopyright: 'MultiWell preview. Developer ID signed.' },
   },
 };
