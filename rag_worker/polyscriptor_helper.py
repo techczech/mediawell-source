@@ -241,7 +241,7 @@ class Upstream:
         (self.run / 'uploads').mkdir(mode=0o700)
         (self.run / 'home').mkdir(mode=0o700)
         self._owner()
-        if len(str(self.socket)) > MAX_SOCKET_PATH:
+        if self.transport is None and len(str(self.socket)) > MAX_SOCKET_PATH:
             raise Refused('The state folder path is too long for a Unix socket. Use a shorter --state-dir.')
 
     def _owner(self):
