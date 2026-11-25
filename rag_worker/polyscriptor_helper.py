@@ -69,6 +69,8 @@ START_SECONDS = 300          # importing torch and Polyscriptor takes about 20 s
 JOB_SECONDS = 110            # below MultiWell's own 120 s job deadline
 POLL_SECONDS = 0.2
 PAGES_PER_CHILD = 50         # restart bound: decoded pages Polyscriptor may still hold in memory
+DECODED_BUDGET = 1 << 30     # and their decoded size (width x height x 3 bytes), 1 GiB, whichever comes first
+PICTURE_SECONDS = 120        # an upload not submitted within this time is abandoned and expires
 
 # All IP traffic out is denied, loopback included: a loopback port can be a tunnel.
 # Name lookups are denied too. Unix sockets (the helper's own) and local IPC remain.
@@ -81,6 +83,7 @@ SANDBOX = '''(version 1)
 
 NOT_PROVISIONED = 'The helper has no verified model. Restart it to load the checkpoint again.'
 FAILED_LINE = 'Polyscriptor could not read every line of this page.'
+NO_LINES = 'Polyscriptor found no lines on this page.'
 
 
 class Refused(Exception):
@@ -182,21 +185,19 @@ def _alive(pid):
 
 
 def clear_stale(state):
-    """Remove run folders, and their Polyscriptor, left by a helper that was killed."""
+    """Remove run folders left by a helper that was killed.
+
+    Signals nothing: a recorded PID may since belong to an unrelated process. The
+    launcher exits by itself within about a second of losing its parent helper.
+    """
     removed = []
     for folder in Path(state).glob('run-*'):
         try:
-            owner = json.loads((folder / 'owner.json').read_text())
-            helper_pid, child_pid = int(owner['helper']), owner.get('child')
+            helper_pid = int(json.loads((folder / 'owner.json').read_text())['helper'])
         except (OSError, ValueError, KeyError, TypeError):
             continue
         if folder.is_symlink() or folder.stat().st_uid != os.getuid() or _alive(helper_pid):
             continue
-        if isinstance(child_pid, int) and _alive(child_pid):
-            try:
-                os.killpg(child_pid, signal.SIGKILL)
-            except OSError:
-                pass
         shutil.rmtree(folder, ignore_errors=True)
         removed.append(folder.name)
     return removed
@@ -215,7 +216,7 @@ class Upstream:
     """The helper's own Polyscriptor child and its one session. Every call happens under `lock`."""
 
     def __init__(self, checkout, python, checkpoint, segmentation, state, allow_revision=None, *,
-                 transport=None, pages_per_child=PAGES_PER_CHILD):
+                 transport=None, pages_per_child=PAGES_PER_CHILD, revision_of=None):
         self.checkout, self.python = checkout, python
         self.source = checkpoint_files(checkpoint)
         self.segmentation = segmentation
@@ -226,7 +227,9 @@ class Upstream:
         self.lock = threading.RLock()
         self.client = self.child = self.run = self.files = None
         self.expected = self.revision = None
-        self.pages = 0
+        self.admitted = self.decoded = 0  # pages, and their decoded bytes, handed to the current child
+        # Tests replay Polyscriptor without a checkout and supply the revision they want reported.
+        self.revision_of = revision_of or (checkout_revision if transport is None else (lambda _: UPSTREAM_REVISION))
         self.lost = NOT_PROVISIONED
 
     # --- the child process -------------------------------------------------
@@ -284,20 +287,25 @@ class Upstream:
         raise Refused('Polyscriptor did not start in time.')
 
     def _stop_child(self):
-        if self.client is not None:
+        """Stop the child. Never raises; False if it may still be running."""
+        if self.transport is None and self.client is not None:
             self.client.close()
             self.client = None
-        if self.child is not None and self.child.poll() is None:
+        child, self.child = self.child, None
+        if child is None or child.poll() is not None:
+            return True
+        # Our own unreaped child: its PID cannot have been reused, so signalling its group is safe.
+        for sent in (signal.SIGTERM, signal.SIGKILL):
             try:
-                os.killpg(self.child.pid, signal.SIGTERM)
-                self.child.wait(10)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    os.killpg(self.child.pid, signal.SIGKILL)
-                except OSError:
-                    pass
-                self.child.wait(10)
-        self.child = None
+                os.killpg(child.pid, sent)
+            except OSError:
+                pass
+            try:
+                child.wait(10)
+                return True
+            except subprocess.TimeoutExpired:
+                continue
+        return False
 
     def _clear_uploads(self, names=None):
         for item in list(self.uploads.iterdir()) if self.uploads.exists() else []:
@@ -340,16 +348,21 @@ class Upstream:
         self.lost = None
         self.verify()
 
+    def _check_checkout(self):
+        """Before and after every child launch: an unmodified checkout at the revision first checked."""
+        revision = self.revision_of(self.checkout)
+        if self.revision is None:
+            if revision not in {UPSTREAM_REVISION, self.allow_revision}:
+                raise Refused(f'The Polyscriptor checkout is at revision {revision}; the helper is tested '
+                              f'with {UPSTREAM_REVISION}. Name the revision with --allow-revision to use it.')
+            self.revision = revision
+        elif revision != self.revision:
+            raise Refused('The Polyscriptor checkout changed since the helper started.')
+
     def provision(self):
         """Setup, once: start Polyscriptor, load a private copy of the checkpoint, record what holds."""
         with self.lock:
-            if self.transport is None:
-                self.revision = checkout_revision(self.checkout)
-                if self.revision not in {UPSTREAM_REVISION, self.allow_revision}:
-                    raise Refused(f'The Polyscriptor checkout is at revision {self.revision}; the helper is tested '
-                                  f'with {UPSTREAM_REVISION}. Name the revision with --allow-revision to use it.')
-            else:
-                self.revision = UPSTREAM_REVISION
+            self._check_checkout()
             self._run_folder()
             version = weights_version(self.source)
             for item in self.source:
@@ -359,28 +372,36 @@ class Upstream:
                 raise Refused('The checkpoint changed while the helper copied it.')
             if self.transport is None:
                 self._launch()
-                if checkout_revision(self.checkout) != self.revision:
-                    raise Refused('The Polyscriptor checkout changed while it started.')
             else:
                 self.client = httpx.Client(transport=self.transport, base_url='http://127.0.0.1', trust_env=False,
                                            follow_redirects=False, timeout=CALL_SECONDS)
+            self._check_checkout()
             self._load()
             return self.expected
 
+    def full(self, extra=0):
+        """Would one more page of `extra` decoded bytes exceed this child's bound?"""
+        return self.admitted >= self.pages_per_child or self.decoded + extra > DECODED_BUDGET
+
     def restart(self):
-        """Setup between jobs: a fresh child, so no decoded page outlives the bound."""
+        """Setup between jobs: a fresh child, so no decoded page outlives the bound. False if it failed."""
         with self.lock:
             if self.lost:
-                return
+                return False
             try:
+                if not self._stop_child():
+                    raise Refused('The old Polyscriptor process did not stop.')
+                self._clear_uploads()
+                self._check_checkout()          # a changed checkout runs nothing
                 if self.transport is None:
-                    self._stop_child()
-                    self._clear_uploads()
                     self._launch()
-                self.pages = 0
-                self._load()
-            except (Refused, OSError) as error:
+                self._check_checkout()
+                self.admitted = self.decoded = 0
+                self._load()                    # same private copy; its hash must match
+                return True
+            except Exception as error:  # noqa: BLE001 - any failure latches; the worker must survive
                 self._latch(error)
+                return False
 
     def close(self):
         """Stop Polyscriptor and delete everything the helper wrote."""
@@ -421,9 +442,13 @@ class Upstream:
                 raise self._latch(error) from None
             return self.expected
 
-    def upload(self, raster, mime, name):
+    def upload(self, raster, mime, name, decoded):
         with self.lock:
             self.verify()
+            if self.full(decoded):
+                raise Refused('The page budget of this Polyscriptor run is used up.')
+            # Counted before sending: Polyscriptor decodes and caches the page even if it then refuses it.
+            self.admitted, self.decoded = self.admitted + 1, self.decoded + decoded
             before = {item.name for item in self.uploads.iterdir()}
             status, answer = self._call('POST', '/api/image/upload', files={'file': (name, raster, mime)})
             written = {item.name for item in self.uploads.iterdir()} - before
@@ -439,7 +464,6 @@ class Upstream:
                 return self._read(job)
             finally:
                 self._clear_uploads(job.image.files)
-                self.pages += 1
 
     def _read(self, job):
         self.verify()
@@ -469,6 +493,8 @@ class Upstream:
                 or segmentation.get('source') != self.segmentation:
             raise self._latch(Refused('Polyscriptor ran another engine or segmentation than the helper set.'))
         self.verify()  # any loss between the two checks fails here, so no reading leaves under another model
+        if not lines:
+            raise Refused(NO_LINES)  # not an empty complete reading: segmentation found nothing to read
         if failed_lines(lines):
             raise Refused(FAILED_LINE)
         return lines, segmentation
@@ -482,6 +508,7 @@ class Picture:
     width: int
     height: int
     files: frozenset = frozenset()  # what Polyscriptor wrote for it in the private uploads folder
+    admitted: float = field(default_factory=time.monotonic)
 
 
 @dataclass
@@ -504,30 +531,46 @@ class Helper:
         self.material, self.scripts = list(material), list(scripts)
         self.pictures, self.jobs = {}, {}
         self.queue = queue.Queue()
-        threading.Thread(target=self._work, daemon=True).start()
+        self.worker = threading.Thread(target=self._work, daemon=True)
+        self.worker.start()
 
     def _work(self):
         for job in iter(self.queue.get, None):
             if job.status == 'cancelled':
                 continue
             job.status = 'running'
+            status = 'error'
             try:
                 lines, segmentation = self.upstream.read(job)
-            except Refused as error:
-                job.status = 'cancelled' if str(error) == 'cancelled' else 'error'
-            except Exception:  # noqa: BLE001 - never return a reading after an unexpected fault
-                job.status = 'error'
-            else:
                 job.lines, job.segmentation = lines, segmentation
-                self.pictures.pop(job.image.id, None)
-                # Polyscriptor keeps each decoded page in memory until its hourly clean-up; a fresh
-                # child after a bounded number of pages caps that. The reading is already verified;
-                # restarting before reporting it done keeps MultiWell polling (which stays answered)
-                # instead of timing out its next upload against a busy helper.
-                if self.upstream.pages >= self.upstream.pages_per_child and self.queue.empty() and not self.pictures:
-                    self.upstream.restart()
-                job.status = 'done'
+                status = 'done'
+            except Refused as error:
+                status = 'cancelled' if str(error) == 'cancelled' else 'error'
+            except Exception:  # noqa: BLE001 - never return a reading after an unexpected fault
+                pass
             self.pictures.pop(job.image.id, None)
+            # Polyscriptor keeps each decoded page in memory until its hourly clean-up, so a fresh child
+            # caps what it holds. Whatever the outcome, rotate here once the bound is reached and nothing
+            # else is pending: before reporting the job settled, so MultiWell keeps polling (answered
+            # throughout) instead of timing out its next upload. A failed rotation fails the job.
+            try:
+                self._expire()
+                if self.upstream.full() and self._idle() and not self.upstream.restart():
+                    status = 'error'
+            except Exception:  # noqa: BLE001 - the only worker must survive
+                status = 'error'
+            job.status = status
+
+    def _idle(self):
+        return self.queue.empty() and not self.pictures
+
+    def _expire(self):
+        """Drop uploads never submitted in time, so they cannot defer rotation for ever."""
+        submitted = {job.image.id for job in self.jobs.values()}
+        cutoff = time.monotonic() - PICTURE_SECONDS
+        for picture in [p for p in self.pictures.values() if p.id not in submitted and p.admitted < cutoff]:
+            self.pictures.pop(picture.id, None)
+            self.upstream._clear_uploads(picture.files)
 
     def ready(self):
         if self.upstream.lock.acquire(timeout=0.5):
@@ -559,8 +602,18 @@ class Helper:
             return 400, {'error': 'Not a PNG or JPEG picture.'}
         if kind not in MIME or MIME[kind][0] != declared:
             return 400, {'error': 'Not a PNG or JPEG picture.'}
+        decoded = size[0] * size[1] * 3
+        if decoded > DECODED_BUDGET:
+            return 413, {'error': 'This page is too large for the helper.'}
+        self._expire()
+        if self.upstream.full(decoded):
+            # Normally rotation already happened after the last job; rejected or abandoned uploads end here.
+            if not self._idle() or any(job.status in ('queued', 'running') for job in self.jobs.values()):
+                return 503, {'error': 'Polyscriptor is busy. Try again shortly.'}
+            if not self.upstream.restart():
+                return 503, {'error': 'Polyscriptor could not be restarted.'}
         try:
-            upstream_id, reported, files = self.upstream.upload(raster, *MIME[kind])
+            upstream_id, reported, files = self.upstream.upload(raster, *MIME[kind], decoded)
         except Refused:
             return 503, {'error': 'Polyscriptor did not accept the page.'}
         if reported != size:

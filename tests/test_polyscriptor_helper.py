@@ -30,6 +30,7 @@ from threading import Thread
 import time
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
@@ -140,10 +141,11 @@ class HelperReplay(PolyscriptorFixture):
         self.origin = f'http://127.0.0.1:{server.server_port}'
         self.draft = {'label': 'Polyscriptor helper', 'origin': self.origin, 'local': True}
 
-    def upstream_for(self, pages_per_child=helper.PAGES_PER_CHILD):
+    def upstream_for(self, pages_per_child=helper.PAGES_PER_CHILD, **options):
         polyscriptor = ReplayedPolyscriptor()
         upstream = helper.Upstream(None, None, str(self.checkpoint), 'hpp', str(self.private / f'state-{uuid4().hex[:6]}'),
-                                   transport=httpx.MockTransport(polyscriptor), pages_per_child=pages_per_child)
+                                   transport=httpx.MockTransport(polyscriptor), pages_per_child=pages_per_child,
+                                   **options)
         upstream.provision()
         polyscriptor.uploads_folder = upstream.uploads
         self.addCleanup(upstream.close)
@@ -276,7 +278,75 @@ class HelperReplay(PolyscriptorFixture):
             _, settled, result = self.read(task)
             self.assertEqual(settled['done'], 1, result.get('reason'))
         self.assertEqual(self.polyscriptor.loads, 2)  # start-up, then once after the second page
-        self.assertEqual(self.upstream.pages, 1)
+        self.assertEqual(self.upstream.admitted, 1)
+        self.assertTrue(self.helper.ready())
+
+    def use(self, **options):
+        self.polyscriptor, self.upstream = self.upstream_for(**options)
+        self.helper.upstream = self.upstream
+        return self.task(self.connect())
+
+    def test_rejected_readings_rotate_at_the_bound(self):
+        task = self.use(pages_per_child=2)
+        lines = recorded_lines()
+        lines[1] |= {'text': '[Error: boom]', 'confidence': 0.0}
+        self.polyscriptor.done = {'lines': lines}
+        for _ in range(3):
+            _, settled, _ = self.read(task)
+            self.assertEqual(settled['failed'], 1)
+        print('rejected readings: loads', self.polyscriptor.loads, 'admitted', self.upstream.admitted, flush=True)
+        self.assertEqual((self.polyscriptor.loads, self.upstream.admitted), (2, 1))
+        self.assertTrue(self.helper.ready())
+
+    def test_abandoned_upload_does_not_block_rotation(self):
+        task = self.use(pages_per_child=2)
+        status, _ = self.helper.upload(self.original, 'image/jpeg')  # never submitted
+        self.assertEqual(status, 200)
+        with patch.object(helper, 'PICTURE_SECONDS', 0):
+            _, settled, result = self.read(task)
+        self.assertEqual(settled['done'], 1, result.get('reason'))
+        print('abandoned upload: loads', self.polyscriptor.loads, 'pictures', len(self.helper.pictures),
+              'files', list(self.upstream.uploads.iterdir()), flush=True)
+        self.assertEqual((self.polyscriptor.loads, self.helper.pictures), (2, {}))
+        self.assertEqual(list(self.upstream.uploads.iterdir()), [])
+
+    def test_failed_restart_settles_the_job_failed_and_the_worker_keeps_answering(self):
+        task = self.use(pages_per_child=1)
+
+        def stuck(timeout=None):
+            raise subprocess.TimeoutExpired('polyscriptor', timeout)
+        self.upstream.child = SimpleNamespace(pid=2 ** 22, poll=lambda: None, wait=stuck)
+        with patch.object(helper.os, 'killpg') as signalled:
+            _, settled, result = self.read(task)
+        self.assertEqual(settled['failed'], 1)
+        self.assertIsNone(self.store().load(self.path))
+        self.assertEqual(signalled.call_count, 2)  # TERM then KILL to our own child, then gave up
+        engines = httpx.get(self.origin + '/api/engines', trust_env=False).json()
+        status, _ = self.helper.submit({'image_id': 'x', 'model_id': 'crnn-russian',
+                                        'model_version': self.upstream.expected.version})
+        print('failed restart:', self.upstream.lost, '| worker alive', self.helper.worker.is_alive(),
+              '| ready', engines['models'][0]['ready'], '| submit', status, flush=True)
+        self.assertTrue(self.helper.worker.is_alive())
+        self.assertEqual((engines['models'][0]['ready'], status), (False, 409))
+
+    def test_changed_checkout_refuses_rotation_and_runs_nothing(self):
+        reported = {'revision': helper.UPSTREAM_REVISION}
+        task = self.use(pages_per_child=1, revision_of=lambda _: reported['revision'])
+        reported['revision'] = '0' * 40
+        _, settled, _ = self.read(task)
+        print('changed checkout:', self.upstream.lost, '| loads', self.polyscriptor.loads, flush=True)
+        self.assertEqual(settled['failed'], 1)
+        self.assertEqual(self.polyscriptor.loads, 1)  # no second load: nothing ran in a new child
+        self.assertIn('checkout changed', self.upstream.lost)
+
+    def test_zero_lines_is_not_an_empty_complete_reading(self):
+        task = self.task(self.connect())
+        self.polyscriptor.done = {'lines': [], 'segmentation': {'source': 'hpp', 'num_lines': 0, 'num_regions': 0}}
+        _, settled, result = self.read(task)
+        print('zero lines:', settled['failed'], result.get('reason'), flush=True)
+        self.assertEqual(settled['failed'], 1)
+        self.assertIsNone(result.get('result'))
+        self.assertIsNone(self.store().load(self.path))
         self.assertTrue(self.helper.ready())
 
     def test_clear_stale_removes_only_a_killed_helpers_folder(self):
@@ -284,11 +354,18 @@ class HelperReplay(PolyscriptorFixture):
         state.mkdir(mode=0o700)
         dead = subprocess.Popen([sys.executable, '-c', 'pass'])
         dead.wait()
-        for name, pid in (('run-dead', dead.pid), ('run-live', os.getpid())):
+        # An unrelated live process now holds the PID recorded as the dead helper's child.
+        unrelated = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], start_new_session=True)
+        self.addCleanup(unrelated.wait)
+        self.addCleanup(unrelated.kill)
+        for name, pid, child in (('run-dead', dead.pid, unrelated.pid), ('run-live', os.getpid(), None)):
             (state / name).mkdir()
-            (state / name / 'owner.json').write_text(json.dumps({'helper': pid, 'child': None}))
+            (state / name / 'owner.json').write_text(json.dumps({'helper': pid, 'child': child}))
         self.assertEqual(helper.clear_stale(state), ['run-dead'])
         self.assertEqual([item.name for item in state.iterdir()], ['run-live'])
+        time.sleep(0.5)
+        print('stale cleanup: unrelated process still running', unrelated.poll() is None, flush=True)
+        self.assertIsNone(unrelated.poll())
 
     def test_launcher_leaves_one_engine_private_uploads_and_no_expiry(self):
         spec = importlib.util.spec_from_file_location('launcher', helper.LAUNCHER)
