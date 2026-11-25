@@ -1,18 +1,23 @@
 """The Polyscriptor identity helper, through MultiWell's own Settings and Read text path.
 
-The recorded-response tests need no Polyscriptor: a stand-in replies with the
-shapes recorded from the stock server at 52524ed1. The live tests are opt-in:
+`HelperReplay` needs no Polyscriptor: it replays replies recorded from the
+helper's own Polyscriptor 52524ed1 child on 25 November 2026
+(`tests/fixtures/polyscriptor-52524ed1-crnn.json`, recorder in the design
+note), changing only identifiers, the checkpoint path and, where a test says
+so, one field. The live tests are opt-in and start the real thing:
 
-    MULTIWELL_POLYSCRIPTOR_LIVE=http://127.0.0.1:8767       # a stock Polyscriptor on loopback
+    MULTIWELL_POLYSCRIPTOR_LIVE=1
+    MULTIWELL_POLYSCRIPTOR_CHECKOUT=/abs/polyscriptor     # unmodified, at 52524ed1
+    MULTIWELL_POLYSCRIPTOR_PYTHON=/abs/venv/bin/python    # Polyscriptor's environment
     MULTIWELL_POLYSCRIPTOR_CHECKPOINT=/abs/a/best_model.pt  # symbols.txt beside it
-    MULTIWELL_POLYSCRIPTOR_OTHER_CHECKPOINT=/abs/b/best_model.pt
-    MULTIWELL_POLYSCRIPTOR_PAGE=/abs/page.png                # a made-up page model A can read
-    MULTIWELL_POLYSCRIPTOR_WORD=мельник                      # a word model A reads on that page
-
-The live tests end by evicting every Polyscriptor slot, so run them against a
-Polyscriptor that nobody else is using.
+    MULTIWELL_POLYSCRIPTOR_PAGE=/abs/page.png              # a made-up page the model reads
+    MULTIWELL_POLYSCRIPTOR_WORD=мельник                    # a word it reads on that page
+    MULTIWELL_POLYSCRIPTOR_STATE=/abs/state                # private folder, short path
+    MULTIWELL_POLYSCRIPTOR_OLDER=/abs/clone                # optional: a clone at another revision
 """
+from copy import deepcopy
 from hashlib import sha256
+import importlib.util
 from io import BytesIO
 import json
 import os
@@ -23,8 +28,8 @@ import subprocess
 import sys
 from threading import Thread
 import time
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
 from uuid import uuid4
 
 import httpx
@@ -36,76 +41,74 @@ from tests.test_polyscriptor import PolyscriptorFixture
 from tests.test_task_runner import ONE
 
 ENGINE = helper.ENGINE
-FALLBACK = 'Russian (6.92% CER)'
-LIVE = os.environ.get('MULTIWELL_POLYSCRIPTOR_LIVE')
 ROOT = Path(__file__).resolve().parents[1]
+RECORDED = json.loads((ROOT / 'tests/fixtures/polyscriptor-52524ed1-crnn.json').read_text())
+# The slotless status reply recorded in live-check-2026-11-25.md: another client's model.
+FALLBACK = {'loaded': True, 'engine_name': ENGINE, 'config': {'model_path': 'Russian (6.92% CER)'}, 'pool_key': None}
+LIVE = os.environ.get('MULTIWELL_POLYSCRIPTOR_LIVE')
 
 
-class RecordedPolyscriptor:
-    """Stock Polyscriptor 52524ed1 replies, as recorded, for one cookie session."""
+def recorded(method, route_start, status=None):
+    for call in RECORDED['calls']:
+        if call['method'] == method and call['route'].startswith(route_start) \
+                and (status is None or call['body'].get('status') == status):
+            return deepcopy(call['body'])
+    raise KeyError((method, route_start, status))
+
+
+class ReplayedPolyscriptor:
+    """Replies recorded from Polyscriptor 52524ed1, for one cookie session."""
 
     def __init__(self):
         self.session = str(uuid4())
-        self.slot = None              # what this session's pool key points at
-        self.images, self.jobs = {}, {}
-        self.uploads, self.submissions = [], []
+        self.slot = None
+        self.loads, self.uploads, self.submissions, self.polls = 0, [], [], {}
+        self.uploads_folder = None
         self.lose_slot_during_job = False
+        self.done = {}  # fields of the recorded "done" reply to replace
 
     def __call__(self, request):
-        path, body = request.url.path, request.content
+        path = request.url.path
         if request.headers.get('cookie') not in (None, f'polyscriptor_session={self.session}'):
             return self.reply(403, {'detail': 'Not your job'})
         if path == '/api/engine/load':
-            config = json.loads(body)['config']
-            model_path = config['custom_model_path']
-            self.slot = {'model_path': model_path}
-            return self.reply(200, {'success': True, 'load_time_s': 0.41, 'engine_name': ENGINE, 'reused': False,
-                                    'pool_key': f'{ENGINE}::{model_path}'})
+            checkpoint = json.loads(request.content)['config']['custom_model_path']
+            self.slot, self.loads = checkpoint, self.loads + 1
+            return self.reply(200, self.fill(recorded('POST', '/api/engine/load')))
         if path == '/api/engine/status':
-            if self.slot is None:  # the compatibility shim: another client's last-loaded model
-                return self.reply(200, {'loaded': True, 'engine_name': ENGINE, 'config': {'model_path': FALLBACK},
-                                        'pool_key': None})
-            return self.reply(200, {'loaded': True, 'engine_name': ENGINE, 'config': self.slot,
-                                    'pool_key': f"{ENGINE}::{self.slot['model_path']}"})
-        if path == '/api/engine/unload':
-            self.slot = None
-            return self.reply(200, {'success': True})
+            return self.reply(200, FALLBACK if self.slot is None else self.fill(recorded('GET', '/api/engine/status')))
         if path == '/api/image/upload':
-            raster = body.split(b'\r\n\r\n', 1)[1].rsplit(b'\r\n--', 1)[0]
+            raster = request.content.split(b'\r\n\r\n', 1)[1].rsplit(b'\r\n--', 1)[0]
             self.uploads.append(raster)
-            image_id = str(uuid4())
-            self.images[image_id] = raster
             with Image.open(BytesIO(raster)) as picture:
                 width, height = picture.size
-            return self.reply(200, {'image_id': image_id, 'width': width, 'height': height, 'filename': 'page.jpg'})
+            if self.uploads_folder is not None:  # the real server writes every upload to UPLOAD_DIR
+                (self.uploads_folder / f'{uuid4()}.jpg').write_bytes(raster)
+            return self.reply(200, recorded('POST', '/api/image/upload') | {
+                'image_id': str(uuid4()), 'width': width, 'height': height})
         if path == '/api/v1/jobs' and request.method == 'POST':
-            submitted = json.loads(body)
-            self.submissions.append(submitted)
+            self.submissions.append(json.loads(request.content))
             job_id = str(uuid4())
-            self.jobs[job_id] = 0
-            return self.reply(202, {'job_id': job_id, 'status': 'queued', 'queue_position': 1})
+            self.polls[job_id] = 0
+            return self.reply(202, recorded('POST', '/api/v1/jobs') | {'job_id': job_id})
         if path.startswith('/api/v1/jobs/'):
             job_id = path.rsplit('/', 1)[1]
             if request.method == 'DELETE':
                 return self.reply(200, {'job_id': job_id, 'status': 'cancelled'})
-            self.jobs[job_id] += 1
-            record = {'job_id': job_id, 'created': 1764079000.0, 'started': 1764079000.1, 'finished': None,
-                      'progress': {'current': 0, 'total': 2}, 'engine': ENGINE, 'error': None}
-            if self.jobs[job_id] == 1:
-                return self.reply(200, record | {'status': 'running'})
+            self.polls[job_id] += 1
+            if self.polls[job_id] == 1:
+                return self.reply(200, recorded('GET', '/api/v1/jobs/', 'running') | {'job_id': job_id})
             if self.lose_slot_during_job:
-                self.slot = None  # an eviction mid-job: the job ran on whatever was left
-            return self.reply(200, record | {
-                'status': 'done', 'finished': 1764079000.3, 'progress': {'current': 2, 'total': 2},
-                'segmentation': {'source': 'hpp', 'num_lines': 2, 'num_regions': 0},
-                'lines': [{'index': 0, 'text': 'Старый мельник', 'confidence': 0.985, 'bbox': [0, 6, 160, 40], 'region': 0},
-                          {'index': 1, 'text': 'вышел на дорогу', 'confidence': 0.979, 'bbox': [0, 52, 160, 90],
-                           'region': 0}]})
+                self.slot = None  # evicted while the job ran: it ran on whatever was left
+            return self.reply(200, recorded('GET', '/api/v1/jobs/', 'done') | {'job_id': job_id} | self.done)
         return self.reply(404, {'detail': 'Not Found'})
 
+    def fill(self, body):
+        return json.loads(json.dumps(body).replace(RECORDED['checkpoint_placeholder'], self.slot))
+
     def reply(self, status, value):
-        return httpx.Response(status, json=value,
-                              headers={'set-cookie': f'polyscriptor_session={self.session}; HttpOnly; Max-Age=7200; Path=/; SameSite=lax'})
+        return httpx.Response(status, json=value, headers={
+            'set-cookie': f'polyscriptor_session={self.session}; HttpOnly; Max-Age=7200; Path=/; SameSite=lax'})
 
 
 def checkpoint(folder, content):
@@ -115,18 +118,20 @@ def checkpoint(folder, content):
     return folder / 'best_model.pt'
 
 
-class HelperJourney(PolyscriptorFixture):
-    """MultiWell → helper (real HTTP on loopback) → recorded Polyscriptor."""
+def recorded_lines():
+    return recorded('GET', '/api/v1/jobs/', 'done')['lines']
+
+
+class HelperReplay(PolyscriptorFixture):
+    """MultiWell → helper (real HTTP on loopback) → replayed Polyscriptor replies."""
 
     def setUp(self):
         super().setUp()
-        folder = Path(os.path.realpath(self.base_path)) / 'operator-model'
-        self.checkpoint = checkpoint(folder, b'weights A')
-        self.polyscriptor = RecordedPolyscriptor()
-        self.upstream = helper.Upstream('http://127.0.0.1:8767', str(self.checkpoint), 'hpp',
-                                        transport=httpx.MockTransport(self.polyscriptor), inspect=False)
-        self.expected = self.upstream.provision()
-        self.addCleanup(self.upstream.close)
+        self.private = Path(os.path.realpath(self.base_path))
+        self.checkpoint = checkpoint(self.private / 'operator-model', b'weights A')
+        Image.new('RGB', (1000, 400), 'white').save(self.photo)  # the recorded page's size
+        self.original = self.photo.read_bytes()
+        self.polyscriptor, self.upstream = self.upstream_for()
         self.helper = helper.Helper(self.upstream, 'crnn-russian', 'Russian (CRNN-CTC)', ['print'], ['Cyrillic'])
         server = helper.serve(self.helper, 0)
         Thread(target=server.serve_forever, daemon=True).start()
@@ -135,94 +140,203 @@ class HelperJourney(PolyscriptorFixture):
         self.origin = f'http://127.0.0.1:{server.server_port}'
         self.draft = {'label': 'Polyscriptor helper', 'origin': self.origin, 'local': True}
 
+    def upstream_for(self, pages_per_child=helper.PAGES_PER_CHILD):
+        polyscriptor = ReplayedPolyscriptor()
+        upstream = helper.Upstream(None, None, str(self.checkpoint), 'hpp', str(self.private / f'state-{uuid4().hex[:6]}'),
+                                   transport=httpx.MockTransport(polyscriptor), pages_per_child=pages_per_child)
+        upstream.provision()
+        polyscriptor.uploads_folder = upstream.uploads
+        self.addCleanup(upstream.close)
+        return polyscriptor, upstream
+
     def connect(self):
-        checked = self.settings('check', self.draft)
-        model, = checked['models']
+        model, = self.settings('check', self.draft)['models']
         self.assertEqual((model['id'], model['version'], model['ready']),
                          ('crnn-russian', helper.weights_version(helper.checkpoint_files(self.checkpoint)), True))
         return self.settings('save', self.draft | {'id': 'ps-' + 'c' * 32})
 
+    def read(self, task):
+        run = self.start(task)
+        return run, self.work(run), self.result(run)
+
     def test_reads_a_page_with_model_and_image_identity(self):
         task = self.task(self.connect())
-        run = self.start(task)
-        self.assertEqual(self.work(run)['done'], 1, self.result(run).get('reason'))
+        run, settled, result = self.read(task)
+        self.assertEqual(settled['done'], 1, result.get('reason'))
         self.verb('acceptSample', runId=run)
         active = self.store().load(self.path).machine_entry('read_text')['active']
-        self.assertEqual(active['text'], 'Старый мельник\nвышел на дорогу')
+        self.assertEqual(active['text'], '\n'.join(line['text'] for line in recorded_lines()))
         recognition = active['recognition']
-        self.assertEqual((recognition['model_id'], recognition['model_version']), ('crnn-russian', self.expected.version))
-        # The bytes Polyscriptor received are the raster MultiWell recorded as read.
+        self.assertEqual((recognition['model_id'], recognition['model_version']), ('crnn-russian', self.upstream.expected.version))
         upload, = self.polyscriptor.uploads
         self.assertEqual(sha256(upload).hexdigest(), recognition['raster_revision'])
-        # The helper names segmentation and its own page; nothing from MultiWell's request reaches Polyscriptor.
         submitted, = self.polyscriptor.submissions
-        self.assertEqual(submitted['seg_method'], 'hpp')
-        self.assertEqual(set(submitted), {'image_id', 'seg_method', 'engine_config_overrides'})
-        # The operator's folder may change after start-up; the helper reads its private copy.
-        self.checkpoint.write_bytes(b'weights C')
+        self.assertEqual(submitted, {'image_id': submitted['image_id'], 'seg_method': 'hpp', 'engine_config_overrides': {}})
+        self.assertEqual(list(self.upstream.uploads.iterdir()), [])  # the page Polyscriptor wrote is gone
+        self.checkpoint.write_bytes(b'weights C')  # the operator's folder may change; the helper reads its copy
         self.assertTrue(self.helper.ready())
         self.assertEqual(self.photo.read_bytes(), self.original)
 
-    def test_slot_lost_during_a_job_fails_it_and_later_jobs(self):
+    def test_slot_lost_during_a_job_fails_it_and_latches_not_ready(self):
         task = self.task(self.connect())
         self.polyscriptor.lose_slot_during_job = True
-        run = self.start(task)
-        self.assertEqual(self.work(run)['failed'], 1)
-        self.assertIn('failed to read', self.result(run)['reason'])
+        _, settled, result = self.read(task)
+        self.assertEqual(settled['failed'], 1)
+        self.assertIn('failed to read', result['reason'])
         self.assertIsNone(self.store().load(self.path))
         self.assertFalse(self.helper.ready())
-        # Later work stops before any page leaves MultiWell.
         self.polyscriptor.lose_slot_during_job = False
         uploads = len(self.polyscriptor.uploads)
-        again = self.start(task)
-        self.assertEqual(self.work(again)['failed'], 1)
-        self.assertIn('no longer ready', self.result(again)['reason'])
+        _, settled, result = self.read(task)
+        self.assertEqual(settled['failed'], 1)
+        self.assertIn('no longer ready', result['reason'])
         self.assertEqual(len(self.polyscriptor.uploads), uploads)
 
     def test_requests_for_another_model_and_a_changed_private_copy_are_refused(self):
         task = self.task(self.connect())
         status, picture = self.helper.upload(self.original, 'image/jpeg')
         self.assertEqual((status, picture['image_sha256']), (200, sha256(self.original).hexdigest()))
-        for model_id, version in (('crnn-russian', 'sha256:' + '0' * 64), ('another-model', self.expected.version)):
+        for model_id, version in (('crnn-russian', 'sha256:' + '0' * 64), ('another-model', self.upstream.expected.version)):
             status, _ = self.helper.submit({'image_id': picture['image_id'], 'model_id': model_id, 'model_version': version})
             self.assertEqual(status, 409)
-        (self.upstream.private / 'best_model.pt').write_bytes(b'weights D')
-        run = self.start(task)
-        self.assertEqual(self.work(run)['failed'], 1)
+        (self.upstream.files[0]).write_bytes(b'weights D')
+        _, settled, _ = self.read(task)
+        self.assertEqual(settled['failed'], 1)
         self.assertEqual(self.polyscriptor.submissions, [])
         self.assertIn('checkpoint on disk changed', self.upstream.lost)
 
+    def test_failed_line_signatures_refuse_the_reading(self):
+        # From the source: PyLaia's inference error is ("", 0.0); the wrapper's is "[Error: …]" or
+        # "[Model not loaded]" with 0.0; a successful blank line is also ("", 0.0). Readable text,
+        # brackets included, has a confidence above zero.
+        good = {'index': 0, 'text': '[sic] Старый мельник', 'confidence': 0.91, 'bbox': [0, 60, 1000, 105], 'region': 0}
+        cases = {'inference error or blank line': {'text': '', 'confidence': 0.0},
+                 'wrapper error': {'text': '[Error: CUDA out of memory]', 'confidence': 0.0},
+                 'model not loaded': {'text': '[Model not loaded]', 'confidence': 0.0},
+                 'no confidence': {'text': 'Старый', 'confidence': None}}
+        for name, change in cases.items():
+            self.assertEqual(helper.failed_lines([good, good | change | {'index': 1}]), [good | change | {'index': 1}], name)
+        self.assertEqual(helper.failed_lines([good]), [])
 
-@unittest.skipUnless(LIVE, 'Live Polyscriptor helper check needs a stock Polyscriptor on loopback')
+        task = self.task(self.connect())
+        for name, change in cases.items():
+            with self.subTest(name):
+                lines = recorded_lines()
+                lines[1] |= change
+                self.polyscriptor.done = {'lines': lines}
+                _, settled, result = self.read(task)
+                self.assertEqual(settled['failed'], 1)
+                self.assertIsNone(result.get('result'))
+                self.assertIsNone(self.store().load(self.path))
+                self.assertTrue(self.helper.ready())  # one bad page does not strand the model
+        lines = recorded_lines()
+        lines[0] |= {'text': '[sic] ' + lines[0]['text']}
+        self.polyscriptor.done = {'lines': lines}
+        _, settled, result = self.read(task)
+        self.assertEqual(settled['done'], 1, result.get('reason'))
+        self.assertTrue(result['result']['text'].startswith('[sic] '))
+
+    def test_engine_or_segmentation_mismatch_latches_not_ready(self):
+        task = self.task(self.connect())
+        for change in ({'engine': 'Kraken'}, {'segmentation': {'source': 'kraken', 'num_lines': 4, 'num_regions': 0}}):
+            with self.subTest(change=change):
+                self.polyscriptor.done = change
+                _, settled, result = self.read(task)
+                self.assertEqual(settled['failed'], 1)
+                self.assertFalse(self.helper.ready())
+                self.assertIn('another engine or segmentation', self.upstream.lost)
+                self.upstream.lost, self.polyscriptor.done = None, {}  # restart the helper, in effect
+
+    def test_lost_session_changed_config_or_stopped_child_latch_not_ready(self):
+        for name in ('session', 'config', 'child'):
+            with self.subTest(name):
+                polyscriptor, upstream = self.upstream_for()
+                if name == 'session':
+                    polyscriptor.session = str(uuid4())  # Polyscriptor restarted or expired the session
+                    polyscriptor.slot = str(upstream.files[0])
+                    with self.assertRaises(helper.Refused):
+                        upstream.verify()
+                    self.assertTrue(upstream.lost)
+                    continue
+                if name == 'config':
+                    real = polyscriptor.fill
+                    polyscriptor.fill = lambda body: real(body) | ({'config': body['config'] | {'enable_spaces': False}}
+                                                                   if 'config' in body else {})
+                else:
+                    upstream.child = SimpleNamespace(poll=lambda: -9, pid=0)
+                with self.assertRaises(helper.Refused):
+                    upstream.verify()
+                self.assertTrue(upstream.lost)
+
+    def test_restart_after_the_page_bound_reloads_between_jobs(self):
+        self.polyscriptor, self.upstream = self.upstream_for(pages_per_child=2)
+        self.helper.upstream = self.upstream
+        task = self.task(self.connect())
+        for _ in range(3):
+            _, settled, result = self.read(task)
+            self.assertEqual(settled['done'], 1, result.get('reason'))
+        self.assertEqual(self.polyscriptor.loads, 2)  # start-up, then once after the second page
+        self.assertEqual(self.upstream.pages, 1)
+        self.assertTrue(self.helper.ready())
+
+    def test_clear_stale_removes_only_a_killed_helpers_folder(self):
+        state = self.private / 'stale-state'
+        state.mkdir(mode=0o700)
+        dead = subprocess.Popen([sys.executable, '-c', 'pass'])
+        dead.wait()
+        for name, pid in (('run-dead', dead.pid), ('run-live', os.getpid())):
+            (state / name).mkdir()
+            (state / name / 'owner.json').write_text(json.dumps({'helper': pid, 'child': None}))
+        self.assertEqual(helper.clear_stale(state), ['run-dead'])
+        self.assertEqual([item.name for item in state.iterdir()], ['run-live'])
+
+    def test_launcher_leaves_one_engine_private_uploads_and_no_expiry(self):
+        spec = importlib.util.spec_from_file_location('launcher', helper.LAUNCHER)
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        server = SimpleNamespace(UPLOAD_DIR=Path('web/uploads'), _load_startup_config=lambda: {'default_engine': 'OpenWebUI'},
+                                 _SLOT_IDLE_TTL_SECONDS=6 * 3600, _SESSION_TTL_SECONDS=7200,
+                                 _ENGINE_FACTORY={ENGINE: 1, 'OpenWebUI': 2, 'Commercial APIs': 3, 'Qwen3-VL': 4})
+        self.assertEqual(launcher.configure(server, ENGINE, '/private/uploads'), [ENGINE])
+        self.assertEqual((server.UPLOAD_DIR, server._load_startup_config()), (Path('/private/uploads'), {}))
+        self.assertGreater(min(server._SLOT_IDLE_TTL_SECONDS, server._SESSION_TTL_SECONDS), 10 * 365 * 86400)
+
+
+def _env(name):
+    return os.environ[f'MULTIWELL_POLYSCRIPTOR_{name}']
+
+
+@unittest.skipUnless(LIVE, 'Live Polyscriptor helper check needs an unmodified Polyscriptor checkout')
 class LiveHelper(PolyscriptorFixture):
-    """MultiWell → `python -m rag_worker.polyscriptor_helper` → a real, unmodified Polyscriptor."""
+    """MultiWell → `python -m rag_worker.polyscriptor_helper` → its own Polyscriptor child."""
+
+    @classmethod
+    def command(cls, port, **changes):
+        options = {'--polyscriptor-checkout': _env('CHECKOUT'), '--polyscriptor-python': _env('PYTHON'),
+                   '--checkpoint': _env('CHECKPOINT'), '--state-dir': _env('STATE'), '--port': str(port),
+                   '--model-id': 'crnn-russian', '--model-name': 'Russian (CRNN-CTC)', '--pages-per-child': '2'} | changes
+        return [sys.executable, '-B', '-m', 'rag_worker.polyscriptor_helper',
+                *[part for pair in options.items() for part in pair], '--material', 'print']
 
     @classmethod
     def setUpClass(cls):
-        cls.a = Path(os.environ['MULTIWELL_POLYSCRIPTOR_CHECKPOINT'])
-        cls.b = Path(os.environ['MULTIWELL_POLYSCRIPTOR_OTHER_CHECKPOINT'])
-        cls.page = Path(os.environ['MULTIWELL_POLYSCRIPTOR_PAGE'])
-        cls.word = os.environ['MULTIWELL_POLYSCRIPTOR_WORD']
         with socket.socket() as probe:
             probe.bind(('127.0.0.1', 0))
-            port = probe.getsockname()[1]
-        cls.helper = subprocess.Popen(
-            [sys.executable, '-B', '-m', 'rag_worker.polyscriptor_helper', '--polyscriptor', LIVE, '--port', str(port),
-             '--checkpoint', str(cls.a), '--model-id', 'crnn-russian', '--model-name', 'Russian (CRNN-CTC)',
-             '--material', 'print', '--script', 'Cyrillic'],
-            cwd=ROOT, stderr=subprocess.PIPE, text=True)
+            cls.port = probe.getsockname()[1]
+        cls.helper = subprocess.Popen(cls.command(cls.port), cwd=ROOT, stderr=subprocess.PIPE, text=True)
         line = cls.helper.stderr.readline()
         print(line.strip(), flush=True)
         if 'serving' not in line:
             cls.helper.wait(10)
             raise AssertionError(line + cls.helper.stderr.read())
-        cls.helper_origin = f'http://127.0.0.1:{port}'
-        cls.version = helper.weights_version(helper.checkpoint_files(cls.a))
+        cls.helper_origin = f'http://127.0.0.1:{cls.port}'
+        cls.version = helper.weights_version(helper.checkpoint_files(Path(_env('CHECKPOINT'))))
+        cls.run_folder, = Path(_env('STATE')).glob(f'run-{cls.helper.pid}-*')
 
     @classmethod
     def tearDownClass(cls):
         cls.helper.terminate()
-        cls.helper.wait(20)
+        cls.helper.wait(30)
         cls.helper.stderr.close()
 
     def setUp(self):
@@ -230,86 +344,110 @@ class LiveHelper(PolyscriptorFixture):
         self.origin = self.helper_origin
         self.draft = {'label': 'Polyscriptor helper', 'origin': self.origin, 'local': True}
         self.photo = self.one / 'made-up-page.png'
-        shutil.copyfile(self.page, self.photo)
+        shutil.copyfile(_env('PAGE'), self.photo)
         self.original = self.photo.read_bytes()
         self.path = f'{ONE}/{self.photo.name}'
 
-    def read_through_multiwell(self, task):
-        run = self.start(task)
-        settled = self.work(run)
-        return run, settled, self.result(run)
+    def child(self):
+        return json.loads((self.run_folder / 'owner.json').read_text())['child']
 
-    def other_session_read(self, client, raster):
-        upload = client.post('/api/image/upload', files={'file': ('page.png', raster, 'image/png')}).json()
-        job = client.post('/api/v1/jobs', json={'image_id': upload['image_id'], 'seg_method': 'hpp'}).json()
-        while (answer := client.get(f"/api/v1/jobs/{job['job_id']}").json())['status'] in ('queued', 'running'):
-            time.sleep(0.2)
-        return '\n'.join(line['text'] for line in answer.get('lines', []))
+    def read(self):
+        self.settings('save', self.draft | {'id': 'ps-' + uuid4().hex})
+        row = self.http.get('/api/desktop/polyscriptor').json()['connections'][-1]
+        run = self.start(self.task(row))
+        return run, self.work(run), self.result(run)
+
+    def test_0_start_up_refusals(self):
+        older = os.environ.get('MULTIWELL_POLYSCRIPTOR_OLDER')
+        snapshot = next(Path(_env('CHECKPOINT')).parents[2].glob('hf-home/hub/models--*/snapshots/*/best_model.pt'))
+        cases = [('not a Polyscriptor checkout', {'--polyscriptor-checkout': str(ROOT)}),
+                 ('checkpoint through a link', {'--checkpoint': str(snapshot)})]
+        if older:
+            cases.append(('untested revision', {'--polyscriptor-checkout': older}))
+        for name, change in cases:
+            refused = subprocess.run(self.command(self.port + 1, **change), cwd=ROOT, capture_output=True, text=True,
+                                     timeout=120)
+            print('refusal', name, refused.returncode, refused.stderr.strip(), flush=True)
+            self.assertEqual(refused.returncode, 2)
 
     def test_1_check_connection_and_read_a_page(self):
         models = ps.check('Polyscriptor helper', self.origin, True)['models']
         print('check', json.dumps(models, ensure_ascii=False), flush=True)
-        self.assertEqual([(row['id'], row['version'], row['ready']) for row in models],
-                         [('crnn-russian', self.version, True)])
-        stock = None
-        try:
-            ps.check('Stock Polyscriptor', LIVE, True)
-        except Exception as error:  # noqa: BLE001
-            stock = str(error)
-        print('stock', stock, flush=True)
-        self.assertIn('compatible Polyscriptor', stock)
-
-        self.settings('save', self.draft | {'id': 'ps-' + 'd' * 32})
-        row, = self.http.get('/api/desktop/polyscriptor').json()['connections']
-        run, settled, result = self.read_through_multiwell(self.task(row))
+        self.assertEqual([(row['id'], row['version'], row['ready']) for row in models], [('crnn-russian', self.version, True)])
+        run, settled, result = self.read()
         self.assertEqual(settled['done'], 1, result.get('reason'))
         self.verb('acceptSample', runId=run)
         active = self.store().load(self.path).machine_entry('read_text')['active']
         recognition = active['recognition']
         print('read', json.dumps({'text': active['text'], **{key: recognition.get(key) for key in (
             'engine', 'model_id', 'model_version', 'raster_revision', 'engine_version')}}, ensure_ascii=False), flush=True)
-        self.assertIn(self.word, active['text'])
+        self.assertIn(_env('WORD'), active['text'])
         self.assertEqual((recognition['model_id'], recognition['model_version']), ('crnn-russian', self.version))
-        self.assertEqual(recognition['engine_version'], ps.UPSTREAM_REVISION)
-        self.assertTrue(recognition['raster_revision'])
         self.assertEqual(len(recognition['layout']['lines']), 4)
+        self.assertEqual(list((self.run_folder / 'uploads').iterdir()), [])
         self.assertEqual(self.photo.read_bytes(), self.original)
 
-    def test_2_another_session_cannot_change_a_reading_or_slip_one_through(self):
-        self.settings('save', self.draft | {'id': 'ps-' + 'e' * 32})
-        row, = self.http.get('/api/desktop/polyscriptor').json()['connections']
-        task = self.task(row)
-        _, settled, first = self.read_through_multiwell(task)
-        self.assertEqual(settled['done'], 1, first.get('reason'))
+    def test_2_child_has_no_route_off_the_mac_no_tcp_and_no_hosted_engine(self):
+        child = self.child()
+        tcp = subprocess.run(['/usr/sbin/lsof', '-nP', '-a', '-p', str(child), '-iTCP'], capture_output=True, text=True)
+        print('child tcp sockets', repr(tcp.stdout.strip()), flush=True)
+        self.assertEqual(tcp.stdout.strip(), '')
+        print('run folder mode', oct(self.run_folder.stat().st_mode & 0o777), flush=True)
+        self.assertEqual(self.run_folder.stat().st_mode & 0o077, 0)
 
-        with httpx.Client(base_url=LIVE, trust_env=False, timeout=120) as other:
-            loaded = other.post('/api/engine/load', json={'engine_name': ENGINE, 'config': {
-                'model_path': '__custom__', 'custom_model_path': str(self.b)}}).json()
-            other_text = self.other_session_read(other, self.original)
-            print('other session', json.dumps({'pool_key': loaded['pool_key'].rsplit('/', 2)[-2:],
-                                               'text': other_text}, ensure_ascii=False), flush=True)
-            self.assertNotEqual(other_text, first['result']['text'])
+        probe = ('import socket,sys\n'
+                 'for target in [("1.1.1.1", 443), ("127.0.0.1", int(sys.argv[1]))]:\n'
+                 '    try: socket.create_connection(target, timeout=5).close(); print(target, "connected")\n'
+                 '    except OSError as error: print(target, "refused", type(error).__name__, error.errno)\n'
+                 'try: socket.getaddrinfo("example.com", 443); print("dns resolved")\n'
+                 'except OSError as error: print("dns refused", type(error).__name__)\n')
+        home = str(self.run_folder / 'home')
+        command, env = helper.sandboxed(home, [_env('PYTHON'), '-I', '-c', probe, str(self.port)])
+        inside = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60).stdout
+        outside = subprocess.run([_env('PYTHON'), '-I', '-c', probe, str(self.port)], capture_output=True, text=True,
+                                 timeout=60).stdout
+        print('sandboxed probe', inside.strip().replace('\n', ' | '), flush=True)
+        print('unsandboxed probe', outside.strip().replace('\n', ' | '), flush=True)
+        self.assertIn(f"('127.0.0.1', {self.port}) connected", outside)
+        self.assertNotIn('connected', inside)
+        self.assertIn('dns refused', inside)
 
-            _, settled, second = self.read_through_multiwell(task)
-            print('after other load', json.dumps({'text': second['result']['text'],
-                  'model_version': second['result']['recognition']['model_version']}, ensure_ascii=False), flush=True)
-            self.assertEqual(settled['done'], 1, second.get('reason'))
-            self.assertEqual(second['result']['text'], first['result']['text'])
-            self.assertEqual(second['result']['recognition']['model_version'], self.version)
+        with httpx.Client(transport=httpx.HTTPTransport(uds=str(self.run_folder / 's')), base_url='http://127.0.0.1',
+                          trust_env=False, timeout=60) as other:
+            for engine, config in (('OpenWebUI', {'api_key': 'not-a-key', 'model': 'x'}),
+                                   ('Commercial APIs', {'provider': 'openai', 'api_key': 'not-a-key', 'model': 'x'})):
+                answer = other.post('/api/engine/load', json={'engine_name': engine, 'config': config})
+                print('hosted load', engine, answer.status_code, answer.text[:120], flush=True)
+                self.assertNotEqual(answer.status_code, 200)
+        models = ps.check('Polyscriptor helper', self.origin, True)['models']
+        self.assertEqual([m['ready'] for m in models], [True])
 
-            # Unload everything, then load model B: a session without a slot now falls back to B.
-            self.assertEqual(other.post('/api/admin/evict-all').status_code, 200)
-            other.post('/api/engine/load', json={'engine_name': ENGINE, 'config': {
-                'model_path': '__custom__', 'custom_model_path': str(self.b)}}).raise_for_status()
-            _, settled, third = self.read_through_multiwell(task)
-            print('after evict', json.dumps({'failed': settled['failed'], 'reason': third.get('reason')}), flush=True)
-            self.assertEqual(settled['failed'], 1)
-            self.assertIsNone(third.get('result'))
-            models = ps.check('Polyscriptor helper', self.origin, True)['models']
-            print('check after evict', json.dumps([(m['id'], m['ready']) for m in models]), flush=True)
-            self.assertEqual([m['ready'] for m in models], [False])
-            other.post('/api/engine/unload')
-        self.assertEqual(self.photo.read_bytes(), self.original)
+    def test_3_uploads_are_private_and_removed_and_the_child_restarts_after_the_bound(self):
+        raster = Path(_env('PAGE')).read_bytes()
+        self.__class__.started_child = self.child()
+        with httpx.Client(base_url=self.origin, trust_env=False, timeout=60) as client:
+            picture = client.post('/api/image/upload', files={'file': ('page.png', raster, 'image/png')}).json()
+            written = list((self.run_folder / 'uploads').iterdir())
+            print('upload', picture['image_sha256'] == sha256(raster).hexdigest(),
+                  [oct(item.stat().st_mode & 0o777) for item in written], flush=True)
+            self.assertEqual([item.stat().st_mode & 0o077 for item in written], [0])
+            job = client.post('/api/v1/jobs', json={'image_id': picture['image_id'], 'model_id': 'crnn-russian',
+                                                    'model_version': self.version}).json()
+            while (answer := client.get(f"/api/v1/jobs/{job['job_id']}").json())['status'] in ('queued', 'running'):
+                time.sleep(0.2)
+            self.assertEqual(answer['status'], 'done')
+            self.assertEqual(list((self.run_folder / 'uploads').iterdir()), [])
+        # That was the second page with --pages-per-child 2: the helper restarted its child before
+        # reporting it done, so the next page runs in a fresh Polyscriptor.
+        after = self.child()
+        before = self.started_child
+        self.assertNotEqual(before, after)
+        run, settled, result = self.read()
+        print('restart', before, '->', after, json.dumps({'text': result['result']['text'][:30],
+              'model_version': result['result']['recognition']['model_version']}, ensure_ascii=False), flush=True)
+        self.assertEqual(settled['done'], 1, result.get('reason'))
+        self.assertEqual(result['result']['recognition']['model_version'], self.version)
+        self.assertIn(_env('WORD'), result['result']['text'])
 
 
 if __name__ == '__main__':

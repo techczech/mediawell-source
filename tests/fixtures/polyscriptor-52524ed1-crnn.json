@@ -1,0 +1,202 @@
+{
+ "polyscriptor": "52524ed1f7b32c3b983e6533c442cbe197e34fb0",
+ "page": "made-up printed Russian page, 1000 x 400",
+ "checkpoint_placeholder": "{checkpoint}",
+ "calls": [
+  {
+   "method": "POST",
+   "route": "/api/engine/load",
+   "request": {
+    "engine_name": "CRNN-CTC (PyLaia-inspired)",
+    "config": {
+     "model_path": "__custom__",
+     "custom_model_path": "{checkpoint}"
+    }
+   },
+   "status": 200,
+   "body": {
+    "success": true,
+    "load_time_s": 0.02,
+    "engine_name": "CRNN-CTC (PyLaia-inspired)",
+    "reused": false,
+    "pool_key": "CRNN-CTC (PyLaia-inspired)::{checkpoint}"
+   }
+  },
+  {
+   "method": "GET",
+   "route": "/api/engine/status",
+   "request": null,
+   "status": 200,
+   "body": {
+    "loaded": true,
+    "engine_name": "CRNN-CTC (PyLaia-inspired)",
+    "config": {
+     "model_path": "{checkpoint}"
+    },
+    "pool_key": "CRNN-CTC (PyLaia-inspired)::{checkpoint}"
+   }
+  },
+  {
+   "method": "GET",
+   "route": "/api/engine/status",
+   "request": null,
+   "status": 200,
+   "body": {
+    "loaded": true,
+    "engine_name": "CRNN-CTC (PyLaia-inspired)",
+    "config": {
+     "model_path": "{checkpoint}"
+    },
+    "pool_key": "CRNN-CTC (PyLaia-inspired)::{checkpoint}"
+   }
+  },
+  {
+   "method": "POST",
+   "route": "/api/image/upload",
+   "request": null,
+   "status": 200,
+   "body": {
+    "image_id": "e1d23c4e-8957-45cc-8cfa-2e8417609143",
+    "width": 1000,
+    "height": 400,
+    "filename": "page.png"
+   }
+  },
+  {
+   "method": "GET",
+   "route": "/api/engine/status",
+   "request": null,
+   "status": 200,
+   "body": {
+    "loaded": true,
+    "engine_name": "CRNN-CTC (PyLaia-inspired)",
+    "config": {
+     "model_path": "{checkpoint}"
+    },
+    "pool_key": "CRNN-CTC (PyLaia-inspired)::{checkpoint}"
+   }
+  },
+  {
+   "method": "POST",
+   "route": "/api/v1/jobs",
+   "request": {
+    "image_id": "e1d23c4e-8957-45cc-8cfa-2e8417609143",
+    "seg_method": "hpp",
+    "engine_config_overrides": {}
+   },
+   "status": 202,
+   "body": {
+    "job_id": "de9bc9f9-88c6-471b-8d66-ab3b9697a6b8",
+    "status": "queued",
+    "queue_position": 1
+   }
+  },
+  {
+   "method": "GET",
+   "route": "/api/v1/jobs/de9bc9f9-88c6-471b-8d66-ab3b9697a6b8",
+   "request": null,
+   "status": 200,
+   "body": {
+    "job_id": "de9bc9f9-88c6-471b-8d66-ab3b9697a6b8",
+    "status": "running",
+    "created": 1795621736.1881459,
+    "started": 1795621736.188214,
+    "finished": null,
+    "progress": {
+     "current": 0,
+     "total": 0
+    },
+    "engine": "CRNN-CTC (PyLaia-inspired)",
+    "error": null
+   }
+  },
+  {
+   "method": "GET",
+   "route": "/api/v1/jobs/de9bc9f9-88c6-471b-8d66-ab3b9697a6b8",
+   "request": null,
+   "status": 200,
+   "body": {
+    "job_id": "de9bc9f9-88c6-471b-8d66-ab3b9697a6b8",
+    "status": "done",
+    "created": 1795621736.1881459,
+    "started": 1795621736.188214,
+    "finished": 1795621736.3689542,
+    "progress": {
+     "current": 4,
+     "total": 4
+    },
+    "engine": "CRNN-CTC (PyLaia-inspired)",
+    "error": null,
+    "segmentation": {
+     "source": "hpp",
+     "num_lines": 4,
+     "num_regions": 0
+    },
+    "lines": [
+     {
+      "index": 0,
+      "text": "Старый мельник вышел на дорогу",
+      "confidence": 0.985425756374995,
+      "bbox": [
+       0,
+       60,
+       1000,
+       105
+      ],
+      "region": 0
+     },
+     {
+      "index": 1,
+      "text": "и дото смотрел на темное поле.",
+      "confidence": 0.9858102818330129,
+      "bbox": [
+       0,
+       132,
+       1000,
+       171
+      ],
+      "region": 0
+     },
+     {
+      "index": 2,
+      "text": "Ветер принес запах дождя",
+      "confidence": 0.9789793789386749,
+      "bbox": [
+       0,
+       200,
+       1000,
+       245
+      ],
+      "region": 0
+     },
+     {
+      "index": 3,
+      "text": "и далский звон колокола.",
+      "confidence": 0.9592251032590866,
+      "bbox": [
+       0,
+       270,
+       1000,
+       309
+      ],
+      "region": 0
+     }
+    ]
+   }
+  },
+  {
+   "method": "GET",
+   "route": "/api/engine/status",
+   "request": null,
+   "status": 200,
+   "body": {
+    "loaded": true,
+    "engine_name": "CRNN-CTC (PyLaia-inspired)",
+    "config": {
+     "model_path": "{checkpoint}"
+    },
+    "pool_key": "CRNN-CTC (PyLaia-inspired)::{checkpoint}"
+   }
+  }
+ ]
+}
