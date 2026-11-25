@@ -17,11 +17,16 @@ import sys
 from threading import Event
 sys.path.insert(0, sys.argv[1])
 from tests.test_polyscriptor import fake_server, OFFER
-with fake_server(OFFER | {'id': 'reader-a', 'name': 'Reader A'}, 'Amber lighthouse') as (_, a):
-    with fake_server(OFFER | {'id': 'reader-b', 'name': 'Reader B'}, 'Cobalt harbour') as (_, b):
+
+def trace(model, method, route, status):
+    with open(sys.argv[2], 'a', encoding='utf-8') as log:
+        print(json.dumps([model, method, route, status]), file=log)
+
+with fake_server(OFFER | {'id': 'reader-a', 'name': 'Reader A'}, 'Amber lighthouse', on_reply=trace) as (_, a):
+    with fake_server(OFFER | {'id': 'reader-b', 'name': 'Reader B'}, 'Cobalt harbour', on_reply=trace) as (_, b):
         print(json.dumps([a, b]), flush=True)
         Event().wait()
-`, repo], { ...runtime.spec.env, SESSION_SEARCH_DATA: path.join(root, 'fake-data') });
+`, repo, path.join(root, 'fake-http.log')], { ...runtime.spec.env, SESSION_SEARCH_DATA: path.join(root, 'fake-data') });
   return new Promise((resolve, reject) => {
     const lines = readline.createInterface({ input: child.stdout });
     const timer = setTimeout(() => finish(new Error('The fake readers did not start.')), 15_000);
