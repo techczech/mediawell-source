@@ -34,7 +34,7 @@ JOB_PATH = '/api/v1/jobs/' + JOB
 
 
 @contextmanager
-def fake_server(offer=OFFER, first_line="Amber lighthouse"):
+def fake_server(offer=OFFER, first_line="Amber lighthouse", *, on_reply=None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_):
             pass
@@ -48,6 +48,8 @@ def fake_server(offer=OFFER, first_line="Amber lighthouse"):
                 self.send_header(name, content)
             self.end_headers()
             self.wfile.write(raw)
+            if on_reply is not None:
+                on_reply(offer['id'], self.command, self.path, status)
 
         def do_GET(self):
             server.requests.append(('GET', self.path))

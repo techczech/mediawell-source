@@ -5,6 +5,7 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const readline = require('node:readline');
+const { pathToFileURL } = require('node:url');
 
 const repo = path.resolve(__dirname, '../..');
 
@@ -16,11 +17,16 @@ import sys
 from threading import Event
 sys.path.insert(0, sys.argv[1])
 from tests.test_polyscriptor import fake_server, OFFER
-with fake_server(OFFER | {'id': 'reader-a', 'name': 'Reader A'}, 'Amber lighthouse') as (_, a):
-    with fake_server(OFFER | {'id': 'reader-b', 'name': 'Reader B'}, 'Cobalt harbour') as (_, b):
+
+def trace(model, method, route, status):
+    with open(sys.argv[2], 'a', encoding='utf-8') as log:
+        print(json.dumps([model, method, route, status]), file=log)
+
+with fake_server(OFFER | {'id': 'reader-a', 'name': 'Reader A'}, 'Amber lighthouse', on_reply=trace) as (_, a):
+    with fake_server(OFFER | {'id': 'reader-b', 'name': 'Reader B'}, 'Cobalt harbour', on_reply=trace) as (_, b):
         print(json.dumps([a, b]), flush=True)
         Event().wait()
-`, repo], { ...runtime.spec.env, SESSION_SEARCH_DATA: path.join(root, 'fake-data') });
+`, repo, path.join(root, 'fake-http.log')], { ...runtime.spec.env, SESSION_SEARCH_DATA: path.join(root, 'fake-data') });
   return new Promise((resolve, reject) => {
     const lines = readline.createInterface({ input: child.stdout });
     const timer = setTimeout(() => finish(new Error('The fake readers did not start.')), 15_000);
@@ -102,8 +108,9 @@ async function compare({ window, runtime, support, root }) {
   await select('.pt-task-main select:has(option[value="read_text"])', 'read_text');
   await select('.pt-task-needs label:first-of-type select', models[0].id.split('/')[0]);
   await select('.pt-task-needs label:last-of-type select', `${models[0].source}:${models[0].id}`);
-  await until(`[...document.querySelectorAll('.pt-task-main select option')].some(option => option.textContent === 'sample.png')`, 'the sample in the vault');
-  const picture = await js(`[...document.querySelectorAll('.pt-task-main select option')].find(option => option.textContent === 'sample.png')?.value`);
+  const samplePath = `[...document.querySelectorAll('.pt-task-main select option')].find(option => option.value.endsWith('/sample.png'))?.value`;
+  await until(samplePath, 'the sample in the vault');
+  const picture = await js(samplePath);
   assert.ok(picture?.endsWith('/sample.png'));
   await select('.pt-task-main select:has(option[value=' + JSON.stringify(picture) + '])', picture);
 
@@ -112,8 +119,12 @@ async function compare({ window, runtime, support, root }) {
     await until(`document.querySelector('[aria-label="Sample page"] img')?.naturalWidth > 0`, 'the source preview');
     await until(`document.querySelector('[aria-labelledby="sample-candidate-A"]')?.textContent.includes('Amber lighthouse')`, 'the first reading');
   };
-  const rasterCount = () => Number(execFileSync('/usr/bin/sqlite3', ['-readonly',
-    path.join(support, 'vaults/indexes', vaultId, 'session-search.sqlite3'), 'SELECT count(*) FROM task_comparison_page'], { encoding: 'utf8' }).trim());
+  const ledger = pathToFileURL(path.join(support, 'vaults/indexes', vaultId, 'session-search.sqlite3'));
+  // Apple's SQLite needs to reopen WAL side files. Query-only still prevents table writes.
+  ledger.searchParams.set('mode', 'rw');
+  const rasterCount = () => Number(execFileSync('/usr/bin/sqlite3', [
+    '-cmd', 'PRAGMA query_only=ON', ledger.href, 'SELECT count(*) FROM task_comparison_page',
+  ], { encoding: 'utf8' }).trim());
   await firstReading();
   assert.equal(rasterCount(), 1);
   await click('Back to task');

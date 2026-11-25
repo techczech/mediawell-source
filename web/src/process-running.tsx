@@ -191,6 +191,14 @@ export function RunningView({ vault, vaultName, work, view, go, back, calls, onO
   const elsewhere = blocker && blocker.vaultId !== vault ? blocker : null;
   const show = showJob(blocker, vault, work.tasks, go, onOpenVault);
   const review = line?.counts?.review ?? 0;
+  const finishedReading = run?.state === 'finished' && run.done > 0 && line?.task.output.kind === 'read_text' ? run.runId : null;
+  const refreshed = useRef<string | null>(null);
+  useEffect(() => {
+    // A page run can finish before the task list ever sees it running.
+    if (!finishedReading || review || refreshed.current === finishedReading) return;
+    refreshed.current = finishedReading;
+    void work.reload();
+  }, [finishedReading, review, work.reload]);
   const going = phase === 'active' || phase === 'queued';
   const recovery = () => run && go({ at: 'recovery', taskId: line!.task.id, runId: run.runId });
   const pause = () => { if (!run) return; void work.pause(run.runId).then(() => go({ at: 'recovery', taskId: line!.task.id, runId: run.runId })); };

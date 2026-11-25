@@ -227,6 +227,14 @@ def comparison_page(run_id):
             return row['fingerprint'], (row['raster'], row['mime'], (row['width'], row['height']))
 
 
+def sweep_comparison_pages():
+    """A freshly opened vault has no current comparison views. Leave their history alone."""
+    with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_comparison_page'").fetchone():
+            db.execute('DELETE FROM task_comparison_page')
+
+
 def drop_comparison_page(run_id):
     with _db() as db:
         db.execute('DELETE FROM task_comparison_page WHERE run_id=?', (run_id,))

@@ -262,6 +262,33 @@ test('while a worker prepares the window has its answer, and the question comes 
   assert.deepEqual(calls, ['askRun', 'askStatus', 'askStatus', 'askStatus', 'grantSend']);
 });
 
+test('a prepared sample page stays in the comparison until the native answer', async () => {
+  const { createTaskAuthority } = await tasks();
+  const calls = [];
+  const reply = {
+    askRun: { preparing: true, runId: 'run', view: { runId: 'run', state: 'preparing' } },
+    askStatus: ASKED,
+    cancelSend: { runId: 'run', state: 'stopped' },
+  };
+  const runtime = { async browseControl(_operation, { verb }) {
+    calls.push(verb);
+    assert.ok(Object.hasOwn(reply, verb));
+    return Response.json(reply[verb]);
+  } };
+  let show, answer;
+  const shown = new Promise(resolve => { show = resolve; });
+  const replyToDialog = new Promise(resolve => { answer = resolve; });
+  const dialog = { showMessageBox: async () => { show(); return replyToDialog; } };
+  const authority = createTaskAuthority({ runtime, vaults: { workPlace: async () => PLACE, stillHeld: () => true }, dialog, pollMs: 1 });
+  let settled = false;
+  const page = authority.run(VAULT, 'task', { sampleRunId: 'a'.repeat(32) }).then(result => { settled = true; return result; });
+  await shown;
+  assert.equal(settled, false);
+  answer({ response: 0 });
+  assert.deepEqual(await page, { runId: 'run', state: 'stopped', cancelled: true });
+  assert.deepEqual(calls, ['askRun', 'askStatus', 'cancelSend']);
+});
+
 test('a preparation that ends without a question stops being followed', async () => {
   const { createTaskAuthority } = await tasks();
   const calls = [];
