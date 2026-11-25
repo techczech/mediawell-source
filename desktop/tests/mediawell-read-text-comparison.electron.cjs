@@ -5,6 +5,7 @@ const { execFileSync } = require('node:child_process');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const readline = require('node:readline');
+const { pathToFileURL } = require('node:url');
 
 const repo = path.resolve(__dirname, '../..');
 
@@ -113,8 +114,12 @@ async function compare({ window, runtime, support, root }) {
     await until(`document.querySelector('[aria-label="Sample page"] img')?.naturalWidth > 0`, 'the source preview');
     await until(`document.querySelector('[aria-labelledby="sample-candidate-A"]')?.textContent.includes('Amber lighthouse')`, 'the first reading');
   };
-  const rasterCount = () => Number(execFileSync('/usr/bin/sqlite3', ['-readonly',
-    path.join(support, 'vaults/indexes', vaultId, 'session-search.sqlite3'), 'SELECT count(*) FROM task_comparison_page'], { encoding: 'utf8' }).trim());
+  const ledger = pathToFileURL(path.join(support, 'vaults/indexes', vaultId, 'session-search.sqlite3'));
+  // Apple's SQLite needs to reopen WAL side files. Query-only still prevents table writes.
+  ledger.searchParams.set('mode', 'rw');
+  const rasterCount = () => Number(execFileSync('/usr/bin/sqlite3', [
+    '-cmd', 'PRAGMA query_only=ON', ledger.href, 'SELECT count(*) FROM task_comparison_page',
+  ], { encoding: 'utf8' }).trim());
   await firstReading();
   assert.equal(rasterCount(), 1);
   await click('Back to task');
