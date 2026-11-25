@@ -2,7 +2,8 @@
 // Inspects a real packaged MultiWell.app and its ZIP/DMG: bundle identity, version and
 // icon, the ASAR file list against the builder allowlist, staged engine/runtime files
 // (package-integrity.cjs),
-// notices, the synthetic seed, forbidden content and the ad-hoc code signature. Writes a
+// notices, the synthetic seed, forbidden content and the code signature (ad-hoc, or
+// Developer ID with MULTIWELL_EXPECT_SIGNATURE=developer-id). Writes a
 // JSON report (no private data exists in the package to report). The packaged bundled
 // base is also verified in full by the app's own RuntimeEnvironments.bundledBase.
 //   node desktop/tools/inspect-mediawell-package.cjs /absolute/path/MultiWell.app [--out .build/…/report.json]
@@ -114,7 +115,15 @@ async function inspect(bundle) {
   catch (error) { check('codesign-verify', false, String(error.stderr).slice(0, 300)); }
   const details = execFileSync('/bin/sh', ['-c', 'codesign -dv "$1" 2>&1', 'sh', bundle], { encoding: 'utf8' });
   report.signature = details.split('\n').filter(l => /^(Identifier|Format|Signature|TeamIdentifier|CodeDirectory)/.test(l));
-  check('ad-hoc-not-developer-id', /Signature=adhoc/.test(details) && /TeamIdentifier=not set/.test(details));
+  if (process.env.MULTIWELL_EXPECT_SIGNATURE === 'developer-id') {
+    // Release builds (archive-builder-release.cjs): Developer ID for the one team, hardened runtime.
+    const full = execFileSync('/bin/sh', ['-c', 'codesign -dvvv "$1" 2>&1', 'sh', bundle], { encoding: 'utf8' });
+    const team = process.env.MULTIWELL_SIGNING_IDENTITY?.match(/\(([A-Z0-9]{10})\)$/)?.[1];
+    check('developer-id-hardened', Boolean(team) &&
+      /^Authority=Developer ID Application: /m.test(full) &&
+      full.includes('(' + team + ')') && full.includes('TeamIdentifier=' + team + '\n') &&
+      /flags=0x[0-9a-f]*\(runtime\)/.test(full));
+  } else check('ad-hoc-not-developer-id', /Signature=adhoc/.test(details) && /TeamIdentifier=not set/.test(details));
   report.gatekeeper = execFileSync('/bin/sh', ['-c', 'spctl -a -vv -t exec "$1" 2>&1 || true', 'sh', bundle], { encoding: 'utf8' }).trim().split('\n').slice(0, 2);
   const release_dir = path.dirname(path.dirname(bundle));
   report.artefacts = {};
