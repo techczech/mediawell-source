@@ -395,21 +395,26 @@ class LiveHelper(PolyscriptorFixture):
         print('run folder mode', oct(self.run_folder.stat().st_mode & 0o777), flush=True)
         self.assertEqual(self.run_folder.stat().st_mode & 0o077, 0)
 
+        # Inside the sandbox the probe tries a public address, a loopback listener and a name lookup.
+        # The unsandboxed control tries only the loopback listener: nothing here leaves the Mac.
         probe = ('import socket,sys\n'
-                 'for target in [("1.1.1.1", 443), ("127.0.0.1", int(sys.argv[1]))]:\n'
+                 'targets = [("127.0.0.1", int(sys.argv[1]))] + ([("1.1.1.1", 443)] if sys.argv[2] == "all" else [])\n'
+                 'for target in targets:\n'
                  '    try: socket.create_connection(target, timeout=5).close(); print(target, "connected")\n'
                  '    except OSError as error: print(target, "refused", type(error).__name__, error.errno)\n'
-                 'try: socket.getaddrinfo("example.com", 443); print("dns resolved")\n'
-                 'except OSError as error: print("dns refused", type(error).__name__)\n')
+                 'if sys.argv[2] == "all":\n'
+                 '    try: socket.getaddrinfo("example.com", 443); print("dns resolved")\n'
+                 '    except OSError as error: print("dns refused", type(error).__name__)\n')
         home = str(self.run_folder / 'home')
-        command, env = helper.sandboxed(home, [_env('PYTHON'), '-I', '-c', probe, str(self.port)])
+        command, env = helper.sandboxed(home, [_env('PYTHON'), '-I', '-c', probe, str(self.port), 'all'])
         inside = subprocess.run(command, env=env, capture_output=True, text=True, timeout=60).stdout
-        outside = subprocess.run([_env('PYTHON'), '-I', '-c', probe, str(self.port)], capture_output=True, text=True,
-                                 timeout=60).stdout
+        outside = subprocess.run([_env('PYTHON'), '-I', '-c', probe, str(self.port), 'loopback'], capture_output=True,
+                                 text=True, timeout=60).stdout
         print('sandboxed probe', inside.strip().replace('\n', ' | '), flush=True)
         print('unsandboxed probe', outside.strip().replace('\n', ' | '), flush=True)
         self.assertIn(f"('127.0.0.1', {self.port}) connected", outside)
         self.assertNotIn('connected', inside)
+        self.assertIn("('1.1.1.1', 443) refused PermissionError", inside)
         self.assertIn('dns refused', inside)
 
         with httpx.Client(transport=httpx.HTTPTransport(uds=str(self.run_folder / 's')), base_url='http://127.0.0.1',
