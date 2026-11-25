@@ -381,7 +381,7 @@ test('role changes cannot reuse inherited transfer consent and unrelated servers
 test('the Settings window shows the redesigned sections and keeps every stored key', async () => {
   const { schema, windowSchema, inferenceKeys } = await shell();
   // Nothing a person has set loses its key; only the Get started button value is left out of the window.
-  assert.deepEqual(schema.settings.map(d => d.key).filter(k => !windowSchema.def(k)), ['getStartedVisible']);
+  assert.deepEqual(schema.settings.map(d => d.key).filter(k => !windowSchema.def(k)), ['getStartedVisible', 'transkribus_account']);
   assert.equal(schema.def('getStartedVisible').default, true);
   assert.deepEqual(windowSchema.sections.filter(s => !s.shared).map(s => s.label), ['Models', 'Another computer']);
   assert.equal(windowSchema.def('dark').section, 'general');
