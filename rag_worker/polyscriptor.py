@@ -528,6 +528,7 @@ async def _read(ref, request, connection, model):
         else:
             image_id, job_id = job
         path = '/api/v1/jobs/' + job_id
+        raster_revision = page.raster_revision
         finished = False
         try:
             if job is None and queued.get('status') != 'queued':
@@ -540,8 +541,9 @@ async def _read(ref, request, connection, model):
                     raise ItemFailed('Polyscriptor no longer has this job. Check the server before trying another sample.')
                 if status != 200 or not isinstance(answer, dict):
                     raise ItemFailed(JOB_LOST)
-                if (answer.get('job_id'), answer.get('image_id'), answer.get('model_id'), answer.get('model_version')) != (
-                        job_id, image_id, model['id'], model['version']):
+                # The server names the fingerprint of the picture it read, so a reading of other bytes is refused.
+                if (answer.get('job_id'), answer.get('image_id'), answer.get('image_sha256'), answer.get('model_id'),
+                        answer.get('model_version')) != (job_id, image_id, raster_revision, model['id'], model['version']):
                     raise ItemFailed(BAD_IDENTITY)
                 state = answer.get('status')
                 if state in ('queued', 'running'):

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from email import policy
 from email.parser import BytesParser
+from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
@@ -74,7 +75,9 @@ def fake_server(offer=OFFER, first_line="Amber lighthouse", *, on_reply=None):
                     self.connection.close()
                     return
                 status = {'queued': 'running', 'error': 'error'}.get(server.mode, 'done')
-                self.reply(200, {'job_id': JOB, 'image_id': IMAGE, 'status': status, 'engine': offer['engine'],
+                self.reply(200, {'job_id': JOB, 'image_id': IMAGE,
+                                 'image_sha256': '0' * 64 if server.mode == 'wrong-image' else server.raster_sha256,
+                                 'status': status, 'engine': offer['engine'],
                                  'model_id': 'another-model' if server.mode == 'mismatch' else offer['id'],
                                  'model_version': offer['version'], 'error': 'private provider error',
                                  'lines': [{'index': 1, 'region': 0, 'text': 'Paper boat', 'bbox': [2, 22, 90, 40]},
@@ -92,7 +95,9 @@ def fake_server(offer=OFFER, first_line="Amber lighthouse", *, on_reply=None):
                 content_type = self.headers['Content-Type']
                 server.uploads.append((content_type, data))
                 form = BytesParser(policy=policy.default).parsebytes(f'Content-Type: {content_type}\r\n\r\n'.encode() + data)
-                with Image.open(BytesIO(next(form.iter_parts()).get_payload(decode=True))) as raster:
+                raw = next(form.iter_parts()).get_payload(decode=True)
+                server.raster_sha256 = sha256(raw).hexdigest()
+                with Image.open(BytesIO(raw)) as raster:
                     width, height = raster.size
                 self.reply(200, {'image_id': IMAGE, 'width': width, 'height': height})
             elif self.path == '/api/v1/jobs':
@@ -120,6 +125,7 @@ def fake_server(offer=OFFER, first_line="Amber lighthouse", *, on_reply=None):
         server.models = [offer]
         server.requests, server.uploads, server.submissions, server.inventory_keys = [], [], [], []
         server.polled = Event()
+        server.raster_sha256 = None
         server.before_poll = None
         server.cancel_needs_cookie = False
         server.cancel_status = 'cancelled'
@@ -309,7 +315,7 @@ class PolyscriptorJourney(PolyscriptorFixture):
         self.work(accepted)
         self.verb('acceptSample', runId=accepted)
         for mode, words in [('error', 'failed'), ('gone', 'stopped responding'), ('mismatch', 'identity'),
-                            ('queued', 'timed out')]:
+                            ('wrong-image', 'identity'), ('queued', 'timed out')]:
             with self.subTest(mode=mode), patch.object(ps, 'JOB_SECONDS', 1.5 if mode == 'queued' else 120):
                 self.server.mode = mode
                 run = self.start(task)
