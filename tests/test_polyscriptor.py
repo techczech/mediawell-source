@@ -300,8 +300,9 @@ class PolyscriptorJourney(PolyscriptorFixture):
         self.assertEqual(active['recognition']['model_version'], MODEL['version'])
         requests = self.server.requests.copy()
 
-        _, outcome = self.prepare(ask='askRun', count=0, taskId=task['id'])
-        self.assertEqual((outcome['view']['done'], outcome['view']['skipped']), (0, 1))
+        second, _ = self.prepare(ask='askRun', count=0, taskId=task['id'])
+        completed = self.work(second)
+        self.assertEqual((completed['done'], completed['skipped']), (0, 1))
         self.assertEqual(self.server.requests, requests)
         self.assertEqual(len(self.server.uploads), 1)
 
