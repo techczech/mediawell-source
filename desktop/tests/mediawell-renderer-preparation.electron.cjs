@@ -42,7 +42,12 @@ app.whenReady().then(async()=>{app.dock?.hide();try{
  await wait(async()=>{await click('Check preparation');return await js('taskBrowse.task.job.state==="verified"');},'verified real installation');await zero();await shot('verified');
  await click('Activate prepared packages');await zero();await call('/control',{action:'assert-old',id:old,job:await js('taskBrowse.task.job.job')});assert.equal(await js('taskBrowse.task.needsReview'),true);await shot('activated-fresh-review-required');
  await click('Review same canonical sources again');assert.notEqual(await js('taskBrowse.task.task.operationId'),old);assert.deepEqual(await js('taskBrowse.task.task.catalogueIds'),['B','A']);await zero();
- console.log('BEFORE_START',await js('JSON.stringify({task:taskBrowse.task.task,job:taskBrowse.task.job,needs:taskBrowse.task.needsReview,message:taskBrowse.task.message})'));await click('Start reviewed processing');await wait(async()=>{await click('Check captured task');return await js('taskBrowse.task.task.state==="complete"');},'actual worker');
+ console.log('BEFORE_START',await js('JSON.stringify({task:taskBrowse.task.task,job:taskBrowse.task.job,needs:taskBrowse.task.needsReview,message:taskBrowse.task.message})'));await click('Start reviewed processing');
+ await wait(()=>js(`(() => {
+   if (taskBrowse.task.task.state === 'complete') return true;
+   [...document.querySelectorAll('button:not(:disabled)')].find(b => b.textContent === 'Check captured task')?.click();
+   return false;
+ })()`),'actual worker');
  assert.deepEqual(await js('taskBrowse.task.task.outcome.completedIds'),['B','A']);const summary=await call('/control',{action:'summary'});assert.equal(summary.begins,2);assert.equal(summary.rows.find(r=>r.id==='C').status,'pending');
  await click('Open result for Synthetic B');assert.equal(await js('openedResult'),'B');await shot('captured-B-result');console.log('JOINED_RENDERER_PREPARATION_PASSED');
  }finally{win?.destroy();app.quit();}}).catch(e=>{console.error(e);app.exit(1);});
