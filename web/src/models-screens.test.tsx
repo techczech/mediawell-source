@@ -685,7 +685,7 @@ async function checks() {
   check(!text().includes(PS_CONNECTION), 'Worklist uses saved display names, without the model identifier');
   await scene('task-read-text-none', 'Define the work');
   select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
-  check(await until(() => !!document.querySelector('[data-requirement]') && enabled('Open Models in Settings…')),
+  check(await until(() => !!document.querySelector('[data-requirement]') && buttons('Open Models in Settings…').some(button => !button.disabled)),
     'No available recognition models gives a Settings action');
   await scene('task-polyscriptor', 'Define the work');
   select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
