@@ -21,7 +21,7 @@ REGIONS = frozenset({
     'MusicRegion', 'AdvertRegion', 'NoiseRegion', 'UnknownRegion', 'CustomRegion',
 })
 GROUPS = ('OrderedGroup', 'UnorderedGroup', 'OrderedGroupIndexed', 'UnorderedGroupIndexed')
-TOO_BIG = 'Choose a PAGE XML file of up to 1 MiB.'
+TOO_BIG = 'This PAGE XML file is larger than 1 MB. Export a single page and choose that file.'
 INVALID = 'This PAGE XML has an invalid page structure. Export one page and choose the new XML file.'
 UNSAFE = 'This XML uses a document type or entity declarations. Export PAGE XML without a DTD and try again.'
 TOO_COMPLEX = 'This PAGE XML is too complex to import. Export a simpler single page.'
@@ -236,7 +236,7 @@ def parse_page_xml(data: bytes) -> PageXml:
     root = _parse(data)
     namespace, _, name = root.tag.removeprefix('{').partition('}')
     if name != 'PcGts' or namespace not in NAMESPACES:
-        raise PageXmlError('Choose a PAGE page-content XML export in a supported PRImA namespace (2013–2024).')
+        raise PageXmlError('This XML file is not a PAGE XML export MultiWell can read. Export PAGE XML (2013 to 2024 versions) and choose that file.')
 
     def q(name):
         return f'{{{namespace}}}{name}'

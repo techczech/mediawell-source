@@ -164,7 +164,7 @@ class PageXmlImportTests(Base):
         raw = document()
         root = raw.index(b'<p:PcGts')
         cases = [
-            (document(namespace='2025-01-01'), 'supported PRImA namespace'),
+            (document(namespace='2025-01-01'), 'not a PAGE XML export MultiWell can read'),
             (document(name='other.png'), 'different image'),
             (document(name='other/page.png'), 'exact filename'),
             (document(width=0), 'positive image dimensions'),
@@ -177,7 +177,7 @@ class PageXmlImportTests(Base):
             (raw[:root] + b'<!DOCTYPE PcGts [<!ENTITY e SYSTEM "file:///synthetic-do-not-open">]>' +
              raw[root:].replace(b'Amber lighthouse', b'&e;'), 'without a DTD'),
             (document(contents='<x>' * 64 + '</x>' * 64), 'too complex'),
-            (raw + b' ' * (1024 * 1024), 'up to 1 MiB'),
+            (raw + b' ' * (1024 * 1024), 'larger than 1 MB'),
             (raw[:-8], 'not readable XML'),
         ]
         for data, reason in cases:

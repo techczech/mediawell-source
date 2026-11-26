@@ -153,7 +153,7 @@ def targets(store, run, halted, reason_of, pdf):
     return found
 
 
-ALREADY_READ = 'This reading is already accepted for these bytes, instruction and model.'
+ALREADY_READ = 'This page already has an accepted reading from this model. It was not read again.'
 
 
 def request_key(candidate):

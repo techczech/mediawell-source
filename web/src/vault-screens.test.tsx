@@ -756,7 +756,10 @@ async function checks() {
     check(!byText('.fo-bar button', 'Process selection…'), 'the catalogue task is no longer a toolbar button in a vault');
     await pick('Canal-01.jpg');
     const raw = text('.fr-inspector');
-    check(raw.includes('Canal-01.jpg') && raw.includes('Picture · original kept in place') && raw.includes('No accepted description. No model result has been added.'), 'the inspector names the original and its empty record');
+    check(raw.includes('Canal-01.jpg') && raw.includes('Picture · original kept in place') && raw.includes('Nothing has been accepted for this picture yet.'), 'the inspector names the original and its empty record');
+    const recordHeading = document.querySelector('.sr-head h2');
+    check(!!recordHeading && getComputedStyle(recordHeading).fontSize === '11.5px', 'The record heading has its compact size');
+
     same(all('.fr-actions button').map(button => button.textContent), ['Open original', 'Process selected files', 'See what needs work'], 'the inspector offers the way into work');
     check(!q('.fr-notice'), 'no working or away notice without a job or a disconnected folder');
     check(!q('.vf-note.banner') && all('.aw-bar').length === 1, 'no third bar');

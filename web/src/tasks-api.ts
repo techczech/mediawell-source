@@ -622,6 +622,10 @@ export function receiptCard(task: TaskRow, receipt: Receipt): ReceiptCard {
     ['Remaining to process', count(remaining)], ['Still failing', count(failed)]];
   const when = run ? new Date(run.finishedAt ?? run.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : '';
   const says = run ? `Last run ${when} · ${RUN_STATE_WORDS[run.state] ?? run.state} · latest acknowledged results` : 'Results are in the record; no run of this task is listed.';
+  if ((run ?? task.lastRun)?.onRequest) return { ...base, state: 'reopen', heading: task.name,
+    says: run?.done === 1 ? `Last run ${when}: 1 page read on request.` : says, rows,
+    actions: [{ do: 'task', label: 'Open the task', taskId: task.id },
+      ...(awaiting ? [{ do: 'review' as const, label: `Review ${noun(awaiting, 'reading')}`, taskId: task.id }] : [])] };
   // All reviewed: everything in the scope has a decided result. Completed counts waiting proposals too, so done needs none.
   if (!going && completed > 0 && completed === scope && awaiting === 0) return { ...base, state: 'done',
     heading: `${noun(accepted, MADE_ONE[task.output.kind] ?? 'result', made)} ${receipt.review ? 'accepted' : 'in the record'}`,

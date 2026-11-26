@@ -48,8 +48,12 @@ function Accepted({ record }: { record: ItemRecord }) {
   const { person, machine } = record.tags;
   return <>
     {record.accepted.length === 0
-      ? <p className="fr-line">No accepted description. {record.pending ? `${waiting(record.pending)}.` : 'No model result has been added.'}</p>
-      : <section className="fr-accepted" aria-label={record.accepted.some(entry => entry.pageXml) ? 'Accepted results' : 'Accepted from models'}>
+      ? <section className="fr-accepted" aria-label="In the record">
+        <h4>In the record</h4>
+        <p className="fr-line">Nothing has been accepted for this {record.kind === 'image' ? 'picture' : 'file'} yet.</p>
+        {record.pending > 0 && <p className="fr-line">{waiting(record.pending)}.</p>}
+      </section>
+      : <section className="fr-accepted" aria-label={record.accepted.some(entry => !entry.pageXml && entry.recognition?.method !== 'page_xml_import') ? 'Accepted from models' : 'Accepted results'}>
         {record.accepted.map(entry => <div key={entry.field} className="fr-entry">
           <h4>{fieldWords(entry.field)[0].toUpperCase() + fieldWords(entry.field).slice(1)}</h4>
           {/* Plain text: rendered as a text node, never as markup. */}

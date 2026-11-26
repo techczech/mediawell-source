@@ -628,10 +628,10 @@ async function checks() {
   const rowText = (id: string) => (row(id)?.textContent ?? '').replace(/\s+/g, ' ');
   const act = async (id: string, label: string) => { const b = [...(row(id)?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find(entry => entry.textContent === label); if (!b) throw new Error(`no ${label} on ${id}`); b.click(); await delay(100); };
   const status = () => (document.querySelector('.aw-status-l')?.textContent ?? '').replace(/\s+/g, ' ');
-  await scene('models-transkribus-off', 'Live Transkribus access is off.');
-  check(buttons('Add recognition API…').length === 0, 'Live access is off by default');
-  await scene('models-transkribus', 'Add recognition API');
-  await click('Add recognition API…');
+  await scene('models-transkribus-off', 'Transkribus is not available in this version of MultiWell yet.');
+  check(buttons('Add Transkribus…').length === 0, 'Live access is off by default');
+  await scene('models-transkribus', 'Add Transkribus');
+  await click('Add Transkribus…');
   const recognitionApi = document.querySelector('[data-purpose="recognition-apis"]')!;
   check(buttons('Sign in and check access')[0].disabled, 'Account plan confirmation is required before sign-in');
   setValue(recognitionApi.querySelector('input[type="email"]')!, 'fixture@example.invalid');

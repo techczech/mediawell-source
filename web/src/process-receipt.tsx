@@ -103,7 +103,7 @@ function lastWork(receipts: Receipts) {
   return null;
 }
 /** Whether returning to this vault should open on the summary: a task that ran has work waiting or remaining. */
-export const worthReturning = (receipts: Receipts) => receipts.tasks.some(task => { const found = receiptOf(receipts, task); return !!found?.everRan && (found.awaiting > 0 || found.remaining > 0); });
+export const worthReturning = (receipts: Receipts) => receipts.tasks.some(task => { const found = receiptOf(receipts, task); return !!found?.everRan && !(found.latestRun ?? task.lastRun)?.onRequest && (found.awaiting > 0 || found.remaining > 0); });
 
 /** Vaults whose Process place was shown in this app session. Only the first showing may open on the summary. */
 const shown = new Set<string>();
@@ -162,7 +162,7 @@ export function CompleteView({ vault, vaultName, receipts, work, go, back, calls
   const organised = useOrganisations(vault);
   const gallery = [...organised.galleries].sort((a, b) => b.updated_at.localeCompare(a.updated_at))[0] ?? null;
   return <section className="pt-complete" aria-label="Return later — done and remaining" data-receipts>
-    <div className="pt-complete-head"><div><small>MultiWell / Return later — done and remaining</small><h2>Return later — done and remaining</h2></div>
+    <div className="pt-complete-head"><div><h2>Return later — done and remaining</h2></div>
       <button type="button" className="vs-btn" onClick={back}>Back to worklist</button></div>
     <div className="pt-receipts">
       <div className="pt-rc-main">

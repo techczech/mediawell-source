@@ -88,18 +88,19 @@ export function usePageXmlReview(target: PageXmlTarget | undefined, record: Item
   </div> : canImport ? <button type="button" className="sr-btn" disabled={current?.busy}
     onClick={() => void apply('import')}>Import PAGE XML…</button> : null;
   const panel = (actions || details || current?.error || current?.message) && <section className="sr-part px-review" aria-label="PAGE XML reading">
-    {proposal && <div className="sr-entry">
+    {proposal && <><h3>Waiting for review</h3><div className="sr-entry">
       <h3>Imported reading (PAGE XML) · waits for review</h3>
       <p>{proposal.text || 'No text found'}</p>
       <RecognitionProvenance value={proposal.recognition} />
       {proposal.activeChanged && <p>The accepted reading changed since this file was imported. Discard this reading and import the file again.</p>}
       {!available && <p>Open the original used for this reading to accept it.</p>}
-    </div>}
+    </div></>}
     {details?.confidence && <small>{confidence(details.confidence)}</small>}
     {details?.warning && <p className="sr-none">{details.warning}</p>}
     {hasLines && <button type="button" className="sr-btn" aria-pressed={showLines} onClick={toggleLines}>{showLines ? 'Hide lines' : 'Show lines'}</button>}
     {showLines && layout && <ReadingLines layout={layout} focus={id => setFocus({ key: drawingKey, id })} />}
     {actions}
+    {!proposal && canImport && <small>Add a reading made in another tool, such as Transkribus or eScriptorium, from its PAGE XML export.</small>}
     {current?.busy && <p className="sr-none" role="status">Working on this reading…</p>}
     {current?.error && <p className="sr-none" role="alert">{current.error}</p>}
     {current?.message && <p className="sr-none" role="status">{current.message}</p>}

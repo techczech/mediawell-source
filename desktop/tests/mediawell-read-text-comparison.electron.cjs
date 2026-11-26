@@ -243,6 +243,9 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   await js(`document.querySelector('.sr .px-line').focus()`);
   assert.ok(await js(`document.activeElement.textContent.includes('Cobalt harbour') &&
     !!document.querySelector('svg.px-overlay g:first-child.focused')`), 'The first focused line is highlighted on the original.');
+  await click('Process and triage', '.vf-places');
+  await until(`!!document.querySelector('.pt-list[aria-label="Work on this archive"]') &&
+    !document.querySelector('.pt-complete')`, 'a one-page run returns to the worklist');
   const second = await taskCall('create', {
     name: 'Try the other reader', model: models[0], instruction: task.instruction,
     scope: { type: 'item', path: picture }, output: { kind: 'read_text' }, review: true, schedule: 'manual',

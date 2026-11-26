@@ -45,12 +45,12 @@ export function TranskribusSettings({ api, startAdding }: { api: TranskribusBrid
   };
 
   return <section className="mw-model-purpose" data-purpose="recognition-apis">
-    <h3>Recognition APIs</h3>
+    <h3>Online services for reading text</h3>
     {error && <p role="alert">{error}</p>}
-    {state && !state.enabled && <p role="status">Live Transkribus access is off.</p>}
+    {state && !state.enabled && <p role="status">Transkribus is not available in this version of MultiWell yet.</p>}
     {state?.connection && <article className="mw-model-setting">
       <div><b>Transkribus</b>
-        <small>Recognition API · READ-COOP · Leaves this Mac</small>
+        <small>Transkribus · READ-COOP · leaves this Mac</small>
         <small>{state.connection.email} · Session saved in macOS Keychain</small>
         <ul aria-label="Recognition models">{state.connection.models.map(model =>
           <li key={model.id}>{model.name} · Model {model.id}</li>)}</ul>
@@ -58,7 +58,7 @@ export function TranskribusSettings({ api, startAdding }: { api: TranskribusBrid
       <div><button disabled={busy || adding} onClick={start}>Sign in again…</button>
         <button disabled={busy || adding} onClick={() => void act(async () => setState(await api('disconnect')))}>Disconnect</button></div>
     </article>}
-    {state?.enabled && !state.connection && !adding && <button onClick={start}>Add recognition API…</button>}
+    {state?.enabled && !state.connection && !adding && <button onClick={start}>Add Transkribus…</button>}
     {state?.enabled && adding && <form className="mw-model-setting mw-recognition-add" onSubmit={event => {
       event.preventDefault();
       if (checked) {
@@ -75,7 +75,7 @@ export function TranskribusSettings({ api, startAdding }: { api: TranskribusBrid
       void act(async () => setChecked(await api('check', input)));
     }}>
       <div>
-        <b>Add recognition API</b>
+        <b>Add Transkribus</b>
         {checked ? <div role="status">
           <p>Signed in as {checked.email}. READ-COOP found these models.</p>
           <ul>{checked.models.map(model => <li key={model.id}>{model.name} · Model {model.id}</li>)}</ul>
@@ -84,8 +84,8 @@ export function TranskribusSettings({ api, startAdding }: { api: TranskribusBrid
         <label>Service<select aria-label="Service"><option>Transkribus</option></select></label>
         <label>Account email<input type="email" autoComplete="username" required maxLength={254} value={email} onChange={event => setEmail(event.target.value)} disabled={busy} /></label>
         <label>Password<input name="transkribus-password" type="password" autoComplete="off" required maxLength={1024} disabled={busy} /></label>
-        <label>Recognition model IDs<input required maxLength={100} value={modelIds} onChange={event => setModelIds(event.target.value)} disabled={busy} /></label>
-        <small>Text Titan II is 579509. For another model, enter its ID from Transkribus. Separate multiple IDs with commas.</small>
+        <label>Transkribus model numbers<input required maxLength={100} value={modelIds} onChange={event => setModelIds(event.target.value)} disabled={busy} /></label>
+        <small>Text Titan II is 579509. For another model, copy its number from the model's page in Transkribus. Separate several numbers with commas.</small>
         <p>Transkribus runs at READ-COOP. Checking access sends your sign-in details and model IDs. Sending pages requires a separate confirmation.</p>
         <label><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} disabled={busy} />
           This account has Transkribus API access through the Scholar plan or above.</label>

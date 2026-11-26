@@ -242,7 +242,8 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
             {hits.map(hit => {
               const item = hit.vault_id === current.vaultId ? locate(browse, current as never, hit.path) : null;
               const source = hit.match?.source;
-              const at = placeWords(hit) || (source && !['place', 'passage'].includes(source) ? `in ${fieldWords(source, true)}` : '');
+              const readingPage = source === 'record:read_text' && hit.place.page != null;
+              const at = readingPage ? `· page ${hit.place.page} in recognised text` : placeWords(hit) || (source && !['place', 'passage'].includes(source) ? `in ${fieldWords(source, true)}` : '');
               return <div className="mx-hit" role="listitem" key={`${hit.vault_id}:${hit.id}`} data-kind={hit.kind}>
                 <KindIcon kind={hit.kind} />
                 <div className="mx-hit-body">

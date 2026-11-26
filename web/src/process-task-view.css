@@ -23,6 +23,7 @@
 .pt-recognition-sample{padding:1rem;min-width:0}
 .pt-recognition-header,.pt-recognition-footer{justify-content:space-between}
 .pt-recognition-header h2,.pt-recognition-header p{margin:0}
+.pt-recognition-header h2{font-size:22px;font-weight:650;letter-spacing:-.3px}
 .pt-recognition-header p{margin-top:.3rem}
 .pt-recognition-controls{align-items:end;margin:1rem 0}
 .pt-recognition-controls label{display:grid;gap:.3rem;min-width:min(16rem,55%)}

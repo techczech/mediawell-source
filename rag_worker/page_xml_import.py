@@ -35,7 +35,7 @@ def _source(store, path):
     try:
         return store.read_original(path, MAX_PICTURE_BYTES)
     except TooLarge:
-        raise TaskError('Choose a picture of up to 20 MiB for this import.') from None
+        raise TaskError('This picture is larger than 20 MB, so PAGE XML cannot be imported for it.') from None
     except OSError:
         raise TaskError(MISSING) from None
 
