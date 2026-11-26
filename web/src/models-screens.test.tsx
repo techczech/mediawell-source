@@ -30,7 +30,7 @@ import type { VaultSession } from './vault-session';
 import type { BrowseController } from './mediawell-browse-controller';
 import type { Command } from './session-types';
 import type { JobProgress, PlanView, SetupState } from '../../desktop/mediawell-runtime-setup.mjs';
-import { GENERIC_REASON, UNKNOWN_REASON, type FailedItem, type ReasonFilter, type ArchiveRow, type Organisation, type OrganisationDraft, type TaskBridge, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type FindRequest, type OfferedModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
+import { GENERIC_REASON, UNKNOWN_REASON, type FailedItem, type ReasonFilter, type ArchiveRow, type Organisation, type OrganisationDraft, type TaskBridge, type AcceptedEntry, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type FindRequest, type OfferedModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
 import './session-styles.css';
 import './archive-desktop.css';
 import './mediawell-views.css';
@@ -45,7 +45,7 @@ const calls: string[] = [];
 /** What `sample` was asked to try and what `edit` was asked to change, in order. */
 const sampled: unknown[][] = [], sampleTargets: {path: string; page?: number}[] = [], edits: { id: string; changes: Partial<TaskSpec> }[] = [];
 type SampleAnswer = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; secondReadingFails?: boolean; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
+type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; secondReadingFails?: boolean; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; readingRecord?: Record<string, AcceptedEntry>; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
 const kinds = (a: number, v: number, i: number, p: number, d: number): Coverage['kinds'] => ({
   audio: { items: a, recorded: 0, fields: {}, waiting: 0 }, video: { items: v, recorded: 0, fields: {}, waiting: 0 }, image: { items: i, recorded: 0, fields: {}, waiting: 0 },
@@ -188,6 +188,25 @@ function world(name: string): World {
     }
     return w;
   }
+  if (name.startsWith('triage-reading-')) {
+    const readingTask = task('Read pictures', ['image'], OCR, { output: { kind: 'read_text', field: 'read_text' } });
+    w.tasks = [readingTask];
+    w.cover.kinds.image!.waitingBy = { [readingTask.id]: name === 'triage-reading-accepted' ? 2 : 1 };
+    w.readingRecord = {};
+    w.queue = ['Canal-01.jpg', 'Street-02.jpg'].slice(0, w.cover.kinds.image!.waitingBy[readingTask.id]).map((file, index): ReviewItem => {
+      const path = `${hex(10)}/${file}`;
+      const reading = { field: 'read_text', text: 'Cobalt harbour', model: 'Fixture reader', provider: null,
+        instructionVersion: 'reading-1', generatedAt: '2026-11-26',
+        recognition: { engine: 'Fixture', model_id: 'fixture', model_version: '1', instruction_revision: 'reading-1',
+          completed_at: '2026-11-26', destination: 'This Mac' } };
+      if (name === 'triage-reading-replace') w.readingRecord![path] = { ...reading, text: 'Earlier reading' };
+      return { path, fingerprint: 'fixture', revision: 'shown', notes: 'Fixture note',
+        entries: w.readingRecord![path] ? { read_text: { active: { text: 'Earlier reading', model: reading.model } } } : {},
+        proposals: [{ ...reading, provider: undefined, id: `reading-${index}`, task: readingTask.id,
+          instruction_version: reading.instructionVersion, generated_at: reading.generatedAt }] };
+    });
+    return w;
+  }
   // Triage: one task's queue of picture descriptions. Names, notes and texts are synthetic.
   if (name.startsWith('triage-')) {
     w.cover = { kinds: kinds(0, 0, 65, 0, 5), unreadable_records: 0 };
@@ -276,7 +295,7 @@ const organiseFake = {
   itemRecord: async (_vault: string, path: string) => {
     const row = ORG?.rows.find(entry => entry.path === path);
     calls.push(`itemRecord:${path.split('/').pop()}`);
-    return { path, kind: row?.kind ?? 'image', original: 'available', checked: true, accepted: [], pending: 0, notes: '', revision: ORG?.records[path] ?? null,
+    return { path, kind: row?.kind ?? 'image', original: 'available', checked: true, accepted: W.readingRecord?.[path] ? [W.readingRecord[path]] : [], pending: 0, notes: '', revision: ORG?.records[path] ?? null,
       tags: { person: [...(row?.person ?? [])], machine: (row?.tags ?? []).filter(tag => !(row?.person ?? []).includes(tag)) } };
   },
   setCategories: async (_vault: string, path: string, tags: string[], revision: string | null) => {
@@ -380,7 +399,7 @@ window.archiveDesktop = {
       if (W.sampleRefusal) throw new Error(`Error invoking remote method 'mediawell:task-sampleResults': BrowseRefused: ${W.sampleRefusal}`);
       return W.sample ? structuredClone(W.sample) : ({...run('finished',2,0),runId:'sample-one',candidates:[{model:{source:'multiwell',id:'generation'},instruction:'First instructions'},{model:{source:'multiwell',id:'generation'},instruction:'Second instructions'}],items:[{path:'synthetic/picture.jpg',candidate:0,state:'done',reason:null,result:{text:'First candidate description'}},{path:'synthetic/picture.jpg',candidate:1,state:'done',reason:null,result:{text:'Second candidate description'}}]});
     },
-    reviewItems: async (_vault:string,id:string) => W.queue ? (() => { calls.push(`review:${id}`); const items = id === 'describe-pictures' ? structuredClone(W.queue!) : [];
+    reviewItems: async (_vault:string,id:string) => W.queue ? (() => { calls.push(`review:${id}`); const items = id === W.tasks[0]?.id ? structuredClone(W.queue!) : [];
       // Someone else changes the first record after it was read: the next decision on it is refused.
       if (W.changeAfterRead && W.queue!.length) { W.changeAfterRead = false; W.queue![0].revision += '-changed'; W.queue![0].notes = 'Check bridge location against the map. The 1930 photograph shows it too.'; }
       return { items, nextOffset: null, unreadable: 0 }; })() : ({items:calls.includes(`decision:${id}:accept`) ? [] : [{path:'synthetic/picture.jpg',fingerprint:'synthetic-fingerprint',revision:'synthetic-revision',entries:{description:{active:{text:'Accepted earlier description',model:'Earlier local model'}}},proposals:[{id:'proposal-one',field:'description',text:'Proposed new description',model:'Synthetic model',instruction_version:'instruction-v2',generated_at:'2026-11-04',task:id}]}],nextOffset:null,unreadable:0}),
@@ -393,7 +412,15 @@ window.archiveDesktop = {
       if (W.queue[at].revision !== revision) throw refused('The record changed since it was shown. Refresh before deciding.');
       if (W.refuse?.includes(path)) throw refused('The original changed. This proposal cannot be accepted or edited.');
       if (action === 'edit') { W.queue[at].proposals[0].edited_text = text; W.queue[at].revision += '-edited'; }
-      else { W.queue.splice(at, 1); W.cover.kinds.image!.waitingBy!['describe-pictures']--; }
+      else {
+        const [item] = W.queue.splice(at, 1);
+        const reading = item.proposals.find(p => p.id === proposal)!;
+        if (W.readingRecord && action === 'accept') W.readingRecord[path] = {
+          field: reading.field, text: reading.text, model: reading.model, provider: reading.provider ?? null,
+          instructionVersion: reading.instruction_version, generatedAt: reading.generated_at, recognition: reading.recognition,
+        };
+        W.cover.kinds.image!.waitingBy![id]--;
+      }
       return {saved:true}; },
     archiveItems: async (_vault: string, offset?: number, tag?: string, kinds?: string[]) => ORG ? orgArchive(tag, kinds) : ({items:[],categories:[],nextOffset:null,unreadable:0}),
     ...organiseFake,
@@ -549,7 +576,7 @@ function draw(scene: string) {
   document.getElementById('root')!.innerHTML = '';
   root = createRoot(document.getElementById('root')!);
   const wrap = (child: React.ReactNode) => root!.render(<div className="mw-app mw-view-folder" style={{ height: '100vh' }}>{child}</div>);
-  if (scene.startsWith('triage-')) wrap(<ModelsHarness start={{ at: 'triage', taskId: 'describe-pictures' }} onShelf={() => {}} onProcessing={() => {}} />);
+  if (scene.startsWith('triage-')) wrap(<ModelsHarness start={{ at: 'triage', taskId: scene.startsWith('triage-reading-') ? 'read-pictures' : 'describe-pictures' }} onShelf={() => {}} onProcessing={() => {}} />);
   else if (scene.startsWith('failures-')) wrap(<ModelsHarness start={{ at: 'failures', taskId: 'describe-pictures', ...(scene === 'failures-run' ? { runId: 'run1' } : {}) }} onShelf={() => {}} onProcessing={() => {}} />);
   else if (scene.startsWith('models-')) wrap(<ModelsSettingsPage />);
   else if (scene.startsWith('searchable-')) wrap(<ModelsHarness start={{ at: 'searchable' }} onShelf={() => {}} onProcessing={() => {}} />);
@@ -1105,6 +1132,25 @@ async function checks() {
   const decisions = () => calls.filter(c => c.startsWith('decision:'));
   const typeInto = async (value: string) => { const box = document.querySelector<HTMLTextAreaElement>('.tq-proposal textarea')!; Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(box, value); box.dispatchEvent(new Event('input', { bubbles: true })); await delay(60); };
   const enabled = (label: string) => buttons(label).length > 0 && !buttons(label)[0].disabled;
+  await scene('triage-reading-first', 'Accept this reading');
+  check(text().includes('In the record now') && text().includes('This reading') &&
+    text().includes('No reading of this picture has been accepted yet.') && enabled('Discard this reading') &&
+    !document.querySelector('.tq-note'), 'first reading shows both choices and the empty record');
+  await scene('triage-reading-replace', 'Replace the accepted reading with this one');
+  await click('Keep the accepted reading, discard this one');
+  check(await until(() => text().includes('Discarded. The record of Canal-01.jpg stays as it was.')) &&
+    document.querySelector('.tq-accepted')?.textContent?.includes('Earlier reading') === true, 'discard keeps the earlier reading');
+  for (const state of ['accepted', 'last']) {
+    await scene(`triage-reading-${state}`, 'Accept this reading');
+    await click('Accept this reading');
+    check(await until(() => text().includes('Accepted. This reading is now in the record of Canal-01.jpg, and Exact words can find it.') &&
+      text().includes(state === 'last' ? 'Every reading of this task has been reviewed.' : '1 reading still waits for review.')),
+      `reading ${state}: the outcome names the next step`);
+    check(document.querySelector('.tq-accepted')?.textContent?.includes('Cobalt harbour') === true &&
+      enabled('Open Canal-01.jpg in Files') && enabled(state === 'last' ? 'Back to worklist' : 'Next reading'),
+      `reading ${state}: the record is refreshed and the next action is available`);
+  }
+
   await scene('triage-pending', 'Does this belong in the record?');
   check(await until(() => !!entry('Market-03.jpg')), 'triage: the queue lists the proposals');
   check(text().includes('12 to review') && text().includes('Describe pictures · 12 waiting') && text().includes('List topics · 3 waiting'), 'triage: a task switcher with waiting counts');

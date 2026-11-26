@@ -180,14 +180,36 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   const pending = (await taskCall('reviewItems', task.id)).items;
   assert.deepEqual(pending.map(item => item.path), [picture], 'Only the sampled picture reached Review.');
   assert.deepEqual((await taskCall('itemRecord', picture)).accepted, []);
-  await click('Accept reading');
+  await click('Accept this reading');
+  await until(`(() => {
+      const record = document.querySelector('[aria-label="Review results"] .tq-accepted');
+      return record?.querySelector('h4')?.textContent === 'In the record now' && record.textContent.includes('Cobalt harbour');
+    })()`, 'the current reading in Review');
+  assert.ok(await js(`document.querySelector('[aria-label="Review results"]').textContent.includes('Accepted. This reading is now in the record of sample.png')`));
+  assert.ok(await js(`!document.querySelector('[aria-label="Review results"]').textContent.includes('No reading of this picture has been accepted yet')`));
   await until(`window.archiveDesktop.tasks.itemRecord(${JSON.stringify(vaultId)}, ${JSON.stringify(picture)})
     .then(record => record.accepted.some(entry => entry.text === 'Cobalt harbour\\nPaper boat'))`, 'the accepted reading');
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
+  const second = await taskCall('create', {
+    name: 'Try the other reader', model: models[0], instruction: task.instruction,
+    scope: { type: 'item', path: picture }, output: { kind: 'read_text' }, review: true, schedule: 'manual',
+  });
+  const anotherRun = await taskCall('run', second.id);
+  assert.ok(anotherRun.runId, 'The fixture task starts through the normal permission path.');
+  await until(`window.archiveDesktop.tasks.reviewItems(${JSON.stringify(vaultId)}, ${JSON.stringify(second.id)})
+    .then(page => page.items.some(item => item.path === ${JSON.stringify(picture)}))`, 'the replacement reading');
+  await click('Back to worklist', '.tq-current');
+  await openProcess();
+  await click('Review 1 proposal');
+  await until(`document.querySelector('[aria-label="Review results"] .tq-proposal')?.textContent.includes('Amber lighthouse')`, 'the other reader in Review');
+  assert.ok(await js(`[...document.querySelectorAll('.tq-decide button')].some(button => button.textContent === 'Replace the accepted reading with this one')`));
+  await click('Keep the accepted reading, discard this one');
+  await until(`document.querySelector('.tq-current [role="status"]')?.textContent.includes('Discarded. The record of sample.png stays as it was.')`, 'the discard outcome');
+  assert.ok((await taskCall('itemRecord', picture)).accepted.some(entry => entry.text === 'Cobalt harbour\nPaper boat'));
   assert.deepEqual(await fs.readFile(path.join(originals, 'sample.png')), photo);
   assert.deepEqual(questions.map(question => question.message), [
     'Turn off Local only for Reading fixture?',
-    ...[origins[0], origins[0], origins[1], origins[1]].map(origin => `Send one page image to ${origin}?`),
+    ...[origins[0], origins[0], origins[1], origins[1], origins[0]].map(origin => `Send one page image to ${origin}?`),
   ]);
   assert.ok(questions.slice(1).every(question => question.detail.includes('a loopback address (which can be a tunnel)')));
   return { readings: 2, queued: 1, acceptedThroughReview: 1 };
