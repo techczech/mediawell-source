@@ -662,6 +662,10 @@ async function checks() {
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(element, value);
     element.dispatchEvent(new Event('change', { bubbles: true }));
   };
+  await scene('task-read-text-none', 'Define the work');
+  select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
+  check(await until(() => !!document.querySelector('[data-requirement]') && enabled('Open Models in Settings…')),
+    'No available recognition models gives a Settings action');
   await scene('task-polyscriptor', 'Define the work');
   select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
   check(await until(() => document.querySelectorAll('.pt-task-needs select').length === 2), 'Read text offers a connection before the engine model');
@@ -670,14 +674,14 @@ async function checks() {
   await delay(60);
   select(model, `${PS_MODEL.source}:${PS_MODEL.id}`);
   await delay(60);
-  check(text().includes('Full pages · handwriting · Cyrillic'), 'The chosen model shows its declared capabilities');
+  check(text().includes('Reads full pages · handwriting · Cyrillic'), 'The chosen model shows its declared capabilities');
   await click('Save for later');
   check(W.tasks.some(task => task.output.kind === 'read_text' && task.model.source === PS_MODEL.source && task.model.id === PS_MODEL.id),
     'The saved task carries the exact Polyscriptor model reference');
 
   await scene('task-remote-read-text', 'Define the work');
   select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
-  check(await until(() => text().includes('OpenAI · Leaves this Mac')), 'Read text labels the external vision connection');
+  check(await until(() => text().includes('OpenAI · leaves this Mac')), 'Read text labels the external vision connection');
   const [remoteConnection, remoteModel] = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-needs select')];
   select(remoteConnection, 'openai');
   await delay(60);
@@ -691,12 +695,16 @@ async function checks() {
   await until(() => document.querySelectorAll('.pt-task-needs select option').length > 1);
   select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
   await delay(60);
+  check(!document.querySelector('[data-requirement]') && text().includes('Choose a model to try a sample or save the task.') &&
+    buttons('Run on 610 pictures')[0]?.disabled === true, 'Available models prompt for a choice without a setup warning');
+  select(document.querySelector<HTMLSelectElement>('.pt-task-needs label:first-of-type select')!, 'local');
+  await delay(60);
   const recognitionOffers = document.querySelector<HTMLSelectElement>('.pt-task-needs label:last-of-type select')!;
   check([...recognitionOffers.options].filter(option => !option.disabled).map(option => option.value).join() === `${OCR.source}:${OCR.id}`, 'The Read text picker lists only offers for Read text that run on this Mac');
   select(recognitionOffers, `${OCR.source}:${OCR.id}`);
   const scopePicker = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-main select')].find(node => node.labels?.[0].textContent?.startsWith('Works on'))!;
   select(scopePicker, 'both');
-  const picturePicker = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-main select')].find(node => node.labels?.[0].textContent?.startsWith('Sample source'))!;
+  const picturePicker = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-main select')].find(node => node.labels?.[0].textContent?.startsWith('Try the sample on'))!;
   check(picturePicker.value === SAMPLE_PICTURES[0].path, 'Read text shows the first picture as the default');
   select(picturePicker, SAMPLE_PICTURES[1].path);
   await delay(60);
@@ -720,6 +728,7 @@ async function checks() {
     await click('Back to task');
     check([...document.querySelectorAll<HTMLSelectElement>('.pt-task-needs select')].some(node => node.value === `${PS_MODEL.source}:${PS_MODEL.id}`),
       'Returning to the task lifts the chosen model into its form');
+    check(text().includes('This task now uses Church Slavonic. Not saved yet.'), 'The draft reports the chosen model');
     await click('Save for later');
     check(edits.at(-1)?.changes.model?.id === PS_MODEL.id, 'Saving the task carries the chosen model reference');
   }
@@ -727,10 +736,12 @@ async function checks() {
   await scene('task-read-text', 'Define the work');
   select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
   await delay(60);
+  select(document.querySelector<HTMLSelectElement>('.pt-task-needs label:first-of-type select')!, 'local');
+  await delay(60);
   select(document.querySelector<HTMLSelectElement>('.pt-task-needs label:last-of-type select')!, `${OCR.source}:${OCR.id}`);
   const mixed = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-main select')].find(node => node.labels?.[0].textContent?.startsWith('Works on'))!;
   select(mixed, 'both');
-  const pdfPicker = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-main select')].find(node => node.labels?.[0].textContent?.startsWith('Sample source'))!;
+  const pdfPicker = [...document.querySelectorAll<HTMLSelectElement>('.pt-task-main select')].find(node => node.labels?.[0].textContent?.startsWith('Try the sample on'))!;
   select(pdfPicker, SAMPLE_PICTURES[2].path);
   await delay(60);
   await click(buttons('Try on a sample').length ? 'Try on a sample' : 'Try on one PDF page');

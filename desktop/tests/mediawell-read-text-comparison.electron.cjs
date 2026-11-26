@@ -138,8 +138,13 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   'both readers offered after saving the policy');
   await click('New task');
   await select('.pt-task-main select:has(option[value="read_text"])', 'read_text');
+  await until(`!document.querySelector('[data-requirement]') &&
+    document.querySelector('.pt-task').textContent.includes('Choose a model to try a sample or save the task.') &&
+    document.querySelector('.pt-task-needs button.pri')?.disabled`, 'choose a model with no setup warning');
   await select('.pt-task-needs label:first-of-type select', models[0].id.split('/')[0]);
   await select('.pt-task-needs label:last-of-type select', `${models[0].source}:${models[0].id}`);
+  await until(`document.querySelector('.pt-task-needs button.pri')?.textContent === 'Run on 2 pictures'`,
+    'the run button names the picture scope');
   const samplePath = `[...document.querySelectorAll('.pt-task-main select option')].find(option => option.value.endsWith('/sample.png'))?.value`;
   await until(samplePath, 'the sample in the vault');
   const picture = await js(samplePath);

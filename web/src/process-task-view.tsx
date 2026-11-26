@@ -10,7 +10,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
-import { ALL_KINDS, MW_NAMES, isSpeechModel, kindOfPath, kindsOfScope, noun, suffix, taskBridge, unitOf, type Coverage, type DesktopModelRow, type Kind, type OfferedModel, type TaskBridge, type TaskRow, type TaskSpec } from './tasks-api';
+import { ALL_KINDS, MW_NAMES, count, isSpeechModel, kindOfPath, kindsOfScope, noun, suffix, taskBridge, unitOf, type Coverage, type DesktopModelRow, type Kind, type OfferedModel, type TaskBridge, type TaskRow, type TaskSpec } from './tasks-api';
 import { runGone, vaultRefusal } from './vault-api';
 import { TaskPreparation, preparationAvailable } from './task-preparation';
 import { ReadTextModelPicker } from './read-text-model-picker';
@@ -172,6 +172,7 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
     if (readScope.type === 'folder' && typeof readScope.path === 'string') return row.path.startsWith(readScope.path + '/');
     return kind != null && (kindsOfScope(spec.scope)?.includes(kind) ?? true);
   }) : [];
+  const sampleName = (path: string) => path.split('/').pop() ?? path;
   const sampleSource = sampleOptions.find(row => row.path === samplePath) ?? sampleOptions[0];
   const sampleIsPdf = kindOfPath(sampleSource?.path ?? '') === 'pdf';
   const pageNumber = selectedPages ? selectedPages.find(page => page === Number(samplePage)) ?? selectedPages[0] : Number(samplePage);
@@ -206,6 +207,12 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
   const named = scope.eligible === null ? null : noun(scope.eligible, scope.one, scope.many);
   const tryLabel = recognition ? 'Try on a sample' : `Try on ${scope.eligible ? noun(Math.min(SAMPLE_SIZE, scope.eligible), scope.one, scope.many) : SAMPLE_SIZE}`;
   const runLabel = spec.review ? `Run on reviewed ${scope.many}` : `Run on ${named ?? scope.many}`;
+  const readRunLabel = selectedPages?.length === 1 && typeof readScope.path === 'string'
+    ? `Run on page ${selectedPages[0]} of ${sampleName(readScope.path)}`
+    : scope.eligible == null ? 'Run on this scope'
+      : `Run on ${count(scope.eligible)} ${scope.kinds.length > 1 ? 'pictures and PDFs'
+        : scope.kinds.includes('pdf') ? scope.eligible === 1 ? 'PDF' : 'PDFs'
+          : scope.eligible === 1 ? 'picture' : 'pictures'}`;
   const waiting = saved ? scope.kinds.reduce((sum, kind) => sum + (work.cover.kinds[kind]?.waitingBy?.[saved.id] ?? 0), 0) : 0;
   const validScope = !selectedPages || selectedPages.every(page => Number.isInteger(page) && page >= 1 && page <= 10_000);
   const ready = validScope && !busy && (recognition ? !!spec.model.id : !!spec.instruction.trim()) && !!spec.name.trim();
@@ -261,6 +268,10 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
           setReadingSample(null);
           setSampleId(null);
           setSample(null);
+          if (chosenReading) {
+            const name = eligibleModels.find(model => model.source === chosenReading.source && model.id === chosenReading.id)?.name;
+            if (name) setSaid(`This task now uses ${name}. Not saved yet.`);
+          }
         }
       }, false)}
       stop={() => void act(async () => {
@@ -307,11 +318,15 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
           <label>Page to read<input type="number" min={1} max={10000} value={selectedPages?.[0] ?? ''} disabled={busy}
             onChange={e => setSpec({ ...spec, scope: { ...spec.scope, pages: [e.target.valueAsNumber] } })} /></label>
         </>}
-        <label>Sample source<select value={sampleSource?.path ?? ''} disabled={busy || !sampleOptions.length} onChange={e => { setSamplePath(e.target.value); setSamplePage('1'); }}>
+        <label>Try the sample on<select value={sampleSource?.path ?? ''} disabled={busy || !sampleOptions.length} onChange={e => { setSamplePath(e.target.value); setSamplePage('1'); }}>
           {!sampleOptions.length && <option value="">No pictures or PDFs in this scope</option>}
-          {sampleOptions.map(row => <option key={row.path} value={row.path}>{row.name}</option>)}
+          {sampleOptions.map(row => {
+            const file = sampleName(row.path);
+            const folder = row.path.split('/').slice(1, -1).join('/') || original?.(row.path)?.item?.folder;
+            return <option key={row.path} value={row.path}>{folder && sampleOptions.some(other => other !== row && sampleName(other.path) === file) ? `${folder} / ${file}` : file}</option>;
+          })}
         </select></label>
-        {sampleIsPdf && !selectedPages && <label>Sample page<input type="number" min={1} max={10000} value={samplePage} disabled={busy} onChange={e => setSamplePage(e.target.value)} /></label>}
+        {sampleIsPdf && !selectedPages && <label>Page to try<input type="number" min={1} max={10000} value={samplePage} disabled={busy} onChange={e => setSamplePage(e.target.value)} /></label>}
       </> : <div className="pt-task-scope">
         <p>Works on: <b data-scope-summary>{named ? `${named} in ${vaultName}` : 'Part of this vault'}</b> <button type="button" className="vs-btn sm" aria-expanded={scoping} onClick={() => spec.scope.type === 'selection' && onScope ? onScope(spec) : setScoping(!scoping)}>Change scope</button></p>
         <small data-eligible>{scope.captured === null ? (work.loaded ? 'The originals in this scope are counted when it runs.' : 'Counting the originals in this scope…')
@@ -335,6 +350,8 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
         {!speech && <button type="button" className="vs-btn pri" disabled={!ready || blocked || nothing || recognition && !sampleTarget} onClick={trySample}>{tryLabel}</button>}
         <button type="button" className="vs-btn" disabled={!ready} onClick={() => void act(async () => { await persist(); if (alive.current) setSaid('Saved. Nothing has run.'); })}>Save for later</button>
       </div>
+      {recognition && (nothing || !spec.model.id) && <p className="small">{nothing
+        ? 'No pictures or PDFs in this scope.' : 'Choose a model to try a sample or save the task.'}</p>}
       {draft && !said && <div className="pt-notice warn" data-draft>{dirty ? `Candidate ${draft.label} from the sample comparison is in this draft: not saved. Save for later makes its model and instruction this task’s new instruction version. Nothing reaches the record.` : `Candidate ${draft.label} is this task as saved. Nothing to save.`}</div>}
       {said && <div className="pt-notice" role="status">{said}</div>}
       {dirty && !said && <small>Unsaved changes. Saving alone runs nothing; a sample or a run uses the task as shown.</small>}
@@ -346,32 +363,49 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
           return <section key={column}><b>{candidate.model.source} · {candidate.model.id}</b><small>{candidate.instruction}</small><p>{item?.result?.text ?? item?.reason ?? item?.state ?? 'Waiting'}</p></section>; })}</div></article>)}
         {!['finished', 'stopped', 'refused'].includes(sample.state) && <button type="button" onClick={() => void act(async () => { await bridge.stop(vault, sample.runId); })}>Stop sample</button>}
       </section>}
-      {saved && <div className="pt-task-review"><p>{waiting ? `${noun(waiting, 'proposal')} from this task ${waiting === 1 ? 'waits' : 'wait'} for review.` : 'Proposals from this task are reviewed in triage.'}</p>
+      {saved && <div className="pt-task-review"><p>{recognition ? waiting ? `${noun(waiting, 'reading')} from this task ${waiting === 1 ? 'waits' : 'wait'} for review.` : 'Readings from this task wait in Review results.'
+        : waiting ? `${noun(waiting, 'proposal')} from this task ${waiting === 1 ? 'waits' : 'wait'} for review.` : 'Proposals from this task are reviewed in triage.'}</p>
         <button type="button" className="vs-btn" onClick={() => go({ at: 'triage', taskId: saved.id })}>{recognition ? 'Review results' : 'Review proposals'}</button></div>}
     </section>
-    <aside className="pt-next pt-task-needs" aria-label="What this needs">
+    <aside className="pt-next pt-task-needs" aria-label={recognition ? 'Engine and model' : 'What this needs'}>
+      {recognition ? <>
+        <h3>Engine and model</h3>
+        <ReadTextModelPicker offers={eligibleModels} model={spec.model} unavailableName={need.name}
+          change={model => setSpec({ ...spec, model })} />
+        {spec.model.id && need.state === 'ready' && <p data-model="ready">{need.where === 'this-mac'
+          ? 'Ready on this Mac. Nothing leaves this Mac.'
+          : `Leaves this Mac for ${eligibleOffer?.recognition_connection?.label ?? need.provider ?? 'an external service'}. You are asked before every send.`}</p>}
+        {((work.loaded && !eligibleModels.length) || (spec.model.id && need.state === 'needs')) && <div className="pt-notice warn" data-requirement>
+          <p>{spec.model.id && need.state === 'needs' ? need.says
+            : 'No Read text model is set up yet. Add a local model or an engine server in Settings, or start LM Studio or Ollama with a vision model.'}</p>
+          <button type="button" className="vs-btn" onClick={() => void window.archiveDesktop?.openSettings?.('models')}>Open Models in Settings…</button>
+          {canPrepare && <p>Nothing is downloaded until you review the exact packages and agree.</p>}
+        </div>}
+        <TaskPreparation vault={vault} taskId={saved?.id ?? null} needed={canPrepare} changed={dirty} save={saveForPreparation} onActivated={() => void work.reload()} />
+        <p>One reading per picture or PDF page. Every reading waits for your review before it enters the record.</p>
+      </> : <>
       <h3>What this needs</h3>
-      <p>{recognition ? 'One reading per picture or PDF page. Completed readings wait for your review.' : `${capital(scope.many)} from the selected scope.`}</p>
-      <p data-model={need.state}><b>{recognition && !spec.model.id ? 'Choose a Read text model' : need.name}</b><br />{need.state === 'ready' ? need.where === 'this-mac' ? 'Available on this Mac' : `Runs at ${need.provider ?? 'an external service'}` : need.state === 'unknown' ? 'Checking this Mac…' : 'Not usable yet'}</p>
+      <p>{capital(scope.many)} from the selected scope.</p>
+      <p data-model={need.state}><b>{need.name}</b><br />{need.state === 'ready' ? need.where === 'this-mac' ? 'Available on this Mac' : `Runs at ${need.provider ?? 'an external service'}` : need.state === 'unknown' ? 'Checking this Mac…' : 'Not usable yet'}</p>
       {need.state === 'needs' && <div className="pt-notice warn" data-requirement>
-        <p>{recognition && !spec.model.id ? 'Add a local model or engine server in Settings, or use a local vision model from LM Studio or Ollama.' : need.says}</p>
+        <p>{need.says}</p>
         <button type="button" className="vs-btn" onClick={() => void window.archiveDesktop?.openSettings?.('models')}>Review requirement</button>
         {canPrepare ? <p>Nothing is downloaded until you review the exact packages and agree.</p>
-          : !recognition && <p>Download size is not known here. Nothing is downloaded or set up from this view.</p>}
+          : <p>Download size is not known here. Nothing is downloaded or set up from this view.</p>}
       </div>}
       <TaskPreparation vault={vault} taskId={saved?.id ?? null} needed={canPrepare} changed={dirty} save={saveForPreparation} onActivated={() => void work.reload()} />
       <p>{need.state === 'ready' && need.where === 'leaves' ? `Items leave this Mac for ${need.provider ?? 'an external service'}; each run asks first.` : 'Nothing leaves this Mac.'} Accepted output keeps model, instruction and date.</p>
-      {recognition && <ReadTextModelPicker offers={eligibleModels} model={spec.model} unavailableName={need.name}
-        change={model => setSpec({ ...spec, model })} />}
-      {!speech && !recognition && <label>Model<select value={`${spec.model.source}:${spec.model.id}`} onChange={e => { const [source, ...id] = e.target.value.split(':'); setSpec({ ...spec, model: { source, id: id.join(':') } }); }}>
+      {!speech && <label>Model<select value={`${spec.model.source}:${spec.model.id}`} onChange={e => { const [source, ...id] = e.target.value.split(':'); setSpec({ ...spec, model: { source, id: id.join(':') } }); }}>
         <option value="multiwell:generation">{MW_NAMES.generation} · this Mac</option>
         {!!spec.model.id && !(spec.model.source === 'multiwell' && spec.model.id === 'generation') && !eligibleOffer && <option value={`${spec.model.source}:${spec.model.id}`}>{need.name}</option>}
         {eligibleModels.filter(m => !(m.source === 'multiwell' && ['generation', 'embedding', 'transcription'].includes(m.id))).map(m => <option key={`${m.source}:${m.id}`} value={`${m.source}:${m.id}`}>{m.name} · {m.runs === 'this-mac' ? 'this Mac' : m.provider ?? m.runs}{m.issue ? ` · ${m.issue}` : ''}</option>)}
       </select></label>}
-      {!recognition && <p>Duration has not been measured.</p>}
+      <p>Duration has not been measured.</p>
+      </>}
       {lastRun?.state === 'waiting' && <p data-waiting>{lastRun.reason ? `${lastRun.reason} ` : ''}This task’s run is waiting. Run carries on from where it got to.</p>}
-      <button type="button" className="vs-btn pri" disabled={!ready || blocked || nothing || !!work.busy} onClick={() => void act(async () => { const task = await persist(); if (!alive.current) return; await work.run(task); if ((speech || recognition) && alive.current) go({ at: 'running', taskId: task.id }); }, false)}>{recognition ? 'Run task' : runLabel}</button>
-      {nothing && <p>No {scope.many} in this scope. Change the scope or choose files.</p>}
+      <button type="button" className="vs-btn pri" disabled={!ready || blocked || nothing || !!work.busy} onClick={() => void act(async () => { const task = await persist(); if (!alive.current) return; await work.run(task); if ((speech || recognition) && alive.current) go({ at: 'running', taskId: task.id }); }, false)}>{recognition ? readRunLabel : runLabel}</button>
+      {recognition && !spec.model.id && <p className="small">Choose a model to run.</p>}
+      {!recognition && nothing && <p>No {scope.many} in this scope. Change the scope or choose files.</p>}
     </aside>
   </div>;
 }
