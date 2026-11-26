@@ -40,6 +40,12 @@ let batches = 0;
 type World = { tasks: TaskRow[]; receipts: Record<string, Receipt>; galleries: Organisation[]; accepted: number; waiting: number };
 function world(name: string): World {
   const describe = 'describe-pictures';
+  if (name === 'complete-read-text') {
+    const last = run('finished', 3, 62);
+    return { tasks: [task('Read picture text', describe, { output: { kind: 'read_text', field: 'read_text' }, lastRun: last })],
+      galleries: [], accepted: 1, waiting: 1,
+      receipts: { [describe]: receipt({ latestRun: last, completed: 3, accepted: 1, awaiting: 1, rejected: 1, remaining: 62, everRan: true }) } };
+  }
   if (name === 'complete-saved') return { tasks: [task('Describe places and visible writing', describe)], galleries: [], accepted: 0, waiting: 0,
     receipts: { [describe]: receipt({ sampleOnly: true }) } };
   if (name === 'complete-done') {
@@ -177,6 +183,13 @@ async function checks() {
   check(starterRows.length === 1 && starterRows[0].startsWith('Describe places and visible writing') && !starterRows[0].includes('Not run yet'), `worklist: the renamed task is the picture starter's row (${starterRows.join(' | ')})`);
   await click('See summary');
   check(!!card('reopen') && calls.filter(c => c === 'view:complete').length === 2, 'worklist: See summary opens Return later (after the landing)');
+  await scene('complete-read-text', () => lastLine().includes('1 reading waits for review'),
+    'the Read text worklist summary uses reading terminology', { again: true });
+  await click('See summary');
+  check(await until(() => !!card('reopen') && enabled('Review 1 reading')), 'Read text receipts offer Review 1 reading');
+  check(card('reopen')?.textContent?.includes('Readings waiting for review') === true &&
+    card('reopen')?.textContent?.includes('Discarded') === true, 'Read text receipts distinguish pending and discarded readings');
+  check(!/\b(proposal|rejected|results)\b/i.test(card('reopen')?.textContent ?? ''), 'Read text receipts have no generic proposal wording');
   // Later showings in the session open on the worklist.
   await scene('worklist-line', () => !!lastLine(), 'the second showing stays on the worklist', { again: true });
   await delay(300);

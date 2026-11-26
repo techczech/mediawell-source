@@ -130,7 +130,11 @@ export function LastWorkLine({ receipts, go }: { receipts: Receipts; go: (view: 
     if (!receipts.error && !receipts.tasks.some(task => typeof receipts.read[task.id] === 'string')) return null;
     return <p className="pt-last"><button type="button" className="fo-textbtn" onClick={() => go(COMPLETE)}>See summary</button></p>;
   }
-  return <p className="pt-last" data-last-work={last.task.id}>Last work: {last.task.name} · {count(last.receipt.awaiting)} awaiting review · {count(last.receipt.remaining)} remaining · <button type="button" className="fo-textbtn" onClick={() => go(COMPLETE)}>See summary</button></p>;
+  const waiting = last.receipt.awaiting;
+  const review = last.task.output.kind === 'read_text'
+    ? `${count(waiting)} ${waiting === 1 ? 'reading waits' : 'readings wait'} for review`
+    : `${count(waiting)} awaiting review`;
+  return <p className="pt-last" data-last-work={last.task.id}>Last work: {last.task.name} · {review} · {count(last.receipt.remaining)} remaining · <button type="button" className="fo-textbtn" onClick={() => go(COMPLETE)}>See summary</button></p>;
 }
 
 function CardActions({ actions, work, go, calls }: { actions: ProcessAction[]; work: ModelWork; go: (view: ProcessView) => void; calls: ProcessCalls }) {

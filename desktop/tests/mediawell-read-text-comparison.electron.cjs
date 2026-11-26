@@ -260,6 +260,7 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   })()`, 'the full-width original beside the reading');
   assert.equal(await js(`document.querySelectorAll('.aw-bar, .mx-fbar').length`), 2, 'Only the two existing bars sit above Review.');
   await readTextWords('[aria-label="Review results"]');
+  await until(`[...document.querySelectorAll('.tq-list .tq-tag')].some(tag => tag.textContent === 'Waits for review')`, 'the reading waiting state');
   const pending = (await taskCall('reviewItems', task.id)).items;
   assert.deepEqual(pending.map(item => item.path), [picture], 'Only the sampled picture reached Review.');
   assert.deepEqual((await taskCall('itemRecord', picture)).accepted, []);
