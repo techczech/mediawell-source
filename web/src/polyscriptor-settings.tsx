@@ -5,7 +5,7 @@ type Model = {
   id: string; version: string; name: string; engine: string; ready: boolean;
   material: string[]; scripts: string[];
 };
-type Draft = { label: string; origin: string; local: boolean; key?: string };
+type Draft = { label: string; origin: string; local: false; key?: string };
 type Probe = Omit<Draft, 'key'> & { has_key: boolean; models: Model[] };
 type Connection = Probe & { id: string };
 type Connections = { connections: Connection[]; issue?: string };
@@ -18,8 +18,7 @@ export type PolyscriptorBridge = {
   (action: 'remove', input: { id: string }): Promise<Connections>;
 };
 
-type Form = Omit<Draft, 'local'> & { local: boolean | null };
-const DEFAULT: Form = { label: 'Polyscriptor', origin: 'http://127.0.0.1:8766', local: null };
+const DEFAULT: Draft = { label: 'Polyscriptor', origin: 'http://127.0.0.1:8766', local: false };
 
 function Inventory({ models }: { models: Model[] }) {
   return models.length ? <ul>{models.map(model => <li key={JSON.stringify([model.engine, model.id, model.version])}>
@@ -31,7 +30,7 @@ function Inventory({ models }: { models: Model[] }) {
 
 export function PolyscriptorSettings({ api, startAdding }: { api: PolyscriptorBridge; startAdding: boolean }) {
   const [rows, setRows] = useState<Connection[] | null>(null);
-  const [draft, setDraft] = useState<Form | null>(startAdding ? DEFAULT : null);
+  const [draft, setDraft] = useState<Draft | null>(startAdding ? DEFAULT : null);
   const [probe, setProbe] = useState<Probe | null>(null);
   const [removing, setRemoving] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -49,7 +48,7 @@ export function PolyscriptorSettings({ api, startAdding }: { api: PolyscriptorBr
     return () => { open = false; };
   }, [api]);
 
-  const edit = (field: Partial<Form>) => {
+  const edit = (field: Partial<Draft>) => {
     if (draft) setDraft({ ...draft, ...field });
     setProbe(null);
     setError('');
@@ -65,12 +64,13 @@ export function PolyscriptorSettings({ api, startAdding }: { api: PolyscriptorBr
 
   return <section className="mw-model-purpose" data-purpose="engine-servers">
     <h3>Engine servers</h3>
+    <p>MultiWell asks before sending pages to these servers, even at an address on this Mac. Engine servers are unavailable in Local only vaults.</p>
     {catalogueIssue && <p role="alert">{catalogueIssue}</p>}
     {error && <p role="alert">{error}</p>}
     {rows?.map(row => <article key={row.id} className="mw-model-setting">
       <div>
         <b>{row.label}</b>
-        <small>Polyscriptor · {row.origin} · {row.local ? 'This Mac' : 'Leaves this Mac'}{row.has_key ? ' · Key saved in macOS Keychain' : ''}</small>
+        <small>Polyscriptor · {row.origin} · Leaves this Mac{row.has_key ? ' · Key saved in macOS Keychain' : ''}</small>
         <Inventory models={row.models} />
       </div>
       <div>
@@ -95,24 +95,16 @@ export function PolyscriptorSettings({ api, startAdding }: { api: PolyscriptorBr
         <label>Server address<input value={draft.origin} maxLength={64} disabled={busy} onChange={event => edit({ origin: event.target.value })} /></label>
         <label>API key (optional)<input type="password" autoComplete="off" value={draft.key ?? ''} maxLength={1024} disabled={busy}
           onChange={event => edit({ key: event.target.value || undefined })} /></label>
-        <label>Where the engine runs<select value={draft.local === null ? '' : draft.local ? 'local' : 'remote'} disabled={busy}
-          onChange={event => edit({ local: event.target.value === 'local' })}>
-          <option value="" disabled>Choose where it runs</option>
-          <option value="local">On this Mac</option>
-          <option value="remote">On another machine</option>
-        </select></label>
-        <p>Choose another machine for a forwarded port or tunnel.</p>
         <p>Prepare models on the server first. Checking the connection sends no pictures.</p>
         {probe && <div role="status" aria-label="Polyscriptor models"><Inventory models={probe.models} /></div>}
       </div>
       <div>
-        <button disabled={busy || rows === null || draft.local === null || !draft.label.trim() || !draft.origin.trim()} onClick={() => void act(async () => {
+        <button disabled={busy || rows === null || !draft.label.trim() || !draft.origin.trim()} onClick={() => void act(async () => {
           setProbe(null);
-          if (draft.local !== null) setProbe(await api('check', { ...draft, local: draft.local }));
+          setProbe(await api('check', draft));
         })}>Check connection</button>
         <button disabled={busy || !probe?.models.length} onClick={() => void act(async () => {
-          if (draft.local === null) return;
-          const saved = await api('save', { ...draft, local: draft.local });
+          const saved = await api('save', draft);
           setRows(current => [...(current ?? []), saved]);
           setDraft(null);
           setProbe(null);

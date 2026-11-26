@@ -49,7 +49,24 @@ with fake_server(OFFER | {'id': 'reader-a', 'name': 'Reader A'}, 'Amber lighthou
   });
 }
 
-async function compare({ window, runtime, support, root }) {
+async function compare(context) {
+  const { dialog } = require('electron');
+  const showMessageBox = dialog.showMessageBox;
+  const questions = [];
+  dialog.showMessageBox = async (_window, question) => {
+    questions.push(question);
+    const allowed = question.message === 'Turn off Local only for Reading fixture?' ||
+      /^Send one page image to http:\/\/127\.0\.0\.1:\d+\?$/.test(question.message);
+    return { response: allowed ? 1 : 0 };
+  };
+  try {
+    return await compareReadings(context, questions);
+  } finally {
+    dialog.showMessageBox = showMessageBox;
+  }
+}
+
+async function compareReadings({ window, runtime, support, root }, questions) {
   const originals = path.join(root, 'originals');
   const record = path.join(root, 'record');
   await fs.mkdir(originals);
@@ -65,9 +82,9 @@ async function compare({ window, runtime, support, root }) {
   const models = [];
   for (const [index, origin] of origins.entries()) {
     const response = await runtime.request('/api/desktop/polyscriptor/save', {
-      method: 'POST', body: { id: 'ps-' + String(index + 1).repeat(32), label: `Fixture desk ${index + 1}`, origin, local: true },
+      method: 'POST', body: { id: 'ps-' + String(index + 1).repeat(32), label: `Fixture desk ${index + 1}`, origin, local: false },
     });
-    assert.equal(response.status, 200, 'The engine must verify the fake local reader.');
+    assert.equal(response.status, 200, 'The engine must verify the fixture reader.');
     const saved = await response.json();
     models.push(saved.models[0].ref);
   }
@@ -104,6 +121,15 @@ async function compare({ window, runtime, support, root }) {
     return false;
   })()`, 'opening the fixture vault');
   await click('Process and triage', '.vf-places');
+  const offered = async () => (await taskCall('models')).models.filter(model => model.source === 'polyscriptor');
+  assert.deepEqual(await offered(), [], 'Local only hides both loopback servers.');
+  await until(`(() => {
+    const toggle = [...document.querySelectorAll('label input[type=checkbox]')]
+      .find(input => input.closest('label').textContent.trim() === 'Local only');
+    if (!toggle || !toggle.checked || toggle.disabled) return false;
+    toggle.click();
+    return true;
+  })()`, 'turning off Local only in the fixture vault');
   await click('New task');
   await select('.pt-task-main select:has(option[value="read_text"])', 'read_text');
   await select('.pt-task-needs label:first-of-type select', models[0].id.split('/')[0]);
@@ -153,6 +179,11 @@ async function compare({ window, runtime, support, root }) {
     .then(record => record.accepted.some(entry => entry.text === 'Cobalt harbour\\nPaper boat'))`, 'the accepted reading');
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
   assert.deepEqual(await fs.readFile(path.join(originals, 'sample.png')), photo);
+  assert.deepEqual(questions.map(question => question.message), [
+    'Turn off Local only for Reading fixture?',
+    ...[origins[0], origins[0], origins[1], origins[1]].map(origin => `Send one page image to ${origin}?`),
+  ]);
+  assert.ok(questions.slice(1).every(question => question.detail.includes('a loopback address (which can be a tunnel)')));
   return { readings: 2, queued: 1, acceptedThroughReview: 1 };
 }
 

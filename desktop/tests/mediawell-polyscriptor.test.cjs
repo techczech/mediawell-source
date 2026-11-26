@@ -45,11 +45,14 @@ test('Settings saves a Polyscriptor key for this connection and origin only', as
   let changed = 0;
   installPolyscriptorIpc({ ipcMain: { handle: (_channel, callback) => { invoke = callback; } }, runtime, keychain, engineJson, BrowseRefused,
     validate: event => assert.equal(event, 'Settings'), changed: () => { changed++; } });
-  const draft = { label: 'Reading desk', origin, local: true, key: secret };
+  const draft = { label: 'Reading desk', origin, local: false, key: secret };
 
   await assert.rejects(invoke('other window', 'list'));
+  await assert.rejects(invoke('Settings', 'check', { ...draft, local: true }), BrowseRefused);
+  await assert.rejects(invoke('Settings', 'save', { ...draft, local: true }), BrowseRefused);
   await assert.rejects(invoke('Settings', 'check', { ...draft, origin: 'http://192.0.2.1:8766' }), BrowseRefused);
   assert.deepEqual(routes, []);
+  assert.equal(saved.size, 0);
   await invoke('Settings', 'check', draft);
   assert.equal(saved.size, 0);
   const row = await invoke('Settings', 'save', draft);

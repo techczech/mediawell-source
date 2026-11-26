@@ -7,7 +7,6 @@ from email.parser import BytesParser
 from io import BytesIO, StringIO
 import json
 import logging
-import os
 import socket
 import sys
 from threading import Event, Thread
@@ -21,7 +20,7 @@ from rag_worker.read_text_consent import AMBIGUOUS, REMOTE_UNCONFIRMED
 from rag_worker.task_store import TaskError
 from rag_worker.vault_index import indexes
 from tests import test_polyscriptor as fixture
-from tests.test_model_sources import FakeMain, Recorder
+from tests.test_model_sources import Recorder
 from tests.test_task_runner import FAKE, VAULT, spec
 
 VISION = {'source': 'openai', 'id': 'gpt-4o-mini'}
@@ -29,35 +28,6 @@ MARKER = 'synthetic-broker-fixture'
 
 
 class RemoteReadText(fixture.PolyscriptorFixture):
-    def setUp(self):
-        super().setUp()
-        self.draft['local'] = False
-        self.main = FakeMain()
-        self.main.local_only[VAULT] = False
-        self.main.policy_revision = 'fixture-policy-1'
-        self.addCleanup(self.main.close)
-        self.enterContext(patch.dict(os.environ, SESSION_SEARCH_SETTINGS_ORIGIN=self.main.url,
-                                     SESSION_SEARCH_SETTINGS_TOKEN='synthetic-settings-fixture'))
-
-    def prepare(self, ask='askSample', count=1, **args):
-        prepared = self.verb(ask, **args)
-        self.assertTrue(prepared['preparing'])
-        run = prepared['runId']
-        uploads = len(self.server.uploads)
-        task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
-        question = self.verb('askStatus', runId=run)
-        if count:
-            self.assertTrue(question['asks'])
-            self.assertEqual(question['items'], count)
-            self.assertEqual(question['runId'], run)
-        else:
-            self.assertFalse(question['asks'])
-        self.assertEqual(len(self.server.uploads), uploads)
-        return run, question
-
-    def confirm(self, question):
-        return self.verb('grantSend', runId=question['runId'], nonce=question['nonce'])
-
     def test_credentialless_page_requires_grant_and_follows_up_on_one_slot(self):
         task = self.task(self.add())
         unconfirmed = self.start(task)
