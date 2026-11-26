@@ -194,7 +194,7 @@ class PageXmlImportTests(Base):
         record.add_machine_revision('read_text', 'Accepted in another view', model='Fixture',
                                     instruction_version='reader.1', input_digest=record.meta['fingerprint'])
         store.save(record)
-        with self.assertRaisesRegex(TaskError, 'proposal changed'):
+        with self.assertRaisesRegex(TaskError, 'imported reading changed'):
             self.decide('accept', opened)
         self.assertTrue(self.view()['pageXmlProposal']['activeChanged'])
         with self.assertRaisesRegex(TaskError, 'accepted reading changed'):
