@@ -1174,6 +1174,25 @@ async function checks() {
   check(text().includes('In the record now') && text().includes('This reading') &&
     text().includes('No reading of this picture has been accepted yet.') && enabled('Discard this reading') &&
     !document.querySelector('.tq-note'), 'first reading shows both choices and the empty record');
+  const reviewGeometry = (fixture: Document, width: number) => {
+    const screen = fixture.querySelector('.tq')!;
+    const image = screen.querySelector('img')!.getBoundingClientRect();
+    const reading = screen.querySelector('.tq-proposal')!.getBoundingClientRect();
+    const controls = [...screen.querySelectorAll('button')].map(button => button.textContent);
+    const ordered = ['Canal-01.jpg', 'Open original', 'Accept this reading', 'Discard this reading'].map(label => controls.indexOf(label));
+    check(screen.scrollWidth <= screen.clientWidth && reading.left >= image.right && image.width >= (width === 1440 ? 480 : 300),
+      `Review original and reading fit side by side at ${width}px`);
+    check(ordered[0] >= 0 && ordered.every((index, i) => i === 0 || index > ordered[i - 1]), `Review button order at ${width}px`);
+  };
+  reviewGeometry(document, 1440);
+  const narrowReview = document.createElement('iframe');
+  narrowReview.style.cssText = 'position:absolute;left:-1100px;width:1000px;height:800px';
+  narrowReview.src = '#triage-reading-first';
+  document.body.append(narrowReview);
+  const readyReview = await until(() => !!narrowReview.contentDocument?.querySelector('.tq-proposal'));
+  check(readyReview, 'The narrower Review fixture loads');
+  if (readyReview) reviewGeometry(narrowReview.contentDocument!, 1000);
+  narrowReview.remove();
   const facts = document.querySelector('.tq-proposal .rp-facts');
   check([...facts?.querySelectorAll('dt') ?? []].map(node => node.textContent).join(',') === 'Model,Connection,Where it ran,Read on' &&
     facts?.textContent?.includes('Left this Mac, to Fixture desk') === true && facts.textContent.includes('26 Nov 2026'),

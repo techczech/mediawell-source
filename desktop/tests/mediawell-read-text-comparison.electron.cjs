@@ -213,6 +213,12 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   assert.ok(await js(`!document.querySelector('.pt-running').textContent.includes('Work in progress')`));
   await click('Review 1 reading', '.pt-running aside');
   await until(`document.querySelector('[aria-label="Review results"]')?.textContent.includes('Cobalt harbour')`, 'B in Review');
+  await until(`(() => {
+    const image = document.querySelector('[aria-label="Review results"] img')?.getBoundingClientRect();
+    const reading = document.querySelector('.tq-proposal')?.getBoundingClientRect();
+    return image?.width >= 480 && reading?.left > image.right;
+  })()`, 'the full-width original beside the reading');
+  assert.ok(await js(`document.querySelectorAll('.mw-top, .vf-places, .aw-bar, .mx-fbar').length <= 2`));
   await readTextWords('[aria-label="Review results"]');
   const pending = (await taskCall('reviewItems', task.id)).items;
   assert.deepEqual(pending.map(item => item.path), [picture], 'Only the sampled picture reached Review.');

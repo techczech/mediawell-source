@@ -180,14 +180,15 @@ function useTriageQueue(vault: string, taskId: string, after: () => void) {
   return { available: !!bridge?.reviewItems, queue, meta, offset, previous, busy, error, say, decide, bulk, reload, page, edit, check };
 }
 
-function Source({ entry, original }: { entry: Entry; original?: (path: string) => Original | null }) {
+function Source({ entry, original, reading }: { entry: Entry; reading?: boolean; original?: (path: string) => Original | null }) {
   const found = original?.(entry.item.path) ?? null;
   const page = entry.proposal.recognition?.page;
   return <div className="tq-source">
     <ReadingSourcePreview source={found} page={page} />
-    <b>{entryName(entry)}</b>
-    <small>The original stays unchanged. Its fingerprint is checked again when you decide.</small>
+    {!reading && <><b>{entryName(entry)}</b>
+      <small>The original stays unchanged. Its fingerprint is checked again when you decide.</small></>}
     <button type="button" className="vs-btn" disabled={!found} onClick={() => found?.open(page ?? undefined)}>{page != null ? `Open page ${page}` : 'Open original'}</button>
+    {reading && <small>The original stays unchanged.</small>}
     {!found && <small>This original is not listed in the connected folders right now.</small>}
   </div>;
 }
@@ -214,9 +215,8 @@ function Current({ entry, mark, draft, busy, waiting, more, readingWaiting, orig
         : mark.state === 'conflict' ? 'Decisions on this item wait until you reload it.'
           : mark.state === 'refused' ? `Not saved: ${mark.says}` : mark.says;
   const state = mark?.state === 'conflict' ? 'conflict' : mark && !undecided(mark) ? 'decided' : 'pending';
-  return <div className="tq-current" data-state={state} data-proposal={entry.key}>
-    <div className="tq-compare">
-      <div className="tq-record">
+  const recordPanel = (
+    <div className="tq-record">
         <article className="tq-accepted"><h4>{reading ? 'In the record now' : `Accepted ${field}`}</h4>
           {(accepted || !reading) && <small>{accepted
             ? `${reading ? '' : 'In the record · from '}${accepted.model} · ${accepted.provider ?? 'on this Mac'}`
@@ -226,6 +226,11 @@ function Current({ entry, mark, draft, busy, waiting, more, readingWaiting, orig
           <p>{item.notes?.trim() ? item.notes : 'No note on this item.'}</p>
           {item.notesLimited && <small>Showing the first 2,000 characters of your note.</small>}</article>}
       </div>
+  );
+  return <div className="tq-current" data-state={state} data-proposal={entry.key}>
+    {reading && <h3>{entryName(entry)}</h3>}
+    <div className="tq-compare">
+      {!reading && recordPanel}
       <article className="tq-proposal"><h4>{reading ? 'This reading' : `Proposed ${field}`}</h4>
         {reading ? <>
           <p className="tq-reading">{readingWords(proposal.text, reading.unavailable)}</p>
@@ -236,6 +241,7 @@ function Current({ entry, mark, draft, busy, waiting, more, readingWaiting, orig
           <textarea aria-label={`Proposed ${field} for ${nameOf(item.path)}`} value={draft} maxLength={32000} disabled={busy || !undecided(mark)} onChange={e => onEdit(e.target.value)} />
         </>}
       </article>
+      {reading && recordPanel}
     </div>
     {mark?.state === 'conflict' && <div className="pt-notice warn tq-conflict" role="alert">{CONFLICT} <button type="button" className="vs-btn" disabled={busy} onClick={onReload}>Reload latest record</button></div>}
     {undecided(mark) && <div className="pt-actions tq-decide">
@@ -306,11 +312,10 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
       : <button type="button" className="vs-btn" disabled={q.busy} onClick={() => void q.page('first')}>Back to the first page</button>}
     {!reading && onOrganise && <button type="button" className="vs-btn" onClick={onOrganise}>Organise accepted records</button>}
   </div>;
-  return <div className="tq-layout">
+  return <div className={`tq-layout${reading ? " tq-read-layout" : ""}`}>
     <section className="tq-queue" aria-label="Review queue">
-      <h3>{reading ? (waitingCount ?? waiting) ? `${noun(waitingCount ?? waiting, 'reading')} ${(waitingCount ?? waiting) === 1 ? 'waits' : 'wait'} for review` : 'Nothing waits for review'
-        : waitingCount != null ? `${count(waitingCount)} to review` : 'To review'}</h3>
-      {current && <Source entry={current} original={original} />}
+      <h3>{reading ? 'Readings of this task' : waitingCount != null ? `${count(waitingCount)} to review` : 'To review'}</h3>
+      {current && !reading && <Source entry={current} original={original} />}
       {!q.meta && !q.error && <p role="status">{reading ? 'Opening the readings…' : 'Reading the proposals…'}</p>}
       <ul className="tq-list">{entries.map(entry => {
         const mark = marks[entry.key];
@@ -327,6 +332,7 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
         {more && <button type="button" className="vs-btn" disabled={q.busy} onClick={() => void q.page('next')}>Next page</button>}
       </div>
     </section>
+    {reading && <div className="tq-page">{current && <Source entry={current} original={original} reading />}</div>}
     <section className="tq-pane" aria-label={reading ? "Reading and record" : "Does this belong in the record?"}>
       {!reading && <h3>Does this belong in the record?</h3>}
       {q.error && <p role="alert">{q.error}</p>}
@@ -358,7 +364,9 @@ export function TriageView({ vault, work, view, go, back, original, onCommands, 
   const reading = line?.task.output.kind === 'read_text';
   return <section className="pt-view tq" aria-label={reading ? 'Review results' : 'Triage'}>
     <div className="pt-actions"><h2>{reading ? 'Review results' : 'Triage — keep, edit or reject'}</h2><button type="button" onClick={back}>Back to worklist</button></div>
-    {lines.length > 0 && <div className="tq-tasks" role="group" aria-label="Task to review">{lines.map(entry =>
+    {reading && line && <p className="tq-subhead">{line.task.name} · {line.waitingCount
+      ? `${noun(line.waitingCount, 'reading')} ${line.waitingCount === 1 ? 'waits' : 'wait'} for review` : 'nothing waits for review'}</p>}
+    {lines.length > (reading ? 1 : 0) && <div className="tq-tasks" role="group" aria-label="Task to review">{lines.map(entry =>
       <button key={entry.task.id} type="button" className="vs-btn" aria-pressed={entry.task.id === taskId} onClick={() => go({ at: 'triage', taskId: entry.task.id })}>{entry.task.name} · {entry.task.output.kind === 'read_text' ? noun(entry.waitingCount, 'reading') : count(entry.waitingCount)} waiting</button>)}</div>}
     {taskId ? <TaskQueue key={taskId} vault={vault} taskId={taskId} reading={reading} back={back} waitingCount={line ? line.waitingCount : null} work={work} original={original} onCommands={onCommands} onOrganise={onOrganise} />
       : <div className="tq-empty" data-state="empty">
