@@ -51,41 +51,41 @@ else:
 try:
     from http.server import BaseHTTPRequestHandler, HTTPServer
     from fastapi.testclient import TestClient
-    from rag_worker.api import app
     import signal
     def stop(signum, frame):
         raise KeyboardInterrupt()
     signal.signal(signal.SIGTERM, stop)
-    with TestClient(app) as client:
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-            def handle_request(self):
-                if self.path == '/fixture/settled':
-                    from rag_worker.desktop_api import manager
-                    value=json.dumps({'settled':not manager.busy()}).encode()
-                    self.send_response(200)
-                    self.send_header('Content-Length',str(len(value)))
-                    self.end_headers()
-                    self.wfile.write(value)
-                    return
-                body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
-                response = client.request(self.command, self.path, content=body, headers=dict(self.headers))
-                self.send_response(response.status_code)
-                self.send_header('Content-Type', response.headers.get('content-type','application/json'))
-                self.send_header('Content-Length', str(len(response.content)))
-                self.end_headers()
-                self.wfile.write(response.content)
-            do_GET = handle_request
-            do_POST = handle_request
-        server = HTTPServer(('127.0.0.1',int(os.environ['SESSION_SEARCH_PORT'])), Handler)
-        print(f'SELECTED_FIXTURE_PORT={server.server_port}', flush=True)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
             pass
-        finally:
-            server.server_close()
+        def handle_request(self):
+            if self.path == '/fixture/settled':
+                from rag_worker.desktop_api import manager
+                value=json.dumps({'settled':not manager.busy()}).encode()
+                self.send_response(200)
+                self.send_header('Content-Length',str(len(value)))
+                self.end_headers()
+                self.wfile.write(value)
+                return
+            body = self.rfile.read(int(self.headers.get('Content-Length', '0')))
+            response = client.request(self.command, self.path, content=body, headers=dict(self.headers))
+            self.send_response(response.status_code)
+            self.send_header('Content-Type', response.headers.get('content-type','application/json'))
+            self.send_header('Content-Length', str(len(response.content)))
+            self.end_headers()
+            self.wfile.write(response.content)
+        do_GET = handle_request
+        do_POST = handle_request
+    with HTTPServer(('127.0.0.1', int(os.environ['SESSION_SEARCH_PORT'])), Handler) as server:
+        # The desktop API validates the Origin against this port at import time.
+        os.environ['SESSION_SEARCH_PORT'] = str(server.server_port)
+        from rag_worker.api import app
+        with TestClient(app) as client:
+            print(f'SELECTED_FIXTURE_PORT={server.server_port}', flush=True)
+            try:
+                server.serve_forever()
+            except KeyboardInterrupt:
+                pass
 finally:
     for ident, filename in [('A','A.wav'),('B','B.mp4'),('C','C.png')]:
         source=folder/filename
