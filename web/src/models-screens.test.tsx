@@ -742,7 +742,7 @@ async function checks() {
     check(comparison()?.textContent?.includes('First line\nSecond line') === true && comparison()?.textContent?.includes('CRNN-CTC') === true,
       'A reading with no geometry shows its text and engine');
     await click('Use this one', 1);
-    check(comparison()?.textContent?.includes('Selected for this task · Church Slavonic') === true, 'The comparison identifies the chosen model');
+    check(comparison()?.textContent?.includes('This task will use Church Slavonic.') === true, 'The comparison identifies the chosen model');
     await click('Back to task');
     check([...document.querySelectorAll<HTMLSelectElement>('.pt-task-needs select')].some(node => node.value === `${PS_MODEL.source}:${PS_MODEL.id}`),
       'Returning to the task lifts the chosen model into its form');

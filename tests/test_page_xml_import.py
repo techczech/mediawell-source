@@ -96,7 +96,7 @@ class PageXmlImportTests(Base):
         self.assertEqual(self.view()['accepted'], before)
         self.assertNotIn('pageXmlProposal', self.view())
         self.import_xml(raw)
-        with self.assertRaisesRegex(TaskError, 'already has a PAGE XML proposal'):
+        with self.assertRaisesRegex(TaskError, 'already has an imported reading waiting for review'):
             self.import_xml(raw)
         self.assertEqual(self.decide('accept'), {'saved': True, 'indexPending': False})
         accepted = self.view()

@@ -82,11 +82,11 @@ function Machine({ record }: { record: ItemRecord }) {
   </section>;
 }
 
-function Waiting({ pending, taskId, onReview }: { pending: number; taskId?: string; onReview?: (taskId?: string) => void }) {
+function Waiting({ pending, taskId, reading, onReview }: { pending: number; taskId?: string; reading?: boolean; onReview?: (taskId?: string) => void }) {
   if (!pending) return null;
   return <section className="sr-part sr-waiting" data-part="pending" aria-label="Waiting for review">
-    <p><b>{waitingWords(pending)}.</b> {pending === 1 ? 'It is not part of the record until you accept it.' : 'They are not part of the record until you accept them.'}</p>
-    {onReview && <button type="button" className="sr-btn" onClick={() => onReview(taskId)}><ListChecks size={14} aria-hidden="true" />Review proposal</button>}
+    <p><b>{reading ? pending === 1 ? '1 reading waits for review' : `${pending} readings wait for review` : waitingWords(pending)}.</b> {pending === 1 ? reading ? 'It is not in the record until you accept it.' : 'It is not part of the record until you accept it.' : 'They are not part of the record until you accept them.'}</p>
+    {onReview && <button type="button" className="sr-btn" onClick={() => onReview(taskId)}><ListChecks size={14} aria-hidden="true" />{reading ? 'Review reading' : 'Review proposal'}</button>}
   </section>;
 }
 
@@ -128,7 +128,7 @@ export function SourceRecord({ item, evidence, page }: { item: CollectionItem; e
         {staleCitation && <p className="sr-none" role="status">The cited reading is no longer current. Search again for the current reading.</p>}
         <Machine record={record} />
         {evidence.readingReview}
-        <Waiting pending={record.pending - (record.pageXmlProposal ? 1 : 0)} taskId={record.pendingTasks?.[0]?.taskId} onReview={onReview} />
+        <Waiting pending={record.pending - (record.pageXmlProposal ? 1 : 0)} taskId={record.pendingTasks?.[0]?.taskId} reading={record.pendingTasks?.[0]?.reading} onReview={onReview} />
         <Person record={record} />
         <Categories record={record} />
         {organisation}

@@ -265,6 +265,7 @@ function Current({ entry, mark, draft, busy, waiting, more, readingWaiting, orig
 }
 
 const TAG: Record<Mark['state'], string> = { accepted: 'Accepted', rejected: 'Rejected', edited: 'Edited', conflict: 'Record changed', refused: 'Not saved', gone: 'No longer waiting' };
+const READING_COMMANDS: Record<string, string> = { 'triage-accept': 'Accept this reading', 'triage-reject': 'Discard this reading', 'triage-next': 'Show next reading' };
 const COMMANDS: Record<string, string> = { 'triage-accept': 'Accept this proposal', 'triage-reject': 'Reject this proposal', 'triage-next': 'Show next proposal' };
 
 function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, onOrganise, reading, back }: {
@@ -292,23 +293,25 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
   const run = useRef<Record<string, () => void>>({});
   run.current = { 'triage-accept': () => current && decide(current.key, 'accept'), 'triage-reject': () => current && decide(current.key, 'reject'), 'triage-next': () => next?.() };
   const ids = [canAccept && 'triage-accept', canDecide && 'triage-reject', !q.busy && next && 'triage-next'].filter(Boolean).join(',');
-  useEffect(() => { onCommands?.(ids ? ids.split(',').map(id => ({ id, label: COMMANDS[id], shortcut: '', run: () => run.current[id]() })) : []); }, [ids]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { onCommands?.(ids ? ids.split(',').map(id => ({ id, label: (reading ? READING_COMMANDS : COMMANDS)[id], shortcut: '', run: () => run.current[id]() })) : []); }, [ids, reading]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => onCommands?.([]), []); // eslint-disable-line react-hooks/exhaustive-deps
 
   if (!q.available) return <p role="alert">Record review is unavailable in this window.</p>;
   const empty = !!q.meta && !entries.length && !q.meta.blocked?.length && !more;
   if (empty) return <div className="tq-empty" data-state="empty">
     {q.error && <p role="alert">{q.error}</p>}
-    <p className="pt-big">{q.offset === 0 && !q.previous.length ? 'No proposals waiting for this task.' : 'No proposals on this page.'}</p>
-    {q.offset === 0 && !q.previous.length ? <p>Review is complete for this task. What you accepted is in each item's record, and organisation remains available.</p>
+    <p className="pt-big">{q.offset === 0 && !q.previous.length ? reading ? 'No readings wait for review.' : 'No proposals waiting for this task.' : reading ? 'No readings on this page.' : 'No proposals on this page.'}</p>
+    {q.offset === 0 && !q.previous.length ? <p>{reading ? "Every reading of this task has been reviewed. Accepted readings are in each item's record."
+      : "Review is complete for this task. What you accepted is in each item's record, and organisation remains available."}</p>
       : <button type="button" className="vs-btn" disabled={q.busy} onClick={() => void q.page('first')}>Back to the first page</button>}
     {!reading && onOrganise && <button type="button" className="vs-btn" onClick={onOrganise}>Organise accepted records</button>}
   </div>;
   return <div className="tq-layout">
     <section className="tq-queue" aria-label="Review queue">
-      <h3>{waitingCount != null ? `${count(waitingCount)} to review` : 'To review'}</h3>
+      <h3>{reading ? (waitingCount ?? waiting) ? `${noun(waitingCount ?? waiting, 'reading')} ${(waitingCount ?? waiting) === 1 ? 'waits' : 'wait'} for review` : 'Nothing waits for review'
+        : waitingCount != null ? `${count(waitingCount)} to review` : 'To review'}</h3>
       {current && <Source entry={current} original={original} />}
-      {!q.meta && !q.error && <p role="status">Reading the proposals…</p>}
+      {!q.meta && !q.error && <p role="status">{reading ? 'Opening the readings…' : 'Reading the proposals…'}</p>}
       <ul className="tq-list">{entries.map(entry => {
         const mark = marks[entry.key];
         return <li key={entry.key} className={entry === current ? 'on' : undefined}>
@@ -356,7 +359,7 @@ export function TriageView({ vault, work, view, go, back, original, onCommands, 
   return <section className="pt-view tq" aria-label={reading ? 'Review results' : 'Triage'}>
     <div className="pt-actions"><h2>{reading ? 'Review results' : 'Triage — keep, edit or reject'}</h2><button type="button" onClick={back}>Back to worklist</button></div>
     {lines.length > 0 && <div className="tq-tasks" role="group" aria-label="Task to review">{lines.map(entry =>
-      <button key={entry.task.id} type="button" className="vs-btn" aria-pressed={entry.task.id === taskId} onClick={() => go({ at: 'triage', taskId: entry.task.id })}>{entry.task.name} · {count(entry.waitingCount)} waiting</button>)}</div>}
+      <button key={entry.task.id} type="button" className="vs-btn" aria-pressed={entry.task.id === taskId} onClick={() => go({ at: 'triage', taskId: entry.task.id })}>{entry.task.name} · {entry.task.output.kind === 'read_text' ? noun(entry.waitingCount, 'reading') : count(entry.waitingCount)} waiting</button>)}</div>}
     {taskId ? <TaskQueue key={taskId} vault={vault} taskId={taskId} reading={reading} back={back} waitingCount={line ? line.waitingCount : null} work={work} original={original} onCommands={onCommands} onOrganise={onOrganise} />
       : <div className="tq-empty" data-state="empty">
         <p className="pt-big">{work.loaded ? 'No proposals waiting in this vault.' : 'Reading this vault’s tasks…'}</p>

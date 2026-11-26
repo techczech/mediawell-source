@@ -17,6 +17,7 @@ export function usePageXmlReview(target: PageXmlTarget | undefined, record: Item
   const bridge = taskBridge();
   const proposal = target ? record?.pageXmlProposal : undefined;
   const accepted = record?.accepted.find(entry => entry.field === 'read_text' && entry.pageXml);
+  const hasAcceptedReading = record?.accepted.some(entry => entry.field === 'read_text');
   const details = proposal ? proposal.details : accepted?.pageXml;
   const key = target ? `${target.vault}/${target.path}` : '';
   const revision = record?.revision;
@@ -82,16 +83,16 @@ export function usePageXmlReview(target: PageXmlTarget | undefined, record: Item
   }, [onCommands, offered]);
 
   const actions = proposal ? <div className="px-actions">
-    <button type="button" className="sr-btn pri" disabled={!canAccept || current?.busy} onClick={() => void apply('accept')}>Accept reading</button>
-    <button type="button" className="sr-btn" disabled={!canDiscard || current?.busy} onClick={() => void apply('discard')}>Discard proposal</button>
+    <button type="button" className="sr-btn pri" disabled={!canAccept || current?.busy} onClick={() => void apply('accept')}>{hasAcceptedReading ? 'Replace the accepted reading with this one' : 'Accept this reading'}</button>
+    <button type="button" className="sr-btn" disabled={!canDiscard || current?.busy} onClick={() => void apply('discard')}>{hasAcceptedReading ? 'Keep the accepted reading, discard this one' : 'Discard this reading'}</button>
   </div> : canImport ? <button type="button" className="sr-btn" disabled={current?.busy}
     onClick={() => void apply('import')}>Import PAGE XML…</button> : null;
   const panel = (actions || details || current?.error || current?.message) && <section className="sr-part px-review" aria-label="PAGE XML reading">
     {proposal && <div className="sr-entry">
-      <h3>PAGE XML proposal</h3>
+      <h3>Imported reading (PAGE XML) · waits for review</h3>
       <p>{proposal.text || 'No text found'}</p>
       <RecognitionProvenance value={proposal.recognition} />
-      {proposal.activeChanged && <p>The accepted reading changed. Discard and import this XML again to review it.</p>}
+      {proposal.activeChanged && <p>The accepted reading changed since this file was imported. Discard this reading and import the file again.</p>}
       {!available && <p>Open the original used for this reading to accept it.</p>}
     </div>}
     {details?.confidence && <small>{confidence(details.confidence)}</small>}

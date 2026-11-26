@@ -233,7 +233,7 @@ export type WorkView = {
   empty: boolean; cards: Card[]; lines: TaskLine[];
   outcomes: Outcome[]; attention: Attention[]; next: NextStep;
   /** Proposals waiting in the first task that has them, for the notice under the worklist. */
-  ready: { taskId: string; text: string } | null;
+  ready: { taskId: string; text: string; label?: string } | null;
   /** The saved task each starter stands for, matched by name, each task once. */
   bound: Partial<Record<Starter['id'], string>>;
   running: { task: TaskRow; run: RunView; of: number } | null;
@@ -374,11 +374,11 @@ function taskOutcome(line: TaskLine, cover: Coverage, open: ProcessAction | null
     status = `Waiting: ${line.waitingFor ?? 'the reason was not reported'}`;
     actions = [{ do: 'task', label: 'Review task', taskId: task.id }];
   } else {
-    const parts = !counts ? ['Not run yet'] : [counts.review ? `${noun(counts.review, 'proposal')} awaiting review` : `${count(counts.accepted)} accepted`,
+    const parts = !counts ? ['Not run yet'] : [counts.review ? `${task.output.kind === 'read_text' ? `${noun(counts.review, 'reading')} ${counts.review === 1 ? 'waits' : 'wait'} for review` : `${noun(counts.review, 'proposal')} awaiting review`}` : `${count(counts.accepted)} accepted`,
       ...(counts.failed ? [`${count(counts.failed)} failed`] : []), ...(counts.remaining ? [`${count(counts.remaining)} remaining`] : [])];
     status = parts.join(' · ');
     actions = items === 0 ? [{ do: 'files', label: 'Choose files' }]
-      : counts?.review ? [{ do: 'review', label: `Review ${noun(counts.review, 'proposal')}`, taskId: task.id }]
+      : counts?.review ? [{ do: 'review', label: `Review ${noun(counts.review, task.output.kind === 'read_text' ? 'reading' : 'proposal')}`, taskId: task.id }]
       : counts?.failed && run ? [failuresAction(task, counts.failed)]
       : !run ? [isSpeechModel(task.model)
         ? { do: 'task', label: 'Review task', taskId: task.id }
@@ -499,7 +499,9 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
   if (plan?.blocked) attention.push({ id: 'blocked:search', kind: 'blocked', failed: 0, text: `Make searchable by meaning cannot start. ${plan.blocked}`, action: searchAction });
 
   const waiting = lines.find(entry => entry.counts?.review);
-  const ready = waiting ? { taskId: waiting.task.id, text: `${count(waiting.counts!.review)} proposed ${MADE[waiting.task.output.kind] ?? 'results'} ${waiting.counts!.review === 1 ? 'is' : 'are'} ready.` } : null;
+  const ready = waiting?.task.output.kind === 'read_text'
+    ? { taskId: waiting.task.id, text: waiting.waitingCount === 1 ? '1 reading is ready for review.' : `${noun(waiting.waitingCount, 'reading')} are ready for review.`, label: 'Review readings' }
+    : waiting ? { taskId: waiting.task.id, text: `${count(waiting.counts!.review)} proposed ${MADE[waiting.task.output.kind] ?? 'results'} ${waiting.counts!.review === 1 ? 'is' : 'are'} ready.` } : null;
 
   // The next useful step: the first outcome the archive has material for and the record does not yet hold.
   const unfinished = (kinds: Kind[], name: string) => items(kinds) > 0 && kindSum(cover, kinds, field(name)) < items(kinds);
@@ -569,7 +571,7 @@ export type ItemRecord = {
   pageXmlProposal?: { id: string; text: string; recognition: RecognitionProvenance; details: PageXmlDetails | null; activeChanged: boolean };
   path: string; kind: Kind; original: 'available' | 'missing' | 'changed' | 'away'; accepted: AcceptedEntry[]; pending: number;
   /** The tasks the waiting results came from, most first. A result with no task is counted in `pending` only. Absent from older engines. */
-  pendingTasks?: { taskId: string; count: number }[];
+  pendingTasks?: { taskId: string; count: number; reading?: boolean }[];
   tags: { person: string[]; machine: string[] }; notes: string; revision: string | null; shortened?: boolean;
   /** False when the original was found but not compared with its record in full: too large, or it changed while read. */
   checked?: boolean;
@@ -614,7 +616,7 @@ export function receiptCard(task: TaskRow, receipt: Receipt): ReceiptCard {
   const reviewed = receipt.review || awaiting > 0;
   const rows: [string, string][] = [['Completed', `${count(completed)} of ${noun(scope, one, many)}`],
     [reviewed ? 'Accepted into records' : 'Written into records', count(accepted)],
-    ...(reviewed ? [['Awaiting review', count(awaiting)] as [string, string]] : []),
+    ...(reviewed ? [[task.output.kind === 'read_text' ? 'Readings waiting for review' : 'Awaiting review', count(awaiting)] as [string, string]] : []),
     ...(rejected ? [['Rejected', count(rejected)] as [string, string]] : []),
     ['Remaining to process', count(remaining)], ['Still failing', count(failed)]];
   const when = run ? new Date(run.finishedAt ?? run.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : '';

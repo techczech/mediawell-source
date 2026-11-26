@@ -99,7 +99,7 @@ def import_page_xml(store, path, encoded, watch):
     if record.meta['fingerprint'] != source_revision:
         raise TaskError(CHANGED)
     if proposal_of(record):
-        raise TaskError('This picture already has a PAGE XML proposal. Accept or discard it before importing another.')
+        raise TaskError('This picture already has an imported reading waiting for review. Accept or discard it before importing another.')
     size, format_, orientation = _picture(data)
     layout, warning = _aligned(parsed, size, format_, orientation)
     provenance = RecognitionProvenance(
@@ -134,11 +134,11 @@ def _check_current(store, path, digest, watch):
 
 def decide_page_xml(store, vault_id, path, pid, action, revision, watch):
     if action not in ('accept', 'discard') or not isinstance(pid, str) or not isinstance(revision, str):
-        raise TaskError('Choose a PAGE XML proposal and Accept reading or Discard proposal.')
+        raise TaskError('Choose an imported reading, then accept or discard it.')
     record = store.load(path)
     proposal = proposal_of(record)
     if not proposal or proposal['id'] != pid or record._base != revision:
-        raise TaskError('The proposal changed. Reopen the picture to review the current reading.')
+        raise TaskError('The imported reading changed. Reopen the picture to review it.')
     if action == 'discard':
         record.remove_proposal(pid)
         store.save(record, watch)

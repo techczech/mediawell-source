@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import { registry } from '../../shared/mediawell-shell.mjs';
+import type { Command } from './session-types';
 import type { Original } from './process-triage-queue';
 import { ReadingSourcePreview } from './reading-source';
 import { readingWords } from './recognition-provenance';
@@ -12,6 +14,21 @@ type Sample = Awaited<ReturnType<TaskBridge['sampleResults']>>;
 type CandidateItem = Sample['items'][number];
 
 const keyOf = ({ source, id }: ModelRef) => JSON.stringify([source, id]);
+
+export function useReadTextCommands(onCommands: ((commands: Command[]) => void) | undefined, actions: Record<string, (() => void) | false>) {
+  const current = useRef(actions);
+  current.current = actions;
+  const enabled = Object.keys(actions).filter(id => actions[id]).join(',');
+  useEffect(() => {
+    onCommands?.(enabled ? enabled.split(',').map(id => ({
+      id, label: registry.byId(id)!.label, shortcut: '', run: () => {
+        const action = current.current[id];
+        if (action) action();
+      },
+    })) : []);
+    return () => onCommands?.([]);
+  }, [enabled, onCommands]);
+}
 
 function Candidate({ letter, item, offer, status, selected, choose }: {
   letter: 'A' | 'B'; item?: CandidateItem; offer?: OfferedModel; status?: string;
@@ -40,12 +57,12 @@ function Candidate({ letter, item, offer, status, selected, choose }: {
 }
 
 export function RecognitionSample({ sample, target, primary, original, offers, selected, busy, pending,
-  choose, compare, back, stop, run, error }: {
+  choose, compare, back, stop, run, error, onCommands }: {
   sample: Sample | null; target: RecognitionSampleSource; primary: ModelRef;
   original?: (path: string) => Original | null; offers: OfferedModel[];
   selected: ModelRef | null; busy: boolean; pending: boolean; error: string;
   choose: (model: ModelRef) => void; compare: (model: ModelRef) => void;
-  back: () => void; stop: () => void; run: () => void;
+  back: () => void; stop: () => void; run: () => void; onCommands?: (commands: Command[]) => void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { heading.current?.focus(); }, []);
@@ -64,6 +81,11 @@ export function RecognitionSample({ sample, target, primary, original, offers, s
   const canCompare = !!alternative && !compared && !!a && sample?.state === 'finished' && !busy;
   const chosen = selected ? offerOf(selected) : null;
   const chosenName = chosen?.name ?? (selected && (keyOf(selected) === primaryKey ? a : b)?.result?.recognition?.model_name);
+  useReadTextCommands(onCommands, {
+    'read-text-use-model-a': a?.state === 'done' && !!a.result && (() => choose(primary)),
+    'read-text-use-model-b': b?.state === 'done' && !!b.result && !!compared && (() => choose(compared)),
+    'read-text-run-page': !!selected && !busy && !pending && run,
+  });
   return <section className="pt-recognition-sample" aria-label="Try on a sample">
     <header className="pt-actions pt-recognition-header">
       <div><h2 ref={heading} tabIndex={-1}>Try on a sample</h2><p>{name}{target.page != null ? ` · Page ${target.page}` : ''}</p></div>
@@ -96,7 +118,7 @@ export function RecognitionSample({ sample, target, primary, original, offers, s
     </div>
     {error && <p role="alert">{error}</p>}
     <div className="pt-actions pt-recognition-footer">
-      <span role="status">{selected ? `Selected for this task${chosenName ? ` · ${chosenName}` : ''}` : 'Choose a candidate for this task.'}</span>
+      <span role="status">{selected ? `This task will use ${chosenName ?? 'this model'}.` : 'Choose a candidate for this task.'}</span>
       {pending && <button type="button" className="vs-btn" disabled={busy} onClick={stop}>Stop sample</button>}
       <button type="button" className="vs-btn pri" disabled={!selected || busy || pending} onClick={run}>Run on this page</button>
     </div>

@@ -116,7 +116,7 @@ export function Worklist({ vault, work, go, calls, extra, lead }: { vault: strin
       {!work.available && <p role="alert">Task work is unavailable in this window.</p>}
       {!view ? <p role="status">Reading this vault's task coverage…</p>
         : view.outcomes.map(outcome => <Row key={outcome.id} outcome={outcome} work={work} go={go} calls={calls} />)}
-      {view?.ready && <div className="pt-notice" role="status">{view.ready.text} <button type="button" className="vs-btn" onClick={() => go({ at: 'triage', taskId: view.ready!.taskId })}>Review proposals</button></div>}
+      {view?.ready && <div className="pt-notice" role="status">{view.ready.text} <button type="button" className="vs-btn" onClick={() => go({ at: 'triage', taskId: view.ready!.taskId })}>{view.ready.label ?? 'Review proposals'}</button></div>}
       <div className="pt-actions">
         <button type="button" className="vs-btn" disabled={!work.available} onClick={() => go({ at: 'task' })}>New task</button>
         <button type="button" className="vs-btn" onClick={calls.files}>Choose files</button>

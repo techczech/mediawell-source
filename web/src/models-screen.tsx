@@ -61,7 +61,7 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
         {onSelected && !!selectedCount && <button className="vs-btn" onClick={onSelected}>Process {selectedCount} selected sources…</button>}
         <button className="vs-btn" disabled={!work.available} onClick={()=>onView({at:'task', taskId: work.view?.bound.topics, starter: work.view?.bound.topics ? undefined : 'topics'})}>Organise with category tags…</button>
       </>}/>}
-      {surface === 'task' && <TaskView localOnlyLocked={vault.localOnlyLocked} vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} onScope={onScope} original={original} pictures={pictures}/>}
+      {surface === 'task' && <TaskView onCommands={onCommands} localOnlyLocked={vault.localOnlyLocked} vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} onScope={onScope} original={original} pictures={pictures}/>}
       {surface === 'compare' && <CompareView key={`${view.taskId ?? view.starter ?? ''}:${view.runId ?? ''}`} vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} original={original}/>}
       {surface === 'running' && <RunningView key={view.runId ?? view.taskId} vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} calls={calls} onOpenVault={onOpenProcess}/>}
       {surface === 'recovery' && <RecoveryView key={view.runId ?? 'job'} vault={vault.vaultId} vaultName={vault.name} work={work} view={view} go={onView} back={back} calls={calls} folders={vault.folders} onRecheck={()=>session.enter(vault.vaultId)} onChooseFiles={onChooseFiles}/>}

@@ -14,7 +14,8 @@ import { ALL_KINDS, MW_NAMES, count, isSpeechModel, kindOfPath, kindsOfScope, no
 import { runGone, vaultRefusal } from './vault-api';
 import { TaskPreparation, preparationAvailable } from './task-preparation';
 import { ReadTextModelPicker } from './read-text-model-picker';
-import { RecognitionSample, type RecognitionSampleSource, type SamplePicture } from './recognition-sample';
+import { RecognitionSample, useReadTextCommands, type RecognitionSampleSource, type SamplePicture } from './recognition-sample';
+import type { Command } from './session-types';
 import type { Original } from './process-triage-queue';
 import './process-task-view.css';
 
@@ -100,7 +101,7 @@ function choiceOf(view: ProcessView, work: ModelWork): Choice | null {
 
 /** The task view of the Process place. Keyed by the route, so a draft keeps its form (and its sample) when saving
  * it makes it a saved task. */
-export function TaskView({ localOnlyLocked, vault, vaultName, work, view, go, back, onScope, original, pictures }: { localOnlyLocked?: boolean; vault: string; vaultName: string; work: ModelWork; view: ProcessView; go: (view: ProcessView) => void; back: () => void;
+export function TaskView({ localOnlyLocked, vault, vaultName, work, view, go, back, onScope, original, pictures, onCommands }: { onCommands?: (commands: Command[]) => void; localOnlyLocked?: boolean; vault: string; vaultName: string; work: ModelWork; view: ProcessView; go: (view: ProcessView) => void; back: () => void;
   /** Change scope of a selection scope: Choose files in the Files place, with the form as it is. */
   onScope?: (view: ProcessView) => void; original?: (path: string) => Original | null; pictures?: SamplePicture[] }) {
   const choice = choiceOf(view, work);
@@ -108,12 +109,12 @@ export function TaskView({ localOnlyLocked, vault, vaultName, work, view, go, ba
   if (!choice) return <div className="pt-view"><div className="pt-actions"><p role="status">{work.loaded ? 'This task is no longer in this vault.' : 'Reading this task…'}</p><button type="button" onClick={back}>Back to worklist</button></div></div>;
   // Confirmed in Choose files: the form opens with that selection, unsaved; what was typed before Change scope is kept.
   const start = view.scope || view.edits ? { ...(view.edits ?? choice.spec), ...(view.scope ? { scope: view.scope } : {}) } : undefined;
-  return <TaskForm fixedOutput={view.starter === 'scans' && !choice.task} localOnlyLocked={localOnlyLocked} key={key} vault={vault} vaultName={vaultName} choice={choice} start={start} draft={choice.task ? view.draft : undefined} work={work} go={go} back={back} original={original} pictures={pictures}
+  return <TaskForm onCommands={onCommands} fixedOutput={view.starter === 'scans' && !choice.task} localOnlyLocked={localOnlyLocked} key={key} vault={vault} vaultName={vaultName} choice={choice} start={start} draft={choice.task ? view.draft : undefined} work={work} go={go} back={back} original={original} pictures={pictures}
     onScope={onScope ? spec => onScope({ ...view, scope: undefined, edits: spec }) : undefined} />;
 }
 
 type Sample = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, start, draft, work, go, back, onScope, original, pictures = [] }: { fixedOutput?: boolean; localOnlyLocked?: boolean; vault: string; vaultName: string; choice: Choice; start?: TaskSpec; draft?: ProcessView['draft']; work: ModelWork; go: (view: ProcessView) => void; back: () => void; onScope?: (spec: TaskSpec) => void; original?: (path: string) => Original | null; pictures?: SamplePicture[] }) {
+function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, start, draft, work, go, back, onScope, original, pictures = [], onCommands }: { onCommands?: (commands: Command[]) => void; fixedOutput?: boolean; localOnlyLocked?: boolean; vault: string; vaultName: string; choice: Choice; start?: TaskSpec; draft?: ProcessView['draft']; work: ModelWork; go: (view: ProcessView) => void; back: () => void; onScope?: (spec: TaskSpec) => void; original?: (path: string) => Original | null; pictures?: SamplePicture[] }) {
   const bridge = taskBridge()!;
   // A candidate chosen in the sample comparison is only in this draft until Save makes it the new instruction version.
   const initial = start ?? choice.spec;
@@ -253,9 +254,15 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
     setSampleId(started.runId);
   });
 
+  const reviewReadings = (taskId: string) => go({ at: 'triage', taskId });
+  useReadTextCommands(readingSample ? undefined : onCommands, {
+    'read-text-try-sample': recognition && !readingSample && ready && !blocked && !nothing && !!sampleTarget && trySample,
+    'read-text-review': recognition && !readingSample && !!saved && (() => reviewReadings(saved.id)),
+  });
+
   if (readingSample) {
     const pending = !!sampleId && (!sample || ['preparing', 'asking', 'starting', 'running', 'queued', 'waiting', 'paused'].includes(sample.state));
-    return <RecognitionSample sample={sample} target={readingSample.target} primary={readingSample.primary}
+    return <RecognitionSample onCommands={onCommands} sample={sample} target={readingSample.target} primary={readingSample.primary}
       original={original} offers={eligibleModels} selected={chosenReading} busy={busy} pending={pending} error={error}
       choose={model => { setChosenReading(model); setSpec(current => ({ ...current, model })); }}
       compare={model => void act(async () => {
@@ -369,7 +376,7 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
       </section>}
       {saved && <div className="pt-task-review"><p>{recognition ? waiting ? `${noun(waiting, 'reading')} from this task ${waiting === 1 ? 'waits' : 'wait'} for review.` : 'Readings from this task wait in Review results.'
         : waiting ? `${noun(waiting, 'proposal')} from this task ${waiting === 1 ? 'waits' : 'wait'} for review.` : 'Proposals from this task are reviewed in triage.'}</p>
-        <button type="button" className="vs-btn" onClick={() => go({ at: 'triage', taskId: saved.id })}>{recognition ? 'Review results' : 'Review proposals'}</button></div>}
+        <button type="button" className="vs-btn" onClick={() => reviewReadings(saved.id)}>{recognition ? 'Review results' : 'Review proposals'}</button></div>}
     </section>
     <aside className="pt-next pt-task-needs" aria-label={recognition ? 'Engine and model' : 'What this needs'}>
       {recognition ? <>

@@ -112,6 +112,14 @@ async function compareReadings({ window, runtime, support, root }, questions) {
     select.dispatchEvent(new Event('change', { bubbles: true }));
     return true;
   })()`, `selecting ${selector}`);
+  const readTextWords = async selector => {
+    const content = await js(`(() => {
+      const screen = document.querySelector(${JSON.stringify(selector)}).cloneNode(true);
+      screen.querySelectorAll('.vf-places, .mx-fbar').forEach(node => node.remove());
+      return screen.textContent.replaceAll(/Candidate [AB]|Choose a candidate for this task\./g, '');
+    })()`);
+    assert.doesNotMatch(content, /\b(candidate|proposal|proposed|reject(ed)?|triage)\b/i);
+  };
   const taskCall = (verb, ...args) => js(`window.archiveDesktop.tasks[${JSON.stringify(verb)}](...${JSON.stringify([vaultId, ...args])})`);
 
   const openProcess = async () => {
@@ -189,12 +197,23 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   assert.deepEqual((await taskCall('get', task.id)).model, models[0], 'Selecting B stays in the draft.');
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
 
-  await click('Run on this page');
+  await readTextWords('.pt-recognition-sample');
+  const key = (code, key, modifiers = {}) => js(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', ${JSON.stringify({ code, key, bubbles: true, ...modifiers })}))`);
+  await key('KeyP', 'P', { metaKey: true, shiftKey: true });
+  await until(`!!document.querySelector('[aria-label="Find a command"]')`, 'command palette');
+  await js(`(() => {
+    const input = document.querySelector('[aria-label="Find a command"]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Run on this page');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await until(`[...document.querySelectorAll('.command-row button')].some(button => button.textContent === 'Run on this page')`, 'the page command');
+  await key('Enter', 'Enter');
   await until(`document.querySelector('.pt-running h2')?.textContent === 'Finished: 1 page read'`, 'finished heading');
   await until(`document.querySelector('.pt-running aside .vs-btn.pri')?.textContent === 'Review 1 reading'`, 'Review as the primary action');
   assert.ok(await js(`!document.querySelector('.pt-running').textContent.includes('Work in progress')`));
   await click('Review 1 reading', '.pt-running aside');
   await until(`document.querySelector('[aria-label="Review results"]')?.textContent.includes('Cobalt harbour')`, 'B in Review');
+  await readTextWords('[aria-label="Review results"]');
   const pending = (await taskCall('reviewItems', task.id)).items;
   assert.deepEqual(pending.map(item => item.path), [picture], 'Only the sampled picture reached Review.');
   assert.deepEqual((await taskCall('itemRecord', picture)).accepted, []);
@@ -218,7 +237,7 @@ async function compareReadings({ window, runtime, support, root }, questions) {
     .then(page => page.items.some(item => item.path === ${JSON.stringify(picture)}))`, 'the replacement reading');
   await click('Back to worklist', '.tq-current');
   await openProcess();
-  await click('Review 1 proposal');
+  await click('Review 1 reading', '.pt-row');
   await until(`document.querySelector('[aria-label="Review results"] .tq-proposal')?.textContent.includes('Amber lighthouse')`, 'the other reader in Review');
   assert.ok(await js(`[...document.querySelectorAll('.tq-decide button')].some(button => button.textContent === 'Replace the accepted reading with this one')`));
   await click('Keep the accepted reading, discard this one');

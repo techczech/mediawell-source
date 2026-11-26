@@ -398,7 +398,9 @@ class TaskRecordViews:
         # A proposal with no task is counted in `pending` only.
         pending = record.pending_proposals() if record else []
         by_task = Counter(p['task'] for p in pending if isinstance(p.get('task'), str) and 0 < len(p['task']) <= 200)
-        pending_tasks = [{'taskId': task, 'count': n} for task, n in by_task.most_common(ITEM_FIELDS)]
+        reading_tasks = {p.get('task') for p in pending if p.get('recognition') and isinstance(p.get('task'), str)}
+        pending_tasks = [{'taskId': task, 'count': n} | ({'reading': True} if task in reading_tasks else {})
+                         for task, n in by_task.most_common(ITEM_FIELDS)]
         active = (entries.get('transcript') or {}).get('active') or {}
         transcript = active.get('text')
         from .timed_transcript import MAX_TEXT, cues_of
