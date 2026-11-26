@@ -207,7 +207,7 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
     try { return await persist(); } finally { locked.current = false; if (alive.current) { setBusy(false); void work.reload(); } }
   };
   const scope = eligibilityOf(currentSpec, work.loaded ? work.cover : null, work.offered);
-  const blocked = (recognition && !eligibleOffer) || need.state === 'needs' || isSpeechModel(spec.model) && need.state === 'unknown';
+  const blocked = (recognition && (!eligibleOffer || !!withheldModel)) || need.state === 'needs' || isSpeechModel(spec.model) && need.state === 'unknown';
   const nothing = scope.eligible === 0;
   const named = scope.eligible === null ? null : noun(scope.eligible, scope.one, scope.many);
   const tryLabel = recognition ? 'Try on a sample' : `Try on ${scope.eligible ? noun(Math.min(SAMPLE_SIZE, scope.eligible), scope.one, scope.many) : SAMPLE_SIZE}`;
@@ -333,8 +333,8 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
           {!sampleOptions.length && <option value="">No pictures or PDFs in this scope</option>}
           {sampleOptions.map(row => {
             const file = sampleName(row.path);
-            const folder = row.path.split('/').slice(1, -1).join('/') || original?.(row.path)?.item?.folder;
-            return <option key={row.path} value={row.path}>{folder && sampleOptions.some(other => other !== row && sampleName(other.path) === file) ? `${folder} / ${file}` : file}</option>;
+            const duplicate = sampleOptions.some(other => other !== row && sampleName(other.path) === file);
+            return <option key={row.path} value={row.path}>{duplicate ? row.name : file}</option>;
           })}
         </select></label>
         {sampleIsPdf && !selectedPages && <label>Page to try<input type="number" min={1} max={10000} value={samplePage} disabled={busy} onChange={e => setSamplePage(e.target.value)} /></label>}

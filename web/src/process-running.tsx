@@ -194,8 +194,8 @@ function readingRun(line: TaskLine, run: RunView, phase: RunPhase, work: ModelWo
       : kindsOfScope(scope)?.filter(kind => kind === 'image' || kind === 'pdf');
   const unit = !run.onRequest && kinds?.length && kinds.every(kind => kind === 'image') ? 'picture' : 'page';
   const offer = work.offered.find(model => model.source === line.task.model.source && model.id === line.task.model.id);
-  const connection = offer?.recognition_connection?.label ?? offer?.provider;
-  const place = line.leaves ? 'leaves this Mac' : 'on this Mac';
+  const connection = offer?.recognition_connection?.label ?? offer?.provider ?? line.task.modelLabel?.connection;
+  const place = line.leaves || line.task.modelLabel ? 'leaves this Mac' : offer?.runs === 'this-mac' ? 'on this Mac' : null;
   const model = [line.modelName, connection, place].filter(Boolean).join(' · ');
   const progress = `${count(run.done)} of ${count(run.total)} read`;
   const waiting = line.waitingCount === 1 ? '1 reading waits' : `${count(line.waitingCount)} readings wait`;

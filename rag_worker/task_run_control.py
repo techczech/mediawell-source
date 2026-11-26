@@ -218,13 +218,10 @@ class TaskRuns:
                         name = model_info(ModelRef(source, row['model'])).name
                     except ModelRefused:
                         name = connection['model']
-                    sends[key] = {'modelName': name}
+                    sends[key] = {'company': key[0], 'destination': key[1], 'model': key[2], 'modelName': name,
+                                  'instruction': key[3], 'destinationClasses': list(classes),
+                                  'source': source, 'items': 0, 'kinds': set(), **upstream}
                 line = sends[key]
-                line.update({'company': key[0], 'destination': key[1], 'model': key[2],
-                                              'instruction': key[3], 'destinationClasses': list(classes),
-                                              'source': source, **upstream})
-                line.setdefault('items', 0)
-                line.setdefault('kinds', set())
                 line['items'] += 1
                 line['kinds'].add(row['kind'])
                 continue

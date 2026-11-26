@@ -386,6 +386,10 @@ function taskOutcome(line: TaskLine, cover: Coverage, open: ProcessAction | null
       : counts?.remaining ? [{ do: 'run', label: 'Run', taskId: task.id }]
       : [{ do: 'task', label: 'Review task', taskId: task.id }];
   }
+  if (line.withheld || line.connectionMissing) {
+    actions = actions.map(action => action.do === 'run' || action.do === 'resume'
+      ? { do: 'task', label: 'Open the task', taskId: task.id } : action);
+  }
   return { id: `task:${task.id}`, name: task.name, model, scope, status, counts, open: taskOpen, actions };
 }
 /** Whether a saved task does a starter's work: the starter's output (a named field by its name) over exactly its
