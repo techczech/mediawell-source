@@ -198,6 +198,11 @@ class TaskRuns:
             self._launch(run['id'])
             return {'asks': False, 'view': self.status(run['id'])}
         sends = {}
+        subject = None
+        if reading:
+            first = uploads[0]
+            subject = {'files': len({row['path'] for row in uploads}), 'pages': len(uploads),
+                       'first': {'name': first['path'].rsplit('/', 1)[-1], 'page': json.loads(first['page_scope'])['page']}}
         for row in uploads:
             if reading:
                 scope = json.loads(row['page_scope'])
@@ -208,9 +213,18 @@ class TaskRuns:
                 # OpenRouter chooses the host at request time. The model namespace identifies
                 # the model's author, and the app has no provider routing information.
                 upstream = {'upstreamProvider': None} if source == 'openrouter' else {}
-                line = sends.setdefault(key, {'company': key[0], 'destination': key[1], 'model': key[2],
+                if key not in sends:
+                    try:
+                        name = model_info(ModelRef(source, row['model'])).name
+                    except ModelRefused:
+                        name = connection['model']
+                    sends[key] = {'modelName': name}
+                line = sends[key]
+                line.update({'company': key[0], 'destination': key[1], 'model': key[2],
                                               'instruction': key[3], 'destinationClasses': list(classes),
-                                              'source': source, 'items': 0, 'kinds': set(), **upstream})
+                                              'source': source, **upstream})
+                line.setdefault('items', 0)
+                line.setdefault('kinds', set())
                 line['items'] += 1
                 line['kinds'].add(row['kind'])
                 continue
@@ -219,7 +233,7 @@ class TaskRuns:
             line['items'] += 1
             line['kinds'].add(row['kind'])
         return {'asks': True, 'runId': run['id'], 'nonce': nonce, 'taskName': task['name'], 'items': len(uploads), 'leftOut': ledger.send_left_out(run['id']),
-                **({'readText': True, 'retry': ledger.retried_page(run, uploads)} if reading else {}),
+                **({'readText': True, 'subject': subject, 'retry': ledger.retried_page(run, uploads)} if reading else {}),
                 'sends': [line | {'kinds': sorted(line['kinds'])} for line in sends.values()]}
 
     def _ask(self, run, task):

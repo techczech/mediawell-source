@@ -81,27 +81,43 @@ const asSent = kinds => joined([
 ]);
 
 // The words of the question, from what the engine fixed. Each line is what one run will do.
-export function sendQuestion({ taskName, items, leftOut, sends, readText, retry }) {
+export function sendQuestion({ taskName, items, leftOut, sends, readText, retry, subject }) {
   if (readText) {
-    const count = n => n === 1 ? 'one page image' : `${n} page images`;
-    const destinations = [...new Set(sends.map(line => line.destination))];
-    const networks = { loopback: 'a loopback address (which can be a tunnel)', private: 'a private network address', public: 'a public network address' };
-    const facts = sends.flatMap(line => [
-      `${line.company} (${line.destination}) receives ${count(line.items)} and the selected model (${line.model})${line.instruction ? ', with the transcription instruction' : ''}.`,
-      ...(line.destinationClasses?.length ? [`The address can resolve to ${joined(line.destinationClasses.map(kind => networks[kind]))}.`] : []),
-      ...(Object.hasOwn(line, 'upstreamProvider') ? [line.upstreamProvider
-        ? `OpenRouter will send the page to ${line.upstreamProvider}.`
-        : 'MultiWell does not know which provider will receive the page from OpenRouter.'] : []),
-      ...(line.destination.startsWith('http://') ? [line.items === 1 ? 'The page will travel unencrypted.' : 'These pages will travel unencrypted.'] : []),
-    ]);
+    const company = line => line.source === 'transkribus' ? 'Transkribus' : line.company;
+    const destinations = [...new Set(sends.map(company))];
+    const filename = Array.from(subject?.first?.name ?? '');
+    const file = filename.length > 60 ? filename.slice(0, 30).join('') + '…' + filename.slice(-29).join('') : filename.join('');
+    const page = subject?.first?.page;
+    const name = items === 1 ? (file ? page == null ? file : `page ${page} of ${file}` : 'one page image') : `${items} pages`;
+    const networks = {
+      loopback: 'This address is on this Mac but is set up as another machine, so the page may be passed on.',
+      private: 'This address is on your local or private network.',
+      public: 'This address is on the public internet.',
+    };
+    const facts = sends.flatMap(line => {
+      const one = line.items === 1;
+      const recipient = line.source === 'transkribus' ? 'READ-COOP (Transkribus)' : `${line.company} (${line.destination})`;
+      const model = line.modelName || line.model;
+      const pictures = one ? 'One picture of this page leaves'
+        : `Pictures of ${line.items} pages${subject?.files === 1 && file ? ` of ${file}` : subject?.files > 1 ? ` from ${subject.files} files` : ''} leave`;
+      return [
+        `${pictures} this Mac for ${recipient}, to be read by the model ${model}.`,
+        ...(line.instruction ? [`The transcription instruction is sent with ${one ? 'it' : 'them'}.`] : []),
+        ...(Object.hasOwn(line, 'upstreamProvider') ? [line.upstreamProvider
+          ? `OpenRouter passes the page on to ${line.upstreamProvider}.`
+          : 'OpenRouter passes the page on to a provider MultiWell cannot name.'] : []),
+        ...(line.destination.startsWith('http://') ? [`The connection is not encrypted: others on the network could see the ${one ? 'page' : 'pages'}.`] : []),
+        ...Object.entries(networks).filter(([kind]) => line.destinationClasses?.includes(kind)).map(([, sentence]) => sentence),
+      ];
+    });
     const paid = sends.some(line => line.source === 'transkribus');
     return {
-      type: 'warning', noLink: true, message: `Send ${count(items)} to ${joined(destinations)}?`,
-      detail: ['This run sends page images off this Mac.', ...facts,
-        ...(paid ? ['Transkribus is a paid service. Each page sent to Transkribus uses credits from your READ-COOP account.'] : []),
-        'This approval covers this run only.',
-        ...(retry ? ['An earlier submission was unconfirmed. Sending again may duplicate work or charges.'] : []),
-        ...leftOut.map(({ items: n, reason }) => `Left out: ${count(n)}. ${reason}`)].join('\n'),
+      type: 'warning', noLink: true, message: `Send ${name} to ${joined(destinations)}?`,
+      detail: [...facts,
+        ...(paid ? ['Transkribus is a paid service. Each page sent uses credits from your READ-COOP account.'] : []),
+        ...(retry ? ['The earlier send was not confirmed by the server. Sending again may read the page twice and, on a paid service, charge twice.'] : []),
+        'Nothing else is sent: no file name, no notes, no other page. You are asked again before every send.',
+        ...leftOut.map(({ items: n, reason }) => `Left out: ${n === 1 ? 'one page' : `${n} pages`}. ${reason}`)].join('\n'),
       buttons: ['Cancel', retry ? 'Send again' : items === 1 ? 'Send one page' : `Send ${items} pages`], defaultId: 0, cancelId: 0,
     };
   }

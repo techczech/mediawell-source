@@ -364,7 +364,8 @@ test('native Read text consent names the pages, data and destination for samples
   ]) {
     const destination = origin;
     const asked = { ...ASKED, readText: true, retry, items, leftOut: [],
-      sends: [{ company: 'Reading desk', model: 'reader', items, kinds: ['pdf'], instruction, destination }] };
+      subject: { files: 1, pages: items, first: { name: 'Harbour.pdf', page: 2 } },
+      sends: [{ company: 'Reading desk', model: 'reader', modelName: 'Harbour reader', items, kinds: ['pdf'], instruction, destination }] };
     const { calls, runtime, vaults } = engine({ asked });
     let shown;
     const dialog = { showMessageBox: async (_window, options) => {
@@ -376,13 +377,15 @@ test('native Read text consent names the pages, data and destination for samples
     if (sample) await authority.sample(VAULT, 'task', undefined, caseName === 'comparison' ? { compareRunId: 'first' } : undefined);
     else await authority.run(VAULT, 'task');
     assert.deepEqual(calls, [sample ? 'askSample' : 'askRun', response === 1 ? 'grantSend' : 'cancelSend']);
-    assert.match(shown.message, items === 1 ? /Send one page image/ : /Send 3 page images/);
-    assert.ok(shown.message.includes(destination));
-    assert.match(shown.detail, /Reading desk.*receives.*and the selected model \(reader\)/);
+    assert.equal(shown.message, items === 1 ? 'Send page 2 of Harbour.pdf to Reading desk?' : 'Send 3 pages to Reading desk?');
+    assert.equal(shown.detail.split('\n')[0],
+      `${items === 1 ? 'One picture of this page leaves' : 'Pictures of 3 pages of Harbour.pdf leave'} this Mac for Reading desk (${destination}), to be read by the model Harbour reader.`);
+    assert.equal(shown.defaultId, 0);
+    assert.equal(shown.cancelId, 0);
     assert.equal(shown.detail.includes('transcription instruction'), instruction);
-    assert.equal(shown.detail.includes('may duplicate work or charges'), retry);
+    assert.equal(shown.detail.includes('may read the page twice'), retry);
     assert.doesNotMatch(shown.detail, /READ-COOP account/);
-    assert.equal(shown.detail.includes(items === 1 ? 'The page will travel unencrypted.' : 'These pages will travel unencrypted.'),
+    assert.equal(shown.detail.includes(items === 1 ? 'The connection is not encrypted: others on the network could see the page.' : 'The connection is not encrypted: others on the network could see the pages.'),
       origin.startsWith('http://'));
     assert.equal(shown.buttons[1], retry ? 'Send again' : items === 1 ? 'Send one page' : 'Send 3 pages');
     assert.equal(JSON.stringify(shown).includes(ASKED.nonce), false);
@@ -405,9 +408,9 @@ test('each native Transkribus upload confirmation discloses the READ-COOP page c
         sends: [{ company: 'Transkribus · READ-COOP', source: 'transkribus', destination: 'https://api.transkribus.org',
           model: '579509', kinds: ['image'], instruction: false, destinationClasses: ['public'], items }] } });
       const dialog = { async showMessageBox(_window, options) {
-        assert.match(options.detail, /a public network address/);
-        assert.match(options.detail, /Transkribus is a paid service\. Each page sent to Transkribus uses credits from your READ-COOP account\./);
-        assert.equal(options.detail.includes('may duplicate work or charges'), retry);
+        assert.match(options.detail, /on the public internet/);
+        assert.match(options.detail, /Transkribus is a paid service\. Each page sent uses credits from your READ-COOP account\./);
+        assert.equal(options.detail.includes('may read the page twice'), retry);
         assert.equal(options.buttons[1], retry ? 'Send again' : items === 1 ? 'Send one page' : 'Send 3 pages');
         return { response: 1 };
       } };
@@ -419,12 +422,19 @@ test('each native Transkribus upload confirmation discloses the READ-COOP page c
 
 test('native Read text consent discloses OpenRouter routing and the network class', async () => {
   const { sendQuestion } = await tasks();
-  const question = { readText: true, items: 1, leftOut: [], sends: [{
+  const question = { readText: true, items: 1, leftOut: [{ items: 1, reason: 'Already read.' }],
+    subject: { files: 1, pages: 1, first: { name: 'Harbour.png', page: null } }, sends: [{
     company: 'OpenRouter', model: 'openai/gpt-4o-mini', items: 1, kinds: ['image'], instruction: true,
     destination: 'https://openrouter.ai', destinationClasses: ['public'], upstreamProvider: null,
   }] };
   const shown = sendQuestion(question);
-  assert.match(shown.detail, /OpenRouter .* receives one page image .*openai\/gpt-4o-mini/);
-  assert.match(shown.detail, /a public network address/);
-  assert.match(shown.detail, /does not know which provider will receive the page from OpenRouter/);
+  assert.equal(shown.message, 'Send Harbour.png to OpenRouter?');
+  assert.equal(shown.detail, [
+    'One picture of this page leaves this Mac for OpenRouter (https://openrouter.ai), to be read by the model openai/gpt-4o-mini.',
+    'The transcription instruction is sent with it.',
+    'OpenRouter passes the page on to a provider MultiWell cannot name.',
+    'This address is on the public internet.',
+    'Nothing else is sent: no file name, no notes, no other page. You are asked again before every send.',
+    'Left out: one page. Already read.',
+  ].join('\n'));
 });

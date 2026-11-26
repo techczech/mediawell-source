@@ -56,7 +56,7 @@ async function compare(context) {
   dialog.showMessageBox = async (_window, question) => {
     questions.push(question);
     const allowed = question.message === 'Turn off Local only for Reading fixture?' ||
-      /^Send one page image to http:\/\/127\.0\.0\.1:\d+\?$/.test(question.message);
+      /^Send sample\.png to Fixture desk [12]\?$/.test(question.message);
     return { response: allowed ? 1 : 0 };
   };
   try {
@@ -257,9 +257,9 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   assert.deepEqual(await fs.readFile(path.join(originals, 'sample.png')), photo);
   assert.deepEqual(questions.map(question => question.message), [
     'Turn off Local only for Reading fixture?',
-    ...[origins[0], origins[0], origins[1], origins[1], origins[0]].map(origin => `Send one page image to ${origin}?`),
+    ...[1, 1, 2, 2, 1].map(desk => `Send sample.png to Fixture desk ${desk}?`),
   ]);
-  assert.ok(questions.slice(1).every(question => question.detail.includes('a loopback address (which can be a tunnel)')));
+  assert.ok(questions.slice(1).every(question => question.detail.includes('the page may be passed on')));
   await until(`(() => {
     const toggle = [...document.querySelectorAll('label input[type=checkbox]')]
       .find(input => input.closest('label').textContent.trim() === 'Local only');
