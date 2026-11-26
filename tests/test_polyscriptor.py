@@ -21,7 +21,7 @@ from PIL import Image
 
 from rag_worker import desktop_jobs
 from rag_worker import polyscriptor as ps
-from rag_worker.task_models import ModelRef
+from rag_worker.task_models import LEAVES, ModelRef
 from rag_worker.task_store import TaskError
 from tests.test_task_runner import Base, ONE, spec
 
@@ -184,6 +184,21 @@ class PolyscriptorFixture(Base):
 
 
 class PolyscriptorJourney(PolyscriptorFixture):
+    def test_saved_loopback_server_requires_external_page_policy(self):
+        # An existing saved connection may have been marked local. The address
+        # alone cannot exempt its models from the vault policy or send question.
+        id = 'ps-' + 'a' * 32
+        model = ps._inventory({'protocol': ps.PROTOCOL, 'revision': ps.UPSTREAM_REVISION, 'models': [OFFER]})[0]
+        connection = self.draft | {'id': id, 'has_key': False, 'models': [model]}
+        ps.private_json(ps._catalogue(), {'connections': {id: connection}, 'history': []})
+        ref = ps._model_ref(connection, model)
+
+        info = ps.source.info(ref)
+        self.assertEqual(info.runs, LEAVES)
+        self.assertEqual(info.read_text_destination.origin, self.origin)
+        self.assertNotIn(ref, ps.source.listing(None))
+        self.assertEqual(self.server.requests, [])
+
     def test_check_choose_review_and_accept_supplied_layout(self):
         row = self.add()
         task = self.task(row)
