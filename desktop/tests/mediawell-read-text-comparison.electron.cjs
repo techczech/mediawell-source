@@ -88,7 +88,18 @@ async function compareReadings({ window, runtime, support, root }, questions) {
     const saved = await response.json();
     models.push(saved.models[0].ref);
   }
-  const js = code => window.webContents.executeJavaScript(code);
+  const js = async code => {
+    try {
+      return await window.webContents.executeJavaScript(code);
+    } catch (error) {
+      throw new Error(`Browser check failed (${code.replace(/\s+/g, ' ').slice(0, 160)}): ${error.message}`, { cause: error });
+    }
+  };
+  const key = async (keyCode, modifiers = []) => {
+    window.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+    window.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+    await new Promise(resolve => setTimeout(resolve, 120));
+  };
   const until = async (condition, description) => {
     const deadline = Date.now() + 25_000;
     do {
@@ -152,7 +163,7 @@ async function compareReadings({ window, runtime, support, root }, questions) {
     ![...document.querySelectorAll('.pt-row .pt-name')].some(name => name.textContent === 'Read scanned text')`));
   await click('Set up Read text', '[data-outcome="starter:scans"]');
   await until(`document.querySelector('.pt-task-main')?.textContent.includes('Output: Read text') &&
-    document.querySelector('.pt-task-needs select')`, 'the Read text starter form');
+    !!document.querySelector('.pt-task-needs select')`, 'the Read text starter form');
   await click('Back to worklist');
   await click('New task');
   await select('.pt-task-main select:has(option[value="read_text"])', 'read_text');
@@ -198,8 +209,7 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
 
   await readTextWords('.pt-recognition-sample');
-  const key = (code, key, modifiers = {}) => js(`document.activeElement.dispatchEvent(new KeyboardEvent('keydown', ${JSON.stringify({ code, key, bubbles: true, ...modifiers })}))`);
-  await key('KeyP', 'P', { metaKey: true, shiftKey: true });
+  await key('P', ['meta', 'shift']);
   await until(`!!document.querySelector('[aria-label="Find a command"]')`, 'command palette');
   await js(`(() => {
     const input = document.querySelector('[aria-label="Find a command"]');
@@ -207,7 +217,7 @@ async function compareReadings({ window, runtime, support, root }, questions) {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
   await until(`[...document.querySelectorAll('.command-row button')].some(button => button.textContent === 'Run on this page')`, 'the page command');
-  await key('Enter', 'Enter');
+  await key('Enter');
   await until(`document.querySelector('.pt-running h2')?.textContent === 'Finished: 1 page read'`, 'finished heading');
   await until(`document.querySelector('.pt-running aside .vs-btn.pri')?.textContent === 'Review 1 reading'`, 'Review as the primary action');
   assert.ok(await js(`!document.querySelector('.pt-running').textContent.includes('Work in progress')`));
@@ -238,11 +248,17 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   assert.deepEqual(await js(`[...document.querySelectorAll('.sr .rp-facts:first-child dt')].map(node => node.textContent)`),
     ['Model', 'Connection', 'Where it ran', 'Read on']);
   assert.doesNotMatch(await js(`document.querySelector('.sr .sr-entry').innerText`), /[0-9a-f]{16,}/i);
+  await js(`document.querySelector('.sr .rp-more summary').focus()`);
+  await key('Tab');
+  await until(`document.activeElement.textContent === 'Show lines'`, 'Tab reaches Show lines');
   await click('Show lines', '.sr');
   await until(`document.querySelectorAll('svg.px-overlay polygon, svg.px-overlay polyline').length === 2`, 'two line positions on the original');
-  await js(`document.querySelector('.sr .px-line').focus()`);
-  assert.ok(await js(`document.activeElement.textContent.includes('Cobalt harbour') &&
-    !!document.querySelector('svg.px-overlay g:first-child.focused')`), 'The first focused line is highlighted on the original.');
+  await key('Tab');
+  await until(`document.activeElement.textContent.includes('Cobalt harbour') &&
+    !!document.querySelector('svg.px-overlay g:first-child.focused')`, 'Tab reaches and highlights the first line');
+  await key('Tab');
+  await until(`document.activeElement.textContent.includes('Paper boat') &&
+    !!document.querySelector('svg.px-overlay g:nth-child(2).focused')`, 'Tab reaches and highlights the second line');
   await click('Process and triage', '.vf-places');
   await until(`!!document.querySelector('.pt-list[aria-label="Work on this archive"]') &&
     !document.querySelector('.pt-complete')`, 'a one-page run returns to the worklist');
