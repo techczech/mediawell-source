@@ -225,7 +225,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--python-root', type=Path, help='python-build-standalone root (default: pinned project cache)')
     parser.add_argument('--uv', type=Path, help='uv binary with LICENSE files two levels up (default: pinned project cache)')
-    parser.add_argument('--engine-only', action='store_true')
+    build_mode = parser.add_mutually_exclusive_group()
+    build_mode.add_argument('--engine-only', action='store_true')
+    build_mode.add_argument('--runtime-only', action='store_true')
     args = parser.parse_args()
     if platform.system() != 'Darwin' or platform.machine() != 'arm64':
         parser.error('Build on Apple Silicon macOS')
@@ -233,4 +235,5 @@ if __name__ == '__main__':
     if not args.engine_only:
         python_root, uv = (args.python_root, args.uv) if args.python_root and args.uv else pinned_tools()
         stage_runtime(python_root.resolve(), uv)
-    stage_engine()
+    if not args.runtime_only:
+        stage_engine()

@@ -3,12 +3,20 @@ const root=path.resolve(__dirname,'../..'),base=path.join(root,process.env.MEDIA
 (async()=>{await fs.mkdir(base,{recursive:true});const scratch=await fs.mkdtemp(path.join(base,'renderer-'));process.env.MEDIAWELL_SELECTED_SCREENS=await fs.mkdtemp(path.join(base,'screens-'));let child,engine,engineProblem;let engineOutput='';
 try{
 if(process.env.MEDIAWELL_SELECTED_REAL==='1'){
- const hooks=path.join(root,'desktop/tests/fixtures/selected-inference'),token='synthetic-selected-interface-token',port='19889';
+ const hooks=path.join(root,'desktop/tests/fixtures/selected-inference'),token='synthetic-selected-interface-token',port='0';
  const data=path.join(scratch,'data');await fs.mkdir(data);await fs.mkdir(path.join(scratch,'home'));await fs.mkdir(path.join(scratch,'tmp'));
  engine=spawn(path.join(root,'.build/engine-tests/bin/python'),['-B',path.join(root,'desktop/tests/fixtures/selected-interface-server.py')],{cwd:root,env:{...process.env,SESSION_SEARCH_BROWSE_CONTROL:'a'.repeat(64),SESSION_SEARCH_DESKTOP:'1',SESSION_SEARCH_DATA:data,SESSION_SEARCH_TOKEN:token,SESSION_SEARCH_PORT:port,SESSION_SEARCH_VERSION:'interface-test',SESSION_SEARCH_FFPROBE:path.join(root,'desktop/resources/runtime/bin/ffprobe'),SESSION_SEARCH_FFMPEG:path.join(root,'desktop/resources/runtime/bin/ffmpeg'),HOME:path.join(scratch,'home'),TMPDIR:path.join(scratch,'tmp'),PYTHONPYCACHEPREFIX:path.join(scratch,'pycache'),PYTHONDONTWRITEBYTECODE:'1',PYTHONPATH:[hooks,path.join(root,'tests'),root].join(path.delimiter)},stdio:['ignore','pipe','pipe']});
  engine.stdout.on('data',chunk=>engineOutput+=chunk);engine.stderr.on('data',chunk=>engineOutput+=chunk);
- const origin='http://127.0.0.1:'+port;let ready=false;
- for(let i=0;i<600;i++){if(engine.exitCode!==null)throw Error(engineOutput);try{const response=await fetch(origin+'/api/recordings',{headers:{Authorization:'Bearer '+token,Origin:origin}});if(response.ok){ready=true;break;}}catch{}await new Promise(resolve=>setTimeout(resolve,100));}
+ let origin,ready=false;
+ for(let i=0;i<600;i++){
+  if(engine.exitCode!==null)throw Error(engineOutput);
+  const ownedPort=engineOutput.match(/^SELECTED_FIXTURE_PORT=(\d+)$/m)?.[1];
+  if(ownedPort){
+   origin='http://127.0.0.1:'+ownedPort;
+   try{const response=await fetch(origin+'/api/recordings',{headers:{Authorization:'Bearer '+token,Origin:origin}});if(response.ok){ready=true;break;}}catch{}
+  }
+  await new Promise(resolve=>setTimeout(resolve,100));
+ }
  if(!ready)throw Error('Engine not ready: '+engineOutput);
  process.env.MEDIAWELL_SELECTED_IDS=await fs.readFile(path.join(data,'fixture-ids.json'),'utf8');
  process.env.MEDIAWELL_SELECTED_ORIGIN=origin;process.env.MEDIAWELL_SELECTED_TOKEN=token;

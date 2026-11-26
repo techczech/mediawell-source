@@ -79,6 +79,7 @@ try:
             do_GET = handle_request
             do_POST = handle_request
         server = HTTPServer(('127.0.0.1',int(os.environ['SESSION_SEARCH_PORT'])), Handler)
+        print(f'SELECTED_FIXTURE_PORT={server.server_port}', flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

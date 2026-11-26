@@ -114,13 +114,16 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   })()`, `selecting ${selector}`);
   const taskCall = (verb, ...args) => js(`window.archiveDesktop.tasks[${JSON.stringify(verb)}](...${JSON.stringify([vaultId, ...args])})`);
 
-  await window.loadURL(runtime.origin);
-  await until(`(() => {
-    const card = [...document.querySelectorAll('.vs-card')].find(card => card.querySelector('b')?.textContent === 'Reading fixture');
-    if (card && !card.disabled) { card.click(); return true; }
-    return false;
-  })()`, 'opening the fixture vault');
-  await click('Process and triage', '.vf-places');
+  const openProcess = async () => {
+    await window.loadURL(runtime.origin);
+    await until(`(() => {
+      const card = [...document.querySelectorAll('.vs-card')].find(card => card.querySelector('b')?.textContent === 'Reading fixture');
+      if (card && !card.disabled) { card.click(); return true; }
+      return false;
+    })()`, 'opening the fixture vault');
+    await click('Process and triage', '.vf-places');
+  };
+  await openProcess();
   const offered = async () => (await taskCall('models')).models.filter(model => model.source === 'polyscriptor');
   assert.deepEqual(await offered(), [], 'Local only hides both loopback servers.');
   await until(`(() => {
@@ -130,6 +133,11 @@ async function compareReadings({ window, runtime, support, root }, questions) {
     toggle.click();
     return true;
   })()`, 'turning off Local only in the fixture vault');
+  await until(`window.archiveDesktop.tasks.models(${JSON.stringify(vaultId)})
+    .then(answer => answer.models.filter(model => model.source === 'polyscriptor').length === 2)`,
+  'both readers offered after saving the policy');
+  // Reopen the vault so the Models screen loads offers under the saved policy.
+  await openProcess();
   await click('New task');
   await select('.pt-task-main select:has(option[value="read_text"])', 'read_text');
   await select('.pt-task-needs label:first-of-type select', models[0].id.split('/')[0]);
