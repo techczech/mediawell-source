@@ -18,6 +18,7 @@ export type RunView = {
 };
 export type TaskRow = Omit<TaskSpec, 'output' | 'model'> & {
   id: string; created_at: string; version: number; model: { source: string; id: string }; output: { kind: string; field: string; name?: string };
+  modelLabel?: { name: string; connection: string } | null;
   lastRun: RunView | null;
   /** Latest paused retry, even when a newer full run is the task's last run. */
   pausedRetry?: RunView | null;
@@ -52,7 +53,8 @@ export type SearchPlan = SearchReadiness & {
 };
 export type OfferedModel = { source: string; id: string; name: string; reads: Kind[]; runs: string; provider: string | null; issue: string | null; outputs?: string[]; packages_ready?: boolean | null;
   recognition_connection?: { id: string; label: string; engine: string; material: string[]; scripts: string[] } };
-export type Offers = { models: OfferedModel[]; states: Record<string, string> };
+export type WithheldModel = { source: string; id: string; name: string; connection: { id: string; label: string }; engine: string; reason: 'local-only' };
+export type Offers = { models: OfferedModel[]; states: Record<string, string>; withheld?: WithheldModel[] };
 export type Service = { id: string; company: string; key: boolean };
 export type Shelf = Offers & { services: Service[] };
 /** What `run` answers: the run's view, or that the person said no to the native question. */
@@ -209,7 +211,7 @@ export type Card = {
   next: { label: string; starter: Starter['id'] | null; shelf?: true } | null;
 };
 export type TaskLine = {
-  task: TaskRow; works: string; modelName: string; leaves: string | null; runs: string; last: string;
+  task: TaskRow; works: string; modelName: string; withheld?: boolean; connectionMissing?: boolean; leaves: string | null; runs: string; last: string;
   state: 'idle' | 'running' | 'paused' | 'waiting' | 'review'; waitingFor: string | null; progress: { done: number; of: number } | null; waitingCount: number;
   /** The last run's numbers and what the record holds, null before any run and with nothing waiting. */
   counts: Counts | null;
@@ -259,8 +261,8 @@ const lastWords = (run: RunView | null, task: TaskRow, external: boolean) => {
 };
 
 /** Everything the Models place says, from the record's counts, the tasks, and which MultiWell models are on this Mac. */
-export function workView(input: { cover: Coverage; searched: EmbedCover | null; tasks: TaskRow[]; models: DesktopModelRow[]; offered: OfferedModel[]; plan?: SearchPlan | null }): WorkView {
-  const { cover, searched, tasks, models, offered, plan = null } = input;
+export function workView(input: { cover: Coverage; searched: EmbedCover | null; tasks: TaskRow[]; models: DesktopModelRow[]; offered: OfferedModel[]; withheld?: WithheldModel[]; plan?: SearchPlan | null }): WorkView {
+  const { cover, searched, tasks, models, offered, withheld = [], plan = null } = input;
   const own = (id: string) => models.find(row => row.id === id) ?? null;
   const ready = (id: string) => own(id)?.status === 'ready';
   const av: Kind[] = ['audio', 'video'], pics: Kind[] = ['image'], docs: Kind[] = ['document', 'pdf', 'text'];
@@ -290,7 +292,11 @@ export function workView(input: { cover: Coverage; searched: EmbedCover | null; 
     const info = offered.find(model => model.source === task.model.source && model.id === task.model.id);
     const external = !!info && info.runs !== 'this-mac' && info.provider !== null;
     const ownRow = task.model.source === 'multiwell' ? own(task.model.id) : null;
-    const modelName = ownRow ? MW_NAMES[ownRow.id] ?? ownRow.name : info?.name ?? task.model.id;
+    const reading = task.output.kind === 'read_text';
+    const hidden = reading && withheld.some(model => model.source === task.model.source && model.id === task.model.id);
+    const connectionMissing = reading && !info && task.modelLabel === null && ['polyscriptor', 'transkribus'].includes(task.model.source);
+    const modelName = ownRow ? MW_NAMES[ownRow.id] ?? ownRow.name : info?.name ?? task.modelLabel?.name ??
+      (reading ? 'Model no longer offered' : task.model.id);
     const missing = ownRow && ownRow.status !== 'ready' ? `${MW_NAMES[ownRow.id] ?? ownRow.name}, which is not on this Mac` : null;
     const active = !!run && ACTIVE.includes(run.state);
     const kindsOf = (task.scope as { kinds?: Kind[] }).kinds;
@@ -300,7 +306,7 @@ export function workView(input: { cover: Coverage; searched: EmbedCover | null; 
     if (state === 'review' && !review) review = { task, results: waitingCount };
     const accepted = kindSum(cover, kindsOf ?? ['text', 'document', 'image', 'pdf', 'audio', 'video'], field(task.output.field));
     const counts = run || waitingCount ? { completed: run?.done ?? 0, review: waitingCount, failed: outstandingOf(task), remaining: run?.remaining ?? 0, accepted } : null;
-    return { task, works: worksOn(task, cover), modelName, leaves: external ? `Leaves this Mac: ${info!.provider}` : null, runs: SCHEDULE_WORDS[task.schedule] ?? task.schedule,
+    return { task, works: worksOn(task, cover), modelName, withheld: hidden, connectionMissing, leaves: external ? `Leaves this Mac: ${info!.provider}` : null, runs: SCHEDULE_WORDS[task.schedule] ?? task.schedule,
       last: lastWords(run, task, external), state, waitingFor: missing ?? (run?.state === 'waiting' ? run.reason : null), progress: active && run ? { done: run.done, of: run.total } : null, waitingCount, counts };
   });
   const stuck = lines.filter(line => line.state === 'waiting' && line.task.model.source === 'multiwell');
@@ -347,7 +353,11 @@ function taskOutcome(line: TaskLine, cover: Coverage, open: ProcessAction | null
   const kinds = kindsOfScope(task.scope), [one, many] = kinds ? unitOf(kinds) : ['item', 'items'];
   const items = kinds ? kindSum(cover, kinds, entry => entry.items) : null;
   const scope = items === null ? 'Part of this vault' : items === 0 ? `No ${many} in this scope` : noun(items, one, many);
-  const model = `${line.modelName} · ${line.leaves ?? (line.state === 'waiting' && task.model.source === 'multiwell' ? 'not on this Mac yet' : 'on this Mac')}`;
+  const model = line.withheld && task.modelLabel
+    ? `${line.modelName} · ${task.modelLabel.connection} · leaves this Mac · not offered while this vault is Local only`
+    : line.connectionMissing ? 'Model no longer offered · its connection was removed in Settings'
+    : task.output.kind === 'read_text' && !line.leaves && (task.modelLabel || line.modelName === 'Model no longer offered') ? line.modelName
+    : `${line.modelName} · ${line.leaves ?? (line.state === 'waiting' && task.model.source === 'multiwell' ? 'not on this Mac yet' : 'on this Mac')}`;
   const taskOpen: ProcessAction = open ?? { do: 'task', label: `Open ${task.name}`, taskId: task.id };
   let status: string, actions: ProcessAction[];
   if (line.state === 'running' && run) {

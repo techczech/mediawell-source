@@ -100,7 +100,7 @@ function choiceOf(view: ProcessView, work: ModelWork): Choice | null {
 
 /** The task view of the Process place. Keyed by the route, so a draft keeps its form (and its sample) when saving
  * it makes it a saved task. */
-export function TaskView({ vault, vaultName, work, view, go, back, onScope, original, pictures }: { vault: string; vaultName: string; work: ModelWork; view: ProcessView; go: (view: ProcessView) => void; back: () => void;
+export function TaskView({ localOnlyLocked, vault, vaultName, work, view, go, back, onScope, original, pictures }: { localOnlyLocked?: boolean; vault: string; vaultName: string; work: ModelWork; view: ProcessView; go: (view: ProcessView) => void; back: () => void;
   /** Change scope of a selection scope: Choose files in the Files place, with the form as it is. */
   onScope?: (view: ProcessView) => void; original?: (path: string) => Original | null; pictures?: SamplePicture[] }) {
   const choice = choiceOf(view, work);
@@ -108,12 +108,12 @@ export function TaskView({ vault, vaultName, work, view, go, back, onScope, orig
   if (!choice) return <div className="pt-view"><div className="pt-actions"><p role="status">{work.loaded ? 'This task is no longer in this vault.' : 'Reading this task…'}</p><button type="button" onClick={back}>Back to worklist</button></div></div>;
   // Confirmed in Choose files: the form opens with that selection, unsaved; what was typed before Change scope is kept.
   const start = view.scope || view.edits ? { ...(view.edits ?? choice.spec), ...(view.scope ? { scope: view.scope } : {}) } : undefined;
-  return <TaskForm key={key} vault={vault} vaultName={vaultName} choice={choice} start={start} draft={choice.task ? view.draft : undefined} work={work} go={go} back={back} original={original} pictures={pictures}
+  return <TaskForm localOnlyLocked={localOnlyLocked} key={key} vault={vault} vaultName={vaultName} choice={choice} start={start} draft={choice.task ? view.draft : undefined} work={work} go={go} back={back} original={original} pictures={pictures}
     onScope={onScope ? spec => onScope({ ...view, scope: undefined, edits: spec }) : undefined} />;
 }
 
 type Sample = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onScope, original, pictures = [] }: { vault: string; vaultName: string; choice: Choice; start?: TaskSpec; draft?: ProcessView['draft']; work: ModelWork; go: (view: ProcessView) => void; back: () => void; onScope?: (spec: TaskSpec) => void; original?: (path: string) => Original | null; pictures?: SamplePicture[] }) {
+function TaskForm({ localOnlyLocked, vault, vaultName, choice, start, draft, work, go, back, onScope, original, pictures = [] }: { localOnlyLocked?: boolean; vault: string; vaultName: string; choice: Choice; start?: TaskSpec; draft?: ProcessView['draft']; work: ModelWork; go: (view: ProcessView) => void; back: () => void; onScope?: (spec: TaskSpec) => void; original?: (path: string) => Original | null; pictures?: SamplePicture[] }) {
   const bridge = taskBridge()!;
   // A candidate chosen in the sample comparison is only in this draft until Save makes it the new instruction version.
   const initial = start ?? choice.spec;
@@ -189,6 +189,10 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
     ? model.outputs?.includes('read_text') && ['this-mac', 'leaves-this-mac'].includes(model.runs)
     : !model.outputs || model.outputs.includes(spec.output.kind));
   const eligibleOffer = eligibleModels.find(model => model.source === spec.model.source && model.id === spec.model.id);
+  const isSavedModel = spec.model.source === saved?.model.source && spec.model.id === saved?.model.id;
+  const withheldModel = work.withheld.find(model => model.source === spec.model.source && model.id === spec.model.id);
+  const missingConnection = isSavedModel && !eligibleOffer && saved?.modelLabel === null &&
+    ['polyscriptor', 'transkribus'].includes(spec.model.source);
   const need = requirementOf(spec.model, work.models, work.offered);
   // Packages are what this view can prepare; model files keep their own licence and download in Settings.
   const packagesNeeded = need.state === 'needs' && (recognition ? eligibleOffer?.packages_ready === false
@@ -370,13 +374,18 @@ function TaskForm({ vault, vaultName, choice, start, draft, work, go, back, onSc
     <aside className="pt-next pt-task-needs" aria-label={recognition ? 'Engine and model' : 'What this needs'}>
       {recognition ? <>
         <h3>Engine and model</h3>
-        <ReadTextModelPicker offers={eligibleModels} model={spec.model} unavailableName={need.name}
+        <ReadTextModelPicker offers={eligibleModels} withheld={work.withheld} localOnlyLocked={localOnlyLocked} model={spec.model}
+          unavailableName={withheldModel?.name ?? (missingConnection ? 'Model no longer offered' : 'Saved model unavailable')}
           change={model => setSpec({ ...spec, model })} />
         {spec.model.id && need.state === 'ready' && <p data-model="ready">{need.where === 'this-mac'
           ? 'Ready on this Mac. Nothing leaves this Mac.'
           : `Leaves this Mac for ${eligibleOffer?.recognition_connection?.label ?? need.provider ?? 'an external service'}. You are asked before every send.`}</p>}
-        {((work.loaded && !eligibleModels.length) || (spec.model.id && need.state === 'needs')) && <div className="pt-notice warn" data-requirement>
-          <p>{spec.model.id && need.state === 'needs' ? need.says
+        {withheldModel ? <div className="pt-notice warn" data-requirement>
+          <p><b>This task cannot run while this vault {localOnlyLocked ? 'stays' : 'is'} Local only.</b></p>
+          <p>It uses {withheldModel.name} on {withheldModel.connection.label}, which leaves this Mac. Choose a model on this Mac below{localOnlyLocked ? '.' : ', or untick Local only at the top of this vault.'}</p>
+        </div> : missingConnection ? <p className="pt-notice warn" data-requirement>This task's model is no longer offered: its connection was removed in Settings. Choose another model below.</p>
+          : ((work.loaded && !eligibleModels.length) || (spec.model.id && need.state === 'needs')) && <div className="pt-notice warn" data-requirement>
+          <p>{spec.model.id && need.state === 'needs' ? eligibleOffer?.issue ?? 'This model is no longer offered. Choose another model.'
             : 'No Read text model is set up yet. Add a local model or an engine server in Settings, or start LM Studio or Ollama with a vision model.'}</p>
           <button type="button" className="vs-btn" onClick={() => void window.archiveDesktop?.openSettings?.('models')}>Open Models in Settings…</button>
           {canPrepare && <p>Nothing is downloaded until you review the exact packages and agree.</p>}

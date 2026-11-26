@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import type { OfferedModel, TaskSpec } from './tasks-api';
+import type { OfferedModel, TaskSpec, WithheldModel } from './tasks-api';
 
 type ModelRef = TaskSpec['model'];
 const keyOf = (model: ModelRef) => `${model.source}:${model.id}`;
@@ -7,8 +7,8 @@ const SOURCE_NAMES: Record<string, string> = {
   'mlx-recognition': 'MLX-VLM', lmstudio: 'LM Studio', ollama: 'Ollama', polyscriptor: 'Polyscriptor', transkribus: 'Transkribus',
 };
 
-export function ReadTextModelPicker({ offers, model, change, unavailableName }: {
-  offers: OfferedModel[]; model: ModelRef; change: (model: ModelRef) => void; unavailableName: string;
+export function ReadTextModelPicker({ offers, model, change, unavailableName, withheld, localOnlyLocked }: {
+  offers: OfferedModel[]; withheld: WithheldModel[]; localOnlyLocked?: boolean; model: ModelRef; change: (model: ModelRef) => void; unavailableName: string;
 }) {
   const [wanted, setWanted] = useState<string | null>(null);
   const chosen = offers.find(offer => keyOf(offer) === keyOf(model));
@@ -23,6 +23,8 @@ export function ReadTextModelPicker({ offers, model, change, unavailableName }: 
   const defaultConnection = connections.size === 1 && !connections.has('local') ? connections.keys().next().value : '';
   const connection = chosen ? connectionOf(chosen) : wanted && connections.has(wanted) ? wanted : defaultConnection ?? '';
   const visible = offers.filter(offer => connectionOf(offer) === connection);
+  const withheldConnections = new Map(withheld.map(offer => [offer.connection.id, offer.connection.label]));
+  const policy = localOnlyLocked ? 'this vault stays Local only' : 'this vault is Local only';
   return <>
     <label>Connection<select value={connection} onChange={event => {
       setWanted(event.target.value);
@@ -30,7 +32,10 @@ export function ReadTextModelPicker({ offers, model, change, unavailableName }: 
     }}>
       <option value="" disabled>Choose a connection</option>
       {[...connections].map(([id, row]) => <option key={id} value={id}>{row.label}{id === 'local' ? '' : row.remote ? ' · leaves this Mac' : ' · this Mac'}</option>)}
+      {[...withheldConnections].map(([id, label]) => <option key={id} value={id} disabled>{label} · leaves this Mac — not offered while {policy}</option>)}
     </select></label>
+    {withheldConnections.size > 0 && <p>{localOnlyLocked ? 'This vault stays Local only' : 'This vault is Local only'}, so {withheldConnections.size === 1
+      ? '1 connection that leaves this Mac cannot be chosen here.' : `${withheldConnections.size} connections that leave this Mac cannot be chosen here.`}</p>}
     <label>Model<select value={keyOf(model)} disabled={!connection && !model.id} onChange={event => {
       const offer = visible.find(row => keyOf(row) === event.target.value);
       if (offer) change({ source: offer.source, id: offer.id });

@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { desktopApi } from './archive-desktop-api';
 import { vaultRefusal } from './vault-api';
-import { ACTIVE, STARTERS, taskBridge, workView, type Coverage, type DesktopModelRow, type EmbedCover, type OfferedModel, type SearchPlan, type Starter, type TaskRow, type WorkView } from './tasks-api';
+import { ACTIVE, STARTERS, taskBridge, workView, type Coverage, type DesktopModelRow, type EmbedCover, type OfferedModel, type SearchPlan, type Starter, type TaskRow, type WithheldModel, type WorkView } from './tasks-api';
 
 const POLL_MS = 3000;
 const EMPTY: Coverage = { kinds: {}, unreadable_records: 0 };
@@ -19,6 +19,7 @@ export function useModelWork(vaultId: string, localOnly?: boolean) {
   const [tasks, setTasks] = useState<TaskRow[]>([]);
   const [models, setModels] = useState<DesktopModelRow[]>([]);
   const [offered, setOffered] = useState<OfferedModel[]>([]);
+  const [withheld, setWithheld] = useState<WithheldModel[]>([]);
   const [readError, setReadError] = useState('');
   const [error, setError] = useState('');   // what an action refused: a refresh does not clear it
   const [note, setNote] = useState('');
@@ -46,7 +47,10 @@ export function useModelWork(vaultId: string, localOnly?: boolean) {
     if (list.status === 'fulfilled' && covered.status === 'fulfilled') { setTasks(list.value); if (covered.value) setCover(covered.value); setReadError(''); }
     else setReadError(vaultRefusal(list.status === 'rejected' ? list.reason : covered.status === 'rejected' ? covered.reason : null, 'MultiWell could not read the model work of this vault.'));
     if (state.status === 'fulfilled' && state.value) setModels(state.value.models as DesktopModelRow[]);
-    if (offers.status === 'fulfilled' && offers.value) setOffered(offers.value.models);
+    if (offers.status === 'fulfilled' && offers.value) {
+      setOffered(offers.value.models);
+      setWithheld(offers.value.withheld ?? []);
+    }
     if (coverage) setSearched(coverage);
     if (planned.status === 'fulfilled' && planned.value) { setPlan(previous => full ? planned.value as SearchPlan : previous ? { ...previous, ...planned.value } : null); setPlanError(''); }
     else if (planned.status === 'rejected') {
@@ -60,11 +64,11 @@ export function useModelWork(vaultId: string, localOnly?: boolean) {
   useEffect(() => { setCover(null); setTasks([]); setSearched(null); setPlan(null); setPlanError(''); setNote(''); setError(''); setReadError(''); setBusy(null); actionLock.current=false; }, [load]);
 
   // The saved vault policy changes which engines are offered, even while this vault stays open.
-  useEffect(() => { setOffered([]); void load(true); }, [load, localOnly]);
+  useEffect(() => { setOffered([]); setWithheld([]); void load(true); }, [load, localOnly]);
 
   useEffect(() => window.archiveDesktop?.onModelsChanged?.(() => void load(true)), [load]);
 
-  const view: WorkView | null = cover ? workView({ cover: cover ?? EMPTY, searched, tasks, models, offered, plan }) : null;
+  const view: WorkView | null = cover ? workView({ cover: cover ?? EMPTY, searched, tasks, models, offered, withheld, plan }) : null;
   const running = tasks.some(task => task.lastRun && [...ACTIVE, 'queued'].includes(task.lastRun.state));
   const wasRunning = useRef(false);
   useEffect(() => {const finished = wasRunning.current && !running;wasRunning.current=running;if(finished)void load(true);},[running,load]);
@@ -144,6 +148,6 @@ export function useModelWork(vaultId: string, localOnly?: boolean) {
     });
     return paused as Awaited<ReturnType<NonNullable<typeof bridge.pauseBlocking>>> | null;
   };
-  return { available: !!bridge, view, cover: cover ?? EMPTY, loaded: !!cover, plan, planError, models, offered, tasks, searched, error, readError, note, busy, run, retry, pause, stop, useStarter, makeSearchable, pauseBlocking, mayStart, reload: () => load(true), starters: STARTERS };
+  return { available: !!bridge, view, cover: cover ?? EMPTY, loaded: !!cover, plan, planError, models, offered, withheld, tasks, searched, error, readError, note, busy, run, retry, pause, stop, useStarter, makeSearchable, pauseBlocking, mayStart, reload: () => load(true), starters: STARTERS };
 }
 export type ModelWork = ReturnType<typeof useModelWork>;

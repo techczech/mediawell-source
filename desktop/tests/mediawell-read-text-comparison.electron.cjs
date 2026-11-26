@@ -126,6 +126,10 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   await openProcess();
   const offered = async () => (await taskCall('models')).models.filter(model => model.source === 'polyscriptor');
   assert.deepEqual(await offered(), [], 'Local only hides both loopback servers.');
+  await click('New task');
+  await select('.pt-task-main select:has(option[value="read_text"])', 'read_text');
+  await until(`[...document.querySelectorAll('.pt-task-needs select option')].some(option =>
+    option.disabled && option.textContent.includes('not offered while this vault is Local only'))`, 'the withheld connections are listed');
   await until(`(() => {
     const toggle = [...document.querySelectorAll('label input[type=checkbox]')]
       .find(input => input.closest('label').textContent.trim() === 'Local only');
@@ -220,6 +224,18 @@ async function compareReadings({ window, runtime, support, root }, questions) {
     ...[origins[0], origins[0], origins[1], origins[1], origins[0]].map(origin => `Send one page image to ${origin}?`),
   ]);
   assert.ok(questions.slice(1).every(question => question.detail.includes('a loopback address (which can be a tunnel)')));
+  await until(`(() => {
+    const toggle = [...document.querySelectorAll('label input[type=checkbox]')]
+      .find(input => input.closest('label').textContent.trim() === 'Local only');
+    if (!toggle || toggle.checked || toggle.disabled) return false;
+    toggle.click();
+    return true;
+  })()`, 'turning Local only back on');
+  await until(`window.archiveDesktop.tasks.models(${JSON.stringify(vaultId)})
+    .then(answer => answer.withheld?.length === 2)`, 'withheld offers after enabling Local only');
+  await openProcess();
+  await until(`[...document.querySelectorAll('.pt-row')].some(row => row.textContent.includes('Reader B · Fixture desk 2 · leaves this Mac · not offered while this vault is Local only') &&
+    !row.textContent.includes('ps-'))`, 'worklist names the saved model');
   return { readings: 2, queued: 1, acceptedThroughReview: 1 };
 }
 

@@ -30,7 +30,7 @@ import type { VaultSession } from './vault-session';
 import type { BrowseController } from './mediawell-browse-controller';
 import type { Command } from './session-types';
 import type { JobProgress, PlanView, SetupState } from '../../desktop/mediawell-runtime-setup.mjs';
-import { GENERIC_REASON, UNKNOWN_REASON, type FailedItem, type ReasonFilter, type ArchiveRow, type Organisation, type OrganisationDraft, type TaskBridge, type AcceptedEntry, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type FindRequest, type OfferedModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
+import { GENERIC_REASON, UNKNOWN_REASON, type FailedItem, type ReasonFilter, type ArchiveRow, type Organisation, type OrganisationDraft, type TaskBridge, type AcceptedEntry, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type FindRequest, type OfferedModel, type WithheldModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
 import './session-styles.css';
 import './archive-desktop.css';
 import './mediawell-views.css';
@@ -45,7 +45,7 @@ const calls: string[] = [];
 /** What `sample` was asked to try and what `edit` was asked to change, in order. */
 const sampled: unknown[][] = [], sampleTargets: {path: string; page?: number}[] = [], edits: { id: string; changes: Partial<TaskSpec> }[] = [];
 type SampleAnswer = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; secondReadingFails?: boolean; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; readingRecord?: Record<string, AcceptedEntry>; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
+type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; secondReadingFails?: boolean; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; readingRecord?: Record<string, AcceptedEntry>; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; withheld?: WithheldModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
 const kinds = (a: number, v: number, i: number, p: number, d: number): Coverage['kinds'] => ({
   audio: { items: a, recorded: 0, fields: {}, waiting: 0 }, video: { items: v, recorded: 0, fields: {}, waiting: 0 }, image: { items: i, recorded: 0, fields: {}, waiting: 0 },
@@ -93,6 +93,12 @@ function world(name: string): World {
     w.localOnly = false;
     w.offered.push({ source: 'openai', id: 'gpt-4o-mini', name: 'Fixture vision', reads: ['image'],
       runs: 'leaves-this-mac', provider: 'OpenAI', issue: null, outputs: ['read_text'] });
+  }
+  if (name === 'task-read-text-withheld' || name === 'process-read-text-withheld') {
+    w.withheld = [{ ...PS_MODEL, name: 'Church Slavonic', connection: { id: PS_CONNECTION, label: 'Reading desk' },
+      engine: 'CRNN-CTC', reason: 'local-only' }];
+    w.tasks = [task('Read the notices', ['image'], PS_MODEL, { output: { kind: 'read_text', field: 'read_text' },
+      modelLabel: { name: 'Church Slavonic', connection: 'Reading desk' } })];
   }
   if (name === 'task-polyscriptor') {
     w.localOnly = false;
@@ -366,7 +372,7 @@ window.archiveDesktop = {
   tasks: {
     list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async (vault: string) => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(vault); }, searchReadiness: async (vault: string) => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(vault); },
     pauseBlocking: async () => { calls.push('pauseBlocking'); if (W.pauseRefusal) throw new Error(`Error invoking remote method 'mediawell:task-pauseBlocking': BrowseRefused: ${W.pauseRefusal}`); return { paused: true, vaultName: 'Research archive', state: 'running' }; }, searchCoverage: async (vault: string) => structuredClone(FIND_COVER[vault] ?? W.emb),
-    models: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm } }),
+    models: async () => ({ models: structuredClone(W.offered), withheld: structuredClone(W.withheld), states: { lmstudio: W.lm } }),
     create: async (_vault: string, spec: TaskSpec) => { calls.push(`create:${spec.name}`); const row = task(spec.name, (spec.scope as { kinds: string[] }).kinds, spec.model);
       if (spec.output.kind === 'read_text') Object.assign(row, { ...spec, output: { kind: 'read_text', field: 'read_text' } });
       W.tasks.push(row); return row; },
@@ -462,7 +468,7 @@ window.archiveDesktop = {
     },
   },
   modelShelf: {
-    list: async () => ({ models: structuredClone(W.offered), states: { lmstudio: W.lm }, services: structuredClone(W.services) }),
+    list: async () => ({ models: structuredClone(W.offered), withheld: structuredClone(W.withheld), states: { lmstudio: W.lm }, services: structuredClone(W.services) }),
     addKey: async (service: string, key: string) => { calls.push(`addKey:${service}:${key.length}`); if (W.keyAnswer.ok) W.services.find(entry => entry.id === service)!.key = true; return W.keyAnswer; },
     removeKey: async (service: string) => { calls.push(`removeKey:${service}`); W.services.find(entry => entry.id === service)!.key = false; return { ok: true }; },
   },
@@ -584,7 +590,7 @@ function draw(scene: string) {
     onMakeSearchable={() => { calls.push('makeSearchable?'); }} onReviewCategories={id => { calls.push(`triage:${id}`); }} />);
   else if (scene.startsWith('explore-')) wrap(<ExploreHarness browse={exploreBrowse()} shell={shellOf()} initial={scene === 'explore-names' ? 'canal' : scene === 'explore-none' ? 'zeppelin' : 'bridge'}
     initialMethod={scene === 'explore-words' ? 'words' : scene === 'explore-names' ? 'names' : 'meaning'} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}`); }} onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
-  else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-') || scene.startsWith('compare-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : scene === 'task-waiting' ? { at: 'task', taskId: 'describe-pictures' } : scene === 'task-read-text' ? { at: 'task' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : scene.startsWith('compare-') ? { at: 'compare', taskId: 'describe-pictures', runId: 'sample-one' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
+  else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-') || scene.startsWith('compare-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : scene === 'task-read-text-withheld' ? { at: 'task', taskId: 'read-the-notices' } : scene === 'task-waiting' ? { at: 'task', taskId: 'describe-pictures' } : scene === 'task-read-text' ? { at: 'task' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : scene.startsWith('compare-') ? { at: 'compare', taskId: 'describe-pictures', runId: 'sample-one' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
   else if (scene.startsWith('shelf-')) wrap(<ShelfScreen shell={shellOf()} focusId={null} onBack={() => { calls.push('back'); }} onProcessing={() => { calls.push('processing'); }} />);
   else wrap(<ExploreHarness browse={browseOf()} shell={shellOf()} initial={scene === 'find-this' ? 'interview' : 'attention and memory'} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}:${h?.place.start ?? h?.place.page ?? ''}`); }}
     onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${id.slice(-1)}:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
@@ -662,6 +668,12 @@ async function checks() {
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'value')!.set!.call(element, value);
     element.dispatchEvent(new Event('change', { bubbles: true }));
   };
+  await scene('task-read-text-withheld', 'This task cannot run while this vault is Local only.');
+  check([...document.querySelectorAll('select option')].some(option => (option as HTMLOptionElement).disabled &&
+    option.textContent?.includes('Reading desk · leaves this Mac — not offered while this vault is Local only')),
+    'Withheld connection appears only as a disabled option');
+  await scene('process-read-text-withheld', 'Church Slavonic · Reading desk · leaves this Mac · not offered while this vault is Local only');
+  check(!text().includes(PS_CONNECTION), 'Worklist uses saved display names, without the model identifier');
   await scene('task-read-text-none', 'Define the work');
   select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
   check(await until(() => !!document.querySelector('[data-requirement]') && enabled('Open Models in Settings…')),

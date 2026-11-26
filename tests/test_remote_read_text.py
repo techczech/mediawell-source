@@ -404,7 +404,15 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         task = self.task(saved)
         self.assertIn(saved['models'][0]['ref']['id'], {row['id'] for row in self.verb('models')['models']})
         self.main.local_only[VAULT] = True
-        self.assertNotIn(saved['models'][0]['ref']['id'], {row['id'] for row in self.verb('models')['models']})
+        offers = self.verb('models')
+        model = saved['models'][0]
+        self.assertNotIn(model['ref']['id'], {row['id'] for row in offers['models']})
+        withheld = {'name': model['name'], 'connection': {'id': saved['id'], 'label': saved['label']},
+                    'engine': model['engine'], 'reason': 'local-only', **model['ref']}
+        self.assertEqual(offers['withheld'], [withheld])
+        label = {'name': model['name'], 'connection': saved['label']}
+        self.assertEqual(self.verb('get', taskId=task['id'])['modelLabel'], label)
+        self.assertEqual(next(row for row in self.verb('list') if row['id'] == task['id'])['modelLabel'], label)
         self.assertEqual(self.verb('askSample', taskId=task['id']), {'asks': False})
         self.assertEqual(self.verb('status', runId=self.start(task))['state'], 'refused')
         self.settings('check', self.draft | {'local': None}, 422)

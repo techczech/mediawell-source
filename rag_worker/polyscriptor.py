@@ -21,7 +21,7 @@ from .storage import DATA, DESKTOP
 from .read_text_consent import (
     AMBIGUOUS, REMOTE_UNCONFIRMED, AsyncReadTextTransport, check_resolution, policy, require_job, unsolicited_location,
 )
-from .task_models import ItemFailed, LEAVES, NOT_CONFIRMED, ModelInfo, ModelRef, ModelRefused, ModelUnavailable, ReadTextDestination, check_picture
+from .task_models import ItemFailed, LEAVES, NOT_CONFIRMED, ModelInfo, ModelRef, ModelRefused, ModelUnavailable, ReadTextDestination, check_picture, model_display
 
 SOURCE = 'polyscriptor'
 UPSTREAM_REVISION = '52524ed1f7b32c3b983e6533c442cbe197e34fb0'
@@ -590,6 +590,10 @@ def cancel_bound_job(vault_id, slot, unchanged):
 
 
 class PolyscriptorSource:
+    def saved_read_text_models(self):
+        return [model_display(_model_ref(row, model), model['name'], row['label'], row['id'], model['engine'])
+                for row in connections().values() for model in row['models']]
+
     def listing(self, vault):
         try:
             policy(vault)

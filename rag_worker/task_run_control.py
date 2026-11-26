@@ -13,7 +13,7 @@ from .task_embedding import (
     plan as search_plan, readiness as search_readiness, task_spec as search_task,
 )
 from .task_execution import REVOKED, SEND_CHANGED, RunSend, _binding, _current, _plan_of, _runs_of, _still_confirmed, plan_matches
-from .task_models import LEAVES, ModelRef, ModelRefused, NeedsConfirmation, model_info, model_issue, model_leaves, offers, vault_access
+from .task_models import LEAVES, ModelRef, ModelRefused, NeedsConfirmation, model_info, model_issue, model_leaves, offers, read_text_model_label, saved_read_text_models, vault_access
 from .task_records import MAX_ITEM_PATH
 from .task_reports import _changed_proposals, _coalesced, _view_of
 from .task_scope import coverage, listed, new_items, resolve, time_range
@@ -328,17 +328,27 @@ class TaskRuns:
             if run['plan'].get('vault_id') is not None and run['state'] == 'paused' and is_retry(run):
                 paused_retries[task_id] = run
         tasks = []
-        for task in self.tasks.list():
+        current = self.tasks.list()
+        saved_models = saved_read_text_models() if any(
+            task['output']['kind'] == READ_TEXT and task['model']['source'] in ('polyscriptor', 'transkribus')
+            for task in current) else []
+        for task in current:
             task_id = task['id']
             last, retry = latest.get(task_id), paused_retries.get(task_id)
             last_view = self._view(last) if last is not None else None
             retry_view = last_view if retry is last else self._view(retry) if retry is not None else None
+            if task['output']['kind'] == READ_TEXT:
+                task = task | {'modelLabel': read_text_model_label(task, saved_models)}
             tasks.append(task | {'lastRun': last_view, 'pausedRetry': retry_view,
                                  'outstandingFailed': sum(row['count'] for row in ledger.outstanding_reasons(self.place.vault_id, task_id, task['label']))})
         return tasks
 
     def get(self, taskId):
-        return self.tasks.get(taskId)
+        task = self.tasks.get(taskId)
+        if task['output']['kind'] != READ_TEXT:
+            return task
+        saved_models = saved_read_text_models() if task['model']['source'] in ('polyscriptor', 'transkribus') else []
+        return task | {'modelLabel': read_text_model_label(task, saved_models)}
 
     def create(self, spec):
         task = self.tasks.create(spec)
