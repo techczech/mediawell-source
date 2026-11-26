@@ -227,6 +227,11 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   await until(`window.archiveDesktop.tasks.itemRecord(${JSON.stringify(vaultId)}, ${JSON.stringify(picture)})
     .then(record => record.accepted.some(entry => entry.text === 'Cobalt harbour\\nPaper boat'))`, 'the accepted reading');
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
+  await click('Open sample.png in Files', '.tq-current');
+  await until(`document.querySelector('.sr .rp-facts')?.textContent.includes('Reader B')`, 'provenance in Files');
+  assert.deepEqual(await js(`[...document.querySelectorAll('.sr .rp-facts:first-child dt')].map(node => node.textContent)`),
+    ['Model', 'Connection', 'Where it ran', 'Read on']);
+  assert.doesNotMatch(await js(`document.querySelector('.sr .sr-entry').innerText`), /[0-9a-f]{16,}/i);
   const second = await taskCall('create', {
     name: 'Try the other reader', model: models[0], instruction: task.instruction,
     scope: { type: 'item', path: picture }, output: { kind: 'read_text' }, review: true, schedule: 'manual',
@@ -235,8 +240,8 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   assert.ok(anotherRun.runId, 'The fixture task starts through the normal permission path.');
   await until(`window.archiveDesktop.tasks.reviewItems(${JSON.stringify(vaultId)}, ${JSON.stringify(second.id)})
     .then(page => page.items.some(item => item.path === ${JSON.stringify(picture)}))`, 'the replacement reading');
-  await click('Back to worklist', '.tq-current');
   await openProcess();
+  if (await js(`!!document.querySelector('.pt-complete')`)) await click('Back to worklist', '.pt-complete');
   await click('Review 1 reading', '.pt-row');
   await until(`document.querySelector('[aria-label="Review results"] .tq-proposal')?.textContent.includes('Amber lighthouse')`, 'the other reader in Review');
   assert.ok(await js(`[...document.querySelectorAll('.tq-decide button')].some(button => button.textContent === 'Replace the accepted reading with this one')`));

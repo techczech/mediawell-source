@@ -210,7 +210,8 @@ function world(name: string): World {
       const reading = { field: 'read_text', text: 'Cobalt harbour', model: 'Fixture reader', provider: null,
         instructionVersion: 'reading-1', generatedAt: '2026-11-26',
         recognition: { engine: 'Fixture', model_id: 'fixture', model_version: '1', instruction_revision: 'reading-1',
-          completed_at: '2026-11-26', destination: 'This Mac' } };
+          completed_at: '2026-11-26', destination: name === 'triage-reading-first' ? 'http://127.0.0.1:19422' : 'This Mac',
+          connection_label: 'Fixture desk', model_name: 'Fixture reader', engine_version: 'a'.repeat(40) } };
       if (name === 'triage-reading-replace') w.readingRecord![path] = { ...reading, text: 'Earlier reading' };
       return { path, fingerprint: 'fixture', revision: 'shown', notes: 'Fixture note',
         entries: w.readingRecord![path] ? { read_text: { active: { text: 'Earlier reading', model: reading.model } } } : {},
@@ -739,8 +740,8 @@ async function checks() {
   if (readyToCompare) {
     await click('Compare another model');
     check(await until(() => buttons('Use this one').length === 2), 'Both completed readings can be selected');
-    check(comparison()?.textContent?.includes('First line\nSecond line') === true && comparison()?.textContent?.includes('CRNN-CTC') === true,
-      'A reading with no geometry shows its text and engine');
+    check(comparison()?.textContent?.includes('First line\nSecond line') === true && comparison()?.textContent?.includes('Reading desk · this Mac') === true,
+      'A reading with no geometry shows its text and connection');
     await click('Use this one', 1);
     check(comparison()?.textContent?.includes('This task will use Church Slavonic.') === true, 'The comparison identifies the chosen model');
     await click('Back to task');
@@ -1173,6 +1174,13 @@ async function checks() {
   check(text().includes('In the record now') && text().includes('This reading') &&
     text().includes('No reading of this picture has been accepted yet.') && enabled('Discard this reading') &&
     !document.querySelector('.tq-note'), 'first reading shows both choices and the empty record');
+  const facts = document.querySelector('.tq-proposal .rp-facts');
+  check([...facts?.querySelectorAll('dt') ?? []].map(node => node.textContent).join(',') === 'Model,Connection,Where it ran,Read on' &&
+    facts?.textContent?.includes('Left this Mac, to Fixture desk') === true && facts.textContent.includes('26 Nov 2026'),
+    'Engine reading provenance names the connection and where it ran');
+  check(document.querySelector<HTMLDetailsElement>('.tq-proposal details')?.open === false &&
+    document.querySelector('.tq-proposal details [title="' + 'a'.repeat(40) + '"]')?.textContent === 'aaaaaaaa',
+    'Versions are shortened under the closed disclosure');
   await scene('triage-reading-replace', 'Replace the accepted reading with this one');
   await click('Keep the accepted reading, discard this one');
   check(await until(() => text().includes('Discarded. The record of Canal-01.jpg stays as it was.')) &&

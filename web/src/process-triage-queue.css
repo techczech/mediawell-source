@@ -1,3 +1,5 @@
+@import './source-record.css';
+
 /* Triage — keep, edit or reject (drawings/triage.html, .review-layout and .compare). Accepted machine content,
    the person's note and the proposal each have their own look, so provenance stays visible. */
 .pt-view.tq{width:min(1240px,100%)}

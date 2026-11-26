@@ -3,7 +3,7 @@ import { registry } from '../../shared/mediawell-shell.mjs';
 import type { Command } from './session-types';
 import type { Original } from './process-triage-queue';
 import { ReadingSourcePreview } from './reading-source';
-import { readingWords } from './recognition-provenance';
+import { RecognitionProvenance, readingWords } from './recognition-provenance';
 import type { OfferedModel, TaskBridge, TaskSpec } from './tasks-api';
 
 export type SamplePicture = { path: string; name: string };
@@ -36,18 +36,12 @@ function Candidate({ letter, item, offer, status, selected, choose }: {
 }) {
   const result = item?.result;
   const provenance = result?.recognition;
-  const hasPositions = result?.layout?.lines.some(line => line.polygon_px?.length || line.baseline_px?.length);
-  const method = result?.method === 'vision_transcription' ? 'Vision model · Plain text'
-    : hasPositions ? 'Page recognition · Lines and positions' : undefined;
-  const detail = [provenance?.connection_label || offer?.recognition_connection?.label,
-    provenance?.engine || offer?.recognition_connection?.engine,
-    provenance?.destination, method].filter(Boolean);
   const name = provenance?.model_name ?? offer?.name;
   return <section className="pt-recognition-panel" aria-labelledby={`sample-candidate-${letter}`}>
     <h3 id={`sample-candidate-${letter}`}>Candidate {letter}</h3>
     <div>
       {name && <h4>{name}</h4>}
-      {detail.length > 0 && <small>{[...new Set(detail)].join(' · ')}</small>}
+      {provenance && <RecognitionProvenance value={provenance} compact connection={offer?.recognition_connection?.label ?? offer?.provider ?? undefined} />}
       {result && <p className="pt-recognition-text">{readingWords(result.text ?? '')}</p>}
       {(item?.reason || status) && <p role="status">{item?.reason || status}</p>}
       {item?.state === 'done' && result && <button type="button" className={`vs-btn${selected ? ' pri' : ''}`}

@@ -34,3 +34,9 @@
 .sr-awayname{font-size:13px;color:var(--muted)}
 .mw-app .sr-away .sr-btn{align-self:center;margin-top:4px}
 @media (max-width:1150px){.sr{width:290px}}
+
+.rp-facts{margin:8px 0;display:grid;gap:3px;font-size:.78125rem;line-height:1.4}
+.rp-facts>div{display:grid;grid-template-columns:minmax(5rem,36%) minmax(0,1fr);gap:8px}
+.rp-facts dt,.rp-more summary{color:var(--muted)}
+.rp-facts dd{margin:0;overflow-wrap:anywhere;user-select:text}
+.rp-more summary{cursor:pointer;font-size:.75rem}
