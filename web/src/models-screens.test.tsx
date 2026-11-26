@@ -95,8 +95,9 @@ function world(name: string): World {
       runs: 'leaves-this-mac', provider: 'OpenAI', issue: null, outputs: ['read_text'] });
   }
   if (name === 'task-polyscriptor') {
+    w.localOnly = false;
     const { name, engine, material, scripts } = PS_INVENTORY[0];
-    w.offered.push({ ...PS_MODEL, name, reads: ['image'], runs: 'this-mac', provider: null, issue: null,
+    w.offered.push({ ...PS_MODEL, name, reads: ['image'], runs: 'leaves-this-mac', provider: 'Reading desk', issue: null,
       outputs: ['read_text'], recognition_connection: { id: PS_CONNECTION, label: 'Reading desk', engine, material, scripts } });
   }
   if (name === 'work-fresh') { for (const line of Object.values(w.emb.kinds)) { line!.waiting = line!.items; line!.embedded = 0; line!.places = 0; line!.words = 0; } w.emb.total = { items: 1280, embedded: 0, changed: 0, waiting: 1280, places: 0, words: 0 }; w.plan.toDo = { audio: 220, image: 610, pdf: 260, document: 190 }; }
@@ -604,19 +605,18 @@ async function checks() {
 
   await scene('models-polyscriptor', 'Add engine server');
   await click('Add engine server…');
-  check(buttons('Check connection')[0].disabled && buttons('Save connection')[0].disabled,
-    'Engine server requires classification and a check before saving');
+  check(!buttons('Check connection')[0].disabled && buttons('Save connection')[0].disabled,
+    'Engine server requires a check before saving');
   const engineForm = document.querySelector('[data-purpose="engine-servers"]')!;
+  check(!engineForm.querySelector('select') && text().includes('Engine servers are unavailable in Local only vaults.'),
+    'Settings explains the send rule and offers no local classification');
   setValue(engineForm.querySelector('input')!, 'Reading desk');
-  const location = engineForm.querySelector<HTMLSelectElement>('select')!;
-  location.value = 'local';
-  location.dispatchEvent(new Event('change', { bubbles: true }));
-  await delay(60);
   await click('Check connection');
   check(text().includes('Church Slavonic') && text().includes('Ready when checked'), 'Check shows the offered model and readiness');
   await click('Save connection');
-  check(calls.some(call => call.startsWith('engine-server:save:') && call.includes('Reading desk') && call.includes('127.0.0.1:8766')),
-    'Save sends the reviewed local connection to the Settings bridge');
+  check(text().includes('Leaves this Mac') && calls.some(call => call.startsWith('engine-server:save:') &&
+    call.includes('Reading desk') && call.includes('127.0.0.1:8766') && call.includes('"local":false')),
+    'Save labels a loopback engine server as an external destination');
 
   await scene('models-read-text', 'Add local Read text model');
   await click('Add local Read text model…');

@@ -7,8 +7,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 import os
-import socket
-import subprocess
 import sys
 from threading import Event, Thread
 from unittest import skipUnless
@@ -19,11 +17,12 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from rag_worker import desktop_jobs
+from rag_worker import desktop_jobs, task_runner
 from rag_worker import polyscriptor as ps
 from rag_worker.task_models import LEAVES, ModelRef
 from rag_worker.task_store import TaskError
-from tests.test_task_runner import Base, ONE, spec
+from tests.test_model_sources import FakeMain
+from tests.test_task_runner import Base, ONE, VAULT, spec
 
 BASE = '/api/desktop/polyscriptor'
 IMAGE = str(UUID(int=1))
@@ -155,7 +154,13 @@ class PolyscriptorFixture(Base):
         Image.new('RGB', (160, 100), 'white').save(self.photo)
         self.original = self.photo.read_bytes()
         self.path = f'{ONE}/{self.photo.name}'
-        self.draft = {'label': 'Reading desk', 'origin': self.origin, 'local': True}
+        self.draft = {'label': 'Reading desk', 'origin': self.origin, 'local': False}
+        self.main = FakeMain()
+        self.main.local_only[VAULT] = False
+        self.main.policy_revision = 'fixture-policy-1'
+        self.addCleanup(self.main.close)
+        self.enterContext(patch.dict(os.environ, SESSION_SEARCH_SETTINGS_ORIGIN=self.main.url,
+                                     SESSION_SEARCH_SETTINGS_TOKEN='synthetic-settings-fixture'))
 
     def settings(self, action, body, expected=200):
         response = self.http.post(f'{BASE}/{action}', json=body)
@@ -182,6 +187,30 @@ class PolyscriptorFixture(Base):
     def result(self, run):
         return self.verb('sampleResults', runId=run)['items'][0]
 
+    def prepare(self, ask='askSample', count=1, **args):
+        prepared = self.verb(ask, **args)
+        self.assertTrue(prepared['preparing'])
+        run = prepared['runId']
+        uploads = len(self.server.uploads)
+        task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
+        question = self.verb('askStatus', runId=run)
+        if count:
+            self.assertTrue(question['asks'])
+            self.assertEqual(question['items'], count)
+            self.assertEqual(question['runId'], run)
+        else:
+            self.assertFalse(question['asks'])
+        self.assertEqual(len(self.server.uploads), uploads)
+        return run, question
+
+    def confirm(self, question):
+        return self.verb('grantSend', runId=question['runId'], nonce=question['nonce'])
+
+    def start_confirmed(self, task, ask='askSample'):
+        run, question = self.prepare(ask=ask, taskId=task['id'])
+        self.confirm(question)
+        return run
+
 
 class PolyscriptorJourney(PolyscriptorFixture):
     def test_saved_loopback_server_requires_external_page_policy(self):
@@ -189,7 +218,7 @@ class PolyscriptorJourney(PolyscriptorFixture):
         # alone cannot exempt its models from the vault policy or send question.
         id = 'ps-' + 'a' * 32
         model = ps._inventory({'protocol': ps.PROTOCOL, 'revision': ps.UPSTREAM_REVISION, 'models': [OFFER]})[0]
-        connection = self.draft | {'id': id, 'has_key': False, 'models': [model]}
+        connection = self.draft | {'id': id, 'local': True, 'has_key': False, 'models': [model]}
         ps.private_json(ps._catalogue(), {'connections': {id: connection}, 'history': []})
         ref = ps._model_ref(connection, model)
 
@@ -198,6 +227,30 @@ class PolyscriptorJourney(PolyscriptorFixture):
         self.assertEqual(info.read_text_destination.origin, self.origin)
         self.assertNotIn(ref, ps.source.listing(None))
         self.assertEqual(self.server.requests, [])
+        saved, = self.http.get(BASE).json()['connections']
+        self.assertFalse(saved['local'])
+        self.assertEqual(saved['models'][0]['ref'], {'id': ref.id, 'source': ref.source})
+        self.assertEqual(self.settings('refresh', {'id': id}), saved)
+        self.assertTrue(ps.connections()[id]['local'], 'refresh preserves existing task references')
+
+        task = self.task(saved)
+        self.main.local_only[VAULT] = True
+        self.assertNotIn(ref, ps.source.listing(VAULT))
+        self.assertEqual(self.verb('askSample', taskId=task['id']), {'asks': False})
+        self.assertEqual(self.verb('status', runId=self.start(task))['state'], 'refused')
+        self.assertEqual(self.server.uploads, [])
+
+        self.main.local_only[VAULT] = False
+        self.assertIn(ref, ps.source.listing(VAULT))
+        self.assertEqual(self.verb('status', runId=self.start(task))['state'], 'paused')
+        run, question = self.prepare(taskId=task['id'])
+        self.assertEqual(question['sends'][0]['destinationClasses'], ['loopback'])
+        self.verb('cancelSend', runId=run)
+        self.assertEqual(self.server.uploads, [])
+
+        run = self.start_confirmed(task)
+        self.assertEqual(self.work(run)['done'], 1)
+        self.assertEqual(len(self.server.uploads), 1)
 
     def test_check_choose_review_and_accept_supplied_layout(self):
         row = self.add()
@@ -205,7 +258,7 @@ class PolyscriptorJourney(PolyscriptorFixture):
         ref = ModelRef(**task['model'])
         self.assertIsNone(ps.source.ready(ref))
         self.assertEqual(ps.source.info(ref).recognition_version, MODEL['version'])
-        run = self.start(task)
+        run = self.start_confirmed(task)
         self.assertEqual(self.work(run)['done'], 1)
         proposal = self.result(run)['result']
         self.assertEqual(proposal['text'], 'Amber lighthouse\nPaper boat')
@@ -237,8 +290,8 @@ class PolyscriptorJourney(PolyscriptorFixture):
         task = self.verb('create', spec=spec(name='Read scan', scope={'type': 'item', 'path': path},
                                            model=connection['models'][0]['ref'], output={'kind': 'read_text'}))
 
-        first = self.verb('run', taskId=task['id'])
-        self.assertEqual(self.work(first['runId'])['done'], 1)
+        first = self.start_confirmed(task, ask='askRun')
+        self.assertEqual(self.work(first)['done'], 1)
         item, = self.verb('reviewItems', taskId=task['id'])['items']
         proposal, = item['proposals']
         self.verb('decideProposal', taskId=task['id'], path=path, proposalId=proposal['id'],
@@ -247,18 +300,21 @@ class PolyscriptorJourney(PolyscriptorFixture):
         self.assertEqual(active['recognition']['model_version'], MODEL['version'])
         requests = self.server.requests.copy()
 
-        second = self.verb('run', taskId=task['id'])
-        completed = self.work(second['runId'])
-        self.assertEqual((completed['done'], completed['skipped']), (0, 1))
+        _, outcome = self.prepare(ask='askRun', count=0, taskId=task['id'])
+        self.assertEqual((outcome['view']['done'], outcome['view']['skipped']), (0, 1))
         self.assertEqual(self.server.requests, requests)
         self.assertEqual(len(self.server.uploads), 1)
 
-    def test_refuses_nonlocal_and_unbound_servers_before_media(self):
-        for changes in ({'origin': 'http://localhost:8766'}, {'origin': 'http://192.0.2.1:8766'}, {'local': None}):
-            self.settings('check', self.draft | changes, 422 if changes.get('local', True) is None else 409)
-        with patch.object(ps, 'listener', return_value=None):
-            self.settings('check', self.draft, 409)
+    def test_refuses_local_mode_and_invalid_origins_before_contacting_server(self):
+        self.settings('check', self.draft | {'local': None}, 422)
+        self.settings('check', self.draft | {'origin': self.origin + '/path'}, 409)
+        checked = self.settings('check', self.draft | {'local': True}, 409)
+        self.assertIn('require permission', checked['detail'])
+        self.settings('save', self.draft | {'local': True, 'id': 'ps-' + 'a' * 32}, 409)
         self.assertEqual(self.server.requests, [])
+        self.assertEqual(self.http.get(BASE).json()['connections'], [])
+
+    def test_checks_only_compatible_servers(self):
         self.server.mode = 'redirect'
         self.settings('check', self.draft, 409)
         self.assertEqual(self.server.requests, [('GET', '/api/engines')])
@@ -269,47 +325,6 @@ class PolyscriptorJourney(PolyscriptorFixture):
         self.server.models = [OFFER | {'execution': 'proxy'}, OFFER | {'id': 'line', 'accepts': ['line_image']}]
         self.assertEqual(self.settings('check', self.draft)['models'], [])
         self.assertEqual(self.server.uploads, [])
-
-    def test_accepts_a_server_with_an_established_loopback_peer(self):
-        with socket.create_connection(('127.0.0.1', self.server.server_port), timeout=2):
-            task = self.task(self.add())
-            self.assertEqual(self.work(self.start(task))['done'], 1)
-        self.assertEqual(len(self.server.uploads), 1)
-
-    def test_peer_inspection_refuses_at_check_and_before_upload(self):
-        task = self.task(self.add())
-        before = self.server.requests.copy()
-        real_run = subprocess.run
-
-        for cause in ('non-loopback', 'timeout', 'failed'):
-            def inspect(command, **kwargs):
-                if command[0] != '/usr/sbin/lsof' or '-iTCP' not in command:
-                    return real_run(command, **kwargs)
-                if cause == 'timeout':
-                    raise subprocess.TimeoutExpired(command, kwargs['timeout'])
-                if cause == 'failed':
-                    raise subprocess.CalledProcessError(1, command)
-                fields = (f'p{os.getpid()}\nf6\nn127.0.0.1:{self.server.server_port}\nTST=LISTEN\n'
-                          'f9\nn127.0.0.1:44200->192.0.2.10:8766\nTST=ESTABLISHED\n')
-                return subprocess.CompletedProcess(command, 0, fields, '')
-
-            with self.subTest(cause=cause), patch('rag_worker.local_vision.subprocess.run', side_effect=inspect):
-                checked = self.settings('check', self.draft, 409)
-                self.assertIn('runs on this Mac', checked['detail'])
-                self.assertEqual(self.server.requests, before)
-                run = self.start(task)
-                self.assertEqual(self.work(run)['failed'], 1)
-                self.assertIn('runs on this Mac', self.result(run)['reason'])
-                self.assertEqual(self.server.requests, before + [('GET', '/api/engines')])
-                self.assertEqual(self.server.uploads, [])
-                before = self.server.requests.copy()
-
-    def test_wildcard_listener_explains_how_to_bind_to_loopback(self):
-        fields = f'p{os.getpid()}\ncPython\nf6\nn*:{self.server.server_port}\n'
-        with patch('rag_worker.local_vision.subprocess.run', return_value=subprocess.CompletedProcess([], 0, fields, '')):
-            response = self.settings('check', self.draft, 409)
-        self.assertIn('Start Polyscriptor with --host 127.0.0.1', response['detail'])
-        self.assertEqual(self.server.requests, [])
 
     def test_damaged_catalogue_has_no_connections_or_models(self):
         self.add()
@@ -326,23 +341,26 @@ class PolyscriptorJourney(PolyscriptorFixture):
 
     def test_stop_timeout_provider_failure_lost_socket_and_wrong_model_leave_no_reading(self):
         task = self.task(self.add())
-        accepted = self.start(task)
+        accepted = self.start_confirmed(task)
         self.work(accepted)
         self.verb('acceptSample', runId=accepted)
-        for mode, words in [('error', 'failed'), ('gone', 'stopped responding'), ('mismatch', 'identity'),
-                            ('wrong-image', 'identity'), ('queued', 'timed out')]:
+        for mode, state, words in [('error', 'finished', 'failed'), ('gone', 'waiting', 'stopped responding'),
+                                   ('mismatch', 'finished', 'identity'), ('wrong-image', 'finished', 'identity'),
+                                   ('queued', 'finished', 'timed out')]:
             with self.subTest(mode=mode), patch.object(ps, 'JOB_SECONDS', 1.5 if mode == 'queued' else 120):
                 self.server.mode = mode
-                run = self.start(task)
-                self.assertEqual(self.work(run)['failed'], 1)
-                reason = self.result(run)['reason']
+                run = self.start_confirmed(task)
+                status = self.work(run)
+                self.assertEqual(status['state'], state)
+                self.assertEqual(status['failed'], int(state == 'finished'))
+                reason = self.result(run)['reason'] if state == 'finished' else status['reason']
                 self.assertIn(words, reason)
                 self.assertNotIn('private provider error', reason)
                 with self.assertRaises(TaskError):
                     self.verb('acceptSample', runId=run)
         self.server.polled.clear()
         self.server.mode = 'queued'
-        run = self.start(task)
+        run = self.start_confirmed(task)
         self.work(run, cancelled=self.server.polled.is_set)
         self.verb('stop', runId=run)
         self.assertEqual(self.verb('sampleResults', runId=run)['state'], 'stopped')
@@ -356,7 +374,7 @@ class PolyscriptorJourney(PolyscriptorFixture):
         row = self.add()
         task = self.task(row)
         self.server.models = [OFFER | {'version': 'checkpoint-2'}]
-        stale = self.start(task)
+        stale = self.start_confirmed(task)
         self.assertEqual(self.work(stale)['failed'], 1)
         self.assertIn('no longer ready', self.result(stale)['reason'])
         self.assertEqual(self.server.uploads, [])
@@ -364,7 +382,7 @@ class PolyscriptorJourney(PolyscriptorFixture):
         self.assertNotEqual(updated['models'][0]['ref'], task['model'])
         self.assertEqual([entry['action'] for entry in ps.history()], ['engine-server-added', 'engine-server-checked'])
         selected = self.task(updated | {'id': row['id']})
-        run = self.start(selected)
+        run = self.start_confirmed(selected)
         self.assertEqual(self.work(run)['failed'], 1)  # fixture replies with the former model revision
         self.assertIn('identity', self.result(run)['reason'])
         self.assertEqual(self.server.submissions[0]['model_version'], 'checkpoint-2')
