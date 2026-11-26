@@ -717,7 +717,7 @@ async function checks() {
   select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
   await delay(60);
   check(!document.querySelector('[data-requirement]') && text().includes('Choose a model to try a sample or save the task.') &&
-    buttons('Run on 610 pictures')[0]?.disabled === true, 'Available models prompt for a choice without a setup warning');
+    buttons('Run on 65 pictures')[0]?.disabled === true, 'Available models prompt for a choice without a setup warning');
   select(document.querySelector<HTMLSelectElement>('.pt-task-needs label:first-of-type select')!, 'local');
   await delay(60);
   const recognitionOffers = document.querySelector<HTMLSelectElement>('.pt-task-needs label:last-of-type select')!;
