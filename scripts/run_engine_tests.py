@@ -1,5 +1,6 @@
 """Prepare a fresh worktree for full engine unittest discovery."""
 import os
+from collections import Counter
 from contextlib import ExitStack
 from pathlib import Path
 import shutil
@@ -32,6 +33,8 @@ def discover():
     result = unittest.main(module=None, argv=['unittest', 'discover', '-s', 'tests'], exit=False).result
     print(f'Engine suite: {result.testsRun} tests, {len(result.failures)} failures, '
           f'{len(result.errors)} errors, {len(result.skipped)} skipped', flush=True)
+    for reason, count in sorted(Counter(reason for _, reason in result.skipped).items()):
+        print(f'Engine skip: {count} × {reason}', flush=True)
     return 0 if result.wasSuccessful() else 1
 
 
