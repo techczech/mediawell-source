@@ -78,7 +78,7 @@ function Row({ outcome, work, go, calls }: { outcome: Outcome; work: ModelWork; 
   return <div className="pt-row" data-outcome={outcome.id}>
     <div>{open ? <button type="button" className="pt-name" aria-label={outcome.open!.label} onClick={() => go(open)}>{outcome.name}</button> : <b className="pt-name">{outcome.name}</b>}<small>{outcome.model}</small></div>
     <div>{outcome.scope}<small>{outcome.status}</small></div>
-    <div className="pt-row-acts">{outcome.actions.map(action => <ActionButton key={action.do + action.label} action={action} work={work} go={go} calls={calls} />)}</div>
+    <div className="pt-row-acts">{outcome.actions.map(action => <ActionButton key={action.do + action.label} action={action} primary={outcome.id === 'starter:scans' && action.label === 'Set up Read text'} work={work} go={go} calls={calls} />)}</div>
   </div>;
 }
 
@@ -127,7 +127,7 @@ export function Worklist({ vault, work, go, calls, extra, lead }: { vault: strin
       <h3>Next useful step</h3>
       {view && <>
         <p className="pt-big">{view.next.says}</p>
-        <p>{view.next.why}</p>
+        {view.next.why && <p>{view.next.why}</p>}
         <ActionButton action={view.next.action} primary work={work} go={go} calls={calls} />
         {view.attention.map(item => <div key={item.id} className="pt-notice warn" data-attention={item.kind}>
           <p>{item.text}{item.kind === 'failed' ? ` ${causes[item.id] ?? 'Reading the reasons…'}` : ''}</p>

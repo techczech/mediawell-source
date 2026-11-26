@@ -168,6 +168,12 @@ function world(name: string): World {
         failed ? { seq, path: `${hex(10)}/${file}`, kind: 'image', candidate: 1, state: 'failed', reason: 'LM Studio could not load Qwen2.5-VL 7B.', result: null } : { seq, path: `${hex(10)}/${file}`, kind: 'image', candidate: 1, state: 'done', reason: null, result: { text: b } }]);
       w.sample = { ...run(gone ? 'running' : 'finished', failed ? 3 : 6, 0, { failed: failed ? 3 : 0, total: 6, mode: 'sample', taskId: 'describe-pictures' }), runId: 'sample-one', candidates, items };
     }
+    if (name === 'process-read-text-legacy') {
+      const legacy = task('Read scanned text', ['pdf'], GEN, { output: { kind: 'field', field: 'scanned-text', name: 'Scanned text' },
+        lastRun: run('finished', 2, 0) });
+      w.tasks = [legacy];
+      w.cover.kinds.pdf = { items: 2, recorded: 0, fields: {}, waiting: 2, waitingBy: { [legacy.id]: 2 } };
+    }
     if (name === 'process-attention' || name.startsWith('failures-')) w.tasks = [task('Describe pictures', ['image'], GEN, { lastRun: run('finished', 0, 0, { failed: 65, total: 65 }), outstandingFailed: 65 })];
     // Failed items with reasons (contract `failures:reported`): synthetic names; 5 say why, 60 do not, written by two engine versions.
     if (name === 'failures-reported' || name === 'failures-retry' || name === 'failures-run') w.failed = Array.from({ length: 65 }, (_, n) => ({ path: `${hex(10)}/${n < 5 ? `Canal-0${n + 1}` : `Street-${String(n + 1).padStart(2, '0')}`}.jpg`, kind: 'image' as const,
@@ -830,10 +836,10 @@ async function checks() {
   check(/^Describe pictures/.test(rowText('starter:describe')) && rowText('starter:describe').includes('Qwen2.5-VL 3B · on this Mac') && rowText('starter:describe').includes('65 pictures') && rowText('starter:describe').includes('0 accepted · 65 failed'), 'attention: the row names the outcome, then the model, scope and counts');
   check(rowText('searchable').includes('70 items') && rowText('searchable').includes('0 searchable · blocked') && !!buttons('Show blocker').length, 'attention: the search row says it is blocked');
   check(rowText('starter:transcribe').includes('No recordings in this scope') && rowText('starter:transcribe').includes('Choose files'), 'attention: speech says where recordings come from');
-  check([...document.querySelectorAll('.pt-row')].map(r => r.getAttribute('data-outcome')).join() === 'starter:describe,searchable,starter:transcribe', 'attention: outcomes in the drawn order, no row for PDFs the vault has none of');
+  check([...document.querySelectorAll('.pt-row')].map(r => r.getAttribute('data-outcome')).join() === 'starter:describe,starter:scans,searchable,starter:transcribe', 'attention: outcomes include Read text for pictures in the drawn order');
   check(await until(() => /Previous run of Describe pictures: 65 pictures failed, 0 results\. Cause not reported\./.test(text())), 'attention: the pane lists the failed run and says the cause was not reported');
   check(/Make searchable by meaning cannot start\. Another job is using the worker/.test(text()), 'attention: the pane lists the blocked search plan');
-  check(text().includes('Describe what is in the pictures.') && buttons('Try a picture task').length === 1, 'attention: the next useful step is named');
+  check(text().includes('Read the words on pictures and scanned pages.') && buttons('Set up Read text').length === 2, 'attention: the next useful step is named');
   check(status() === 'My pics · 0 of 70 searchable by meaning · Records: My pics record · Describe pictures · Another vault · 18 of 65 complete', `attention: bottom status reads vault, coverage, record and the confirmed blocking job (${status()})`);
   check(document.querySelectorAll('.aw-bar').length === 1 && document.querySelectorAll('.mx-fbar').length === 1 && !document.querySelector('.mx-ban,.mw-banner'), 'attention: two top bars, no banner');
   await act('starter:describe', 'See 65 failures');
@@ -912,12 +918,20 @@ async function checks() {
   check(text().includes('12 proposed descriptions are ready.'), 'review: the worklist says proposals are ready');
   await act('starter:describe', 'Review 12 proposals');
   check(calls.includes('view:triage') && await until(() => !!document.querySelector('.tq') && text().includes('Proposed new description')), 'review: Review opens the triage queue of that task');
+  await scene('process-read-text-legacy', 'Work on this archive');
+  check(rowText('task:read-scanned-text').includes('Read scanned text (description task)') &&
+    rowText('task:read-scanned-text').includes('2 proposals awaiting review'), 'The legacy saved task and its waiting proposals remain visible');
+  check(rowText('starter:scans').includes('Read text on pictures and scanned pages') &&
+    rowText('starter:scans').includes('Set up Read text'), 'The new starter is offered separately');
+  await act('starter:scans', 'Set up Read text');
+  check(await until(() => text().includes('Output: Read text') && !!document.querySelector('.pt-task-needs select')),
+    'The starter opens the Read text form without choosing a model');
   await scene('process-fresh', 'Work on this archive');
   noPanelWords('fresh');
   check(rowText('starter:describe').includes('65 pictures') && rowText('starter:describe').includes('Not run yet') && !!buttons('Try a sample').length, 'fresh: the outcome and its scope are visible, with Try a sample');
-  check(!document.querySelector('[data-attention]') && text().includes('Describe what is in the pictures.'), 'fresh: no attention notices, one suggested first task');
+  check(!document.querySelector('[data-attention]') && text().includes('Read the words on pictures and scanned pages.'), 'fresh: no attention notices, one suggested first task');
   check(rowText('searchable').includes('0 searchable · 70 to do') && rowText('searchable').includes('Check and run'), 'fresh: search row offers Check and run');
-  await click('Try a picture task');
+  await act('starter:describe', 'Try a sample');
   check(await until(() => !!document.querySelector('[aria-label="Sample comparison"]') && text().includes('65 pictures in My pics')), 'fresh: the suggested task opens its sample comparison with the real scope');
   check(!calls.some(c => c.startsWith('create:') || c.startsWith('run:') || c.startsWith('sample:')), 'fresh: opening the suggestion creates and runs nothing');
   await click('Try on 5 pictures');

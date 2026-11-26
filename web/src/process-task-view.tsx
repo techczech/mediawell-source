@@ -108,12 +108,12 @@ export function TaskView({ localOnlyLocked, vault, vaultName, work, view, go, ba
   if (!choice) return <div className="pt-view"><div className="pt-actions"><p role="status">{work.loaded ? 'This task is no longer in this vault.' : 'Reading this task…'}</p><button type="button" onClick={back}>Back to worklist</button></div></div>;
   // Confirmed in Choose files: the form opens with that selection, unsaved; what was typed before Change scope is kept.
   const start = view.scope || view.edits ? { ...(view.edits ?? choice.spec), ...(view.scope ? { scope: view.scope } : {}) } : undefined;
-  return <TaskForm localOnlyLocked={localOnlyLocked} key={key} vault={vault} vaultName={vaultName} choice={choice} start={start} draft={choice.task ? view.draft : undefined} work={work} go={go} back={back} original={original} pictures={pictures}
+  return <TaskForm fixedOutput={view.starter === 'scans' && !choice.task} localOnlyLocked={localOnlyLocked} key={key} vault={vault} vaultName={vaultName} choice={choice} start={start} draft={choice.task ? view.draft : undefined} work={work} go={go} back={back} original={original} pictures={pictures}
     onScope={onScope ? spec => onScope({ ...view, scope: undefined, edits: spec }) : undefined} />;
 }
 
 type Sample = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-function TaskForm({ localOnlyLocked, vault, vaultName, choice, start, draft, work, go, back, onScope, original, pictures = [] }: { localOnlyLocked?: boolean; vault: string; vaultName: string; choice: Choice; start?: TaskSpec; draft?: ProcessView['draft']; work: ModelWork; go: (view: ProcessView) => void; back: () => void; onScope?: (spec: TaskSpec) => void; original?: (path: string) => Original | null; pictures?: SamplePicture[] }) {
+function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, start, draft, work, go, back, onScope, original, pictures = [] }: { fixedOutput?: boolean; localOnlyLocked?: boolean; vault: string; vaultName: string; choice: Choice; start?: TaskSpec; draft?: ProcessView['draft']; work: ModelWork; go: (view: ProcessView) => void; back: () => void; onScope?: (spec: TaskSpec) => void; original?: (path: string) => Original | null; pictures?: SamplePicture[] }) {
   const bridge = taskBridge()!;
   // A candidate chosen in the sample comparison is only in this draft until Save makes it the new instruction version.
   const initial = start ?? choice.spec;
@@ -341,7 +341,7 @@ function TaskForm({ localOnlyLocked, vault, vaultName, choice, start, draft, wor
           {[['image', 'Pictures'], ['pdf', 'PDFs'], ['text', 'Text files'], ['document', 'Documents'], ['audio', 'Audio'], ['video', 'Video']].filter(([id]) => !speech || SPEECH_READS.includes(id as Kind)).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
         </select></label>}
       </div>}
-      {!saved && (outputKind === 'description' || outputKind === 'tags' || recognition)
+      {!fixedOutput && !saved && (outputKind === 'description' || outputKind === 'tags' || recognition)
         ? <label>Output<select value={outputKind} onChange={e => changeOutput(e.target.value as 'description' | 'tags' | 'read_text')}>
           <option value="description">Description</option><option value="tags">Suggested category tags</option><option value="read_text">Read text</option>
         </select></label>

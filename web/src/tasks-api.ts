@@ -197,8 +197,9 @@ export const STARTERS: Starter[] = [
       output: { kind: 'transcript' }, scope: { type: 'kind', kinds: ['audio', 'video'] }, review: false, schedule: 'manual' } },
   { id: 'describe', name: 'Describe pictures', says: 'Write a short description of each picture.', works: 'Pictures', kinds: ['image'], model: 'Qwen2.5-VL 3B', modelId: 'generation',
     spec: { name: 'Describe pictures', instruction: 'Describe this picture in one short paragraph: who or what is in it, where it seems to be, and any words you can read. Say only what you can see.', model: generation, output: { kind: 'description' }, scope: { type: 'kind', kinds: ['image'] }, review: true, schedule: 'manual' } },
-  { id: 'scans', name: 'Read scanned text', says: 'Type out the words on scanned pages.', works: 'PDFs', kinds: ['pdf'], model: 'Qwen2.5-VL 3B', modelId: 'generation',
-    spec: { name: 'Read scanned text', instruction: 'Type out the words on each page exactly as printed. Do not summarise or correct them. Mark words you cannot read as [unclear].', model: generation, output: { kind: 'field', name: 'Scanned text' }, scope: { type: 'kind', kinds: ['pdf'] }, review: true, schedule: 'manual' } },
+  { id: 'scans', name: 'Read text on pictures and scanned pages', says: 'Read the words on pictures and scanned pages.', works: 'Pictures and PDFs', kinds: ['image', 'pdf'], model: '', modelId: '',
+    spec: { name: 'Read text on pictures and scanned pages', instruction: 'Read the words as written, keeping line breaks where possible.', model: { source: '', id: '' },
+      output: { kind: 'read_text' }, scope: { type: 'kind', kinds: ['image', 'pdf'] }, review: true, schedule: 'manual' } },
   { id: 'topics', name: 'List topics', says: 'Name the main topics in each interview or paper.', works: 'Documents', kinds: ['document', 'pdf', 'text'], model: 'Qwen2.5-VL 3B', modelId: 'generation',
     spec: { name: 'List topics', instruction: 'List the three to six main topics of this item as short tags, most important first.', model: generation, output: { kind: 'tags' }, scope: { type: 'kind', kinds: ['document', 'pdf', 'text'] }, review: true, schedule: 'manual' } },
   { id: 'faces', name: 'Find faces', says: 'Mark where the same face appears in pictures.', works: 'Pictures', kinds: ['image'], model: '', modelId: '', unavailable: 'Needs a face model that MultiWell does not have yet' },
@@ -283,7 +284,7 @@ export function workView(input: { cover: Coverage; searched: EmbedCover | null; 
       next: picItems === 0 ? null : !ready('generation') ? { label: 'Get this model first', starter: null, shelf: true } : { label: 'Describe pictures', starter: 'describe' } },
     { id: 'doc', title: 'PDFs and documents', icon: 'file', total: docItems, about: named(docs, 'paper or letter').replace(/papers? or letters?/, docItems === 1 ? 'document' : 'documents'),
       meters: [{ label: 'Words readable', done: worded(docs), of: docItems }, { label: 'Scans read', done: kindSum(cover, ['pdf'], field('scanned-text')), of: pdfItems, unit: pdfItems === 1 ? 'PDF' : 'PDFs' }],
-      next: pdfItems === 0 ? null : !ready('generation') ? { label: 'Get this model first', starter: null, shelf: true } : { label: `Read the ${count(pdfItems)} ${pdfItems === 1 ? 'PDF' : 'PDFs'}`, starter: 'scans' } },
+      next: pdfItems === 0 ? null : { label: 'Set up Read text', starter: 'scans' } },
   ];
   let running: WorkView['running'] = null;
   let review: WorkView['review'] = null;
@@ -312,7 +313,7 @@ export function workView(input: { cover: Coverage; searched: EmbedCover | null; 
   const stuck = lines.filter(line => line.state === 'waiting' && line.task.model.source === 'multiwell');
   const needed = stuck.length ? own(stuck[0].task.model.id) : null;
   const nothingDone = tasks.length === 0 && cards.every(card => card.meters.every(meter => meter.done === 0));
-  return { empty: nothingDone, cards, lines, running, review, ...worklist(cover, lines, plan, own),
+  return { empty: nothingDone, cards, lines, running, review, ...worklist(cover, lines, plan, own, offered),
     waiting: stuck.length ? { names: [...new Set(stuck.map(line => line.modelName))], tasks: stuck.length, model: needed } : null };
 }
 
@@ -416,7 +417,7 @@ const EXTENSIONS: Record<Kind, string[]> = {
 export const suffix = (path: string) => { const name = path.split('/').pop() ?? ''; const dot = name.lastIndexOf('.'); return dot > 0 ? name.slice(dot).toLowerCase() : ''; };
 export const kindOfPath = (path: string): Kind | null => (Object.keys(EXTENSIONS) as Kind[]).find(kind => EXTENSIONS[kind].includes(suffix(path))) ?? null;
 /** The worklist, the attention pane and the next useful step, from the same lines the rest of the view uses. */
-function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, own: (id: string) => DesktopModelRow | null): Pick<WorkView, 'outcomes' | 'attention' | 'next' | 'ready' | 'bound'> {
+function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, own: (id: string) => DesktopModelRow | null, offered: OfferedModel[]): Pick<WorkView, 'outcomes' | 'attention' | 'next' | 'ready' | 'bound'> {
   const bound: WorkView['bound'] = {}, taken = new Set<string>();
   // A starter stands for the saved task that does its work: the same output over the same kinds of file. A person may
   // rename it, so the name only settles which of several such tasks it is, and binds an older task that fits no starter.
@@ -435,6 +436,17 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
   for (const starter of (['describe', 'scans', 'transcribe'] as const).map(id => STARTERS.find(entry => entry.id === id)!)) {
     const line = lineOf(starter.id), total = items(starter.kinds), [one, many] = unitOf(starter.kinds);
     if (line) { outcomes.push({ ...taskOutcome(line, cover), id: `starter:${starter.id}` }); continue; }
+    if (starter.id === 'scans') {
+      if (!total) continue;
+      const ready = offered.filter(offer => offer.outputs?.includes('read_text') && !offer.issue && ['this-mac', 'leaves-this-mac'].includes(offer.runs));
+      const connections = new Set(ready.flatMap(offer => offer.recognition_connection?.id ?? (offer.runs === 'leaves-this-mac' ? offer.source : [])));
+      const model = connections.size ? `Choose a model: ${noun(connections.size, 'connection')} ready`
+        : ready.length ? `Choose a model: ${count(ready.length)} on this Mac` : 'No Read text model set up yet';
+      outcomes.push({ id: 'starter:scans', name: starter.name, model,
+        scope: `${noun(items(['image']), 'picture')} · ${noun(items(['pdf']), 'PDF')}`, status: 'Not run yet', counts: null,
+        open: { do: 'task', label: `Open ${starter.name}`, starter: 'scans' }, actions: [{ do: 'task', label: 'Set up Read text', starter: 'scans' }] });
+      continue;
+    }
     if (starter.id === 'transcribe') {
       const done = kindSum(cover, starter.kinds, field('transcript'));
       outcomes.push(total === 0
@@ -464,7 +476,14 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
   for (const line of lines) {
     const { task } = line;
     if (task.output.kind === 'embedding' && task.scope.type === 'vault') continue; // already shown by the search row
-    if (!taken.has(task.id) || bound.topics === task.id) outcomes.push(taskOutcome(line, cover));
+    if (!taken.has(task.id) || bound.topics === task.id) {
+      const outcome = taskOutcome(line, cover);
+      if ((task.output.kind === 'field' && task.output.field === 'scanned-text') ||
+          (task.output.kind === 'description' && task.name === 'Read scanned text')) {
+        outcome.name = task.name === 'Read scanned text' ? 'Read scanned text (description task)' : `${task.name} (description task)`;
+      }
+      outcomes.push(outcome);
+    }
   }
 
   const attention: Attention[] = [];
@@ -485,8 +504,9 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
   // The next useful step: the first outcome the archive has material for and the record does not yet hold.
   const unfinished = (kinds: Kind[], name: string) => items(kinds) > 0 && kindSum(cover, kinds, field(name)) < items(kinds);
   const steps: [boolean, NextStep][] = [
+    [items(['image', 'pdf']) > 0 && kindSum(cover, ['image', 'pdf'], field('read_text')) === 0,
+      { says: 'Read the words on pictures and scanned pages.', why: '', action: { do: 'task', label: 'Set up Read text', starter: 'scans', taskId: bound.scans } }],
     [unfinished(['image'], lineOf('describe')?.task.output.field ?? 'description'), { says: 'Describe what is in the pictures.', why: 'Try instructions on a few examples before choosing a full run.', action: { do: 'sample', label: 'Try a picture task', starter: 'describe', taskId: bound.describe } }],
-    [unfinished(['pdf'], lineOf('scans')?.task.output.field ?? 'scanned-text'), { says: 'Type out the words on scanned pages.', why: 'Try instructions on a few pages before choosing a full run.', action: { do: 'sample', label: 'Try a scanned-text task', starter: 'scans', taskId: bound.scans } }],
     [unfinished(['audio', 'video'], 'transcript'), { says: 'Turn what people say into text with times.', why: 'Choose the recordings first. Nothing runs until you start it.', action: { do: 'task', label: 'Choose recordings', starter: 'transcribe', taskId: bound.transcribe } }],
     [!!plan && plan.coverage.total.embedded < plan.coverage.total.items, { says: 'Make this vault searchable by meaning.', why: 'See what will be covered before anything runs.', action: searchAction }],
   ];
