@@ -107,7 +107,12 @@ async function compareReadings({ window, runtime, support, root }, questions) {
       await new Promise(resolve => setTimeout(resolve, 100));
     } while (Date.now() < deadline);
     const detail = await js('document.body.innerText.slice(-600)');
-    throw new Error(`Timed out waiting for ${description}. ${detail}`);
+    const focus = await js(`({
+      active: document.activeElement?.textContent?.trim().slice(0, 100),
+      documentFocused: document.hasFocus(),
+      overlays: [...document.querySelectorAll('svg.px-overlay g')].map(group => group.getAttribute('class')),
+    })`);
+    throw new Error(`Timed out waiting for ${description}. Focus: ${JSON.stringify(focus)}. ${detail}`);
   };
   const click = (label, within = 'body') => until(`(() => {
     const button = Array.from(document.querySelectorAll(${JSON.stringify(within + ' button')}))
@@ -159,8 +164,9 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   await until(`window.archiveDesktop.tasks.models(${JSON.stringify(vaultId)})
     .then(answer => answer.models.filter(model => model.source === 'polyscriptor').length === 2)`,
   'both readers offered after saving the policy');
-  assert.ok(await js(`[...document.querySelectorAll('.pt-row .pt-name')].some(name => name.textContent === 'Read text on pictures and scanned pages') &&
-    ![...document.querySelectorAll('.pt-row .pt-name')].some(name => name.textContent === 'Read scanned text')`));
+  await click('Back to worklist', '.pt-task-main');
+  await until(`[...document.querySelectorAll('.pt-row .pt-name')].some(name => name.textContent === 'Read text on pictures and scanned pages') &&
+    ![...document.querySelectorAll('.pt-row .pt-name')].some(name => name.textContent === 'Read scanned text')`, 'the Read text worklist row');
   await click('Set up Read text', '[data-outcome="starter:scans"]');
   await until(`document.querySelector('.pt-task-main')?.textContent.includes('Output: Read text') &&
     !!document.querySelector('.pt-task-needs select')`, 'the Read text starter form');
@@ -228,7 +234,7 @@ async function compareReadings({ window, runtime, support, root }, questions) {
     const reading = document.querySelector('.tq-proposal')?.getBoundingClientRect();
     return image?.width >= 480 && reading?.left > image.right;
   })()`, 'the full-width original beside the reading');
-  assert.ok(await js(`document.querySelectorAll('.mw-top, .vf-places, .aw-bar, .mx-fbar').length <= 2`));
+  assert.equal(await js(`document.querySelectorAll('.aw-bar, .mx-fbar').length`), 2, 'Only the two existing bars sit above Review.');
   await readTextWords('[aria-label="Review results"]');
   const pending = (await taskCall('reviewItems', task.id)).items;
   assert.deepEqual(pending.map(item => item.path), [picture], 'Only the sampled picture reached Review.');
@@ -248,20 +254,22 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   assert.deepEqual(await js(`[...document.querySelectorAll('.sr .rp-facts:first-child dt')].map(node => node.textContent)`),
     ['Model', 'Connection', 'Where it ran', 'Read on']);
   assert.doesNotMatch(await js(`document.querySelector('.sr .sr-entry').innerText`), /[0-9a-f]{16,}/i);
+  window.webContents.focus();
   await js(`document.querySelector('.sr .rp-more summary').focus()`);
   await key('Tab');
   await until(`document.activeElement.textContent === 'Show lines'`, 'Tab reaches Show lines');
   await click('Show lines', '.sr');
   await until(`document.querySelectorAll('svg.px-overlay polygon, svg.px-overlay polyline').length === 2`, 'two line positions on the original');
+  await js(`document.querySelector('.sr .px-review button[aria-pressed="true"]').focus()`);
   await key('Tab');
   await until(`document.activeElement.textContent.includes('Cobalt harbour') &&
     !!document.querySelector('svg.px-overlay g:first-child.focused')`, 'Tab reaches and highlights the first line');
   await key('Tab');
   await until(`document.activeElement.textContent.includes('Paper boat') &&
     !!document.querySelector('svg.px-overlay g:nth-child(2).focused')`, 'Tab reaches and highlights the second line');
-  await click('Process and triage', '.vf-places');
-  await until(`!!document.querySelector('.pt-list[aria-label="Work on this archive"]') &&
-    !document.querySelector('.pt-complete')`, 'a one-page run returns to the worklist');
+  await openProcess();
+  await until(`!!document.querySelector('.pt-list[aria-label="Work on this archive"] [data-last-work]') &&
+    !document.querySelector('.pt-complete')`, 'a one-page run returns to the worklist after its receipt loads');
   const second = await taskCall('create', {
     name: 'Try the other reader', model: models[0], instruction: task.instruction,
     scope: { type: 'item', path: picture }, output: { kind: 'read_text' }, review: true, schedule: 'manual',
