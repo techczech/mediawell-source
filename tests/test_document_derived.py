@@ -715,6 +715,27 @@ with t.workspace('.ppt') as space:
             self.assertEqual(caught.exception.reason, 'timeout')
         self.wait_gone(mark)
 
+    def test_a_stop_that_has_not_landed_stays_unresolved(self):
+        folder, registry, location = self.folder_copy('deck.ppt')
+        conversions, _cache = self.service(registry)
+        job = document_derived._Job('k', location, 'i', 'r')
+        conversions._running = job
+        with mock.patch.object(document_derived, '_STOP_WAIT', .05):
+            self.assertIs(conversions.stop(location), False)
+            self.assertTrue(job.cancel.is_set())
+            self.assertTrue(conversions.stopping(location))
+            self.assertIs(conversions.stop(location), False, 'asking again does not make it true')
+        job.done.set()
+        self.assertIs(conversions.stop(location), True)
+        conversions._running = None
+        self.assertFalse(conversions.stopping(location))
+        self.assertIs(conversions.stop(location), True)
+
+
+class WorkspaceLock(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='mw-workspace-lock-'))).resolve()
+
     def test_a_kill_while_waiting_for_libreoffice_leaves_no_checked_bytes(self):
         marker = self.base / 'waiting-folder'
         lock = self.base / 'held'
@@ -739,22 +760,6 @@ with t.workspace('.ppt') as space:
             while time.monotonic() < deadline and os.path.exists(folder):
                 time.sleep(.05)
             self.assertFalse(os.path.exists(folder), 'the warden removed it with no tool running')
-
-    def test_a_stop_that_has_not_landed_stays_unresolved(self):
-        folder, registry, location = self.folder_copy('deck.ppt')
-        conversions, _cache = self.service(registry)
-        job = document_derived._Job('k', location, 'i', 'r')
-        conversions._running = job
-        with mock.patch.object(document_derived, '_STOP_WAIT', .05):
-            self.assertIs(conversions.stop(location), False)
-            self.assertTrue(job.cancel.is_set())
-            self.assertTrue(conversions.stopping(location))
-            self.assertIs(conversions.stop(location), False, 'asking again does not make it true')
-        job.done.set()
-        self.assertIs(conversions.stop(location), True)
-        conversions._running = None
-        self.assertFalse(conversions.stopping(location))
-        self.assertIs(conversions.stop(location), True)
 
     def test_libreoffice_runs_one_at_a_time_across_processes(self):
         lock = str(self.base / 'one')
