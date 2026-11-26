@@ -238,6 +238,11 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   assert.deepEqual(await js(`[...document.querySelectorAll('.sr .rp-facts:first-child dt')].map(node => node.textContent)`),
     ['Model', 'Connection', 'Where it ran', 'Read on']);
   assert.doesNotMatch(await js(`document.querySelector('.sr .sr-entry').innerText`), /[0-9a-f]{16,}/i);
+  await click('Show lines', '.sr');
+  await until(`document.querySelectorAll('svg.px-overlay polygon, svg.px-overlay polyline').length === 2`, 'two line positions on the original');
+  await js(`document.querySelector('.sr .px-line').focus()`);
+  assert.ok(await js(`document.activeElement.textContent.includes('Cobalt harbour') &&
+    !!document.querySelector('svg.px-overlay g:first-child.focused')`), 'The first focused line is highlighted on the original.');
   const second = await taskCall('create', {
     name: 'Try the other reader', model: models[0], instruction: task.instruction,
     scope: { type: 'item', path: picture }, output: { kind: 'read_text' }, review: true, schedule: 'manual',

@@ -551,11 +551,12 @@ export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; 
 export type RecognitionProvenance = {
   model_name?: string; connection_label?: string;
   engine: string; model_id: string; model_version: string | null; instruction_revision: string; completed_at: string;
+  layout?: RecognitionLayout;
   destination: string; engine_version?: string | null; method?: string; record_entry?: string; page?: number | null; stale?: boolean | null; unavailable?: boolean;
 };
 export type RecognitionLayout = {
   width_px: number; height_px: number; reading_order: string[];
-  lines: { id: string; text: string; polygon_px?: [number, number][] | null; baseline_px?: [number, number][] | null }[];
+  lines: { id: string; text: string; confidence?: PageXmlScore | null; polygon_px?: [number, number][] | null; baseline_px?: [number, number][] | null }[];
 };
 export type PageXmlScore = { value: number; scale: string; scope: 'page' | 'line' };
 export type PageXmlDetails = {

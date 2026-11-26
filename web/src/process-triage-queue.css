@@ -63,3 +63,5 @@
   .tq-read-layout .tq-pick{padding:4px 8px}
 }
 @media(max-width:759px){.tq-read-layout{grid-template-columns:minmax(0,1fr)}}
+.tq-read-layout .reading-picture-preview,.tq-read-layout .reading-page-preview{position:relative;min-width:0}
+.tq-read-layout .reading-picture-preview img{display:block}

@@ -11,7 +11,8 @@ import type { ProcessView } from './process-worklist';
 import type { Command } from './session-types';
 import { count, noun, taskBridge, type ReviewItem, type ReviewOffset, type ReviewPage } from './tasks-api';
 import { ReadingSourcePreview } from './reading-source';
-import { RecognitionProvenance, readingWords } from './recognition-provenance';
+import { PageXmlOverlay, ReadingLines } from './page-xml-review';
+import { RecognitionProvenance, readingHasPositions, readingWords } from './recognition-provenance';
 import type { CollectionItem } from './mediawell-browse-state';
 import { vaultRefusal } from './vault-api';
 import './process-triage-queue.css';
@@ -183,12 +184,19 @@ function useTriageQueue(vault: string, taskId: string, after: () => void) {
 function Source({ entry, original, reading }: { entry: Entry; reading?: boolean; original?: (path: string) => Original | null }) {
   const found = original?.(entry.item.path) ?? null;
   const page = entry.proposal.recognition?.page;
+  const layout = reading ? entry.proposal.recognition?.layout : undefined;
+  const [showLines, setShowLines] = useState(false);
+  const [focused, setFocused] = useState<string | null>(null);
   return <div className="tq-source">
-    <ReadingSourcePreview source={found} page={page} />
+    <ReadingSourcePreview source={found} page={page} overlay={showLines && layout
+      ? media => <PageXmlOverlay image={media} layout={layout} focused={focused} /> : undefined} />
     {!reading && <><b>{entryName(entry)}</b>
       <small>The original stays unchanged. Its fingerprint is checked again when you decide.</small></>}
     <button type="button" className="vs-btn" disabled={!found} onClick={() => found?.open(page ?? undefined)}>{page != null ? `Open page ${page}` : 'Open original'}</button>
     {reading && <small>The original stays unchanged.</small>}
+    {found && layout && readingHasPositions(layout) && <button type="button" className="vs-btn" aria-pressed={showLines}
+      onClick={() => setShowLines(shown => !shown)}>{showLines ? 'Hide lines' : 'Show lines'}</button>}
+    {showLines && layout && <ReadingLines layout={layout} focus={setFocused} />}
     {!found && <small>This original is not listed in the connected folders right now.</small>}
   </div>;
 }
@@ -332,7 +340,7 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
         {more && <button type="button" className="vs-btn" disabled={q.busy} onClick={() => void q.page('next')}>Next page</button>}
       </div>
     </section>
-    {reading && <div className="tq-page">{current && <Source entry={current} original={original} reading />}</div>}
+    {reading && <div className="tq-page">{current && <Source key={current.key} entry={current} original={original} reading />}</div>}
     <section className="tq-pane" aria-label={reading ? "Reading and record" : "Does this belong in the record?"}>
       {!reading && <h3>Does this belong in the record?</h3>}
       {q.error && <p role="alert">{q.error}</p>}

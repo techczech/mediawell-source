@@ -1,8 +1,11 @@
-import type { RecognitionProvenance as Provenance } from './tasks-api';
+import type { RecognitionProvenance as Provenance, RecognitionLayout } from './tasks-api';
 
 export function readingWords(text: string, unavailable?: boolean) {
   return unavailable ? 'This reading is unavailable.' : text || 'No text found';
 }
+
+export const readingHasPositions = (layout?: Pick<RecognitionLayout, 'lines'> | null) =>
+  !!layout?.lines.some(line => line.polygon_px?.length || line.baseline_px?.length);
 
 type Fact = [label: string, value: string, full?: string];
 function Facts({ rows }: { rows: Fact[] }) {
@@ -36,7 +39,7 @@ export function RecognitionProvenance({ value, compact, connection, hasPositions
   const version = value.engine_version;
   const instruction = value.instruction_revision?.match(/\d+$/)?.[0];
   const method = imported ? 'PAGE XML import' : value.method === 'vision_transcription' ? 'Vision model transcription, plain text'
-    : hasPositions ? 'Text recognition, with line positions' : 'Text recognition';
+    : (hasPositions || readingHasPositions(value.layout)) ? 'Text recognition, with line positions' : 'Text recognition';
   const details: Fact[] = [
     ['Engine', value.engine || 'Not reported'],
     version && /^[a-f\d]{20,}$/i.test(version) ? shorten('Engine version', version) : ['Engine version', version || 'Not reported'],

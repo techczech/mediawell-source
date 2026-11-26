@@ -391,6 +391,9 @@ class TaskRecordViews:
                 accepted[-1]['recognition'].update(record_entry=capped(active.get('id'), 80),
                                                    page=page_of_field(name),
                                                    stale=digest != provenance.get('source_revision') if digest else None)
+                layout = provenance.get('layout')
+                if isinstance(layout, dict) and _json_bytes(layout) <= RECORD_PAGE_BYTES:
+                    accepted[-1]['recognition']['layout'] = layout
                 if provenance.get('unavailable'):
                     accepted[-1]['recognition']['unavailable'] = True
         machine_tags = dict.fromkeys(tag for entry in entries.values() for tag in (((entry or {}).get('active') or {}).get('tags') or ()))

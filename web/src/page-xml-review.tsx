@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { registry } from '../../shared/mediawell-shell.mjs';
 import type { Command } from './session-types';
-import { taskBridge, type ItemRecord, type PageXmlDetails, type PageXmlScore } from './tasks-api';
+import { taskBridge, type ItemRecord, type RecognitionLayout, type PageXmlScore } from './tasks-api';
 import { vaultRefusal } from './vault-api';
-import { RecognitionProvenance } from './recognition-provenance';
+import { RecognitionProvenance, readingHasPositions } from './recognition-provenance';
 import './page-xml-review.css';
 
 export type PageXmlTarget = { vault: string; path: string; refresh: () => void };
@@ -16,7 +16,7 @@ export function usePageXmlReview(target: PageXmlTarget | undefined, record: Item
                                 onCommands?: (commands: Command[]) => void) {
   const bridge = taskBridge();
   const proposal = target ? record?.pageXmlProposal : undefined;
-  const accepted = record?.accepted.find(entry => entry.field === 'read_text' && entry.pageXml);
+  const accepted = record?.accepted.find(entry => entry.field === 'read_text');
   const hasAcceptedReading = record?.accepted.some(entry => entry.field === 'read_text');
   const details = proposal ? proposal.details : accepted?.pageXml;
   const key = target ? `${target.vault}/${target.path}` : '';
@@ -31,8 +31,8 @@ export function usePageXmlReview(target: PageXmlTarget | undefined, record: Item
   const canImport = !!bridge?.importPageXml && !!target && available && !proposal;
   const canDiscard = !!bridge?.decidePageXml && !!target && !!revision && !!proposal;
   const canAccept = canDiscard && available && !proposal?.activeChanged;
-  const layout = available ? details?.layout : null;
-  const hasLines = !!layout?.lines.some(line => line.polygon_px || line.baseline_px);
+  const layout = available ? proposal ? details?.layout : details?.layout ?? accepted?.recognition?.layout : null;
+  const hasLines = readingHasPositions(layout);
   const showLines = hasLines && shown === drawingKey;
   const toggleLines = () => setShown(showLines ? '' : drawingKey);
 
@@ -98,13 +98,7 @@ export function usePageXmlReview(target: PageXmlTarget | undefined, record: Item
     {details?.confidence && <small>{confidence(details.confidence)}</small>}
     {details?.warning && <p className="sr-none">{details.warning}</p>}
     {hasLines && <button type="button" className="sr-btn" aria-pressed={showLines} onClick={toggleLines}>{showLines ? 'Hide lines' : 'Show lines'}</button>}
-    {showLines && <ol aria-label="Lines in reading order" className="px-lines">
-      {layout!.lines.map(line => <li key={line.id}><button type="button" className="px-line"
-        onFocus={() => setFocus({ key: drawingKey, id: line.id })} onClick={() => setFocus({ key: drawingKey, id: line.id })}>
-        {line.text || 'Empty line'}
-        {line.confidence && <small>{confidence(line.confidence)}</small>}
-      </button></li>)}
-    </ol>}
+    {showLines && layout && <ReadingLines layout={layout} focus={id => setFocus({ key: drawingKey, id })} />}
     {actions}
     {current?.busy && <p className="sr-none" role="status">Working on this reading…</p>}
     {current?.error && <p className="sr-none" role="alert">{current.error}</p>}
@@ -115,8 +109,20 @@ export function usePageXmlReview(target: PageXmlTarget | undefined, record: Item
   return { panel, overlay };
 }
 
-function PageXmlOverlay({ image, layout, focused }: {
-  image: HTMLImageElement | null; layout: NonNullable<PageXmlDetails['layout']>; focused: string | null;
+type LineLayout = Pick<RecognitionLayout, 'width_px' | 'height_px' | 'lines'>;
+
+export function ReadingLines({ layout, focus }: { layout: LineLayout; focus: (id: string) => void }) {
+  return <ol aria-label="Lines in reading order" className="px-lines">
+    {layout.lines.map(line => <li key={line.id}><button type="button" className="px-line"
+      onFocus={() => focus(line.id)} onClick={() => focus(line.id)}>
+      {line.text || 'Empty line'}
+      {line.confidence && <small>{confidence(line.confidence)}</small>}
+    </button></li>)}
+  </ol>;
+}
+
+export function PageXmlOverlay({ image, layout, focused }: {
+  image: HTMLImageElement | HTMLCanvasElement | null; layout: LineLayout; focused: string | null;
 }) {
   const [size, setSize] = useState<{ width: number; height: number } | null>(null);
   const { width_px: width, height_px: height } = layout;
@@ -124,10 +130,13 @@ function PageXmlOverlay({ image, layout, focused }: {
     if (!image) return;
     const measure = () => {
       const box = image.getBoundingClientRect();
-      const scale = Math.min(image.naturalWidth / width, image.naturalHeight / height);
+      const naturalWidth = image instanceof HTMLImageElement ? image.naturalWidth : image.width;
+      const naturalHeight = image instanceof HTMLImageElement ? image.naturalHeight : image.height;
+      const scale = Math.min(naturalWidth / width, naturalHeight / height);
+      const renderScale = Math.min(box.width / naturalWidth, box.height / naturalHeight);
       // The checked thumbnail only scales pixels. Allow its one-pixel rounding.
-      setSize(scale > 0 && Math.abs(image.naturalWidth - width * scale) <= 1 && Math.abs(image.naturalHeight - height * scale) <= 1
-        ? { width: box.width, height: box.height } : null);
+      setSize(scale > 0 && Math.abs(naturalWidth - width * scale) <= 1 && Math.abs(naturalHeight - height * scale) <= 1 && renderScale > 0
+        ? { width: naturalWidth * renderScale, height: naturalHeight * renderScale } : null);
     };
     measure();
     image.addEventListener('load', measure);

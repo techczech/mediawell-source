@@ -211,7 +211,9 @@ function world(name: string): World {
         instructionVersion: 'reading-1', generatedAt: '2026-11-26',
         recognition: { engine: 'Fixture', model_id: 'fixture', model_version: '1', instruction_revision: 'reading-1',
           completed_at: '2026-11-26', destination: name === 'triage-reading-first' ? 'http://127.0.0.1:19422' : 'This Mac',
-          connection_label: 'Fixture desk', model_name: 'Fixture reader', engine_version: 'a'.repeat(40) } };
+          connection_label: 'Fixture desk', model_name: 'Fixture reader', engine_version: 'a'.repeat(40),
+          layout: { width_px: 240, height_px: 125, reading_order: ['line-1'],
+            lines: [{ id: 'line-1', text: 'Cobalt harbour', polygon_px: [[10, 10], [200, 10], [200, 36], [10, 36]] as [number, number][] }] } } };
       if (name === 'triage-reading-replace') w.readingRecord![path] = { ...reading, text: 'Earlier reading' };
       return { path, fingerprint: 'fixture', revision: 'shown', notes: 'Fixture note',
         entries: w.readingRecord![path] ? { read_text: { active: { text: 'Earlier reading', model: reading.model } } } : {},
@@ -1200,6 +1202,11 @@ async function checks() {
   check(document.querySelector<HTMLDetailsElement>('.tq-proposal details')?.open === false &&
     document.querySelector('.tq-proposal details [title="' + 'a'.repeat(40) + '"]')?.textContent === 'aaaaaaaa',
     'Versions are shortened under the closed disclosure');
+  await click('Show lines');
+  check(await until(() => !!document.querySelector('.tq-page svg.px-overlay polygon')), 'Review draws the reported line beside its text');
+  const line = document.querySelector<HTMLButtonElement>('.tq-page .px-line');
+  line?.focus();
+  check(await until(() => !!document.querySelector('.tq-page svg.px-overlay .focused')), 'Focus highlights the corresponding original line');
   await scene('triage-reading-replace', 'Replace the accepted reading with this one');
   await click('Keep the accepted reading, discard this one');
   check(await until(() => text().includes('Discarded. The record of Canal-01.jpg stays as it was.')) &&
