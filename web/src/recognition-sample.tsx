@@ -123,7 +123,7 @@ export function RecognitionSample({ sample, target, primary, original, offers, s
         selected={!!selected && !!compared && keyOf(selected) === keyOf(compared)}
         choose={() => { if (compared) choose(compared); }} stop={busyB ? stop : undefined}
         retry={compared && retryable(b, statusB) ? () => compare(compared) : undefined}>
-        {(!!alternatives.length || !compared) && <div className="pt-recognition-controls">
+        <div className="pt-recognition-controls">
           <label>{compared ? 'Or compare a different model' : 'Compare with'}
             <select value={alternative ? keyOf(alternative) : ''} disabled={!canCompare}
               onChange={event => setWanted(event.target.value)}>
@@ -135,7 +135,7 @@ export function RecognitionSample({ sample, target, primary, original, offers, s
           </label>
           <button type="button" className="vs-btn" disabled={!canCompare}
             onClick={() => { if (alternative) compare({ source: alternative.source, id: alternative.id }); }}>Read with this model</button>
-        </div>}
+        </div>
       </Reading>
     </div>
     {error && <p role="alert">{error}</p>}

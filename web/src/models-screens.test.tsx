@@ -813,6 +813,7 @@ async function checks() {
   select(document.querySelector<HTMLSelectElement>('.pt-task-needs label:first-of-type select')!, 'local');
   await delay(60);
   select(document.querySelector<HTMLSelectElement>('.pt-task-needs label:last-of-type select')!, `${OCR.source}:${OCR.id}`);
+  await delay(60);
   await click('Try on a sample');
   check(await until(() => text().includes('The first reader could not read this page.') &&
     buttons('Try again').some(button => !button.disabled)), 'Failed Reading A offers Try again in its panel');

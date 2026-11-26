@@ -330,3 +330,11 @@ class ReadTextComparisonTests(Base):
         self.verb('stop', runId=run)
         with indexes.using(VAULT):
             self.assertIsNone(task_ledger.comparison_page(run))
+
+    def test_can_compare_b_after_stopping_a_before_page_planning(self):
+        run = self.verb('sample', taskId=self.task_id, sampleTarget=self.target)['runId']
+        self.manager.is_busy = True
+        self.verb('stop', runId=run, keepComparison=True)
+        first, second = self.compare(run)
+        self.assertEqual([first['state'], second['state']], ['failed', 'done'])
+        self.assertEqual([source for source, _ in self.calls], [OTHER['source']])

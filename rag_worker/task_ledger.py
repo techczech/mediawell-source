@@ -179,12 +179,18 @@ def plan_items(run_id, entries, candidates, seen_task=None):
     same transaction counts them as seen, so they cannot start a second run."""
     with _db() as db:
         db.execute('BEGIN IMMEDIATE')
-        if db.execute('SELECT planned FROM task_runs WHERE id=?', (run_id,)).fetchone()['planned']:
+        run = db.execute('SELECT planned,plan FROM task_runs WHERE id=?', (run_id,)).fetchone()
+        if run['planned']:
             return
         db.executemany('INSERT INTO task_run_items(run_id,seq,candidate,path,kind,page,source_revision,reason) VALUES(?,?,?,?,?,?,?,?)',
                        ((run_id, seq, candidate, entry.path, entry.kind, getattr(entry, 'page', None),
                          getattr(entry, 'source_revision', None), getattr(entry, 'reason', None))
                         for seq, entry in enumerate(entries) for candidate in range(candidates)))
+        if candidates == 2:
+            initial_side = json.loads(run['plan']).get('comparison_initial_side')
+            if initial_side is not None:
+                db.execute("UPDATE task_run_items SET state='failed',reason=? WHERE run_id=? AND candidate<>?",
+                           ('You stopped this reading.', run_id, initial_side))
         if seen_task is not None:
             db.executemany('INSERT OR IGNORE INTO task_seen VALUES(?,?)', [(seen_task, entry.path) for entry in entries])
         db.execute('UPDATE task_runs SET planned=1 WHERE id=?', (run_id,))
@@ -220,6 +226,14 @@ def queue_comparison_candidate(run_id, candidate):
             db.execute("UPDATE task_run_items SET state='pending',reason=NULL,result=NULL,attempt=NULL "
                        'WHERE run_id=? AND seq=0 AND candidate=?', (run_id, side))
             columns[side] = candidate
+        elif not run['planned']:
+            # Stop may have arrived before page planning. Plan it once, for the side just requested.
+            if side == len(columns):
+                columns.append(candidate)
+            else:
+                columns[side] = candidate
+            if len(columns) == 2:
+                plan['comparison_initial_side'] = side
         elif side == 1:
             added = db.execute("""INSERT INTO task_run_items(run_id,seq,candidate,path,kind,page,source_revision)
                 SELECT run_id,seq,1,path,kind,page,source_revision FROM task_run_items WHERE run_id=? AND seq=0 AND candidate=0""",
@@ -227,7 +241,7 @@ def queue_comparison_candidate(run_id, candidate):
             if added != 1:
                 return False
             columns.append(candidate)
-        elif run['planned']:
+        else:
             return False
         if run['state'] in ('stopped', 'paused'):
             db.execute("UPDATE task_run_items SET state='failed',reason=? "
