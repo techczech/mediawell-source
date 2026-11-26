@@ -1,4 +1,5 @@
 """Prepare a fresh worktree for full engine unittest discovery."""
+import argparse
 import os
 from collections import Counter
 from contextlib import ExitStack
@@ -18,12 +19,15 @@ MEDIA_TOOLS = ('ffmpeg', 'ffprobe')
 
 
 def media_source():
+    local = ROOT / BUNDLED_BIN
+    if all(shutil.which(str(local / name)) for name in MEDIA_TOOLS):
+        return local
     worktrees = subprocess.check_output(['git', 'worktree', 'list', '--porcelain', '-z'], cwd=ROOT, text=True)
     main = Path(worktrees.split('\0', 1)[0].removeprefix('worktree '))
-    for directory in (ROOT / BUNDLED_BIN, main / BUNDLED_BIN):
-        missing = [name for name in MEDIA_TOOLS if not shutil.which(str(directory / name))]
-        if not missing:
-            return directory
+    directory = main / BUNDLED_BIN
+    missing = [name for name in MEDIA_TOOLS if not shutil.which(str(directory / name))]
+    if not missing:
+        return directory
     raise SystemExit(f'Missing bundled {", ".join(missing)} in {directory}. Use an already staged bundle and run {COMMAND}.')
 
 
@@ -38,7 +42,7 @@ def discover():
     return 0 if result.wasSuccessful() else 1
 
 
-def run():
+def run(*, staged=False):
     for name in ('uv', 'node', 'npm'):
         if not shutil.which(name):
             raise SystemExit(f'Missing {name}. Install it and run {COMMAND}.')
@@ -57,15 +61,18 @@ def run():
             shutil.copy2(source / name, tools / name)
         print(f'Engine test media tools staged from {source}', flush=True)
 
-        venv = scratch / 'venv'
+        venv = ROOT / '.venv' if staged else scratch / 'venv'
         env = {key: value for key, value in os.environ.items()
                if not key.startswith('SESSION_SEARCH_') and key != 'PYTHONPATH'}
         env.update(TMPDIR=str(scratch), TMP=str(scratch), TEMP=str(scratch),
                    UV_PROJECT_ENVIRONMENT=str(venv), PYTHONDONTWRITEBYTECODE='1')
-        subprocess.run(['uv', 'sync', '--frozen'], cwd=ROOT, env=env, check=True)
+        if not staged:
+            subprocess.run(['uv', 'sync', '--frozen'], cwd=ROOT, env=env, check=True)
 
         modules = ROOT / 'node_modules'
         if not os.path.lexists(modules):
+            if staged:
+                raise SystemExit('Staged engine checks need the desktop dependencies.')
             # The real broker's ES module imports resolve from the checkout.
             def remove_modules():
                 if modules.is_dir():
@@ -87,9 +94,12 @@ def terminate(signum, _frame):
 
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--staged', action='store_true', help='Use the existing project test venv and Node modules.')
+    args = parser.parse_args()
     signal.signal(signal.SIGTERM, terminate)
     try:
-        raise SystemExit(run())
+        raise SystemExit(run(staged=args.staged))
     except subprocess.CalledProcessError as error:
         print(f'Engine test setup failed while running {error.cmd[0]} (exit {error.returncode}).', file=sys.stderr)
         raise SystemExit(error.returncode)

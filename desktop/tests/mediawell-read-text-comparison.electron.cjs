@@ -136,8 +136,6 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   await until(`window.archiveDesktop.tasks.models(${JSON.stringify(vaultId)})
     .then(answer => answer.models.filter(model => model.source === 'polyscriptor').length === 2)`,
   'both readers offered after saving the policy');
-  // Reopen the vault so the Models screen loads offers under the saved policy.
-  await openProcess();
   await click('New task');
   await select('.pt-task-main select:has(option[value="read_text"])', 'read_text');
   await select('.pt-task-needs label:first-of-type select', models[0].id.split('/')[0]);

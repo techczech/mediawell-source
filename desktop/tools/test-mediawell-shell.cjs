@@ -39,6 +39,7 @@ async function main() {
     const timer = setTimeout(() => child.kill('SIGTERM'), 90_000);
     const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve); }).finally(() => clearTimeout(timer));
     const result = output.split('\n').find(line => line.startsWith('MEDIAWELL_SHELL_TEST '));
+    for (const line of output.split('\n').filter(line => line.startsWith('MEDIAWELL_SHELL_SKIP '))) process.stdout.write(line + '\n');
     if (!result || code !== 0) throw new Error(result || `Hidden shell test exited ${code} without a result.`);
     process.stdout.write(result + '\n');
   } finally { if (child && child.exitCode === null) child.kill('SIGKILL'); await fs.rm(state, { recursive: true, force: true }); }

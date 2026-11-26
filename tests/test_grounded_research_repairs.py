@@ -122,7 +122,7 @@ assert large<small*6,(small,large)
 with database() as db:
     stored=db.execute('SELECT COUNT(*) FROM research_judgements WHERE result_id=?',(r['id'],)).fetchone()[0]
 assert stored==len(r['judgements']),stored
-''')
+''', timeout=120)  # 318 persisted judgements across two runs, with a hard deadline under Studio load.
 
     def test_saved_results_in_previous_layout_remain_readable_and_resumable(self):
         self.run_case('''

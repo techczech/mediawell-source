@@ -335,7 +335,7 @@ app.whenReady().then(async () => {
     await fresh();
     await nav('Library');
     await js(`document.querySelector('.recording-row[title="Synthetic artwork photograph"]').click()`);
-    await waitFor(async () => (await calls()).includes('recordings/image/passages'), 'library source');
+    await waitFor(() => js(`window.mediaWellRepairFixture.sourceActionsReady`), 'Library source actions enabled');
     await js(`document.querySelector('.recording-row[title="Synthetic artwork photograph"]').focus();document.querySelector('.recording-row[title="Synthetic artwork photograph"]').dispatchEvent(new KeyboardEvent('keydown',{code:'KeyK',key:'k',metaKey:true,bubbles:true,cancelable:true}))`);
     await waitFor(async () => (await dialogTitle()) === 'Source actions', 'panel in Library', 2500);
     const labels = (await dialogRows()).map(r => r.label);
@@ -349,7 +349,7 @@ app.whenReady().then(async () => {
     const mod = await import(moduleUrl);
     assert.equal(typeof mod.bindBrowseOwner, 'function', 'bindBrowseOwner is exported');
     const folder = await fs.mkdtemp(path.join(scratch, 'granted-'));
-    const runtime = { state: { status: 'ready' }, browseControl: async (operation, body) => {
+    const runtime = { state: { status: 'ready' }, engineRunning: () => true, browseControl: async (operation, body) => {
       if (operation === 'grant') return new Response(JSON.stringify(stateOf(make({ target: 12, name: path.basename(body.path) }))), { status: 200 });
       sim.revoked.push(body.locationId); sim.locations.delete(body.locationId);
       return new Response(JSON.stringify({ locationId: body.locationId, revoked: true }), { status: 200 });
@@ -367,7 +367,10 @@ app.whenReady().then(async () => {
       await js(`location.hash = '#same-document'`);
       await delay(250);
       assert.deepEqual(sim.revoked, [], 'a same-document navigation releases nothing');
-      await window.loadURL(base); // reload: main-frame navigation
+      // Removing the hash with loadURL can itself be a same-document navigation.
+      const reloaded = new Promise(resolve => window.webContents.once('did-finish-load', resolve));
+      window.webContents.reload();
+      await reloaded;
       await waitFor(() => sim.revoked.includes(owned), 'owned grant revoked by main when the page was reloaded', 3000);
       assert.ok(!sim.revoked.includes(cli), 'the CLI grant is not the page\'s to release');
       assert.ok(sim.locations.has(cli));
@@ -428,7 +431,7 @@ app.whenReady().then(async () => {
     const done = await read();
     assert.equal(done.found, true, 'Everything found. appears when done');
     assert.equal(done.stop, false);
-    assert.match(done.title, /Exhibition research, 27 items$/, 'the 3 text files of the 30 found are not counted as items: ' + done.title);
+    assert.match(done.title, /Exhibition research, 30 items$/, 'the total includes all three readable text files');
     assert.deepEqual(done.filters.map(f => f.label), ['All', 'Pictures', 'Recordings', 'Documents']);
     assert.equal(done.filters[0].count, null, 'All carries no count');
     assert.match(await js(`document.querySelector('.aw-status-l').textContent`), /Only file names can be searched so far\./);
@@ -437,8 +440,8 @@ app.whenReady().then(async () => {
     await click('[aria-label="Folder menu"]');
     assert.deepEqual(await js(`[...document.querySelectorAll('.fo-pop [role=menuitem]')].map(e => e.textContent)`), ['Settings', 'Search and ask', 'Library', 'Media', 'Processing', 'Browse', 'Get started']);
     await click('[aria-label="Folder menu"]');
-    // Filters: each shows exactly the items its count promises, and text files stay out of All.
-    for (const [label, kinds] of [['Pictures', ['Image']], ['Recordings', ['Audio', 'Video']], ['Documents', ['Document']]]) {
+    // Every filter shows exactly the items it counts, including plain text under Documents.
+    for (const [label, kinds] of [['Pictures', ['Image']], ['Recordings', ['Audio', 'Video']], ['Documents', ['Document', 'Text file']]]) {
       await clickText('.fo-seg button', label);
       const r = await read();
       const expected = r.filters.find(f => f.label === label).count;
@@ -448,7 +451,7 @@ app.whenReady().then(async () => {
     await clickText('.fo-seg button', 'All');
     const all = await read();
     assert.equal(all.tiles, all.total);
-    assert.equal(await js(`[...document.querySelectorAll('.mw-tile > small')].some(s => s.textContent.startsWith('Text file'))`), false, 'text files are not shown');
+    assert.equal(await js(`[...document.querySelectorAll('.mw-tile > small')].filter(s => s.textContent.startsWith('Text file')).length`), 3, 'All includes the three text files');
     await shot('folder-done');
     assert.doesNotMatch(await visibleText(), /\b(Browse|Library|Research Desk|Media)\b/, 'no old page name once a folder is open');
   });
