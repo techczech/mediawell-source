@@ -30,7 +30,8 @@ def media_source():
 def discover():
     import unittest
 
-    result = unittest.main(module=None, argv=['unittest', 'discover', '-s', 'tests'], exit=False).result
+    result = unittest.main(module=None, argv=['unittest', 'discover', '-s', 'tests', '--durations', '10'],
+                           exit=False).result
     print(f'Engine suite: {result.testsRun} tests, {len(result.failures)} failures, '
           f'{len(result.errors)} errors, {len(result.skipped)} skipped', flush=True)
     for reason, count in sorted(Counter(reason for _, reason in result.skipped).items()):
