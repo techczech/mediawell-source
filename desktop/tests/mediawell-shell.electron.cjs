@@ -35,7 +35,10 @@ async function receivesRename(directory) {
   } finally { watcher.close(); }
 }
 let window, server, shared, media, demoWindow;
+let failure;
 const passed = [];
+// The fixture owns shutdown and publishes its verdict after releasing its resources.
+app.on('window-all-closed', () => {});
 const runCli = promisify(execFile);
 const cliSettings = (args, agent = 'hidden-test') => runCli(process.execPath,
   [path.join(root, 'desktop/mediawell-cli.mjs'), 'settings', ...args, '--json', '--agent', agent],
@@ -504,15 +507,19 @@ app.whenReady().then(async () => {
     demoWindow.destroy(); demoWindow = null;
     passed.push(query ? 'unbridged demo compatibility (2 existing browser checks)' : 'legacy desktop browser fixture compatibility');
   }
-  process.stdout.write('MEDIAWELL_SHELL_TEST ' + JSON.stringify({ ok: true, electron: process.versions.electron, hidden: true, passed }) + '\n');
 }).catch(error => {
-  process.exitCode = 1;
-  process.stdout.write('MEDIAWELL_SHELL_TEST ' + JSON.stringify({ ok: false, error: error.message, stack: error.stack?.split('\n').slice(0, 4), passed }) + '\n');
+  failure = error;
 }).finally(async () => {
-  demoWindow?.destroy();
-  media?.close();
-  await shared?.close();
-  window?.destroy();
-  if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
-  app.exit(process.exitCode || 0);
+  try {
+    demoWindow?.destroy();
+    media?.close();
+    await shared?.close();
+    window?.destroy();
+    if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  } catch (error) {
+    failure ??= error;
+  }
+  const result = failure ? { ok: false, error: failure.message, stack: failure.stack?.split('\n').slice(0, 4), passed }
+    : { ok: true, electron: process.versions.electron, hidden: true, passed };
+  process.stdout.write('MEDIAWELL_SHELL_TEST ' + JSON.stringify(result) + '\n', () => app.exit(failure ? 1 : 0));
 });

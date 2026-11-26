@@ -85,8 +85,10 @@ app.whenReady().then(async () => {
   await waitFor(() => js(`document.querySelectorAll('.mw-tile').length>=4`), 'first tiles from the real engine');
   const early = await js(`document.querySelector('.mw-collection-footer').innerText`);
   const stillRunning = await js(`!!document.querySelector('.mw-banner') && /so far/.test(document.querySelector('.mw-banner').innerText)`);
-  await waitFor(() => js(`document.querySelectorAll('.mw-tile img').length>=2`), 'real JPEG previews decoded by the engine');
-  assert.equal(await js(`[...document.querySelectorAll('.mw-tile img')].every(i=>i.naturalWidth>0)`), true);
+  await waitFor(() => js(`(() => {
+    const previews = [...document.querySelectorAll('.mw-tile img')];
+    return previews.length >= 2 && previews.every(image => image.naturalWidth > 0);
+  })()`), 'real JPEG previews decoded and visible');
   await js(`document.querySelector('.mw-tile').click()`);
   await waitFor(() => js(`document.querySelector('.mw-inspector-preview img')?.naturalWidth>0`), 'real inspector preview');
   assert.equal(await js(`document.querySelector('.mw-browse-inspector h3').textContent`).then(t => /^(photo-\d+\.png|handout\.pdf|notes\.txt)$/.test(t)), true);
