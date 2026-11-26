@@ -302,6 +302,7 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
   const { reading, unlock, failed } = useReading(item, browse.recheck);
   const view = useRef<HTMLDivElement>(null);
   const asked = browse.leaf?.id === item.id ? browse.leaf : null;
+  const citation = evidence?.readingAnchor;
   const [page, setPage] = useState(asked?.page ?? 1);
   const pages = reading.state === 'open' ? reading.reader.pages : 0;
   const shown = pages ? Math.min(Math.max(page, 1), pages) : page;
@@ -345,8 +346,8 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
       <TriangleAlert size={15} aria-hidden="true" /><span>{evidence ? 'This PDF appears to be scanned. Accepted recognised text is available in Exact words.' : 'This is a scan, so its words cannot be searched yet.'}</span>
       <button type="button" className="do-link" disabled title="Making a folder searchable arrives with the Searchable screen.">Make this folder searchable…</button>
     </div>}
-    {pages > 0 && asked?.page === evidence?.readingAnchor?.page && shown !== asked?.page &&
-      <p className="do-scan" role="status">The cited page is no longer in this PDF. Search again for the current reading.</p>}
+    {pages > 0 && asked && citation?.itemId === item.id && citation.page === asked.page && asked.page > pages &&
+      <p className="do-scan" role="status">The page this search result pointed to is no longer in this PDF. Search again to find the current reading.</p>}
     {reading.state === 'text' && <TextNotes reader={reading.reader} cut={cut} note={reading.note} />}
     <div className="do-body">
       {reading.state === 'text' ? <TextSheet reader={reading.reader} onCut={markCut} onFailed={failed} /> : open ? <>
