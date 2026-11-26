@@ -13,6 +13,7 @@ export type TaskSpec = {
 };
 export type RunView = {
   runId: string; taskId: string; mode: 'run' | 'sample'; state: string; reason: string | null; review: boolean;
+  onRequest?: boolean;
   total: number; done: number; skipped: number; failed: number; incomplete?: number; remaining: number; sent: unknown; createdAt: string; finishedAt: string | null;
 };
 export type TaskRow = Omit<TaskSpec, 'output' | 'model'> & {

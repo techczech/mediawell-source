@@ -175,7 +175,10 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
 
   await click('Run on this page');
-  await click('Review 1 proposal');
+  await until(`document.querySelector('.pt-running h2')?.textContent === 'Finished: 1 page read'`, 'finished heading');
+  await until(`document.querySelector('.pt-running aside .vs-btn.pri')?.textContent === 'Review 1 reading'`, 'Review as the primary action');
+  assert.ok(await js(`!document.querySelector('.pt-running').textContent.includes('Work in progress')`));
+  await click('Review 1 reading', '.pt-running aside');
   await until(`document.querySelector('[aria-label="Review results"]')?.textContent.includes('Cobalt harbour')`, 'B in Review');
   const pending = (await taskCall('reviewItems', task.id)).items;
   assert.deepEqual(pending.map(item => item.path), [picture], 'Only the sampled picture reached Review.');
