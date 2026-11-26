@@ -469,6 +469,43 @@ class RemoteReadText(fixture.PolyscriptorFixture):
             _, fresh = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=run)
             self.assertEqual(fresh['sends'][0]['destination'], self.origin)
 
+    def test_replacing_a_failed_comparison_send_requires_fresh_consent(self):
+        task = self.task(self.add())
+        readers = []
+        for key, model_id in [('b', 'reader-b'), ('c', 'reader-c')]:
+            server, origin = self.enterContext(fixture.fake_server(fixture.OFFER | {'id': model_id}))
+            connection = self.settings('save', self.draft | {'id': 'ps-' + key * 32, 'origin': origin})
+            readers.append((server, connection['models'][0]['ref']))
+        sample, question = self.prepare(taskId=task['id'], sampleTarget={'path': self.path, 'compare': True})
+        self.confirm(question)
+        self.assertEqual(self.work(sample)['done'], 1)
+
+        def ask_for(model):
+            return self.prepare(taskId=task['id'], sampleTarget={'compareRunId': sample},
+                                candidates=[{'model': model, 'instruction': task['instruction']}])
+
+        failing, model_b = readers[0]
+        _, declined = ask_for(model_b)
+        self.verb('cancelSend', runId=sample)
+        self.assertEqual(failing.uploads, [])
+        _, allowed = ask_for(model_b)
+        with self.assertRaises(TaskError):
+            self.confirm(declined)
+        # A stale reply cancels the current question rather than granting it.
+        _, allowed = ask_for(model_b)
+        failing.mode = 'error'
+        self.confirm(allowed)
+        self.assertEqual(self.work(sample)['failed'], 1)
+        replacement, model_c = readers[1]
+        _, proposed = ask_for(model_c)
+        self.assertEqual(replacement.uploads, [])
+        self.confirm(proposed)
+        self.assertEqual(self.work(sample)['done'], 2)
+        self.assertEqual([len(server.uploads) for server in (self.server, failing, replacement)], [1, 1, 1])
+        self.verb('stop', runId=sample)
+        with indexes.using(VAULT):
+            self.assertIsNone(task_ledger.comparison_page(sample))
+
     def test_running_a_finished_remote_first_side_releases_the_comparison_raster(self):
         task = self.task(self.add())
         sample, question = self.prepare(taskId=task['id'], sampleTarget={'path': self.path, 'compare': True})

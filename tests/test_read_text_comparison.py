@@ -28,6 +28,7 @@ class ReadTextComparisonTests(Base):
         self.target = {'path': self.path, 'compare': True}
         self.calls = []
         self.failure = None
+        self.fail_first = False
         self.second = FakeModel(reads=frozenset({'image'}))
         task_models.register_source(OTHER['source'], self.second)
         self.addCleanup(task_models._sources.pop, OTHER['source'], None)
@@ -46,6 +47,8 @@ class ReadTextComparisonTests(Base):
     def read(self, ref, request):
         self.calls.append((ref.source, request.page.read_raster()))
         second = ref.source == OTHER['source']
+        if not second and self.fail_first:
+            raise task_models.ItemFailed('First reader failed.')
         if second and self.failure:
             raise self.failure
         result = recognition.recognition_result(request, 'Different text' if second else 'First line\nSecond line',
@@ -63,9 +66,9 @@ class ReadTextComparisonTests(Base):
         self.work(run)
         return run
 
-    def compare(self, run, cancelled=lambda: False):
+    def compare(self, run, cancelled=lambda: False, model=OTHER):
         args = {'taskId': self.task_id, 'sampleTarget': {'compareRunId': run},
-                'candidates': [{'model': OTHER, 'instruction': self.task['instruction']}]}
+                'candidates': [{'model': model, 'instruction': self.task['instruction']}]}
         self.assertEqual(self.verb('askSample', **args), {'asks': False})
         self.assertEqual(self.verb('sample', **args)['runId'], run)
         self.work(run, cancelled)
@@ -82,7 +85,7 @@ class ReadTextComparisonTests(Base):
         self.assertEqual(rows[0]['result']['recognition']['raster_revision'],
                          rows[1]['result']['recognition']['raster_revision'])
 
-    def test_interleaved_comparisons_keep_their_own_raster_until_stop_or_completion(self):
+    def test_interleaved_comparisons_keep_their_own_raster_until_leaving(self):
         with mock.patch.object(recognition, '_raster', wraps=recognition._raster) as render:
             first = self.start()
             second_picture = self.one / 'other.png'
@@ -100,6 +103,9 @@ class ReadTextComparisonTests(Base):
             self.assertEqual(render.call_count, 2)
             self.assertEqual(self.calls[0][1], self.calls[2][1])
             self.assertNotEqual(self.calls[0][1], self.calls[1][1])
+        with indexes.using(VAULT):
+            self.assertIsNotNone(task_ledger.comparison_page(first))
+        self.verb('stop', runId=first)
         with indexes.using(VAULT):
             self.assertIsNone(task_ledger.comparison_page(first))
 
@@ -276,9 +282,51 @@ class ReadTextComparisonTests(Base):
             self.assertEqual([(entry['field'], entry['text']) for entry in view['accepted']], expected)
         self.assertEqual(pdf.read_bytes(), source)
 
-    def test_comparison_run_refuses_to_add_a_third_candidate(self):
+    def test_comparison_run_refuses_to_repeat_a_completed_model(self):
         run = self.start()
         self.compare(run)
         with self.assertRaises(TaskError):
             self.compare(run)
         self.assertEqual(len(self.calls), 2)
+
+    def test_failed_reading_a_can_retry_on_its_prepared_raster(self):
+        self.fail_first = True
+        with mock.patch.object(recognition, '_raster', wraps=recognition._raster) as render:
+            run = self.start()
+            self.fail_first = False
+            self.assertEqual(self.verb('sample', taskId=self.task_id,
+                candidates=[{'model': FAKE, 'instruction': self.task['instruction']}],
+                sampleTarget={'compareRunId': run})['runId'], run)
+            self.work(run)
+        self.assertEqual(render.call_count, 1)
+        self.assertEqual([(row['candidate'], row['state']) for row in
+                          self.verb('sampleResults', runId=run)['items']], [(0, 'done')])
+
+    def test_replacing_b_keeps_a_and_uses_the_same_raster(self):
+        self.failure = task_models.ItemFailed('Second reader failed.')
+        with mock.patch.object(recognition, '_raster', wraps=recognition._raster) as render:
+            run = self.start()
+            first, failed = self.compare(run)
+            self.assertEqual(failed['state'], 'failed')
+            self.failure = None
+            alternative = OTHER | {'id': 'third-model'}
+            again, second = self.compare(run, model=alternative)
+        self.assertEqual(first, again)
+        self.assertEqual(second['result']['recognition']['model_id'], alternative['id'])
+        self.assertEqual(render.call_count, 1)
+        self.assertEqual([source for source, _ in self.calls], [FAKE['source'], OTHER['source'], OTHER['source']])
+
+    def test_stopped_side_can_retry_without_abandoning_the_sample(self):
+        run = self.start()
+        args = {'taskId': self.task_id, 'sampleTarget': {'compareRunId': run},
+                'candidates': [{'model': OTHER, 'instruction': self.task['instruction']}]}
+        self.verb('sample', **args)
+        self.manager.is_busy = True
+        self.assertEqual(self.verb('stop', runId=run, keepComparison=True)['state'], 'stopped')
+        with indexes.using(VAULT):
+            self.assertIsNotNone(task_ledger.comparison_page(run))
+        self.assertEqual([row['state'] for row in self.compare(run)], ['done', 'done'])
+        self.assertEqual(len(self.calls), 2)
+        self.verb('stop', runId=run)
+        with indexes.using(VAULT):
+            self.assertIsNone(task_ledger.comparison_page(run))

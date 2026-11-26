@@ -128,6 +128,7 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
   const [sample, setSample] = useState<Sample | null>(null);
   const [readingSample, setReadingSample] = useState<{ target: RecognitionSampleSource; primary: TaskSpec['model']; task: TaskRow } | null>(null);
   const [chosenReading, setChosenReading] = useState<TaskSpec['model'] | null>(null);
+  const [declinedModel, setDeclinedModel] = useState<TaskSpec['model'] | null>(null);
   const [sampleId, setSampleId] = useState<string | null>(null), [alternative, setAlternative] = useState('');
   const alive = useRef(true), locked = useRef(false);
   const comparisonRun = useRef<string | null>(null);
@@ -150,7 +151,7 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
     if (!sampleId || sample?.runId === sampleId && ['finished', 'stopped', 'refused'].includes(sample.state)) return;
     let current = true;
     const load = async () => {
-      try { const value = await bridge.sampleResults(vault, sampleId); if (current) setSample(value); } catch (e) {
+      try { const value = await bridge.sampleResults(vault, sampleId); if (current) { setSample(value); setDeclinedModel(null); } } catch (e) {
         if (!current) return;
         // A sample that is gone, or not this vault's, does not come back: stop asking and show none of its old results.
         if (runGone(e)) { setSampleId(null); setSample(null); }
@@ -249,6 +250,7 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
     if (recognition && sampleTarget) {
       comparisonRun.current = started.runId;
       setChosenReading(null);
+      setDeclinedModel(started.cancelled ? task.model : null);
       setReadingSample({ target: sampleTarget, primary: task.model, task });
     }
     setSampleId(started.runId);
@@ -261,16 +263,26 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
   });
 
   if (readingSample) {
-    const pending = !!sampleId && (!sample || ['preparing', 'asking', 'starting', 'running', 'queued', 'waiting', 'paused'].includes(sample.state));
+    const pending = !!sampleId && (!sample || ['preparing', 'asking', 'starting', 'running', 'queued', 'waiting'].includes(sample.state));
     return <RecognitionSample onCommands={onCommands} sample={sample} target={readingSample.target} primary={readingSample.primary}
-      original={original} offers={eligibleModels} selected={chosenReading} busy={busy} pending={pending} error={error}
+      original={original} offers={eligibleModels} selected={chosenReading} busy={busy} pending={pending} declinedModel={declinedModel} error={error}
       choose={model => { setChosenReading(model); setSpec(current => ({ ...current, model })); }}
       compare={model => void act(async () => {
         if (!sampleId) return;
         const { task } = readingSample;
-        await bridge.sample(vault, task.id, [{ model, instruction: task.instruction }], { compareRunId: sampleId });
+        const started = await bridge.sample(vault, task.id, [{ model, instruction: task.instruction }], { compareRunId: sampleId });
+        if (!alive.current) return;
+        const same = (a: TaskSpec['model'], b: TaskSpec['model']) => a.source === b.source && a.id === b.id;
+        if (!same(model, readingSample.primary) && chosenReading && !same(chosenReading, readingSample.primary)) {
+          setChosenReading(null);
+          setSpec(current => ({ ...current, model: readingSample.primary }));
+        }
+        setDeclinedModel(started.cancelled ? model : null);
         const updated = await bridge.sampleResults(vault, sampleId);
-        if (alive.current) setSample(updated);
+        if (alive.current) {
+          setSample(updated);
+          setDeclinedModel(null);
+        }
       })}
       back={() => void act(async () => {
         if (sampleId) await bridge.stop(vault, sampleId);
@@ -287,8 +299,9 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
       }, false)}
       stop={() => void act(async () => {
         if (!sampleId) return;
-        const stopped = await bridge.stop(vault, sampleId);
-        if (alive.current) setSample(value => value && { ...value, ...stopped });
+        await bridge.stop(vault, sampleId, true);
+        const stopped = await bridge.sampleResults(vault, sampleId);
+        if (alive.current) setSample(stopped);
       }, false)}
       run={() => void act(async () => {
         if (!sampleId || !chosenReading) return;

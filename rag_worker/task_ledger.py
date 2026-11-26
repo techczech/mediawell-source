@@ -160,11 +160,11 @@ def runs(task_id=None, states=None, mode=None, vault_id=None, *, include_legacy=
         return [_run(row) for row in db.execute(query + ' ORDER BY rowid', values)]
 
 
-def set_state(run_id, state, reason=None):
+def set_state(run_id, state, reason=None, *, keep_comparison=False):
     finished = _now() if state in ('finished', 'stopped', 'refused') else None
     with _db() as db:
         db.execute('UPDATE task_runs SET state=?,reason=?,finished_at=? WHERE id=?', (state, reason, finished, run_id))
-        if state in ('stopped', 'refused'):
+        if state in ('stopped', 'refused') and not keep_comparison:
             db.execute('DELETE FROM task_comparison_page WHERE run_id=?', (run_id,))
 
 
@@ -190,22 +190,50 @@ def plan_items(run_id, entries, candidates, seen_task=None):
         db.execute('UPDATE task_runs SET planned=1 WHERE id=?', (run_id,))
 
 
-def add_comparison_candidate(run_id, candidate):
-    """Queue the second side on exactly the source already planned for the first."""
+def queue_comparison_candidate(run_id, candidate):
+    """Retry A or replace/retry B on the one source already planned for A."""
     with _db() as db:
         db.execute('BEGIN IMMEDIATE')
-        run = db.execute("SELECT plan FROM task_runs WHERE id=? AND state='finished'", (run_id,)).fetchone()
-        if run is None:
+        run = db.execute('SELECT * FROM task_runs WHERE id=?', (run_id,)).fetchone()
+        if run is None or run['state'] not in ('finished', 'stopped', 'paused'):
             return False
         plan = json.loads(run['plan'])
-        if len(plan['candidates']) != 1:
+        columns = plan['candidates']
+        side = 0 if candidate['model'] == columns[0]['model'] else 1
+        old = db.execute('SELECT * FROM task_run_items WHERE run_id=? AND seq=0 AND candidate=?',
+                         (run_id, side)).fetchone()
+        if old is not None:
+            if side == 0 and old['state'] not in ('failed', 'pending'):
+                return False
+            if old['state'] == 'done' and columns[side]['model'] == candidate['model']:
+                return False
+            slot = db.execute('SELECT * FROM task_send_items WHERE run_id=? AND seq=0 AND candidate=?',
+                              (run_id, side)).fetchone()
+            if (slot is not None and slot['sent'] and slot['page_scope'] and not slot['submission_rejected']
+                    and slot['job_id'] != '' and old['state'] not in ('done', 'skipped', 'incomplete')):
+                # A fresh grant cannot reuse this slot. Keep the uncertainty for the next question.
+                prior = plan.setdefault('comparison_uncertain', [])
+                ref = {'source': slot['source'], 'id': slot['model']}
+                if ref not in prior:
+                    prior.append(ref)
+            db.execute('DELETE FROM task_send_items WHERE run_id=? AND seq=0 AND candidate=?', (run_id, side))
+            db.execute("UPDATE task_run_items SET state='pending',reason=NULL,result=NULL,attempt=NULL "
+                       'WHERE run_id=? AND seq=0 AND candidate=?', (run_id, side))
+            columns[side] = candidate
+        elif side == 1:
+            added = db.execute("""INSERT INTO task_run_items(run_id,seq,candidate,path,kind,page,source_revision)
+                SELECT run_id,seq,1,path,kind,page,source_revision FROM task_run_items WHERE run_id=? AND seq=0 AND candidate=0""",
+                               (run_id,)).rowcount
+            if added != 1:
+                return False
+            columns.append(candidate)
+        elif run['planned']:
             return False
-        added = db.execute("""INSERT INTO task_run_items(run_id,seq,candidate,path,kind,page,source_revision)
-            SELECT run_id,seq,1,path,kind,page,source_revision FROM task_run_items WHERE run_id=? AND seq=0 AND candidate=0""",
-                           (run_id,)).rowcount
-        if added != 1:
-            return False
-        plan['candidates'].append(candidate)
+        if run['state'] in ('stopped', 'paused'):
+            db.execute("UPDATE task_run_items SET state='failed',reason=? "
+                       "WHERE run_id=? AND candidate<>? AND state='pending'",
+                       (run['reason'] or 'You stopped this reading.', run_id, side))
+        db.execute('DELETE FROM task_send_asks WHERE run_id=?', (run_id,))
         db.execute("UPDATE task_runs SET plan=?,state='queued',reason=NULL,finished_at=NULL WHERE id=?",
                    (json.dumps(plan), run_id))
         return True
@@ -216,7 +244,7 @@ def save_comparison_page(run_id, fingerprint, prepared):
     raster, mime, (width, height) = prepared
     with _db() as db:
         db.execute("""INSERT OR REPLACE INTO task_comparison_page
-            SELECT id,?,?,?,?,? FROM task_runs WHERE id=? AND state='running'""",
+            SELECT id,?,?,?,?,? FROM task_runs WHERE id=? AND state IN ('preparing','running')""",
                    (fingerprint, raster, mime, width, height, run_id))
 
 
@@ -272,6 +300,9 @@ def retried_page(run, rows):
     A rejected retry cannot settle an older unconfirmed submission.
     """
     wanted = {(row['path'], json.loads(row['page_scope'])['page'], row['source'], row['model']) for row in rows}
+    models = {(row['source'], row['model']) for row in rows}
+    if any((ref['source'], ref['id']) in models for ref in run['plan'].get('comparison_uncertain', ())):
+        return True
     with _db() as db:
         history = db.execute("""SELECT slot.path,item.page,slot.source,slot.model,item.state,slot.job_id
             FROM task_send_items slot JOIN task_runs history ON history.id=slot.run_id

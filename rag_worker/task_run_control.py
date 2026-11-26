@@ -321,7 +321,6 @@ class TaskRuns:
         if run['state'] == 'asking' and run['plan'].get('compare_readings'):
             for row in ledger.pending(run['id']):
                 ledger.finish_item(row, 'failed', SEND_CANCELLED)
-            ledger.drop_comparison_page(run['id'])
             ledger.set_state(run['id'], 'finished', SEND_CANCELLED)
         elif run['state'] == 'asking':
             tally = ledger.counts(run['id'])
@@ -472,16 +471,17 @@ class TaskRuns:
         if not isinstance(candidates, list) or len(candidates) != 1:
             raise TaskError('Choose a comparison model.')
         candidate = clean_candidate(candidates[0])
-        if candidate['model'] == task['model'] or candidate['instruction'] != task['instruction']:
+        if candidate['instruction'] != run['plan']['candidates'][0]['instruction']:
             raise TaskError('Choose another model for this sample.')
         return run, _current(task) | candidate
 
     def _add_comparison(self, run_id, candidate):
-        if not ledger.add_comparison_candidate(run_id, candidate):
+        if not ledger.queue_comparison_candidate(run_id, candidate):
             raise TaskError('Try on a sample again before comparing another model.')
 
     def _compare_sample(self, task, run_id, candidates):
         run, candidate = self._comparison_candidate(task, run_id, candidates)
+        self._free()
         self._add_comparison(run['id'], candidate)
         self._launch(run['id'])
         return self.status(run['id'])
@@ -519,10 +519,11 @@ class TaskRuns:
             ledger.set_state(run['id'], 'paused')
         return self.status(runId)
 
-    def stop(self, runId):
+    def stop(self, runId, keepComparison=False):
         """The run ends. Results made so far are kept."""
         run = self._own_settled_run(runId)
         reading = run['plan']['candidates'][0]['output']['kind'] == READ_TEXT
+        keep_comparison = keepComparison is True and run['plan'].get('compare_readings', False)
         if self._holds(run['id']):
             if reading:
                 # Close uploads and polls while the worker still owns its HTTP session.
@@ -543,8 +544,8 @@ class TaskRuns:
                 ledger.revoke_page_grant(runId)
             else:
                 ledger.drop_send(runId)
-            ledger.set_state(run['id'], 'stopped', reason)
-        if run['plan'].get('compare_readings'):
+            ledger.set_state(run['id'], 'stopped', reason, keep_comparison=keep_comparison)
+        if run['plan'].get('compare_readings') and not keep_comparison:
             ledger.drop_comparison_page(runId)
         return self.status(runId)
 

@@ -45,7 +45,7 @@ const calls: string[] = [];
 /** What `sample` was asked to try and what `edit` was asked to change, in order. */
 const sampled: unknown[][] = [], sampleTargets: {path: string; page?: number}[] = [], edits: { id: string; changes: Partial<TaskSpec> }[] = [];
 type SampleAnswer = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; secondReadingFails?: boolean; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; readingRecord?: Record<string, AcceptedEntry>; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; withheld?: WithheldModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
+type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; secondReadingFails?: boolean; declineSecondReading?: boolean; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; readingRecord?: Record<string, AcceptedEntry>; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; withheld?: WithheldModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
 const kinds = (a: number, v: number, i: number, p: number, d: number): Coverage['kinds'] => ({
   audio: { items: a, recorded: 0, fields: {}, waiting: 0 }, video: { items: v, recorded: 0, fields: {}, waiting: 0 }, image: { items: i, recorded: 0, fields: {}, waiting: 0 },
@@ -395,13 +395,15 @@ window.archiveDesktop = {
       }
       if (W.sample && sampleTarget && 'compareRunId' in sampleTarget && candidates) {
         const first = W.sample.items[0];
-        W.sample = { ...W.sample, done: W.secondReadingFails ? 1 : 2, failed: W.secondReadingFails ? 1 : 0,
+        const failed = W.secondReadingFails || W.declineSecondReading;
+        W.sample = { ...W.sample, done: failed ? 1 : 2, failed: failed ? 1 : 0,
           candidates: [W.sample.candidates[0], ...(structuredClone(candidates) as SampleAnswer['candidates'])],
-          items: [first, { ...first, candidate: 1, state: W.secondReadingFails ? 'failed' : 'done',
-            reason: W.secondReadingFails ? 'The model timed out.' : null,
-            result: W.secondReadingFails ? null : { text: 'First line\nSecond line', method: 'vision_transcription',
+          items: [first, { ...first, candidate: 1, state: failed ? 'failed' : 'done',
+            reason: W.declineSecondReading ? 'Cancelled. Nothing was sent.' : failed ? 'The model timed out.' : null,
+            result: failed ? null : { text: 'First line\nSecond line', method: 'vision_transcription',
               recognition: { engine: 'CRNN-CTC', model_id: PS_MODEL.id, model_version: 'fixture-1',
                 instruction_revision: 'fixture-1', destination: 'This Mac', completed_at: '2026-11-22T12:00:00Z' } } }] };
+        if (W.declineSecondReading) return { ...W.sample, cancelled: true as const };
       } else if (W.sample && candidates) {
         W.sample = { ...W.sample, candidates: structuredClone(candidates) as SampleAnswer['candidates'],
           items: W.sample.items.filter(item => item.candidate < candidates.length).map(item => ({ ...item, state: 'done', reason: null, result: item.result ?? { text: 'A new candidate description.' } })) };
@@ -733,18 +735,18 @@ async function checks() {
   const chosenScope = W.tasks.find(task => task.output.kind === 'read_text')?.scope;
   check(chosenScope?.type === 'kind' && JSON.stringify(chosenScope.kinds) === JSON.stringify(['image', 'pdf']) && sampleTargets.at(-1)?.path === SAMPLE_PICTURES[1].path, 'Trying a chosen picture retains the task’s mixed scope');
   const comparison = () => document.querySelector('[aria-label="Try on a sample"]');
-  const readyToCompare = await until(() => !!comparison()?.querySelector('img') && buttons('Use this one').length === 1);
-  check(readyToCompare, 'Comparison presents the source and Candidate A alongside Candidate B');
+  const readyToCompare = await until(() => !!comparison()?.querySelector('img') && buttons('Use this model for the task').length === 1);
+  check(readyToCompare, 'Comparison presents the source and Reading A alongside Reading B');
   check(comparison()?.textContent?.includes('second.jpg') === true, 'Comparison identifies the selected picture');
   check(comparison()?.textContent?.includes('<b>Amber lighthouse</b>\nPaper boat') === true && !comparison()?.querySelector('p b'),
     'Comparison preserves literal model text and line breaks');
   check(buttons('Accept reading').length === 0 && !calls.some(call => call.startsWith('acceptSample:')), 'Comparison offers no direct acceptance');
   if (readyToCompare) {
-    await click('Compare another model');
-    check(await until(() => buttons('Use this one').length === 2), 'Both completed readings can be selected');
+    await click('Read with this model');
+    check(await until(() => buttons('Use this model for the task').length === 2), 'Both completed readings can be selected');
     check(comparison()?.textContent?.includes('First line\nSecond line') === true && comparison()?.textContent?.includes('Reading desk · this Mac') === true,
       'A reading with no geometry shows its text and connection');
-    await click('Use this one', 1);
+    await click('Use this model for the task', 1);
     check(comparison()?.textContent?.includes('This task will use Church Slavonic.') === true, 'The comparison identifies the chosen model');
     await click('Back to task');
     check([...document.querySelectorAll<HTMLSelectElement>('.pt-task-needs select')].some(node => node.value === `${PS_MODEL.source}:${PS_MODEL.id}`),
@@ -767,12 +769,21 @@ async function checks() {
   await delay(60);
   await click(buttons('Try on a sample').length ? 'Try on a sample' : 'Try on one PDF page');
   check(sampleTargets.at(-1)?.path === SAMPLE_PICTURES[2].path && sampleTargets.at(-1)?.page === 1, 'Trying a PDF submits one page separately from the saved scope');
-  if (await until(() => buttons('Use this one').length > 0)) {
+  if (await until(() => buttons('Use this model for the task').length > 0)) {
     W.secondReadingFails = true;
-    await click('Compare another model');
-    check(await until(() => comparison()?.textContent?.includes('The model timed out.') === true), 'The failed reading is confined to its own candidate');
-    check(comparison()?.textContent?.includes('Amber lighthouse') === true && buttons('Use this one').length === 1, 'Candidate A can still be used after Candidate B times out');
-    await click('Use this one');
+    await click('Read with this model');
+    check(await until(() => comparison()?.textContent?.includes('The model timed out.') === true), 'The failed reading is confined to its own panel');
+    check(comparison()?.textContent?.includes('Amber lighthouse') === true && buttons('Use this model for the task').length === 1, 'Reading A can still be used after Reading B times out');
+    W.secondReadingFails = false;
+    W.declineSecondReading = true;
+    await click('Try again');
+    check(await until(() => text().includes('Not sent. You said no to sending this page to Reading desk.') &&
+      buttons('Ask again').some(button => !button.disabled)), 'Declining a send settles Reading B and offers Ask again');
+    check(buttons('Stop').length === 0, 'No Stop control remains after declining the send');
+    W.declineSecondReading = false;
+    await click('Ask again');
+    check(await until(() => buttons('Use this model for the task').length === 2), 'Reading B can be tried again without losing Reading A');
+    await click('Use this model for the task');
     await click('Run on this page');
     check(calls.includes('run:new-task:page:sample-one') && calls.includes('view:running'), 'Run on this page uses the queue with the sample page');
   } else {

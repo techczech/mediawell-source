@@ -93,7 +93,7 @@ export type TaskBridge = {
   receipt?(vault: string, task: string): Promise<Receipt>;
   receipts?(vault: string): Promise<{ receipts: Record<string, Receipt | { error: string }> }>;
   pause(vault: string, run: string): Promise<RunView>;
-  stop(vault: string, run: string): Promise<RunView>;
+  stop(vault: string, run: string, keepComparison?: true): Promise<RunView>;
   coverage(vault: string): Promise<Coverage>;
   searchPlan(vault: string): Promise<SearchPlan>;
   searchReadiness(vault: string): Promise<SearchReadiness>;
