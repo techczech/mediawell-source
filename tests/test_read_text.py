@@ -16,7 +16,7 @@ from tests.test_task_runner import Base, ONE, TWO, spec
 
 
 class ReadTextTests(Base):
-    def test_sample_accept_and_search_keep_the_source_and_description(self):
+    def test_a_reading_enters_the_record_only_through_review_and_is_searchable(self):
         photo = self.one / 'card.jpg'
         Image.new('RGB', (160, 100), 'white').save(photo)
         original = photo.read_bytes()
@@ -40,18 +40,21 @@ class ReadTextTests(Base):
         info = self.model.info(None)
         with mock.patch.object(self.model, 'info', return_value=replace(info, outputs=frozenset({READ_TEXT}))), \
                 mock.patch.object(self.model, 'call', side_effect=call):
-            run = self.verb('sample', taskId=task['id'])
+            sample = self.verb('sample', taskId=task['id'])
             self.assertEqual(self.work()['done'], 1)
+            # A finished sample cannot be accepted directly: the only way into the record is Review.
+            with self.assertRaisesRegex(TaskError, 'not something a task can do'):
+                self.verb('acceptSample', runId=sample['runId'])
             self.assertIsNone(self.store().load(path).machine_entry('read_text'))
-            self.verb('acceptSample', runId=run['runId'])
-            self.verb('acceptSample', runId=run['runId'])  # retry is idempotent
+            self.verb('run', taskId=task['id'])
+            self.assertEqual(self.work()['done'], 1)
+            self.assertIsNone(self.store().load(path).machine_entry('read_text'), 'a run proposes; it does not accept')
+            self.accept_in_review(task['id'], path)
             with mock.patch.object(self.model, 'call', side_effect=ItemFailed('Failed fixture run.')):
                 failed = self.verb('sample', taskId=task['id'])
                 self.assertEqual(self.work()['failed'], 1)
                 sample = self.verb('sampleResults', runId=failed['runId'])
                 self.assertEqual((sample['incomplete'], sample['items'][0]['reason']), (0, 'Failed fixture run.'))
-                with self.assertRaises(TaskError):
-                    self.verb('acceptSample', runId=failed['runId'])
 
         item = self.store().load(path)
         active = item.machine_entry('read_text')['active']
@@ -70,7 +73,7 @@ class ReadTextTests(Base):
         self.assertEqual(photo.read_bytes(), original)
 
 
-    def test_incomplete_and_stale_samples_cannot_replace_an_accepted_empty_reading(self):
+    def test_an_incomplete_sample_is_reported_and_cannot_enter_the_record(self):
         from rag_worker.recognition import READ_TEXT, recognition_result
 
         photo = self.one / 'blank.png'
@@ -97,24 +100,13 @@ class ReadTextTests(Base):
         summary = self.verb('runSummary', runId=incomplete)
         self.assertEqual((summary['incomplete'], summary['failed'], summary['pending']), (1, 0, 0))
         self.assertEqual(self.verb('failures', runId=incomplete)['failures'], [])
-        with self.assertRaises(TaskError):
+        with self.assertRaisesRegex(TaskError, 'not something a task can do'):
             self.verb('acceptSample', runId=incomplete)
+        self.assertIsNone(self.store().load(path))
 
         for verb in ('askRetry', 'retryItems'):
             with self.assertRaisesRegex(TaskError, 'Start a new Read text run'):
                 self.verb(verb, taskId=task['id'], runId=incomplete, paths=[path])
-        old_candidate = sample('Earlier candidate')
-        blank = sample('')
-        self.verb('acceptSample', runId=blank)
-        self.assertEqual(self.store().load(path).machine_entry(READ_TEXT)['active']['text'], '')
-        with self.assertRaisesRegex(TaskError, 'accepted reading changed'):
-            self.verb('acceptSample', runId=old_candidate)
-
-        changed = sample('Prepared from an earlier source')
-        Image.new('RGB', (32, 32), 'black').save(photo)
-        with self.assertRaisesRegex(TaskError, 'original changed'):
-            self.verb('acceptSample', runId=changed)
-        self.assertEqual(self.store().load(path).machine_entry(READ_TEXT)['active']['text'], '')
 
 
 @skipUnless(sys.platform == 'darwin', 'The prepared PDF reader uses macOS PDFKit')

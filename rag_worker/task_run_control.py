@@ -707,11 +707,6 @@ class TaskRuns:
                 item['result'].pop('recognition_request', None)
         return {**self._view(run), 'candidates': run['plan']['candidates'], 'items': items}
 
-    def acceptSample(self, runId):
-        from .recognition_record import accept_sample
-        run = self._own_run(runId)
-        return accept_sample(self.store, self.place.vault_id, run, self._watch)
-
     def coverage(self):
         return coverage(self.store)
 

@@ -208,6 +208,13 @@ class PolyscriptorFixture(Base):
     def confirm(self, question):
         return self.verb('grantSend', runId=question['runId'], nonce=question['nonce'])
 
+    def read_in_review(self, task):
+        """Run the task on its page, then accept the reading in Review."""
+        run = self.start_confirmed(task, ask='askRun')
+        self.assertEqual(self.work(run)['done'], 1)
+        self.accept_in_review(task['id'], self.path)
+        return run
+
     def start_confirmed(self, task, ask='askSample'):
         run, question = self.prepare(ask=ask, taskId=task['id'])
         self.confirm(question)
@@ -275,7 +282,7 @@ class PolyscriptorJourney(PolyscriptorFixture):
         self.assertNotIn(self.photo.name.encode(), payload)
         self.assertNotIn(self.path.encode(), payload)
         self.assertIsNone(self.store().load(self.path))
-        self.verb('acceptSample', runId=run)
+        self.read_in_review(task)
         active = self.store().load(self.path).machine_entry('read_text')['active']
         self.assertEqual(active['recognition']['model_version'], MODEL['version'])
         self.assertEqual(active['recognition']['layout'], proposal['layout'])
@@ -374,9 +381,7 @@ Promise.all(JSON.parse(process.argv[1]).map(draft => invoke(null, 'check', draft
 
     def test_stop_timeout_provider_failure_lost_socket_and_wrong_model_leave_no_reading(self):
         task = self.task(self.add())
-        accepted = self.start_confirmed(task)
-        self.work(accepted)
-        self.verb('acceptSample', runId=accepted)
+        accepted = self.read_in_review(task)
         for mode, state, words in [('error', 'finished', 'failed'), ('gone', 'waiting', 'stopped responding'),
                                    ('mismatch', 'finished', 'answered for a different page or model'),
                                    ('wrong-image', 'finished', 'answered for a different page or model'),

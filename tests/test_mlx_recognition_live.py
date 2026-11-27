@@ -36,11 +36,10 @@ class MLXRecognitionLiveTests(Base):
                 mock.patch('rag_worker.storage.DATA', self.base_path):
             task = self.verb('create', spec=spec(name='Read synthetic sign', scope={'type': 'item', 'path': path},
                              output={'kind': 'read_text'}, model={'source': mlx_recognition.SOURCE, 'id': key}))
-            run = self.verb('sample', taskId=task['id'])
+            run = self.verb('run', taskId=task['id'])
             settled = self.work()
-            sample = self.verb('sampleResults', runId=run['runId'])
-            self.assertEqual(settled['done'], 1, sample['items'][0]['reason'])
-            self.verb('acceptSample', runId=run['runId'])
+            self.assertEqual(settled['done'], 1, self.verb('failures', runId=run['runId']))
+            self.accept_in_review(task['id'], path)
         entry = self.store().load(path).machine_entry('read_text')['active']
         self.assertIn('AMBER LIGHTHOUSE', entry['text'].upper())
         self.assertIn('PAPER BOAT', entry['text'].upper())

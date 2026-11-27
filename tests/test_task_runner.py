@@ -143,6 +143,13 @@ class Base(unittest.TestCase):
     def verb(self, verb, **args):
         return handle(self.manager, self.place(), verb, args)
 
+    def accept_in_review(self, task_id, path):
+        """Accept the reading waiting for `path` the only way a reading enters a record: in Review."""
+        item = next(entry for entry in self.verb('reviewItems', taskId=task_id)['items'] if entry['path'] == path)
+        proposal = item['proposals'][0]
+        return self.verb('decideProposal', taskId=task_id, path=path, proposalId=proposal['id'],
+                         action='accept', revision=item['revision'])
+
     def work(self, run_id=None, cancelled=lambda: False):
         """Do what the worker would do for the last job started."""
         run_id = run_id or self.manager.started[-1]['run_id']
