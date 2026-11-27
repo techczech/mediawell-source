@@ -157,3 +157,20 @@ test('a page run resumed by its run id while it prepares is held to the same lim
   assert.equal(answer.timedOut, true);
   assert.equal(calls.at(-1), 'expireSend');
 });
+
+test('a look that answers with a question just as the time runs out opens no dialog', async () => {
+  const { createTaskAuthority } = await tasks();
+  const realNow = Date.now;
+  let shift = 0;
+  Date.now = () => realNow() + shift;
+  try {
+    const { calls, runtime, vaults } = engine({ askSample: { preparing: true, runId: RUN, pageOnly: true, view: { runId: RUN, state: 'preparing' } },
+      // The reply is decoded after the two minutes have passed.
+      askStatus: () => { shift += 1000; return Response.json({ ...ASKED, pageOnly: true }); }, expireSend: EXPIRED });
+    const dialog = { showMessageBox: async () => assert.fail('no dialog after the time is up') };
+    const authority = createTaskAuthority({ runtime, vaults, dialog, pollMs: 1, pageAskMs: 500 });
+    const answer = await PAGE_ASKS[1][1](authority);
+    assert.equal(answer.timedOut, true);
+    assert.deepEqual(calls, ['askSample', 'askStatus', 'expireSend']);
+  } finally { Date.now = realNow; }
+});

@@ -298,7 +298,7 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
           if (seen === LATE) { going = false; await expired(id, runId).catch(() => null); return; }
           page ||= seen?.pageOnly === true;
           going = seen?.preparing === true;
-          if (going && page && Date.now() >= end) { going = false; await expired(id, runId).catch(() => null); return; }
+          if (page && Date.now() >= end && (going || seen?.asks === true)) { going = false; await expired(id, runId).catch(() => null); return; }
           if (seen?.asks === true) await question(id, seen, page ? pageAskMs : null);
         } catch { going = false; } finally {
           asking = false;
@@ -336,6 +336,8 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
           if (seen === LATE) return (await expired(id, runId)).result;
           asked = seen;
         } while (asked?.preparing === true);
+        // The time is checked again once the reply is in hand: no dialog opens after it has run out.
+        if (Date.now() >= end && asked?.asks === true) return (await expired(id, runId)).result;
         if (asked?.ended && asked.expired) return { ...asked.view, cancelled: true, timedOut: true };
         if (asked?.ended && !comparison) throw new BrowseRefused(asked.view?.reason || 'The page run could not be prepared.');
       }

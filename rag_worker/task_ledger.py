@@ -302,6 +302,8 @@ def prepared_send(run_id, rows, left_out):
                         row['fingerprint'], row.get('content_digest'), row.get('page_scope'),
                         row.get('sent', 0),
                         row.get('image_id'), row.get('job_id'), row.get('submission_rejected', 0)))
+        # The question exists only with its run asking, in the same transaction that checked it has not expired.
+        db.execute("UPDATE task_runs SET state='asking',reason=NULL,finished_at=NULL WHERE id=?", (run_id,))
     return True
 
 
@@ -388,6 +390,13 @@ def drop_send(run_id, db=None):
             return drop_send(run_id, opened)
     db.execute('DELETE FROM task_send_asks WHERE run_id=?', (run_id,))
     db.execute('DELETE FROM task_send_items WHERE run_id=?', (run_id,))
+
+
+def asks_with(run_id, nonce):
+    """Whether `nonce` (its digest) is the one the open question for this run was asked with."""
+    with _db() as db:
+        return db.execute("SELECT 1 FROM task_send_asks WHERE run_id=? AND state='asked' AND nonce=? AND nonce<>''",
+                          (run_id, nonce)).fetchone() is not None
 
 
 def grant_send(run_id, nonce, binding):

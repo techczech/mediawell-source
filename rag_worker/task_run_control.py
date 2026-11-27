@@ -353,9 +353,14 @@ class TaskRuns:
         fixed, and each is proved again as it leaves, so nothing here reads an item."""
         run = self._own_settled_run(runId)
         page = _page_only(run)
-        if page and (ledger.send_state(run['id']) == 'expired' or _ask_expired(run['id'])):
-            self._expire(run)
-            raise TaskError(ASK_EXPIRED)
+        if page:
+            # Only the nonce of the open question can answer it. Any other yes about this page (an old one replayed
+            # after a newer yes, or during a fresh preparation) is refused and changes nothing.
+            if not isinstance(nonce, str) or not ledger.asks_with(run['id'], self._digest(nonce)):
+                raise TaskError(ASK_EXPIRED if ledger.send_state(run['id']) == 'expired' else SEND_CHANGED)
+            if _ask_expired(run['id']):
+                self._expire(run)
+                raise TaskError(ASK_EXPIRED)
         same = isinstance(nonce, str) and plan_matches(run, self._task_of(run))
         if not same or not ledger.grant_send(run['id'], self._digest(nonce), _binding(run, ledger.send_rows(run['id']))):
             # A stale yes about one page leaves the newer question open; it can only be answered with its own nonce.

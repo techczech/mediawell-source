@@ -720,7 +720,6 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, pdf):
     left_out = [{'reason': reason, 'items': count} for reason, count in sorted(left.items())]
     if kept:
         left_out.append({'reason': KEPT_ROW, 'items': kept, 'kept': True})
-    if not ledger.prepared_send(run_id, rows, left_out):
+    if not ledger.prepared_send(run_id, rows, left_out):    # also puts the run in `asking`, unless it expired
         return halt()
-    ledger.set_state(run_id, 'asking')
     update(state='idle', phase='', completed=len(pending), queued=len(pending))

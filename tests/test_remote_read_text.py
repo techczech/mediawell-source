@@ -889,6 +889,60 @@ class PageQuestionDeadline(fixture.PolyscriptorFixture):
         self.assertFalse(late.get('asks'))
         self.assertEqual(self.server.uploads, [])
 
+    def test_an_old_yes_replayed_after_the_newer_yes_changes_nothing(self):
+        task = self.task(self.add())
+        sample, old = self.page_question(task)
+        newer = self.verb('askStatus', runId=sample)
+        self.confirm(newer)
+        self.assertEqual(self.asked(sample), 'live')
+        with self.assertRaises(TaskError):
+            self.confirm(old)          # replayed after the newer yes went through
+        self.assertEqual(self.asked(sample), 'live', 'no expiry, no revoke')
+        self.assertNotIn('timed out', self.verb('status', runId=sample).get('reason') or '')
+        self.assertEqual(self.work(sample)['done'], 1)
+        self.assertEqual(len(self.server.uploads), 1)
+
+    def test_an_old_yes_replayed_while_a_fresh_attempt_prepares_changes_nothing(self):
+        task = self.task(self.add())
+        sample, old = self.page_question(task)
+        self.verb('cancelSend', runId=sample)      # the person said no; then asks again
+        again = self.verb('askSample', taskId=task['id'], sampleTarget={'compareRunId': sample},
+                          candidates=[{'model': task['model'], 'instruction': task['instruction']}])
+        self.assertTrue(again['preparing'])
+        self.manager.is_busy = True
+        with self.assertRaises(TaskError):
+            self.confirm(old)          # replayed while the fresh attempt is still preparing
+        self.assertTrue(self.manager.is_busy, 'the fresh preparation is not stopped')
+        self.assertNotEqual(self.asked(sample), 'expired')
+        self.manager.is_busy = False
+        task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
+        fresh = self.verb('askStatus', runId=sample)
+        self.assertTrue(fresh['asks'])
+        self.confirm(fresh)
+        self.assertEqual(self.work(sample)['done'], 1)
+        self.assertEqual(len(self.server.uploads), 1)
+
+    def test_expiry_just_after_the_question_is_prepared_never_leaves_it_pending(self):
+        task = self.task(self.add())
+        prepared = self.verb('askSample', taskId=task['id'], sampleTarget={'path': self.path, 'compare': True})
+        sample = prepared['runId']
+        real = task_ledger.prepared_send
+
+        def then_expire(*args, **kwargs):
+            done = real(*args, **kwargs)
+            self.verb('expireSend', runId=sample)   # main's deadline passes right after the rows are written
+            return done
+
+        with patch.object(task_ledger, 'prepared_send', side_effect=then_expire):
+            task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
+        shown = self.verb('sampleResults', runId=sample)
+        self.assertNotIn(shown['state'], ('preparing', 'asking', 'starting', 'running', 'queued', 'waiting'))
+        self.assertIn('timed out', shown['reason'] or '')
+        self.assertTrue(all(item['state'] != 'pending' for item in shown['items']))
+        late = self.verb('askStatus', runId=sample)
+        self.assertNotIn('nonce', late)
+        self.assertEqual(self.server.uploads, [])
+
     def test_a_stale_yes_does_not_cancel_a_newer_page_question(self):
         task = self.task(self.add())
         sample, stale = self.page_question(task)
