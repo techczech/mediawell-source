@@ -685,7 +685,7 @@ async function checks() {
   check(fieldBounds.length === 3 && fieldBounds.every(rect => rect.width >= 300) &&
     new Set(fieldBounds.map(rect => rect.top)).size === 3, 'Engine server labels are full-width and stacked in Settings');
   check(!engineForm.querySelector('select') && engineForm.textContent?.includes(
-    'MultiWell asks you before every page it sends to this server, wherever the server runs, including at an address on this Mac. A vault set to Local only cannot use it.') === true,
+    'MultiWell asks you before every send to this server, including when the address is on this Mac.') === true,
     'The standing notice explains the send rule inside the form');
   const nameInput = engineForm.querySelector('input')!;
   check(nameInput.value === '' && nameInput.placeholder === 'For example: Polyscriptor on my desk' &&
@@ -712,7 +712,7 @@ async function checks() {
     'Saving becomes the primary action after a successful check');
   await click('Save connection');
   const savedServer = engineSection.querySelector('article')!;
-  check(savedServer.querySelector('small')?.textContent === 'Polyscriptor · http://127.0.0.1:8766 · asks before every page' &&
+  check(savedServer.querySelector('small')?.textContent === 'Polyscriptor · http://127.0.0.1:8766 · asks before every send' &&
     calls.some(call => call.startsWith('engine-server:save:') &&
     call.includes('Reading desk') && call.includes('127.0.0.1:8766') && call.includes('"local":false')),
     'The saved row explains the page permission rule and the form still sends local: false');
