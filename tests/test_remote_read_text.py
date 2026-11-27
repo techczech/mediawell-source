@@ -13,6 +13,7 @@ from threading import Event, Thread
 from unittest import skipUnless
 from unittest.mock import patch
 
+import httpx
 from PIL import Image
 
 from rag_worker import recognition, task_ledger, task_models, task_runner, task_sources
@@ -28,6 +29,111 @@ MARKER = 'synthetic-broker-fixture'
 
 
 class RemoteReadText(fixture.PolyscriptorFixture):
+    def test_polyscriptor_exchange_and_ledger_order(self):
+        inventory = ('GET', '/api/engines')
+        upload = ('POST', '/api/image/upload')
+        submit = ('POST', '/api/v1/jobs')
+        poll = ('GET', fixture.JOB_PATH)
+        cancel = ('DELETE', fixture.JOB_PATH)
+        submitted = [inventory, ('slot', 'upload'), upload, ('slot', 'submit'), submit]
+        bound = [*submitted, ('slot', 'bind'), poll]
+        trace = []
+        mode = 'success'
+        advance = task_ledger.advance_page_send
+
+        class Reply(httpx.AsyncByteStream):
+            def __init__(self, value):
+                self.body = json.dumps(value).encode()
+
+            async def __aiter__(self):
+                yield self.body
+
+        async def respond(_transport, request):
+            nonlocal raster_revision
+            self.assertEqual(str(request.url.copy_with(path='')), self.origin)
+            operation = (request.method, request.url.path)
+            trace.append(operation)
+            headers, status = {}, 200
+            if operation == inventory:
+                headers['Set-Cookie'] = 'polyscriptor_session=fixture; Path=/'
+                value = {'protocol': fixture.ps.PROTOCOL, 'revision': fixture.ps.UPSTREAM_REVISION,
+                         'models': [fixture.OFFER]}
+            elif operation == upload:
+                self.assertEqual(request.headers['Cookie'], 'polyscriptor_session=fixture')
+                raw = await request.aread()
+                media = BytesParser(policy=policy.default).parsebytes(
+                    f"Content-Type: {request.headers['Content-Type']}\r\n\r\n".encode() + raw)
+                raster_revision = fixture.sha256(next(media.iter_parts()).get_payload(decode=True)).hexdigest()
+                value = {'image_id': fixture.IMAGE, 'width': 160, 'height': 100}
+            elif operation == submit:
+                self.assertEqual(json.loads(await request.aread()), {
+                    'image_id': fixture.IMAGE, 'model_id': fixture.OFFER['id'], 'model_version': fixture.OFFER['version']})
+                status = 422 if mode == 'rejection' else 202
+                value = {'status': 'queued'}
+                if mode != 'ambiguity':
+                    value['job_id'] = fixture.JOB
+            elif operation == poll:
+                if mode == 'lost':
+                    raise httpx.ReadError('synthetic lost reply')
+                if mode == 'revocation':
+                    self.main.local_only[VAULT] = True
+                if mode == 'stop':
+                    self.assertTrue(task_ledger.set_send_state(run, 'live', 'stopping'))
+                    trace.append(('send', 'stopping'))
+                value = {'job_id': fixture.JOB, 'image_id': fixture.IMAGE, 'image_sha256': raster_revision,
+                         'model_id': fixture.OFFER['id'], 'model_version': fixture.OFFER['version'],
+                         'engine': fixture.OFFER['engine'], 'lines': [],
+                         'status': 'running' if mode in ('revocation', 'stop') else 'done'}
+            else:
+                self.assertEqual(operation, cancel)
+                self.assertEqual(task_ledger.send_state(run), 'cancelling')
+                self.assertEqual(request.headers['Cookie'], 'polyscriptor_session=fixture')
+                value = {'job_id': fixture.JOB, 'status': 'cancelled'}
+            return httpx.Response(status, headers=headers, stream=Reply(value))
+
+        def record_slot(row, ref, scope, step, **ids):
+            changed = advance(row, ref, scope, step, **ids)
+            if changed:
+                trace.append(('slot', step))
+                if step in ('submit', 'bind', 'cancel'):
+                    self.assertEqual(ids['image_id'], fixture.IMAGE)
+                if step in ('bind', 'cancel'):
+                    self.assertEqual(ids['job_id'], fixture.JOB)
+            return changed
+
+        task = self.task(self.add())
+        raster_revision = None
+        with patch.object(httpx.AsyncHTTPTransport, 'handle_async_request', new=respond), \
+                patch.object(task_ledger, 'advance_page_send', side_effect=record_slot), \
+                patch.object(fixture.ps, 'POLL_SECONDS', 0):
+            unconfirmed = self.start(task)
+            self.assertEqual(self.verb('status', runId=unconfirmed)['state'], 'paused')
+            self.assertEqual(trace, [])
+            for mode, expected in (
+                ('success', bound),
+                ('rejection', [*submitted, ('slot', 'reject')]),
+                ('ambiguity', submitted),
+                ('revocation', bound),
+                ('stop', [*bound, ('send', 'stopping'), cancel, ('slot', 'cancel')]),
+                ('lost', bound),
+            ):
+                with self.subTest(mode=mode):
+                    ask = 'askRun' if mode == 'lost' else 'askSample'
+                    run, question = self.prepare(ask=ask, taskId=task['id'])
+                    self.confirm(question)
+                    trace.clear()
+                    outcome = self.work(run, cancelled=lambda: mode == 'revocation' and self.main.local_only[VAULT])
+                    self.assertEqual(trace, expected)
+                    self.assertEqual(outcome['done'], int(mode == 'success'))
+                    if mode == 'lost':
+                        mode = 'success'
+                        self.prepare(ask='askRun', count=0, taskId=task['id'], runId=run)
+                        trace.clear()
+                        self.assertEqual(self.work(run)['done'], 1)
+                        self.assertEqual(trace, [inventory, poll])
+                    if mode == 'revocation':
+                        self.main.local_only[VAULT] = False
+
     def test_credentialless_page_requires_grant_and_follows_up_on_one_slot(self):
         task = self.task(self.add())
         unconfirmed = self.start(task)

@@ -4,6 +4,7 @@ Everything goes to fake servers on this Mac that record each connection, and to 
 broker. The keys are made-up markers. No real provider, LM Studio or Keychain is reached. The real
 broker is in `BrokerContract`; the real worker process in `ThroughTheWorker`.
 """
+import asyncio
 import base64
 import json
 import logging
@@ -19,6 +20,8 @@ import threading
 import unittest
 import time
 from unittest import mock
+
+import httpx
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_task_runner import Base, ONE, ROOT, VAULT, write  # noqa: E402
@@ -725,6 +728,73 @@ class AdapterTests(Sources):
         self.assertEqual(self.work()['failed'], 1)
 
 
+class RecognitionExchangeProof(unittest.TestCase):
+    origin = 'https://reader.invalid'
+
+    def test_guarded_sync_exchange_preserves_refusal_redirect_and_stop(self):
+        from rag_worker.read_text_consent import StopRequested
+
+        requests, bodies_read = [], []
+
+        class UnreadBody(httpx.SyncByteStream):
+            def __iter__(self):
+                bodies_read.append(status)
+                yield b'{}'
+
+        def send(request):
+            requests.append((request.method, request.url.path))
+            return httpx.Response(status, headers=headers, stream=UnreadBody())
+
+        def check():
+            if stopped:
+                raise StopRequested
+
+        transport = httpx.MockTransport(send)
+        stopped = False
+        status, headers = 403, {'Content-Encoding': 'gzip'}
+        self.assertEqual(task_sources._exchange(self.origin, 'POST', '/job', check=check, transport=transport), (403, None))
+        status, headers = 307, {'Location': '/elsewhere'}
+        with self.assertRaises(task_sources._NoAnswer):
+            task_sources._exchange(self.origin, 'GET', '/job', check=check, transport=transport)
+        stopped = True
+        with self.assertRaises(StopRequested):
+            task_sources._exchange(self.origin, 'GET', '/job', check=check, transport=transport)
+        self.assertEqual(requests, [('POST', '/job'), ('GET', '/job')])
+        self.assertEqual(bodies_read, [])
+
+    def test_polyscriptor_keeps_its_raw_bound_and_never_reads_a_refusal(self):
+        from rag_worker import polyscriptor
+
+        requests, bodies_read = [], []
+
+        class Reply(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                bodies_read.append(status)
+                yield b'"' + b'a' * (2 * 1024 * 1024) + b'"'
+
+        async def send(request):
+            requests.append((request.method, request.url.path))
+            return httpx.Response(status, headers=headers, stream=Reply())
+
+        async def probe():
+            nonlocal status, headers
+            async with polyscriptor._client(transport=httpx.MockTransport(send)) as client:
+                status, headers = 403, {'Content-Encoding': 'gzip'}
+                result = await polyscriptor._exchange(client, self.origin, 'POST', '/job', submission=True)
+                self.assertEqual(result, (403, None))
+                status, headers = 307, {'Location': '/elsewhere'}
+                with self.assertRaises(polyscriptor.ExchangeFailed):
+                    await polyscriptor._exchange(client, self.origin, 'GET', '/job')
+                status, headers = 200, {}
+                with self.assertRaises(polyscriptor.ExchangeFailed):
+                    await polyscriptor._exchange(client, self.origin, 'GET', '/job')
+
+        status, headers = None, None
+        asyncio.run(probe())
+        self.assertEqual(requests, [('POST', '/job'), ('GET', '/job'), ('GET', '/job')])
+        self.assertEqual(bodies_read, [200])
+
+
 class DeadlineTests(unittest.TestCase):
     def trickle(self, first, then):
         """A server that sends `first` at once, then `then` a byte at a time for far longer than the
@@ -822,7 +892,7 @@ class LMStudioTests(Sources):
         write(self.one, 'a.txt')
         for address in ('http://192.168.1.2:1234', 'http://localhost:1234', 'https://127.0.0.1:1234', 'http://127.0.0.1.example.com:1234',
                         'http://user@127.0.0.1:1234', 'http://127.0.0.1:1234/path', 'http://8.8.8.8:1234', 'http://[::ffff:8.8.8.8]:1234'):
-            with mock.patch.object(task_sources, 'LM_STUDIO_ORIGIN', address), mock.patch('rag_worker.task_sources.httpx.Client', side_effect=AssertionError(address)):
+            with mock.patch.object(task_sources, 'LM_STUDIO_ORIGIN', address), mock.patch('rag_worker.model_exchange.httpx.Client', side_effect=AssertionError(address)):
                 self.lm.seen_at = None
                 with self.assertRaises(ModelRefused):
                     self.lm.info(ModelRef('lmstudio', 'm'))
