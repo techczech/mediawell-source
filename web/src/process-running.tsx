@@ -212,9 +212,12 @@ function readingRun(line: TaskLine, run: RunView, phase: RunPhase, work: ModelWo
     notice: `The ${count(run.done)} finished readings are kept.` };
   if (run.failed > 0) return { ...base, heading: `Finished: ${noun(run.done, unit)} read, ${count(run.failed)} could not be read`, next: 'failures' as const,
     notice: `${noun(run.failed, unit)} could not be read.${line.waitingCount ? ` ${waiting} for your review.` : ''}`, failed: noun(run.failed, unit) };
-  if (!run.done && run.skipped) return { ...base, heading: 'Nothing new to read', next: 'open' as const,
-    notice: run.skipped === 1 ? `This ${unit} already has a reading from this model. It was not read again.`
-      : `All ${count(run.skipped)} ${unit}s already have a reading from this model. No ${unit} was read again.` };
+  if (!run.done && run.skipped) {
+    const quantity = `${run.skipped === run.total ? 'All ' : ''}${noun(run.skipped, unit)}`;
+    return { ...base, heading: 'Nothing new to read', next: 'open' as const,
+      notice: run.total === 1 ? `This ${unit} already has a reading from this model. It was not read again.`
+        : `${quantity} already ${run.skipped === 1 ? 'has' : 'have'} a reading from this model. No ${unit} was read again.` };
+  }
   return { ...base, heading: `Finished: ${noun(run.done, unit)} read`, next: 'review' as const,
     notice: line.waitingCount ? `${waiting} for your review. Nothing is in the record until you accept it.` : '' };
 }

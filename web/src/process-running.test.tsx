@@ -57,7 +57,7 @@ function world(name: string): World {
     if (variant === 'one-picture') w.cover.kinds.image = { items: 1, recorded: 1, fields: {}, waiting: 0 };
     w.cover.kinds.pdf = { items: 3, recorded: 0, fields: {}, waiting: done, waitingBy: { 'describe-pictures': done } };
     w.tasks[0].lastRun = run(variant === 'active' ? 'running' : 'finished', done, variant === 'active' ? 3 : 0, {
-      total: single ? 1 : 3, skipped: single ? 1 : variant === 'nothing-new' ? 3 : 0, failed: variant === 'failed' ? 2 : 0,
+      total: single ? 1 : 3, skipped: single || variant === 'one-skipped' ? 1 : variant === 'nothing-new' ? 3 : 0, failed: variant === 'failed' ? 2 : 0,
     });
   }
   if (name === 'running-active' || name === 'running-narrow') w.summary = summary({});
@@ -214,6 +214,7 @@ async function checks() {
     ['finished', 'Finished: 1 page read', '1 reading waits for your review. Nothing is in the record until you accept it.', 'Review 1 reading'],
     ['failed', 'Finished: 1 page read, 2 could not be read', '2 pages could not be read. 1 reading waits for your review.', 'See the 2 pages that failed'],
     ['nothing-new', 'Nothing new to read', 'All 3 pages already have a reading from this model. No page was read again.', 'Back to worklist'],
+    ['one-skipped', 'Nothing new to read', '1 page already has a reading from this model. No page was read again.', 'Back to worklist'],
     ['one-page', 'Nothing new to read', 'This page already has a reading from this model. It was not read again.', 'Back to worklist'],
     ['one-picture', 'Nothing new to read', 'This picture already has a reading from this model. It was not read again.', 'Back to worklist'],
   ]) {

@@ -116,7 +116,7 @@ async function checkEngineSettings(window, host, readyOrigin) {
     await click('Add engine server…');
     await wait(`!!document.querySelector('${form}')`, 'the engine server form');
     assert.ok(await js(`document.querySelector('${form}').textContent.includes(
-      'MultiWell asks you before every page it sends to this server, wherever the server runs, including at an address on this Mac. A vault set to Local only cannot use it.')`));
+      'MultiWell asks you before every send to this server, including when the address is on this Mac. A vault set to Local only cannot use it.')`));
     assert.equal(await js(`document.querySelector('${form} select') === null`), true);
     const fields = await js(`[...document.querySelectorAll('${form} label')].map(label => {
       const { width, top } = label.getBoundingClientRect();
@@ -146,7 +146,7 @@ async function checkEngineSettings(window, host, readyOrigin) {
     })()`));
     await click('Save connection');
     await wait(`document.querySelector('${section} article small')?.textContent ===
-      ${JSON.stringify(`Polyscriptor · ${readyOrigin} · asks before every page`)}`, 'the saved connection');
+      ${JSON.stringify(`Polyscriptor · ${readyOrigin} · asks before every send`)}`, 'the saved connection');
     return (await js("window.mediawellModels.polyscriptor('list')")).connections[0].models[0].ref;
   } finally {
     settings.destroy();
