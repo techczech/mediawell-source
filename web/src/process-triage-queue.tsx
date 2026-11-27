@@ -101,7 +101,13 @@ function useTriageQueue(vault: string, taskId: string, after: () => void, readin
     setQueue(current => keep ? merge(current, entriesOf(page)) : { ...EMPTY_QUEUE, entries: entriesOf(page) });
     return from;
   };
-  useEffect(() => { setQueue(() => EMPTY_QUEUE); setMeta(null); setPrevious([]); setSay(''); void act(async () => { await read(0, false); }); }, [vault, taskId]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The header's count comes from the vault's task counts, which a run that finished unseen leaves behind; read them with the list.
+  useEffect(() => {
+    let current = true;
+    setQueue(() => EMPTY_QUEUE); setMeta(null); setPrevious([]); setSay('');
+    void act(async () => { if (await read(0, false) !== undefined && current) after(); });
+    return () => { current = false; };
+  }, [vault, taskId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   /** One existing decision for one proposal, at the revision it was shown at. Says what happened; never throws. */
   const decideOne = async (entry: Entry, action: 'accept' | 'edit' | 'reject', text?: string): Promise<Mark> => {

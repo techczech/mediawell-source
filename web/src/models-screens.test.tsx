@@ -52,7 +52,7 @@ const calls: string[] = [];
 /** What `sample` was asked to try and what `edit` was asked to change, in order. */
 const sampled: unknown[][] = [], sampleTargets: {path: string; page?: number}[] = [], edits: { id: string; changes: Partial<TaskSpec> }[] = [];
 type SampleAnswer = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; secondReadingFails?: boolean; declineSecondReading?: boolean; recoverFirstReading?: SampleAnswer['items'][number]['result']; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; readingRecord?: Record<string, AcceptedEntry>; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; withheld?: WithheldModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
+type World = { /** Answered once by coverage, then W.cover: the count as it stood before a run finished. */ staleCover?: Coverage; failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; secondReadingFails?: boolean; declineSecondReading?: boolean; recoverFirstReading?: SampleAnswer['items'][number]['result']; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; readingRecord?: Record<string, AcceptedEntry>; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; withheld?: WithheldModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
 const kinds = (a: number, v: number, i: number, p: number, d: number): Coverage['kinds'] => ({
   audio: { items: a, recorded: 0, fields: {}, waiting: 0 }, video: { items: v, recorded: 0, fields: {}, waiting: 0 }, image: { items: i, recorded: 0, fields: {}, waiting: 0 },
@@ -225,14 +225,17 @@ function world(name: string): World {
   if (name.startsWith('triage-reading-')) {
     const readingTask = task('Read pictures', ['image'], OCR, { output: { kind: 'read_text', field: 'read_text' } });
     w.tasks = [readingTask];
-    w.cover.kinds.image!.waitingBy = { [readingTask.id]: name === 'triage-reading-accepted' ? 2 : 1 };
+    w.cover.kinds.image!.waitingBy = { [readingTask.id]: name === 'triage-reading-accepted' || name === 'triage-reading-stale' ? 2 : 1 };
+    // A run that finished while this window kept the count it read before the run.
+    if (name === 'triage-reading-stale') w.staleCover = { ...structuredClone(w.cover), kinds: { ...structuredClone(w.cover.kinds), image: { ...w.cover.kinds.image!, waitingBy: {} } } };
     w.readingRecord = {};
-    w.queue = ['Canal-01.jpg', 'Street-02.jpg'].slice(0, w.cover.kinds.image!.waitingBy[readingTask.id]).map((file, index): ReviewItem => {
+    const stale = name === 'triage-reading-stale';
+    w.queue = (stale ? ['Tide notice.pdf', 'Tide notice.pdf'] : ['Canal-01.jpg', 'Street-02.jpg']).slice(0, w.cover.kinds.image!.waitingBy[readingTask.id]).map((file, index): ReviewItem => {
       const path = `${hex(10)}/${file}`;
       const reading = { field: 'read_text', text: 'Cobalt harbour', model: 'Fixture reader', provider: null,
         instructionVersion: 'reading-1', generatedAt: '2026-11-26',
         recognition: { engine: 'Fixture', model_id: 'fixture', model_version: '1', instruction_revision: 'reading-1',
-          completed_at: '2026-11-26', destination: name === 'triage-reading-first' ? 'http://127.0.0.1:19422' : 'This Mac',
+          completed_at: '2026-11-26', destination: name === 'triage-reading-first' ? 'http://127.0.0.1:19422' : 'This Mac', ...(stale ? { page: index + 1 } : {}),
           connection_label: 'Fixture desk', model_name: 'Fixture reader', engine_version: 'a'.repeat(40),
           layout: { width_px: 240, height_px: 125, reading_order: ['line-1'],
             lines: [{ id: 'line-1', text: 'Cobalt harbour', polygon_px: [[10, 10], [200, 10], [200, 36], [10, 36]] as [number, number][] }] } } };
@@ -401,7 +404,7 @@ window.archiveDesktop = {
   runtimeSetup,
   openSettings: async (section?: string) => { calls.push(`settings:${section ?? ''}`); return true; },
   tasks: {
-    list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => structuredClone(W.cover), searchPlan: async (vault: string) => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(vault); }, searchReadiness: async (vault: string) => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(vault); },
+    list: async () => { calls.push('list'); return structuredClone(W.tasks); }, coverage: async () => { const cover = W.staleCover ?? W.cover; W.staleCover = undefined; return structuredClone(cover); }, searchPlan: async (vault: string) => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(vault); }, searchReadiness: async (vault: string) => { if (W.readFails) throw new Error('engine did not answer'); return searchAnswer(vault); },
     pauseBlocking: async () => { calls.push('pauseBlocking'); if (W.pauseRefusal) throw new Error(`Error invoking remote method 'mediawell:task-pauseBlocking': BrowseRefused: ${W.pauseRefusal}`); return { paused: true, vaultName: 'Research archive', state: 'running' }; }, searchCoverage: async (vault: string) => structuredClone(FIND_COVER[vault] ?? W.emb),
     models: async () => ({ models: structuredClone(W.offered), withheld: structuredClone(W.withheld), states: { lmstudio: W.lm } }),
     create: async (_vault: string, spec: TaskSpec) => { calls.push(`create:${spec.name}`); const row = task(spec.name, (spec.scope as { kinds: string[] }).kinds, spec.model);
@@ -564,9 +567,13 @@ function words(name: string): FindAnswer {
 // ---- drawing ----
 let offered: Command[] = [];
 const PICTURE = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 125"><rect width="240" height="125" fill="#dbe8dd"/><path d="M0 65L40 40 85 60 130 25 240 56V125H0" fill="#90afa3"/><path d="M38 92Q120 30 205 90" fill="none" stroke="#59645c" stroke-width="12"/></svg>')}`;
+/** Opens another vault in the same window, as the vault switcher does: same screen, same model work, new vault. */
+let switchVault: (() => void) | null = null;
 function ModelsHarness(props: { onShelf: (id?: string) => void; onProcessing: () => void; start?: ProcessView }) {
   const work = useModelWork(here.vaultId);
   const [view, setView] = useState<ProcessView>(props.start ?? WORKLIST);
+  const [, redraw] = useState(0);
+  switchVault = () => { here = vaultView(2, 'Second vault'); setView(WORKLIST); redraw(n => n + 1); };
   const session = sessionOf();
   return <ModelsScreen session={session} shell={shellOf()} work={work} view={view} pictures={SAMPLE_PICTURES} onView={next => { calls.push(`view:${next.at}`); setView(next); }} itemsLine={`${W.emb.total.items.toLocaleString('en-GB')} items`}
     status={<VaultStatus session={session} work={work} onWork={setView} />} onVaults={() => {}} onNew={() => {}} onSwitch={() => {}} onOpenProcess={id => { calls.push(`openProcess:${id}`); }} onFiles={() => { calls.push('files'); }} onShelf={props.onShelf} onProcessing={props.onProcessing}
@@ -895,7 +902,14 @@ async function checks() {
     check(await until(() => buttons('Use this model for the task').length === 2), 'Both completed readings can be selected');
     check(comparison()?.textContent?.includes('First line\nSecond line') === true && comparison()?.textContent?.includes('Reading desk · this Mac') === true,
       'A reading with no geometry shows its text and connection');
-    await click('Use this model for the task', 1);
+    check(!comparison()?.querySelector('.pt-recognition-controls'),
+      'With every offered model read, Reading B offers no empty list of other models');
+    buttons('Use this model for the task')[1].click();
+    await delay(0);
+    const chosenAtOnce = { words: comparison()?.textContent?.includes('This task will use Church Slavonic.') === true,
+      run: buttons('Run on this page')[0]?.disabled === false, pressed: buttons('Use this model for the task')[1].getAttribute('aria-pressed') === 'true' };
+    check(chosenAtOnce.words && chosenAtOnce.run && chosenAtOnce.pressed, `Choosing Reading B shows the choice and enables Run at once ${JSON.stringify(chosenAtOnce)}`);
+    await delay(60);
     check(comparison()?.textContent?.includes('This task will use Church Slavonic.') === true, 'The comparison identifies the chosen model');
     check(!comparison()?.querySelector('.pt-recognition-footer-words p'), 'A reading the engine has not described adds no second line to the footer');
     await click('Back to task');
@@ -949,6 +963,7 @@ async function checks() {
   await click('Try on a sample');
   check(await until(() => comparison()?.textContent?.includes('Add another Read text model in Settings to compare.') === true),
     'Reading B says what to add when there is no second model');
+  check(!comparison()?.querySelector('.pt-recognition-controls'), 'With no second model, Reading B offers no empty list');
   await scene('task-read-text-retry', 'Define the work');
   select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
   await delay(60);
@@ -1433,6 +1448,39 @@ async function checks() {
       `reading ${state}: In the record now shows the saved text after the queue refreshes`);
     check(enabled('Open Canal-01.jpg in Files') && enabled(state === 'last' ? 'Back to worklist' : 'Next reading'),
       `reading ${state}: the next action is available`);
+  }
+
+  await scene('triage-reading-stale', 'Accept this reading');
+  check(await until(() => document.querySelector('.tq-subhead')?.textContent === 'Read pictures · 2 readings wait for review'),
+    `Review results counts the readings its list shows, after a run this window did not see finish (${document.querySelector('.tq-subhead')?.textContent})`);
+  const picks = [...document.querySelectorAll<HTMLElement>('.tq-pick')];
+  check(picks.map(node => node.textContent).join('|') === 'Tide notice.pdf · page 1|Tide notice.pdf · page 2' &&
+    picks.every(node => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight + 1),
+    `Each reading in the list shows its whole name and page (${picks.map(node => `${node.scrollWidth}/${node.clientWidth}`).join(', ')})`);
+
+  {
+    // Leaving for another vault while Review results is still reading its queue: the late reply must not upset the new vault's load.
+    const tasks = window.archiveDesktop!.tasks!;
+    const { reviewItems, coverage } = tasks;
+    let releaseReview = () => {}, releaseCover = () => {};
+    const heldReview = new Promise<void>(resolve => { releaseReview = resolve; });
+    const heldCover = new Promise<void>(resolve => { releaseCover = resolve; });
+    tasks.reviewItems = (async (...args: Parameters<NonNullable<typeof reviewItems>>) => { await heldReview; return reviewItems!(...args); }) as typeof reviewItems;
+    tasks.coverage = (async (vault: string) => { if (vault === hex(2)) { calls.push(`coverage:${vault}`); await heldCover; } return coverage(vault); }) as typeof coverage;
+    try {
+      await scene('triage-reading-switch', 'Review results');
+      check(await until(() => !!document.querySelector('.tq-subhead')), 'switch: Review results opens with its queue read pending');
+      switchVault!();
+      check(await until(() => calls.includes(`coverage:${hex(2)}`)), 'switch: the second vault starts loading');
+      releaseReview();
+      await delay(100);
+      releaseCover();
+      check(await until(() => !!document.querySelector('.pt-row button:not(:disabled)')) && !text().includes("Reading this vault's task coverage"),
+        'A queue read that ends after switching vaults leaves the new vault’s task list loaded');
+    } finally {
+      releaseReview(); releaseCover();
+      tasks.reviewItems = reviewItems; tasks.coverage = coverage;
+    }
   }
 
   await scene('triage-pending', 'Does this belong in the record?');

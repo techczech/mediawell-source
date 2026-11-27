@@ -311,7 +311,11 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
   const [task] = await taskCall('list');
   assert.equal(task.output.kind, 'read_text');
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
+  assert.ok(await js(`!document.querySelector('.pt-recognition-controls')`), 'With both offered models read, Reading B offers no empty list.');
   await click('Use this model for the task', '[aria-labelledby="sample-candidate-B"]');
+  assert.ok(await js(`document.querySelector('.pt-recognition-footer')?.textContent.includes('This task will use Reader B.') &&
+    document.querySelector(${JSON.stringify(b + ' button[aria-pressed="true"]')}) !== null`), 'Choosing Reading B shows at once.');
+  await until(`document.querySelector('.pt-recognition-footer button.pri')?.disabled === false`, 'Run enabled for Reading B');
   await until(`document.querySelector('.pt-recognition-footer')?.textContent.includes('Run on this page sends this page to Fixture desk 2 again and reads it afresh. You are asked before it is sent.')`, 'the footer says the page is sent again');
   assert.deepEqual((await taskCall('get', task.id)).model, models[0], 'Selecting B stays in the draft.');
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
@@ -350,6 +354,7 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
   assert.deepEqual(topBars, ['aw-bar', 'mx-fbar'], 'Only the two existing bars sit above Review results.');
   await readTextWords('[aria-label="Review results"]');
   await until(`[...document.querySelectorAll('.tq-list .tq-tag')].some(tag => tag.textContent === 'Waits for review')`, 'the reading waiting state');
+  await until(`document.querySelector('.tq-subhead')?.textContent.endsWith(' · 1 reading waits for review')`, 'the header counting the waiting reading');
   const pending = (await taskCall('reviewItems', task.id)).items;
   assert.deepEqual(pending.map(item => item.path), [picture], 'Only the sampled picture reached Review.');
   assert.deepEqual((await taskCall('itemRecord', picture)).accepted, []);

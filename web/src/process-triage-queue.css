@@ -51,6 +51,7 @@
 .tq-subhead{margin:0 0 14px;color:var(--muted)}
 .tq-read-layout{grid-template-columns:210px minmax(0,1.25fr) minmax(0,1fr);gap:18px}
 .tq-read-layout .tq-compare{grid-template-columns:minmax(0,1fr)}
+.mw-app .tq-read-layout .tq-pick{white-space:normal;overflow-wrap:anywhere}
 .tq-read-layout .tq-page{min-width:0}
 .tq-read-layout .tq-source img{width:100%;max-height:calc(100vh - 260px);object-fit:contain}
 .tq-read-layout .tq-source canvas{max-width:100%;display:block}

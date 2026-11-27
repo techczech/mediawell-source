@@ -33,7 +33,8 @@ export function useModelWork(vaultId: string, localOnly?: boolean) {
 
   /** Full reads list the folders; polls read task states, admission gates and active downloads. */
   const load = useCallback(async (full = true, checkDownload = false) => {
-    if (!bridge || !vaultId) return;
+    // A load asked for by a screen of a vault that has since closed would only discard the open vault's answer.
+    if (!bridge || !vaultId || currentVault.current !== vaultId) return;
     const turn = ++loadId.current;
     if (full) fullLoads.current++;
     const [list, covered, state, offers, planned] = await Promise.allSettled([
