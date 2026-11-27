@@ -407,13 +407,31 @@ async function main() {
 // exhaust the renderer's page deadlines before that worker has had time on the CPU.
 async function checkVault(pageUrl, profile) {
   const chrome = await browser(profile, ['--allow-file-access-from-files']);
+  const diagnostics = () => {
+    const messages = chrome.events.flatMap(({ method, params }) => {
+      if (method === 'Runtime.exceptionThrown') {
+        const details = params.exceptionDetails;
+        return [details.exception?.description ?? details.text];
+      }
+      if (method === 'Log.entryAdded' && ['error', 'warning'].includes(params.entry.level)) return [params.entry.text];
+      if (method === 'Runtime.consoleAPICalled' && ['error', 'warning'].includes(params.type)) {
+        return [params.args.map(arg => arg.value ?? arg.description ?? arg.type).join(' ')];
+      }
+      return [];
+    });
+    return messages.slice(-8).map(message => `Browser: ${message.slice(0, 500)}`).join('\n');
+  };
   try {
     await chrome.page('Page.navigate', { url: pageUrl });
     const result = await chrome.until(`(() => {
       const node = document.getElementById('result');
       return node?.dataset.state === 'done' ? node.textContent.trim() : null;
     })()`, 'Vault renderer fixture', 120_000);
-    process.stdout.write(result + '\n');
+    const detail = /^PASS(?: \d+)?$/.test(result) ? '' : diagnostics();
+    process.stdout.write([result, detail].filter(Boolean).join('\n') + '\n');
+  } catch (error) {
+    const active = await chrome.evaluate(`JSON.stringify(document.getElementById('result')?.dataset)`).catch(() => '');
+    throw new Error([error.message, active && `Fixture progress: ${active}`, diagnostics()].filter(Boolean).join('\n'), { cause: error });
   } finally {
     chrome.stop();
   }

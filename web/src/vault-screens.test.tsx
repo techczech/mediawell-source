@@ -327,12 +327,14 @@ const canalJpeg = () => canal ??= new Promise<Blob>(resolve => {
   pen.strokeStyle = '#e4cc9d'; pen.lineWidth = 22; pen.beginPath(); pen.moveTo(160, 410); pen.quadraticCurveTo(480, 100, 820, 400); pen.stroke();
   board.toBlob(blob => resolve(blob!), 'image/jpeg', 0.85);
 });
+let pdfReads = 0;
 async function sourceFetch(url: string): Promise<Response | null> {
   const item = /^\/api\/browse\/items\//.test(url) ? picsItem(url) : null;
   if (!item || item.locationId !== PICS_KEY) return null;
   if (/\/preview/.test(url) && /\.jpg$/.test(item.name ?? '')) return new Response(await canalJpeg(), { headers: { 'Content-Type': 'image/jpeg' } });
   const ref = { locationId: item.locationId, itemId: item.itemId, revision: item.revision };
   if (/\/read\?/.test(url) && item.name === 'Notes.pdf') {
+    pdfReads++;
     const query = new URLSearchParams(url.split('?')[1]), offset = Number(query.get('offset')), part = madePdf.slice(offset, offset + Number(query.get('length')));
     return respond({ ...ref, mime: 'application/pdf', offset, length: part.length, sizeBytes: madePdf.length, eof: offset + part.length >= madePdf.length, data: btoa(part) });
   }
@@ -404,12 +406,32 @@ const momentButton = (index: number, label: string) => [...all('.pl-items li')[i
 // ---- Driving the real app ----
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 async function until<T>(test: () => T | null | undefined | false, what: string, ms = 4000): Promise<T> {
+  result.dataset.wait = what;
   const end = Date.now() + ms;
-  for (;;) { const found = test(); if (found) return found; if (Date.now() > end) throw new Error(`Timed out waiting for ${what}`); await delay(25); }
+  try {
+    for (;;) {
+      const found = test();
+      if (found) return found;
+      if (Date.now() > end) throw new Error(`Timed out waiting for ${what}\n${fixtureState()}`);
+      await delay(25);
+    }
+  } finally {
+    delete result.dataset.wait;
+  }
 }
 const q = (selector: string) => document.querySelector<HTMLElement>(selector);
 const all = (selector: string) => [...document.querySelectorAll<HTMLElement>(selector)];
 const text = (selector = '.mw-app') => q(selector)?.innerText ?? '';
+const fixtureState = () => JSON.stringify({
+  vault: text('.vf-namebtn'),
+  screen: text('.vf-places button[aria-pressed=true]'),
+  pdfReads,
+  pdfCaption: text('.do-cap'),
+  pdfError: text('.do-broken').slice(0, 180),
+  textLayers: all('.textLayer').length,
+  vaultCalls: calls.slice(-6),
+  fileCalls: files.calls.slice(-6),
+});
 const byText = (selector: string, wanted: string, exact = true) => all(selector).find(el => exact ? el.textContent!.trim() === wanted : el.textContent!.includes(wanted));
 const click = async (selector: string, wanted: string, exact = true) => { (await until(() => byText(selector, wanted, exact), `${wanted} (${selector})`)).click(); await delay(30); };
 const typeInto = async (input: HTMLInputElement, value: string) => {
@@ -501,12 +523,30 @@ const scenes: Record<string, () => Promise<void>> = {
 // ---- Assertions ----
 const failures: string[] = [];
 let passed = 0;
-const check = (ok: unknown, what: string) => { if (ok) passed++; else failures.push(what); };
+const check = (ok: unknown, what: string) => {
+  if (ok) passed++;
+  else failures.push(`${result.dataset.section ?? 'pure checks'}: ${what}\n${fixtureState()}`);
+};
 const same = (got: unknown, want: unknown, what: string) => check(JSON.stringify(got) === JSON.stringify(want), `${what}: got ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`);
 const toHome = async () => { if (q('.vf-modal')) document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); const back = q('.aw-back'); if (back && !q('.vs-name')) { back.click(); await delay(50); } };
 // The app reads the vault list each time Your vaults is shown, so a changed fake store is shown by leaving and returning.
 const refreshHome = async () => { if (!q('.vs-name')) return; byText('.vs-btn', 'New vault…')?.click(); await until(() => q('.nv-card'), 'New vault'); q('.aw-back')!.click(); await home(); await delay(80); };
-const section = async (name: string, run: () => Promise<void>) => { try { await toHome(); reset(); await refreshHome(); calls.length = 0; Object.assign(faults, { busyGrant: false, refuseCreate: '', openFails: false, listFails: false, relocateTo: '' }); await run(); } catch (error) { failures.push(`${name}: ${error instanceof Error ? error.message : error}`); } };
+const section = async (name: string, run: () => Promise<void>) => {
+  result.dataset.section = name;
+  pdfReads = 0;
+  try {
+    await toHome();
+    reset();
+    await refreshHome();
+    calls.length = 0;
+    Object.assign(faults, { busyGrant: false, refuseCreate: '', openFails: false, listFails: false, relocateTo: '' });
+    await run();
+  } catch (error) {
+    failures.push(`${name}: ${error instanceof Error ? error.stack ?? error.message : error}`);
+  } finally {
+    delete result.dataset.section;
+  }
+};
 
 async function checks() {
   // pure words
@@ -1231,14 +1271,14 @@ async function checks() {
 }
 
 const route = location.hash.slice(1);
+const result = document.getElementById('result')!;
 createRoot(document.getElementById('root')!).render(<App />);
 reset();
 (async () => {
-  const result = document.getElementById('result')!;
   result.dataset.state = 'running';
   try {
     if (route === 'check') { await checks(); result.textContent = failures.length ? `FAIL ${failures.length} (passed ${passed})\n${failures.join('\n')}` : `PASS ${passed}`; }
     else if (scenes[route]) { await scenes[route](); result.textContent = `SCENE ${route}`; }
-  } catch (error) { result.textContent = `ERROR ${error instanceof Error ? error.message : error}\n${failures.join('\n')}`; }
+  } catch (error) { result.textContent = `ERROR ${error instanceof Error ? error.stack ?? error.message : error}\n${failures.join('\n')}`; }
   result.dataset.state = 'done';
 })();
