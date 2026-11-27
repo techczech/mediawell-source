@@ -1,23 +1,64 @@
 """Synthetic paging, wire, crash and physical-budget public contracts."""
+from pathlib import Path
+from tempfile import gettempdir
 from test_browse_workspaces import WorkspaceRoutes
 
 class PagingRoutes(WorkspaceRoutes):
     def test_large_append_selection_and_forged_pages(self):
-        self.run_engine('''
+        try:
+            self.run_engine('''
 from rag_worker import browse_api
+from rag_worker.browse_store import BrowseStore
+from collections import Counter
+import time
+
+profile=Path(os.environ['TMPDIR'])/'paging-profile.jsonl'
+started=time.monotonic()
+started_cpu=time.process_time()
+cost=Counter()
+calls=Counter()
+
+def timed(label, method):
+    def call(*args, **kwargs):
+        t=time.monotonic()
+        try: return method(*args, **kwargs)
+        finally:
+            cost[label]+=time.monotonic()-t
+            calls[label]+=1
+    return call
+
+for name in ('_guard','_read','_publish','_page','_record'):
+    setattr(BrowseStore,name,timed(name,getattr(BrowseStore,name)))
+
+def mark(phase):
+    with profile.open('a') as sink:
+        print(json.dumps({'phase':phase,'wall':round(time.monotonic()-started,3),
+              'cpu':round(time.process_time()-started_cpu,3),
+              'load':os.getloadavg()[0],'calls':dict(calls),
+              'seconds':{k:round(v,3) for k,v in cost.items()}}),file=sink)
+    calls.clear(); cost.clear()
+
+mark('start')
 base=Path(os.environ['TEST_BASE'])
 for i in range(10020):
     (base/'granted'/f'{i:05}.txt').write_text('synthetic')
+mark('files created')
 location=grant(base/'granted').json()['locationId']
 settle(location)
+mark('grant and discovery')
 def post(route, body): return client.post(route,json=body,headers=AUTH)
 r=post('/api/browse/remember',{'locationId':location})
 assert r.status_code==200,r.text
 workspace=r.json()['workspaceId']; route='/api/browse/workspaces/'+workspace
 first=get(route).json(); old_generation=first['generation']
+mark('first page saved')
+appends=0
 while r.json()['inventoryNextOffset'] is not None:
     r=post(route+'/append',{'locationId':location})
     assert r.status_code==200,r.text
+    appends+=1
+    if appends%10==0: mark('append '+str(appends))
+mark('append finished')
 ids=set(); selection=[]; offset=0
 while True:
     response=get(route,offset=offset,limit=250)
@@ -31,6 +72,7 @@ while True:
     offset=value['nextOffset']
     if offset is None: break
 assert len(ids)==10022,len(ids)
+mark('read paging finished')
 assert get(route,generation=old_generation).status_code==409
 assert get(route,generation='../../x').status_code==422
 assert get(route,limit=251).status_code==422
@@ -47,8 +89,16 @@ loc=browse_api.registry._location(location)
 with loc.lock: loc.order.reverse()
 assert post(route+'/append',{'locationId':location}).status_code==409
 assert get(route).json()==before
+mark('selection and refusal finished')
 browse_api.close()
+mark('closed')
 ''')
+        finally:
+            profile=Path(gettempdir())/'paging-profile.jsonl'
+            if profile.is_file():
+                print('PAGING_PROFILE '+profile.read_text().strip().replace('\n','\nPAGING_PROFILE '),flush=True)
+                profile.rename(profile.with_name('paging-profile-complete.jsonl'))
+
 
     def test_cross_page_association_and_preview_entry_guard(self):
         self.run_engine('''

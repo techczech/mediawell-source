@@ -34,6 +34,11 @@ def media_source():
 def discover():
     import unittest
 
+    sys.path.insert(0, str(ROOT / 'tests'))
+    print('PAGING_MEASUREMENT isolated', flush=True)
+    unittest.main(module=None, argv=['unittest', 'test_browse_paging.PagingRoutes.test_large_append_selection_and_forged_pages',
+                                     '--durations', '10'], exit=False)
+    print('PAGING_MEASUREMENT suite', flush=True)
     result = unittest.main(module=None, argv=['unittest', 'discover', '-s', 'tests', '--durations', '10'],
                            exit=False).result
     print(f'Engine suite: {result.testsRun} tests, {len(result.failures)} failures, '
