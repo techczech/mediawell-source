@@ -413,95 +413,90 @@ def _layout(answer, page):
                              ordered, tuple(line['id'] for line in ordered))
 
 
-async def _read(ref, request, connection, model):
-    origin, page = connection['origin'], request.page
-    clock = asyncio.get_running_loop().time
-    deadline = clock() + JOB_SECONDS
-    permit = request.page_permit
-    # A manually configured HTTP listener does not establish where the page is
-    # processed. Every upload needs the same vault policy and page-bound grant.
-    if permit is None:
-        raise ModelRefused(NOT_CONFIRMED)
-    destination = _destination(connection, model)
+class _PageJob:
+    """One Polyscriptor page grant, with a fixed destination and job deadline."""
 
-    def current():
-        row, selected = _selected(ref)
-        if _destination(row, selected) != destination:
+    def __init__(self, ref, request, connection, model):
+        self.ref, self.request, self.connection, self.model = ref, request, connection, model
+        self.clock = asyncio.get_running_loop().time
+        self.deadline = self.clock() + JOB_SECONDS
+        self.permit = request.page_permit
+        # Every manually configured listener requires a page-bound grant.
+        if self.permit is None:
+            raise ModelRefused(NOT_CONFIRMED)
+        self.destination = _destination(connection, model)
+
+    def check(self):
+        if _destination(*_selected(self.ref)) != self.destination:
             raise ModelRefused(MISSING)
-
-    def check():
-        current()
-        permit.check(destination)
-        if deadline <= clock():
+        self.permit.check(self.destination)
+        if self.deadline <= self.clock():
             raise ItemFailed(TIMED_OUT + ' ' + REMOTE_UNCONFIRMED)
 
-    async def send(method, path, *, ambiguous=False, **kwargs):
-        check()
+    def exchange_seconds(self):
+        return min(CALL_SECONDS, self.deadline - self.clock())
+
+    async def send(self, client, method, path, *, ambiguous=False, **kwargs):
+        self.check()
         try:
-            status, answer = await _exchange(client, origin, method, path, seconds=min(CALL_SECONDS, deadline - clock()),
-                                             check=check, submission=ambiguous, **kwargs)
+            status, answer = await _exchange(client, self.destination.origin, method, path, seconds=self.exchange_seconds(),
+                                             check=self.check, submission=ambiguous, **kwargs)
             if unsolicited_location(answer):
                 raise ExchangeFailed()
             return status, answer
         except ExchangeFailed:
             if ambiguous:
                 raise ItemFailed(AMBIGUOUS) from None
-            if clock() >= deadline:
+            if self.clock() >= self.deadline:
                 raise ItemFailed(TIMED_OUT + ' ' + REMOTE_UNCONFIRMED) from None
             raise ModelUnavailable(JOB_LOST + ' Run again to resume checking this job. ' + REMOTE_UNCONFIRMED) from None
 
-    check()
-    job = permit.job(destination)
-    key = await _saved_key(connection)
-    check()
-    transport = AsyncReadTextTransport(permit.addresses)
-    async with _client(key, transport=transport) as client:
-        live = await _discover(client, origin, seconds=min(CALL_SECONDS, deadline - clock()), check=check)
-        selected = next((row for row in live if _model_ref(connection, row) == ref), None)
-        if not selected or not selected['ready']:
-            raise ItemFailed(NOT_READY)
-        if job is None:
-            raster = page.read_raster()
-            check_picture(len(raster))
-            name = 'page.png' if page.mime == 'image/png' else 'page.jpg'
-            check()
-            permit.upload(destination, raster)
-            status, uploaded = await send('POST', '/api/image/upload', ambiguous=True, files={'file': (name, raster, page.mime)})
-            if 400 <= status < 500:
-                permit.reject()
-                raise ItemFailed('Polyscriptor refused the prepared page. Check the server and try again.')
-            size = (uploaded.get('width'), uploaded.get('height')) if isinstance(uploaded, dict) else ()
-            if (status != 200 or size != (page.width_px, page.height_px) or any(type(side) is not int for side in size)):
-                raise ItemFailed(AMBIGUOUS)
-            try:
-                image_id = _object_id(uploaded.get('image_id'))
-            except ItemFailed:
-                raise ItemFailed(AMBIGUOUS) from None
-            permit.submit(destination, image_id)
-            status, queued = await send('POST', '/api/v1/jobs', ambiguous=True, json={
-                'image_id': image_id, 'model_id': model['id'], 'model_version': model['version']})
-            refused = 'Polyscriptor refused the job. Check that the model is ready and the server has capacity.'
-            if 400 <= status < 500:
-                permit.reject()
-                raise ItemFailed(refused)
-            if status != 202 or not isinstance(queued, dict):
-                raise ItemFailed(AMBIGUOUS)
-            try:
-                job_id = _object_id(queued.get('job_id'))
-            except ItemFailed:
-                raise ItemFailed(AMBIGUOUS) from None
-            permit.bind(image_id, job_id)
-        else:
-            image_id, job_id = job
+    async def submit(self, client):
+        page, model, permit, destination = self.request.page, self.model, self.permit, self.destination
+        raster = page.read_raster()
+        check_picture(len(raster))
+        name = 'page.png' if page.mime == 'image/png' else 'page.jpg'
+        self.check()
+        permit.upload(destination, raster)
+        status, uploaded = await self.send(client, 'POST', '/api/image/upload', ambiguous=True, files={'file': (name, raster, page.mime)})
+        if 400 <= status < 500:
+            permit.reject()
+            raise ItemFailed('Polyscriptor refused the prepared page. Check the server and try again.')
+        size = (uploaded.get('width'), uploaded.get('height')) if isinstance(uploaded, dict) else ()
+        if (status != 200 or size != (page.width_px, page.height_px) or any(type(side) is not int for side in size)):
+            raise ItemFailed(AMBIGUOUS)
+        try:
+            image_id = _object_id(uploaded.get('image_id'))
+        except ItemFailed:
+            raise ItemFailed(AMBIGUOUS) from None
+        permit.submit(destination, image_id)
+        status, queued = await self.send(client, 'POST', '/api/v1/jobs', ambiguous=True, json={
+            'image_id': image_id, 'model_id': model['id'], 'model_version': model['version']})
+        refused = 'Polyscriptor refused the job. Check that the model is ready and the server has capacity.'
+        if 400 <= status < 500:
+            permit.reject()
+            raise ItemFailed(refused)
+        if status != 202 or not isinstance(queued, dict):
+            raise ItemFailed(AMBIGUOUS)
+        try:
+            job_id = _object_id(queued.get('job_id'))
+        except ItemFailed:
+            raise ItemFailed(AMBIGUOUS) from None
+        permit.bind(image_id, job_id)
+        return (image_id, job_id), queued
+
+    async def poll(self, client, job, queued, key):
+        page, model, permit, destination = self.request.page, self.model, self.permit, self.destination
+        image_id, job_id = job
         path = '/api/v1/jobs/' + job_id
         raster_revision = page.raster_revision
         finished = False
         try:
-            if job is None and queued.get('status') != 'queued':
+            if queued is not None and queued.get('status') != 'queued':
                 raise ItemFailed(BAD_IDENTITY)
             while True:
                 permit.follow(destination, image_id, job_id)
-                status, answer = await send('GET', path)
+                status, answer = await self.send(client, 'GET', path)
                 if status in (403, 404):
                     raise ItemFailed('Polyscriptor no longer has this job. Check the server before trying another sample.')
                 if status != 200 or not isinstance(answer, dict):
@@ -512,7 +507,7 @@ async def _read(ref, request, connection, model):
                     raise ItemFailed(BAD_IDENTITY)
                 state = answer.get('status')
                 if state in ('queued', 'running'):
-                    await asyncio.sleep(min(POLL_SECONDS, max(0, deadline - clock())))
+                    await asyncio.sleep(min(POLL_SECONDS, max(0, self.deadline - self.clock())))
                     continue
                 finished = True
                 if state == 'error':
@@ -521,21 +516,40 @@ async def _read(ref, request, connection, model):
                     raise ItemFailed('The Polyscriptor server cancelled the reading.')
                 if state != 'done' or answer.get('engine') != model['engine'] or forwarding(answer):
                     raise ItemFailed(BAD_IDENTITY)
-                check()
+                self.check()
                 layout = _layout(answer, page)
                 if key and any(key in line['text'] for line in layout.lines):
                     raise ItemFailed(BAD_RESULT)
-                result = recognition_result(request, '\n'.join(line['text'] for line in layout.lines),
+                result = recognition_result(self.request, '\n'.join(line['text'] for line in layout.lines),
                     engine=f"Polyscriptor / {model['engine']}", engine_version=UPSTREAM_REVISION,
                     model_id=model['id'], model_name=model['name'], model_version=model['version'],
-                    method='engine', instruction_revision=PROTOCOL, connection_label=connection['label'],
-                    destination=origin)
+                    method='engine', instruction_revision=PROTOCOL, connection_label=self.connection['label'],
+                    destination=destination.origin)
                 return replace(result, payload=replace(result.payload, layout=layout))
         finally:
             if not finished and ledger.send_state(permit.send.run_id) == 'stopping':
                 # A credentialless job may be owned by the cookie on this client.
-                await _cancel_remote(client, permit.use.vault_id, permit.send.row, ref, permit.scope,
+                await _cancel_remote(client, permit.use.vault_id, permit.send.row, self.ref, permit.scope,
                                      image_id, job_id, destination, permit.send.unchanged, 'stopping')
+
+
+async def _read(ref, request, connection, model):
+    page_job = _PageJob(ref, request, connection, model)
+    page_job.check()
+    permit = page_job.permit
+    job = permit.job(page_job.destination)
+    key = await _saved_key(connection)
+    page_job.check()
+    transport = AsyncReadTextTransport(permit.addresses)
+    async with _client(key, transport=transport) as client:
+        live = await _discover(client, page_job.destination.origin, seconds=page_job.exchange_seconds(), check=page_job.check)
+        selected = next((row for row in live if _model_ref(connection, row) == ref), None)
+        if not selected or not selected['ready']:
+            raise ItemFailed(NOT_READY)
+        queued = None
+        if job is None:
+            job, queued = await page_job.submit(client)
+        return await page_job.poll(client, job, queued, key)
 
 
 async def _cancel_remote(client, vault_id, slot, ref, raw_scope, image_id, job_id, destination, unchanged, state):
