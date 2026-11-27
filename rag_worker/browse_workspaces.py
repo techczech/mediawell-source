@@ -1,4 +1,5 @@
 """Explicit saved metadata operations. Saved references never confer source authority."""
+import hashlib
 import math
 import json
 import os
@@ -15,6 +16,8 @@ ID = r'^[0-9a-f]{32}$'
 REV = r'^[0-9a-f]{64}$'
 MAX_ENTRIES = 8192
 MAX_SNAPSHOT = 3 * 1024 * 1024
+PREFIX_CHANGED = 'Saved inventory prefix changed.'
+SHA256_BYTES = hashlib.sha256().digest_size
 
 
 class SavedRef(BaseModel):
@@ -52,16 +55,22 @@ def encoded(value):
     return json.dumps(value, ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode()
 
 
+def _fingerprint(values):
+    return hashlib.sha256(encoded(list(values))).digest()
+
+
 class WorkspaceOperations:
     def __init__(self, project, registry, associations):
         self.project, self.registry, self.associations = Path(project), registry, associations
         self._store = None
         self._lock = threading.RLock()
+        self._append_pages = {}
         from .browse_recovery import WorkspaceRecovery
         self.recovery = WorkspaceRecovery(self)
 
     def close(self):
         with self._lock:
+            self._append_pages.clear()
             if self._store is not None:
                 self._store.close()
                 self._store = None
@@ -166,6 +175,69 @@ class WorkspaceOperations:
             raise BrowseError(413, 'Workspace view is too large.')
         return result
 
+    def _checked_page_prefix(self, store, key, count, receipt, same_epoch):
+        rows = store._page(key, expected_receipt=receipt)
+        if len(rows) != count:
+            raise ValueError('page count mismatch')
+        for row in rows:
+            self._validate_row(row)
+        if same_epoch:
+            return None, _fingerprint((row['itemId'], row['revision']) for row in rows)
+        hashes = [row.get('contentHash') for row in rows]
+        if None in hashes:
+            raise BrowseError(409, PREFIX_CHANGED)
+        # Packed digests allow restart checks to stop at the first changed source.
+        return _fingerprint(row['sourceNames'] for row in rows), b''.join(bytes.fromhex(digest) for digest in hashes)
+
+    def _check_append_prefix(self, store, record, location):
+        same_epoch = record['root']['engineEpoch'] == self.registry.epoch
+        counts = record.get('pageCounts')
+        if counts is None:
+            # Older manifests have no page boundaries to reuse.
+            for index, row in enumerate(store.rows(record['workspaceId'])):
+                self._validate_row(row)
+                if index >= len(location.order):
+                    raise BrowseError(409, PREFIX_CHANGED)
+                item = location.items[location.order[index]]
+                if same_epoch:
+                    matches = (row['itemId'], row['revision']) == (item.id, item.revision)
+                else:
+                    matches = (row['sourceNames'] == list(item.names)
+                               and row.get('contentHash') is not None
+                               and self.recovery.capture(location, item)['contentHash'] == row['contentHash'])
+                if not matches:
+                    raise BrowseError(409, PREFIX_CHANGED)
+            return
+
+        if record['itemCount'] > len(location.order):
+            raise BrowseError(409, PREFIX_CHANGED)
+        # Keep proof digests for one checked prefix only. Readers authenticate the
+        # page bytes afresh, and no cached rows can reach display or source access.
+        checked, start = {}, 0
+        for key, count in zip(record['pages'], counts):
+            receipt = store._page_receipt(key)
+            stamp = (receipt, count, same_epoch)
+            cached = self._append_pages.get(key)
+            if cached is None or cached[0] != stamp:
+                cached = (stamp, self._checked_page_prefix(store, key, count, receipt, same_epoch))
+            expected_names, expected_items = cached[1]
+            items = [location.items[item_id] for item_id in location.order[start:start + count]]
+            if same_epoch:
+                if _fingerprint((item.id, item.revision) for item in items) != expected_items:
+                    raise BrowseError(409, PREFIX_CHANGED)
+            else:
+                # Bind names before opening any source on a fresh grant.
+                if _fingerprint(item.names for item in items) != expected_names:
+                    raise BrowseError(409, PREFIX_CHANGED)
+                for index, item in enumerate(items):
+                    digest = self.recovery.capture(location, item)['contentHash']
+                    offset = index * SHA256_BYTES
+                    if digest is None or bytes.fromhex(digest) != expected_items[offset:offset + SHA256_BYTES]:
+                        raise BrowseError(409, PREFIX_CHANGED)
+            checked[key] = cached
+            start += count
+        self._append_pages = checked
+
     def remember(self, location_id, view, workspace=None):
         with self._lock:
             location = self.registry._location(location_id)
@@ -183,29 +255,12 @@ class WorkspaceOperations:
                     if workspace:
                         store = self._existing()
                         previous = store._guard(lambda: self._validate(store._record(workspace)))
-                        same_epoch = previous['root']['engineEpoch'] == self.registry.epoch
                         if (previous['root']['parts'] != list(location.root.parts)
                                 or previous['root']['device'] != str(location.root.identity[0])
                                 or previous['root']['inode'] != str(location.root.identity[1])):
                             raise BrowseError(409, 'Append requires the saved folder binding.')
                         start = previous.get('itemCount', previous['root']['foundCount'])
-                        # Recheck prefix without materialising saved inventory or rehashing content.
-                        index = 0
-                        for saved in store.rows(workspace):
-                            self._validate_row(saved)
-                            if index >= len(location.order):
-                                raise BrowseError(409, 'Saved inventory prefix changed.')
-                            item = location.items[location.order[index]]
-                            if same_epoch:
-                                matches = (saved['itemId'], saved['revision']) == (item.id, item.revision)
-                            else:
-                                # Explicit restart append verifies content; this is not enumeration.
-                                matches = (saved.get('sourceNames') == list(item.names)
-                                           and saved.get('contentHash') is not None
-                                           and self.recovery.capture(location, item)['contentHash'] == saved['contentHash'])
-                            if not matches:
-                                raise BrowseError(409, 'Saved inventory prefix changed.')
-                            index += 1
+                        store._guard(lambda: self._check_append_prefix(store, previous, location))
                     rows, used = [], 2
                     for key in location.order[start:start + 250]:
                         row = self.registry.public(location, location.items[key])

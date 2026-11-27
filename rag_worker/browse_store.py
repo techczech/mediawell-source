@@ -36,6 +36,10 @@ def _receipt(value):
     return (*_identity(value), value.st_uid, stat.S_IMODE(value.st_mode))
 
 
+def _file_receipt(value):
+    return (*_receipt(value), value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+
+
 def _invalid_constant(value):
     raise ValueError('non-finite JSON constant')
 
@@ -135,7 +139,7 @@ class BrowseStore:
         self._entry_count = count
         return metadata, cache
 
-    def _read(self, name, limit=MAX_RECORD):
+    def _read(self, name, limit=MAX_RECORD, *, expected_receipt=None):
         before = os.stat(name, dir_fd=self._fd, follow_symlinks=False)
         self._private(before)
         fd = os.open(name, FILE_FLAGS, dir_fd=self._fd)
@@ -144,6 +148,9 @@ class BrowseStore:
             self._private(opened)
             if _identity(opened) != _identity(before) or opened.st_size > limit:
                 raise ValueError('replaced or oversized')
+            receipt = _file_receipt(opened)
+            if expected_receipt is not None and receipt != expected_receipt:
+                raise ValueError('changed record')
             data = bytearray()
             while len(data) <= limit:
                 block = os.read(fd, min(65536, limit + 1 - len(data)))
@@ -151,7 +158,7 @@ class BrowseStore:
                     break
                 data.extend(block)
             after = os.fstat(fd)
-            if len(data) > limit or (opened.st_size, opened.st_mtime_ns, opened.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            if len(data) > limit or receipt != _file_receipt(after):
                 raise ValueError('changed record')
             return bytes(data)
         finally:
@@ -281,10 +288,16 @@ class BrowseStore:
     def workspaces(self):
         return self.workspace_page()[0]
 
-    def _page(self, key):
+    def _page_receipt(self, key):
+        # The manifest has already checked the key. Never follow a replaced name.
+        value = os.stat('page-' + key, dir_fd=self._fd, follow_symlinks=False)
+        self._private(value)
+        return _file_receipt(value)
+
+    def _page(self, key, *, expected_receipt=None):
         if not isinstance(key, str) or not KEY.fullmatch(key):
             raise ValueError('invalid page')
-        data = self._read('page-' + key)
+        data = self._read('page-' + key, expected_receipt=expected_receipt)
         if hashlib.sha256(data).hexdigest() != key:
             raise ValueError('page changed')
         rows = _decode(data)

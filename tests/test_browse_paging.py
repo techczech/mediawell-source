@@ -203,3 +203,77 @@ with patch('rag_worker.browse_store.os.fstatvfs',return_value=Full()):
 assert get(route).json()==before
 browse_api.close()
 ''')
+
+
+APPEND_PREAMBLE = '''
+from rag_worker import browse_api
+from rag_worker.browse_store import PAGE_ITEMS
+from unittest.mock import patch
+base = Path(os.environ['TEST_BASE'])
+for index in range(APPENDS * PAGE_ITEMS):
+    (base / 'granted' / f'{index:05}.txt').write_text('synthetic')
+location = grant(base / 'granted').json()['locationId']
+settle(location)
+def post(route, body):
+    return client.post(route, json=body, headers=AUTH)
+body = {'locationId': location}
+saved = post('/api/browse/remember', body)
+assert saved.status_code == 200, saved.text
+workspace = saved.json()['workspaceId']
+route = '/api/browse/workspaces/' + workspace
+store = browse_api.workspaces._store
+folder = base / 'data' / 'browse-workspaces'
+'''
+
+
+class AppendCostRoutes(__import__("unittest").TestCase):
+    CONTROL = WorkspaceRoutes.CONTROL
+    run_engine = WorkspaceRoutes.run_engine
+
+    def test_append_page_reads_stay_constant(self):
+        self.run_engine('APPENDS = 10\n' + APPEND_PREAMBLE + '''
+counts = []
+read = store._read
+def track(name, *args, **kwargs):
+    data = read(name, *args, **kwargs)
+    if name.startswith('page-'):
+        counts[-1] += 1
+    return data
+
+with patch.object(store, '_read', track):
+    for _ in range(APPENDS):
+        counts.append(0)
+        response = post(route + '/append', body)
+        assert response.status_code == 200, response.text
+# One previously unseen page and the publication check for the new page.
+assert counts == [2] * APPENDS, counts
+assert response.json()['inventoryNextOffset'] is None
+browse_api.close()
+''')
+
+    def check_changed_prefix(self, change):
+        self.run_engine('APPENDS = 3\n' + APPEND_PREAMBLE + '''
+first = next(folder.glob('page-*'))
+assert post(route + '/append', body).status_code == 200
+manifests = set(folder.glob('manifest-*'))
+''' + change + '''
+assert post(route + '/append', body).status_code == 409
+assert get(route).status_code == 409
+assert set(folder.glob('manifest-*')) == manifests
+browse_api.close()
+''')
+
+    def test_append_refuses_page_changed_between_appends(self):
+        self.check_changed_prefix('''
+# Keep the length and restore mtime to exercise checks beyond size and mtime.
+before = first.stat()
+original = first.read_bytes()
+first.write_bytes(original.replace(b'.txt', b'.TXT', 1))
+assert first.read_bytes() != original
+os.utime(first, ns=(before.st_atime_ns, before.st_mtime_ns))
+''')
+
+    def test_append_refuses_page_removed_between_appends(self):
+        self.check_changed_prefix('''
+first.rename(base / 'displaced-page')
+''')
