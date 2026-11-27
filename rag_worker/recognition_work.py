@@ -6,7 +6,7 @@ from hashlib import sha256
 import json
 
 from . import task_ledger as ledger
-from .recognition import VISION_REVISION
+from .recognition import READ_TEXT, VISION_REVISION
 from .pdf_pages import MAX_PAGES
 from .task_input import _reason_for, check_size, open_pdf
 from .source_handles import SourceRefused
@@ -121,6 +121,25 @@ class PdfRun:
             return pages.picture(page, selected=self.selected[identity.path])
         except SourceRefused as error:
             raise ItemFailed(_reason_for(error)) from None
+
+
+class ReadTextRun:
+    """What a Read text run carries through preparation and work. Its presence is the run mode: every
+    choice that belongs to Read text as a whole (planning that can stop, page authority on the send, the
+    egress gate, uncertainty after a send) asks whether there is one. Which file, page and identity check
+    applies is decided per row. The PDF page source exists for pictures-only runs too, and is only that."""
+
+    def __init__(self, store):
+        self.pdf = PdfRun(store)
+        self.resolutions = {}   # destination origin -> resolved addresses, while preparing
+
+    def close(self):
+        self.pdf.close()
+
+
+def read_text_run(store, run):
+    """The run's Read text context, or None for any other output. Every candidate has the task's output."""
+    return ReadTextRun(store) if run['plan']['candidates'][0]['output']['kind'] == READ_TEXT else None
 
 
 def targets(store, run, halted, reason_of, pdf):
