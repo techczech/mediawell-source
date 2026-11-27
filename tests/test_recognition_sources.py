@@ -2,6 +2,7 @@
 from pathlib import Path
 from unittest import mock
 
+import httpx
 from PIL import Image
 
 from rag_worker import task_models
@@ -69,6 +70,51 @@ class RecognitionSourceTests(Base):
             tag['remote_host'] = 'outside.invalid'
             with self.assertRaises(task_models.ItemFailed):
                 ollama.call(ref, request)
+
+    def test_external_vision_providers_spend_one_slot_before_post_and_honour_refusal(self):
+        from dataclasses import replace
+        from rag_worker import task_sources
+        from rag_worker.read_text_consent import PagePermit, REJECTED
+
+        key = 'synthetic-service-key'
+        request = task_models.ModelRequest('', 'read_text', 'image', '.png', self.page.read_raster, page=self.page)
+        for provider, model, host, route, auth in (
+            ('openai', 'gpt-4o', 'api.openai.com', '/v1/chat/completions', {'Authorization': 'Bearer ' + key}),
+            ('openrouter', 'openai/gpt-4o', 'openrouter.ai', '/api/v1/chat/completions', {'Authorization': 'Bearer ' + key}),
+            ('anthropic', 'claude-opus-4', 'api.anthropic.com', '/v1/messages',
+             {'x-api-key': key, 'anthropic-version': '2023-06-01'}),
+            ('google', 'gemini-2.5-flash', 'generativelanguage.googleapis.com',
+             '/v1beta/models/gemini-2.5-flash:generateContent', {'x-goog-api-key': key}),
+        ):
+            with self.subTest(provider=provider):
+                source = task_sources.ExternalSource(provider)
+                ref = task_models.ModelRef(provider, model)
+                permit = mock.Mock(spec=PagePermit, addresses=['192.0.2.42'])
+                permit.upload.return_value = key
+                posted = []
+
+                def respond(_transport, outbound):
+                    posted.append((outbound.method, outbound.url.path))
+                    self.assertEqual(outbound.url.host, '192.0.2.42')
+                    self.assertEqual(outbound.headers['Host'], host)
+                    for header, value in auth.items():
+                        self.assertEqual(outbound.headers[header], value)
+                    self.assertEqual(outbound.headers['Accept-Encoding'], 'identity')
+                    self.assertEqual([call[0] for call in permit.method_calls if call[0] != 'check'], ['job', 'upload'])
+                    return httpx.Response(403)
+
+                with mock.patch.object(httpx.HTTPTransport, 'handle_request', new=respond):
+                    with self.assertRaises(task_models.ModelRefused):
+                        source.call(ref, request)
+                    self.assertEqual(posted, [])
+                    approved = replace(request, page_permit=permit)
+                    with self.assertRaisesRegex(task_models.ModelUnavailable, 'did not accept your key'):
+                        source.call(ref, approved)
+                    permit.reject.assert_called_once_with()
+                    permit.job.side_effect = task_models.ItemFailed(REJECTED)
+                    with self.assertRaisesRegex(task_models.ItemFailed, 'refused this submission'):
+                        source.call(ref, approved)
+                    self.assertEqual(posted, [('POST', route)])
 
     def test_local_only_refuses_an_external_reading_before_calling_the_model(self):
         from rag_worker import task_sources
