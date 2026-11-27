@@ -8,6 +8,7 @@ import re
 from time import monotonic, sleep
 from urllib.parse import urlsplit
 
+from .model_exchange import NoAnswer, exchange
 from .page_xml import MAX_XML_BYTES, PageXmlError, parse_page_xml
 from .read_text_consent import AMBIGUOUS, REMOTE_UNCONFIRMED, ReadTextTransport
 from .recognition import READ_TEXT, recognition_result
@@ -38,8 +39,6 @@ BAD_RESULT = 'Transkribus did not return usable PAGE XML for this page.'
 
 
 def _broker(payload, check=None):
-    from .task_sources import _exchange, _NoAnswer
-
     origin = os.environ.get('SESSION_SEARCH_SETTINGS_ORIGIN', '')
     token = os.environ.get('SESSION_SEARCH_SETTINGS_TOKEN', '')
     try:
@@ -47,10 +46,10 @@ def _broker(payload, check=None):
         if (not token or parts.scheme != 'http' or parts.hostname != '127.0.0.1'
                 or not parts.port or origin != f'http://127.0.0.1:{parts.port}'):
             return {}
-        status, value = _exchange(origin, 'POST', '/transkribus', payload=payload,
+        status, value = exchange(origin, 'POST', '/transkribus', payload=payload,
                                  headers={'Authorization': 'Bearer ' + token, 'Accept-Encoding': 'identity'},
                                  seconds=12, check=check)
-    except (ValueError, _NoAnswer):
+    except (ValueError, NoAnswer):
         return {}
     return value if status == 200 and isinstance(value, dict) else {}
 
@@ -86,17 +85,15 @@ def _process_id(value):
 
 
 def _send(method, path, token, *, addresses, check, seconds, payload=None, raw_limit=None):
-    from .task_sources import _exchange
-
     if not (method == 'POST' and path == PROCESSES or method == 'GET'
             and path.startswith(PROCESSES + '/')
             and _process_id(path.removeprefix(PROCESSES + '/').removesuffix('/page'))):
         raise ModelRefused(NOT_CONFIRMED)
-    return _exchange(ORIGIN, method, path,
-                     headers={'Authorization': 'Bearer ' + token, 'Accept-Encoding': 'identity',
-                              'Accept': 'application/xml' if raw_limit is not None else 'application/json'},
-                     payload=payload, seconds=seconds,
-                     check=check, transport=ReadTextTransport(addresses), raw_limit=raw_limit)
+    return exchange(ORIGIN, method, path,
+                    headers={'Authorization': 'Bearer ' + token, 'Accept-Encoding': 'identity',
+                             'Accept': 'application/xml' if raw_limit is not None else 'application/json'},
+                    payload=payload, seconds=seconds,
+                    check=check, transport=ReadTextTransport(addresses), raw_limit=raw_limit)
 
 
 def checked_raster(page):
@@ -149,8 +146,6 @@ class TranskribusSource:
         self.info(ref)
 
     def call(self, ref, request):
-        from .task_sources import _NoAnswer
-
         permit = request.page_permit
         if permit is None:
             raise ModelRefused(NOT_CONFIRMED)
@@ -189,7 +184,7 @@ class TranskribusSource:
             try:
                 status, reply = _send('POST', PROCESSES, token, addresses=permit.addresses, check=lambda: permit.check(destination),
                                       seconds=_upload_seconds(len(payload['image']['base64'])), payload=payload)
-            except _NoAnswer:
+            except NoAnswer:
                 raise ItemFailed(AMBIGUOUS) from None
             finally:
                 del payload
@@ -226,7 +221,7 @@ class TranskribusSource:
                 if status == 401:
                     token = access(token)
                     status, answer = get(token)
-            except _NoAnswer:
+            except NoAnswer:
                 raise ModelUnavailable(UNREACHABLE + ' ' + REMOTE_UNCONFIRMED) from None
             _account_error(status)
             if status in (404, 410):
