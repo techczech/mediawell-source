@@ -43,6 +43,8 @@ export function whatRunDoes(pageRun: CandidateItem['pageRun'], offer: OfferedMod
         : `Run on this page puts this reading in Review results. The page is not sent to ${connection} again.`;
     case 'sends':
       return `Run on this page sends this page to ${connection} again and reads it afresh. You are asked before it is sent. The new reading may differ from the one above.`;
+    case 'waiting':
+      return 'A reading of this page is already waiting in Review results, so Run on this page does not read it again.';
     case 'reads':
       return 'Run on this page reads the page again on this Mac. Nothing is sent. The new reading may differ from the one above.';
     default:

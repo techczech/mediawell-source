@@ -654,6 +654,7 @@ async function checks() {
       ['sends', offer('polyscriptor', 'leaves-this-mac', 'Lab server'), 'Run on this page sends this page to Lab server again and reads it afresh. You are asked before it is sent. The new reading may differ from the one above.'],
       ['sends', offer('openai', 'leaves-this-mac'), 'Run on this page sends this page to Provider again and reads it afresh. You are asked before it is sent. The new reading may differ from the one above.'],
       ['reads', offer('mlx-recognition', 'this-mac'), 'Run on this page reads the page again on this Mac. Nothing is sent. The new reading may differ from the one above.'],
+      ['waiting', offer('transkribus', 'leaves-this-mac', 'Transkribus'), 'A reading of this page is already waiting in Review results, so Run on this page does not read it again.'],
       [null, offer('polyscriptor', 'leaves-this-mac', 'Lab server'), null],
       [undefined, offer('polyscriptor', 'leaves-this-mac', 'Lab server'), null],
     ];

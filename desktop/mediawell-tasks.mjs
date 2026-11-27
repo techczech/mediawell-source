@@ -102,7 +102,7 @@ export function sendQuestion({ taskName, items, leftOut, sends, readText, retry,
         : `Pictures of ${line.items} pages${subject?.files === 1 && file ? ` of ${file}` : subject?.files > 1 ? ` from ${subject.files} files` : ''} leave`;
       return [
         `${pictures} this Mac for ${recipient}, to be read by the model ${model}.`,
-        ...(line.again ? [`This page was sent to ${company(line)} once already, for the sample. The run reads it afresh, so it is sent again.`] : []),
+        ...(line.again ? [`This page was sent to ${company(line)} previously, for the sample. The run reads it afresh, so it is sent again.`] : []),
         ...(line.instruction ? [`The transcription instruction is sent with ${one ? 'it' : 'them'}.`] : []),
         ...(Object.hasOwn(line, 'upstreamProvider') ? [line.upstreamProvider
           ? `OpenRouter passes the page on to ${line.upstreamProvider}.`

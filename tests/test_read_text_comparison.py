@@ -111,6 +111,18 @@ class ReadTextComparisonTests(Base):
         with indexes.using(VAULT):
             self.assertIsNone(task_ledger.comparison_page(first))
 
+    def test_footer_forecast_names_a_reading_already_waiting_in_review(self):
+        run = self.start()
+        self.assertEqual(self.verb('sampleResults', runId=run)['items'][0]['pageRun'], 'reads')
+        page_run = self.verb('run', taskId=self.task_id, sampleRunId=run)['runId']
+        self.assertEqual(self.work(page_run)['done'], 1)
+        self.assertEqual(len(self.verb('reviewItems', taskId=self.task_id)['items']), 1)
+        self.assertEqual(self.verb('sampleResults', runId=run)['items'][0]['pageRun'], 'waiting')
+        calls = len(self.calls)
+        again = self.verb('run', taskId=self.task_id, sampleRunId=run)['runId']
+        self.assertEqual(self.work(again)['skipped'], 1, 'The worker skips the page, as the footer says.')
+        self.assertEqual(len(self.calls), calls)
+
     def test_reopening_the_vault_drops_abandoned_rasters_but_preserves_work(self):
         page_run = self.verb('run', taskId=self.task_id, sampleRunId=self.start())['runId']
         self.assertEqual(self.work(page_run)['done'], 1)

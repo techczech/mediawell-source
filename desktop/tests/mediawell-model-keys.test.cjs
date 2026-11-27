@@ -449,7 +449,7 @@ test('a second send of a sampled page says so; a kept sample is named and not se
   assert.equal(again.message, 'Send Market poster.png to Lab server?');
   assert.equal(again.detail, [
     'One picture of this page leaves this Mac for Lab server (http://127.0.0.1:8766), to be read by the model Church Slavonic.',
-    'This page was sent to Lab server once already, for the sample. The run reads it afresh, so it is sent again.',
+    'This page was sent to Lab server previously, for the sample. The run reads it afresh, so it is sent again.',
     'The connection is not encrypted: others on the network could see the page.',
     'This address is on this Mac. MultiWell cannot see what the server does with the page, so it asks as it does for any other server.',
     'Nothing else is sent: no file name, no notes, no other page. You are asked again before every send.',

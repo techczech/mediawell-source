@@ -523,9 +523,15 @@ def _recognition_skip(run, row, identity, ref, record):
     candidate = run['plan']['candidates'][row['candidate']]
     if not force and accepted and recognition_work.same_reading(accepted, candidate, identity, model_info(ref).recognition_version):
         return recognition_work.ALREADY_READ
-    if record and any(p.get('field') == field for p in record.pending_proposals()):
+    if reading_waits(record, row['page']):
         return 'A reading for this page is waiting for review.'
     return None
+
+
+def reading_waits(record, page):
+    """A reading of this page waits in Review: a run skips the page. The one test for it, shared with the words."""
+    field = reading_field(page)
+    return bool(record) and any(p.get('field') == field for p in record.pending_proposals())
 
 
 # A run that keeps a completed sample's reading says so on its row; the question counts such pages apart.
@@ -533,13 +539,16 @@ SAMPLE_KEPT = 'Sample reading kept. The page was not sent again.'
 KEPT_ROW = 'sample-kept'
 
 
-def page_run_kind(candidate, item):
+def page_run_kind(candidate, item, record=None):
     """What Run on this page will do with a sample's page, for the words under the sample: keep the reading ('keeps'),
-    send the page again ('sends') or read it again on this Mac ('reads'). None when the sample has no complete reading
-    or the model cannot be used. Only says what the run does; it decides nothing."""
+    send the page again ('sends'), read it again on this Mac ('reads'), or skip it because a reading of it already
+    waits in Review ('waiting'). None when the sample has no complete reading or the model cannot be used. Only says
+    what the run does; it decides nothing."""
     result = item.get('result') or {}
     if item.get('state') != 'done' or result.get('recognitionState') != 'complete':
         return None
+    if reading_waits(record, item.get('page')):
+        return 'waiting'
     ref = ModelRef(**candidate['model'])
     try:
         info = model_info(ref)

@@ -252,7 +252,7 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   await key('Enter');
   await until(`document.querySelector('.pt-running h2')?.textContent === 'Finished: 1 page read'`, 'finished heading');
   assert.equal(questions.length, asked + 1, 'Run on this page asks before the second send.');
-  assert.ok(questions.at(-1).detail.includes('This page was sent to Fixture desk 2 once already, for the sample. The run reads it afresh, so it is sent again.'));
+  assert.ok(questions.at(-1).detail.includes('This page was sent to Fixture desk 2 previously, for the sample. The run reads it afresh, so it is sent again.'));
   assert.equal(questions.at(-1).buttons[1], 'Send one page');
   assert.equal(await uploads('reader-b'), 3, 'The page run sends the page to Reading B exactly once more.');
   await until(`document.querySelector('.pt-running aside .vs-btn.pri')?.textContent === 'Review 1 reading'`, 'Review as the primary action');
@@ -323,7 +323,7 @@ async function compareReadings({ window, runtime, support, root }, questions) {
     ...[1, 1, 2, 2, 2, 2, 1].map(desk => `Send sample.png to Fixture desk ${desk}?`),
   ]);
   assert.ok(questions.slice(1).every(question => question.detail.includes('This address is on this Mac. MultiWell cannot see what the server does with the page, so it asks as it does for any other server.')));
-  assert.deepEqual(questions.slice(1).map(question => question.detail.includes('once already, for the sample')), [false, false, false, false, false, true, false]);
+  assert.deepEqual(questions.slice(1).map(question => question.detail.includes('previously, for the sample')), [false, false, false, false, false, true, false]);
   await until(`(() => {
     const toggle = [...document.querySelectorAll('label input[type=checkbox]')]
       .find(input => input.closest('label').textContent.trim() === 'Local only');

@@ -694,8 +694,14 @@ class TaskRuns:
             raise TaskError('This run is not a sample.')
         items = ledger.items(runId)
         candidates = run['plan']['candidates']
+        records = {}
         for item in items:
-            item['pageRun'] = page_run_kind(candidates[item['candidate']], item)
+            if item['path'] not in records:
+                try:
+                    records[item['path']] = self.store.load(item['path'])
+                except (RecordError, OSError):
+                    records[item['path']] = None
+            item['pageRun'] = page_run_kind(candidates[item['candidate']], item, records[item['path']])
             if item['result']:
                 item['result'].pop('pageXmlEvidence', None)
                 item['result'].pop('recognition_request', None)
