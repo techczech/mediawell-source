@@ -49,12 +49,19 @@ class ReadTextRunMode(fixture.PolyscriptorFixture):
             return json.loads(text)
 
         set_state, set_send_state, advance = task_ledger.set_state, task_ledger.set_send_state, task_ledger.advance_page_send
+        prepared_send = task_ledger.prepared_send
         binding = task_execution._binding
 
         def record_state(run_id, state, reason=None, **options):
             names.setdefault(run_id, f'RUN{len(names)}')
             events.append(['run', state])
             return set_state(run_id, state, reason, **options)
+
+        def record_prepared(run_id, rows, left_out):
+            done = prepared_send(run_id, rows, left_out)
+            if done:    # the question is written and the run put in `asking` in one transaction
+                events.append(['run', 'asking'])
+            return done
 
         def record_send(run_id, was, now):
             changed = set_send_state(run_id, was, now)
@@ -74,6 +81,7 @@ class ReadTextRunMode(fixture.PolyscriptorFixture):
 
         with patch.object(task_ledger, 'set_state', side_effect=record_state), \
                 patch.object(task_ledger, 'set_send_state', side_effect=record_send), \
+                patch.object(task_ledger, 'prepared_send', side_effect=record_prepared), \
                 patch.object(task_ledger, 'advance_page_send', side_effect=record_slot), \
                 patch.object(task_execution, '_binding', side_effect=record_binding), \
                 patch.object(task_run_control, '_binding', side_effect=record_binding), \
