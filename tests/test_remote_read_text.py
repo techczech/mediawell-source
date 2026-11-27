@@ -619,10 +619,12 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         self.assertEqual(self.work(sample)['done'], 1)
         with indexes.using(VAULT):
             self.assertIsNotNone(task_ledger.comparison_page(sample))
+        self.assertEqual(self.verb('sampleResults', runId=sample)['items'][0]['pageRun'], 'sends')
 
         page_run, fresh = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=sample)
         self.assertNotEqual(page_run, sample)
         self.assertEqual(fresh['sends'][0]['destination'], self.origin)
+        self.assertIs(fresh['sends'][0]['again'], True)
         self.assertEqual(len(self.server.uploads), 1)
         with indexes.using(VAULT):
             self.assertIsNotNone(task_ledger.comparison_page(sample))
@@ -641,6 +643,12 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         self.verb('cancelSend', runId=page_run)
         self.assertEqual(len(self.server.uploads), 1)
         self.assertEqual(self.verb('reviewItems', taskId=task['id'])['items'], [])
+        # A run that is not the sample's own says nothing about a second send.
+        whole_run, plain = self.prepare(ask='askRun', taskId=task['id'])
+        self.assertNotIn(whole_run, (sample, page_run))
+        self.assertNotIn('again', plain['sends'][0])
+        self.verb('cancelSend', runId=whole_run)
+        self.assertEqual(len(self.server.uploads), 1)
 
         info = replace(self.model.info(None), outputs=frozenset({'read_text'}))
 

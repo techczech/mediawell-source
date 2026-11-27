@@ -356,7 +356,7 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None, resume
 
             recognition_work.keep_proposal(store, identity, run, field, cached | {'expectedActive': active},
                                            current_sample, record)
-            return ItemResult('done')
+            return ItemResult('done', reason=SAMPLE_KEPT)
         page = _recognition_page(store, run, row, identity, suffix, pdf)
         if ref.source == transkribus.SOURCE:
             transkribus.checked_raster(page)
@@ -547,9 +547,40 @@ def _recognition_skip(run, row, identity, ref, record):
     candidate = run['plan']['candidates'][row['candidate']]
     if not force and accepted and recognition_work.same_reading(accepted, candidate, identity, model_info(ref).recognition_version):
         return recognition_work.ALREADY_READ
-    if record and any(p.get('field') == field for p in record.pending_proposals()):
+    if reading_waits(record, row['page']):
         return 'A reading for this page is waiting for review.'
     return None
+
+
+def reading_waits(record, page):
+    """A reading of this page waits in Review: a run skips the page. The one test for it, shared with the words."""
+    field = reading_field(page)
+    return bool(record) and any(p.get('field') == field for p in record.pending_proposals())
+
+
+# A run that keeps a completed sample's reading says so on its row; the question counts such pages apart.
+SAMPLE_KEPT = 'Sample reading kept. The page was not sent again.'
+KEPT_ROW = 'sample-kept'
+
+
+def page_run_kind(candidate, item, record=None):
+    """What Run on this page will do with a sample's page, for the words under the sample: keep the reading ('keeps'),
+    send the page again ('sends'), read it again on this Mac ('reads'), or skip it because a reading of it already
+    waits in Review ('waiting'). None when the sample has no complete reading or the model cannot be used. Only says
+    what the run does; it decides nothing."""
+    result = item.get('result') or {}
+    if item.get('state') != 'done' or result.get('recognitionState') != 'complete':
+        return None
+    if reading_waits(record, item.get('page')):
+        return 'waiting'
+    ref = ModelRef(**candidate['model'])
+    try:
+        info = model_info(ref)
+    except ModelRefused:
+        return None
+    if ref.source == transkribus.SOURCE:
+        return 'keeps'
+    return 'sends' if info.runs == LEAVES else 'reads'
 
 
 def _transkribus_sample(run, row, identity, ref):
@@ -589,8 +620,10 @@ def _page_going(store, run, row, ref, info, pdf, resolutions):
             record = store.load(path)
             if recognition_work.run_kept(record, reading_field(number), run['id'], resumed=True):
                 return None
-            if _recognition_skip(run, row, identity, ref, record) or _transkribus_sample(run, row, identity, ref):
+            if _recognition_skip(run, row, identity, ref, record):
                 return None
+            if _transkribus_sample(run, row, identity, ref):
+                return KEPT_ROW
     with _step('preparing the picture of the page'):
         page = _recognition_page(store, run, row, identity, os.path.splitext(path)[1].lower(), pdf)
         if ref.source == transkribus.SOURCE:
@@ -685,7 +718,7 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, pdf):
         except SendPlanBroken as error:
             return broken(error.step)
         ledger.plan_items(run_id, entries, len(run['plan']['candidates']), run['task_id'] if run['plan'].get('paths') is not None else None)
-    rows, left, resolutions = [], {}, {}
+    rows, left, resolutions, kept = [], {}, {}, 0
     pending = ledger.pending(run_id)
     if pdf:
         pdf.plan(pending)
@@ -715,6 +748,9 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, pdf):
             reason = _reason(error)
             left[reason] = left.get(reason, 0) + 1
             continue
+        if going == KEPT_ROW:     # its sample reading goes to review: nothing of it is sent
+            kept += 1
+            continue
         if going is not None:
             rows.append({'seq': row['seq'], 'candidate': row['candidate'], 'path': row['path'], 'kind': row['kind'],
                          'source': ref.source, 'model': ref.id, 'fingerprint': going[0].fingerprint,
@@ -723,6 +759,9 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, pdf):
         return halt()
     if clock() > end:
         return halt(PREPARE_LATE)
-    ledger.prepared_send(run_id, rows, [{'reason': reason, 'items': count} for reason, count in sorted(left.items())])
+    left_out = [{'reason': reason, 'items': count} for reason, count in sorted(left.items())]
+    if kept:
+        left_out.append({'reason': KEPT_ROW, 'items': kept, 'kept': True})
+    ledger.prepared_send(run_id, rows, left_out)
     ledger.set_state(run_id, 'asking')
     update(state='idle', phase='', completed=len(pending), queued=len(pending))
