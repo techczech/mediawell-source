@@ -31,6 +31,24 @@ export function useReadTextCommands(onCommands: ((commands: Command[]) => void) 
 }
 
 const SEND_DECLINED = 'Cancelled. Nothing was sent.';
+
+/** What Run on this page will do with the chosen reading's page, from the engine's own answer. Words only. */
+export function whatRunDoes(pageRun: CandidateItem['pageRun'], offer: OfferedModel | undefined): string | null {
+  const connection = offer?.recognition_connection?.label ?? offer?.provider ?? 'this connection';
+  const thisMac = offer?.runs === 'this-mac';
+  switch (pageRun) {
+    case 'keeps':
+      if (offer?.source === 'transkribus') return 'Run on this page puts this reading in Review results. The page is not sent to Transkribus again and no more credits are used.';
+      return thisMac ? 'Run on this page puts this reading in Review results. The page is not read again.'
+        : `Run on this page puts this reading in Review results. The page is not sent to ${connection} again.`;
+    case 'sends':
+      return `Run on this page sends this page to ${connection} again and reads it afresh. You are asked before it is sent. The new reading may differ from the one above.`;
+    case 'reads':
+      return 'Run on this page reads the page again on this Mac. Nothing is sent. The new reading may differ from the one above.';
+    default:
+      return null;
+  }
+}
 const STOPPED = 'You stopped this reading.';
 
 function Reading({ letter, item, offer, status, selected, busy, choose, stop, retry, children }: {
@@ -90,6 +108,8 @@ export function RecognitionSample({ sample, target, primary, original, offers, s
   const canCompare = !!alternative && !busyA && !busyB && !busy;
   const chosen = selected ? offerOf(selected) : null;
   const chosenName = chosen?.name ?? (selected && (keyOf(selected) === primaryKey ? a : b)?.result?.recognition?.model_name);
+  const chosenItem = selected ? keyOf(selected) === primaryKey ? a : b : undefined;
+  const pageRunWords = selected ? whatRunDoes(chosenItem?.pageRun, chosen ?? undefined) : null;
   const statusOf = (item: CandidateItem | undefined, active: boolean, declined: boolean) => {
     if (declined) return SEND_DECLINED;
     if (active) return 'Reading the page…';
@@ -140,7 +160,10 @@ export function RecognitionSample({ sample, target, primary, original, offers, s
     </div>
     {error && <p role="alert">{error}</p>}
     <div className="pt-actions pt-recognition-footer">
-      <span role="status">{selected ? `This task will use ${chosenName ?? 'this model'}.` : 'Choose the model this task should use.'}</span>
+      <div className="pt-recognition-footer-words" role="status">
+        <span>{selected ? `This task will use ${chosenName ?? 'this model'}.` : 'Choose the model this task should use.'}</span>
+        {pageRunWords && <p className="small">{pageRunWords}</p>}
+      </div>
       <button type="button" className="vs-btn pri" disabled={!selected || busy || pending} onClick={run}>Run on this page</button>
     </div>
   </section>;

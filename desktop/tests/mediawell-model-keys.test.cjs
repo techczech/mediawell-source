@@ -438,3 +438,41 @@ test('native Read text consent discloses OpenRouter routing and the network clas
     'Left out: one page. Already read.',
   ].join('\n'));
 });
+
+test('a second send of a sampled page says so; a kept sample is named and not sent; buttons stay', async () => {
+  const { sendQuestion } = await tasks();
+  const again = sendQuestion({ readText: true, items: 1, leftOut: [],
+    subject: { files: 1, pages: 1, first: { name: 'Market poster.png', page: null } }, sends: [{
+      company: 'Lab server', source: 'polyscriptor', model: 'church-slavonic', modelName: 'Church Slavonic', items: 1, kinds: ['image'],
+      instruction: false, destination: 'http://127.0.0.1:8766', destinationClasses: ['loopback'], again: true,
+    }] });
+  assert.equal(again.message, 'Send Market poster.png to Lab server?');
+  assert.equal(again.detail, [
+    'One picture of this page leaves this Mac for Lab server (http://127.0.0.1:8766), to be read by the model Church Slavonic.',
+    'This page was sent to Lab server once already, for the sample. The run reads it afresh, so it is sent again.',
+    'The connection is not encrypted: others on the network could see the page.',
+    'This address is on this Mac. MultiWell cannot see what the server does with the page, so it asks as it does for any other server.',
+    'Nothing else is sent: no file name, no notes, no other page. You are asked again before every send.',
+  ].join('\n'));
+  assert.deepEqual([again.buttons, again.defaultId, again.cancelId], [['Cancel', 'Send one page'], 0, 0]);
+
+  const kept = sendQuestion({ readText: true, items: 3, leftOut: [{ reason: 'sample-kept', items: 1, kept: true }],
+    subject: { files: 1, pages: 3, first: { name: 'Parish register.pdf', page: 2 } }, sends: [{
+      company: 'Transkribus · READ-COOP', source: 'transkribus', model: '579509', modelName: 'Text Titan II', items: 3, kinds: ['pdf'],
+      instruction: false, destination: 'https://api.transkribus.org', destinationClasses: ['public'],
+    }] });
+  assert.equal(kept.message, 'Send 3 pages to Transkribus?');
+  assert.equal(kept.detail, [
+    'Pictures of 3 pages of Parish register.pdf leave this Mac for READ-COOP (Transkribus), to be read by the model Text Titan II.',
+    'This address is on the public internet.',
+    'Transkribus is a paid service. Each page sent uses credits from your READ-COOP account.',
+    'Nothing else is sent: no file name, no notes, no other page. You are asked again before every send.',
+    'Not sent again: one page already read as a sample. Its sample reading goes to Review results.',
+  ].join('\n'));
+  assert.deepEqual([kept.buttons, kept.defaultId, kept.cancelId], [['Cancel', 'Send 3 pages'], 0, 0]);
+  const several = sendQuestion({ readText: true, items: 3, leftOut: [{ reason: 'Already read.', items: 2 }, { reason: 'sample-kept', items: 2, kept: true }],
+    subject: { files: 1, pages: 3, first: { name: 'Parish register.pdf', page: 2 } }, sends: [{
+      company: 'Transkribus · READ-COOP', source: 'transkribus', model: '579509', items: 3, kinds: ['pdf'], destination: 'https://api.transkribus.org' }] });
+  assert.deepEqual(several.detail.split('\n').slice(-2), ['Left out: 2 pages. Already read.',
+    'Not sent again: 2 pages already read as samples. Their sample readings go to Review results.']);
+});

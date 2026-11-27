@@ -15,7 +15,7 @@ import { useModelWork } from './models-session';
 import { VaultStatus, type ProcessView } from './process-worklist';
 import type { VaultSession } from './vault-session';
 import { scopeEntries } from './files-scope-review';
-import type { ChangedFilesAsk } from './process-running';
+import { itemWords, type ChangedFilesAsk } from './process-running';
 import type { Blocker, Coverage, EmbedCover, RunItem, RunSummary, RunView, SearchPlan, TaskRow } from './tasks-api';
 import './session-styles.css';
 import './archive-desktop.css';
@@ -205,6 +205,13 @@ const runningState = () => document.querySelector('[data-running-state]')?.getAt
 const recoveryState = () => document.querySelector('[data-recovery-state]')?.getAttribute('data-recovery-state');
 
 async function checks() {
+  {
+    const reading = { task: { output: { kind: 'read_text' } } } as Pick<Parameters<typeof itemWords>[1], 'task'> as Parameters<typeof itemWords>[1];
+    const words = (reason: string | null) => itemWords({ path: 'a/b.png', state: 'done', reason }, reading, false);
+    check(words('Sample reading kept. The page was not sent again.') === 'Sample reading kept · not sent again', 'a kept sample row says it was not sent again');
+    check(words('Sample reading kept. The page was not read again.') === 'Sample reading kept · not read again', 'a kept local sample row says it was not read again');
+    check(words(null) === 'Read · waits for review' && words('Something else.') === 'Read · waits for review', 'other read rows are unchanged');
+  }
   const scene = async (name: string, ready: () => boolean, what: string) => { calls.length = 0; draw(name); check(await until(ready), `${name}: ${what}`); };
   const twoBars = (name: string) => check(document.querySelectorAll('.aw-bar').length === 1 && document.querySelectorAll('.mx-fbar').length === 1 && !document.querySelector('.mx-ban,.mw-banner'), `${name}: two top bars, no banner`);
   for (const [variant, heading, notice, primary] of [

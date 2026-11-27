@@ -84,6 +84,8 @@ class ReadTextComparisonTests(Base):
                          [(FAKE['source'], True), (OTHER['source'], True)])
         self.assertEqual(rows[0]['result']['recognition']['raster_revision'],
                          rows[1]['result']['recognition']['raster_revision'])
+        # Both readers run on this Mac: Run on this page reads the page again here.
+        self.assertEqual([row['pageRun'] for row in rows], ['reads', 'reads'])
 
     def test_interleaved_comparisons_keep_their_own_raster_until_leaving(self):
         with mock.patch.object(recognition, '_raster', wraps=recognition._raster) as render:

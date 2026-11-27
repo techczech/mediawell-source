@@ -332,7 +332,7 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None, resume
 
             recognition_work.keep_proposal(store, identity, run, field, cached | {'expectedActive': active},
                                            current_sample, record)
-            return ItemResult('done')
+            return ItemResult('done', reason=SAMPLE_KEPT)
         page = _recognition_page(store, run, row, identity, suffix, pdf)
         if ref.source == transkribus.SOURCE:
             transkribus.checked_raster(page)
@@ -528,6 +528,28 @@ def _recognition_skip(run, row, identity, ref, record):
     return None
 
 
+# A run that keeps a completed sample's reading says so on its row; the question counts such pages apart.
+SAMPLE_KEPT = 'Sample reading kept. The page was not sent again.'
+KEPT_ROW = 'sample-kept'
+
+
+def page_run_kind(candidate, item):
+    """What Run on this page will do with a sample's page, for the words under the sample: keep the reading ('keeps'),
+    send the page again ('sends') or read it again on this Mac ('reads'). None when the sample has no complete reading
+    or the model cannot be used. Only says what the run does; it decides nothing."""
+    result = item.get('result') or {}
+    if item.get('state') != 'done' or result.get('recognitionState') != 'complete':
+        return None
+    ref = ModelRef(**candidate['model'])
+    try:
+        info = model_info(ref)
+    except ModelRefused:
+        return None
+    if ref.source == transkribus.SOURCE:
+        return 'keeps'
+    return 'sends' if info.runs == LEAVES else 'reads'
+
+
 def _transkribus_sample(run, row, identity, ref):
     if ref.source != transkribus.SOURCE:
         return None
@@ -563,8 +585,10 @@ def _page_going(store, run, row, ref, info, pdf, resolutions):
         record = store.load(path)
         if recognition_work.run_kept(record, reading_field(number), run['id'], resumed=True):
             return None
-        if _recognition_skip(run, row, identity, ref, record) or _transkribus_sample(run, row, identity, ref):
+        if _recognition_skip(run, row, identity, ref, record):
             return None
+        if _transkribus_sample(run, row, identity, ref):
+            return KEPT_ROW
     page = _recognition_page(store, run, row, identity, os.path.splitext(path)[1].lower(), pdf)
     if ref.source == transkribus.SOURCE:
         transkribus.checked_raster(page)
@@ -645,7 +669,7 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, pdf):
         except _Paused:
             return halt(PREPARE_LATE if clock() > end else None)
         ledger.plan_items(run_id, entries, len(run['plan']['candidates']), run['task_id'] if run['plan'].get('paths') is not None else None)
-    rows, left, resolutions = [], {}, {}
+    rows, left, resolutions, kept = [], {}, {}, 0
     pending = ledger.pending(run_id)
     if pdf:
         pdf.plan(pending)
@@ -672,6 +696,9 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, pdf):
             reason = _reason(error)
             left[reason] = left.get(reason, 0) + 1
             continue
+        if going == KEPT_ROW:     # its sample reading goes to review: nothing of it is sent
+            kept += 1
+            continue
         if going is not None:
             rows.append({'seq': row['seq'], 'candidate': row['candidate'], 'path': row['path'], 'kind': row['kind'],
                          'source': ref.source, 'model': ref.id, 'fingerprint': going[0].fingerprint,
@@ -680,6 +707,9 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, pdf):
         return halt()
     if clock() > end:
         return halt(PREPARE_LATE)
-    ledger.prepared_send(run_id, rows, [{'reason': reason, 'items': count} for reason, count in sorted(left.items())])
+    left_out = [{'reason': reason, 'items': count} for reason, count in sorted(left.items())]
+    if kept:
+        left_out.append({'reason': KEPT_ROW, 'items': kept, 'kept': True})
+    ledger.prepared_send(run_id, rows, left_out)
     ledger.set_state(run_id, 'asking')
     update(state='idle', phase='', completed=len(pending), queued=len(pending))

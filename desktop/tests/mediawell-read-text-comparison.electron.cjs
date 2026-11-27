@@ -235,6 +235,7 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   assert.equal(task.output.kind, 'read_text');
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
   await click('Use this model for the task', '[aria-labelledby="sample-candidate-B"]');
+  await until(`document.querySelector('.pt-recognition-footer')?.textContent.includes('Run on this page sends this page to Fixture desk 2 again and reads it afresh. You are asked before it is sent.')`, 'the footer says the page is sent again');
   assert.deepEqual((await taskCall('get', task.id)).model, models[0], 'Selecting B stays in the draft.');
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
 
@@ -247,8 +248,13 @@ async function compareReadings({ window, runtime, support, root }, questions) {
     input.dispatchEvent(new Event('input', { bubbles: true }));
   })()`);
   await until(`[...document.querySelectorAll('.command-row button')].some(button => button.textContent === 'Run on this page')`, 'the page command');
+  const asked = questions.length;
   await key('Enter');
   await until(`document.querySelector('.pt-running h2')?.textContent === 'Finished: 1 page read'`, 'finished heading');
+  assert.equal(questions.length, asked + 1, 'Run on this page asks before the second send.');
+  assert.ok(questions.at(-1).detail.includes('This page was sent to Fixture desk 2 once already, for the sample. The run reads it afresh, so it is sent again.'));
+  assert.equal(questions.at(-1).buttons[1], 'Send one page');
+  assert.equal(await uploads('reader-b'), 3, 'The page run sends the page to Reading B exactly once more.');
   await until(`document.querySelector('.pt-running aside .vs-btn.pri')?.textContent === 'Review 1 reading'`, 'Review as the primary action');
   assert.ok(await js(`!document.querySelector('.pt-running').textContent.includes('Work in progress')`));
   await click('Review 1 reading', '.pt-running aside');
@@ -316,7 +322,8 @@ async function compareReadings({ window, runtime, support, root }, questions) {
     'Turn off Local only for Reading fixture?',
     ...[1, 1, 2, 2, 2, 2, 1].map(desk => `Send sample.png to Fixture desk ${desk}?`),
   ]);
-  assert.ok(questions.slice(1).every(question => question.detail.includes('the page may be passed on')));
+  assert.ok(questions.slice(1).every(question => question.detail.includes('This address is on this Mac. MultiWell cannot see what the server does with the page, so it asks as it does for any other server.')));
+  assert.deepEqual(questions.slice(1).map(question => question.detail.includes('once already, for the sample')), [false, false, false, false, false, true, false]);
   await until(`(() => {
     const toggle = [...document.querySelectorAll('label input[type=checkbox]')]
       .find(input => input.closest('label').textContent.trim() === 'Local only');

@@ -90,7 +90,7 @@ export function sendQuestion({ taskName, items, leftOut, sends, readText, retry,
     const page = subject?.first?.page;
     const name = items === 1 ? (file ? page == null ? file : `page ${page} of ${file}` : 'one page image') : `${items} pages`;
     const networks = {
-      loopback: 'This address is on this Mac but is set up as another machine, so the page may be passed on.',
+      loopback: 'This address is on this Mac. MultiWell cannot see what the server does with the page, so it asks as it does for any other server.',
       private: 'This address is on your local or private network.',
       public: 'This address is on the public internet.',
     };
@@ -102,6 +102,7 @@ export function sendQuestion({ taskName, items, leftOut, sends, readText, retry,
         : `Pictures of ${line.items} pages${subject?.files === 1 && file ? ` of ${file}` : subject?.files > 1 ? ` from ${subject.files} files` : ''} leave`;
       return [
         `${pictures} this Mac for ${recipient}, to be read by the model ${model}.`,
+        ...(line.again ? [`This page was sent to ${company(line)} once already, for the sample. The run reads it afresh, so it is sent again.`] : []),
         ...(line.instruction ? [`The transcription instruction is sent with ${one ? 'it' : 'them'}.`] : []),
         ...(Object.hasOwn(line, 'upstreamProvider') ? [line.upstreamProvider
           ? `OpenRouter passes the page on to ${line.upstreamProvider}.`
@@ -117,7 +118,10 @@ export function sendQuestion({ taskName, items, leftOut, sends, readText, retry,
         ...(paid ? ['Transkribus is a paid service. Each page sent uses credits from your READ-COOP account.'] : []),
         ...(retry ? ['The earlier send was not confirmed by the server. Sending again may read the page twice and, on a paid service, charge twice.'] : []),
         'Nothing else is sent: no file name, no notes, no other page. You are asked again before every send.',
-        ...leftOut.map(({ items: n, reason }) => `Left out: ${n === 1 ? 'one page' : `${n} pages`}. ${reason}`)].join('\n'),
+        ...leftOut.map(({ items: n, reason, kept }) => kept
+          ? n === 1 ? 'Not sent again: one page already read as a sample. Its sample reading goes to Review results.'
+            : `Not sent again: ${n} pages already read as samples. Their sample readings go to Review results.`
+          : `Left out: ${n === 1 ? 'one page' : `${n} pages`}. ${reason}`)].join('\n'),
       buttons: ['Cancel', retry ? 'Send again' : items === 1 ? 'Send one page' : `Send ${items} pages`], defaultId: 0, cancelId: 0,
     };
   }

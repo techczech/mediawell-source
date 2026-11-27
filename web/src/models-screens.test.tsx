@@ -21,6 +21,7 @@
 import { createRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ModelsScreen } from './models-screen';
+import { whatRunDoes } from './recognition-sample';
 import { ModelsSettingsPage } from './models-settings-page';
 import { ShelfScreen } from './model-shelf';
 import { FindScreen, locate } from './find-screen';
@@ -643,6 +644,21 @@ const media = async (value: string) => { const el = document.querySelector<HTMLS
 const setValue = (el: HTMLInputElement, value: string) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value); el.dispatchEvent(new Event('input', { bubbles: true })); };
 
 async function checks() {
+  {
+    const offer = (source: string, runs: string, label?: string) => ({ source, id: 'm', name: 'M', reads: ['image'], runs, provider: label ? null : 'Provider', issue: null,
+      ...(label ? { recognition_connection: { id: 'c', label, engine: 'E', material: [], scripts: [] } } : {}) }) as unknown as OfferedModel;
+    const rows: [Parameters<typeof whatRunDoes>[0], OfferedModel, string | null][] = [
+      ['keeps', offer('transkribus', 'leaves-this-mac', 'Transkribus'), 'Run on this page puts this reading in Review results. The page is not sent to Transkribus again and no more credits are used.'],
+      ['keeps', offer('polyscriptor', 'leaves-this-mac', 'Lab server'), 'Run on this page puts this reading in Review results. The page is not sent to Lab server again.'],
+      ['keeps', offer('mlx-recognition', 'this-mac'), 'Run on this page puts this reading in Review results. The page is not read again.'],
+      ['sends', offer('polyscriptor', 'leaves-this-mac', 'Lab server'), 'Run on this page sends this page to Lab server again and reads it afresh. You are asked before it is sent. The new reading may differ from the one above.'],
+      ['sends', offer('openai', 'leaves-this-mac'), 'Run on this page sends this page to Provider again and reads it afresh. You are asked before it is sent. The new reading may differ from the one above.'],
+      ['reads', offer('mlx-recognition', 'this-mac'), 'Run on this page reads the page again on this Mac. Nothing is sent. The new reading may differ from the one above.'],
+      [null, offer('polyscriptor', 'leaves-this-mac', 'Lab server'), null],
+      [undefined, offer('polyscriptor', 'leaves-this-mac', 'Lab server'), null],
+    ];
+    for (const [kind, model, words] of rows) check(whatRunDoes(kind, model) === words, `Sample footer for ${kind} on ${model.source}`);
+  }
   const scene = async (name: string, ready: string) => { calls.length = 0; sampled.length = 0; edits.length = 0; draw(name); check(await until(() => text().includes(ready)), `${name}: never showed "${ready}"`); if(name.startsWith('work-') || name.startsWith('process-')) check(await until(()=>!!document.querySelector('.pt-row button:not(:disabled)')),`${name}: task coverage did not load`); };
   const row = (id: string) => document.querySelector<HTMLElement>(`[data-outcome="${id}"]`);
   const rowText = (id: string) => (row(id)?.textContent ?? '').replace(/\s+/g, ' ');
@@ -766,6 +782,7 @@ async function checks() {
       'A reading with no geometry shows its text and connection');
     await click('Use this model for the task', 1);
     check(comparison()?.textContent?.includes('This task will use Church Slavonic.') === true, 'The comparison identifies the chosen model');
+    check(!comparison()?.querySelector('.pt-recognition-footer-words p'), 'A reading the engine has not described adds no second line to the footer');
     await click('Back to task');
     check([...document.querySelectorAll<HTMLSelectElement>('.pt-task-needs select')].some(node => node.value === `${PS_MODEL.source}:${PS_MODEL.id}`),
       'Returning to the task lifts the chosen model into its form');
