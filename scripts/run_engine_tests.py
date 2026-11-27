@@ -35,11 +35,19 @@ def discover():
     import unittest
 
     sys.path.insert(0, str(ROOT / 'tests'))
-    print('PAGING_MEASUREMENT isolated', flush=True)
-    unittest.main(module=None, argv=['unittest', 'test_browse_paging.PagingRoutes.test_large_append_selection_and_forged_pages',
-                                     '--durations', '10'], exit=False)
+    class PagingTiming(unittest.TextTestResult):
+        def addDuration(self, test, elapsed):
+            super().addDuration(test, elapsed)
+            if '.test_large_append_selection_and_forged_pages' in str(test):
+                print(f'PAGING_CASE_DURATION {elapsed:.3f}s', flush=True)
+
+    for method in ('probe_original_paging', 'test_large_append_selection_and_forged_pages'):
+        print('PAGING_MEASUREMENT isolated '+method, flush=True)
+        unittest.main(module=None, argv=['unittest', 'test_browse_paging.PagingRoutes.'+method,
+                                         '--durations', '10'], exit=False)
     print('PAGING_MEASUREMENT suite', flush=True)
-    result = unittest.main(module=None, argv=['unittest', 'discover', '-s', 'tests', '--durations', '10'],
+    runner = unittest.TextTestRunner(resultclass=PagingTiming, durations=10)
+    result = unittest.main(module=None, argv=['unittest', 'discover', '-s', 'tests'], testRunner=runner,
                            exit=False).result
     print(f'Engine suite: {result.testsRun} tests, {len(result.failures)} failures, '
           f'{len(result.errors)} errors, {len(result.skipped)} skipped', flush=True)
