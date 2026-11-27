@@ -12,7 +12,6 @@ class Draft(BaseModel):
     model_config = ConfigDict(extra='forbid')
     label: StrictStr = Field(max_length=80)
     origin: StrictStr = Field(max_length=64)
-    local: StrictBool
 
 
 class Probe(Draft):

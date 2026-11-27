@@ -33,7 +33,6 @@ const BLOCKER_FIELDS = ['operation', 'model', 'vaultId', 'taskName', 'state', 'p
 const KINDS = { text: 'text files', document: 'documents', image: 'pictures', pdf: 'PDFs', audio: 'audio', video: 'video' };
 const ALL_KINDS = Object.keys(KINDS);
 const VERBS = {
-  acceptSample: ['runId'],
   archiveItems: ['offset', 'tag', 'kinds'],
   reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
   list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId', 'runId'], sample: ['taskId', 'candidates', 'sampleTarget'],
@@ -51,7 +50,7 @@ export const RECORD_PLACE = [...RECORD_READS, 'organisations', 'saveOrganisation
 // Replies tied to the captured grant are checked again after decoding.
 export const STILL_HELD = ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations',
   'failures', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt', 'receipts', 'status',
-  'run', 'sample', 'retryItems', 'sampleResults', 'acceptSample', 'importPageXml', 'decidePageXml'];
+  'run', 'sample', 'retryItems', 'sampleResults', 'importPageXml', 'decidePageXml'];
 const MAX_RETRY = 512;
 const MAX_PATH = 4096;
 

@@ -5,7 +5,7 @@ type Model = {
   id: string; version: string; name: string; engine: string; ready: boolean;
   material: string[]; scripts: string[];
 };
-type Draft = { label: string; origin: string; local: false; key?: string };
+type Draft = { label: string; origin: string; key?: string };
 type Probe = Omit<Draft, 'key'> & { has_key: boolean; models: Model[] };
 type Connection = Probe & { id: string };
 type Connections = { connections: Connection[]; issue?: string };
@@ -19,7 +19,7 @@ export type PolyscriptorBridge = {
   (action: 'remove', input: { id: string }): Promise<Connections>;
 };
 
-const DEFAULT: Draft = { label: '', origin: 'http://127.0.0.1:8766', local: false };
+const DEFAULT: Draft = { label: '', origin: 'http://127.0.0.1:8766' };
 const NO_READY_MODELS = 'Connected, but no model is ready. Prepare a model that reads full pages on the server, then check again.';
 
 function Inventory({ models, inline = false }: { models: Model[]; inline?: boolean }) {

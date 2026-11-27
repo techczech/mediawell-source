@@ -30,23 +30,25 @@ function polyscriptorKey(keychain) {
   };
 }
 
+// A new connection is a label, an origin and an optional key. Every server needs permission to send a page,
+// loopback included, so there is no setting for where it runs.
 function draft(input, BrowseRefused) {
-  if (input.local !== false) {
+  if (Object.hasOwn(input, 'local')) {
     throw new BrowseRefused('Polyscriptor server connections require permission to send pages, including at a loopback address.');
   }
   if (!validOrigin(input.origin)) throw new BrowseRefused(BAD_ORIGIN);
   if (input.key && !input.origin.startsWith('https://') && !localOrigin(input.origin)) {
     throw new BrowseRefused('An API key is only sent over https://, unless the address is on this Mac. Change the address to https:// or remove the key.');
   }
-  if (Object.keys(input).some(key => !['label', 'origin', 'local', 'key'].includes(key)) ||
+  if (Object.keys(input).some(key => !['label', 'origin', 'key'].includes(key)) ||
       typeof input.label !== 'string' || !input.label.trim() || input.label.length > 80) {
     throw new BrowseRefused('Give this connection a name of up to 80 characters.');
   }
-  const { label, origin, local, key } = input;
+  const { label, origin, key } = input;
   if (key !== undefined && (typeof key !== 'string' || !KEY.test(key))) {
     throw new BrowseRefused('This does not look like a Polyscriptor API key. Paste the key again.');
   }
-  return { descriptor: { label, origin, local }, key };
+  return { descriptor: { label, origin }, key };
 }
 
 function installPolyscriptorIpc({ ipcMain, validate, runtime, keychain, changed, engineJson, BrowseRefused }) {

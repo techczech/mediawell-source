@@ -29,6 +29,7 @@ test('Settings saves a Polyscriptor key for this connection and origin only', as
     if (route.endsWith('/save')) {
       assert.equal(body.key, undefined);
       assert.equal(body.has_key, true);
+      assert.equal(Object.hasOwn(body, 'local'), false, 'new connections carry no location flag');
       const reply = await requestKey(body.id, body.origin);
       assert.ok((await reply.json()).key === secret);
       connection = { ...body, models: [] };
@@ -45,11 +46,13 @@ test('Settings saves a Polyscriptor key for this connection and origin only', as
   let changed = 0;
   installPolyscriptorIpc({ ipcMain: { handle: (_channel, callback) => { invoke = callback; } }, runtime, keychain, engineJson, BrowseRefused,
     validate: event => assert.equal(event, 'Settings'), changed: () => { changed++; } });
-  const draft = { label: 'Reading desk', origin, local: false, key: secret };
+  const draft = { label: 'Reading desk', origin, key: secret };
 
   await assert.rejects(invoke('other window', 'list'));
-  await assert.rejects(invoke('Settings', 'check', { ...draft, local: true }), BrowseRefused);
-  await assert.rejects(invoke('Settings', 'save', { ...draft, local: true }), BrowseRefused);
+  for (const local of [true, false]) {
+    await assert.rejects(invoke('Settings', 'check', { ...draft, local }), BrowseRefused);
+    await assert.rejects(invoke('Settings', 'save', { ...draft, local }), BrowseRefused);
+  }
   const invalidDrafts = [
     [{ origin: origin + '/page' }, "Enter the server's address as http:// or https://, then the host and the port, with nothing after the port. For example: http://127.0.0.1:8766"],
     [{ origin: 'http://192.0.2.1:8766' }, 'An API key is only sent over https://, unless the address is on this Mac. Change the address to https:// or remove the key.'],

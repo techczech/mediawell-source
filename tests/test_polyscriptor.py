@@ -156,7 +156,7 @@ class PolyscriptorFixture(Base):
         Image.new('RGB', (160, 100), 'white').save(self.photo)
         self.original = self.photo.read_bytes()
         self.path = f'{ONE}/{self.photo.name}'
-        self.draft = {'label': 'Reading desk', 'origin': self.origin, 'local': False}
+        self.draft = {'label': 'Reading desk', 'origin': self.origin}
         self.main = FakeMain()
         self.main.local_only[VAULT] = False
         self.main.policy_revision = 'fixture-policy-1'
@@ -208,6 +208,13 @@ class PolyscriptorFixture(Base):
     def confirm(self, question):
         return self.verb('grantSend', runId=question['runId'], nonce=question['nonce'])
 
+    def read_in_review(self, task):
+        """Run the task on its page, then accept the reading in Review."""
+        run = self.start_confirmed(task, ask='askRun')
+        self.assertEqual(self.work(run)['done'], 1)
+        self.accept_in_review(task['id'], self.path)
+        return run
+
     def start_confirmed(self, task, ask='askSample'):
         run, question = self.prepare(ask=ask, taskId=task['id'])
         self.confirm(question)
@@ -230,7 +237,7 @@ class PolyscriptorJourney(PolyscriptorFixture):
         self.assertNotIn(ref, ps.source.listing(None))
         self.assertEqual(self.server.requests, [])
         saved, = self.http.get(BASE).json()['connections']
-        self.assertFalse(saved['local'])
+        self.assertNotIn('local', saved)
         self.assertEqual(saved['models'][0]['ref'], {'id': ref.id, 'source': ref.source})
         self.assertEqual(self.settings('refresh', {'id': id}), saved)
         self.assertTrue(ps.connections()[id]['local'], 'refresh preserves existing task references')
@@ -275,7 +282,7 @@ class PolyscriptorJourney(PolyscriptorFixture):
         self.assertNotIn(self.photo.name.encode(), payload)
         self.assertNotIn(self.path.encode(), payload)
         self.assertIsNone(self.store().load(self.path))
-        self.verb('acceptSample', runId=run)
+        self.read_in_review(task)
         active = self.store().load(self.path).machine_entry('read_text')['active']
         self.assertEqual(active['recognition']['model_version'], MODEL['version'])
         self.assertEqual(active['recognition']['layout'], proposal['layout'])
@@ -311,9 +318,8 @@ class PolyscriptorJourney(PolyscriptorFixture):
     def test_refuses_local_mode_and_invalid_origins_before_contacting_server(self):
         self.settings('check', self.draft | {'local': None}, 422)
         self.settings('check', self.draft | {'origin': self.origin + '/path'}, 409)
-        checked = self.settings('check', self.draft | {'local': True}, 409)
-        self.assertIn('require permission', checked['detail'])
-        self.settings('save', self.draft | {'local': True, 'id': 'ps-' + 'a' * 32}, 409)
+        self.settings('check', self.draft | {'local': True}, 422)
+        self.settings('save', self.draft | {'local': True, 'id': 'ps-' + 'a' * 32}, 422)
         self.assertEqual(self.server.requests, [])
         self.assertEqual(self.http.get(BASE).json()['connections'], [])
 
@@ -375,9 +381,7 @@ Promise.all(JSON.parse(process.argv[1]).map(draft => invoke(null, 'check', draft
 
     def test_stop_timeout_provider_failure_lost_socket_and_wrong_model_leave_no_reading(self):
         task = self.task(self.add())
-        accepted = self.start_confirmed(task)
-        self.work(accepted)
-        self.verb('acceptSample', runId=accepted)
+        accepted = self.read_in_review(task)
         for mode, state, words in [('error', 'finished', 'failed'), ('gone', 'waiting', 'stopped responding'),
                                    ('mismatch', 'finished', 'answered for a different page or model'),
                                    ('wrong-image', 'finished', 'answered for a different page or model'),

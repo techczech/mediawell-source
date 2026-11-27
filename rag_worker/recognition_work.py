@@ -6,14 +6,19 @@ from hashlib import sha256
 import json
 
 from . import task_ledger as ledger
-from .recognition import VISION_REVISION
+from .recognition import READ_TEXT, VISION_REVISION
 from .pdf_pages import MAX_PAGES
 from .task_input import _reason_for, check_size, open_pdf
 from .source_handles import SourceRefused
-from .task_models import ItemFailed
+from .desktop_config import DesktopError
+from .task_models import ItemFailed, ModelUnavailable
 from .task_scope import listed, resolve
 from .task_store import TaskError, clean_scope
-from .vault_record import ConflictError, kind_for
+from .vault_record import ConflictError, RecordError, kind_for
+
+# What keeps one item out of a question or a plan: its own file, record, size or reader. Each has a
+# reason written for the person. Anything else is a fault in MultiWell, not in the item.
+LEFT_OUT = (ItemFailed, DesktopError, ModelUnavailable, OSError, MemoryError, RecordError)
 
 
 @dataclass(frozen=True)
@@ -118,6 +123,25 @@ class PdfRun:
             raise ItemFailed(_reason_for(error)) from None
 
 
+class ReadTextRun:
+    """What a Read text run carries through preparation and work. Its presence is the run mode: every
+    choice that belongs to Read text as a whole (planning that can stop, page authority on the send, the
+    egress gate, uncertainty after a send) asks whether there is one. Which file, page and identity check
+    applies is decided per row. The PDF page source exists for pictures-only runs too, and is only that."""
+
+    def __init__(self, store):
+        self.pdf = PdfRun(store)
+        self.resolutions = {}   # destination origin -> resolved addresses, while preparing
+
+    def close(self):
+        self.pdf.close()
+
+
+def read_text_run(store, run):
+    """The run's Read text context, or None for any other output. Every candidate has the task's output."""
+    return ReadTextRun(store) if run['plan']['candidates'][0]['output']['kind'] == READ_TEXT else None
+
+
 def targets(store, run, halted, reason_of, pdf):
     plan = run['plan']
     scope = plan['scope']
@@ -139,7 +163,7 @@ def targets(store, run, halted, reason_of, pdf):
                 check_size('pdf', entry.path, store.size_of(entry.path))
                 identity = pdf.identity(entry.path)
                 count = pdf.count(identity)
-            except Exception as error:  # one unreadable PDF must not stop the other originals
+            except LEFT_OUT as error:  # one unreadable PDF must not stop the other originals
                 found.append(Target(entry.path, 'pdf', reason=reason_of(error)))
                 continue
             halted()

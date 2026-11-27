@@ -139,7 +139,7 @@ class HelperReplay(PolyscriptorFixture):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         self.origin = f'http://127.0.0.1:{server.server_port}'
-        self.draft = {'label': 'Polyscriptor helper', 'origin': self.origin, 'local': False}
+        self.draft = {'label': 'Polyscriptor helper', 'origin': self.origin}
 
     def upstream_for(self, pages_per_child=helper.PAGES_PER_CHILD, **options):
         polyscriptor = ReplayedPolyscriptor()
@@ -165,14 +165,14 @@ class HelperReplay(PolyscriptorFixture):
         task = self.task(self.connect())
         run, settled, result = self.read(task)
         self.assertEqual(settled['done'], 1, result.get('reason'))
-        self.verb('acceptSample', runId=run)
+        self.read_in_review(task)
         active = self.store().load(self.path).machine_entry('read_text')['active']
         self.assertEqual(active['text'], '\n'.join(line['text'] for line in recorded_lines()))
         recognition = active['recognition']
         self.assertEqual((recognition['model_id'], recognition['model_version']), ('crnn-russian', self.upstream.expected.version))
-        upload, = self.polyscriptor.uploads
+        upload = self.polyscriptor.uploads[-1]     # the page run's upload, read for Review
         self.assertEqual(sha256(upload).hexdigest(), recognition['raster_revision'])
-        submitted, = self.polyscriptor.submissions
+        submitted = self.polyscriptor.submissions[-1]
         self.assertEqual(submitted, {'image_id': submitted['image_id'], 'seg_method': 'hpp', 'engine_config_overrides': {}})
         self.assertEqual(list(self.upstream.uploads.iterdir()), [])  # the page Polyscriptor wrote is gone
         self.checkpoint.write_bytes(b'weights C')  # the operator's folder may change; the helper reads its copy
@@ -419,7 +419,7 @@ class LiveHelper(PolyscriptorFixture):
     def setUp(self):
         super().setUp()
         self.origin = self.helper_origin
-        self.draft = {'label': 'Polyscriptor helper', 'origin': self.origin, 'local': False}
+        self.draft = {'label': 'Polyscriptor helper', 'origin': self.origin}
         self.photo = self.one / 'made-up-page.png'
         shutil.copyfile(_env('PAGE'), self.photo)
         self.original = self.photo.read_bytes()
@@ -431,7 +431,8 @@ class LiveHelper(PolyscriptorFixture):
     def read(self):
         self.settings('save', self.draft | {'id': 'ps-' + uuid4().hex})
         row = self.http.get('/api/desktop/polyscriptor').json()['connections'][-1]
-        run = self.start_confirmed(self.task(row))
+        self.live_task = self.task(row)
+        run = self.start_confirmed(self.live_task)
         return run, self.work(run), self.result(run)
 
     def test_0_start_up_refusals(self):
@@ -448,12 +449,12 @@ class LiveHelper(PolyscriptorFixture):
             self.assertEqual(refused.returncode, 2)
 
     def test_1_check_connection_and_read_a_page(self):
-        models = ps.check('Polyscriptor helper', self.origin, False)['models']
+        models = ps.check('Polyscriptor helper', self.origin)['models']
         print('check', json.dumps(models, ensure_ascii=False), flush=True)
         self.assertEqual([(row['id'], row['version'], row['ready']) for row in models], [('crnn-russian', self.version, True)])
         run, settled, result = self.read()
         self.assertEqual(settled['done'], 1, result.get('reason'))
-        self.verb('acceptSample', runId=run)
+        self.read_in_review(self.live_task)
         active = self.store().load(self.path).machine_entry('read_text')['active']
         recognition = active['recognition']
         print('read', json.dumps({'text': active['text'], **{key: recognition.get(key) for key in (
@@ -501,7 +502,7 @@ class LiveHelper(PolyscriptorFixture):
                 answer = other.post('/api/engine/load', json={'engine_name': engine, 'config': config})
                 print('hosted load', engine, answer.status_code, answer.text[:120], flush=True)
                 self.assertNotEqual(answer.status_code, 200)
-        models = ps.check('Polyscriptor helper', self.origin, False)['models']
+        models = ps.check('Polyscriptor helper', self.origin)['models']
         self.assertEqual([m['ready'] for m in models], [True])
 
     def test_3_uploads_are_private_and_removed_and_the_child_restarts_after_the_bound(self):
