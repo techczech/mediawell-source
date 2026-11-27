@@ -31,7 +31,7 @@ const VERBS = {
   archiveItems: ['offset', 'tag', 'kinds'],
   reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
   list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId', 'runId'], sample: ['taskId', 'candidates', 'sampleTarget'],
-  status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset', 'reason'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], receipt: ['taskId'], receipts: [], reask: ['taskId', 'path'],
+  status: ['runId'], pause: ['runId'], stop: ['runId', 'keepComparison'], failures: ['runId', 'offset', 'reason'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], receipt: ['taskId'], receipts: [], reask: ['taskId', 'path'],
   failureReasons: ['runId'], retryItems: ['taskId', 'runId', 'paths'], outstandingFailures: ['taskId', 'offset', 'reason'], outstandingReasons: ['taskId'],
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
   itemRecord: ['path', 'page'], recordStates: ['paths'],
@@ -269,8 +269,10 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
       // The ask and the native answer can return a run view without calling the plain verb.
       let { result: asked, epoch } = await send(id, ask, args);
       stillAsking(id, epoch);
-      // A declined page run must return to the comparison, which still holds its raster.
-      if (asked?.preparing === true && args.sampleRunId !== undefined) {
+      // The comparison screen needs the native answer for the side it just started.
+      const comparison = ask === 'askSample' && (args.sampleTarget?.compare === true ||
+        typeof args.sampleTarget?.compareRunId === 'string');
+      if (asked?.preparing === true && (args.sampleRunId !== undefined || comparison)) {
         const { runId } = asked;
         do {
           await new Promise(resolve => setTimeout(resolve, pollMs));
@@ -278,7 +280,7 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
           asked = await call(id, 'askStatus', { runId });
           stillAsking(id, epoch);
         } while (asked?.preparing === true);
-        if (asked?.ended) throw new BrowseRefused(asked.view?.reason || 'The page run could not be prepared.');
+        if (asked?.ended && !comparison) throw new BrowseRefused(asked.view?.reason || 'The page run could not be prepared.');
       }
       if (asked?.preparing === true) { follow(id, asked.runId); return { ...asked.view, preparing: true }; }
       if (asked?.asks !== true) return asked?.view ?? go();

@@ -14,6 +14,7 @@ async function readers(runtime, root) {
   const child = runtime.launch(runtime.spec.executable, [...runtime.spec.prefix, '-c', `
 import json
 import sys
+from pathlib import Path
 from threading import Event
 sys.path.insert(0, sys.argv[1])
 from tests.test_polyscriptor import fake_server, OFFER
@@ -23,10 +24,11 @@ def trace(model, method, route, status):
         print(json.dumps([model, method, route, status]), file=log)
 
 with fake_server(OFFER | {'id': 'reader-a', 'name': 'Reader A'}, 'Amber lighthouse', on_reply=trace) as (_, a):
-    with fake_server(OFFER | {'id': 'reader-b', 'name': 'Reader B'}, 'Cobalt harbour', on_reply=trace) as (_, b):
+    with fake_server(OFFER | {'id': 'reader-b', 'name': 'Reader B'}, 'Cobalt harbour', on_reply=trace) as (second, b):
+        second.before_poll = lambda: setattr(second, 'mode', 'error' if Path(sys.argv[3]).exists() else 'success')
         print(json.dumps([a, b]), flush=True)
         Event().wait()
-`, repo, path.join(root, 'fake-http.log')], { ...runtime.spec.env, SESSION_SEARCH_DATA: path.join(root, 'fake-data') });
+`, repo, path.join(root, 'fake-http.log'), path.join(root, 'reader-b-fails')], { ...runtime.spec.env, SESSION_SEARCH_DATA: path.join(root, 'fake-data') });
   return new Promise((resolve, reject) => {
     const lines = readline.createInterface({ input: child.stdout });
     const timer = setTimeout(() => finish(new Error('The fake readers did not start.')), 15_000);
@@ -53,8 +55,13 @@ async function compare(context) {
   const { dialog } = require('electron');
   const showMessageBox = dialog.showMessageBox;
   const questions = [];
+  let declinedB = false;
   dialog.showMessageBox = async (_window, question) => {
     questions.push(question);
+    if (question.message === 'Send sample.png to Fixture desk 2?' && !declinedB) {
+      declinedB = true;
+      return { response: 0 };
+    }
     const allowed = question.message === 'Turn off Local only for Reading fixture?' ||
       /^Send sample\.png to Fixture desk [12]\?$/.test(question.message);
     return { response: allowed ? 1 : 0 };
@@ -132,7 +139,7 @@ async function compareReadings({ window, runtime, support, root }, questions) {
     const content = await js(`(() => {
       const screen = document.querySelector(${JSON.stringify(selector)}).cloneNode(true);
       screen.querySelectorAll('.vf-places, .mx-fbar').forEach(node => node.remove());
-      return screen.textContent.replaceAll(/Candidate [AB]|Choose a candidate for this task\./g, '');
+      return screen.textContent;
     })()`);
     assert.doesNotMatch(content, /\b(candidate|proposal|proposed|reject(ed)?|triage)\b/i);
   };
@@ -204,13 +211,30 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   assert.equal(rasterCount(), 0, 'Back releases the first comparison raster.');
   await firstReading();
   await select('.pt-recognition-controls select', JSON.stringify([models[1].source, models[1].id]));
-  await click('Compare another model');
-  await until(`document.querySelector('[aria-labelledby="sample-candidate-B"]')?.textContent.includes('Cobalt harbour')`, 'the second reading');
+  const b = '[aria-labelledby="sample-candidate-B"]';
+  const failureMarker = path.join(root, 'reader-b-fails');
+  const uploads = async model => (await fs.readFile(path.join(root, 'fake-http.log'), 'utf8')).trim().split('\n')
+    .map(line => JSON.parse(line)).filter(([reader, method, route]) =>
+      reader === model && method === 'POST' && route === '/api/image/upload').length;
+  const firstUploadCount = await uploads('reader-a');
+  await click('Read with this model', b);
+  await until(`document.querySelector(${JSON.stringify(b)})?.textContent.includes('Not sent. You said no to sending this page to Fixture desk 2.')`, 'declined Reading B');
+  assert.equal(await uploads('reader-b'), 0);
+  await fs.writeFile(failureMarker, 'fail');
+  await click('Ask again', b);
+  await until(`[...document.querySelectorAll(${JSON.stringify(b + ' button')})].some(button => !button.disabled && button.textContent === 'Try again')`, 'failed Reading B');
+  assert.equal(await uploads('reader-b'), 1);
+  await fs.rename(failureMarker, path.join(root, 'reader-b-failed'));
+  await click('Try again', b);
+  await until(`document.querySelector(${JSON.stringify(b)})?.textContent.includes('Cobalt harbour')`, 'the second reading');
+  assert.equal(await uploads('reader-a'), firstUploadCount, 'Retrying leaves Reading A and its upload untouched.');
+  assert.equal(await uploads('reader-b'), 2);
+  assert.equal(rasterCount(), 1, 'Both sides and their retries share one prepared page.');
   assert.ok(await js(`document.querySelector('[aria-labelledby="sample-candidate-A"]')?.textContent.includes('Amber lighthouse')`));
   const [task] = await taskCall('list');
   assert.equal(task.output.kind, 'read_text');
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
-  await click('Use this one', '[aria-labelledby="sample-candidate-B"]');
+  await click('Use this model for the task', '[aria-labelledby="sample-candidate-B"]');
   assert.deepEqual((await taskCall('get', task.id)).model, models[0], 'Selecting B stays in the draft.');
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
 
@@ -236,6 +260,7 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   })()`, 'the full-width original beside the reading');
   assert.equal(await js(`document.querySelectorAll('.aw-bar, .mx-fbar').length`), 2, 'Only the two existing bars sit above Review.');
   await readTextWords('[aria-label="Review results"]');
+  await until(`[...document.querySelectorAll('.tq-list .tq-tag')].some(tag => tag.textContent === 'Waits for review')`, 'the reading waiting state');
   const pending = (await taskCall('reviewItems', task.id)).items;
   assert.deepEqual(pending.map(item => item.path), [picture], 'Only the sampled picture reached Review.');
   assert.deepEqual((await taskCall('itemRecord', picture)).accepted, []);
@@ -289,7 +314,7 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   assert.deepEqual(await fs.readFile(path.join(originals, 'sample.png')), photo);
   assert.deepEqual(questions.map(question => question.message), [
     'Turn off Local only for Reading fixture?',
-    ...[1, 1, 2, 2, 1].map(desk => `Send sample.png to Fixture desk ${desk}?`),
+    ...[1, 1, 2, 2, 2, 2, 1].map(desk => `Send sample.png to Fixture desk ${desk}?`),
   ]);
   assert.ok(questions.slice(1).every(question => question.detail.includes('the page may be passed on')));
   await until(`(() => {

@@ -45,7 +45,7 @@ const calls: string[] = [];
 /** What `sample` was asked to try and what `edit` was asked to change, in order. */
 const sampled: unknown[][] = [], sampleTargets: {path: string; page?: number}[] = [], edits: { id: string; changes: Partial<TaskSpec> }[] = [];
 type SampleAnswer = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; secondReadingFails?: boolean; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; readingRecord?: Record<string, AcceptedEntry>; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; withheld?: WithheldModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
+type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; secondReadingFails?: boolean; declineSecondReading?: boolean; recoverFirstReading?: SampleAnswer['items'][number]['result']; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; readingRecord?: Record<string, AcceptedEntry>; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; withheld?: WithheldModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
 const kinds = (a: number, v: number, i: number, p: number, d: number): Coverage['kinds'] => ({
   audio: { items: a, recorded: 0, fields: {}, waiting: 0 }, video: { items: v, recorded: 0, fields: {}, waiting: 0 }, image: { items: i, recorded: 0, fields: {}, waiting: 0 },
@@ -56,6 +56,7 @@ const task = (name: string, scope: string[], model: { source: string; id: string
 const run = (state: string, done: number, remaining: number, over: Record<string, unknown> = {}) => ({ runId: 'run1', taskId: 'x', mode: 'run' as const, state, reason: null, review: true, total: done + remaining, done, skipped: 0, failed: 0, remaining, sent: null, createdAt: '2026-10-29', finishedAt: state === 'finished' ? '2026-10-30T12:00:00Z' : null, ...over });
 const PS_CONNECTION = 'ps-' + '1'.repeat(32);
 const PS_MODEL = { source: 'polyscriptor', id: PS_CONNECTION + '/' + '2'.repeat(32) };
+const PS_ALTERNATIVE = { ...PS_MODEL, id: `${PS_MODEL.id}-third` };
 const PS_INVENTORY = [{ id: 'slavonic', version: 'checkpoint-1', name: 'Church Slavonic', engine: 'CRNN-CTC',
   ready: true, material: ['handwriting'], scripts: ['Cyrillic'] }];
 const OCR = { source: 'mlx-recognition', id: 'ocr-' + 'a'.repeat(32) };
@@ -79,7 +80,7 @@ function world(name: string): World {
     emb: { kinds: { audio: { items: 220, embedded: 0, changed: 0, waiting: 220, places: 0, words: 0 }, image: { items: 610, embedded: 100, changed: 0, waiting: 510, places: 100, words: 0 }, pdf: { items: 260, embedded: 190, changed: 0, waiting: 70, places: 400, words: 120 }, document: { items: 190, embedded: 0, changed: 0, waiting: 190, places: 0, words: 0 } }, total: { items: 1280, embedded: 290, changed: 0, waiting: 990, places: 500, words: 120 }, removed: 0, compatible: true },
     plan: { items: 1280, toDo: { audio: 220, image: 510, pdf: 70, document: 190 }, coverage: null as never, blocked: null, model: { name: 'Recording search', status: 'ready', sizeBytes: 1.5 * GB, downloadBytes: 0 }, time: { measured: false, items: 990 }, runs: 'this-mac', leaves: false, rebuild: { needed: false, vectors: 500, cost: '' } },
   };
-  if (name === 'task-read-text') {
+  if (name === 'task-read-text' || name === 'task-read-text-retry') {
     w.offered.push({ ...OCR, name: OCR_MODEL.name, reads: ['image'], runs: 'this-mac', provider: null, issue: null, outputs: ['read_text'] },
       { ...PS_MODEL, name: 'Church Slavonic', reads: ['image'], runs: 'this-mac', provider: null, issue: null, outputs: ['read_text'],
         recognition_connection: { id: PS_CONNECTION, label: 'Reading desk', engine: 'CRNN-CTC', material: [], scripts: [] } });
@@ -88,6 +89,15 @@ function world(name: string): World {
         result: { text: '<b>Amber lighthouse</b>\nPaper boat', method: 'engine',
           recognition: { engine: 'MLX-VLM', model_id: OCR_MODEL.repo, model_version: OCR_REVISION,
             instruction_revision: 'paddleocr_vl-text-1', destination: 'This Mac', completed_at: '2026-11-22T12:00:00Z' } } }] };
+  }
+  if (name === 'task-read-text-retry' && w.sample) {
+    const first = w.sample.items[0];
+    w.recoverFirstReading = first.result;
+    w.sample.done = 0;
+    w.sample.failed = 1;
+    Object.assign(first, { state: 'failed', reason: 'The first reader could not read this page.', result: null });
+    const second = w.offered.find(offer => offer.id === PS_MODEL.id)!;
+    w.offered.push({ ...second, id: PS_ALTERNATIVE.id, name: 'Third reader' });
   }
   if (name === 'task-remote-read-text') {
     w.localOnly = false;
@@ -395,13 +405,23 @@ window.archiveDesktop = {
       }
       if (W.sample && sampleTarget && 'compareRunId' in sampleTarget && candidates) {
         const first = W.sample.items[0];
-        W.sample = { ...W.sample, done: W.secondReadingFails ? 1 : 2, failed: W.secondReadingFails ? 1 : 0,
-          candidates: [W.sample.candidates[0], ...(structuredClone(candidates) as SampleAnswer['candidates'])],
-          items: [first, { ...first, candidate: 1, state: W.secondReadingFails ? 'failed' : 'done',
-            reason: W.secondReadingFails ? 'The model timed out.' : null,
-            result: W.secondReadingFails ? null : { text: 'First line\nSecond line', method: 'vision_transcription',
-              recognition: { engine: 'CRNN-CTC', model_id: PS_MODEL.id, model_version: 'fixture-1',
+        const [requested] = structuredClone(candidates) as SampleAnswer['candidates'];
+        if (requested.model.id === OCR.id && W.recoverFirstReading) {
+          Object.assign(first, { state: 'done', reason: null, result: W.recoverFirstReading });
+          W.sample.done = 1;
+          W.sample.failed = 0;
+          return structuredClone(W.sample);
+        }
+        const failed = W.secondReadingFails || W.declineSecondReading;
+        W.sample = { ...W.sample, done: failed ? 1 : 2, failed: failed ? 1 : 0,
+          candidates: [W.sample.candidates[0], requested],
+          items: [first, { ...first, candidate: 1, state: failed ? 'failed' : 'done',
+            reason: W.declineSecondReading ? 'Cancelled. Nothing was sent.' : failed ? 'The model timed out.' : null,
+            result: failed ? null : { text: requested.model.id === PS_ALTERNATIVE.id ? 'Third reader’s words' : 'First line\nSecond line',
+              method: 'vision_transcription',
+              recognition: { engine: 'CRNN-CTC', model_id: requested.model.id, model_version: 'fixture-1',
                 instruction_revision: 'fixture-1', destination: 'This Mac', completed_at: '2026-11-22T12:00:00Z' } } }] };
+        if (W.declineSecondReading) return { ...W.sample, cancelled: true as const };
       } else if (W.sample && candidates) {
         W.sample = { ...W.sample, candidates: structuredClone(candidates) as SampleAnswer['candidates'],
           items: W.sample.items.filter(item => item.candidate < candidates.length).map(item => ({ ...item, state: 'done', reason: null, result: item.result ?? { text: 'A new candidate description.' } })) };
@@ -599,7 +619,7 @@ function draw(scene: string) {
     onMakeSearchable={() => { calls.push('makeSearchable?'); }} onReviewCategories={id => { calls.push(`triage:${id}`); }} />);
   else if (scene.startsWith('explore-')) wrap(<ExploreHarness browse={exploreBrowse()} shell={shellOf()} initial={scene === 'explore-names' ? 'canal' : scene === 'explore-none' ? 'zeppelin' : 'bridge'}
     initialMethod={scene === 'explore-words' ? 'words' : scene === 'explore-names' ? 'names' : 'meaning'} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}`); }} onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
-  else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-') || scene.startsWith('compare-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : scene === 'task-read-text-withheld' ? { at: 'task', taskId: 'read-the-notices' } : scene === 'task-waiting' ? { at: 'task', taskId: 'describe-pictures' } : scene === 'task-read-text' ? { at: 'task' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : scene.startsWith('compare-') ? { at: 'compare', taskId: 'describe-pictures', runId: 'sample-one' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
+  else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-') || scene.startsWith('compare-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : scene === 'task-read-text-withheld' ? { at: 'task', taskId: 'read-the-notices' } : scene === 'task-waiting' ? { at: 'task', taskId: 'describe-pictures' } : ['task-read-text', 'task-read-text-retry'].includes(scene) ? { at: 'task' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : scene.startsWith('compare-') ? { at: 'compare', taskId: 'describe-pictures', runId: 'sample-one' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
   else if (scene.startsWith('shelf-')) wrap(<ShelfScreen shell={shellOf()} focusId={null} onBack={() => { calls.push('back'); }} onProcessing={() => { calls.push('processing'); }} />);
   else wrap(<ExploreHarness browse={browseOf()} shell={shellOf()} initial={scene === 'find-this' ? 'interview' : 'attention and memory'} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}:${h?.place.start ?? h?.place.page ?? ''}`); }}
     onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${id.slice(-1)}:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
@@ -733,18 +753,18 @@ async function checks() {
   const chosenScope = W.tasks.find(task => task.output.kind === 'read_text')?.scope;
   check(chosenScope?.type === 'kind' && JSON.stringify(chosenScope.kinds) === JSON.stringify(['image', 'pdf']) && sampleTargets.at(-1)?.path === SAMPLE_PICTURES[1].path, 'Trying a chosen picture retains the task’s mixed scope');
   const comparison = () => document.querySelector('[aria-label="Try on a sample"]');
-  const readyToCompare = await until(() => !!comparison()?.querySelector('img') && buttons('Use this one').length === 1);
-  check(readyToCompare, 'Comparison presents the source and Candidate A alongside Candidate B');
+  const readyToCompare = await until(() => !!comparison()?.querySelector('img') && buttons('Use this model for the task').length === 1);
+  check(readyToCompare, 'Comparison presents the source and Reading A alongside Reading B');
   check(comparison()?.textContent?.includes('second.jpg') === true, 'Comparison identifies the selected picture');
   check(comparison()?.textContent?.includes('<b>Amber lighthouse</b>\nPaper boat') === true && !comparison()?.querySelector('p b'),
     'Comparison preserves literal model text and line breaks');
   check(buttons('Accept reading').length === 0 && !calls.some(call => call.startsWith('acceptSample:')), 'Comparison offers no direct acceptance');
   if (readyToCompare) {
-    await click('Compare another model');
-    check(await until(() => buttons('Use this one').length === 2), 'Both completed readings can be selected');
+    await click('Read with this model');
+    check(await until(() => buttons('Use this model for the task').length === 2), 'Both completed readings can be selected');
     check(comparison()?.textContent?.includes('First line\nSecond line') === true && comparison()?.textContent?.includes('Reading desk · this Mac') === true,
       'A reading with no geometry shows its text and connection');
-    await click('Use this one', 1);
+    await click('Use this model for the task', 1);
     check(comparison()?.textContent?.includes('This task will use Church Slavonic.') === true, 'The comparison identifies the chosen model');
     await click('Back to task');
     check([...document.querySelectorAll<HTMLSelectElement>('.pt-task-needs select')].some(node => node.value === `${PS_MODEL.source}:${PS_MODEL.id}`),
@@ -767,17 +787,52 @@ async function checks() {
   await delay(60);
   await click(buttons('Try on a sample').length ? 'Try on a sample' : 'Try on one PDF page');
   check(sampleTargets.at(-1)?.path === SAMPLE_PICTURES[2].path && sampleTargets.at(-1)?.page === 1, 'Trying a PDF submits one page separately from the saved scope');
-  if (await until(() => buttons('Use this one').length > 0)) {
+  if (await until(() => buttons('Use this model for the task').length > 0)) {
     W.secondReadingFails = true;
-    await click('Compare another model');
-    check(await until(() => comparison()?.textContent?.includes('The model timed out.') === true), 'The failed reading is confined to its own candidate');
-    check(comparison()?.textContent?.includes('Amber lighthouse') === true && buttons('Use this one').length === 1, 'Candidate A can still be used after Candidate B times out');
-    await click('Use this one');
+    await click('Read with this model');
+    check(await until(() => comparison()?.textContent?.includes('The model timed out.') === true), 'The failed reading is confined to its own panel');
+    check(comparison()?.textContent?.includes('Amber lighthouse') === true && buttons('Use this model for the task').length === 1, 'Reading A can still be used after Reading B times out');
+    W.secondReadingFails = false;
+    W.declineSecondReading = true;
+    await click('Try again');
+    check(await until(() => text().includes('Not sent. You said no to sending this page to Reading desk.') &&
+      buttons('Ask again').some(button => !button.disabled)), 'Declining a send settles Reading B and offers Ask again');
+    check(buttons('Stop').length === 0, 'No Stop control remains after declining the send');
+    W.declineSecondReading = false;
+    await click('Ask again');
+    check(await until(() => buttons('Use this model for the task').length === 2), 'Reading B can be tried again without losing Reading A');
+    await click('Use this model for the task');
     await click('Run on this page');
     check(calls.includes('run:new-task:page:sample-one') && calls.includes('view:running'), 'Run on this page uses the queue with the sample page');
   } else {
     check(false, 'The comparison offers the PDF reading and can queue the chosen model on that page');
   }
+  await scene('task-read-text-retry', 'Define the work');
+  select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
+  await delay(60);
+  select(document.querySelector<HTMLSelectElement>('.pt-task-needs label:first-of-type select')!, 'local');
+  await delay(60);
+  select(document.querySelector<HTMLSelectElement>('.pt-task-needs label:last-of-type select')!, `${OCR.source}:${OCR.id}`);
+  await delay(60);
+  await click('Try on a sample');
+  check(await until(() => text().includes('The first reader could not read this page.') &&
+    buttons('Try again').some(button => !button.disabled)), 'Failed Reading A offers Try again in its panel');
+  await click('Try again');
+  check(await until(() => comparison()?.textContent?.includes('Amber lighthouse') === true), 'Retrying Reading A keeps its sample view');
+  await click('Read with this model');
+  check(await until(() => buttons('Use this model for the task').length === 2), 'The second reading is ready to choose');
+  await click('Use this model for the task', 1);
+  select(document.querySelector<HTMLSelectElement>('.pt-recognition-controls select')!,
+    JSON.stringify([PS_ALTERNATIVE.source, PS_ALTERNATIVE.id]));
+  await delay(60);
+  await click('Read with this model');
+  check(await until(() => comparison()?.textContent?.includes('Third reader’s words') === true &&
+    comparison()?.textContent?.includes('Choose the model this task should use.') === true),
+    'Replacing the chosen Reading B clears the choice and shows only the new Reading B');
+  check(comparison()?.textContent?.includes('Amber lighthouse') === true && buttons('Run on this page')[0]?.disabled === true,
+    'Replacing Reading B keeps Reading A and requires a new choice');
+  check(sampled.at(-1)?.length === 1 && JSON.stringify(sampled.at(-1)).includes(PS_ALTERNATIVE.id),
+    'The replacement asks for only the third model');
   // Process and triage: real task configuration and review, no implicit run.
   await scene('work-fresh', 'Process and triage');
   check(document.querySelectorAll('.pt-row').length === 4, 'one worklist contains the four starter outcomes');

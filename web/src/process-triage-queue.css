@@ -21,7 +21,7 @@
 .mw-app .tq-list li.on .tq-pick{font-weight:650}
 .tq-tag{flex:none;font-size:11px;padding:1px 6px;border-radius:3px;background:var(--surface);border:1px solid var(--line);color:var(--muted)}
 .tq-tag.accepted{background:#e8f4ec;border-color:var(--green);color:var(--green)}
-.tq-tag.conflict,.tq-tag.refused{background:#fbf3df;border-color:#b39149;color:#6d5521}
+.tq-tag.conflict,.tq-tag.refused,.tq-tag.waiting{background:#fbf3df;border-color:#b39149;color:#6d5521}
 .tq-pane{min-width:0}
 .tq-compare{display:grid;grid-template-columns:1fr 1fr;gap:16px}
 .tq-record{display:flex;flex-direction:column;gap:12px;min-width:0}
@@ -42,7 +42,7 @@
 .tq-empty .vs-btn+.vs-btn{margin-left:6px}
 :root[data-theme=dark] .tq-note{background:#3a3222;border-color:#6b5a35}
 :root[data-theme=dark] .tq-tag.accepted{background:#1f3a2b}
-:root[data-theme=dark] .tq-tag.conflict,:root[data-theme=dark] .tq-tag.refused{background:#3a2b22;color:#f0c9ad}
+:root[data-theme=dark] .tq-tag.conflict,:root[data-theme=dark] .tq-tag.refused,:root[data-theme=dark] .tq-tag.waiting{background:#3a2b22;color:#f0c9ad}
 @media(max-width:1000px){.tq-layout{grid-template-columns:1fr}.tq-compare{grid-template-columns:1fr}}
 
 .tq-reading { white-space: pre-wrap; overflow-wrap: anywhere; }

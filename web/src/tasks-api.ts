@@ -93,7 +93,7 @@ export type TaskBridge = {
   receipt?(vault: string, task: string): Promise<Receipt>;
   receipts?(vault: string): Promise<{ receipts: Record<string, Receipt | { error: string }> }>;
   pause(vault: string, run: string): Promise<RunView>;
-  stop(vault: string, run: string): Promise<RunView>;
+  stop(vault: string, run: string, keepComparison?: true): Promise<RunView>;
   coverage(vault: string): Promise<Coverage>;
   searchPlan(vault: string): Promise<SearchPlan>;
   searchReadiness(vault: string): Promise<SearchReadiness>;
@@ -610,7 +610,8 @@ const RUN_STATE_WORDS: Record<string, string> = { starting: 'running now', runni
 export function receiptCard(task: TaskRow, receipt: Receipt): ReceiptCard {
   const { scope, completed, accepted, awaiting, rejected, remaining, failed, latestRun: run } = receipt;
   const kinds = kindsOfScope(task.scope), [one, many] = kinds ? unitOf(kinds) : ['item', 'items'];
-  const made = MADE[task.output.kind] ?? 'results';
+  const reading = task.output.kind === 'read_text';
+  const made = reading ? 'readings' : MADE[task.output.kind] ?? 'results';
   const base = { taskId: task.id, name: task.name };
   if (!receipt.everRan) return { ...base, state: 'saved', heading: 'Task saved for later',
     says: receipt.sampleOnly ? 'Nothing ran. Trying a sample did not add anything to the record.' : 'Nothing ran. Nothing from this task is in the record.',
@@ -621,22 +622,23 @@ export function receiptCard(task: TaskRow, receipt: Receipt): ReceiptCard {
   const reviewed = receipt.review || awaiting > 0;
   const rows: [string, string][] = [['Completed', `${count(completed)} of ${noun(scope, one, many)}`],
     [reviewed ? 'Accepted into records' : 'Written into records', count(accepted)],
-    ...(reviewed ? [[task.output.kind === 'read_text' ? 'Readings waiting for review' : 'Awaiting review', count(awaiting)] as [string, string]] : []),
-    ...(rejected ? [['Rejected', count(rejected)] as [string, string]] : []),
+    ...(reviewed ? [[reading ? 'Readings waiting for review' : 'Awaiting review', count(awaiting)] as [string, string]] : []),
+    ...(rejected ? [[reading ? 'Discarded' : 'Rejected', count(rejected)] as [string, string]] : []),
     ['Remaining to process', count(remaining)], ['Still failing', count(failed)]];
   const when = run ? new Date(run.finishedAt ?? run.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : '';
-  const says = run ? `Last run ${when} · ${RUN_STATE_WORDS[run.state] ?? run.state} · latest acknowledged results` : 'Results are in the record; no run of this task is listed.';
+  const says = run ? `Last run ${when} · ${RUN_STATE_WORDS[run.state] ?? run.state} · ${reading ? 'latest readings' : 'latest acknowledged results'}`
+    : reading ? 'Readings are in the record. No run of this task is listed.' : 'Results are in the record; no run of this task is listed.';
   if ((run ?? task.lastRun)?.onRequest) return { ...base, state: 'reopen', heading: task.name,
     says: run?.done === 1 ? `Last run ${when}: 1 page read on request.` : says, rows,
     actions: [{ do: 'task', label: 'Open the task', taskId: task.id },
       ...(awaiting ? [{ do: 'review' as const, label: `Review ${noun(awaiting, 'reading')}`, taskId: task.id }] : [])] };
   // All reviewed: everything in the scope has a decided result. Completed counts waiting proposals too, so done needs none.
   if (!going && completed > 0 && completed === scope && awaiting === 0) return { ...base, state: 'done',
-    heading: `${noun(accepted, MADE_ONE[task.output.kind] ?? 'result', made)} ${receipt.review ? 'accepted' : 'in the record'}`,
+    heading: `${noun(accepted, reading ? 'reading' : MADE_ONE[task.output.kind] ?? 'result', made)} ${receipt.review ? 'accepted' : 'in the record'}`,
     says: `${says}. Model provenance is in readable records. Search coverage is checked separately.`, rows,
     actions: [{ do: 'searchable', label: 'Check search coverage' }] };
   const actions: ProcessAction[] = [];
-  if (awaiting) actions.push({ do: 'review', label: `Review ${noun(awaiting, 'proposal')}`, taskId: task.id });
+  if (awaiting) actions.push({ do: 'review', label: `Review ${noun(awaiting, reading ? 'reading' : 'proposal')}`, taskId: task.id });
   if (remaining && !going) actions.push({ do: 'resume', label: `Resume remaining ${count(remaining)}`, taskId: task.id });
   return { ...base, state: 'reopen', heading: task.name, says, rows, actions };
 }
