@@ -7,7 +7,6 @@ const http = require('node:http');
 const assert = require('node:assert/strict');
 const { execFile } = require('node:child_process');
 const { EventEmitter } = require('node:events');
-const { watch } = require('node:fs');
 const { promisify } = require('node:util');
 const { validateSender, requestHeaders, bootstrapURL } = require('../archive-security.cjs');
 const { ArchiveMediaWindows } = require('../archive-media.cjs');
@@ -21,18 +20,6 @@ const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 async function waitFor(check) {
   for (let i = 0; i < 100; i++) { if (await check()) return; await delay(50); }
   throw new Error('The hidden shell did not reach the expected state.');
-}
-// Check the machine's directory notification separately from the settings store.
-// In a Studio SSH run the OS can save the atomic rename without delivering a watch event.
-async function receivesRename(directory) {
-  const name = 'shell-watch-control';
-  let delivered = false;
-  const watcher = watch(directory, (_event, filename) => { if (filename === name) delivered = true; });
-  try {
-    await fs.writeFile(path.join(directory, name + '.next'), 'synthetic watch control');
-    await fs.rename(path.join(directory, name + '.next'), path.join(directory, name));
-    return await waitFor(() => delivered).then(() => true, () => false);
-  } finally { watcher.close(); }
 }
 let window, server, shared, media, demoWindow;
 let failure;
@@ -170,16 +157,14 @@ app.whenReady().then(async () => {
   await waitFor(() => js('document.documentElement.dataset.theme === "dark"'));
   shared.host.openSettingsWindow('appearance');
   assert.equal(shared.host.settingsWindow(), settings);
-  const watched = await receivesRename(path.join(state, 's', 'preferences'));
-  if (!watched) console.log('MEDIAWELL_SHELL_SKIP Native Settings watcher: the directory rename control delivered no event.');
-  const afterCliWrite = async () => { if (!watched) await shared.store.reload(); };
+  await settings.webContents.executeJavaScript(`window.bridleSettings.onChanged(view => {
+    if (view.state.settings.dimensions === 512) window.receivedCliDimensions = true;
+  }); true`);
   const cli = await cliSettings(['set', 'dimensions', '512']);
   assert.equal(JSON.parse(cli.stdout).changed, true, 'The CLI saved a new value.');
-  await afterCliWrite();
-  await waitFor(() => settings.webContents.executeJavaScript('window.bridleSettings.view().then(v=>v.state.settings.dimensions===512)'));
+  await waitFor(() => settings.webContents.executeJavaScript('window.receivedCliDimensions === true'));
   await waitFor(() => js('window.archiveDesktop.shellState().then(v=>v.settings.dimensions===512)'));
-  passed.push(watched ? 'own-window Settings stays singleton and receives live CLI changes'
-    : 'own-window Settings stays singleton and receives CLI changes after a checked store reload');
+  passed.push('own-window Settings stays singleton and receives the live CLI change through its subscription');
   assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.view()')).appInfo.version, app.getVersion());
   assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.set("remote_url","https://synthetic.example")')).ok, true);
   assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.setSecret("remote_token","synthetic-ui-secret")')).ok, true);
@@ -216,7 +201,6 @@ app.whenReady().then(async () => {
   assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.set("generation_consent",true)')).ok,true);
   assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.set("ollama_model","other:latest")')).ok,false);
   await cliSettings(['set', 'embedding_route', 'local'], 'hidden-role-test');
-  await afterCliWrite();
   await waitFor(()=>settings.webContents.executeJavaScript('window.bridleSettings.view().then(v=>v.state.settings.embedding_route==="local")'));
   assert(!JSON.stringify(await settings.webContents.executeJavaScript('window.bridleSettings.view()')).includes('synthetic-ollama-ui-secret'));
   assert(!JSON.stringify(await js('window.archiveDesktop.shellState()')).includes('synthetic-ollama-ui-secret'));
@@ -287,7 +271,6 @@ app.whenReady().then(async () => {
   await shared.store.rebind('refresh','⌘⌥G');
   for (const [id, chord] of [['settings','⌘⌥S'],['cheat','⌘⌥H'],['palette','⌘⌥P']]) {
     await cliSettings(['rebind', id, chord]);
-    await afterCliWrite();
     await waitFor(()=>shared.store.view().keys[id]===chord);
     await waitFor(()=>sj(`window.bridleSettings.view().then(v=>v.state.keys[${JSON.stringify(id)}]===${JSON.stringify(chord)})`));
   }

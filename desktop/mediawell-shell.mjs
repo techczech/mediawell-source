@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { lstat } from 'node:fs/promises';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { installSettingsWith, SafeStorageSlots } from '@app-patterns/settings-electron';
 import { chordFromEvent } from '@app-patterns/commands';
@@ -24,7 +25,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   let contentAccess = { available: false, detail: 'Content access is starting.' };
   const snapshot = () => ({ ...store.view(), version: app.getVersion(), contentAccess: { ...contentAccess } });
   let store;
-  store = await openMediaWellSettings({ support, version: app.getVersion(), onChange: () => {
+  store = await openMediaWellSettings({ support, version: app.getVersion(), watch: false, onChange: () => {
     if (!store) return;
     host?.storeChanged();
     if (!mainWindow.isDestroyed()) mainWindow.webContents.send('mediawell:shell-changed', snapshot());
@@ -289,8 +290,10 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
     const chord = nativeChord(input);
     if (chord && registry.commandForChord(registry.bindingsOf(store.view().keys), chord) === 'settings') { event.preventDefault(); host.openSettingsWindow(); }
   });
+  const stopSettingsRefresh = refreshExternalSettings(store, path.join(support, 'preferences', 'settings.json'));
   return { store, host, broker, slots, snapshot, sendCommand, teaching, leased, runtimeSetup, vaults, contentAccess: () => ({ ...contentAccess }),
     close: async (step = () => {}) => {
+      await stopSettingsRefresh();
       host.settingsWindow()?.destroy(); host.dispose();
       tasks.stopSchedule();
       runtime.removeListener('state', sweepKeptCopies);
@@ -301,6 +304,39 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
       await broker.close(); step('broker-closed');
       await store.close();
     },
+  };
+}
+// CLI saves atomically replace the file. Directory notifications can be absent
+// or arrive before replacement, so check the destination's identity directly.
+function refreshExternalSettings(store, filename) {
+  let previous;
+  let timer;
+  let pending;
+  let stopped = false;
+  const schedule = () => {
+    if (stopped) return;
+    timer = setTimeout(() => { pending = check(); }, 350).unref();
+  };
+  async function check() {
+    try {
+      const stat = await lstat(filename, { bigint: true }).catch(error => {
+        if (error.code !== 'ENOENT') throw error;
+        return null;
+      });
+      const revision = stat ? `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}` : null;
+      if (!stopped && revision !== previous) {
+        await store.reload();
+        previous = revision;
+      }
+    } catch {
+      // Retry the check on the next tick. The store owns validation and reporting.
+    } finally { schedule(); }
+  }
+  schedule();
+  return async () => {
+    stopped = true;
+    clearTimeout(timer);
+    await pending;
   };
 }
 function nativeChord(input) {
