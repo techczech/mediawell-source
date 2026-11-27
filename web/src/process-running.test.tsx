@@ -47,6 +47,17 @@ function world(name: string): World {
   const items: RunItem[] = FILES.map((file, n) => ({ path: `${hex(10)}/${file}`, state: n < 2 ? 'done' : 'pending', reason: null }));
   const w: World = { tasks: [task('Describe pictures', 'describe-pictures', { lastRun: run('running', 12, 53) })], cover, emb, plan, items, summary: null, away: false };
   const summary = (over: Partial<RunSummary>): RunSummary => ({ kept: 12, pending: 53, failed: 0, pausedBy: null, disconnected: 0, changedProposals: 0, changedPaths: [], compatible: true, ...over });
+  if (name.startsWith('running-read-')) {
+    const variant = name.slice('running-read-'.length);
+    const done = variant === 'finished' || variant === 'failed' ? 1 : 0;
+    w.tasks[0].name = 'Read pages';
+    w.tasks[0].output = { kind: 'read_text', field: 'read_text' };
+    w.tasks[0].scope = { type: 'kind', kinds: ['pdf'] };
+    w.cover.kinds.pdf = { items: 3, recorded: 0, fields: {}, waiting: done, waitingBy: { 'describe-pictures': done } };
+    w.tasks[0].lastRun = run(variant === 'active' ? 'running' : 'finished', done, variant === 'active' ? 3 : 0, {
+      total: 3, skipped: variant === 'nothing-new' ? 3 : 0, failed: variant === 'failed' ? 2 : 0,
+    });
+  }
   if (name === 'running-active' || name === 'running-narrow') w.summary = summary({});
   if (name === 'running-narrow') {
     w.tasks[0].name = narrowTask;
@@ -177,7 +188,7 @@ function draw(scene: string) {
   root?.unmount();
   document.getElementById('root')!.innerHTML = '';
   root = createRoot(document.getElementById('root')!);
-  const start = START[scene] ?? { at: 'recovery', taskId: 'describe-pictures', runId: 'run-pics' };
+  const start = START[scene] ?? (scene.startsWith('running-read-') ? START['running-active'] : undefined) ?? { at: 'recovery', taskId: 'describe-pictures', runId: 'run-pics' };
   root.render(<div className="mw-app mw-view-folder" style={{ height: '100vh', width: scene === 'running-narrow' ? 900 : undefined, maxWidth: '100%' }}><Harness start={start} /></div>);
 }
 
@@ -196,6 +207,16 @@ const recoveryState = () => document.querySelector('[data-recovery-state]')?.get
 async function checks() {
   const scene = async (name: string, ready: () => boolean, what: string) => { calls.length = 0; draw(name); check(await until(ready), `${name}: ${what}`); };
   const twoBars = (name: string) => check(document.querySelectorAll('.aw-bar').length === 1 && document.querySelectorAll('.mx-fbar').length === 1 && !document.querySelector('.mx-ban,.mw-banner'), `${name}: two top bars, no banner`);
+  for (const [variant, heading, notice, primary] of [
+    ['active', 'Reading 3 pages', '', 'Continue in Files'],
+    ['finished', 'Finished: 1 page read', '1 reading waits for your review. Nothing is in the record until you accept it.', 'Review 1 reading'],
+    ['failed', 'Finished: 1 page read, 2 could not be read', '2 pages could not be read. 1 reading waits for your review.', 'See the 2 pages that failed'],
+    ['nothing-new', 'Nothing new to read', 'All 3 pages already have a reading from this model. No page was read again.', 'Back to worklist'],
+  ]) {
+    await scene(`running-read-${variant}`, () => document.querySelector('.pt-running h2')?.textContent === heading, heading);
+    check(!notice || document.querySelector('.pt-running [role="status"]')?.textContent === notice, `${variant}: notice`);
+    check(document.querySelector('.pt-running aside .pri')?.textContent === primary, `${variant}: primary action`);
+  }
   // Running: rows say ready apart from waiting, complete is not accepted, Files stays reachable.
   await scene('running-active', () => runningState() === 'active' && !!document.querySelector('.pt-items li'), 'the run and its items are read');
   check(text().includes('Describe pictures · My pics') && text().includes('12 of 65 complete') && !!document.querySelector('progress[value="12"][max="65"]'), 'running: the named job with its progress');

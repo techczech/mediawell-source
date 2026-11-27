@@ -13,10 +13,12 @@ export type TaskSpec = {
 };
 export type RunView = {
   runId: string; taskId: string; mode: 'run' | 'sample'; state: string; reason: string | null; review: boolean;
+  onRequest?: boolean;
   total: number; done: number; skipped: number; failed: number; incomplete?: number; remaining: number; sent: unknown; createdAt: string; finishedAt: string | null;
 };
 export type TaskRow = Omit<TaskSpec, 'output' | 'model'> & {
   id: string; created_at: string; version: number; model: { source: string; id: string }; output: { kind: string; field: string; name?: string };
+  modelLabel?: { name: string; connection: string } | null;
   lastRun: RunView | null;
   /** Latest paused retry, even when a newer full run is the task's last run. */
   pausedRetry?: RunView | null;
@@ -51,7 +53,8 @@ export type SearchPlan = SearchReadiness & {
 };
 export type OfferedModel = { source: string; id: string; name: string; reads: Kind[]; runs: string; provider: string | null; issue: string | null; outputs?: string[]; packages_ready?: boolean | null;
   recognition_connection?: { id: string; label: string; engine: string; material: string[]; scripts: string[] } };
-export type Offers = { models: OfferedModel[]; states: Record<string, string> };
+export type WithheldModel = { source: string; id: string; name: string; connection: { id: string; label: string }; engine: string; reason: 'local-only' };
+export type Offers = { models: OfferedModel[]; states: Record<string, string>; withheld?: WithheldModel[] };
 export type Service = { id: string; company: string; key: boolean };
 export type Shelf = Offers & { services: Service[] };
 /** What `run` answers: the run's view, or that the person said no to the native question. */
@@ -90,7 +93,7 @@ export type TaskBridge = {
   receipt?(vault: string, task: string): Promise<Receipt>;
   receipts?(vault: string): Promise<{ receipts: Record<string, Receipt | { error: string }> }>;
   pause(vault: string, run: string): Promise<RunView>;
-  stop(vault: string, run: string): Promise<RunView>;
+  stop(vault: string, run: string, keepComparison?: true): Promise<RunView>;
   coverage(vault: string): Promise<Coverage>;
   searchPlan(vault: string): Promise<SearchPlan>;
   searchReadiness(vault: string): Promise<SearchReadiness>;
@@ -194,8 +197,9 @@ export const STARTERS: Starter[] = [
       output: { kind: 'transcript' }, scope: { type: 'kind', kinds: ['audio', 'video'] }, review: false, schedule: 'manual' } },
   { id: 'describe', name: 'Describe pictures', says: 'Write a short description of each picture.', works: 'Pictures', kinds: ['image'], model: 'Qwen2.5-VL 3B', modelId: 'generation',
     spec: { name: 'Describe pictures', instruction: 'Describe this picture in one short paragraph: who or what is in it, where it seems to be, and any words you can read. Say only what you can see.', model: generation, output: { kind: 'description' }, scope: { type: 'kind', kinds: ['image'] }, review: true, schedule: 'manual' } },
-  { id: 'scans', name: 'Read scanned text', says: 'Type out the words on scanned pages.', works: 'PDFs', kinds: ['pdf'], model: 'Qwen2.5-VL 3B', modelId: 'generation',
-    spec: { name: 'Read scanned text', instruction: 'Type out the words on each page exactly as printed. Do not summarise or correct them. Mark words you cannot read as [unclear].', model: generation, output: { kind: 'field', name: 'Scanned text' }, scope: { type: 'kind', kinds: ['pdf'] }, review: true, schedule: 'manual' } },
+  { id: 'scans', name: 'Read text on pictures and scanned pages', says: 'Read the words on pictures and scanned pages.', works: 'Pictures and PDFs', kinds: ['image', 'pdf'], model: '', modelId: '',
+    spec: { name: 'Read text on pictures and scanned pages', instruction: 'Read the words as written, keeping line breaks where possible.', model: { source: '', id: '' },
+      output: { kind: 'read_text' }, scope: { type: 'kind', kinds: ['image', 'pdf'] }, review: true, schedule: 'manual' } },
   { id: 'topics', name: 'List topics', says: 'Name the main topics in each interview or paper.', works: 'Documents', kinds: ['document', 'pdf', 'text'], model: 'Qwen2.5-VL 3B', modelId: 'generation',
     spec: { name: 'List topics', instruction: 'List the three to six main topics of this item as short tags, most important first.', model: generation, output: { kind: 'tags' }, scope: { type: 'kind', kinds: ['document', 'pdf', 'text'] }, review: true, schedule: 'manual' } },
   { id: 'faces', name: 'Find faces', says: 'Mark where the same face appears in pictures.', works: 'Pictures', kinds: ['image'], model: '', modelId: '', unavailable: 'Needs a face model that MultiWell does not have yet' },
@@ -208,7 +212,7 @@ export type Card = {
   next: { label: string; starter: Starter['id'] | null; shelf?: true } | null;
 };
 export type TaskLine = {
-  task: TaskRow; works: string; modelName: string; leaves: string | null; runs: string; last: string;
+  task: TaskRow; works: string; modelName: string; withheld?: boolean; connectionMissing?: boolean; leaves: string | null; runs: string; last: string;
   state: 'idle' | 'running' | 'paused' | 'waiting' | 'review'; waitingFor: string | null; progress: { done: number; of: number } | null; waitingCount: number;
   /** The last run's numbers and what the record holds, null before any run and with nothing waiting. */
   counts: Counts | null;
@@ -229,7 +233,7 @@ export type WorkView = {
   empty: boolean; cards: Card[]; lines: TaskLine[];
   outcomes: Outcome[]; attention: Attention[]; next: NextStep;
   /** Proposals waiting in the first task that has them, for the notice under the worklist. */
-  ready: { taskId: string; text: string } | null;
+  ready: { taskId: string; text: string; label?: string } | null;
   /** The saved task each starter stands for, matched by name, each task once. */
   bound: Partial<Record<Starter['id'], string>>;
   running: { task: TaskRow; run: RunView; of: number } | null;
@@ -258,8 +262,8 @@ const lastWords = (run: RunView | null, task: TaskRow, external: boolean) => {
 };
 
 /** Everything the Models place says, from the record's counts, the tasks, and which MultiWell models are on this Mac. */
-export function workView(input: { cover: Coverage; searched: EmbedCover | null; tasks: TaskRow[]; models: DesktopModelRow[]; offered: OfferedModel[]; plan?: SearchPlan | null }): WorkView {
-  const { cover, searched, tasks, models, offered, plan = null } = input;
+export function workView(input: { cover: Coverage; searched: EmbedCover | null; tasks: TaskRow[]; models: DesktopModelRow[]; offered: OfferedModel[]; withheld?: WithheldModel[]; plan?: SearchPlan | null }): WorkView {
+  const { cover, searched, tasks, models, offered, withheld = [], plan = null } = input;
   const own = (id: string) => models.find(row => row.id === id) ?? null;
   const ready = (id: string) => own(id)?.status === 'ready';
   const av: Kind[] = ['audio', 'video'], pics: Kind[] = ['image'], docs: Kind[] = ['document', 'pdf', 'text'];
@@ -280,7 +284,7 @@ export function workView(input: { cover: Coverage; searched: EmbedCover | null; 
       next: picItems === 0 ? null : !ready('generation') ? { label: 'Get this model first', starter: null, shelf: true } : { label: 'Describe pictures', starter: 'describe' } },
     { id: 'doc', title: 'PDFs and documents', icon: 'file', total: docItems, about: named(docs, 'paper or letter').replace(/papers? or letters?/, docItems === 1 ? 'document' : 'documents'),
       meters: [{ label: 'Words readable', done: worded(docs), of: docItems }, { label: 'Scans read', done: kindSum(cover, ['pdf'], field('scanned-text')), of: pdfItems, unit: pdfItems === 1 ? 'PDF' : 'PDFs' }],
-      next: pdfItems === 0 ? null : !ready('generation') ? { label: 'Get this model first', starter: null, shelf: true } : { label: `Read the ${count(pdfItems)} ${pdfItems === 1 ? 'PDF' : 'PDFs'}`, starter: 'scans' } },
+      next: pdfItems === 0 ? null : { label: 'Set up Read text', starter: 'scans' } },
   ];
   let running: WorkView['running'] = null;
   let review: WorkView['review'] = null;
@@ -289,7 +293,11 @@ export function workView(input: { cover: Coverage; searched: EmbedCover | null; 
     const info = offered.find(model => model.source === task.model.source && model.id === task.model.id);
     const external = !!info && info.runs !== 'this-mac' && info.provider !== null;
     const ownRow = task.model.source === 'multiwell' ? own(task.model.id) : null;
-    const modelName = ownRow ? MW_NAMES[ownRow.id] ?? ownRow.name : info?.name ?? task.model.id;
+    const reading = task.output.kind === 'read_text';
+    const hidden = reading && withheld.some(model => model.source === task.model.source && model.id === task.model.id);
+    const connectionMissing = reading && !info && task.modelLabel === null && ['polyscriptor', 'transkribus'].includes(task.model.source);
+    const modelName = ownRow ? MW_NAMES[ownRow.id] ?? ownRow.name : info?.name ?? task.modelLabel?.name ??
+      (reading ? 'Model no longer offered' : task.model.id);
     const missing = ownRow && ownRow.status !== 'ready' ? `${MW_NAMES[ownRow.id] ?? ownRow.name}, which is not on this Mac` : null;
     const active = !!run && ACTIVE.includes(run.state);
     const kindsOf = (task.scope as { kinds?: Kind[] }).kinds;
@@ -299,13 +307,13 @@ export function workView(input: { cover: Coverage; searched: EmbedCover | null; 
     if (state === 'review' && !review) review = { task, results: waitingCount };
     const accepted = kindSum(cover, kindsOf ?? ['text', 'document', 'image', 'pdf', 'audio', 'video'], field(task.output.field));
     const counts = run || waitingCount ? { completed: run?.done ?? 0, review: waitingCount, failed: outstandingOf(task), remaining: run?.remaining ?? 0, accepted } : null;
-    return { task, works: worksOn(task, cover), modelName, leaves: external ? `Leaves this Mac: ${info!.provider}` : null, runs: SCHEDULE_WORDS[task.schedule] ?? task.schedule,
+    return { task, works: worksOn(task, cover), modelName, withheld: hidden, connectionMissing, leaves: external ? `Leaves this Mac: ${info!.provider}` : null, runs: SCHEDULE_WORDS[task.schedule] ?? task.schedule,
       last: lastWords(run, task, external), state, waitingFor: missing ?? (run?.state === 'waiting' ? run.reason : null), progress: active && run ? { done: run.done, of: run.total } : null, waitingCount, counts };
   });
   const stuck = lines.filter(line => line.state === 'waiting' && line.task.model.source === 'multiwell');
   const needed = stuck.length ? own(stuck[0].task.model.id) : null;
   const nothingDone = tasks.length === 0 && cards.every(card => card.meters.every(meter => meter.done === 0));
-  return { empty: nothingDone, cards, lines, running, review, ...worklist(cover, lines, plan, own),
+  return { empty: nothingDone, cards, lines, running, review, ...worklist(cover, lines, plan, own, offered),
     waiting: stuck.length ? { names: [...new Set(stuck.map(line => line.modelName))], tasks: stuck.length, model: needed } : null };
 }
 
@@ -346,7 +354,11 @@ function taskOutcome(line: TaskLine, cover: Coverage, open: ProcessAction | null
   const kinds = kindsOfScope(task.scope), [one, many] = kinds ? unitOf(kinds) : ['item', 'items'];
   const items = kinds ? kindSum(cover, kinds, entry => entry.items) : null;
   const scope = items === null ? 'Part of this vault' : items === 0 ? `No ${many} in this scope` : noun(items, one, many);
-  const model = `${line.modelName} · ${line.leaves ?? (line.state === 'waiting' && task.model.source === 'multiwell' ? 'not on this Mac yet' : 'on this Mac')}`;
+  const model = line.withheld && task.modelLabel
+    ? `${line.modelName} · ${task.modelLabel.connection} · leaves this Mac · not offered while this vault is Local only`
+    : line.connectionMissing ? 'Model no longer offered · its connection was removed in Settings'
+    : task.output.kind === 'read_text' && !line.leaves && (task.modelLabel || line.modelName === 'Model no longer offered') ? line.modelName
+    : `${line.modelName} · ${line.leaves ?? (line.state === 'waiting' && task.model.source === 'multiwell' ? 'not on this Mac yet' : 'on this Mac')}`;
   const taskOpen: ProcessAction = open ?? { do: 'task', label: `Open ${task.name}`, taskId: task.id };
   let status: string, actions: ProcessAction[];
   if (line.state === 'running' && run) {
@@ -362,17 +374,21 @@ function taskOutcome(line: TaskLine, cover: Coverage, open: ProcessAction | null
     status = `Waiting: ${line.waitingFor ?? 'the reason was not reported'}`;
     actions = [{ do: 'task', label: 'Review task', taskId: task.id }];
   } else {
-    const parts = !counts ? ['Not run yet'] : [counts.review ? `${noun(counts.review, 'proposal')} awaiting review` : `${count(counts.accepted)} accepted`,
+    const parts = !counts ? ['Not run yet'] : [counts.review ? `${task.output.kind === 'read_text' ? `${noun(counts.review, 'reading')} ${counts.review === 1 ? 'waits' : 'wait'} for review` : `${noun(counts.review, 'proposal')} awaiting review`}` : `${count(counts.accepted)} accepted`,
       ...(counts.failed ? [`${count(counts.failed)} failed`] : []), ...(counts.remaining ? [`${count(counts.remaining)} remaining`] : [])];
     status = parts.join(' · ');
     actions = items === 0 ? [{ do: 'files', label: 'Choose files' }]
-      : counts?.review ? [{ do: 'review', label: `Review ${noun(counts.review, 'proposal')}`, taskId: task.id }]
+      : counts?.review ? [{ do: 'review', label: `Review ${noun(counts.review, task.output.kind === 'read_text' ? 'reading' : 'proposal')}`, taskId: task.id }]
       : counts?.failed && run ? [failuresAction(task, counts.failed)]
       : !run ? [isSpeechModel(task.model)
         ? { do: 'task', label: 'Review task', taskId: task.id }
         : { do: 'sample', label: 'Try a sample', taskId: task.id }]
       : counts?.remaining ? [{ do: 'run', label: 'Run', taskId: task.id }]
       : [{ do: 'task', label: 'Review task', taskId: task.id }];
+  }
+  if (line.withheld || line.connectionMissing) {
+    actions = actions.map(action => action.do === 'run' || action.do === 'resume'
+      ? { do: 'task', label: 'Open the task', taskId: task.id } : action);
   }
   return { id: `task:${task.id}`, name: task.name, model, scope, status, counts, open: taskOpen, actions };
 }
@@ -405,7 +421,7 @@ const EXTENSIONS: Record<Kind, string[]> = {
 export const suffix = (path: string) => { const name = path.split('/').pop() ?? ''; const dot = name.lastIndexOf('.'); return dot > 0 ? name.slice(dot).toLowerCase() : ''; };
 export const kindOfPath = (path: string): Kind | null => (Object.keys(EXTENSIONS) as Kind[]).find(kind => EXTENSIONS[kind].includes(suffix(path))) ?? null;
 /** The worklist, the attention pane and the next useful step, from the same lines the rest of the view uses. */
-function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, own: (id: string) => DesktopModelRow | null): Pick<WorkView, 'outcomes' | 'attention' | 'next' | 'ready' | 'bound'> {
+function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, own: (id: string) => DesktopModelRow | null, offered: OfferedModel[]): Pick<WorkView, 'outcomes' | 'attention' | 'next' | 'ready' | 'bound'> {
   const bound: WorkView['bound'] = {}, taken = new Set<string>();
   // A starter stands for the saved task that does its work: the same output over the same kinds of file. A person may
   // rename it, so the name only settles which of several such tasks it is, and binds an older task that fits no starter.
@@ -424,6 +440,17 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
   for (const starter of (['describe', 'scans', 'transcribe'] as const).map(id => STARTERS.find(entry => entry.id === id)!)) {
     const line = lineOf(starter.id), total = items(starter.kinds), [one, many] = unitOf(starter.kinds);
     if (line) { outcomes.push({ ...taskOutcome(line, cover), id: `starter:${starter.id}` }); continue; }
+    if (starter.id === 'scans') {
+      if (!total) continue;
+      const ready = offered.filter(offer => offer.outputs?.includes('read_text') && !offer.issue && ['this-mac', 'leaves-this-mac'].includes(offer.runs));
+      const connections = new Set(ready.flatMap(offer => offer.recognition_connection?.id ?? (offer.runs === 'leaves-this-mac' ? offer.source : [])));
+      const model = connections.size ? `Choose a model: ${noun(connections.size, 'connection')} ready`
+        : ready.length ? `Choose a model: ${count(ready.length)} on this Mac` : 'No Read text model set up yet';
+      outcomes.push({ id: 'starter:scans', name: starter.name, model,
+        scope: `${noun(items(['image']), 'picture')} · ${noun(items(['pdf']), 'PDF')}`, status: 'Not run yet', counts: null,
+        open: { do: 'task', label: `Open ${starter.name}`, starter: 'scans' }, actions: [{ do: 'task', label: 'Set up Read text', starter: 'scans' }] });
+      continue;
+    }
     if (starter.id === 'transcribe') {
       const done = kindSum(cover, starter.kinds, field('transcript'));
       outcomes.push(total === 0
@@ -453,7 +480,14 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
   for (const line of lines) {
     const { task } = line;
     if (task.output.kind === 'embedding' && task.scope.type === 'vault') continue; // already shown by the search row
-    if (!taken.has(task.id) || bound.topics === task.id) outcomes.push(taskOutcome(line, cover));
+    if (!taken.has(task.id) || bound.topics === task.id) {
+      const outcome = taskOutcome(line, cover);
+      if ((task.output.kind === 'field' && task.output.field === 'scanned-text') ||
+          (task.output.kind === 'description' && task.name === 'Read scanned text')) {
+        outcome.name = task.name === 'Read scanned text' ? 'Read scanned text (description task)' : `${task.name} (description task)`;
+      }
+      outcomes.push(outcome);
+    }
   }
 
   const attention: Attention[] = [];
@@ -469,13 +503,16 @@ function worklist(cover: Coverage, lines: TaskLine[], plan: SearchPlan | null, o
   if (plan?.blocked) attention.push({ id: 'blocked:search', kind: 'blocked', failed: 0, text: `Make searchable by meaning cannot start. ${plan.blocked}`, action: searchAction });
 
   const waiting = lines.find(entry => entry.counts?.review);
-  const ready = waiting ? { taskId: waiting.task.id, text: `${count(waiting.counts!.review)} proposed ${MADE[waiting.task.output.kind] ?? 'results'} ${waiting.counts!.review === 1 ? 'is' : 'are'} ready.` } : null;
+  const ready = waiting?.task.output.kind === 'read_text'
+    ? { taskId: waiting.task.id, text: waiting.waitingCount === 1 ? '1 reading is ready for review.' : `${noun(waiting.waitingCount, 'reading')} are ready for review.`, label: 'Review readings' }
+    : waiting ? { taskId: waiting.task.id, text: `${count(waiting.counts!.review)} proposed ${MADE[waiting.task.output.kind] ?? 'results'} ${waiting.counts!.review === 1 ? 'is' : 'are'} ready.` } : null;
 
   // The next useful step: the first outcome the archive has material for and the record does not yet hold.
   const unfinished = (kinds: Kind[], name: string) => items(kinds) > 0 && kindSum(cover, kinds, field(name)) < items(kinds);
   const steps: [boolean, NextStep][] = [
+    [items(['image', 'pdf']) > 0 && kindSum(cover, ['image', 'pdf'], field('read_text')) === 0,
+      { says: 'Read the words on pictures and scanned pages.', why: '', action: { do: 'task', label: 'Set up Read text', starter: 'scans', taskId: bound.scans } }],
     [unfinished(['image'], lineOf('describe')?.task.output.field ?? 'description'), { says: 'Describe what is in the pictures.', why: 'Try instructions on a few examples before choosing a full run.', action: { do: 'sample', label: 'Try a picture task', starter: 'describe', taskId: bound.describe } }],
-    [unfinished(['pdf'], lineOf('scans')?.task.output.field ?? 'scanned-text'), { says: 'Type out the words on scanned pages.', why: 'Try instructions on a few pages before choosing a full run.', action: { do: 'sample', label: 'Try a scanned-text task', starter: 'scans', taskId: bound.scans } }],
     [unfinished(['audio', 'video'], 'transcript'), { says: 'Turn what people say into text with times.', why: 'Choose the recordings first. Nothing runs until you start it.', action: { do: 'task', label: 'Choose recordings', starter: 'transcribe', taskId: bound.transcribe } }],
     [!!plan && plan.coverage.total.embedded < plan.coverage.total.items, { says: 'Make this vault searchable by meaning.', why: 'See what will be covered before anything runs.', action: searchAction }],
   ];
@@ -518,11 +555,12 @@ export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; 
 export type RecognitionProvenance = {
   model_name?: string; connection_label?: string;
   engine: string; model_id: string; model_version: string | null; instruction_revision: string; completed_at: string;
+  layout?: RecognitionLayout;
   destination: string; engine_version?: string | null; method?: string; record_entry?: string; page?: number | null; stale?: boolean | null; unavailable?: boolean;
 };
 export type RecognitionLayout = {
   width_px: number; height_px: number; reading_order: string[];
-  lines: { id: string; text: string; polygon_px?: [number, number][] | null; baseline_px?: [number, number][] | null }[];
+  lines: { id: string; text: string; confidence?: PageXmlScore | null; polygon_px?: [number, number][] | null; baseline_px?: [number, number][] | null }[];
 };
 export type PageXmlScore = { value: number; scale: string; scope: 'page' | 'line' };
 export type PageXmlDetails = {
@@ -538,7 +576,7 @@ export type ItemRecord = {
   pageXmlProposal?: { id: string; text: string; recognition: RecognitionProvenance; details: PageXmlDetails | null; activeChanged: boolean };
   path: string; kind: Kind; original: 'available' | 'missing' | 'changed' | 'away'; accepted: AcceptedEntry[]; pending: number;
   /** The tasks the waiting results came from, most first. A result with no task is counted in `pending` only. Absent from older engines. */
-  pendingTasks?: { taskId: string; count: number }[];
+  pendingTasks?: { taskId: string; count: number; reading?: boolean }[];
   tags: { person: string[]; machine: string[] }; notes: string; revision: string | null; shortened?: boolean;
   /** False when the original was found but not compared with its record in full: too large, or it changed while read. */
   checked?: boolean;
@@ -572,7 +610,8 @@ const RUN_STATE_WORDS: Record<string, string> = { starting: 'running now', runni
 export function receiptCard(task: TaskRow, receipt: Receipt): ReceiptCard {
   const { scope, completed, accepted, awaiting, rejected, remaining, failed, latestRun: run } = receipt;
   const kinds = kindsOfScope(task.scope), [one, many] = kinds ? unitOf(kinds) : ['item', 'items'];
-  const made = MADE[task.output.kind] ?? 'results';
+  const reading = task.output.kind === 'read_text';
+  const made = reading ? 'readings' : MADE[task.output.kind] ?? 'results';
   const base = { taskId: task.id, name: task.name };
   if (!receipt.everRan) return { ...base, state: 'saved', heading: 'Task saved for later',
     says: receipt.sampleOnly ? 'Nothing ran. Trying a sample did not add anything to the record.' : 'Nothing ran. Nothing from this task is in the record.',
@@ -583,18 +622,23 @@ export function receiptCard(task: TaskRow, receipt: Receipt): ReceiptCard {
   const reviewed = receipt.review || awaiting > 0;
   const rows: [string, string][] = [['Completed', `${count(completed)} of ${noun(scope, one, many)}`],
     [reviewed ? 'Accepted into records' : 'Written into records', count(accepted)],
-    ...(reviewed ? [['Awaiting review', count(awaiting)] as [string, string]] : []),
-    ...(rejected ? [['Rejected', count(rejected)] as [string, string]] : []),
+    ...(reviewed ? [[reading ? 'Readings waiting for review' : 'Awaiting review', count(awaiting)] as [string, string]] : []),
+    ...(rejected ? [[reading ? 'Discarded' : 'Rejected', count(rejected)] as [string, string]] : []),
     ['Remaining to process', count(remaining)], ['Still failing', count(failed)]];
   const when = run ? new Date(run.finishedAt ?? run.createdAt).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' }) : '';
-  const says = run ? `Last run ${when} · ${RUN_STATE_WORDS[run.state] ?? run.state} · latest acknowledged results` : 'Results are in the record; no run of this task is listed.';
+  const says = run ? `Last run ${when} · ${RUN_STATE_WORDS[run.state] ?? run.state} · ${reading ? 'latest readings' : 'latest acknowledged results'}`
+    : reading ? 'Readings are in the record. No run of this task is listed.' : 'Results are in the record; no run of this task is listed.';
+  if ((run ?? task.lastRun)?.onRequest) return { ...base, state: 'reopen', heading: task.name,
+    says: run?.done === 1 ? `Last run ${when}: 1 page read on request.` : says, rows,
+    actions: [{ do: 'task', label: 'Open the task', taskId: task.id },
+      ...(awaiting ? [{ do: 'review' as const, label: `Review ${noun(awaiting, 'reading')}`, taskId: task.id }] : [])] };
   // All reviewed: everything in the scope has a decided result. Completed counts waiting proposals too, so done needs none.
   if (!going && completed > 0 && completed === scope && awaiting === 0) return { ...base, state: 'done',
-    heading: `${noun(accepted, MADE_ONE[task.output.kind] ?? 'result', made)} ${receipt.review ? 'accepted' : 'in the record'}`,
+    heading: `${noun(accepted, reading ? 'reading' : MADE_ONE[task.output.kind] ?? 'result', made)} ${receipt.review ? 'accepted' : 'in the record'}`,
     says: `${says}. Model provenance is in readable records. Search coverage is checked separately.`, rows,
     actions: [{ do: 'searchable', label: 'Check search coverage' }] };
   const actions: ProcessAction[] = [];
-  if (awaiting) actions.push({ do: 'review', label: `Review ${noun(awaiting, 'proposal')}`, taskId: task.id });
+  if (awaiting) actions.push({ do: 'review', label: `Review ${noun(awaiting, reading ? 'reading' : 'proposal')}`, taskId: task.id });
   if (remaining && !going) actions.push({ do: 'resume', label: `Resume remaining ${count(remaining)}`, taskId: task.id });
   return { ...base, state: 'reopen', heading: task.name, says, rows, actions };
 }

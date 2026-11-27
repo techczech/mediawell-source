@@ -34,6 +34,10 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         self.assertEqual(self.verb('status', runId=unconfirmed)['state'], 'paused')
         self.assertEqual(self.server.uploads, [])
         run, question = self.prepare(taskId=task['id'])
+        self.assertEqual(question['subject']['files'], 1)
+        self.assertEqual(question['subject']['pages'], 1)
+        self.assertNotIn('/', question['subject']['first']['name'])
+        self.assertEqual(question['sends'][0]['modelName'], fixture.OFFER['name'])
         self.assertEqual(question['sends'][0]['destination'], self.origin)
         self.confirm(question)
         status = self.work(run)
@@ -404,7 +408,15 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         task = self.task(saved)
         self.assertIn(saved['models'][0]['ref']['id'], {row['id'] for row in self.verb('models')['models']})
         self.main.local_only[VAULT] = True
-        self.assertNotIn(saved['models'][0]['ref']['id'], {row['id'] for row in self.verb('models')['models']})
+        offers = self.verb('models')
+        model = saved['models'][0]
+        self.assertNotIn(model['ref']['id'], {row['id'] for row in offers['models']})
+        withheld = {'name': model['name'], 'connection': {'id': saved['id'], 'label': saved['label']},
+                    'engine': model['engine'], 'reason': 'local-only', **model['ref']}
+        self.assertEqual(offers['withheld'], [withheld])
+        label = {'name': model['name'], 'connection': saved['label']}
+        self.assertEqual(self.verb('get', taskId=task['id'])['modelLabel'], label)
+        self.assertEqual(next(row for row in self.verb('list') if row['id'] == task['id'])['modelLabel'], label)
         self.assertEqual(self.verb('askSample', taskId=task['id']), {'asks': False})
         self.assertEqual(self.verb('status', runId=self.start(task))['state'], 'refused')
         self.settings('check', self.draft | {'local': None}, 422)
@@ -456,6 +468,43 @@ class RemoteReadText(fixture.PolyscriptorFixture):
                       action='reject', revision=proposal['revision'])
             _, fresh = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=run)
             self.assertEqual(fresh['sends'][0]['destination'], self.origin)
+
+    def test_replacing_a_failed_comparison_send_requires_fresh_consent(self):
+        task = self.task(self.add())
+        readers = []
+        for key, model_id in [('b', 'reader-b'), ('c', 'reader-c')]:
+            server, origin = self.enterContext(fixture.fake_server(fixture.OFFER | {'id': model_id}))
+            connection = self.settings('save', self.draft | {'id': 'ps-' + key * 32, 'origin': origin})
+            readers.append((server, connection['models'][0]['ref']))
+        sample, question = self.prepare(taskId=task['id'], sampleTarget={'path': self.path, 'compare': True})
+        self.confirm(question)
+        self.assertEqual(self.work(sample)['done'], 1)
+
+        def ask_for(model):
+            return self.prepare(taskId=task['id'], sampleTarget={'compareRunId': sample},
+                                candidates=[{'model': model, 'instruction': task['instruction']}])
+
+        failing, model_b = readers[0]
+        _, declined = ask_for(model_b)
+        self.verb('cancelSend', runId=sample)
+        self.assertEqual(failing.uploads, [])
+        _, allowed = ask_for(model_b)
+        with self.assertRaises(TaskError):
+            self.confirm(declined)
+        # A stale reply cancels the current question rather than granting it.
+        _, allowed = ask_for(model_b)
+        failing.mode = 'error'
+        self.confirm(allowed)
+        self.assertEqual(self.work(sample)['failed'], 1)
+        replacement, model_c = readers[1]
+        _, proposed = ask_for(model_c)
+        self.assertEqual(replacement.uploads, [])
+        self.confirm(proposed)
+        self.assertEqual(self.work(sample)['done'], 2)
+        self.assertEqual([len(server.uploads) for server in (self.server, failing, replacement)], [1, 1, 1])
+        self.verb('stop', runId=sample)
+        with indexes.using(VAULT):
+            self.assertIsNone(task_ledger.comparison_page(sample))
 
     def test_running_a_finished_remote_first_side_releases_the_comparison_raster(self):
         task = self.task(self.add())
@@ -532,6 +581,8 @@ class RemoteReadText(fixture.PolyscriptorFixture):
                         scope={'type': 'item', 'path': f'{fixture.ONE}/{source.name}', 'pages': [1, 3]}))
         run, question = self.prepare(ask='askRun', count=2, taskId=task['id'])
         self.assertEqual(question['sends'][0]['kinds'], ['pdf'])
+        self.assertEqual(question['subject'], {'files': 1, 'pages': 2, 'first': {'name': source.name, 'page': 1}})
+        self.assertEqual(question['sends'][0]['modelName'], fixture.OFFER['name'])
         self.confirm(question)
         self.assertEqual(self.work(run)['done'], 2)
         self.assertEqual(len(self.server.uploads), 2)

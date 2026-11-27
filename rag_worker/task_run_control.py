@@ -13,7 +13,7 @@ from .task_embedding import (
     plan as search_plan, readiness as search_readiness, task_spec as search_task,
 )
 from .task_execution import REVOKED, SEND_CHANGED, RunSend, _binding, _current, _plan_of, _runs_of, _still_confirmed, plan_matches
-from .task_models import LEAVES, ModelRef, ModelRefused, NeedsConfirmation, model_info, model_issue, model_leaves, offers, vault_access
+from .task_models import LEAVES, ModelRef, ModelRefused, NeedsConfirmation, model_info, model_issue, model_leaves, offers, read_text_model_label, saved_read_text_models, vault_access
 from .task_records import MAX_ITEM_PATH
 from .task_reports import _changed_proposals, _coalesced, _view_of
 from .task_scope import coverage, listed, new_items, resolve, time_range
@@ -198,6 +198,11 @@ class TaskRuns:
             self._launch(run['id'])
             return {'asks': False, 'view': self.status(run['id'])}
         sends = {}
+        subject = None
+        if reading:
+            first = uploads[0]
+            subject = {'files': len({row['path'] for row in uploads}), 'pages': len(uploads),
+                       'first': {'name': first['path'].rsplit('/', 1)[-1], 'page': json.loads(first['page_scope'])['page']}}
         for row in uploads:
             if reading:
                 scope = json.loads(row['page_scope'])
@@ -208,9 +213,15 @@ class TaskRuns:
                 # OpenRouter chooses the host at request time. The model namespace identifies
                 # the model's author, and the app has no provider routing information.
                 upstream = {'upstreamProvider': None} if source == 'openrouter' else {}
-                line = sends.setdefault(key, {'company': key[0], 'destination': key[1], 'model': key[2],
-                                              'instruction': key[3], 'destinationClasses': list(classes),
-                                              'source': source, 'items': 0, 'kinds': set(), **upstream})
+                if key not in sends:
+                    try:
+                        name = model_info(ModelRef(source, row['model'])).name
+                    except ModelRefused:
+                        name = connection['model']
+                    sends[key] = {'company': key[0], 'destination': key[1], 'model': key[2], 'modelName': name,
+                                  'instruction': key[3], 'destinationClasses': list(classes),
+                                  'source': source, 'items': 0, 'kinds': set(), **upstream}
+                line = sends[key]
                 line['items'] += 1
                 line['kinds'].add(row['kind'])
                 continue
@@ -219,7 +230,7 @@ class TaskRuns:
             line['items'] += 1
             line['kinds'].add(row['kind'])
         return {'asks': True, 'runId': run['id'], 'nonce': nonce, 'taskName': task['name'], 'items': len(uploads), 'leftOut': ledger.send_left_out(run['id']),
-                **({'readText': True, 'retry': ledger.retried_page(run, uploads)} if reading else {}),
+                **({'readText': True, 'subject': subject, 'retry': ledger.retried_page(run, uploads)} if reading else {}),
                 'sends': [line | {'kinds': sorted(line['kinds'])} for line in sends.values()]}
 
     def _ask(self, run, task):
@@ -310,7 +321,6 @@ class TaskRuns:
         if run['state'] == 'asking' and run['plan'].get('compare_readings'):
             for row in ledger.pending(run['id']):
                 ledger.finish_item(row, 'failed', SEND_CANCELLED)
-            ledger.drop_comparison_page(run['id'])
             ledger.set_state(run['id'], 'finished', SEND_CANCELLED)
         elif run['state'] == 'asking':
             tally = ledger.counts(run['id'])
@@ -328,17 +338,27 @@ class TaskRuns:
             if run['plan'].get('vault_id') is not None and run['state'] == 'paused' and is_retry(run):
                 paused_retries[task_id] = run
         tasks = []
-        for task in self.tasks.list():
+        current = self.tasks.list()
+        saved_models = saved_read_text_models() if any(
+            task['output']['kind'] == READ_TEXT and task['model']['source'] in ('polyscriptor', 'transkribus')
+            for task in current) else []
+        for task in current:
             task_id = task['id']
             last, retry = latest.get(task_id), paused_retries.get(task_id)
             last_view = self._view(last) if last is not None else None
             retry_view = last_view if retry is last else self._view(retry) if retry is not None else None
+            if task['output']['kind'] == READ_TEXT:
+                task = task | {'modelLabel': read_text_model_label(task, saved_models)}
             tasks.append(task | {'lastRun': last_view, 'pausedRetry': retry_view,
                                  'outstandingFailed': sum(row['count'] for row in ledger.outstanding_reasons(self.place.vault_id, task_id, task['label']))})
         return tasks
 
     def get(self, taskId):
-        return self.tasks.get(taskId)
+        task = self.tasks.get(taskId)
+        if task['output']['kind'] != READ_TEXT:
+            return task
+        saved_models = saved_read_text_models() if task['model']['source'] in ('polyscriptor', 'transkribus') else []
+        return task | {'modelLabel': read_text_model_label(task, saved_models)}
 
     def create(self, spec):
         task = self.tasks.create(spec)
@@ -451,16 +471,17 @@ class TaskRuns:
         if not isinstance(candidates, list) or len(candidates) != 1:
             raise TaskError('Choose a comparison model.')
         candidate = clean_candidate(candidates[0])
-        if candidate['model'] == task['model'] or candidate['instruction'] != task['instruction']:
+        if candidate['instruction'] != run['plan']['candidates'][0]['instruction']:
             raise TaskError('Choose another model for this sample.')
         return run, _current(task) | candidate
 
     def _add_comparison(self, run_id, candidate):
-        if not ledger.add_comparison_candidate(run_id, candidate):
+        if not ledger.queue_comparison_candidate(run_id, candidate):
             raise TaskError('Try on a sample again before comparing another model.')
 
     def _compare_sample(self, task, run_id, candidates):
         run, candidate = self._comparison_candidate(task, run_id, candidates)
+        self._free()
         self._add_comparison(run['id'], candidate)
         self._launch(run['id'])
         return self.status(run['id'])
@@ -498,10 +519,11 @@ class TaskRuns:
             ledger.set_state(run['id'], 'paused')
         return self.status(runId)
 
-    def stop(self, runId):
+    def stop(self, runId, keepComparison=False):
         """The run ends. Results made so far are kept."""
         run = self._own_settled_run(runId)
         reading = run['plan']['candidates'][0]['output']['kind'] == READ_TEXT
+        keep_comparison = keepComparison is True and run['plan'].get('compare_readings', False)
         if self._holds(run['id']):
             if reading:
                 # Close uploads and polls while the worker still owns its HTTP session.
@@ -522,8 +544,8 @@ class TaskRuns:
                 ledger.revoke_page_grant(runId)
             else:
                 ledger.drop_send(runId)
-            ledger.set_state(run['id'], 'stopped', reason)
-        if run['plan'].get('compare_readings'):
+            ledger.set_state(run['id'], 'stopped', reason, keep_comparison=keep_comparison)
+        if run['plan'].get('compare_readings') and not keep_comparison:
             ledger.drop_comparison_page(runId)
         return self.status(runId)
 

@@ -40,9 +40,9 @@ test('a run with 65 failed says 65 could not be done, counts failed=65 and offer
 test('mixed archive keeps formatted counts and a row per outcome it has material for', () => {
   const running = { ...plan(4461, 'Another task is running.'), blocker: { operation: 'task', taskName: 'Describe pictures', state: 'running' } };
   const v = view([], { image: line(1480), pdf: line(2181), audio: line(5), document: line(795) }, running);
-  assert.deepEqual(v.outcomes.map(row => [row.id, row.scope]), [['starter:describe', '1,480 pictures'], ['starter:scans', '2,181 PDFs'], ['searchable', '4,461 items'], ['starter:transcribe', '5 recordings']]);
+  assert.deepEqual(v.outcomes.map(row => [row.id, row.scope]), [['starter:describe', '1,480 pictures'], ['starter:scans', '1,480 pictures · 2,181 PDFs'], ['searchable', '4,461 items'], ['starter:transcribe', '5 recordings']]);
   assert.equal(v.outcomes[2].actions[0].do, 'blocker');
-  assert.equal(v.next.says, 'Describe what is in the pictures.');
+  assert.equal(v.next.says, 'Read the words on pictures and scanned pages.');
 });
 
 test('proposals waiting and remaining work are counted; Review is the direct action', () => {
@@ -57,7 +57,7 @@ test('proposals waiting and remaining work are counted; Review is the direct act
 test('fresh vault offers one first task and no attention', () => {
   const v = view([], pics, plan(70));
   assert.deepEqual(v.attention, []);
-  assert.deepEqual([v.next.action.do, v.next.action.label, v.next.action.starter], ['sample', 'Try a picture task', 'describe']);
+  assert.deepEqual([v.next.action.do, v.next.action.label, v.next.action.starter], ['task', 'Set up Read text', 'scans']);
   const speech = v.outcomes.find(row => row.id === 'starter:transcribe');
   assert.deepEqual([speech.scope, speech.status, speech.actions[0].do], ['No recordings in this scope', 'Choose recordings in Files', 'files']);
 });
@@ -82,9 +82,12 @@ test('a renamed starter task replaces its starter row and shows its new name; on
   const w = view([pdfs, { ...renamed, lastRun: null }], { image: line(65), pdf: line(4), document: line(5) }, plan(74));
   assert.equal(w.bound.describe, 'describe-pictures', 'the task that does the work wins over one that only has the name');
   assert.ok(w.outcomes.some(row => row.id === 'task:describe-pdfs' && row.name === 'Describe pictures'));
-  // A named field is matched by its name, whatever the task is called.
+  // The older workaround stays in the list as a saved task alongside the Read text starter.
   const scans = { ...describe(null), id: 'scans', name: 'Typed out pages', scope: { type: 'kind', kinds: ['pdf'] }, output: { kind: 'field', name: 'Scanned text', field: 'scanned-text' } };
-  assert.equal(view([scans], { pdf: line(4) }, plan(4)).outcomes.find(row => row.id === 'starter:scans').name, 'Typed out pages');
+  const readingRows = view([scans], { pdf: line(4) }, plan(4)).outcomes;
+  assert.deepEqual(readingRows.filter(row => row.id === 'starter:scans' || row.id === 'task:scans').map(row => [row.id, row.name]), [
+    ['starter:scans', 'Read text on pictures and scanned pages'], ['task:scans', 'Typed out pages (description task)'],
+  ]);
   // Change scope makes a selection: the task still stands for its starter when no task covers the whole kind.
   const chosen = { ...renamed, scope: { type: 'selection', paths: ['a/Canal-01.jpg'] } };
   assert.equal(view([chosen], pics, plan(70)).bound.describe, 'describe-pictures');

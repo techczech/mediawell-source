@@ -31,7 +31,7 @@ const VERBS = {
   archiveItems: ['offset', 'tag', 'kinds'],
   reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
   list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId', 'runId'], sample: ['taskId', 'candidates', 'sampleTarget'],
-  status: ['runId'], pause: ['runId'], stop: ['runId'], failures: ['runId', 'offset', 'reason'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], receipt: ['taskId'], receipts: [], reask: ['taskId', 'path'],
+  status: ['runId'], pause: ['runId'], stop: ['runId', 'keepComparison'], failures: ['runId', 'offset', 'reason'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], receipt: ['taskId'], receipts: [], reask: ['taskId', 'path'],
   failureReasons: ['runId'], retryItems: ['taskId', 'runId', 'paths'], outstandingFailures: ['taskId', 'offset', 'reason'], outstandingReasons: ['taskId'],
   timeRange: ['taskId', 'scope', 'model'], models: ['kind'], searchPlan: [], searchReadiness: [], searchCoverage: [], makeSearchable: [],
   itemRecord: ['path', 'page'], recordStates: ['paths'],
@@ -81,27 +81,43 @@ const asSent = kinds => joined([
 ]);
 
 // The words of the question, from what the engine fixed. Each line is what one run will do.
-export function sendQuestion({ taskName, items, leftOut, sends, readText, retry }) {
+export function sendQuestion({ taskName, items, leftOut, sends, readText, retry, subject }) {
   if (readText) {
-    const count = n => n === 1 ? 'one page image' : `${n} page images`;
-    const destinations = [...new Set(sends.map(line => line.destination))];
-    const networks = { loopback: 'a loopback address (which can be a tunnel)', private: 'a private network address', public: 'a public network address' };
-    const facts = sends.flatMap(line => [
-      `${line.company} (${line.destination}) receives ${count(line.items)} and the selected model (${line.model})${line.instruction ? ', with the transcription instruction' : ''}.`,
-      ...(line.destinationClasses?.length ? [`The address can resolve to ${joined(line.destinationClasses.map(kind => networks[kind]))}.`] : []),
-      ...(Object.hasOwn(line, 'upstreamProvider') ? [line.upstreamProvider
-        ? `OpenRouter will send the page to ${line.upstreamProvider}.`
-        : 'MultiWell does not know which provider will receive the page from OpenRouter.'] : []),
-      ...(line.destination.startsWith('http://') ? [line.items === 1 ? 'The page will travel unencrypted.' : 'These pages will travel unencrypted.'] : []),
-    ]);
+    const company = line => line.source === 'transkribus' ? 'Transkribus' : line.company;
+    const destinations = [...new Set(sends.map(company))];
+    const filename = Array.from(subject?.first?.name ?? '');
+    const file = filename.length > 60 ? filename.slice(0, 30).join('') + '…' + filename.slice(-29).join('') : filename.join('');
+    const page = subject?.first?.page;
+    const name = items === 1 ? (file ? page == null ? file : `page ${page} of ${file}` : 'one page image') : `${items} pages`;
+    const networks = {
+      loopback: 'This address is on this Mac but is set up as another machine, so the page may be passed on.',
+      private: 'This address is on your local or private network.',
+      public: 'This address is on the public internet.',
+    };
+    const facts = sends.flatMap(line => {
+      const one = line.items === 1;
+      const recipient = line.source === 'transkribus' ? 'READ-COOP (Transkribus)' : `${line.company} (${line.destination})`;
+      const model = line.modelName || line.model;
+      const pictures = one ? 'One picture of this page leaves'
+        : `Pictures of ${line.items} pages${subject?.files === 1 && file ? ` of ${file}` : subject?.files > 1 ? ` from ${subject.files} files` : ''} leave`;
+      return [
+        `${pictures} this Mac for ${recipient}, to be read by the model ${model}.`,
+        ...(line.instruction ? [`The transcription instruction is sent with ${one ? 'it' : 'them'}.`] : []),
+        ...(Object.hasOwn(line, 'upstreamProvider') ? [line.upstreamProvider
+          ? `OpenRouter passes the page on to ${line.upstreamProvider}.`
+          : 'OpenRouter passes the page on to a provider MultiWell cannot name.'] : []),
+        ...(line.destination.startsWith('http://') ? [`The connection is not encrypted: others on the network could see the ${one ? 'page' : 'pages'}.`] : []),
+        ...Object.entries(networks).filter(([kind]) => line.destinationClasses?.includes(kind)).map(([, sentence]) => sentence),
+      ];
+    });
     const paid = sends.some(line => line.source === 'transkribus');
     return {
-      type: 'warning', noLink: true, message: `Send ${count(items)} to ${joined(destinations)}?`,
-      detail: ['This run sends page images off this Mac.', ...facts,
-        ...(paid ? ['Transkribus is a paid service. Each page sent to Transkribus uses credits from your READ-COOP account.'] : []),
-        'This approval covers this run only.',
-        ...(retry ? ['An earlier submission was unconfirmed. Sending again may duplicate work or charges.'] : []),
-        ...leftOut.map(({ items: n, reason }) => `Left out: ${count(n)}. ${reason}`)].join('\n'),
+      type: 'warning', noLink: true, message: `Send ${name} to ${joined(destinations)}?`,
+      detail: [...facts,
+        ...(paid ? ['Transkribus is a paid service. Each page sent uses credits from your READ-COOP account.'] : []),
+        ...(retry ? ['The earlier send was not confirmed by the server. Sending again may read the page twice and, on a paid service, charge twice.'] : []),
+        'Nothing else is sent: no file name, no notes, no other page. You are asked again before every send.',
+        ...leftOut.map(({ items: n, reason }) => `Left out: ${n === 1 ? 'one page' : `${n} pages`}. ${reason}`)].join('\n'),
       buttons: ['Cancel', retry ? 'Send again' : items === 1 ? 'Send one page' : `Send ${items} pages`], defaultId: 0, cancelId: 0,
     };
   }
@@ -253,8 +269,10 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
       // The ask and the native answer can return a run view without calling the plain verb.
       let { result: asked, epoch } = await send(id, ask, args);
       stillAsking(id, epoch);
-      // A declined page run must return to the comparison, which still holds its raster.
-      if (asked?.preparing === true && args.sampleRunId !== undefined) {
+      // The comparison screen needs the native answer for the side it just started.
+      const comparison = ask === 'askSample' && (args.sampleTarget?.compare === true ||
+        typeof args.sampleTarget?.compareRunId === 'string');
+      if (asked?.preparing === true && (args.sampleRunId !== undefined || comparison)) {
         const { runId } = asked;
         do {
           await new Promise(resolve => setTimeout(resolve, pollMs));
@@ -262,7 +280,7 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
           asked = await call(id, 'askStatus', { runId });
           stillAsking(id, epoch);
         } while (asked?.preparing === true);
-        if (asked?.ended) throw new BrowseRefused(asked.view?.reason || 'The page run could not be prepared.');
+        if (asked?.ended && !comparison) throw new BrowseRefused(asked.view?.reason || 'The page run could not be prepared.');
       }
       if (asked?.preparing === true) { follow(id, asked.runId); return { ...asked.view, preparing: true }; }
       if (asked?.asks !== true) return asked?.view ?? go();

@@ -21,7 +21,7 @@ from .storage import DATA, DESKTOP
 from .read_text_consent import (
     AMBIGUOUS, REMOTE_UNCONFIRMED, AsyncReadTextTransport, check_resolution, policy, require_job, unsolicited_location,
 )
-from .task_models import ItemFailed, LEAVES, NOT_CONFIRMED, ModelInfo, ModelRef, ModelRefused, ModelUnavailable, ReadTextDestination, check_picture
+from .task_models import ItemFailed, LEAVES, NOT_CONFIRMED, ModelInfo, ModelRef, ModelRefused, ModelUnavailable, ReadTextDestination, check_picture, model_display
 
 SOURCE = 'polyscriptor'
 UPSTREAM_REVISION = '52524ed1f7b32c3b983e6533c442cbe197e34fb0'
@@ -40,13 +40,13 @@ MAX_MODELS = 40
 MAX_CONNECTIONS = 8
 
 EXTERNAL_SERVER = 'Polyscriptor server connections require permission to send pages, including at a loopback address.'
-INCOMPATIBLE = 'This server does not advertise the compatible Polyscriptor model-binding protocol. Check the server version.'
+INCOMPATIBLE = 'This server is not a version of Polyscriptor that MultiWell can use. Update Polyscriptor, then check again.'
 NOT_RUNNING = 'Polyscriptor could not be reached. Check that the server is running and try again.'
 SETTINGS_UNREADABLE = 'Saved Polyscriptor settings could not be read. Restore the settings file and reopen Settings.'
 NOT_READY = 'The selected Polyscriptor model is no longer ready. Prepare it on the server, then check the connection in Settings.'
-MISSING = 'The Polyscriptor selection changed. Check the connection in Settings and choose an offered model again.'
+MISSING = 'The server no longer offers this model. Check the connection in Settings, then choose a model again.'
 BAD_RESULT = 'Polyscriptor returned an invalid reading or layout. Check the server version and try again.'
-BAD_IDENTITY = 'Polyscriptor did not confirm the job, image and selected model identity.'
+BAD_IDENTITY = 'Polyscriptor answered for a different page or model than the one sent, so the reading was not kept. Check the connection in Settings and try again.'
 TIMED_OUT = 'The Polyscriptor job timed out. Check the server before trying another sample.'
 JOB_LOST = 'Polyscriptor stopped responding during the reading. Check the server before trying another sample.'
 KEY_UNAVAILABLE = 'The Polyscriptor key is unavailable in macOS Keychain. Reconnect the server in Settings.'
@@ -590,6 +590,10 @@ def cancel_bound_job(vault_id, slot, unchanged):
 
 
 class PolyscriptorSource:
+    def saved_read_text_models(self):
+        return [model_display(_model_ref(row, model), model['name'], row['label'], row['id'], model['engine'])
+                for row in connections().values() for model in row['models']]
+
     def listing(self, vault):
         try:
             policy(vault)

@@ -321,7 +321,8 @@ class PolyscriptorJourney(PolyscriptorFixture):
         self.assertEqual(self.server.requests, [('GET', '/api/engines')])
         self.server.mode = 'upstream'
         response = self.settings('check', self.draft, 409)
-        self.assertIn('compatible', response['detail'])
+        self.assertEqual(response['detail'],
+                         'This server is not a version of Polyscriptor that MultiWell can use. Update Polyscriptor, then check again.')
         self.server.mode = 'success'
         self.server.models = [OFFER | {'execution': 'proxy'}, OFFER | {'id': 'line', 'accepts': ['line_image']}]
         self.assertEqual(self.settings('check', self.draft)['models'], [])
@@ -346,7 +347,8 @@ class PolyscriptorJourney(PolyscriptorFixture):
         self.work(accepted)
         self.verb('acceptSample', runId=accepted)
         for mode, state, words in [('error', 'finished', 'failed'), ('gone', 'waiting', 'stopped responding'),
-                                   ('mismatch', 'finished', 'identity'), ('wrong-image', 'finished', 'identity'),
+                                   ('mismatch', 'finished', 'answered for a different page or model'),
+                                   ('wrong-image', 'finished', 'answered for a different page or model'),
                                    ('queued', 'finished', 'timed out')]:
             with self.subTest(mode=mode), patch.object(ps, 'JOB_SECONDS', 1.5 if mode == 'queued' else 120):
                 self.server.mode = mode
@@ -385,5 +387,7 @@ class PolyscriptorJourney(PolyscriptorFixture):
         selected = self.task(updated | {'id': row['id']})
         run = self.start_confirmed(selected)
         self.assertEqual(self.work(run)['failed'], 1)  # fixture replies with the former model revision
-        self.assertIn('identity', self.result(run)['reason'])
+        self.assertEqual(self.result(run)['reason'],
+                         'Polyscriptor answered for a different page or model than the one sent, so the reading was not kept. '
+                         'Check the connection in Settings and try again.')
         self.assertEqual(self.server.submissions[0]['model_version'], 'checkpoint-2')

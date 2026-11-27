@@ -18,7 +18,7 @@ const DOWNLOAD_FAILED = 'Check the network and free space, then try again.';
 const STOPS: Record<string, string> = {
   embedding: 'Removing this switches off Find and Ask in every vault until you get it again. Your records stay as they are.',
   transcription: 'Removing this stops speech transcription in every vault until you get it again. Your records stay as they are.',
-  generation: 'Removing this stops Describe pictures, Read scanned text, List topics and answers from sources in every vault until you get it again. Your records stay as they are.',
+  generation: 'Removing this stops Describe pictures, List topics and answers from sources in every vault until you get it again. Your records stay as they are.',
 };
 const SHARED = ' The model is in the shared Hugging Face cache on this Mac: other tools that use it would have to download it again.';
 const KIND_COLUMNS = [['audio', 'Audio'], ['video', 'Video'], ['image', 'Pictures'], ['pdf', 'PDFs'], ['text', 'Text']] as const;

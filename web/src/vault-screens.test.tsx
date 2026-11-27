@@ -687,7 +687,7 @@ async function checks() {
     check(text('.nv-card').includes('The record is where MultiWell keeps what it and you know about each item'), 'first-time words about the record');
     check(!(byText('.nv-acts button', 'Create vault') as HTMLButtonElement).disabled, 'Create vault is available when ready');
     const first = text('[data-part=firsttasks]');
-    check(first.toLowerCase().includes('what should models do first?') && first.toLowerCase().includes('optional') && ['Transcribe speech', 'Describe pictures', 'Read scanned text', 'List topics', 'Find faces'].every(name => first.includes(name)), 'the first step offers the five starters');
+    check(first.toLowerCase().includes('what should models do first?') && first.toLowerCase().includes('optional') && ['Transcribe speech', 'Describe pictures', 'Read text on pictures and scanned pages', 'List topics', 'Find faces'].every(name => first.includes(name)), 'the first step offers the five starters');
     check(first.includes('Needs a face model that MultiWell does not have yet') && (byText('[data-part=firsttasks] button', 'Find faces', false) as HTMLButtonElement).disabled, 'Find faces is shown as unavailable and says why');
     check(first.includes('Runs on this Mac.') && first.includes('not measured on this Mac yet'), 'the summary promises no time it has not measured');
     await click('[data-part=skipfirst]', 'Skip this step');
@@ -796,7 +796,8 @@ async function checks() {
     check(!byText('.fo-bar button', 'Process selection…'), 'the catalogue task is no longer a toolbar button in a vault');
     await pick('Canal-01.jpg');
     const raw = text('.fr-inspector');
-    check(raw.includes('Canal-01.jpg') && raw.includes('Picture · original kept in place') && raw.includes('No accepted description. No model result has been added.'), 'the inspector names the original and its empty record');
+    check(raw.includes('Canal-01.jpg') && raw.includes('Picture · original kept in place') && raw.includes('Nothing has been accepted for this picture yet.'), 'the inspector names the original and its empty record');
+
     same(all('.fr-actions button').map(button => button.textContent), ['Open original', 'Process selected files', 'See what needs work'], 'the inspector offers the way into work');
     check(!q('.fr-notice'), 'no working or away notice without a job or a disconnected folder');
     check(!q('.vf-note.banner') && all('.aw-bar').length === 1, 'no third bar');
@@ -1020,7 +1021,12 @@ async function checks() {
       await until(() => text('.sr').includes('Lighthouse watch'), 'this page’s accepted reading');
       await until(() => q('.textLayer')?.textContent?.includes('Made-up words on page 3') || q('.do-broken'), 'the PDF’s separate embedded words', 20_000);
       check(q('.textLayer')?.textContent?.includes('Made-up words on page 3'), 'the cited page keeps its selectable embedded text beside the reading');
-      check(text('.sr').includes('Recognised text') && text('.sr').includes(`Record entry ${revision}`), 'recognition keeps its own text origin and record revision');
+      const heading = q('.sr-head h2');
+      check(!!heading && getComputedStyle(heading).fontSize === '11.5px', 'The readable record heading has its compact size');
+      const details = document.querySelector<HTMLDetailsElement>('.sr .rp-more');
+      check(text('.sr').includes('Recognised text') && text('.sr').includes('Fixture') && details?.open === false &&
+        details.querySelector(`dd[title="${revision}"]`)?.textContent === revision.slice(0, 8),
+        'recognition shows its origin and keeps the full record revision in the disclosure');
       check(!text('.sr').includes('cited reading is no longer current'), 'the current citation is confirmed');
       (q('button[aria-label="Next page"]') as HTMLButtonElement).click();
       await until(() => text('.do-cap') === 'Notes.pdf, page 4 of 5' && files.calls.includes('itemRecord:Notes.pdf#4'), 'the next page’s record is requested');

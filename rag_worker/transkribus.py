@@ -12,7 +12,7 @@ from .page_xml import MAX_XML_BYTES, PageXmlError, parse_page_xml
 from .read_text_consent import AMBIGUOUS, REMOTE_UNCONFIRMED, ReadTextTransport
 from .recognition import READ_TEXT, recognition_result
 from .task_models import (ItemFailed, LEAVES, ModelInfo, ModelRef, ModelRefused, ModelUnavailable,
-                          NOT_CONFIRMED, ReadTextDestination, vault_access)
+                          NOT_CONFIRMED, ReadTextDestination, model_display, vault_access)
 
 SOURCE = 'transkribus'
 ORIGIN = 'https://api.transkribus.org'
@@ -128,6 +128,10 @@ def _wait(check, until):
 
 
 class TranskribusSource:
+    def saved_read_text_models(self):
+        return [model_display(ref, model['name'], 'Transkribus', ref.id.split('/', 1)[0], 'Transkribus')
+                for ref, model in _models()]
+
     def listing(self, vault_id):
         access = vault_access(vault_id, 'read-text-policy')
         return [ref for ref, _ in _models()] if not access.local_only and access.revision else []

@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { registry } from '../../shared/mediawell-shell.mjs';
+import type { Command } from './session-types';
 import type { Original } from './process-triage-queue';
 import { ReadingSourcePreview } from './reading-source';
-import { readingWords } from './recognition-provenance';
+import { RecognitionProvenance, readingWords } from './recognition-provenance';
 import type { OfferedModel, TaskBridge, TaskSpec } from './tasks-api';
 
 export type SamplePicture = { path: string; name: string };
@@ -13,91 +15,132 @@ type CandidateItem = Sample['items'][number];
 
 const keyOf = ({ source, id }: ModelRef) => JSON.stringify([source, id]);
 
-function Candidate({ letter, item, offer, status, selected, choose }: {
+export function useReadTextCommands(onCommands: ((commands: Command[]) => void) | undefined, actions: Record<string, (() => void) | false>) {
+  const current = useRef(actions);
+  current.current = actions;
+  const enabled = Object.keys(actions).filter(id => actions[id]).join(',');
+  useEffect(() => {
+    onCommands?.(enabled ? enabled.split(',').map(id => ({
+      id, label: registry.byId(id)!.label, shortcut: '', run: () => {
+        const action = current.current[id];
+        if (action) action();
+      },
+    })) : []);
+    return () => onCommands?.([]);
+  }, [enabled, onCommands]);
+}
+
+const SEND_DECLINED = 'Cancelled. Nothing was sent.';
+const STOPPED = 'You stopped this reading.';
+
+function Reading({ letter, item, offer, status, selected, busy, choose, stop, retry, children }: {
   letter: 'A' | 'B'; item?: CandidateItem; offer?: OfferedModel; status?: string;
-  selected: boolean; choose: () => void;
+  selected: boolean; busy: boolean; choose: () => void;
+  stop?: () => void; retry?: () => void; children?: ReactNode;
 }) {
   const result = item?.result;
   const provenance = result?.recognition;
-  const hasPositions = result?.layout?.lines.some(line => line.polygon_px?.length || line.baseline_px?.length);
-  const method = result?.method === 'vision_transcription' ? 'Vision model · Plain text'
-    : hasPositions ? 'Page recognition · Lines and positions' : undefined;
-  const detail = [provenance?.connection_label || offer?.recognition_connection?.label,
-    provenance?.engine || offer?.recognition_connection?.engine,
-    provenance?.destination, method].filter(Boolean);
   const name = provenance?.model_name ?? offer?.name;
+  const connection = offer?.recognition_connection?.label ?? offer?.provider;
+  const declined = status === SEND_DECLINED;
   return <section className="pt-recognition-panel" aria-labelledby={`sample-candidate-${letter}`}>
-    <h3 id={`sample-candidate-${letter}`}>Candidate {letter}</h3>
+    <h3 id={`sample-candidate-${letter}`}>Reading {letter}</h3>
     <div>
       {name && <h4>{name}</h4>}
-      {detail.length > 0 && <small>{[...new Set(detail)].join(' · ')}</small>}
+      {provenance
+        ? <RecognitionProvenance value={provenance} compact connection={connection ?? undefined} />
+        : offer && <p className="small">{[connection, offer.runs === 'leaves-this-mac' ? 'leaves this Mac' : 'this Mac'].filter(Boolean).join(' · ')}</p>}
       {result && <p className="pt-recognition-text">{readingWords(result.text ?? '')}</p>}
-      {(item?.reason || status) && <p role="status">{item?.reason || status}</p>}
+      {status && <p className={retry ? 'pt-notice warn' : undefined} role="status">{declined
+        ? `Not sent. You said no to sending this page to ${connection ?? 'this connection'}.` : status}</p>}
+      {stop && <button type="button" className="vs-btn" disabled={busy} onClick={stop}>Stop</button>}
+      {retry && <button type="button" className="vs-btn" disabled={busy} onClick={retry}>{declined ? 'Ask again' : 'Try again'}</button>}
       {item?.state === 'done' && result && <button type="button" className={`vs-btn${selected ? ' pri' : ''}`}
-        aria-pressed={selected} onClick={choose}>Use this one</button>}
+        aria-pressed={selected} disabled={busy} onClick={choose}>Use this model for the task</button>}
+      {children}
     </div>
   </section>;
 }
 
-export function RecognitionSample({ sample, target, primary, original, offers, selected, busy, pending,
-  choose, compare, back, stop, run, error }: {
+export function RecognitionSample({ sample, target, primary, original, offers, selected, busy, pending, declinedModel,
+  choose, compare, back, stop, run, error, onCommands }: {
   sample: Sample | null; target: RecognitionSampleSource; primary: ModelRef;
   original?: (path: string) => Original | null; offers: OfferedModel[];
-  selected: ModelRef | null; busy: boolean; pending: boolean; error: string;
+  selected: ModelRef | null; busy: boolean; pending: boolean; declinedModel: ModelRef | null; error: string;
   choose: (model: ModelRef) => void; compare: (model: ModelRef) => void;
-  back: () => void; stop: () => void; run: () => void;
+  back: () => void; stop: () => void; run: () => void; onCommands?: (commands: Command[]) => void;
 }) {
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => { heading.current?.focus(); }, []);
   const source = original?.(target.path) ?? null;
   const name = source?.name ?? target.path.split('/').pop();
   const primaryKey = keyOf(primary);
-  const alternatives = offers.filter(offer => keyOf(offer) !== primaryKey);
-  const [wanted, setWanted] = useState('');
-  const compared = sample?.candidates[1]?.model;
-  const alternative = alternatives.find(offer => keyOf(offer) === wanted) ?? alternatives[0];
   const offerOf = (model: ModelRef) => offers.find(offer => keyOf(offer) === keyOf(model));
-  const a = sample?.items.find(item => item.candidate === 0);
-  const b = sample?.items.find(item => item.candidate === 1);
-  const stopped = sample?.state === 'stopped';
-  const status = stopped ? 'The sample was cancelled.' : sample?.state === 'asking' ? 'Waiting for send confirmation.' : 'Reading the source…';
-  const canCompare = !!alternative && !compared && !!a && sample?.state === 'finished' && !busy;
+  const declinedA = !!declinedModel && keyOf(declinedModel) === primaryKey;
+  const declinedB = !!declinedModel && !declinedA;
+  const compared = declinedB ? declinedModel : sample?.candidates[1]?.model;
+  const a = declinedA ? undefined : sample?.items.find(item => item.candidate === 0);
+  const b = declinedB ? undefined : sample?.items.find(item => item.candidate === 1);
+  const alternatives = offers.filter(offer => !offer.issue && keyOf(offer) !== primaryKey &&
+    !(compared && keyOf(offer) === keyOf(compared)));
+  const [wanted, setWanted] = useState('');
+  const alternative = alternatives.find(offer => keyOf(offer) === wanted) ?? alternatives[0];
+  const busyA = pending && !declinedModel && (!a || a.state === 'pending');
+  const busyB = pending && !declinedModel && !!compared && (!b || b.state === 'pending');
+  const canCompare = !!alternative && !busyA && !busyB && !busy;
   const chosen = selected ? offerOf(selected) : null;
   const chosenName = chosen?.name ?? (selected && (keyOf(selected) === primaryKey ? a : b)?.result?.recognition?.model_name);
+  const statusOf = (item: CandidateItem | undefined, active: boolean, declined: boolean) => {
+    if (declined) return SEND_DECLINED;
+    if (active) return 'Reading the page…';
+    if (sample?.state === 'stopped' && (!item || item.state === 'pending')) return STOPPED;
+    return item?.reason ?? (item?.state === 'pending' || !item ? sample?.reason ?? undefined : undefined);
+  };
+  const statusA = statusOf(a, busyA, declinedA);
+  const statusB = statusOf(b, busyB, declinedB);
+  const retryable = (item: CandidateItem | undefined, status: string | undefined) =>
+    !busyA && !busyB && (item?.state === 'failed' || status === STOPPED || status === SEND_DECLINED);
+  useReadTextCommands(onCommands, {
+    'read-text-use-model-a': !busy && a?.state === 'done' && !!a.result && (() => choose(primary)),
+    'read-text-use-model-b': !busy && b?.state === 'done' && !!b.result && !!compared && (() => choose(compared)),
+    'read-text-run-page': !!selected && !busy && !pending && run,
+  });
   return <section className="pt-recognition-sample" aria-label="Try on a sample">
     <header className="pt-actions pt-recognition-header">
       <div><h2 ref={heading} tabIndex={-1}>Try on a sample</h2><p>{name}{target.page != null ? ` · Page ${target.page}` : ''}</p></div>
       <button type="button" className="vs-btn" disabled={busy} onClick={back}>Back to task</button>
     </header>
-    <div className="pt-actions pt-recognition-controls">
-      <label>Comparison model<select value={compared ? keyOf(compared) : alternative ? keyOf(alternative) : ''}
-        disabled={!canCompare} onChange={event => setWanted(event.target.value)}>
-        {!alternatives.length && <option value="" />}
-        {alternatives.map(offer => <option key={keyOf(offer)} value={keyOf(offer)}>
-          {[offer.name, offer.recognition_connection?.engine, offer.recognition_connection?.label ?? offer.provider, offer.runs === 'leaves-this-mac' ? 'Leaves this Mac' : null].filter(Boolean).join(' · ')}
-        </option>)}
-      </select></label>
-      <button type="button" className="vs-btn" disabled={!canCompare}
-        onClick={() => { if (alternative) compare({ source: alternative.source, id: alternative.id }); }}>Compare another model</button>
-    </div>
     <div className="pt-recognition-grid">
       <section className="pt-recognition-panel pt-recognition-page" aria-label="Sample page">
         <h3>Sample page</h3>
         <div><ReadingSourcePreview source={source} page={target.page} /></div>
       </section>
-      <Candidate letter="A" item={a} offer={offerOf(primary)}
-        status={a?.state === 'pending' || !a ? sample?.reason ?? status : undefined}
-        selected={!!selected && keyOf(selected) === primaryKey} choose={() => choose(primary)} />
-      <Candidate letter="B" item={b} offer={compared ? offerOf(compared) : undefined}
-        status={compared ? b?.state === 'pending' || !b ? status : undefined
-          : alternatives.length ? 'Choose a model to read the same page.' : 'Add another eligible model in Settings to compare.'}
+      <Reading letter="A" item={a} offer={offerOf(primary)} status={statusA} busy={busy}
+        selected={!!selected && keyOf(selected) === primaryKey} choose={() => choose(primary)}
+        stop={busyA ? stop : undefined} retry={retryable(a, statusA) ? () => compare(primary) : undefined} />
+      <Reading letter="B" item={b} offer={compared ? offerOf(compared) : undefined} busy={busy}
+        status={compared ? statusB : alternatives.length ? 'Choose a model to read the same page.' : 'Add another eligible model in Settings to compare.'}
         selected={!!selected && !!compared && keyOf(selected) === keyOf(compared)}
-        choose={() => { if (compared) choose(compared); }} />
+        choose={() => { if (compared) choose(compared); }} stop={busyB ? stop : undefined}
+        retry={compared && retryable(b, statusB) ? () => compare(compared) : undefined}>
+        <div className="pt-recognition-controls">
+          <label>{compared ? 'Or compare a different model' : 'Compare with'}
+            <select value={alternative ? keyOf(alternative) : ''} disabled={!canCompare}
+              onChange={event => setWanted(event.target.value)}>
+              {!alternatives.length && <option value="" />}
+              {alternatives.map(offer => <option key={keyOf(offer)} value={keyOf(offer)}>
+                {[offer.name, offer.recognition_connection?.engine, offer.recognition_connection?.label ?? offer.provider, offer.runs === 'leaves-this-mac' ? 'Leaves this Mac' : null].filter(Boolean).join(' · ')}
+              </option>)}
+            </select>
+          </label>
+          <button type="button" className="vs-btn" disabled={!canCompare}
+            onClick={() => { if (alternative) compare({ source: alternative.source, id: alternative.id }); }}>Read with this model</button>
+        </div>
+      </Reading>
     </div>
     {error && <p role="alert">{error}</p>}
     <div className="pt-actions pt-recognition-footer">
-      <span role="status">{selected ? `Selected for this task${chosenName ? ` · ${chosenName}` : ''}` : 'Choose a candidate for this task.'}</span>
-      {pending && <button type="button" className="vs-btn" disabled={busy} onClick={stop}>Stop sample</button>}
+      <span role="status">{selected ? `This task will use ${chosenName ?? 'this model'}.` : 'Choose the model this task should use.'}</span>
       <button type="button" className="vs-btn pri" disabled={!selected || busy || pending} onClick={run}>Run on this page</button>
     </div>
   </section>;

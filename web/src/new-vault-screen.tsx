@@ -159,13 +159,14 @@ export function NewVaultScreen({ shell, existing, onBack, onCreated }: {
               <span className="nv-sub">Each is a starter task you can change later in Models. Counts appear there once the vault is open; nothing in your folders is read to make this choice.</span>
               {STARTERS.map(starter => {
                 const on = !skipping && ticked.includes(starter.id);
-                const note = starter.unavailable ?? `${starter.model}.`;
+                const note = starter.unavailable ?? (starter.model ? `${starter.model}.` : 'Choose a model in Process and triage.');
                 return <button key={starter.id} type="button" role="checkbox" aria-checked={on} disabled={!!starter.unavailable || skipping} className={`mx-opt nv-opt-row${on ? ' on' : ''}`}
                   onClick={() => setTicked(held => held.includes(starter.id) ? held.filter(id => id !== starter.id) : [...held, starter.id])}>
                   <span className="mx-bx">{on && <Check size={12} strokeWidth={3.5} aria-hidden="true" />}</span><span className="nv-optt"><span>{starter.name}</span><small>{note}</small></span>
                 </button>;
               })}
               <p className="vs-line nv-line" data-part="firstsummary"><span>{skipping || !chosenStarters.length ? 'Nothing will run. Choose tasks later from Process and triage.'
+                : chosenStarters.every(id => id === 'scans') ? 'Choose a Read text model in Process and triage.'
                 : `Runs on this Mac.${toGet && toGet.length ? ` Downloads ${gigabytes(toGet.reduce((sum, row) => sum + row.size_bytes, 0))} once.` : ''} How long it takes is not measured on this Mac yet. You can use the vault meanwhile.`}</span></p>
               <button type="button" role="checkbox" aria-checked={skipping} className={`mx-opt${skipping ? ' on' : ''}`} data-part="skipfirst" onClick={() => setSkipping(value => !value)}>
                 <span className="mx-bx">{skipping && <Check size={12} strokeWidth={3.5} aria-hidden="true" />}</span><span>{skipping ? 'Skipping. Choose later in Process and triage' : 'Skip this step'}</span></button>

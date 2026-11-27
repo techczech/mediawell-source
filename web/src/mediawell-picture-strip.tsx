@@ -61,7 +61,7 @@ function PictureAttempt({ item, queue, rootUnavailable, onRetry, onReopen, overl
 
 function Thumb({ item, queue, selected, active, rootUnavailable, onClick }: { item: CollectionItem; queue: PreviewQueue; selected: boolean; active: boolean; rootUnavailable: boolean; onClick: (click: CardClick) => void }) {
   const preview = usePreview(queue, item.id, item.previewUrl);
-  return <button type="button" className={`mw-strip-thumb${selected ? ' selected' : ''}${active ? ' active' : ''}`} data-id={item.id} aria-pressed={selected} aria-current={active ? 'true' : undefined}
+  return <button type="button" className={`mw-strip-thumb${selected ? ' selected' : ''}${active ? ' active' : ''}`} data-id={item.id} aria-label={item.name} aria-pressed={selected} aria-current={active ? 'true' : undefined}
     title={`${item.name} · ${itemMeta(item)}`} style={{ width: STRIP.thumb }} tabIndex={active ? 0 : -1}
     onClick={event => onClick({ id: item.id, toggle: event.metaKey, extend: event.shiftKey && !event.metaKey })}>
     {preview?.state === 'ready' ? <img src={preview.url} alt="" draggable={false} /> : <span>{rootUnavailable || item.availability !== 'available' ? 'Unavailable' : item.kind === 'image' ? '' : itemMeta(item)}</span>}

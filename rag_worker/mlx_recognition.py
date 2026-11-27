@@ -52,7 +52,7 @@ def read_photo(snapshot, repo, picture):
         index = model.config.image_token_index
         token = processor.tokenizer.convert_ids_to_tokens(index)
         if token != '<|image_pad|>':
-            raise ItemFailed('This LightOnOCR model uses a different image token. Choose a compatible checkpoint.')
+            raise ItemFailed('This version of the LightOnOCR model is not compatible with MultiWell. Choose another version.')
         processor.image_token, processor.image_token_id = token, index
     formatted = apply_chat_template(processor, model.config, prompt, num_images=1)
     if lighton:
@@ -146,7 +146,7 @@ class MLXRecognitionSource:
             except ItemFailed:
                 raise
             except Exception:
-                raise ItemFailed('MLX could not read this picture with the selected checkpoint. Try another model.') from None
+                raise ItemFailed('This model could not read the picture. Try another model.') from None
         finally:
             shutil.rmtree(folder)
         return recognition_result(request, text, engine='MLX-VLM', engine_version=version('mlx-vlm'),

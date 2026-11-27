@@ -1,3 +1,5 @@
+@import './source-record.css';
+
 /* Triage — keep, edit or reject (drawings/triage.html, .review-layout and .compare). Accepted machine content,
    the person's note and the proposal each have their own look, so provenance stays visible. */
 .pt-view.tq{width:min(1240px,100%)}
@@ -19,7 +21,7 @@
 .mw-app .tq-list li.on .tq-pick{font-weight:650}
 .tq-tag{flex:none;font-size:11px;padding:1px 6px;border-radius:3px;background:var(--surface);border:1px solid var(--line);color:var(--muted)}
 .tq-tag.accepted{background:#e8f4ec;border-color:var(--green);color:var(--green)}
-.tq-tag.conflict,.tq-tag.refused{background:#fbf3df;border-color:#b39149;color:#6d5521}
+.tq-tag.conflict,.tq-tag.refused,.tq-tag.waiting{background:#fbf3df;border-color:#b39149;color:#6d5521}
 .tq-pane{min-width:0}
 .tq-compare{display:grid;grid-template-columns:1fr 1fr;gap:16px}
 .tq-record{display:flex;flex-direction:column;gap:12px;min-width:0}
@@ -40,8 +42,26 @@
 .tq-empty .vs-btn+.vs-btn{margin-left:6px}
 :root[data-theme=dark] .tq-note{background:#3a3222;border-color:#6b5a35}
 :root[data-theme=dark] .tq-tag.accepted{background:#1f3a2b}
-:root[data-theme=dark] .tq-tag.conflict,:root[data-theme=dark] .tq-tag.refused{background:#3a2b22;color:#f0c9ad}
+:root[data-theme=dark] .tq-tag.conflict,:root[data-theme=dark] .tq-tag.refused,:root[data-theme=dark] .tq-tag.waiting{background:#3a2b22;color:#f0c9ad}
 @media(max-width:1000px){.tq-layout{grid-template-columns:1fr}.tq-compare{grid-template-columns:1fr}}
 
 .tq-reading { white-space: pre-wrap; overflow-wrap: anywhere; }
 .tq-source canvas { max-width: 100%; height: auto !important; }
+
+.tq-subhead{margin:0 0 14px;color:var(--muted)}
+.tq-read-layout{grid-template-columns:210px minmax(0,1.25fr) minmax(0,1fr);gap:18px}
+.tq-read-layout .tq-compare{grid-template-columns:minmax(0,1fr)}
+.tq-read-layout .tq-page{min-width:0}
+.tq-read-layout .tq-source img{width:100%;max-height:calc(100vh - 260px);object-fit:contain}
+.tq-read-layout .tq-source canvas{max-width:100%;display:block}
+.tq-read-layout .tq-source canvas[hidden]{display:none}
+.tq-read-layout .tq-decide .vs-btn{max-width:100%;height:auto;min-height:32px;white-space:normal}
+@media(max-width:1100px){
+  .tq-read-layout{grid-template-columns:minmax(0,1.25fr) minmax(0,1fr)}
+  .tq-read-layout .tq-queue{grid-column:1/-1}
+  .tq-read-layout .tq-list{display:flex;flex-wrap:wrap;gap:6px}
+  .tq-read-layout .tq-pick{padding:4px 8px}
+}
+@media(max-width:759px){.tq-read-layout{grid-template-columns:minmax(0,1fr)}}
+.tq-read-layout .reading-picture-preview,.tq-read-layout .reading-page-preview{position:relative;min-width:0}
+.tq-read-layout .reading-picture-preview img{display:block}
