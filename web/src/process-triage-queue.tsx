@@ -65,7 +65,7 @@ export function merge(queue: Queue, fresh: Entry[]): Queue {
 
 type Meta = Pick<ReviewPage, 'nextOffset' | 'unreadable' | 'blocked'>;
 /** One task's queue: the page shown, what happened to each of its proposals, and the decisions. */
-function useTriageQueue(vault: string, taskId: string, after: () => void) {
+function useTriageQueue(vault: string, taskId: string, after: () => void, reading?: boolean) {
   const bridge = taskBridge();
   const [queue, setQueueState] = useState<Queue>(EMPTY_QUEUE);
   const [meta, setMeta] = useState<Meta | null>(null);
@@ -82,7 +82,7 @@ function useTriageQueue(vault: string, taskId: string, after: () => void) {
   const act = async (fn: () => Promise<void>) => {
     if (locked.current) return;
     locked.current = true; setBusy(true); setError('');
-    try { await fn(); } catch (e) { if (alive.current) setError(vaultRefusal(e, 'MultiWell could not read the proposals of this task.')); }
+    try { await fn(); } catch (e) { if (alive.current) setError(vaultRefusal(e, reading ? 'MultiWell could not read the readings of this task.' : 'MultiWell could not read the proposals of this task.')); }
     finally { locked.current = false; if (alive.current) setBusy(false); }
   };
   /** Reads a page. `keep` lays it over what is shown (a reload); otherwise it replaces it (another page). */
@@ -286,7 +286,7 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
   vault: string; taskId: string; waitingCount: number | null; back: () => void; work: ModelWork; reading?: boolean;
   original?: (path: string) => Original | null; onCommands?: (commands: Command[]) => void; onOrganise?: () => void;
 }) {
-  const q = useTriageQueue(vault, taskId, () => void work.reload());
+  const q = useTriageQueue(vault, taskId, () => void work.reload(), reading);
   const { entries, marks, drafts } = q.queue;
   const [picked, setPicked] = useState<string | null>(null);
   const current = entries.find(entry => entry.key === picked) ?? entries.find(entry => undecided(marks[entry.key])) ?? entries[0] ?? null;
@@ -330,7 +330,8 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
         return <li key={entry.key} className={entry === current ? 'on' : undefined}>
           {!reading && <input type="checkbox" aria-label={`Check ${entryName(entry)}`} checked={q.queue.checked.includes(entry.key)} disabled={!undecided(mark)} onChange={e => q.check(entry.key, e.target.checked)} />}
           <button type="button" className="tq-pick" aria-current={entry === current ? 'true' : undefined} onClick={() => setPicked(entry.key)}>{entryName(entry)}</button>
-          {mark && <small className={`tq-tag ${mark.state}`}>{reading && mark.state === 'rejected' ? 'Discarded' : TAG[mark.state]}</small>}
+          {mark ? <small className={`tq-tag ${mark.state}`}>{reading && mark.state === 'rejected' ? 'Discarded' : TAG[mark.state]}</small>
+            : reading && <small className="tq-tag waiting">Waits for review</small>}
         </li>;
       })}</ul>
       {q.meta?.blocked?.map(item => <div key={`${item.path}:${item.proposalId}`} className="pt-notice warn"><b>{nameOf(item.path)}</b><p>{item.reason}</p></div>)}
@@ -373,7 +374,7 @@ export function TriageView({ vault, work, view, go, back, original, onCommands, 
   return <section className="pt-view tq" aria-label={reading ? 'Review results' : 'Triage'}>
     <div className="pt-actions"><h2>{reading ? 'Review results' : 'Triage — keep, edit or reject'}</h2><button type="button" onClick={back}>Back to worklist</button></div>
     {reading && line && <p className="tq-subhead">{line.task.name} · {line.waitingCount
-      ? `${noun(line.waitingCount, 'reading')} ${line.waitingCount === 1 ? 'waits' : 'wait'} for review` : 'nothing waits for review'}</p>}
+      ? `${noun(line.waitingCount, 'reading')} ${line.waitingCount === 1 ? 'waits' : 'wait'} for review` : 'Nothing waits for review'}</p>}
     {lines.length > (reading ? 1 : 0) && <div className="tq-tasks" role="group" aria-label="Task to review">{lines.map(entry =>
       <button key={entry.task.id} type="button" className="vs-btn" aria-pressed={entry.task.id === taskId} onClick={() => go({ at: 'triage', taskId: entry.task.id })}>{entry.task.name} · {entry.task.output.kind === 'read_text' ? noun(entry.waitingCount, 'reading') : count(entry.waitingCount)} waiting</button>)}</div>}
     {taskId ? <TaskQueue key={taskId} vault={vault} taskId={taskId} reading={reading} back={back} waitingCount={line ? line.waitingCount : null} work={work} original={original} onCommands={onCommands} onOrganise={onOrganise} />
