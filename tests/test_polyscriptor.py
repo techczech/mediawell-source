@@ -156,7 +156,7 @@ class PolyscriptorFixture(Base):
         Image.new('RGB', (160, 100), 'white').save(self.photo)
         self.original = self.photo.read_bytes()
         self.path = f'{ONE}/{self.photo.name}'
-        self.draft = {'label': 'Reading desk', 'origin': self.origin, 'local': False}
+        self.draft = {'label': 'Reading desk', 'origin': self.origin}
         self.main = FakeMain()
         self.main.local_only[VAULT] = False
         self.main.policy_revision = 'fixture-policy-1'
@@ -230,7 +230,7 @@ class PolyscriptorJourney(PolyscriptorFixture):
         self.assertNotIn(ref, ps.source.listing(None))
         self.assertEqual(self.server.requests, [])
         saved, = self.http.get(BASE).json()['connections']
-        self.assertFalse(saved['local'])
+        self.assertNotIn('local', saved)
         self.assertEqual(saved['models'][0]['ref'], {'id': ref.id, 'source': ref.source})
         self.assertEqual(self.settings('refresh', {'id': id}), saved)
         self.assertTrue(ps.connections()[id]['local'], 'refresh preserves existing task references')
@@ -311,9 +311,8 @@ class PolyscriptorJourney(PolyscriptorFixture):
     def test_refuses_local_mode_and_invalid_origins_before_contacting_server(self):
         self.settings('check', self.draft | {'local': None}, 422)
         self.settings('check', self.draft | {'origin': self.origin + '/path'}, 409)
-        checked = self.settings('check', self.draft | {'local': True}, 409)
-        self.assertIn('require permission', checked['detail'])
-        self.settings('save', self.draft | {'local': True, 'id': 'ps-' + 'a' * 32}, 409)
+        self.settings('check', self.draft | {'local': True}, 422)
+        self.settings('save', self.draft | {'local': True, 'id': 'ps-' + 'a' * 32}, 422)
         self.assertEqual(self.server.requests, [])
         self.assertEqual(self.http.get(BASE).json()['connections'], [])
 
