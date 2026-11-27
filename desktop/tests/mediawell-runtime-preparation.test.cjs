@@ -189,7 +189,8 @@ test('pause and cancel stop a download at once; cancel removes only what prepara
   };
   const s = await setup(t, { transport: all => transportOf(all, { mutate: { [all[1].source]: transport } }) });
   const stage = await s.create();
-  s.preparation.on('progress', progress => note(describe(progress)));
+  const onProgress = progress => note(describe(progress));
+  s.preparation.on('progress', onProgress);
   let settled = false;
   const running = s.preparation.run(stage.id);
   running.then(result => {
@@ -208,6 +209,7 @@ test('pause and cancel stop a download at once; cancel removes only what prepara
   note('second wheel partial observed; requesting pause');
   s.preparation.pause(stage.id);
   const paused = await running;
+  s.preparation.off('progress', onProgress);
   assert.equal(paused.state, 'paused', trace());
   assert.deepEqual(await fs.readdir(path.join(s.preparation.folder(stage.id), 'wheels')), [s.base.filename], 'the partial file is removed');
   release();
