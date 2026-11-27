@@ -73,7 +73,7 @@ def server_origin(value):
                 return value
     except (TypeError, ValueError):
         pass
-    raise DesktopError('Enter the HTTP or HTTPS origin of the Polyscriptor server.')
+    raise DesktopError("Enter the server's address as http:// or https://, then the host and the port, with nothing after the port. For example: http://127.0.0.1:8766")
 
 
 def connection_origin(value, local, has_key=False):
@@ -83,7 +83,7 @@ def connection_origin(value, local, has_key=False):
         raise DesktopError('Choose where this Polyscriptor server runs.')
     origin = server_origin(value)
     if has_key and not origin.startswith('https://') and not ORIGIN.fullmatch(origin):
-        raise DesktopError('Use HTTPS for an API key on a remote Polyscriptor server.')
+        raise DesktopError('An API key is only sent over https://, unless the address is on this Mac. Change the address to https:// or remove the key.')
     return origin
 
 
@@ -307,7 +307,7 @@ def check(label, origin, local, key=None):
     origin = connection_origin(origin, local, key is not None)
     label = label.strip()
     if not _text(label, 80):
-        raise DesktopError('Give the engine server a short connection name.')
+        raise DesktopError('Give this connection a name of up to 80 characters.')
 
     async def probe():
         async with _client(key) as client:
@@ -328,7 +328,7 @@ def save(id, label, origin, local, has_key):
     connection = {'id': id, 'origin': origin, 'has_key': has_key}
     row = connection | check(label, origin, local, asyncio.run(_saved_key(connection)))
     if not row['models']:
-        raise DesktopError('Prepare a supported local model that reads full pages, then check the connection again.')
+        raise DesktopError('Connected, but no model is ready. Prepare a model that reads full pages on the server, then check again.')
     _record(rows | {id: row}, 'engine-server-added', row)
     return _snapshot(row)
 

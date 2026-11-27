@@ -392,24 +392,63 @@ test('the Settings window shows the redesigned sections and keeps every stored k
   assert.deepEqual(inferenceKeys.filter(k => schema.def(k).section !== 'inference'), []);
 });
 
-// Execute the actual bootstrap input callback with the real shared chord resolver.
+// Execute the bootstrap input and cleanup paths with the real shared chord resolver.
 test('bootstrap ignores keys without a command chord while Settings still opens', async () => {
-  const {registry}=await shell();
-  const {chordFromEvent}=await import('@app-patterns/commands');
-  const source=await fs.readFile(path.join(root,'desktop/mediawell-shell.mjs'),'utf8');
-  const start=source.indexOf("  mainWindow.webContents.on('before-input-event'");
-  const callbackEnd='\n  });';
-  const end=source.indexOf(callbackEnd,start);
-  assert.ok(start>=0 && end>start);
-  let callback,opened=0,prevented=0,url='file:///bootstrap.html';
-  const mainWindow={webContents:{getURL:()=>url,on:(_name,fn)=>{callback=fn;}}};
-  const store={view:()=>({keys:{}})},host={openSettingsWindow:()=>{opened++;}};
-  const nativeChord=input=>chordFromEvent({code:input.code,metaKey:input.meta,ctrlKey:input.control,altKey:input.alt,shiftKey:input.shift});
-  new Function('mainWindow','registry','store','host','nativeChord',source.slice(start,end+callbackEnd.length))(mainWindow,registry,store,host,nativeChord);
-  const event={preventDefault:()=>{prevented++;}};
-  for(const code of ['KeyA','ShiftLeft','ControlLeft','Escape'])assert.doesNotThrow(()=>callback(event,{type:'keyDown',code}));
-  assert.equal(opened,0);assert.equal(prevented,0);
-  callback(event,{type:'keyDown',code:'Comma',meta:true});assert.equal(opened,1);assert.equal(prevented,1);
-  url='http://127.0.0.1:9000';callback(event,{type:'keyDown',code:'Comma',meta:true});
-  assert.equal(opened,1);
+  const { registry } = await shell();
+  const { chordFromEvent } = await import('@app-patterns/commands');
+  const source = await fs.readFile(path.join(root, 'desktop/mediawell-shell.mjs'), 'utf8');
+  const start = source.indexOf("  mainWindow.webContents.on('before-input-event'");
+  const end = source.indexOf('\n}\n', start);
+  assert.ok(start >= 0 && end > start);
+
+  let callback;
+  let opened = 0, prevented = 0, stopped = 0;
+  let url = 'file:///bootstrap.html';
+  const support = path.join(root, '.build', 'bootstrap-fixture');
+  const store = { view: () => ({ keys: {} }), close: async () => {} };
+  const refreshCalls = [];
+  const refreshExternalSettings = (settingsStore, filename) => {
+    refreshCalls.push({ store: settingsStore, filename });
+    return async () => { stopped++; };
+  };
+  const bindings = {
+    mainWindow: { webContents: { getURL: () => url, on: (_name, fn) => { callback = fn; } } },
+    registry, store, path, support, refreshExternalSettings,
+    host: { openSettingsWindow: () => { opened++; }, settingsWindow: () => null, dispose: () => {} },
+    nativeChord: input => chordFromEvent({
+      code: input.code, metaKey: input.meta, ctrlKey: input.control, altKey: input.alt, shiftKey: input.shift,
+    }),
+    broker: { close: async () => {} },
+    tasks: { stopSchedule: () => {} },
+    runtime: { removeListener: () => {} },
+    sweepKeptCopies: () => {},
+    ipcMain: { removeListener: () => {} },
+    handles: [],
+    settingsKey: () => {},
+    slots: undefined, snapshot: undefined, sendCommand: undefined, teaching: undefined,
+    leased: undefined, runtimeSetup: undefined, vaults: undefined, contentAccess: undefined, contentBroker: undefined,
+  };
+  const bootstrap = new Function(...Object.keys(bindings), source.slice(start, end));
+  const installed = bootstrap(...Object.values(bindings));
+  assert.equal(refreshCalls.length, 1);
+  assert.equal(refreshCalls[0].store, store);
+  assert.equal(refreshCalls[0].filename, path.join(support, 'preferences', 'settings.json'));
+  assert.equal(stopped, 0);
+
+  const event = { preventDefault: () => { prevented++; } };
+  for (const code of ['KeyA', 'ShiftLeft', 'ControlLeft', 'Escape']) {
+    assert.doesNotThrow(() => callback(event, { type: 'keyDown', code }));
+  }
+  assert.equal(opened, 0);
+  assert.equal(prevented, 0);
+  callback(event, { type: 'keyDown', code: 'Comma', meta: true });
+  assert.equal(opened, 1);
+  assert.equal(prevented, 1);
+  url = 'http://127.0.0.1:9000';
+  callback(event, { type: 'keyDown', code: 'Comma', meta: true });
+  assert.equal(opened, 1);
+
+  await installed.close();
+  assert.equal(stopped, 1);
+  assert.equal(refreshCalls.length, 1);
 });

@@ -4,3 +4,39 @@
 .mw-model-purpose{margin:18px 0 6px}.mw-model-purpose h3{margin:0 0 2px;font-size:15px}.mw-model-purpose>p{margin:0 0 4px;color:#5d6660;font-size:13px}
 .mw-model-setting[data-usable=false] small{color:#7a5a2a}
 .mw-model-note{background:#fbf3df;border-left:3px solid #b39149;padding:8px 12px;font-size:13.5px}
+.mw-model-note-green{background:#e8f4ec;border-left-color:#177364}
+.mw-recognition-add{
+  box-sizing:border-box;max-width:560px;margin:12px 0 14px;
+  border:1px solid #c9d0cc;border-radius:6px;background:white;color:#1b211e;
+}
+.mw-recognition-add h4{margin:0;padding:10px 14px;border-bottom:1px solid #c9d0cc;font-size:14px}
+.mw-recognition-add-body{padding:12px 14px}
+.mw-recognition-add label{display:block;margin-top:12px;font-size:13px;font-weight:500}
+.mw-recognition-add label:first-child{margin-top:0}
+.mw-recognition-add label input:not([type=checkbox]),.mw-recognition-add label select{
+  display:block;box-sizing:border-box;width:100%;margin:4px 0 0;padding:8px;
+  border:1px solid #c9d0cc;border-radius:5px;background:white;color:inherit;font:inherit;font-weight:400;
+}
+.mw-recognition-add input::placeholder{color:#64716a}
+.mw-recognition-add small,.mw-recognition-add .mw-recognition-help{
+  display:block;margin:4px 0 0;color:#5d6660;font-size:12px;font-weight:400;
+}
+.mw-recognition-add .mw-recognition-help{margin-top:12px}
+.mw-recognition-add .mw-model-note{margin:12px 0 0}
+.mw-recognition-add .mw-model-note:first-child{margin-top:0}
+.mw-recognition-actions{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+.mw-recognition-add .mw-recognition-actions,.mw-engine-add-action{margin-top:12px}
+.mw-models-page .mw-recognition-actions button{
+  box-sizing:border-box;min-height:30px;padding:4px 10px;border-radius:5px;font-size:13px;
+}
+.mw-models-page button.mw-model-button-plain{background:white;border:1px solid #c9d0cc;color:#1b211e}
+.mw-models-page button.mw-model-button-remove{border-color:#d9b3a3;color:#9a3d1c}
+.mw-models-page .mw-recognition-actions button:disabled{opacity:.5}
+.mw-engine-inventory{padding:0;margin:8px 0 0;list-style:none}
+.mw-engine-inventory li + li{margin-top:6px}
+.mw-recognition-add .mw-engine-inventory small{margin-top:0}
+.mw-engine-setting > div.mw-recognition-actions{flex:0 0 auto;min-width:0}
+.mw-engine-setting > small,.mw-engine-setting > div > small,.mw-engine-setting .mw-engine-inventory small{color:#5d6660}
+.mw-engine-setting .mw-engine-inventory.inline small{display:inline}
+.mw-engine-setting .mw-model-note{box-sizing:border-box;flex:1 0 100%;margin:0}
+.mw-model-purpose > p.mw-model-note{margin:8px 0 4px}
