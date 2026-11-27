@@ -14,6 +14,8 @@ type Sample = Awaited<ReturnType<TaskBridge['sampleResults']>>;
 type CandidateItem = Sample['items'][number];
 
 const keyOf = ({ source, id }: ModelRef) => JSON.stringify([source, id]);
+const offerPlace = (runs: OfferedModel['runs']) =>
+  runs === 'leaves-this-mac' ? 'leaves this Mac' : runs === 'this-mac' ? 'this Mac' : null;
 
 export function useReadTextCommands(onCommands: ((commands: Command[]) => void) | undefined, actions: Record<string, (() => void) | false>) {
   const current = useRef(actions);
@@ -42,6 +44,7 @@ function Reading({ letter, item, offer, status, selected, busy, choose, stop, re
   const provenance = result?.recognition;
   const name = provenance?.model_name ?? offer?.name;
   const connection = offer?.recognition_connection?.label ?? offer?.provider;
+  const offerDetails = offer && [connection, offerPlace(offer.runs)].filter(Boolean).join(' · ');
   const declined = status === SEND_DECLINED;
   return <section className="pt-recognition-panel" aria-labelledby={`sample-candidate-${letter}`}>
     <h3 id={`sample-candidate-${letter}`}>Reading {letter}</h3>
@@ -49,7 +52,7 @@ function Reading({ letter, item, offer, status, selected, busy, choose, stop, re
       {name && <h4>{name}</h4>}
       {provenance
         ? <RecognitionProvenance value={provenance} compact connection={connection ?? undefined} />
-        : offer && <p className="small">{[connection, offer.runs === 'leaves-this-mac' ? 'leaves this Mac' : 'this Mac'].filter(Boolean).join(' · ')}</p>}
+        : offerDetails && <p className="small">{offerDetails}</p>}
       {result && <p className="pt-recognition-text">{readingWords(result.text ?? '')}</p>}
       {status && <p className={retry ? 'pt-notice warn' : undefined} role="status">{declined
         ? `Not sent. You said no to sending this page to ${connection ?? 'this connection'}.` : status}</p>}
@@ -129,8 +132,7 @@ export function RecognitionSample({ sample, target, primary, original, offers, s
               onChange={event => setWanted(event.target.value)}>
               {!alternatives.length && <option value="" />}
               {alternatives.map(offer => <option key={keyOf(offer)} value={keyOf(offer)}>
-                {[offer.name, offer.recognition_connection?.label ?? offer.provider,
-                  offer.runs === 'leaves-this-mac' ? 'leaves this Mac' : 'this Mac'].filter(Boolean).join(' · ')}
+                {[offer.name, offer.recognition_connection?.label ?? offer.provider, offerPlace(offer.runs)].filter(Boolean).join(' · ')}
               </option>)}
             </select>
           </label>

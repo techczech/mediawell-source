@@ -24,6 +24,7 @@ import { createRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ModelsScreen } from './models-screen';
 import { ModelsSettingsPage } from './models-settings-page';
+import { RecognitionSample } from './recognition-sample';
 import { ShelfScreen } from './model-shelf';
 import { FindScreen, locate } from './find-screen';
 import { useModelWork } from './models-session';
@@ -623,7 +624,20 @@ function draw(scene: string) {
   document.getElementById('root')!.innerHTML = '';
   root = createRoot(document.getElementById('root')!);
   const wrap = (child: React.ReactNode) => root!.render(<div className="mw-app mw-view-folder" style={{ height: '100vh' }}>{child}</div>);
-  if (scene.startsWith('triage-')) wrap(<ModelsHarness start={{ at: 'triage', taskId: scene.startsWith('triage-reading-') ? 'read-pictures' : 'describe-pictures' }} onShelf={() => {}} onProcessing={() => {}} />);
+  if (scene === 'sample-offer-locations') {
+    const offers = [
+      ['primary', 'Primary reader', 'unreported'],
+      ['local', 'Local reader', 'this-mac'],
+      ['remote', 'Remote reader', 'leaves-this-mac'],
+      ['unknown', 'Another reader', 'unreported'],
+    ].map<OfferedModel>(([id, name, runs]) => ({
+      source: 'fixture', id, name, runs, provider: 'Fixture desk', reads: ['image'], issue: null,
+    }));
+    wrap(<RecognitionSample sample={null} target={SAMPLE_PICTURES[0]} primary={offers[0]} offers={offers}
+      selected={null} busy={false} pending={false} declinedModel={null} error=""
+      choose={() => {}} compare={() => {}} back={() => {}} stop={() => {}} run={() => {}} />);
+  }
+  else if (scene.startsWith('triage-')) wrap(<ModelsHarness start={{ at: 'triage', taskId: scene.startsWith('triage-reading-') ? 'read-pictures' : 'describe-pictures' }} onShelf={() => {}} onProcessing={() => {}} />);
   else if (scene.startsWith('failures-')) wrap(<ModelsHarness start={{ at: 'failures', taskId: 'describe-pictures', ...(scene === 'failures-run' ? { runId: 'run1' } : {}) }} onShelf={() => {}} onProcessing={() => {}} />);
   else if (scene.startsWith('models-')) root.render(<><style>{settingsStyles}</style><ModelsSettingsPage /></>);
   else if (scene.startsWith('searchable-')) wrap(<ModelsHarness start={{ at: 'searchable' }} onShelf={() => {}} onProcessing={() => {}} />);
@@ -719,6 +733,13 @@ async function checks() {
   await click('Check connection');
   check(!!savedServer.querySelector('[role="alert"]') && !engineSection.querySelector(':scope > [role="alert"]'),
     'A saved server check refusal belongs to that row');
+
+  await scene('sample-offer-locations', 'Choose a model to read the same page.');
+  const optionLabels = [...document.querySelectorAll('.pt-recognition-controls option')].map(option => option.textContent?.trim());
+  check(optionLabels.join('|') === 'Local reader · Fixture desk · this Mac|Remote reader · Fixture desk · leaves this Mac|Another reader · Fixture desk',
+    'Compare with shows a place only when the offer reports one');
+  check(document.querySelector('[aria-labelledby="sample-candidate-A"] .small')?.textContent === 'Fixture desk',
+    'Reading A leaves an unreported place unspecified');
 
   await scene('models-read-text', 'Add local Read text model');
   await click('Add local Read text model…');
