@@ -172,6 +172,36 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         self.assertEqual(len(self.server.uploads), 1)
         self.assertEqual(len(self.server.submissions), 1)
 
+    def test_a_broken_preparation_on_resume_keeps_the_known_job_reachable(self):
+        task = self.task(self.add())
+        run, question = self.prepare(ask='askRun', taskId=task['id'])
+        self.confirm(question)
+        self.server.mode = 'gone'       # the job id is known, then polling is interrupted
+        self.assertEqual(self.work(run)['state'], 'waiting')
+        self.assertEqual(len(self.server.uploads), 1)
+        self.server.mode = 'success'
+
+        with patch.object(read_text_consent, 'scope_for', side_effect=KeyError('synthetic preparation fault')):
+            resumed = self.verb('askRun', taskId=task['id'], runId=run)
+            self.assertTrue(resumed['preparing'])
+            task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
+        seen = self.verb('askStatus', runId=run)
+        self.assertNotIn('nonce', seen)
+        view = self.verb('status', runId=run)
+        self.assertIn(view['state'], task_ledger.RESUMABLE)
+        self.assertNotIn('nothing was sent', view['reason'])
+        self.assertIn('sent no further pages', view['reason'])
+        self.assertIn('checking where the page would go', view['reason'])
+        with indexes.using(VAULT):
+            slot, = task_ledger.send_rows(run)
+        self.assertEqual((slot['sent'], slot['job_id']), (1, fixture.JOB))
+
+        # Resume again: the known job is polled, nothing is uploaded twice.
+        self.assertEqual(self.prepare(ask='askRun', count=0, taskId=task['id'], runId=run)[0], run)
+        self.assertEqual(self.work(run)['done'], 1)
+        self.assertEqual(len(self.server.uploads), 1)
+        self.assertEqual(len(self.server.submissions), 1)
+
     def test_fresh_grant_required_after_ambiguous_submission(self):
         task = self.task(self.add())
         run, question = self.prepare(taskId=task['id'])

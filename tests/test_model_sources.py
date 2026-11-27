@@ -570,6 +570,38 @@ class PagesAndFramesTests(Sources):
         self.assertEqual(asked['items'], 1)
         self.assertEqual(asked['leftOut'], [{'reason': task_input.UNREADABLE, 'items': 1}])
 
+    def test_a_pdf_whose_text_cannot_be_encoded_is_left_out_on_its_own(self):
+        from test_vault_search import text_pdf
+        write(self.one, 'odd.pdf', text_pdf('odd words'))
+        write(self.one, 'good.pdf', text_pdf('a page of perfectly good words'))
+        self.open_vault()
+        real = task_input.open_pdf
+
+        class Lone:
+            def __init__(self, pages):
+                self.pages = pages
+            def __enter__(self):
+                self.inner = self.pages.__enter__()
+                return self
+            def __exit__(self, *exc):
+                return self.pages.__exit__(*exc)
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+            def text(self, number):
+                return 'a lone surrogate \ud800 from the reader'
+
+            def scanned(self, number):
+                return False
+
+        def opened(store, identity, *args, **kwargs):
+            pages = real(store, identity, *args, **kwargs)
+            return Lone(pages) if identity.path.endswith('odd.pdf') else pages
+
+        with mock.patch.object(task_input, 'open_pdf', side_effect=opened):
+            asked = self.asked(self.task())
+        self.assertEqual(asked['items'], 1)
+        self.assertEqual(asked['leftOut'], [{'reason': task_input.UNREADABLE, 'items': 1}])
+
     def test_a_fault_in_getting_ready_to_send_asks_nothing_and_sends_nothing(self):
         write(self.one, 'a.txt', b'words to describe')
         write(self.one, 'b.txt', b'more words to describe')

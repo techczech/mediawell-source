@@ -239,7 +239,11 @@ def _pdf_parts(store, identity, pictures):
             lines.append(f'[Page {number}: a scanned page, given as picture {_add_picture(found, drawn)}.]')
     if not lines:
         raise ItemFailed(UNREADABLE)
-    return ItemParts('\n\n'.join(lines).encode(), tuple(found))
+    try:
+        words = '\n\n'.join(lines).encode()
+    except UnicodeEncodeError:  # the reader gave text that is not valid Unicode: this document cannot be read
+        raise ItemFailed(UNREADABLE) from None
+    return ItemParts(words, tuple(found))
 
 
 def _video_parts(store, identity, frame_seconds):

@@ -59,6 +59,9 @@ TEXT_CHANGED = 'The text of this file came out differently from the text you con
 PREPARE_LATE = 'Finding out what this run would send took too long, so nothing was sent.'
 PLAN_BROKEN = ('MultiWell could not get ready to send, so nothing was sent and you were not asked. '
                'What failed: {step}. This is a fault in MultiWell, not in your files.')
+PLAN_BROKEN_AFTER_SEND = ('MultiWell could not get ready to carry on, so this attempt sent no further pages and you were not asked. '
+                          'A page sent earlier is still recorded, and Resume tries again. '
+                          'What failed: {step}. This is a fault in MultiWell, not in your files.')
 PREPARE_SECONDS = 1800
 UNKNOWN_FAILURE = 'This item could not be done, for a reason MultiWell does not recognise. Run the task again for it.'
 FAILURE_CATEGORIES = (  # in order: the first class an error is an instance of gives its sentence
@@ -705,8 +708,12 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, pdf):
             raise _Paused
 
     def broken(step):
-        # Nothing is asked and nothing is sent. Pages that may already have left stay recorded.
-        ledger.set_state(run_id, 'stopped', PLAN_BROKEN.format(step=step), keep_comparison=True)
+        # Nothing is asked and nothing more is sent. A run that already spent a page slot or holds a known job stays
+        # resumable, with its slots intact, so the job can still be collected.
+        if any(row['sent'] or row['job_id'] for row in ledger.send_rows(run_id)):
+            ledger.set_state(run_id, 'paused', PLAN_BROKEN_AFTER_SEND.format(step=step))
+        else:
+            ledger.set_state(run_id, 'stopped', PLAN_BROKEN.format(step=step), keep_comparison=True)
         update(state='idle', phase='', completed=0, queued=0)
 
     if not run['planned']:
