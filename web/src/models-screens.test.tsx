@@ -699,7 +699,7 @@ async function checks() {
   check(fieldBounds.length === 3 && fieldBounds.every(rect => rect.width >= 300) &&
     new Set(fieldBounds.map(rect => rect.top)).size === 3, 'Engine server labels are full-width and stacked in Settings');
   check(!engineForm.querySelector('select') && engineForm.textContent?.includes(
-    'MultiWell asks you before every send to this server, including when the address is on this Mac.') === true,
+    'MultiWell asks you before every send to this server, including when the address is on this Mac. A vault set to Local only cannot use it.') === true,
     'The standing notice explains the send rule inside the form');
   const nameInput = engineForm.querySelector('input')!;
   check(nameInput.value === '' && nameInput.placeholder === 'For example: Polyscriptor on my desk' &&

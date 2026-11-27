@@ -80,7 +80,7 @@ export function PolyscriptorSettings({ api, startAdding }: { api: PolyscriptorBr
     {draft && !catalogueIssue && <div className="mw-recognition-add">
       <h4>Add a Polyscriptor server</h4>
       <div className="mw-recognition-add-body">
-        <p className="mw-model-note mw-model-note-green">MultiWell asks you before every send to this server, including when the address is on this Mac.</p>
+        <p className="mw-model-note mw-model-note-green">MultiWell asks you before every send to this server, including when the address is on this Mac. A vault set to Local only cannot use it.</p>
         <label>Connection name<input value={draft.label} placeholder="For example: Polyscriptor on my desk" maxLength={80} disabled={busy} onChange={event => edit({ label: event.target.value })} /></label>
         <label>Server address<input value={draft.origin} maxLength={64} disabled={busy} onChange={event => edit({ origin: event.target.value })} aria-describedby="mw-engine-address-help" />
           <small id="mw-engine-address-help">Polyscriptor's address and port, starting with http:// or https://. MultiWell itself uses port 8765.</small>

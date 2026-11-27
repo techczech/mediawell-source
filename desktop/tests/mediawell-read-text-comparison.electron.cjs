@@ -116,7 +116,7 @@ async function checkEngineSettings(window, host, readyOrigin) {
     await click('Add engine server…');
     await wait(`!!document.querySelector('${form}')`, 'the engine server form');
     assert.ok(await js(`document.querySelector('${form}').textContent.includes(
-      'MultiWell asks you before every send to this server, including when the address is on this Mac.')`));
+      'MultiWell asks you before every send to this server, including when the address is on this Mac. A vault set to Local only cannot use it.')`));
     assert.equal(await js(`document.querySelector('${form} select') === null`), true);
     const fields = await js(`[...document.querySelectorAll('${form} label')].map(label => {
       const { width, top } = label.getBoundingClientRect();
