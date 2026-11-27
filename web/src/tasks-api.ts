@@ -57,8 +57,9 @@ export type WithheldModel = { source: string; id: string; name: string; connecti
 export type Offers = { models: OfferedModel[]; states: Record<string, string>; withheld?: WithheldModel[] };
 export type Service = { id: string; company: string; key: boolean };
 export type Shelf = Offers & { services: Service[] };
-/** What `run` answers: the run's view, or that the person said no to the native question. */
-export type RunAnswer = Partial<RunView> & { cancelled?: true; preparing?: true };
+/** What `run` answers: the run's view, or that the person said no to the native question, or that a question
+ * about one page went unanswered for two minutes (`timedOut`). */
+export type RunAnswer = Partial<RunView> & { cancelled?: true; preparing?: true; timedOut?: true };
 
 export type TaskBridge = {
   list(vault: string): Promise<TaskRow[]>;

@@ -633,7 +633,8 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, pdf):
     run_id = run['id']
 
     def halt(reason=None):
-        ledger.set_state(run_id, 'paused', reason)
+        if ledger.send_state(run_id) != 'expired':    # an expired question already settled the run
+            ledger.set_state(run_id, 'paused', reason)
         update(state='idle', phase='', completed=0, queued=0)
     def checkpoint():
         if cancelled() or revoked() or clock() > end:
@@ -680,6 +681,7 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, pdf):
         return halt()
     if clock() > end:
         return halt(PREPARE_LATE)
-    ledger.prepared_send(run_id, rows, [{'reason': reason, 'items': count} for reason, count in sorted(left.items())])
+    if not ledger.prepared_send(run_id, rows, [{'reason': reason, 'items': count} for reason, count in sorted(left.items())]):
+        return halt()
     ledger.set_state(run_id, 'asking')
     update(state='idle', phase='', completed=len(pending), queued=len(pending))

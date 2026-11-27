@@ -1,5 +1,6 @@
 """Task admission, run ownership, failure recovery and scheduling."""
 
+from datetime import datetime, timezone
 import hashlib
 import json
 import secrets
@@ -43,6 +44,9 @@ RUN_GONE = 'This run no longer exists.'
 RUN_NOT_RESUMABLE = 'This run has ended, so it cannot be resumed. Run the task to start again.'
 INTERRUPTED = 'Work was interrupted. Run the task to carry on.'
 SEND_CANCELLED = 'Cancelled. Nothing was sent.'
+# The question about one page holds for this long after it is first shown (main closes it then too).
+ASK_SECONDS = 120
+ASK_EXPIRED = 'The question about sending this page timed out, so nothing was sent. Ask again to see it once more.'
 MAX_OFFSET = 2 ** 63 - 1            # SQLite's largest integer: a page past it is refused before the query
 
 
@@ -60,6 +64,19 @@ def _reasons_of(reason):
     if reasons is not None and (not 1 <= len(reasons) <= MAX_REASONS or not all(entry is None or isinstance(entry, str) and len(entry) <= 2000 for entry in reasons)):
         raise TaskError('Choose a reason from the list.')
     return reasons
+
+
+def _page_only(run):
+    """A question about one page: a comparison on the sample page, or a run from its chosen reading."""
+    return bool(run['plan'].get('compare_readings')) or 'sample_of' in run['plan']
+
+
+def _ask_expired(run_id):
+    asked = ledger.send_asked_at(run_id)
+    if asked is None:
+        return False
+    shown = datetime.strptime(asked, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - shown).total_seconds() > ASK_SECONDS
 
 
 class TaskRuns:
@@ -173,6 +190,8 @@ class TaskRuns:
         and it holds nothing here. One job runs at a time, so a busy engine says so."""
         ledger.set_send_state(run_id, 'live', 'preparing')
         ledger.set_send_state(run_id, 'granted', 'preparing')
+        if ledger.send_state(run_id) == 'expired':    # the person asked again
+            ledger.drop_send(run_id)
         ledger.set_state(run_id, 'preparing')
         place, task = self.place, self._task_of(ledger.run(run_id))
         try:
@@ -188,6 +207,8 @@ class TaskRuns:
 
     def _question(self, run, task):
         """The prepared items, as main's question. Only this holds a nonce, and it goes no further."""
+        if _page_only(run) and _ask_expired(run['id']):
+            return self._expire(run)
         rows = ledger.send_rows(run['id'])
         nonce = secrets.token_hex(32)
         ledger.ask_send(run['id'], self._digest(nonce), _binding(run, rows))
@@ -306,6 +327,9 @@ class TaskRuns:
         """The person's yes, carried by main. It holds only for what they were shown: the rows are
         fixed, and each is proved again as it leaves, so nothing here reads an item."""
         run = self._own_settled_run(runId)
+        if _page_only(run) and _ask_expired(run['id']):
+            self._expire(run)
+            raise TaskError(ASK_EXPIRED)
         same = isinstance(nonce, str) and plan_matches(run, self._task_of(run))
         if not same or not ledger.grant_send(run['id'], self._digest(nonce), _binding(run, ledger.send_rows(run['id']))):
             if ledger.send_state(run['id']) == 'asked':
@@ -318,15 +342,37 @@ class TaskRuns:
         """No: nothing is sent, and a run that existed only for this question ends."""
         run = self._own_settled_run(runId)
         ledger.drop_send(run['id'])
-        if run['state'] == 'asking' and run['plan'].get('compare_readings'):
+        self._unanswered(run, SEND_CANCELLED)
+        return self.status(runId)
+
+    def _unanswered(self, run, reason):
+        """A question that ends without a yes. The checked sample stays for another question."""
+        if run['state'] in ('asking', 'preparing') and run['plan'].get('compare_readings'):
             for row in ledger.pending(run['id']):
-                ledger.finish_item(row, 'failed', SEND_CANCELLED)
-            ledger.set_state(run['id'], 'finished', SEND_CANCELLED)
-        elif run['state'] == 'asking':
+                ledger.finish_item(row, 'failed', reason)
+            ledger.set_state(run['id'], 'finished', reason, keep_comparison=True)
+        elif run['state'] in ('asking', 'preparing'):
             tally = ledger.counts(run['id'])
             begun = sum(tally.values()) > tally['pending']
-            ledger.set_state(run['id'], 'paused' if begun else 'stopped', SEND_CANCELLED)
-        return self.status(runId)
+            ledger.set_state(run['id'], 'paused' if begun else 'stopped', reason)
+
+    def _expire(self, run):
+        """The wait for a yes about one page has ended. Its preparation stops if it is still going,
+        no yes can answer it, and nothing starts. Asking again is a fresh question."""
+        if self._holds(run['id']):
+            self.manager.stop()
+        ledger.expire_send(run['id'])
+        self._unanswered(run, ASK_EXPIRED)
+        return {'asks': False, 'ended': True, 'expired': True, 'view': self._view(ledger.run(run['id']))}
+
+    def expireSend(self, runId):
+        """Main's deadline for the person's answer about one page has passed."""
+        run = self._own_run(runId)
+        if not _page_only(run):
+            raise TaskError('Only a question about one page has a time limit.')
+        if run['state'] not in ('asking', 'preparing'):
+            return {'asks': False, 'ended': True, 'expired': ledger.send_state(run['id']) == 'expired', 'view': self._view(run)}
+        return self._expire(run)
 
     # -- verbs
     def list(self):

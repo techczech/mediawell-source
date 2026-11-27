@@ -14,6 +14,12 @@ import { readPageXml } from './mediawell-page-xml.mjs';
 
 export const TICK_MS = 120_000;
 const PREPARE_POLL_MS = 1000;
+// The question about one page waits this long for the person (and its preparation this long to finish).
+export const PAGE_ASK_MS = 120_000;
+// How long main waits for the engine to record that the page question expired.
+const EXPIRE_MS = 10_000;
+const LATE = Symbol('late');
+const ASK_TIMED_OUT = 'The question about sending this page timed out, so nothing was sent. Ask again to see it once more.';
 const AWAY = 'This vault is not open, or its record folder is not connected.';
 const NO_QUESTION = 'MultiWell could not ask you about this run, so nothing was sent.';
 const NO_REBUILD_QUESTION = 'MultiWell could not ask you about this, so the search index was not changed.';
@@ -148,7 +154,15 @@ export function rebuildQuestion({ vaultName, needed, items, vectors, time, cost 
   };
 }
 
-export function createTaskAuthority({ runtime, vaults, dialog = null, window = null, idleSeconds = () => 0, every = TICK_MS, pollMs = PREPARE_POLL_MS, leased = work => work() }) {
+// The value, or LATE when `ms` passes first. A late value, or a late failure, is dropped.
+function within(promise, ms) {
+  let timer;
+  promise.catch(() => {});
+  const late = new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, ms), LATE); timer.unref?.(); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+export function createTaskAuthority({ runtime, vaults, dialog = null, window = null, idleSeconds = () => 0, every = TICK_MS, pollMs = PREPARE_POLL_MS, pageAskMs = PAGE_ASK_MS, leased = work => work() }) {
   let timer = null, ticking = null, asking = false;
   let nameSearch = null;
   const following = new Set();
@@ -229,9 +243,24 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     await ticking;
   }
 
-  // The person's answer. The nonce stays in here.
-  async function question(id, asked) {
-    const answer = await (dialog ? Promise.resolve().then(() => dialog.showMessageBox(window, sendQuestion(asked))).catch(() => null) : null);
+  // The engine records that the page question ran out of time: no yes can answer it and nothing starts.
+  async function expired(id, runId) {
+    const reply = await within(send(id, 'expireSend', { runId }), EXPIRE_MS).catch(() => LATE);
+    if (reply === LATE) throw new BrowseRefused(ASK_TIMED_OUT);
+    const { result, epoch } = reply;
+    return { result: { ...(result?.view ?? { runId }), cancelled: true, timedOut: true }, epoch };
+  }
+
+  // The person's answer. The nonce stays in here. A page question (`limit` set) is closed when its time is up,
+  // and an answer that comes after that is not looked at.
+  async function question(id, asked, limit = null) {
+    const closer = limit === null ? null : new AbortController();
+    const shown = dialog ? Promise.resolve().then(() => dialog.showMessageBox(window, { ...sendQuestion(asked), ...(closer ? { signal: closer.signal } : {}) })).catch(() => null) : null;
+    const answer = await (closer && dialog ? within(shown, limit) : shown);
+    if (answer === LATE) {
+      closer.abort();
+      return expired(id, asked.runId);
+    }
     if (answer?.response !== 1) {
       const { result, epoch } = await send(id, 'cancelSend', { runId: asked.runId });
       if (!dialog) throw new BrowseRefused(NO_QUESTION);
@@ -272,19 +301,25 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
       // The comparison screen needs the native answer for the side it just started.
       const comparison = ask === 'askSample' && (args.sampleTarget?.compare === true ||
         typeof args.sampleTarget?.compareRunId === 'string');
-      if (asked?.preparing === true && (args.sampleRunId !== undefined || comparison)) {
+      // A question about one page holds the latch, so it has a deadline: for its preparation, then for the answer.
+      const pageOnly = args.sampleRunId !== undefined || comparison;
+      if (asked?.preparing === true && pageOnly) {
         const { runId } = asked;
+        const end = Date.now() + pageAskMs;
         do {
-          await new Promise(resolve => setTimeout(resolve, pollMs));
+          await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, Math.max(0, end - Date.now()))));
           stillAsking(id, epoch);
-          asked = await call(id, 'askStatus', { runId });
+          const seen = Date.now() < end ? await within(call(id, 'askStatus', { runId }), end - Date.now()) : LATE;
           stillAsking(id, epoch);
+          if (seen === LATE) return (await expired(id, runId)).result;
+          asked = seen;
         } while (asked?.preparing === true);
+        if (asked?.ended && asked.expired) return { ...asked.view, cancelled: true, timedOut: true };
         if (asked?.ended && !comparison) throw new BrowseRefused(asked.view?.reason || 'The page run could not be prepared.');
       }
       if (asked?.preparing === true) { follow(id, asked.runId); return { ...asked.view, preparing: true }; }
-      if (asked?.asks !== true) return asked?.view ?? go();
-      const { result, epoch: answerEpoch } = await question(id, asked);
+      if (asked?.asks !== true) return asked?.expired ? { ...asked.view, cancelled: true, timedOut: true } : asked?.view ?? go();
+      const { result, epoch: answerEpoch } = await question(id, asked, pageOnly ? pageAskMs : null);
       stillAsking(id, answerEpoch);
       return result;
     } finally { asking = false; }

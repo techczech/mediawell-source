@@ -14,7 +14,7 @@ import { ALL_KINDS, MW_NAMES, count, isSpeechModel, kindOfPath, kindsOfScope, no
 import { runGone, vaultRefusal } from './vault-api';
 import { TaskPreparation, preparationAvailable } from './task-preparation';
 import { ReadTextModelPicker } from './read-text-model-picker';
-import { RecognitionSample, useReadTextCommands, type RecognitionSampleSource, type SamplePicture } from './recognition-sample';
+import { ASK_TIMED_OUT, RecognitionSample, useReadTextCommands, type RecognitionSampleSource, type SamplePicture } from './recognition-sample';
 import type { Command } from './session-types';
 import type { Original } from './process-triage-queue';
 import './process-task-view.css';
@@ -250,7 +250,7 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
     if (recognition && sampleTarget) {
       comparisonRun.current = started.runId;
       setChosenReading(null);
-      setDeclinedModel(started.cancelled ? task.model : null);
+      setDeclinedModel(started.cancelled && !started.timedOut ? task.model : null);
       setReadingSample({ target: sampleTarget, primary: task.model, task });
     }
     setSampleId(started.runId);
@@ -277,7 +277,7 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
           setChosenReading(null);
           setSpec(current => ({ ...current, model: readingSample.primary }));
         }
-        setDeclinedModel(started.cancelled ? model : null);
+        setDeclinedModel(started.cancelled && !started.timedOut ? model : null);
         const updated = await bridge.sampleResults(vault, sampleId);
         if (alive.current) {
           setSample(updated);
@@ -308,6 +308,7 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
         const task = await persist();
         if (!alive.current) return;
         const began = await bridge.run(vault, task.id, { sampleRunId: sampleId });
+        if (alive.current && began.timedOut) setError(ASK_TIMED_OUT);
         if (alive.current && !began.cancelled) {
           comparisonRun.current = null;
           go({ at: 'running', taskId: task.id, runId: began.runId });

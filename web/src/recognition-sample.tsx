@@ -33,6 +33,8 @@ export function useReadTextCommands(onCommands: ((commands: Command[]) => void) 
 }
 
 const SEND_DECLINED = 'Cancelled. Nothing was sent.';
+// The engine's words when the question about this page went unanswered for two minutes.
+export const ASK_TIMED_OUT = 'The question about sending this page timed out, so nothing was sent. Ask again to see it once more.';
 const STOPPED = 'You stopped this reading.';
 
 function Reading({ letter, item, offer, status, selected, busy, choose, stop, retry, children }: {
@@ -57,7 +59,7 @@ function Reading({ letter, item, offer, status, selected, busy, choose, stop, re
       {status && <p className={retry ? 'pt-notice warn' : undefined} role="status">{declined
         ? `Not sent. You said no to sending this page to ${connection ?? 'this connection'}.` : status}</p>}
       {stop && <button type="button" className="vs-btn" disabled={busy} onClick={stop}>Stop</button>}
-      {retry && <button type="button" className="vs-btn" disabled={busy} onClick={retry}>{declined ? 'Ask again' : 'Try again'}</button>}
+      {retry && <button type="button" className="vs-btn" disabled={busy} onClick={retry}>{declined || status === ASK_TIMED_OUT ? 'Ask again' : 'Try again'}</button>}
       {item?.state === 'done' && result && <button type="button" className={`vs-btn${selected ? ' pri' : ''}`}
         aria-pressed={selected} disabled={busy} onClick={choose}>Use this model for the task</button>}
       {children}
@@ -102,7 +104,7 @@ export function RecognitionSample({ sample, target, primary, original, offers, s
   const statusA = statusOf(a, busyA, declinedA);
   const statusB = statusOf(b, busyB, declinedB);
   const retryable = (item: CandidateItem | undefined, status: string | undefined) =>
-    !busyA && !busyB && (item?.state === 'failed' || status === STOPPED || status === SEND_DECLINED);
+    !busyA && !busyB && (item?.state === 'failed' || status === STOPPED || status === SEND_DECLINED || status === ASK_TIMED_OUT);
   useReadTextCommands(onCommands, {
     'read-text-use-model-a': !busy && a?.state === 'done' && !!a.result && (() => choose(primary)),
     'read-text-use-model-b': !busy && b?.state === 'done' && !!b.result && !!compared && (() => choose(compared)),

@@ -769,3 +769,87 @@ class RemoteReadText(fixture.PolyscriptorFixture):
             for private in echoed:
                 self.assertFalse(private in diagnostic, 'A provider echo reached diagnostics.')
             self.assertIsNone(self.result(run)['result'])
+
+
+OLD_ASK = '2026-01-01T00:00:00Z'   # long past: an ask made then is over two minutes old
+
+
+class PageQuestionDeadline(fixture.PolyscriptorFixture):
+    """The question about one page holds for two minutes from when it is shown. After that a yes
+    cannot send, a late look cannot ask again, and the person asks again from the screen."""
+
+    def page_question(self, task, **target):
+        return self.prepare(taskId=task['id'], sampleTarget=target or {'path': self.path, 'compare': True})
+
+    def asked(self, run):
+        with indexes.using(VAULT):
+            return task_ledger.send_state(run)
+
+    def test_late_yes_after_two_minutes_neither_asks_again_nor_sends(self):
+        task = self.task(self.add())
+        with patch.object(task_ledger, '_now', return_value=OLD_ASK):
+            sample, question = self.page_question(task)
+        with self.assertRaisesRegex(TaskError, 'timed out'):
+            self.confirm(question)
+        self.assertEqual(self.asked(sample), 'expired')
+        late = self.verb('askStatus', runId=sample)
+        self.assertTrue(late['ended'])
+        self.assertNotIn('nonce', late)
+        with self.assertRaisesRegex(TaskError, 'timed out|changed'):
+            self.confirm(question)
+        self.assertEqual(self.server.uploads, [])
+        self.assertIn('timed out', self.result(sample)['reason'])
+        # Ask again: a fresh question for the same page, which a yes answers.
+        again, fresh = self.prepare(
+            taskId=task['id'], sampleTarget={'compareRunId': sample},
+            candidates=[{'model': task['model'], 'instruction': task['instruction']}])
+        self.assertEqual(again, sample)
+        self.assertNotEqual(fresh['nonce'], question['nonce'])
+        self.confirm(fresh)
+        self.assertEqual(self.work(sample)['done'], 1)
+        self.assertEqual(len(self.server.uploads), 1)
+
+        # A page run from the chosen reading is held to the same two minutes.
+        with patch.object(task_ledger, '_now', return_value=OLD_ASK):
+            page_run, asked = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=sample)
+        with self.assertRaisesRegex(TaskError, 'timed out'):
+            self.confirm(asked)
+        self.assertEqual(self.verb('status', runId=page_run)['state'], 'stopped')
+        self.assertTrue(self.verb('askStatus', runId=page_run)['ended'])
+        self.assertEqual(len(self.server.uploads), 1)
+
+    def test_main_marks_the_question_expired_and_a_later_yes_is_refused(self):
+        task = self.task(self.add())
+        sample, question = self.page_question(task)
+        view = self.verb('expireSend', runId=sample)
+        self.assertTrue(view['expired'])
+        self.assertEqual(self.asked(sample), 'expired')
+        with self.assertRaises(TaskError):
+            self.confirm(question)
+        self.assertTrue(self.verb('askStatus', runId=sample)['ended'])
+        self.assertEqual(self.server.uploads, [])
+
+    def test_preparation_that_outlasts_the_wait_asks_nothing_later(self):
+        task = self.task(self.add())
+        prepared = self.verb('askSample', taskId=task['id'], sampleTarget={'path': self.path, 'compare': True})
+        self.assertTrue(prepared['preparing'])
+        sample = prepared['runId']
+        self.manager.is_busy = True     # its worker is still reading the page
+        self.verb('expireSend', runId=sample)
+        self.assertFalse(self.manager.is_busy)
+        # The worker gets as far as the question after the wait ended: there is none.
+        task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
+        late = self.verb('askStatus', runId=sample)
+        self.assertTrue(late.get('ended'), late)
+        self.assertNotIn('nonce', late)
+        self.assertEqual(self.asked(sample), 'expired')
+        self.assertEqual(self.server.uploads, [])
+
+    def test_a_whole_run_question_has_no_two_minute_limit(self):
+        task = self.task(self.add())
+        with patch.object(task_ledger, '_now', return_value=OLD_ASK):
+            run, question = self.prepare(ask='askRun', taskId=task['id'])
+        self.confirm(question)
+        self.assertEqual(self.work(run)['done'], 1)
+        with self.assertRaises(TaskError):
+            self.verb('expireSend', runId=run)

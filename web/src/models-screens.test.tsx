@@ -22,6 +22,7 @@
 //         organise-categories organise-gallery organise-empty explore-gallery                    (ticket 14: contracts `organise` and `explore:gallery`)
 import { createRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
+import { ASK_TIMED_OUT } from './recognition-sample';
 import { ModelsScreen } from './models-screen';
 import { ModelsSettingsPage } from './models-settings-page';
 import { RecognitionSample } from './recognition-sample';
@@ -49,7 +50,7 @@ const calls: string[] = [];
 /** What `sample` was asked to try and what `edit` was asked to change, in order. */
 const sampled: unknown[][] = [], sampleTargets: {path: string; page?: number}[] = [], edits: { id: string; changes: Partial<TaskSpec> }[] = [];
 type SampleAnswer = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; secondReadingFails?: boolean; declineSecondReading?: boolean; recoverFirstReading?: SampleAnswer['items'][number]['result']; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; readingRecord?: Record<string, AcceptedEntry>; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; withheld?: WithheldModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
+type World = { failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; secondReadingFails?: boolean; declineSecondReading?: boolean; /** The page question goes unanswered for two minutes. */ timeOutSecondReading?: boolean; recoverFirstReading?: SampleAnswer['items'][number]['result']; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; readingRecord?: Record<string, AcceptedEntry>; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; withheld?: WithheldModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
 const kinds = (a: number, v: number, i: number, p: number, d: number): Coverage['kinds'] => ({
   audio: { items: a, recorded: 0, fields: {}, waiting: 0 }, video: { items: v, recorded: 0, fields: {}, waiting: 0 }, image: { items: i, recorded: 0, fields: {}, waiting: 0 },
@@ -421,16 +422,17 @@ window.archiveDesktop = {
           W.sample.failed = 0;
           return structuredClone(W.sample);
         }
-        const failed = W.secondReadingFails || W.declineSecondReading;
+        const failed = W.secondReadingFails || W.declineSecondReading || W.timeOutSecondReading;
         W.sample = { ...W.sample, done: failed ? 1 : 2, failed: failed ? 1 : 0,
           candidates: [W.sample.candidates[0], requested],
           items: [first, { ...first, candidate: 1, state: failed ? 'failed' : 'done',
-            reason: W.declineSecondReading ? 'Cancelled. Nothing was sent.' : failed ? 'The model timed out.' : null,
+            reason: W.declineSecondReading ? 'Cancelled. Nothing was sent.' : W.timeOutSecondReading ? ASK_TIMED_OUT : failed ? 'The model timed out.' : null,
             result: failed ? null : { text: requested.model.id === PS_ALTERNATIVE.id ? 'Third reader’s words' : 'First line\nSecond line',
               method: 'vision_transcription',
               recognition: { engine: 'CRNN-CTC', model_id: requested.model.id, model_version: 'fixture-1',
                 instruction_revision: 'fixture-1', destination: 'This Mac', completed_at: '2026-11-22T12:00:00Z' } } }] };
         if (W.declineSecondReading) return { ...W.sample, cancelled: true as const };
+        if (W.timeOutSecondReading) return { ...W.sample, cancelled: true as const, timedOut: true as const };
       } else if (W.sample && candidates) {
         W.sample = { ...W.sample, candidates: structuredClone(candidates) as SampleAnswer['candidates'],
           items: W.sample.items.filter(item => item.candidate < candidates.length).map(item => ({ ...item, state: 'done', reason: null, result: item.result ?? { text: 'A new candidate description.' } })) };
@@ -865,6 +867,11 @@ async function checks() {
       buttons('Ask again').some(button => !button.disabled)), 'Declining a send settles Reading B and offers Ask again');
     check(buttons('Stop').length === 0, 'No Stop control remains after declining the send');
     W.declineSecondReading = false;
+    W.timeOutSecondReading = true;
+    await click('Ask again');
+    check(await until(() => text().includes(ASK_TIMED_OUT) && !text().includes('You said no') &&
+      buttons('Ask again').some(button => !button.disabled)), 'A page question left for two minutes says it timed out and offers Ask again');
+    W.timeOutSecondReading = false;
     await click('Ask again');
     check(await until(() => buttons('Use this model for the task').length === 2), 'Reading B can be tried again without losing Reading A');
     await click('Use this model for the task');

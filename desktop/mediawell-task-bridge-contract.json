@@ -15,6 +15,7 @@
   "edit": {"surface": "shared", "lockFree": false, "grantRecheck": false},
   "failureReasons": {"surface": "shared", "lockFree": true, "grantRecheck": true},
   "failures": {"surface": "shared", "lockFree": false, "grantRecheck": true},
+  "expireSend": {"surface": "engine", "lockFree": false, "grantRecheck": false},
   "find": {"surface": "bridge", "lockFree": false, "grantRecheck": false, "note": "Find uses a separate engine route that takes no ledger lock. It is outside the engine task verb lock-free set. Main rechecks each vault grant before replying."},
   "get": {"surface": "shared", "lockFree": false, "grantRecheck": false},
   "grantSend": {"surface": "engine", "lockFree": false, "grantRecheck": false},

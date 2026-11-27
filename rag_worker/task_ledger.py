@@ -288,6 +288,8 @@ def prepared_send(run_id, rows, left_out):
         db.execute('BEGIN IMMEDIATE')
         before = {(row['seq'], row['candidate']): dict(row)
                   for row in db.execute('SELECT * FROM task_send_items WHERE run_id=? AND sent=1 AND page_scope IS NOT NULL', (run_id,))}
+        if db.execute("SELECT 1 FROM task_send_asks WHERE run_id=? AND state='expired'", (run_id,)).fetchone():
+            return False    # the wait for this question ended while it was being prepared
         drop_send(run_id, db)
         db.execute('INSERT INTO task_send_asks VALUES(?,?,?,?,?,?)', (run_id, '', '', 'prepared', json.dumps(left_out), _now()))
         # A re-preparation can add unspent pages, but cannot rewrite a spent slot.
@@ -300,6 +302,7 @@ def prepared_send(run_id, rows, left_out):
                         row['fingerprint'], row.get('content_digest'), row.get('page_scope'),
                         row.get('sent', 0),
                         row.get('image_id'), row.get('job_id'), row.get('submission_rejected', 0)))
+    return True
 
 
 def revoke_page_grant(run_id):
@@ -337,9 +340,26 @@ def retried_page(run, rows):
 
 
 def ask_send(run_id, nonce, binding):
-    """The question goes to main. A new one replaces one that was never answered."""
+    """The question goes to main. A new one replaces one that was never answered. `at` becomes the
+    time it was first shown, so asking again does not extend its time."""
     with _db() as db:
-        db.execute("UPDATE task_send_asks SET nonce=?,binding=?,state='asked' WHERE run_id=? AND state IN ('prepared','asked')", (nonce, binding, run_id))
+        db.execute("UPDATE task_send_asks SET nonce=?,binding=?,at=CASE WHEN state='prepared' THEN ? ELSE at END,state='asked' "
+                   "WHERE run_id=? AND state IN ('prepared','asked')", (nonce, binding, _now(), run_id))
+
+
+def send_asked_at(run_id):
+    """When the question still open for this run was first shown, or None."""
+    with _db() as db:
+        row = db.execute("SELECT at FROM task_send_asks WHERE run_id=? AND state='asked'", (run_id,)).fetchone()
+    return None if row is None else row['at']
+
+
+def expire_send(run_id):
+    """The question went unanswered for too long. No yes can answer it now, and no question
+    follows from the preparation that made it."""
+    with _db() as db:
+        db.execute("INSERT INTO task_send_asks VALUES(?,'','','expired','[]',?) "
+                   "ON CONFLICT(run_id) DO UPDATE SET state='expired',nonce=''", (run_id, _now()))
 
 
 def send_rows(run_id):
