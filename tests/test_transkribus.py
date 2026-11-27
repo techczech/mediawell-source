@@ -159,7 +159,9 @@ class TranskribusJourney(Base):
         self.assertEqual(self.requests, [])
         self.assertEqual(self.work(run)['done'], 1)
         self.assertEqual(self.requests, [('POST', '/v2/processes'), ('GET', JOB), ('GET', JOB), ('GET', JOB + '/page')])
-        result = self.result(run)['result']
+        sampled = self.result(run)
+        self.assertEqual(sampled['pageRun'], 'keeps')
+        result = sampled['result']
         self.assertEqual(result['text'], 'Paper lighthouse')
         self.assertEqual(result['layout']['lines'][0]['confidence']['value'], 0.9)
         self.assertNotIn('pageXmlEvidence', result)
@@ -174,6 +176,8 @@ class TranskribusJourney(Base):
         self.assertEqual(self.work(batch)['done'], 1)
         self.assertEqual(len(self.uploads), 1)
         self.assertEqual(len(self.requests), 4)
+        row, = self.verb('runItems', runId=batch)['items']
+        self.assertEqual(row['reason'], 'Sample reading kept. The page was not sent again.')
         item, = self.verb('reviewItems', taskId=self.task_id)['items']
         self.assertIsNone(self.store().load(self.path).machine_entry('read_text'))
         self.verb('decideProposal', taskId=self.task_id, path=self.path, proposalId=item['proposals'][0]['id'],
@@ -181,6 +185,29 @@ class TranskribusJourney(Base):
         record = self.store().load(self.path).machine_entry('read_text')['active']
         evidence, = list(self.record.rglob(record['reading_xml_ref'] + '.json'))
         self.assertEqual(b64decode(json.loads(evidence.read_text())['bytes_base64']), RESULT)
+
+    def test_whole_run_counts_a_kept_sample_apart_and_sends_only_the_other_page(self):
+        other = self.one / 'second-original.jpg'
+        Image.new('RGB', self.size, 'white').save(other)
+        task = self.verb('create', spec=spec(scope={'type': 'folder', 'path': ONE}, model=MODEL, output={'kind': 'read_text'}))
+        self.task_id = task['id']
+        asked = self.verb('askSample', taskId=self.task_id, sampleTarget={'path': self.path, 'compare': True})
+        sample = asked['runId']
+        task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
+        question = self.verb('askStatus', runId=sample)
+        self.verb('grantSend', runId=sample, nonce=question['nonce'])
+        self.assertEqual(self.work(sample)['done'], 1)
+        self.assertEqual(len(self.uploads), 1)
+        batch = self.verb('askRun', taskId=self.task_id)['runId']
+        task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
+        question = self.verb('askStatus', runId=batch)
+        self.assertTrue(question['asks'])
+        self.assertEqual(question['items'], 1)
+        self.assertIn({'reason': 'sample-kept', 'items': 1, 'kept': True}, question['leftOut'])
+        self.assertNotIn('again', question['sends'][0])
+        self.verb('grantSend', runId=batch, nonce=question['nonce'])
+        self.assertEqual(self.work(batch)['done'], 2)
+        self.assertEqual(len(self.uploads), 2)
 
     def test_lost_id_is_ambiguous_and_known_id_resumes_without_resubmission(self):
         self.mode = 'unconfirmed'

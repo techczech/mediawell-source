@@ -84,6 +84,8 @@ class ReadTextComparisonTests(Base):
                          [(FAKE['source'], True), (OTHER['source'], True)])
         self.assertEqual(rows[0]['result']['recognition']['raster_revision'],
                          rows[1]['result']['recognition']['raster_revision'])
+        # Both readers run on this Mac: Run on this page reads the page again here.
+        self.assertEqual([row['pageRun'] for row in rows], ['reads', 'reads'])
 
     def test_interleaved_comparisons_keep_their_own_raster_until_leaving(self):
         with mock.patch.object(recognition, '_raster', wraps=recognition._raster) as render:
@@ -108,6 +110,18 @@ class ReadTextComparisonTests(Base):
         self.verb('stop', runId=first)
         with indexes.using(VAULT):
             self.assertIsNone(task_ledger.comparison_page(first))
+
+    def test_footer_forecast_names_a_reading_already_waiting_in_review(self):
+        run = self.start()
+        self.assertEqual(self.verb('sampleResults', runId=run)['items'][0]['pageRun'], 'reads')
+        page_run = self.verb('run', taskId=self.task_id, sampleRunId=run)['runId']
+        self.assertEqual(self.work(page_run)['done'], 1)
+        self.assertEqual(len(self.verb('reviewItems', taskId=self.task_id)['items']), 1)
+        self.assertEqual(self.verb('sampleResults', runId=run)['items'][0]['pageRun'], 'waiting')
+        calls = len(self.calls)
+        again = self.verb('run', taskId=self.task_id, sampleRunId=run)['runId']
+        self.assertEqual(self.work(again)['skipped'], 1, 'The worker skips the page, as the footer says.')
+        self.assertEqual(len(self.calls), calls)
 
     def test_reopening_the_vault_drops_abandoned_rasters_but_preserves_work(self):
         page_run = self.verb('run', taskId=self.task_id, sampleRunId=self.start())['runId']

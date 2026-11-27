@@ -151,9 +151,10 @@ export function changedFilesAsk(taskId: string, changedPaths: string[] | null | 
 }
 
 /** What a row of the run says. Done is a result made, never an accepted one. */
-function itemWords(item: RunItem, line: TaskLine, going: boolean): string {
+export function itemWords(item: RunItem, line: Pick<TaskLine, 'task'>, going: boolean): string {
   if (line.task.output.kind === 'read_text') {
-    if (item.state === 'done') return 'Read · waits for review';
+    if (item.state === 'done') return item.reason === 'Sample reading kept. The page was not sent again.' ? 'Sample reading kept · not sent again'
+      : item.reason === 'Sample reading kept. The page was not read again.' ? 'Sample reading kept · not read again' : 'Read · waits for review';
     if (item.state === 'skipped') return item.reason?.startsWith('A reading for this page is waiting')
       ? 'Already waiting for review · not read again' : 'Already accepted · not read again';
     if (item.state === 'failed') return item.reason || 'No reason was reported.';
