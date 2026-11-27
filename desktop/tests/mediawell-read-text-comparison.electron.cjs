@@ -228,7 +228,7 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
   await openProcess();
   const firstModel = await checkEngineSettings(window, sharedShell.host, origins[0]);
   const secondResponse = await runtime.request('/api/desktop/polyscriptor/save', {
-    method: 'POST', body: { id: 'ps-' + '2'.repeat(32), label: 'Fixture desk 2', origin: origins[1], local: false },
+    method: 'POST', body: { id: 'ps-' + '2'.repeat(32), label: 'Fixture desk 2', origin: origins[1] },
   });
   assert.equal(secondResponse.status, 200, 'The engine must verify the second fixture reader.');
   const models = [firstModel, (await secondResponse.json()).models[0].ref];

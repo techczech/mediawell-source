@@ -728,7 +728,7 @@ async function checks() {
   const savedServer = engineSection.querySelector('article')!;
   check(savedServer.querySelector('small')?.textContent === 'Polyscriptor · http://127.0.0.1:8766 · asks before every send' &&
     calls.some(call => call.startsWith('engine-server:save:') &&
-    call.includes('Reading desk') && call.includes('127.0.0.1:8766') && call.includes('"local":false')),
+    call.includes('Reading desk') && call.includes('127.0.0.1:8766') && !call.includes('"local"')),
     'The saved row explains the page permission rule and the form still sends local: false');
   await click('Check connection');
   check(!!savedServer.querySelector('[role="alert"]') && !engineSection.querySelector(':scope > [role="alert"]'),

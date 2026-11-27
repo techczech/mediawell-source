@@ -39,7 +39,6 @@ MAX_LINES = 1000
 MAX_MODELS = 40
 MAX_CONNECTIONS = 8
 
-EXTERNAL_SERVER = 'Polyscriptor server connections require permission to send pages, including at a loopback address.'
 INCOMPATIBLE = 'This server is not a version of Polyscriptor that MultiWell can use. Update Polyscriptor, then check again.'
 NOT_RUNNING = 'Polyscriptor could not be reached. Check that the server is running and try again.'
 SETTINGS_UNREADABLE = 'Saved Polyscriptor settings could not be read. Restore the settings file and reopen Settings.'
@@ -76,11 +75,12 @@ def server_origin(value):
     raise DesktopError("Enter the server's address as http:// or https://, then the host and the port, with nothing after the port. For example: http://127.0.0.1:8766")
 
 
-def connection_origin(value, local, has_key=False):
-    if local is True:
+def connection_origin(value, has_key=False, *, legacy_local=False):
+    """A saved or new connection's origin. `legacy_local` is a row saved while Settings could mark a
+    server as running on this Mac: its origin stays a numeric loopback address, and it is read, never
+    written. Every connection needs page permission whatever this says."""
+    if legacy_local:
         return local_origin(value)
-    if local is not False:
-        raise DesktopError('Choose where this Polyscriptor server runs.')
     origin = server_origin(value)
     if has_key and not origin.startswith('https://') and not ORIGIN.fullmatch(origin):
         raise DesktopError('An API key is only sent over https://, unless the address is on this Mac. Change the address to https:// or remove the key.')
@@ -101,10 +101,16 @@ def _object_id(value):
     raise ItemFailed(BAD_IDENTITY)
 
 
+def _legacy_local(connection):
+    """Whether a row saved before the location flag was retired marked its server as on this Mac.
+    New rows have no flag, which reads as the old `False`."""
+    return connection.get('local', False) is True
+
+
 def _model_ref(connection, model):
-    # The historical local flag remains part of saved task identity only.
+    # The retired location flag remains part of saved task identity only: old references keep resolving.
     identity_fields = [connection['origin'], model['engine'], model['id'], model['version']]
-    if connection['local'] is False:
+    if not _legacy_local(connection):
         identity_fields.append('remote')
     material = json.dumps(identity_fields)
     identity = sha256(material.encode()).hexdigest()[:32]
@@ -140,12 +146,13 @@ def _settings():
 
 
 def _valid_connection(id, row):
+    fields = {'id', 'label', 'origin', 'has_key', 'models'}
     if (not CONNECTION_ID.fullmatch(id) or not isinstance(row, dict)
-            or row.keys() != {'id', 'label', 'origin', 'local', 'has_key', 'models'}
-            or row['id'] != id or type(row['local']) is not bool or type(row['has_key']) is not bool
+            or row.keys() not in (fields, fields | {'local'}) or type(row.get('local', False)) is not bool
+            or row['id'] != id or type(row['has_key']) is not bool
             or not _text(row['label'], 80) or not isinstance(row['models'], list) or len(row['models']) > MAX_MODELS):
         return False
-    connection_origin(row['origin'], row['local'], row['has_key'])
+    connection_origin(row['origin'], row['has_key'], legacy_local=_legacy_local(row))
     for model in row['models']:
         if not isinstance(model, dict) or not isinstance(model.get('engine'), str) or model['engine'] not in LOCAL_ENGINES:
             return False
@@ -165,9 +172,9 @@ def history():
 
 
 def _snapshot(connection):
-    return connection | {'local': False,
-                         'models': [model | {'ref': {'source': SOURCE, 'id': _model_ref(connection, model).id}}
-                                    for model in connection['models']]}
+    shown = {key: value for key, value in connection.items() if key != 'local'}
+    return shown | {'models': [model | {'ref': {'source': SOURCE, 'id': _model_ref(connection, model).id}}
+                               for model in connection['models']]}
 
 
 def saved_connections():
@@ -301,10 +308,8 @@ async def _saved_key(connection):
     raise DesktopError(KEY_UNAVAILABLE)
 
 
-def check(label, origin, local, key=None):
-    if local is True:
-        raise DesktopError(EXTERNAL_SERVER)
-    origin = connection_origin(origin, local, key is not None)
+def check(label, origin, key=None):
+    origin = connection_origin(origin, key is not None)
     label = label.strip()
     if not _text(label, 80):
         raise DesktopError('Give this connection a name of up to 80 characters.')
@@ -312,13 +317,11 @@ def check(label, origin, local, key=None):
     async def probe():
         async with _client(key) as client:
             return await _discover(client, origin)
-    return {'label': label, 'origin': origin, 'local': local, 'has_key': key is not None, 'models': asyncio.run(probe())}
+    return {'label': label, 'origin': origin, 'has_key': key is not None, 'models': asyncio.run(probe())}
 
 
-def save(id, label, origin, local, has_key):
-    if local is True:
-        raise DesktopError(EXTERNAL_SERVER)
-    origin = connection_origin(origin, local, has_key)
+def save(id, label, origin, has_key):
+    origin = connection_origin(origin, has_key)
     state = _settings()
     if state is None:
         raise DesktopError(SETTINGS_UNREADABLE)
@@ -326,7 +329,7 @@ def save(id, label, origin, local, has_key):
     if id in rows or len(rows) >= MAX_CONNECTIONS:
         raise DesktopError('Remove an unused engine server connection before adding another.')
     connection = {'id': id, 'origin': origin, 'has_key': has_key}
-    row = connection | check(label, origin, local, asyncio.run(_saved_key(connection)))
+    row = connection | check(label, origin, asyncio.run(_saved_key(connection)))
     if not row['models']:
         raise DesktopError('Connected, but no model is ready. Prepare a model that reads full pages on the server, then check again.')
     _record(rows | {id: row}, 'engine-server-added', row)
@@ -335,7 +338,7 @@ def save(id, label, origin, local, has_key):
 
 def refresh(id):
     row = _connection(id)
-    models = check(row['label'], row['origin'], False, asyncio.run(_saved_key(row)))['models']
+    models = check(row['label'], row['origin'], asyncio.run(_saved_key(row)))['models']
     updated = row | {'models': models}
     if updated != row:
         _record(connections() | {id: updated}, 'engine-server-checked', updated)
@@ -364,7 +367,7 @@ def _selected(ref):
 
 def _destination(connection, model):
     configuration = [PROTOCOL, UPSTREAM_REVISION, connection['id'], connection['origin'],
-                     connection['local'], connection['has_key'], connection['label'],
+                     _legacy_local(connection), connection['has_key'], connection['label'],
                      model['engine'], model['id'], model['version']]
     return ReadTextDestination(connection['origin'], sha256(json.dumps(configuration).encode()).hexdigest(), model['id'], False)
 
