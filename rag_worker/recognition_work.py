@@ -10,10 +10,15 @@ from .recognition import READ_TEXT, VISION_REVISION
 from .pdf_pages import MAX_PAGES
 from .task_input import _reason_for, check_size, open_pdf
 from .source_handles import SourceRefused
-from .task_models import ItemFailed
+from .desktop_config import DesktopError
+from .task_models import ItemFailed, ModelUnavailable
 from .task_scope import listed, resolve
 from .task_store import TaskError, clean_scope
-from .vault_record import ConflictError, kind_for
+from .vault_record import ConflictError, RecordError, kind_for
+
+# What keeps one item out of a question or a plan: its own file, record, size or reader. Each has a
+# reason written for the person. Anything else is a fault in MultiWell, not in the item.
+LEFT_OUT = (ItemFailed, DesktopError, ModelUnavailable, OSError, MemoryError, RecordError)
 
 
 @dataclass(frozen=True)
@@ -158,7 +163,7 @@ def targets(store, run, halted, reason_of, pdf):
                 check_size('pdf', entry.path, store.size_of(entry.path))
                 identity = pdf.identity(entry.path)
                 count = pdf.count(identity)
-            except Exception as error:  # one unreadable PDF must not stop the other originals
+            except LEFT_OUT as error:  # one unreadable PDF must not stop the other originals
                 found.append(Target(entry.path, 'pdf', reason=reason_of(error)))
                 continue
             halted()

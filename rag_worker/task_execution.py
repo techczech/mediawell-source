@@ -24,6 +24,7 @@ answer. The confirmation covers one launch of one run, so a run that stops short
 what is left, and a schedule can never give one.
 """
 
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
@@ -56,6 +57,11 @@ SEND_CHANGED = 'What this run would send changed. Run it again to see what will 
 ITEM_CHANGED = 'This file changed after you confirmed sending it, so it was not sent.'
 TEXT_CHANGED = 'The text of this file came out differently from the text you confirmed, so it was not sent.'
 PREPARE_LATE = 'Finding out what this run would send took too long, so nothing was sent.'
+PLAN_BROKEN = ('MultiWell could not get ready to send, so nothing was sent and you were not asked. '
+               'What failed: {step}. This is a fault in MultiWell, not in your files.')
+PLAN_BROKEN_AFTER_SEND = ('MultiWell could not get ready to carry on, so this attempt sent no further pages and you were not asked. '
+                          'A page sent earlier is still recorded, and Resume tries again. '
+                          'What failed: {step}. This is a fault in MultiWell, not in your files.')
 PREPARE_SECONDS = 1800
 UNKNOWN_FAILURE = 'This item could not be done, for a reason MultiWell does not recognise. Run the task again for it.'
 FAILURE_CATEGORIES = (  # in order: the first class an error is an instance of gives its sentence
@@ -74,6 +80,27 @@ class _Revoked(Exception):
 
 class _Paused(Exception):
     """Pause, between two batches of a long item. What is stored stays, and the item carries on from there."""
+
+
+class SendPlanBroken(Exception):
+    """Getting ready to send failed in MultiWell itself, not because of one item. `step` says where, in plain words."""
+
+    def __init__(self, step):
+        super().__init__(step)
+        self.step = step
+
+
+@contextmanager
+def _step(name):
+    """One step of getting ready to send. A reason to leave one item out, a refusal or a stop passes on
+    as it is. Anything else is a fault in this step: only its class name is logged."""
+    try:
+        yield
+    except (*recognition_work.LEFT_OUT, ModelRefused, SendPlanBroken, _Paused, _Revoked):
+        raise
+    except Exception as error:  # noqa: BLE001 - a fault, named by its step and never counted as a left-out item
+        print(f'send preparation failed: {name}: {type(error).__name__}', file=sys.stderr)
+        raise SendPlanBroken(name) from None
 
 
 @dataclass(frozen=True)
@@ -584,31 +611,36 @@ def _page_going(store, run, row, ref, info, text_run):
     path, number = row['path'], row['page']
     if row['reason']:
         raise ItemFailed(row['reason'])
-    if row['kind'] == 'pdf':
-        check_size('pdf', path, store.size_of(path))
-    identity = text_run.pdf.identity(path) if number is not None else store.identify(path)
+    with _step('checking the file'):
+        if row['kind'] == 'pdf':
+            check_size('pdf', path, store.size_of(path))
+        identity = text_run.pdf.identity(path) if number is not None else store.identify(path)
     if identity.kind != ('image' if number is None else 'pdf'):
         raise ItemFailed('Choose a picture or a PDF page.')
     if row['source_revision'] not in (None, identity.fingerprint):
         raise ItemFailed(ITEM_CHANGED)
     if run['mode'] != 'sample':
-        record = store.load(path)
-        if recognition_work.run_kept(record, reading_field(number), run['id'], resumed=True):
-            return None
-        if _recognition_skip(run, row, identity, ref, record):
-            return None
-        if _transkribus_sample(run, row, identity, ref):
-            return KEPT_ROW
-    page = _recognition_page(store, run, row, identity, os.path.splitext(path)[1].lower(), text_run)
-    if ref.source == transkribus.SOURCE:
-        transkribus.checked_raster(page)
-    revision = read_text_consent.policy(run['plan']['vault_id'])
-    origin = info.read_text_destination.origin
-    if origin not in text_run.resolutions:
-        text_run.resolutions[origin] = read_text_consent.resolve_destination(origin)
-    scope = read_text_consent.scope_for(info, page, revision, text_run.resolutions[origin])
+        with _step('checking the readings this page already has'):
+            record = store.load(path)
+            if recognition_work.run_kept(record, reading_field(number), run['id'], resumed=True):
+                return None
+            if _recognition_skip(run, row, identity, ref, record):
+                return None
+            if _transkribus_sample(run, row, identity, ref):
+                return KEPT_ROW
+    with _step('preparing the picture of the page'):
+        page = _recognition_page(store, run, row, identity, os.path.splitext(path)[1].lower(), text_run)
+        if ref.source == transkribus.SOURCE:
+            transkribus.checked_raster(page)
+    with _step('checking where the page would go'):
+        revision = read_text_consent.policy(run['plan']['vault_id'])
+        origin = info.read_text_destination.origin
+        if origin not in text_run.resolutions:
+            text_run.resolutions[origin] = read_text_consent.resolve_destination(origin)
+        scope = read_text_consent.scope_for(info, page, revision, text_run.resolutions[origin])
     if run['plan'].get('compare_readings') and ledger.comparison_page(run['id']) is None:
-        ledger.save_comparison_page(run['id'], identity.fingerprint, page.prepared)
+        with _step('keeping the sample page'):
+            ledger.save_comparison_page(run['id'], identity.fingerprint, page.prepared)
     return identity, scope
 
 
@@ -636,8 +668,11 @@ def _going(store, run, row, candidate, info):
         for picture in parts.pictures:
             check_picture(len(picture.data))
         return identity, parts.digest
-    except Exception as error:  # noqa: BLE001 - one item must never stop the question
+    except recognition_work.LEFT_OUT as error:  # one item's own problem never stops the question
         raise ItemFailed(_reason(error)) from None
+    except Exception as error:  # noqa: BLE001 - a fault in MultiWell is not a left-out item
+        print(f'send preparation failed: reading the item: {type(error).__name__}', file=sys.stderr)
+        raise SendPlanBroken('reading the item to see what would be sent') from None
 
 
 def _binding(run, rows):
@@ -672,11 +707,23 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, text_run):
         if cancelled() or revoked() or clock() > end:
             raise _Paused
 
+    def broken(step):
+        # Nothing is asked and nothing more is sent. A run that already spent a page slot or holds a known job stays
+        # resumable, with its slots intact, so the job can still be collected.
+        if any(row['sent'] or row['job_id'] for row in ledger.send_rows(run_id)):
+            ledger.set_state(run_id, 'paused', PLAN_BROKEN_AFTER_SEND.format(step=step))
+        else:
+            ledger.set_state(run_id, 'stopped', PLAN_BROKEN.format(step=step), keep_comparison=True)
+        update(state='idle', phase='', completed=0, queued=0)
+
     if not run['planned']:
         try:
-            entries = _planned_entries(store, run, checkpoint, text_run)
+            with _step('finding the items to send'):
+                entries = _planned_entries(store, run, checkpoint, text_run)
         except _Paused:
             return halt(PREPARE_LATE if clock() > end else None)
+        except SendPlanBroken as error:
+            return broken(error.step)
         ledger.plan_items(run_id, entries, len(run['plan']['candidates']), run['task_id'] if run['plan'].get('paths') is not None else None)
     rows, left, kept = [], {}, 0
     pending = ledger.pending(run_id)
@@ -699,11 +746,14 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, text_run):
         if info.runs != LEAVES or text_run is not None and (READ_TEXT not in info.outputs or info.read_text_destination is None):
             continue
         try:
-            going = (_page_going(store, run, row, ref, info, text_run) if text_run is not None
-                     else _going(store, run, row, candidate, info))
+            with _step('checking the items to send'):
+                going = (_page_going(store, run, row, ref, info, text_run) if text_run is not None
+                         else _going(store, run, row, candidate, info))
         except ModelRefused as error:
             return halt(str(error))
-        except Exception as error:
+        except SendPlanBroken as error:
+            return broken(error.step)
+        except recognition_work.LEFT_OUT as error:
             reason = _reason(error)
             left[reason] = left.get(reason, 0) + 1
             continue
