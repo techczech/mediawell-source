@@ -6,8 +6,8 @@ const CONNECTION = /^ps-[a-f0-9]{32}$(?![\s\S])/;
 const LOCAL = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})$/;
 const REMOTE = /^https?:\/\/(?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:]+\])(?::[1-9][0-9]{0,4})?$(?![\s\S])/;
 const KEY = /^[A-Za-z0-9._~+/=:-]{8,1024}$(?![\s\S])/;
-const BAD_ORIGIN = 'Enter the HTTP or HTTPS origin of the Polyscriptor server.';
-const KEY_ERROR = 'The Polyscriptor key could not be saved in macOS Keychain.';
+const BAD_ORIGIN = "Enter the server's address as http:// or https://, then the host and the port, with nothing after the port. For example: http://127.0.0.1:8766";
+const KEY_ERROR = 'The key could not be saved in the macOS Keychain, so the connection was not saved. Try again.';
 const account = (id, origin) => id + '-' + createHash('sha256').update(origin).digest('hex').slice(0, 32);
 
 function localOrigin(origin) {
@@ -36,15 +36,15 @@ function draft(input, BrowseRefused) {
   }
   if (!validOrigin(input.origin)) throw new BrowseRefused(BAD_ORIGIN);
   if (input.key && !input.origin.startsWith('https://') && !localOrigin(input.origin)) {
-    throw new BrowseRefused('Use HTTPS for an API key on a remote Polyscriptor server.');
+    throw new BrowseRefused('An API key is only sent over https://, unless the address is on this Mac. Change the address to https:// or remove the key.');
   }
   if (Object.keys(input).some(key => !['label', 'origin', 'local', 'key'].includes(key)) ||
       typeof input.label !== 'string' || !input.label.trim() || input.label.length > 80) {
-    throw new BrowseRefused('Give the engine server a short connection name.');
+    throw new BrowseRefused('Give this connection a name of up to 80 characters.');
   }
   const { label, origin, local, key } = input;
   if (key !== undefined && (typeof key !== 'string' || !KEY.test(key))) {
-    throw new BrowseRefused('Check the Polyscriptor API key.');
+    throw new BrowseRefused('This does not look like a Polyscriptor API key. Paste the key again.');
   }
   return { descriptor: { label, origin, local }, key };
 }

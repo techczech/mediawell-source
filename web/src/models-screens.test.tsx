@@ -1,3 +1,5 @@
+/// <reference types="vite/client" />
+
 // Synthetic renderer fixture for the Models place, the Model shelf and Find, with fake `archiveDesktop.tasks`,
 // `archiveDesktop.modelShelf` and a fake engine over fetch. Never imported by the application entry. Open with a hash:
 //   #check            runs every assertion below and writes PASS or the failures into #result
@@ -34,6 +36,7 @@ import { GENERIC_REASON, UNKNOWN_REASON, type FailedItem, type ReasonFilter, typ
 import './session-styles.css';
 import './archive-desktop.css';
 import './mediawell-views.css';
+import settingsStyles from './mediawell-settings-window.css?inline';
 
 const respond = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -80,10 +83,11 @@ function world(name: string): World {
     emb: { kinds: { audio: { items: 220, embedded: 0, changed: 0, waiting: 220, places: 0, words: 0 }, image: { items: 610, embedded: 100, changed: 0, waiting: 510, places: 100, words: 0 }, pdf: { items: 260, embedded: 190, changed: 0, waiting: 70, places: 400, words: 120 }, document: { items: 190, embedded: 0, changed: 0, waiting: 190, places: 0, words: 0 } }, total: { items: 1280, embedded: 290, changed: 0, waiting: 990, places: 500, words: 120 }, removed: 0, compatible: true },
     plan: { items: 1280, toDo: { audio: 220, image: 510, pdf: 70, document: 190 }, coverage: null as never, blocked: null, model: { name: 'Recording search', status: 'ready', sizeBytes: 1.5 * GB, downloadBytes: 0 }, time: { measured: false, items: 990 }, runs: 'this-mac', leaves: false, rebuild: { needed: false, vectors: 500, cost: '' } },
   };
-  if (name === 'task-read-text' || name === 'task-read-text-retry') {
+  if (['task-read-text', 'task-read-text-retry', 'task-read-text-one-model'].includes(name)) {
     w.offered.push({ ...OCR, name: OCR_MODEL.name, reads: ['image'], runs: 'this-mac', provider: null, issue: null, outputs: ['read_text'] },
       { ...PS_MODEL, name: 'Church Slavonic', reads: ['image'], runs: 'this-mac', provider: null, issue: null, outputs: ['read_text'],
         recognition_connection: { id: PS_CONNECTION, label: 'Reading desk', engine: 'CRNN-CTC', material: [], scripts: [] } });
+    if (name === 'task-read-text-one-model') w.offered.pop();
     w.sample = { ...run('finished', 1, 0), mode: 'sample', runId: 'sample-one',
       candidates: [{ model: OCR, instruction: 'Read the picture' }], items: [{ path: 'synthetic/picture.jpg', candidate: 0, kind: 'image', state: 'done', reason: null,
         result: { text: '<b>Amber lighthouse</b>\nPaper boat', method: 'engine',
@@ -104,11 +108,15 @@ function world(name: string): World {
     w.offered.push({ source: 'openai', id: 'gpt-4o-mini', name: 'Fixture vision', reads: ['image'],
       runs: 'leaves-this-mac', provider: 'OpenAI', issue: null, outputs: ['read_text'] });
   }
-  if (name === 'task-read-text-withheld' || name === 'process-read-text-withheld') {
+  if (['task-read-text-withheld', 'process-read-text-withheld', 'task-read-text-removed'].includes(name)) {
     w.withheld = [{ ...PS_MODEL, name: 'Church Slavonic', connection: { id: PS_CONNECTION, label: 'Reading desk' },
       engine: 'CRNN-CTC', reason: 'local-only' }];
     w.tasks = [task('Read the notices', ['image'], PS_MODEL, { output: { kind: 'read_text', field: 'read_text' },
       modelLabel: { name: 'Church Slavonic', connection: 'Reading desk' } })];
+    if (name === 'task-read-text-removed') {
+      w.withheld = [];
+      w.tasks[0].modelLabel = null;
+    }
   }
   if (name === 'task-polyscriptor') {
     w.localOnly = false;
@@ -585,7 +593,11 @@ function draw(scene: string) {
   window.mediawellModels.polyscriptor = scene === 'models-polyscriptor' ? (async (action: string, input?: object) => {
     if (action === 'list') return { connections: [] };
     calls.push(`engine-server:${action}:${JSON.stringify(input)}`);
-    const checked = { ...input, has_key: false, models: PS_INVENTORY };
+    if (action === 'refresh' || (action === 'check' && (input as { label: string }).label === 'Offline desk')) {
+      throw new Error('BrowseRefused: Polyscriptor could not be reached. Check that the server is running and try again.');
+    }
+    const models = (input as { label: string }).label === 'Unprepared desk' ? PS_INVENTORY.map(model => ({ ...model, ready: false })) : PS_INVENTORY;
+    const checked = { ...input, has_key: false, models };
     return action === 'save' ? { ...checked, id: PS_CONNECTION } : checked;
   }) as NonNullable<typeof window.mediawellModels.polyscriptor> : undefined;
   let transkribus: { id: string; email: string; models: { id: string; name: string }[] } | null = null;
@@ -613,13 +625,13 @@ function draw(scene: string) {
   const wrap = (child: React.ReactNode) => root!.render(<div className="mw-app mw-view-folder" style={{ height: '100vh' }}>{child}</div>);
   if (scene.startsWith('triage-')) wrap(<ModelsHarness start={{ at: 'triage', taskId: scene.startsWith('triage-reading-') ? 'read-pictures' : 'describe-pictures' }} onShelf={() => {}} onProcessing={() => {}} />);
   else if (scene.startsWith('failures-')) wrap(<ModelsHarness start={{ at: 'failures', taskId: 'describe-pictures', ...(scene === 'failures-run' ? { runId: 'run1' } : {}) }} onShelf={() => {}} onProcessing={() => {}} />);
-  else if (scene.startsWith('models-')) wrap(<ModelsSettingsPage />);
+  else if (scene.startsWith('models-')) root.render(<><style>{settingsStyles}</style><ModelsSettingsPage /></>);
   else if (scene.startsWith('searchable-')) wrap(<ModelsHarness start={{ at: 'searchable' }} onShelf={() => {}} onProcessing={() => {}} />);
   else if (ORG) wrap(<ExploreHarness browse={exploreBrowse()} shell={shellOf()} initial="" onOpenHere={it => { calls.push(`openHere:${it.name}`); }} onOpenElsewhere={() => {}}
     onMakeSearchable={() => { calls.push('makeSearchable?'); }} onReviewCategories={id => { calls.push(`triage:${id}`); }} />);
   else if (scene.startsWith('explore-')) wrap(<ExploreHarness browse={exploreBrowse()} shell={shellOf()} initial={scene === 'explore-names' ? 'canal' : scene === 'explore-none' ? 'zeppelin' : 'bridge'}
     initialMethod={scene === 'explore-words' ? 'words' : scene === 'explore-names' ? 'names' : 'meaning'} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}`); }} onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
-  else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-') || scene.startsWith('compare-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : scene === 'task-read-text-withheld' ? { at: 'task', taskId: 'read-the-notices' } : scene === 'task-waiting' ? { at: 'task', taskId: 'describe-pictures' } : ['task-read-text', 'task-read-text-retry'].includes(scene) ? { at: 'task' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : scene.startsWith('compare-') ? { at: 'compare', taskId: 'describe-pictures', runId: 'sample-one' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
+  else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-') || scene.startsWith('compare-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : ['task-read-text-withheld', 'task-read-text-removed'].includes(scene) ? { at: 'task', taskId: 'read-the-notices' } : scene === 'task-waiting' ? { at: 'task', taskId: 'describe-pictures' } : ['task-read-text', 'task-read-text-retry', 'task-read-text-one-model'].includes(scene) ? { at: 'task' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : scene.startsWith('compare-') ? { at: 'compare', taskId: 'describe-pictures', runId: 'sample-one' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
   else if (scene.startsWith('shelf-')) wrap(<ShelfScreen shell={shellOf()} focusId={null} onBack={() => { calls.push('back'); }} onProcessing={() => { calls.push('processing'); }} />);
   else wrap(<ExploreHarness browse={browseOf()} shell={shellOf()} initial={scene === 'find-this' ? 'interview' : 'attention and memory'} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}:${h?.place.start ?? h?.place.page ?? ''}`); }}
     onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${id.slice(-1)}:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
@@ -667,18 +679,46 @@ async function checks() {
 
   await scene('models-polyscriptor', 'Add engine server');
   await click('Add engine server…');
-  check(!buttons('Check connection')[0].disabled && buttons('Save connection')[0].disabled,
-    'Engine server requires a check before saving');
-  const engineForm = document.querySelector('[data-purpose="engine-servers"]')!;
-  check(!engineForm.querySelector('select') && text().includes('Engine servers are unavailable in Local only vaults.'),
-    'Settings explains the send rule and offers no local classification');
-  setValue(engineForm.querySelector('input')!, 'Reading desk');
+  const engineSection = document.querySelector('[data-purpose="engine-servers"]')!;
+  const engineForm = engineSection.querySelector('.mw-recognition-add')!;
+  const fieldBounds = [...engineForm.querySelectorAll('label')].map(label => label.getBoundingClientRect());
+  check(fieldBounds.length === 3 && fieldBounds.every(rect => rect.width >= 300) &&
+    new Set(fieldBounds.map(rect => rect.top)).size === 3, 'Engine server labels are full-width and stacked in Settings');
+  check(!engineForm.querySelector('select') && engineForm.textContent?.includes(
+    'MultiWell asks you before every page it sends to this server, wherever the server runs, including at an address on this Mac. A vault set to Local only cannot use it.') === true,
+    'The standing notice explains the send rule inside the form');
+  const nameInput = engineForm.querySelector('input')!;
+  check(nameInput.value === '' && nameInput.placeholder === 'For example: Polyscriptor on my desk' &&
+    buttons('Check connection')[0].disabled && buttons('Save connection')[0].disabled,
+    'Engine server needs a name and a check before saving');
+  setValue(nameInput, 'Offline desk');
   await click('Check connection');
-  check(text().includes('Church Slavonic') && text().includes('Ready when checked'), 'Check shows the offered model and readiness');
+  const refusal = engineForm.querySelector('[role="alert"]');
+  check(refusal?.textContent === 'Polyscriptor could not be reached. Check that the server is running and try again.' &&
+    refusal.getBoundingClientRect().top >= buttons('Save connection')[0].getBoundingClientRect().bottom &&
+    buttons('Save connection')[0].disabled, 'Check refusal appears below the form actions');
+  setValue(nameInput, 'Unprepared desk');
+  await click('Check connection');
+  check(engineForm.querySelector('[role="status"]')?.textContent ===
+    'Connected, but no model is ready. Prepare a model that reads full pages on the server, then check again.' &&
+    buttons('Save connection')[0].disabled, 'A server with only unready models cannot be saved from the form');
+  setValue(nameInput, 'Reading desk');
+  await click('Check connection');
+  check(engineForm.querySelector('[role="status"]')?.textContent === 'Connected. 1 model is ready on this server.' &&
+    engineForm.textContent?.includes('CRNN-CTC · checkpoint-1 · reads full pages · handwriting · Cyrillic · Ready') === true,
+    'Check shows the offered model and readiness');
+  check(buttons('Check again').length === 1 && !buttons('Save connection')[0].disabled &&
+    getComputedStyle(buttons('Save connection')[0]).backgroundColor !== getComputedStyle(buttons('Check again')[0]).backgroundColor,
+    'Saving becomes the primary action after a successful check');
   await click('Save connection');
-  check(text().includes('Leaves this Mac') && calls.some(call => call.startsWith('engine-server:save:') &&
+  const savedServer = engineSection.querySelector('article')!;
+  check(savedServer.querySelector('small')?.textContent === 'Polyscriptor · http://127.0.0.1:8766 · asks before every page' &&
+    calls.some(call => call.startsWith('engine-server:save:') &&
     call.includes('Reading desk') && call.includes('127.0.0.1:8766') && call.includes('"local":false')),
-    'Save labels a loopback engine server as an external destination');
+    'The saved row explains the page permission rule and the form still sends local: false');
+  await click('Check connection');
+  check(!!savedServer.querySelector('[role="alert"]') && !engineSection.querySelector(':scope > [role="alert"]'),
+    'A saved server check refusal belongs to that row');
 
   await scene('models-read-text', 'Add local Read text model');
   await click('Add local Read text model…');
@@ -698,9 +738,12 @@ async function checks() {
     element.dispatchEvent(new Event('change', { bubbles: true }));
   };
   await scene('task-read-text-withheld', 'This task cannot run while this vault is Local only.');
+  check(text().includes('Choose a model on this Mac above'), 'The Local only notice points to the model list above');
   check([...document.querySelectorAll('select option')].some(option => (option as HTMLOptionElement).disabled &&
     option.textContent?.includes('Reading desk · leaves this Mac — not offered while this vault is Local only')),
     'Withheld connection appears only as a disabled option');
+  await scene('task-read-text-removed', "This task's model is no longer offered");
+  check(text().includes('Choose another model above.'), 'The removed connection notice points to the model list above');
   await scene('process-read-text-withheld', 'Church Slavonic · Reading desk · leaves this Mac · not offered while this vault is Local only');
   check(!text().includes(PS_CONNECTION), 'Worklist uses saved display names, without the model identifier');
   await scene('task-read-text-none', 'Define the work');
@@ -755,6 +798,8 @@ async function checks() {
   const comparison = () => document.querySelector('[aria-label="Try on a sample"]');
   const readyToCompare = await until(() => !!comparison()?.querySelector('img') && buttons('Use this model for the task').length === 1);
   check(readyToCompare, 'Comparison presents the source and Reading A alongside Reading B');
+  check(comparison()?.querySelector('select option')?.textContent?.trim() === 'Church Slavonic · Reading desk · this Mac',
+    'Compare with shows the model, connection and place');
   check(comparison()?.textContent?.includes('second.jpg') === true, 'Comparison identifies the selected picture');
   check(comparison()?.textContent?.includes('<b>Amber lighthouse</b>\nPaper boat') === true && !comparison()?.querySelector('p b'),
     'Comparison preserves literal model text and line breaks');
@@ -807,6 +852,16 @@ async function checks() {
   } else {
     check(false, 'The comparison offers the PDF reading and can queue the chosen model on that page');
   }
+  await scene('task-read-text-one-model', 'Define the work');
+  select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
+  await delay(60);
+  select(document.querySelector<HTMLSelectElement>('.pt-task-needs label:first-of-type select')!, 'local');
+  await delay(60);
+  select(document.querySelector<HTMLSelectElement>('.pt-task-needs label:last-of-type select')!, `${OCR.source}:${OCR.id}`);
+  await delay(60);
+  await click('Try on a sample');
+  check(await until(() => comparison()?.textContent?.includes('Add another Read text model in Settings to compare.') === true),
+    'Reading B says what to add when there is no second model');
   await scene('task-read-text-retry', 'Define the work');
   select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
   await delay(60);
@@ -1235,11 +1290,23 @@ async function checks() {
     const screen = fixture.querySelector('.tq')!;
     const image = screen.querySelector('img')!.getBoundingClientRect();
     const reading = screen.querySelector('.tq-proposal')!.getBoundingClientRect();
-    const controls = [...screen.querySelectorAll('button')].map(button => button.textContent);
-    const ordered = ['Canal-01.jpg', 'Open original', 'Accept this reading', 'Discard this reading'].map(label => controls.indexOf(label));
+    const reviewControls = ['Canal-01.jpg', 'Open original', 'Accept this reading', 'Discard this reading'];
+    const focusOrder = [...screen.querySelectorAll<HTMLButtonElement>('button')]
+      .filter(button => !button.disabled && button.tabIndex >= 0 && button.getClientRects().length &&
+        fixture.defaultView?.getComputedStyle(button).visibility === 'visible' &&
+        !button.closest('[inert]'))
+      // Positive tab indices take precedence. Buttons with index zero stay in tree order.
+      .sort((a, b) => (a.tabIndex || Infinity) - (b.tabIndex || Infinity))
+      .map(button => button.textContent?.trim())
+      .filter(label => reviewControls.includes(label ?? ''));
     check(screen.scrollWidth <= screen.clientWidth && reading.left >= image.right && image.width >= (width === 1440 ? 480 : 300),
       `Review original and reading fit side by side at ${width}px`);
-    check(ordered[0] >= 0 && ordered.every((index, i) => i === 0 || index > ordered[i - 1]), `Review button order at ${width}px`);
+    check(focusOrder.join('|') === reviewControls.join('|'), `Review tab order at ${width}px (${focusOrder.join(', ')})`);
+    const heading = screen.querySelector('h2')!.getBoundingClientRect();
+    const bars = [...fixture.querySelectorAll('.mw-top, .aw-bar, .mx-fbar, .vf-places')]
+      .filter(bar => bar.getClientRects().length && bar.getBoundingClientRect().bottom <= heading.top);
+    check(bars.filter(bar => !bars.some(other => other !== bar && other.contains(bar))).length <= 2,
+      `At most two bars above Review results at ${width}px`);
   };
   reviewGeometry(document, 1440);
   const narrowReview = document.createElement('iframe');
@@ -1252,8 +1319,9 @@ async function checks() {
   narrowReview.remove();
   const facts = document.querySelector('.tq-proposal .rp-facts');
   check([...facts?.querySelectorAll('dt') ?? []].map(node => node.textContent).join(',') === 'Model,Connection,Where it ran,Read on' &&
-    facts?.textContent?.includes('Left this Mac, to Fixture desk') === true && facts.textContent.includes('26 Nov 2026'),
-    'Engine reading provenance names the connection and where it ran');
+    facts?.textContent?.includes('Left this Mac, to Fixture desk') === true && facts.textContent.includes(
+      new Date('2026-11-26').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })),
+    'Engine reading provenance names the connection, where it ran and the local date');
   check(document.querySelector<HTMLDetailsElement>('.tq-proposal details')?.open === false &&
     document.querySelector('.tq-proposal details [title="' + 'a'.repeat(40) + '"]')?.textContent === 'aaaaaaaa',
     'Versions are shortened under the closed disclosure');
@@ -1268,13 +1336,16 @@ async function checks() {
     document.querySelector('.tq-accepted')?.textContent?.includes('Earlier reading') === true, 'discard keeps the earlier reading');
   for (const state of ['accepted', 'last']) {
     await scene(`triage-reading-${state}`, 'Accept this reading');
+    check(document.querySelector('.tq-accepted p')?.textContent === 'No reading of this picture has been accepted yet.',
+      `reading ${state}: the record is empty before accepting`);
     await click('Accept this reading');
     check(await until(() => text().includes('Accepted. This reading is now in the record of Canal-01.jpg, and Exact words can find it.') &&
       text().includes(state === 'last' ? 'Every reading of this task has been reviewed.' : '1 reading still waits for review.')),
       `reading ${state}: the outcome names the next step`);
-    check(document.querySelector('.tq-accepted')?.textContent?.includes('Cobalt harbour') === true &&
-      enabled('Open Canal-01.jpg in Files') && enabled(state === 'last' ? 'Back to worklist' : 'Next reading'),
-      `reading ${state}: the record is refreshed and the next action is available`);
+    check(document.querySelector('.tq-accepted p')?.textContent === 'Cobalt harbour',
+      `reading ${state}: In the record now shows the saved text after the queue refreshes`);
+    check(enabled('Open Canal-01.jpg in Files') && enabled(state === 'last' ? 'Back to worklist' : 'Next reading'),
+      `reading ${state}: the next action is available`);
   }
 
   await scene('triage-pending', 'Does this belong in the record?');

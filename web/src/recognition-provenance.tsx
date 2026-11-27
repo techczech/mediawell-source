@@ -19,7 +19,7 @@ export function RecognitionProvenance({ value, compact, connection, hasPositions
   const imported = value.method === 'page_xml_import';
   const day = new Date(value.completed_at);
   const date = Number.isNaN(day.getTime()) ? '' : day.toLocaleDateString('en-GB', {
-    day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC',
+    day: 'numeric', month: 'short', year: 'numeric',
   });
   const name = value.model_name || value.model_id;
   const via = value.connection_label || connection || value.engine;

@@ -50,7 +50,21 @@ test('Settings saves a Polyscriptor key for this connection and origin only', as
   await assert.rejects(invoke('other window', 'list'));
   await assert.rejects(invoke('Settings', 'check', { ...draft, local: true }), BrowseRefused);
   await assert.rejects(invoke('Settings', 'save', { ...draft, local: true }), BrowseRefused);
-  await assert.rejects(invoke('Settings', 'check', { ...draft, origin: 'http://192.0.2.1:8766' }), BrowseRefused);
+  const invalidDrafts = [
+    [{ origin: origin + '/page' }, "Enter the server's address as http:// or https://, then the host and the port, with nothing after the port. For example: http://127.0.0.1:8766"],
+    [{ origin: 'http://192.0.2.1:8766' }, 'An API key is only sent over https://, unless the address is on this Mac. Change the address to https:// or remove the key.'],
+    [{ label: ' ' }, 'Give this connection a name of up to 80 characters.'],
+    [{ key: 'bad' }, 'This does not look like a Polyscriptor API key. Paste the key again.'],
+  ];
+  for (const [changes, message] of invalidDrafts) {
+    await assert.rejects(invoke('Settings', 'check', { ...draft, ...changes }), { name: 'BrowseRefused', message });
+  }
+  const setKey = keychain.set;
+  keychain.set = async () => false;
+  await assert.rejects(invoke('Settings', 'save', draft), {
+    name: 'BrowseRefused', message: 'The key could not be saved in the macOS Keychain, so the connection was not saved. Try again.',
+  });
+  keychain.set = setKey;
   assert.deepEqual(routes, []);
   assert.equal(saved.size, 0);
   await invoke('Settings', 'check', draft);

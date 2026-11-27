@@ -58,17 +58,19 @@ export function RecognitionModelSettings({ api }: { api: RecognitionModelsBridge
           <button disabled={busy} onClick={() => setRemoving(row.id)}>Remove…</button></div>}
     </article>)}
     {inventory && !adding && <button type="button" disabled={busy} onClick={() => { setChoice(inventory.suggestions[0]?.repo ?? ''); setAdding(true); }}>Add local Read text model…</button>}
-    {adding && <div className="mw-model-setting mw-recognition-add">
-      <div><label>Model<select value={choice} disabled={busy} onChange={event => { setChoice(event.target.value); setReview(null); }}>
+    {adding && <div className="mw-recognition-add">
+      <h4>Add a local Read text model</h4>
+      <div className="mw-recognition-add-body"><label>Model<select value={choice} disabled={busy} onChange={event => { setChoice(event.target.value); setReview(null); }}>
         {inventory?.suggestions.map(row => <option value={row.repo} key={row.repo}>{row.name}</option>)}
         <option value="">Other Hugging Face model</option>
       </select></label>
       {!selected && <label>Hugging Face model ID<input value={custom} disabled={busy} onChange={event => { setCustom(event.target.value); setReview(null); }} placeholder="organisation/model" maxLength={193} /></label>}
-      {review && <div aria-label="Check model download"><ModelIdentity row={review} /></div>}</div>
-      <div>{review
+      {review && <div aria-label="Check model download"><ModelIdentity row={review} /></div>}
+      <div className="mw-recognition-actions">{review
         ? <button disabled={busy} onClick={() => download(review)}>Download model</button>
         : <button disabled={busy || !repo} onClick={() => void act(async () => setReview(await api('inspect', { repo, ...(selected ? { revision: selected.revision } : {}) })))}>Check size and licence</button>}
-      <button disabled={busy} onClick={() => { setAdding(false); setReview(null); }}>Close</button></div>
+      <button className="mw-model-button-plain" disabled={busy} onClick={() => { setAdding(false); setReview(null); }}>Close</button></div>
+      </div>
     </div>}
   </section>;
 }

@@ -59,7 +59,7 @@ export function TranskribusSettings({ api, startAdding }: { api: TranskribusBrid
         <button disabled={busy || adding} onClick={() => void act(async () => setState(await api('disconnect')))}>Disconnect</button></div>
     </article>}
     {state?.enabled && !state.connection && !adding && <button onClick={start}>Add Transkribus…</button>}
-    {state?.enabled && adding && <form className="mw-model-setting mw-recognition-add" onSubmit={event => {
+    {state?.enabled && adding && <form className="mw-recognition-add" onSubmit={event => {
       event.preventDefault();
       if (checked) {
         void act(async () => {
@@ -74,8 +74,8 @@ export function TranskribusSettings({ api, startAdding }: { api: TranskribusBrid
       password.value = '';
       void act(async () => setChecked(await api('check', input)));
     }}>
-      <div>
-        <b>Add Transkribus</b>
+      <h4>Add Transkribus</h4>
+      <div className="mw-recognition-add-body">
         {checked ? <div role="status">
           <p>Signed in as {checked.email}. READ-COOP found these models.</p>
           <ul>{checked.models.map(model => <li key={model.id}>{model.name} · Model {model.id}</li>)}</ul>
@@ -90,13 +90,12 @@ export function TranskribusSettings({ api, startAdding }: { api: TranskribusBrid
         <label><input type="checkbox" checked={confirmed} onChange={event => setConfirmed(event.target.checked)} disabled={busy} />
           This account has Transkribus API access through the Scholar plan or above.</label>
         </>}
-      </div>
-      <div><button type="submit" disabled={busy || !confirmed}>{checked ? 'Save connection' : busy ? 'Checking access…' : 'Sign in and check access'}</button>
-        <button type="button" disabled={busy} onClick={() => {
+      <div className="mw-recognition-actions"><button type="submit" disabled={busy || !confirmed}>{checked ? 'Save connection' : busy ? 'Checking access…' : 'Sign in and check access'}</button>
+        <button className="mw-model-button-plain" type="button" disabled={busy} onClick={() => {
           if (checked) void api('close', checked.id).catch(failed);
           setChecked(null);
           setAdding(false);
-        }}>Close</button></div>
+        }}>Close</button></div></div>
     </form>}
   </section>;
 }
