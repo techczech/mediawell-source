@@ -1,3 +1,5 @@
+/// <reference types="vite/client" />
+
 // Synthetic renderer fixture for the Models place, the Model shelf and Find, with fake `archiveDesktop.tasks`,
 // `archiveDesktop.modelShelf` and a fake engine over fetch. Never imported by the application entry. Open with a hash:
 //   #check            runs every assertion below and writes PASS or the failures into #result
