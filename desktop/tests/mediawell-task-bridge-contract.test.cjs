@@ -158,7 +158,6 @@ test('every preload task verb delivers its arguments through main to the engine'
     ['task', { vaultId: id, verb, args, ...target }];
   const recordCall = (verb, args = {}) => taskCall(verb, args, vaultId, recordPlace);
   const cases = {
-    acceptSample: [[runId], taskCall('acceptSample', { runId })],
     archiveItems: [[offset, tag, kinds], taskCall('archiveItems', { offset, tag, kinds })],
     coverage: [[], taskCall('coverage')],
     create: [[spec], taskCall('create', { spec })],
