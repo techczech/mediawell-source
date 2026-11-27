@@ -4,7 +4,9 @@ from test_browse_workspaces import WorkspaceRoutes
 class PagingRoutes(WorkspaceRoutes):
     def test_large_append_selection_and_forged_pages(self):
         self.run_engine('''
+from hashlib import sha256
 from rag_worker import browse_api
+from rag_worker.browse_store import PAGE_ITEMS, _json
 base=Path(os.environ['TEST_BASE'])
 for i in range(10020):
     (base/'granted'/f'{i:05}.txt').write_text('synthetic')
@@ -14,10 +16,41 @@ def post(route, body): return client.post(route,json=body,headers=AUTH)
 r=post('/api/browse/remember',{'locationId':location})
 assert r.status_code==200,r.text
 workspace=r.json()['workspaceId']; route='/api/browse/workspaces/'+workspace
+loc=browse_api.registry._location(location)
+store=browse_api.workspaces._store
+
+# Prepare one authenticated 39-page prefix. Every public append revalidates
+# all previous rows, so building the prefix via that route repeats the same
+# check hundreds of times before we exercise the large-workspace boundaries.
+def seed_prefix():
+    record=store._record(workspace)
+    end=39*PAGE_ITEMS
+    with loc.lock:
+        for start in range(record['itemCount'],end,PAGE_ITEMS):
+            rows=[]
+            for item_id in loc.order[start:start+PAGE_ITEMS]:
+                item=loc.items[item_id]
+                row=browse_api.registry.public(loc,item)
+                row.update(browse_api.workspaces.recovery.capture(loc,item))
+                rows.append(row)
+            assert len(rows)==PAGE_ITEMS
+            data=_json(rows)
+            key=sha256(data).hexdigest()
+            store._publish('page-'+key,data)
+            record['pages'].append(key)
+            record['pageCounts'].append(len(rows))
+    record['itemCount']=record['root']['foundCount']=end
+    store._commit(record)
+
+store._guard(seed_prefix)
 first=get(route).json(); old_generation=first['generation']
+# Still append both a full page and the short final page through the API.
+offsets=[]
 while r.json()['inventoryNextOffset'] is not None:
     r=post(route+'/append',{'locationId':location})
     assert r.status_code==200,r.text
+    offsets.append(r.json()['inventoryNextOffset'])
+assert offsets==[40*PAGE_ITEMS,None]
 ids=set(); selection=[]; offset=0
 while True:
     response=get(route,offset=offset,limit=250)
@@ -43,7 +76,6 @@ assert client.post(route+'/view',content=b'x'*131073,headers=AUTH).status_code==
 assert post(route+'/append',{'locationId':location,'path':'/'}).status_code==422
 # Prefix mutation refuses without changing the saved generation.
 before=get(route).json()
-loc=browse_api.registry._location(location)
 with loc.lock: loc.order.reverse()
 assert post(route+'/append',{'locationId':location}).status_code==409
 assert get(route).json()==before
