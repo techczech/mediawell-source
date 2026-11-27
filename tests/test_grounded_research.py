@@ -52,8 +52,8 @@ def authored(prompt, images):
 service=ResearchService(generator=authored)
 '''
 
-    def run_case(self, body):
-        self.run_engine(self.FIXTURE + '\n' + body)
+    def run_case(self, body, **options):
+        self.run_engine(self.FIXTURE + '\n' + body, **options)
 
     def test_summary_reads_late_evidence_and_reconciles_every_source(self):
         self.run_case('''

@@ -4,7 +4,7 @@
 // teaching module, content socket and CLI process, ArchiveRuntime process control,
 // and the real Python engine code (SQLite, import jobs, ffprobe, PIL) on separate
 // data roots. TEST-ONLY SUBSTITUTE: the engine is served by a stdlib HTTP bridge
-// instead of uvicorn (absent from the test environment). No models, network, Keychain
+// instead of installed uvicorn, so requests can be held in flight. No models, network, Keychain
 // or private library: synthetic media under .build only.
 const electron = require('electron');
 const { app, BrowserWindow, session, ipcMain } = electron;
@@ -104,9 +104,20 @@ async function closeApp() {
 }
 // The title bar with the Get started button belongs to the earlier pages; the Folder screen opens first, so reach them by command.
 const earlierPages = async () => { if (!await js(`!!document.querySelector('.mw-title-actions')`)) { window.webContents.send('mediawell:command', 'view-browse'); await waitFor(() => js(`!!document.querySelector('.mw-title-actions')`), 'earlier pages title bar'); } };
-const titleButton = async () => { await earlierPages(); return js(`[...document.querySelectorAll('.mw-title-actions button')].map(b => b.textContent.trim())[0]`); };
-const clickTitle = async () => { await earlierPages(); return js(`document.querySelector('.mw-title-actions button').click()`); };
+const teachingButton = `[...document.querySelectorAll('.mw-title-actions button')]
+  .find(button => ['Get started', 'Remove example'].includes(button.textContent.trim()))`;
+const titleButton = async () => { await earlierPages(); return js(`(${teachingButton})?.textContent.trim()`); };
+const clickTitle = async () => { await earlierPages(); return js(`(${teachingButton}).click()`); };
 const clickButton = label => js(`(() => { const b=[...document.querySelectorAll('button')].find(b => b.textContent.trim().startsWith(${JSON.stringify(label)})); if(!b||b.disabled) throw new Error('missing ' + ${JSON.stringify(label)}); b.click(); return true; })()`);
+const libraryRestored = async label => {
+  await waitFor(async () => {
+    if (!window.webContents.getURL().startsWith(runtime.origin)) return false;
+    if (await js(`!!document.querySelector('.mw-view-library')`)) return true;
+    window.webContents.send('mediawell:command', 'view-library');
+    return false;
+  }, 'Library view');
+  await waitFor(() => js(`!!document.querySelector('.mw-view-library .recording-row[title="library-copy-of-map"]') && !document.querySelector('.mw-example-label')`), label);
+};
 
 app.whenReady().then(async () => {
   app.dock?.hide();
@@ -117,6 +128,7 @@ app.whenReady().then(async () => {
   await fs.mkdir(path.join(scratch, 'r/runtime/bin'), { recursive: true });
   for (const tool of ['ffmpeg', 'ffprobe']) await fs.symlink('/opt/homebrew/bin/' + tool, path.join(scratch, 'r/runtime/bin', tool));
   await fs.mkdir(path.join(scratch, 'e/uvicorn'), { recursive: true });
+  await fs.writeFile(path.join(scratch, 'e/uvicorn/__init__.py'), '');
   await fs.copyFile(path.join(__dirname, 'fixtures/uvicorn_bridge.py'), path.join(scratch, 'e/uvicorn/__main__.py'));
   await fs.symlink(path.join(root, 'rag_worker'), path.join(scratch, 'e/rag_worker'));
   // A user's own file whose bytes equal the seed image: the same catalogue ID in both projects.
@@ -285,7 +297,7 @@ app.whenReady().then(async () => {
   assert.deepEqual((await fs.readdir(path.join(exampleRoot, 'data'))).sort(), dataBefore, 'real engine data and the unknown file are kept');
   assert.equal(await fs.readFile(path.join(exampleRoot, 'data/personal-notes.txt'), 'utf8'), 'not created by MediaWell');
   assert.equal(runtime.project.data, libraryRoot);
-  await waitFor(async () => window.webContents.getURL().startsWith(runtime.origin) && !(await js(`!!document.querySelector('.mw-example-label')`)) && (await text()).includes('library-copy-of-map'), 'library after refusal', 60_000);
+  await libraryRestored('library after refusal');
   const retained = await ok('content', 'teaching', 'state');
   assert.equal(retained.example, 'open'); assert.equal(retained.project, 'library'); assert.match(retained.notice, /could not be removed safely/);
   shell.sendCommand('get-started');
@@ -312,7 +324,7 @@ app.whenReady().then(async () => {
   await waitFor(async () => (await titleButton()) !== 'Get started' && (await titleButton()) !== 'Remove example', 'Get started hidden');
   assert.equal((await ok('settings', 'get', 'getStartedVisible')), false);
   await closeApp(); await launchApp();
-  await waitFor(async () => (await text()).includes('library-copy-of-map'), 'library after restart');
+  await libraryRestored('library after restart');
   assert.notEqual(await titleButton(), 'Get started');
   pass('Remove deletes only owned example data, restores the library and hides Get started across restart');
 

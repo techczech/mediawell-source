@@ -110,7 +110,7 @@ export default function MediaWellApp() {
   const [findStart,setFindStart]=useState<FindStart|null>(null);
   const openedId=session.current?.view.vaultId;
   // Keep task progress alive while moving among vault screens.
-  const vaultWork=useModelWork(openedId ?? '');
+  const vaultWork=useModelWork(openedId ?? '',session.current?.view.localOnly);
   // Where Process and triage is: its worklist or one of its views. Opening the place shows the worklist; other places open a view directly.
   const [processView,setProcessView]=useState<ProcessView>(WORKLIST);
   const openProcess=(view: ProcessView=WORKLIST) => { setProcessView(view); setPlace('models'); };

@@ -9,7 +9,7 @@ import textwrap
 
 
 class RoleInferenceTests(unittest.TestCase):
-    def run_engine(self, body):
+    def run_engine(self, body, *, timeout=40):
         root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory(prefix='role-inference-', dir=root / '.build') as directory:
             env = os.environ.copy()
@@ -18,7 +18,7 @@ class RoleInferenceTests(unittest.TestCase):
                        HF_HOME=str(Path(directory) / 'models'), PYTHONPATH=str(root))
             script = 'from pathlib import Path\nfrom rag_worker.storage import DATA, initialise, database\ninitialise()\n' + textwrap.dedent(body)
             result = subprocess.run([sys.executable, '-c', script], cwd=root, env=env,
-                                    text=True, capture_output=True, timeout=40)
+                                    text=True, capture_output=True, timeout=timeout)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_roles_dispatch_independently_and_probe_does_not_need_transfer_consent(self):

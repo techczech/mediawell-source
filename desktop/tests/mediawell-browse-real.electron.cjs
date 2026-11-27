@@ -9,6 +9,7 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const http = require('node:http');
 const assert = require('node:assert/strict');
+const { textPdf } = require('./fixtures/pdf-fixtures.cjs');
 const root = path.resolve(__dirname, '../..');
 const scratch = process.env.MEDIAWELL_BROWSE_TEST_ROOT;
 const shots = process.env.MEDIAWELL_BROWSE_SCREENS;
@@ -38,7 +39,7 @@ app.whenReady().then(async () => {
     await fs.mkdir(folder, { recursive: true });
     await Promise.all(Array.from({ length: 100 }, (_, i) => fs.writeFile(path.join(folder, `photo-${String(i).padStart(3, '0')}.png`), PNG)));
   }
-  await fs.writeFile(path.join(tree, 'set-00', 'handout.pdf'), '%PDF-1.4 synthetic');
+  await fs.writeFile(path.join(tree, 'set-00', 'handout.pdf'), textPdf(1));
   await fs.writeFile(path.join(tree, 'set-00', 'notes.txt'), 'synthetic notes');
   const total = 4002;
   runtime = new ArchiveRuntime({ resources, support: path.join(scratch, 'support'), version: 'browse-real',
@@ -84,8 +85,10 @@ app.whenReady().then(async () => {
   await waitFor(() => js(`document.querySelectorAll('.mw-tile').length>=4`), 'first tiles from the real engine');
   const early = await js(`document.querySelector('.mw-collection-footer').innerText`);
   const stillRunning = await js(`!!document.querySelector('.mw-banner') && /so far/.test(document.querySelector('.mw-banner').innerText)`);
-  await waitFor(() => js(`document.querySelectorAll('.mw-tile img').length>=2`), 'real JPEG previews decoded by the engine');
-  assert.equal(await js(`[...document.querySelectorAll('.mw-tile img')].every(i=>i.naturalWidth>0)`), true);
+  await waitFor(() => js(`(() => {
+    const previews = [...document.querySelectorAll('.mw-tile img')];
+    return previews.length >= 2 && previews.every(image => image.naturalWidth > 0);
+  })()`), 'real JPEG previews decoded and visible');
   await js(`document.querySelector('.mw-tile').click()`);
   await waitFor(() => js(`document.querySelector('.mw-inspector-preview img')?.naturalWidth>0`), 'real inspector preview');
   assert.equal(await js(`document.querySelector('.mw-browse-inspector h3').textContent`).then(t => /^(photo-\d+\.png|handout\.pdf|notes\.txt)$/.test(t)), true);
@@ -98,7 +101,9 @@ app.whenReady().then(async () => {
   // Filename filter over the real inventory, then document tile truthfulness.
   await js(`(()=>{const e=document.querySelector('[aria-label="Find filenames in this collection"]');Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(e,'handout');e.dispatchEvent(new Event('input',{bubbles:true}))})()`);
   await waitFor(() => js(`document.querySelectorAll('.mw-tile').length===1`), 'one filename match');
-  assert.match(await js(`document.querySelector('.mw-tile').innerText`), /No reader for documents yet/);
+  const documentTile = await js(`document.querySelector('.mw-tile').innerText`);
+  assert.match(documentTile, /handout\.pdf/);
+  assert.match(documentTile, /Opens in the document reader/);
   await shot('real-engine-document-tile');
   assert.equal(proxied.preview > 0, true);
   const library = await (await runtime.request('/api/recordings')).json();

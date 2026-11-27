@@ -27,6 +27,7 @@ const state: DesktopState = { version: 'synthetic-engine', models: ['embedding',
 const settings = { settings: {}, keys: {}, changes: [] } as unknown as SettingsState;
 const calls: string[] = [];
 const commands = new Set<(id: string) => void>();
+let sourceActionsReady = false;
 const respond = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
 
 // Teaching bridge, present only for #teaching. `mode` sets how a removal ends: 'lose' commits it and then rejects the call
@@ -46,7 +47,8 @@ const teaching = {
 window.archiveDesktop = {
   ...(location.hash.includes('teaching') ? { teaching } : {}),
   version: 'synthetic-renderer', shellState: async () => settings as SettingsState & { version: string },
-  onShellChanged: () => () => {}, onCommand: listener => { commands.add(listener); return () => commands.delete(listener); }, commandContext: async () => {},
+  onShellChanged: () => () => {}, onCommand: listener => { commands.add(listener); return () => commands.delete(listener); },
+  commandContext: async context => { sourceActionsReady = context.selected && context.available.includes('inspect'); },
   openSettings: async () => true, rebindCommand: async () => ({ ok: true }), frameCommand: async () => {}, chooseSources: async () => { calls.push('chooseSources'); return []; },
   saveExport: async () => ({ saved: true }), saveResearch: async () => ({ saved: true }),
   browse: {
@@ -100,7 +102,8 @@ window.fetch = (async (input, options) => {
   return respond({ detail: `Unimplemented synthetic fixture: ${path}` }, 404);
 }) as typeof fetch;
 
-Object.assign(window, { mediaWellRepairFixture: { calls, previews, playback, teachingMode, setLibrary: (next: Recording[]) => { rows = next; }, command: (id: string) => commands.forEach(listener => listener(id)) } });
+Object.assign(window, { mediaWellRepairFixture: { calls, previews, playback, teachingMode, get sourceActionsReady() { return sourceActionsReady; },
+  setLibrary: (next: Recording[]) => { rows = next; }, command: (id: string) => commands.forEach(listener => listener(id)) } });
 createRoot(document.getElementById('root')!).render(<App />);
 // Start is the opening window. These checks cover the earlier Browse page, so they open it by its command as soon as the
 // app has registered its command listener, unless the address asks for Start (#start) or the Folder screen (#folder, by Show folder).

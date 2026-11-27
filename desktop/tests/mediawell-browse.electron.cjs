@@ -51,6 +51,11 @@ function route(req, res) {
   const url = new URL(req.url, 'http://x');
   const send = (status, value, type = 'application/json') => { res.writeHead(status, { 'Content-Type': type }); res.end(type === 'application/json' ? JSON.stringify(value) : value); };
   const p = url.pathname;
+  if (p === '/api/browse/workspaces') return send(200, { workspaces: [], nextOffset: null });
+  if (p === '/api/browse/remember' || /^\/api\/browse\/workspaces\/[a-f0-9]{32}\/append$/.test(p)) {
+    return send(200, { workspaceId: hex(1, 32), inventoryNextOffset: null });
+  }
+  if (p === '/api/browse/workspaces/' + hex(1, 32) + '/view') return send(200, {});
   if (p === '/__fixture/open') {
     sim.openCalls++;
     if (sim.scenario === 'cancel') return send(200, { opened: false });
@@ -209,7 +214,7 @@ app.whenReady().then(async () => {
   const stopLoc = [...sim.locations.values()].at(-1);
   assert.equal(stopLoc.discovery, 'stopping');
   assert.doesNotMatch(await q('.mw-banner'), /stopped/i);
-  await waitFor(() => js(`document.querySelector('.mw-banner')?.innerText.includes('Discovery stopped')`), 'stopped');
+  await waitFor(() => js(`document.querySelector('.mw-banner[role="status"]')?.innerText.includes('Discovery stopped')`), 'stopped');
   const found = stopLoc.items.length;
   await delay(400);
   assert.equal(stopLoc.items.length, found, 'nothing discovered after stop');

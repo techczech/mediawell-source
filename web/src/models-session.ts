@@ -10,7 +10,7 @@ import { ACTIVE, STARTERS, taskBridge, workView, type Coverage, type DesktopMode
 const POLL_MS = 3000;
 const EMPTY: Coverage = { kinds: {}, unreadable_records: 0 };
 
-export function useModelWork(vaultId: string) {
+export function useModelWork(vaultId: string, localOnly?: boolean) {
   const bridge = taskBridge();
   const [cover, setCover] = useState<Coverage | null>(null);
   const [searched, setSearched] = useState<EmbedCover | null>(null);
@@ -57,7 +57,10 @@ export function useModelWork(vaultId: string) {
     }
   }, [bridge, vaultId]);
 
-  useEffect(() => { setCover(null); setTasks([]); setSearched(null); setPlan(null); setPlanError(''); setNote(''); setError(''); setReadError(''); setOffered([]); setBusy(null); actionLock.current=false; void load(true); }, [load]);
+  useEffect(() => { setCover(null); setTasks([]); setSearched(null); setPlan(null); setPlanError(''); setNote(''); setError(''); setReadError(''); setBusy(null); actionLock.current=false; }, [load]);
+
+  // The saved vault policy changes which engines are offered, even while this vault stays open.
+  useEffect(() => { setOffered([]); void load(true); }, [load, localOnly]);
 
   useEffect(() => window.archiveDesktop?.onModelsChanged?.(() => void load(true)), [load]);
 

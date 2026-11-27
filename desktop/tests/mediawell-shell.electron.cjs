@@ -5,7 +5,10 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const http = require('node:http');
 const assert = require('node:assert/strict');
-const { spawnSync } = require('node:child_process');
+const { execFile } = require('node:child_process');
+const { EventEmitter } = require('node:events');
+const { watch } = require('node:fs');
+const { promisify } = require('node:util');
 const { validateSender, requestHeaders, bootstrapURL } = require('../archive-security.cjs');
 const { ArchiveMediaWindows } = require('../archive-media.cjs');
 const root = path.resolve(__dirname, '../..');
@@ -19,8 +22,27 @@ async function waitFor(check) {
   for (let i = 0; i < 100; i++) { if (await check()) return; await delay(50); }
   throw new Error('The hidden shell did not reach the expected state.');
 }
+// Check the machine's directory notification separately from the settings store.
+// In a Studio SSH run the OS can save the atomic rename without delivering a watch event.
+async function receivesRename(directory) {
+  const name = 'shell-watch-control';
+  let delivered = false;
+  const watcher = watch(directory, (_event, filename) => { if (filename === name) delivered = true; });
+  try {
+    await fs.writeFile(path.join(directory, name + '.next'), 'synthetic watch control');
+    await fs.rename(path.join(directory, name + '.next'), path.join(directory, name));
+    return await waitFor(() => delivered).then(() => true, () => false);
+  } finally { watcher.close(); }
+}
 let window, server, shared, media, demoWindow;
+let failure;
 const passed = [];
+// The fixture owns shutdown and publishes its verdict after releasing its resources.
+app.on('window-all-closed', () => {});
+const runCli = promisify(execFile);
+const cliSettings = (args, agent = 'hidden-test') => runCli(process.execPath,
+  [path.join(root, 'desktop/mediawell-cli.mjs'), 'settings', ...args, '--json', '--agent', agent],
+  { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', MEDIAWELL_SUPPORT: path.join(state, 's') }, timeout: 15_000 });
 app.whenReady().then(async () => {
   app.dock?.hide();
   let statusReads = 0;
@@ -89,7 +111,7 @@ app.whenReady().then(async () => {
   browserSession.webRequest.onBeforeSendHeaders((details, cb) => cb({ requestHeaders: requestHeaders(details, origin, 'synthetic-engine-token', trusted) }));
   window = new BrowserWindow({ show: false, width: 1440, height: 960, webPreferences: { preload: path.join(root, 'desktop/archive-preload.cjs'), session: browserSession, additionalArguments: ['--mediawell-app-version=0.2.0'], sandbox: true, nodeIntegration: false, contextIsolation: true, backgroundThrottling: false } });
   trusted.add(window.webContents.id);
-  const runtime = { state: { status: 'ready' }, origin, request: async (route, options) => route.endsWith('/markdown') ? new Response(JSON.stringify({markdown:'# Synthetic research export\n'})) : ({ ok: true, json: async () => options?.body?.generation_route === 'ollama' ? ({ ok: true, detail: 'Generation: Ollama synthetic:latest (text only)', roles: { generation: { ok: true, provider: 'ollama', model: 'synthetic:latest', digest: 'a'.repeat(64), capabilities: ['generation'] } } }) : ({ ok: true, detail: 'Synthetic compatible worker.' }) }) };
+  const runtime = Object.assign(new EventEmitter(), { state: { status: 'ready' }, origin, request: async (route, options) => route.endsWith('/markdown') ? new Response(JSON.stringify({markdown:'# Synthetic research export\n'})) : ({ ok: true, json: async () => options?.body?.generation_route === 'ollama' ? ({ ok: true, detail: 'Generation: Ollama synthetic:latest (text only)', roles: { generation: { ok: true, provider: 'ollama', model: 'synthetic:latest', digest: 'a'.repeat(64), capabilities: ['generation'] } } }) : ({ ok: true, detail: 'Synthetic compatible worker.' }) }) });
   const { installMediaWellShell } = await import('../mediawell-shell.mjs');
   // A content folder other users could traverse makes the optional CLI endpoint refuse;
   // the app itself must still start, with that unavailability reported in shell state.
@@ -140,17 +162,24 @@ app.whenReady().then(async () => {
   await waitFor(() => settings.webContents.executeJavaScript('!!window.bridleSettings && !!document.querySelector(".bsw-root")'));
   assert.equal(settings.isVisible(), false);
   assert.equal(settings.webContents.getBackgroundThrottling(), false);
-  assert.equal(await settings.webContents.executeJavaScript('typeof window.archiveDesktop'), 'undefined');
+  assert.deepEqual(await settings.webContents.executeJavaScript('Object.keys(window.archiveDesktop)'), ['modelShelf']);
+  assert.deepEqual(await settings.webContents.executeJavaScript('Object.keys(window.archiveDesktop.modelShelf).sort()'),
+    ['addKey', 'list', 'removeKey']);
   const result = await settings.webContents.executeJavaScript('window.bridleSettings.set("dark",true)');
   assert.equal(result.ok, true);
   await waitFor(() => js('document.documentElement.dataset.theme === "dark"'));
   shared.host.openSettingsWindow('appearance');
   assert.equal(shared.host.settingsWindow(), settings);
-  const cli = spawnSync(process.execPath, [path.join(root, 'desktop/mediawell-cli.mjs'), 'settings', 'set', 'dimensions', '512', '--json', '--agent', 'hidden-test'], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', MEDIAWELL_SUPPORT: path.join(state, 's') }, encoding: 'utf8' });
-  assert.equal(cli.status, 0, cli.stdout + cli.stderr);
+  const watched = await receivesRename(path.join(state, 's', 'preferences'));
+  if (!watched) console.log('MEDIAWELL_SHELL_SKIP Native Settings watcher: the directory rename control delivered no event.');
+  const afterCliWrite = async () => { if (!watched) await shared.store.reload(); };
+  const cli = await cliSettings(['set', 'dimensions', '512']);
+  assert.equal(JSON.parse(cli.stdout).changed, true, 'The CLI saved a new value.');
+  await afterCliWrite();
   await waitFor(() => settings.webContents.executeJavaScript('window.bridleSettings.view().then(v=>v.state.settings.dimensions===512)'));
   await waitFor(() => js('window.archiveDesktop.shellState().then(v=>v.settings.dimensions===512)'));
-  passed.push('own-window Settings stays singleton and receives live CLI changes');
+  passed.push(watched ? 'own-window Settings stays singleton and receives live CLI changes'
+    : 'own-window Settings stays singleton and receives CLI changes after a checked store reload');
   assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.view()')).appInfo.version, app.getVersion());
   assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.set("remote_url","https://synthetic.example")')).ok, true);
   assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.setSecret("remote_token","synthetic-ui-secret")')).ok, true);
@@ -186,8 +215,8 @@ app.whenReady().then(async () => {
   assert.equal((await brokerRead()).ollama_token,'synthetic-ollama-ui-secret');
   assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.set("generation_consent",true)')).ok,true);
   assert.equal((await settings.webContents.executeJavaScript('window.bridleSettings.set("ollama_model","other:latest")')).ok,false);
-  const roleCli = spawnSync(process.execPath,[path.join(root,'desktop/mediawell-cli.mjs'),'settings','set','embedding_route','local','--json','--agent','hidden-role-test'],{env:{...process.env,ELECTRON_RUN_AS_NODE:'1',MEDIAWELL_SUPPORT:path.join(state,'s')},encoding:'utf8'});
-  assert.equal(roleCli.status,0,roleCli.stderr);
+  await cliSettings(['set', 'embedding_route', 'local'], 'hidden-role-test');
+  await afterCliWrite();
   await waitFor(()=>settings.webContents.executeJavaScript('window.bridleSettings.view().then(v=>v.state.settings.embedding_route==="local")'));
   assert(!JSON.stringify(await settings.webContents.executeJavaScript('window.bridleSettings.view()')).includes('synthetic-ollama-ui-secret'));
   assert(!JSON.stringify(await js('window.archiveDesktop.shellState()')).includes('synthetic-ollama-ui-secret'));
@@ -206,7 +235,6 @@ app.whenReady().then(async () => {
   await require('./mediawell-probe-races.cjs')({ shared, runtime, settings, cipher, support: path.join(state, 's'), passed });
 
   const sj = source => settings.webContents.executeJavaScript(source).catch(error => { throw new Error(error.message + ' Source: ' + source); });
-  const cliSettings = (...args) => spawnSync(process.execPath, [path.join(root, 'desktop/mediawell-cli.mjs'), 'settings', ...args, '--json', '--agent', 'hidden-test'], { env: { ...process.env, ELECTRON_RUN_AS_NODE:'1', MEDIAWELL_SUPPORT:path.join(state,'s') }, encoding:'utf8' });
   assert.deepEqual(Menu.getApplicationMenu().items.map(item=>item.label), ['MultiWell','Edit','View','Search','Sources','Models','Window','Help']);
   // The optional shared update entry point is not connected in a developer preview.
   shared.host.openSettingsWindow('about');
@@ -258,8 +286,8 @@ app.whenReady().then(async () => {
   assert(swapChanges[0].batch && swapChanges[0].batch===swapChanges[1].batch);
   await shared.store.rebind('refresh','⌘⌥G');
   for (const [id, chord] of [['settings','⌘⌥S'],['cheat','⌘⌥H'],['palette','⌘⌥P']]) {
-    const result = cliSettings('rebind',id,chord);
-    assert.equal(result.status,0,result.stdout+result.stderr);
+    await cliSettings(['rebind', id, chord]);
+    await afterCliWrite();
     await waitFor(()=>shared.store.view().keys[id]===chord);
     await waitFor(()=>sj(`window.bridleSettings.view().then(v=>v.state.keys[${JSON.stringify(id)}]===${JSON.stringify(chord)})`));
   }
@@ -479,15 +507,19 @@ app.whenReady().then(async () => {
     demoWindow.destroy(); demoWindow = null;
     passed.push(query ? 'unbridged demo compatibility (2 existing browser checks)' : 'legacy desktop browser fixture compatibility');
   }
-  process.stdout.write('MEDIAWELL_SHELL_TEST ' + JSON.stringify({ ok: true, electron: process.versions.electron, hidden: true, passed }) + '\n');
 }).catch(error => {
-  process.exitCode = 1;
-  process.stdout.write('MEDIAWELL_SHELL_TEST ' + JSON.stringify({ ok: false, error: error.message, stack: error.stack?.split('\n').slice(0, 4), passed }) + '\n');
+  failure = error;
 }).finally(async () => {
-  demoWindow?.destroy();
-  media?.close();
-  await shared?.close();
-  window?.destroy();
-  if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
-  app.exit(process.exitCode || 0);
+  try {
+    demoWindow?.destroy();
+    media?.close();
+    await shared?.close();
+    window?.destroy();
+    if (server) { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); }
+  } catch (error) {
+    failure ??= error;
+  }
+  const result = failure ? { ok: false, error: failure.message, stack: failure.stack?.split('\n').slice(0, 4), passed }
+    : { ok: true, electron: process.versions.electron, hidden: true, passed };
+  process.stdout.write('MEDIAWELL_SHELL_TEST ' + JSON.stringify(result) + '\n', () => app.exit(failure ? 1 : 0));
 });
