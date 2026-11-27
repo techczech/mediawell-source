@@ -16,7 +16,7 @@ from unittest.mock import patch
 import httpx
 from PIL import Image
 
-from rag_worker import recognition, task_ledger, task_models, task_runner, task_sources
+from rag_worker import read_text_consent, recognition, task_ledger, task_models, task_runner, task_sources
 from rag_worker.read_text_consent import AMBIGUOUS, REMOTE_UNCONFIRMED
 from rag_worker.task_store import TaskError
 from rag_worker.vault_index import indexes
@@ -769,3 +769,52 @@ class RemoteReadText(fixture.PolyscriptorFixture):
             for private in echoed:
                 self.assertFalse(private in diagnostic, 'A provider echo reached diagnostics.')
             self.assertIsNone(self.result(run)['result'])
+
+
+class BrokenSendPlan(fixture.PolyscriptorFixture):
+    """A page that cannot go is left out and counted in the question. A fault in MultiWell's own
+    preparation is not a left-out page: the preparation stops, no question is asked, nothing leaves."""
+
+    def pictures(self):
+        corrupt = self.one / 'damaged.jpg'
+        corrupt.write_bytes(b'not a picture')
+        third = self.one / 'third.jpg'
+        Image.new('RGB', (160, 100), 'white').save(third)
+        task = self.verb('create', spec=spec(scope={'type': 'kind', 'kinds': ['image']},
+                                             model=self.add()['models'][0]['ref'], output={'kind': 'read_text'}))
+        return task, f'{fixture.ONE}/{third.name}'
+
+    def test_a_page_that_cannot_go_is_left_out_of_the_question(self):
+        task, _ = self.pictures()
+        run, question = self.prepare(ask='askRun', count=2, taskId=task['id'])
+        self.assertEqual([entry['items'] for entry in question['leftOut']], [1])
+        self.assertIn('readable', question['leftOut'][0]['reason'])
+        self.assertEqual(self.server.uploads, [])
+
+    def test_a_fault_in_preparation_stops_before_the_question(self):
+        task, broken = self.pictures()
+        scope_for = read_text_consent.scope_for
+
+        def faulty(info, page, revision, resolution):
+            if page.item_id == broken:
+                raise KeyError('synthetic preparation fault')
+            return scope_for(info, page, revision, resolution)
+
+        with patch.object(read_text_consent, 'scope_for', side_effect=faulty):
+            prepared = self.verb('askRun', taskId=task['id'])
+            self.assertTrue(prepared['preparing'])
+            task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
+        run = prepared['runId']
+        seen = self.verb('askStatus', runId=run)
+        self.assertTrue(seen.get('ended'), seen)
+        self.assertNotIn('nonce', seen)
+        view = self.verb('status', runId=run)
+        self.assertEqual(view['state'], 'stopped')
+        self.assertIn('nothing was sent', view['reason'])
+        self.assertIn('checking where the page would go', view['reason'])
+        self.assertNotIn('synthetic', view['reason'])
+        self.assertNotIn('KeyError', view['reason'])
+        with indexes.using(VAULT):
+            self.assertEqual(task_ledger.send_rows(run), [])
+            self.assertIsNone(task_ledger.send_state(run))
+        self.assertEqual(self.server.uploads, [])

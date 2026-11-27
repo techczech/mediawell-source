@@ -570,6 +570,28 @@ class PagesAndFramesTests(Sources):
         self.assertEqual(asked['items'], 1)
         self.assertEqual(asked['leftOut'], [{'reason': task_input.UNREADABLE, 'items': 1}])
 
+    def test_a_fault_in_getting_ready_to_send_asks_nothing_and_sends_nothing(self):
+        write(self.one, 'a.txt', b'words to describe')
+        write(self.one, 'b.txt', b'more words to describe')
+        self.open_vault()
+        real = task_input.item_parts
+
+        def faulty(store, identity, **options):
+            if identity.path.endswith('b.txt'):
+                raise KeyError('synthetic preparation fault')
+            return real(store, identity, **options)
+
+        answer = self.verb('askRun', taskId=self.task()['id'])
+        with mock.patch.object(runner, 'item_parts', side_effect=faulty):
+            seen = self.prepared(answer)
+        self.assertTrue(seen.get('ended'), seen)
+        self.assertNotIn('nonce', seen)
+        self.assertEqual(seen['view']['state'], 'stopped')
+        self.assertIn('What failed: reading the item to see what would be sent.', seen['view']['reason'])
+        self.assertNotIn('synthetic', seen['view']['reason'])
+        self.assertEqual(self.runs_started(), [])
+        self.assertEqual(self.sends(), [])
+
     def test_every_service_shape_takes_several_pictures(self):
         pictures = [('image/jpeg', 'b25l'), ('image/jpeg', 'dHdv')]
         self.assertEqual(len(task_sources._chat('m', 'w', pictures)['messages'][0]['content']), 3)
