@@ -9,6 +9,7 @@ import json
 from unicodedata import normalize
 from uuid import uuid4
 
+from .recognition_storage import acceptance_fields
 from .page_xml import MAX_XML_BYTES, PageXmlError, TOO_BIG, parse_page_xml
 from .recognition import READ_TEXT, RecognitionProvenance, RecognitionResult
 from .task_models import MAX_PICTURE_BYTES
@@ -150,10 +151,13 @@ def decide_page_xml(store, vault_id, path, pid, action, revision, watch):
     _check_current(store, path, source_revision, watch)
     if proposal['expected_active'] != _active(record):
         raise TaskError('The accepted reading changed. Discard this proposal and import the XML again to review it.')
+    extra = {key: proposal[key] for key in ('recognition', 'page_xml')} | {'from_proposal': pid}
+    ident = record._make_revision(READ_TEXT, proposal['text'], proposal['model'], None, proposal['instruction_version'],
+                                  source_revision, proposal['generated_at'])['id']
+    extra.update(acceptance_fields(record, READ_TEXT, ident))
     record.add_machine_revision(
         READ_TEXT, proposal['text'], model=proposal['model'], instruction_version=proposal['instruction_version'],
-        input_digest=source_revision, generated_at=proposal['generated_at'],
-        extra={key: proposal[key] for key in ('recognition', 'page_xml')} | {'from_proposal': pid},
+        input_digest=source_revision, generated_at=proposal['generated_at'], extra=extra,
     )
     record.remove_proposal(pid)
     store.save(record, lambda: _check_current(store, path, source_revision, watch))

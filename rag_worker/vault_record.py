@@ -939,6 +939,11 @@ class Record:
             extra.update({key: p[key] for key in ('recognition', 'recognition_run', 'task', 'recognition_request', 'reading_body', 'reading_xml_ref')
                           if key in p})
             variant = p['recognition_run']
+        if is_reading_field(p['field']):
+            from .recognition_storage import acceptance_fields
+            ident = self._make_revision(p['field'], text, p['model'], p.get('provider'), p['instruction_version'],
+                                        p['input_digest'], None, variant)['id']
+            extra.update(acceptance_fields(self, p['field'], ident))
         self.add_machine_revision(p['field'], text, model=p['model'], provider=p.get('provider'),
                                   instruction_version=p['instruction_version'], input_digest=p['input_digest'],
                                   generated_at=p.get('generated_at'), extra=extra, variant=variant)

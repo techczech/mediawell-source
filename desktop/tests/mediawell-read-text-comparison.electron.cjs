@@ -365,7 +365,8 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
   await click('Open sample.png in Files', '.tq-current');
   await until(`document.querySelector('.sr .rp-facts')?.textContent.includes('Reader B')`, 'provenance in Files');
   assert.deepEqual(await js(`[...document.querySelectorAll('.sr .rp-facts:first-child dt')].map(node => node.textContent)`),
-    ['Model', 'Connection', 'Where it ran', 'Read on']);
+    ['Model', 'Connection', 'Where it ran', 'Read on', 'Accepted on']);
+  assert.ok(await js(`!document.querySelector('.sr .rp-earlier')`), 'A first reading has no earlier readings.');
   assert.doesNotMatch(await js(`document.querySelector('.sr .sr-entry').innerText`), /[0-9a-f]{16,}/i);
   window.webContents.focus();
   await js(`document.querySelector('.sr .rp-more summary').focus()`);
@@ -399,13 +400,39 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
   await click('Keep the accepted reading, discard this one');
   await until(`document.querySelector('.tq-current [role="status"]')?.textContent.includes('Discarded. The record of sample.png stays as it was.')`, 'the discard outcome');
   assert.ok((await taskCall('itemRecord', picture)).accepted.some(entry => entry.text === 'Cobalt harbour\nPaper boat'));
+  // A second accepted reading replaces the first, which stays readable under Earlier readings with its dates.
+  const third = await taskCall('create', {
+    name: 'Read it once more', model: models[0], instruction: task.instruction,
+    scope: { type: 'item', path: picture }, output: { kind: 'read_text' }, review: true, schedule: 'manual',
+  });
+  assert.ok((await taskCall('run', third.id)).runId);
+  await until(`window.archiveDesktop.tasks.reviewItems(${JSON.stringify(vaultId)}, ${JSON.stringify(third.id)})
+    .then(page => page.items.some(item => item.path === ${JSON.stringify(picture)}))`, 'the reading that replaces the accepted one');
+  await openProcess();
+  if (await js(`!!document.querySelector('.pt-complete')`)) await click('Back to worklist', '.pt-complete');
+  await click('Review 1 reading', '.pt-row');
+  await until(`document.querySelector('[aria-label="Review results"] .tq-proposal')?.textContent.includes('Amber lighthouse')`, 'the replacing reading in Review');
+  await click('Replace the accepted reading with this one');
+  await until(`window.archiveDesktop.tasks.itemRecord(${JSON.stringify(vaultId)}, ${JSON.stringify(picture)})
+    .then(record => record.accepted.some(entry => entry.text.startsWith('Amber lighthouse') && entry.earlier?.length === 1))`, 'the replaced reading kept as earlier');
+  await click('Open sample.png in Files', '.tq-current');
+  await until(`document.querySelector('.sr .rp-earlier > summary')?.textContent === 'Earlier readings (1)'`, 'Earlier readings in Files');
+  await js(`document.querySelector('.sr .rp-earlier').open = true`);
+  const row = await js(`[...document.querySelectorAll('.sr .rp-earlier-row summary')].map(node => [node.querySelector('b').textContent, node.querySelector('span').textContent])`);
+  assert.equal(row.length, 1);
+  assert.match(row[0][0], /^Accepted \d{1,2} \w{3} \d{4} · replaced \d{1,2} \w{3} \d{4}$/);
+  assert.equal(row[0][1], 'Reader B · Fixture desk 2');
+  await js(`document.querySelector('.sr .rp-earlier-row').open = true`);
+  await until(`document.querySelector('.sr .rp-earlier-row[open] .rp-earlier-text')?.textContent === 'Cobalt harbour\\nPaper boat'`, 'the earlier text');
+  assert.ok(await js(`[...document.querySelectorAll('.sr .rp-facts:first-child dt')].some(node => node.textContent === 'Accepted on')`));
+  await openProcess();     // back to the place whose top holds the Local only switch
   assert.deepEqual(await fs.readFile(path.join(originals, 'sample.png')), photo);
   assert.deepEqual(questions.map(question => question.message), [
     'Turn off Local only for Reading fixture?',
-    ...[1, 1, 2, 2, 2, 2, 1].map(desk => `Send sample.png to Fixture desk ${desk}?`),
+    ...[1, 1, 2, 2, 2, 2, 1, 1].map(desk => `Send sample.png to Fixture desk ${desk}?`),
   ]);
   assert.ok(questions.slice(1).every(question => question.detail.includes('This address is on this Mac. MultiWell cannot see what the server does with the page, so it asks as it does for any other server.')));
-  assert.deepEqual(questions.slice(1).map(question => question.detail.includes('previously, for the sample')), [false, false, false, false, false, true, false]);
+  assert.deepEqual(questions.slice(1).map(question => question.detail.includes('previously, for the sample')), [false, false, false, false, false, true, false, false]);
   await until(`(() => {
     const toggle = [...document.querySelectorAll('label input[type=checkbox]')]
       .find(input => input.closest('label').textContent.trim() === 'Local only');
@@ -418,7 +445,7 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
   await openProcess();
   await until(`[...document.querySelectorAll('.pt-row')].some(row => row.textContent.includes('Reader B · Fixture desk 2 · leaves this Mac · not offered while this vault is Local only') &&
     !row.textContent.includes('ps-'))`, 'worklist names the saved model');
-  return { readings: 2, queued: 1, acceptedThroughReview: 1 };
+  return { readings: 3, queued: 1, acceptedThroughReview: 2 };
 }
 
 module.exports = { compare };

@@ -11,7 +11,7 @@ from secrets import token_hex
 
 from .vault_record import (
     MAX_RECORD_BYTES, ConflictError, CorruptRecord, RecordError, VAULT_DIR,
-    _atomic_write, _fsync, _read_at, _walk, digest_of,
+    _atomic_write, _fsync, _now, _read_at, _walk, digest_of,
 )
 
 _BODY = re.compile(r'[a-f0-9]{20}-[a-f0-9]{64}')
@@ -169,6 +169,18 @@ def _archive_entries(record, directory):
         pass
 
 
+def acceptance_fields(record, field, revision_id):
+    """What a reading records when it is accepted: when (`accepted_at`) and which reading it took the place of
+    (`replaces`). When this same revision was accepted before and is archived, exactly what the archive holds, so that a
+    later archive write matches the file there."""
+    for revision in _archive_entries(record, 'accepted-' + field):
+        if revision.get('id') == revision_id:
+            return {key: revision[key] for key in ('accepted_at', 'replaces') if isinstance(revision.get(key), str)}
+    entry = record.machine_entry(field) or {}
+    replaced = (entry.get('active') or {}).get('id')
+    return {'accepted_at': _now(), **({'replaces': replaced} if isinstance(replaced, str) and replaced != revision_id else {})}
+
+
 def archived_run(record, field, run_id):
     """A resumed plan can find decisions already moved out of the item record."""
     return any(revision.get('recognition_run') == run_id
@@ -179,7 +191,9 @@ def archived_run(record, field, run_id):
 def earlier_readings(record, field, entry, *, with_bodies=True):
     """Recover earlier accepted readings, including ones in older inline records."""
     current = (entry.get('active') or {}).get('id')
-    earlier = {revision['id']: revision for revision in entry.get('earlier', [])}
+    # An older record may hold an inline entry without an id: it is still an earlier reading, shown with what it has.
+    earlier = {revision['id'] if isinstance(revision.get('id'), str) else ('inline', index): revision
+               for index, revision in enumerate(entry.get('earlier', [])) if isinstance(revision, dict)}
     earlier.update((revision['id'], revision) for revision in _archive_entries(record, 'accepted-' + field))
     values = [revision for ident, revision in earlier.items() if ident != current]
     return [reading_value(record, revision) for revision in values] if with_bodies else values

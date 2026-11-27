@@ -107,6 +107,12 @@ class PageXmlImportTests(Base):
         record = store.load(self.path)
         entry = record.machine_entry('read_text')
         self.assertEqual([revision['text'] for revision in record.earlier_readings('read_text')], ['Prior reading'])
+        # Accepting the import stores when it was accepted; the prior reading, accepted before that was recorded, has none.
+        self.assertRegex(entry['active']['accepted_at'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
+        self.assertEqual(reading['acceptedAt'], entry['active']['accepted_at'])
+        prior, = reading['earlier']
+        self.assertEqual((prior['text'], prior['acceptedAt'], prior['replacedAt']), ('Prior reading', None, entry['active']['accepted_at']))
+        self.assertEqual(reading['earlierMore'], 0)
         self.assertEqual(b64decode(entry['active']['page_xml']['bytes_base64']), raw)
         self.assertEqual(entry['active']['page_xml']['sha256'], sha256(raw).hexdigest())
         self.assertEqual(self.photo.read_bytes(), self.original)

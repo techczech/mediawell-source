@@ -23,6 +23,8 @@
 import { createRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { ModelsScreen } from './models-screen';
+import { EarlierReadings, RecognitionProvenance } from './recognition-provenance';
+import { flushSync } from 'react-dom';
 import { whatRunDoes } from './recognition-sample';
 import { ModelsSettingsPage } from './models-settings-page';
 import { RecognitionSample } from './recognition-sample';
@@ -34,7 +36,7 @@ import type { VaultSession } from './vault-session';
 import type { BrowseController } from './mediawell-browse-controller';
 import type { Command } from './session-types';
 import type { JobProgress, PlanView, SetupState } from '../../desktop/mediawell-runtime-setup.mjs';
-import { GENERIC_REASON, UNKNOWN_REASON, type FailedItem, type ReasonFilter, type ArchiveRow, type Organisation, type OrganisationDraft, type TaskBridge, type AcceptedEntry, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type FindRequest, type OfferedModel, type WithheldModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
+import { GENERIC_REASON, UNKNOWN_REASON, type FailedItem, type ReasonFilter, type ArchiveRow, type Organisation, type OrganisationDraft, type TaskBridge, type AcceptedEntry, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type FindRequest, type OfferedModel, type EarlierReading, type WithheldModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
 import './session-styles.css';
 import './archive-desktop.css';
 import './mediawell-views.css';
@@ -669,6 +671,53 @@ const media = async (value: string) => { const el = document.querySelector<HTMLS
 const setValue = (el: HTMLInputElement, value: string) => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value); el.dispatchEvent(new Event('input', { bubbles: true })); };
 
 async function checks() {
+  {
+    // Earlier readings: each row says only the dates the record holds, and names the ones it does not.
+    const made = (completed_at: string, more: Partial<EarlierReading['recognition']> = {}): EarlierReading['recognition'] =>
+      ({ model_name: 'Ukrainian hands', model_id: 'uk', connection_label: 'Second desk', engine: 'Engine', completed_at, destination: 'http://10.0.0.12:8766', method: 'engine', ...more });
+    const rows: EarlierReading[] = [
+      { text: 'Saturday market\nOld quay', acceptedAt: '2026-11-26T12:00:00Z', replacedAt: '2026-11-27T12:00:00Z', recognition: made('2026-11-25T12:00:00Z') },
+      { text: 'Read only', acceptedAt: null, replacedAt: '2026-11-26T12:00:00Z', recognition: made('2026-11-24T12:00:00Z', { model_name: 'LightOnOCR 2', connection_label: '', destination: 'This Mac' }) },
+      { text: '', acceptedAt: null, replacedAt: null, recognition: made('2026-11-21T12:00:00Z', { model_name: 'Qwen2.5-VL 3B', connection_label: '', destination: '' }) },
+      { text: 'Gone', acceptedAt: '2026-11-20T12:00:00Z', replacedAt: null, recognition: made('2026-11-19T12:00:00Z', { unavailable: true }) },
+      { text: 'Imported', acceptedAt: null, replacedAt: '2026-11-19T12:00:00Z', recognition: made('2026-11-18T12:00:00Z', { method: 'page_xml_import' }) },
+      { text: 'No dates', acceptedAt: null, replacedAt: null, recognition: made('not a date') },
+    ];
+    const host = document.createElement('div');
+    document.body.append(host);
+    const root = createRoot(host);
+    flushSync(() => root.render(<EarlierReadings earlier={rows} more={1} />));
+    const lines = [...host.querySelectorAll('.rp-earlier-row summary')].map(row => [row.querySelector('b')?.textContent, row.querySelector('span')?.textContent]);
+    check(JSON.stringify(lines) === JSON.stringify([
+      ['Accepted 26 Nov 2026 · replaced 27 Nov 2026', 'Ukrainian hands · Second desk'],
+      ['Read 24 Nov 2026 · replaced 26 Nov 2026', 'LightOnOCR 2 · this Mac · acceptance date not recorded'],
+      ['Read 21 Nov 2026', 'Qwen2.5-VL 3B · this Mac · acceptance and replacement dates not recorded'],
+      ['Accepted 20 Nov 2026', 'Ukrainian hands · Second desk · replacement date not recorded'],
+      ['Imported 18 Nov 2026 · replaced 19 Nov 2026', 'PAGE XML file, imported · acceptance date not recorded'],
+      ['Earlier reading', 'Ukrainian hands · Second desk · dates not recorded'],
+    ]), `Earlier reading rows say only the recorded dates: ${JSON.stringify(lines)}`);
+    const earlier = host.querySelector<HTMLDetailsElement>('.rp-earlier');
+    check(earlier?.querySelector('summary')?.textContent === 'Earlier readings (7)' && earlier.open === false &&
+      [...host.querySelectorAll<HTMLDetailsElement>('.rp-earlier-row')].every(row => !row.open), 'Earlier readings start closed and count the older ones');
+    const texts = [...host.querySelectorAll('.rp-earlier-text')].map(node => node.textContent);
+    check(texts[0] === 'Saturday market\nOld quay' && texts[2] === 'No text found' && texts[3] === 'This reading is unavailable.', 'Earlier texts are plain, empty and unavailable readings say so');
+    const notes = [...host.querySelectorAll('.rp-earlier > p.small')].map(node => node.textContent);
+    check(JSON.stringify(notes) === JSON.stringify(['Read only. Search uses the accepted reading above.', '1 older reading is kept in the record folder.',
+      'Readings accepted before MultiWell recorded acceptance dates show the date they were read instead.']), 'Earlier readings explain search, older readings and missing dates');
+    check(!host.querySelector('.rp-earlier button'), 'Earlier readings offer no buttons');
+    flushSync(() => root.render(<EarlierReadings earlier={rows.slice(0, 1)} more={3} />));
+    check([...host.querySelectorAll('.rp-earlier > p.small')].map(node => node.textContent).join('|') === 'Read only. Search uses the accepted reading above.|3 older readings are kept in the record folder.',
+      'Dated readings need no note about missing dates');
+    const provenance = (acceptedAt?: string | null) => {
+      flushSync(() => root.render(<RecognitionProvenance value={{ ...made('2026-11-27T12:00:00Z'), model_version: null, instruction_revision: '' }} acceptedAt={acceptedAt} earlier={[]} />));
+      return [...host.querySelectorAll('.rp-facts:first-child dt')].map(node => node.textContent).join(',');
+    };
+    check(provenance('2026-11-27T12:00:00Z') === 'Model,Connection,Where it ran,Read on,Accepted on' && host.textContent?.includes('27 Nov 2026') === true && !host.querySelector('.rp-earlier'),
+      'An accepted reading with its date shows Accepted on, and no empty Earlier readings');
+    check(provenance(null) === 'Model,Connection,Where it ran,Read on', 'Without a recorded date, Accepted on is left out');
+    root.unmount();
+    host.remove();
+  }
   {
     const offer = (source: string, runs: string, label?: string) => ({ source, id: 'm', name: 'M', reads: ['image'], runs, provider: label ? null : 'Provider', issue: null,
       ...(label ? { recognition_connection: { id: 'c', label, engine: 'E', material: [], scripts: [] } } : {}) }) as unknown as OfferedModel;

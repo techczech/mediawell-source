@@ -40,3 +40,11 @@
 .rp-facts dt,.rp-more summary{color:var(--muted)}
 .rp-facts dd{margin:0;overflow-wrap:anywhere;user-select:text}
 .rp-more summary{cursor:pointer;font-size:.75rem}
+.rp-earlier{margin-top:8px;font-size:.78125rem;line-height:1.4}
+.rp-earlier>summary{cursor:pointer;font-size:.75rem;color:var(--muted)}
+.rp-earlier p.small{margin:6px 0;color:var(--muted)}
+.rp-earlier-row{border-top:1px solid var(--line);padding:6px 0}
+.rp-earlier-row>summary{cursor:pointer;display:flex;flex-direction:column;gap:1px}
+.rp-earlier-row>summary b{font-weight:600}
+.rp-earlier-row>summary span{color:var(--muted)}
+.rp-earlier-text{margin:6px 0 0;white-space:pre-wrap;color:var(--muted);overflow-wrap:anywhere;user-select:text}

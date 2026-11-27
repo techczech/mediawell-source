@@ -77,7 +77,7 @@ function Machine({ record }: { record: ItemRecord }) {
         <p>{entry.recognition ? readingWords(entry.text, entry.recognition.unavailable) : entry.text}</p>
           {entry.recognition && (entry.recognition.stale ?? (record.original === 'changed')) && <p>Original changed since this reading.</p>}
           {entry.recognition?.stale === false && record.original === 'changed' && <p>This reading uses the current original.</p>}
-        {entry.recognition ? <RecognitionProvenance value={entry.recognition} hasPositions={Boolean(entry.pageXml?.layout?.lines.some(line => line.polygon_px?.length || line.baseline_px?.length))} /> : <small data-part="provenance">{sourceProvenance(entry)}</small>}
+        {entry.recognition ? <RecognitionProvenance value={entry.recognition} hasPositions={Boolean(entry.pageXml?.layout?.lines.some(line => line.polygon_px?.length || line.baseline_px?.length))} acceptedAt={entry.acceptedAt} earlier={entry.earlier} earlierMore={entry.earlierMore} /> : <small data-part="provenance">{sourceProvenance(entry)}</small>}
       </div>)}
   </section>;
 }

@@ -73,6 +73,65 @@ def _person_notes(record):
     return shown
 
 
+
+EARLIER_SHOWN = 10
+
+
+def _stamp(value):
+    return value[:40] if isinstance(value, str) and value else None
+
+
+def _text_key(revision, key):
+    """An id or link only when it is text: an older or hand-edited record may hold anything there."""
+    value = revision.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def _earlier(record, field, active, capped):
+    """Earlier accepted readings with the dates the record holds. Order and replacement dates come only from the record's
+    own links: each acceptance stores which reading it replaced. A replacement date is the acceptance date of the reading
+    that replaced it, shown only when it is not earlier than that reading's own acceptance date. Readings no link
+    reaches (accepted before links were stored) follow, newest read first, with no replacement date. An entry that
+    cannot be read is still listed, as unavailable; nothing here stops the record from opening."""
+    try:
+        earlier = [revision for revision in record.earlier_readings(field) if isinstance(revision, dict)]
+    except (RecordError, OSError):
+        return [], 0
+    if not earlier:
+        return [], 0
+    by_id = {_text_key(revision, 'id'): revision for revision in earlier if _text_key(revision, 'id')}
+    replaced = {}
+    for newer in [active, *earlier]:    # every stored link dates the reading it points at, wherever the chain breaks
+        older = by_id.get(_text_key(newer, 'replaces'))
+        if older is None or older is newer or older['id'] in replaced:
+            continue
+        when, own = _stamp(newer.get('accepted_at')), _stamp(older.get('accepted_at'))
+        replaced[older['id']] = when if when and not (own and when < own) else None
+    linked, seen = [], set()
+    newer = active
+    while (link := _text_key(newer, 'replaces')) in by_id and link not in seen:
+        newer = by_id[link]
+        seen.add(newer['id'])
+        linked.append(newer)
+    rest = sorted((r for r in earlier if _text_key(r, 'id') not in seen),
+                  key=lambda r: r.get('generated_at') if isinstance(r.get('generated_at'), str) else '', reverse=True)
+    shown = []
+    for revision in [*linked, *rest][:EARLIER_SHOWN]:
+        try:
+            provenance = revision.get('recognition') if isinstance(revision.get('recognition'), dict) else {}
+            recognition = {key: capped(provenance.get(key), 200)
+                           for key in ('model_name', 'model_id', 'connection_label', 'engine', 'completed_at', 'destination', 'method')}
+            if provenance.get('unavailable'):
+                recognition['unavailable'] = True
+            shown.append({'text': capped(revision.get('text')), 'acceptedAt': _stamp(revision.get('accepted_at')),
+                          'replacedAt': replaced.get(_text_key(revision, 'id')), 'recognition': recognition})
+        except Exception:  # noqa: BLE001 - one damaged entry is shown as unavailable, never stops the record
+            shown.append({'text': '', 'acceptedAt': None, 'replacedAt': None,
+                          'recognition': {key: '' for key in ('model_name', 'model_id', 'connection_label', 'engine',
+                                                               'completed_at', 'destination', 'method')} | {'unavailable': True}})
+    return shown, len(earlier) - len(shown)
+
+
 class _NotChecked(Exception):
     """An original that cannot be compared within the limits: it is not said to be changed or unchanged."""
 
@@ -396,6 +455,8 @@ class TaskRecordViews:
                     accepted[-1]['recognition']['layout'] = layout
                 if provenance.get('unavailable'):
                     accepted[-1]['recognition']['unavailable'] = True
+                accepted[-1]['acceptedAt'] = _stamp(active.get('accepted_at'))
+                accepted[-1]['earlier'], accepted[-1]['earlierMore'] = _earlier(record, name, active, capped)
         machine_tags = dict.fromkeys(tag for entry in entries.values() for tag in (((entry or {}).get('active') or {}).get('tags') or ()))
         # Which tasks the waiting proposals came from, most first, so a link to review can open the right queue.
         # A proposal with no task is counted in `pending` only.

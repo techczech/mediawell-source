@@ -1,5 +1,6 @@
 """One-image Read text through the task verbs and the existing literal index."""
 from dataclasses import replace
+import json
 from io import BytesIO
 from pathlib import Path
 import sys
@@ -59,6 +60,7 @@ class ReadTextTests(Base):
         item = self.store().load(path)
         active = item.machine_entry('read_text')['active']
         self.assertEqual(active['text'], 'Amber lighthouse\nPaper boat')
+        self.assertRegex(active['accepted_at'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$')
         self.assertEqual(active['recognition']['model_version'], 'fixture-sha')
         self.assertEqual(item.machine_entry('description')['active']['text'], 'White card')
         place = replace(self.place(), members=(ONE, TWO))
@@ -168,6 +170,210 @@ class PageReadingTests(Base):
             record.set_notes('Manuscript annotation')
             record.set_tags(['botanical'])
             store.save(record)
+
+    def stamped(self, *stamps):
+        """Acceptance dates in a known order, so that tests never depend on two acceptances falling in one second."""
+        from rag_worker import recognition_storage
+        return mock.patch.object(recognition_storage, '_now', side_effect=list(stamps))
+
+    def undate(self, generated_at):
+        """Make the accepted reading of page 1 look as an older build wrote it: no acceptance date."""
+        from rag_worker.recognition import reading_field
+        with vault_store(self.place()) as store:
+            record = store.load(self.path)
+            active = record.meta['machine']['entries'][reading_field(1)]['active']
+            active.pop('accepted_at')
+            active.pop('replaces', None)
+            active['generated_at'] = generated_at
+            store.save(record)
+
+    def archived(self, revision_id):
+        from rag_worker.recognition import reading_field
+        found, = self.record.rglob(f'accepted-{reading_field(1)}/{revision_id}.json')
+        return found
+
+    def test_acceptance_date_is_stored_and_the_replacement_date_worked_out_on_read(self):
+        from rag_worker.recognition import reading_field
+        field = reading_field(1)
+        with self.stamped('2026-11-26T09:00:00Z'):
+            self.accept_page(1, 'First lantern')
+        first = self.store().load(self.path).machine_entry(field)['active']
+        self.assertEqual(first['accepted_at'], '2026-11-26T09:00:00Z')
+        with self.stamped('2026-11-27T10:15:00Z'):
+            self.accept_page(1, 'Second lantern')
+        reading, = self.item(1)['accepted']
+        self.assertEqual(reading['acceptedAt'], '2026-11-27T10:15:00Z')
+        self.assertEqual(reading['earlierMore'], 0)
+        earlier, = reading['earlier']
+        self.assertEqual((earlier['text'], earlier['acceptedAt'], earlier['replacedAt']),
+                         ('First lantern', '2026-11-26T09:00:00Z', '2026-11-27T10:15:00Z'))
+        self.assertEqual(earlier['recognition']['model_name'], 'Reader')
+        self.assertNotIn('layout', earlier['recognition'])
+        stored = json.loads(self.archived(first['id']).read_text())
+        self.assertEqual(stored['accepted_at'], '2026-11-26T09:00:00Z')
+        self.assertNotIn('replaced_at', stored)
+        self.assertNotIn('replaces', stored, 'The first reading replaced nothing.')
+        self.assertEqual(self.store().load(self.path).machine_entry(field)['active']['replaces'], first['id'])
+        self.assertEqual([hit['path'] for hit in find_words([self.place()], 'Second')['hits']], [self.path])
+        self.assertEqual(find_words([self.place()], 'First')['hits'], [], 'Search uses only the accepted reading.')
+
+    def test_readings_accepted_by_an_older_build_show_no_invented_dates(self):
+        self.accept_page(1, 'Oldest lantern')
+        self.undate('2026-11-01T08:00:00Z')
+        self.accept_page(1, 'Older lantern')
+        self.undate('2026-11-02T08:00:00Z')
+        with self.stamped('2026-11-27T10:15:00Z'):
+            self.accept_page(1, 'New lantern')
+        reading, = self.item(1)['accepted']
+        self.assertEqual([(entry['text'], entry['acceptedAt'], entry['replacedAt']) for entry in reading['earlier']], [
+            ('Older lantern', None, '2026-11-27T10:15:00Z'),
+            ('Oldest lantern', None, None),
+        ])
+
+    def test_a_clock_that_went_back_never_dates_a_replacement_before_its_acceptance(self):
+        with self.stamped('2026-11-27T09:00:00Z'):
+            self.accept_page(1, 'Reading A')
+        with self.stamped('2026-11-26T09:00:00Z'):
+            self.accept_page(1, 'Reading B')
+        with self.stamped('2026-11-28T09:00:00Z'):
+            self.accept_page(1, 'Reading C')
+        reading, = self.item(1)['accepted']
+        self.assertEqual([(entry['text'], entry['acceptedAt'], entry['replacedAt']) for entry in reading['earlier']], [
+            ('Reading B', '2026-11-26T09:00:00Z', '2026-11-28T09:00:00Z'),
+            ('Reading A', '2026-11-27T09:00:00Z', None),
+        ])
+
+    def edit_active(self, change):
+        from rag_worker.recognition import reading_field
+        with vault_store(self.place()) as store:
+            record = store.load(self.path)
+            change(record.meta['machine']['entries'][reading_field(1)]['active'])
+            store.save(record)
+
+    def test_a_link_to_a_reading_not_in_the_record_leaves_its_date_unrecorded(self):
+        with self.stamped('2026-11-26T09:00:00Z'):
+            self.accept_page(1, 'Reading A')
+        with self.stamped('2026-11-27T09:00:00Z'):
+            self.accept_page(1, 'Reading B')
+        self.edit_active(lambda active: active.update(replaces='f' * 20))     # damaged or hand-edited
+        reading, = self.item(1)['accepted']
+        self.assertEqual(reading['text'], 'Reading B')
+        self.assertEqual([(entry['text'], entry['acceptedAt'], entry['replacedAt']) for entry in reading['earlier']],
+                         [('Reading A', '2026-11-26T09:00:00Z', None)])
+
+    def test_a_reading_accepted_by_an_older_build_on_top_keeps_the_links_below_it(self):
+        with self.stamped('2026-11-26T09:00:00Z'):
+            self.accept_page(1, 'Reading A')
+        with self.stamped('2026-11-27T09:00:00Z'):
+            self.accept_page(1, 'Reading B')
+        with self.stamped('2026-11-28T09:00:00Z'):
+            self.accept_page(1, 'Reading C')
+        self.edit_active(lambda active: (active.pop('accepted_at'), active.pop('replaces')))   # as alpha.17 writes it
+        reading, = self.item(1)['accepted']
+        self.assertEqual(sorted((entry['text'], entry['acceptedAt'], entry['replacedAt']) for entry in reading['earlier']), [
+            ('Reading A', '2026-11-26T09:00:00Z', '2026-11-27T09:00:00Z'),
+            ('Reading B', '2026-11-27T09:00:00Z', None),
+        ])
+
+    def test_records_from_before_links_display_without_error(self):
+        # Written by the first head of this change: acceptance dates, no links.
+        with self.stamped('2026-11-26T09:00:00Z'):
+            self.accept_page(1, 'Reading A')
+        with self.stamped('2026-11-27T09:00:00Z'):
+            self.accept_page(1, 'Reading B')
+        self.edit_active(lambda active: active.pop('replaces'))
+        reading, = self.item(1)['accepted']
+        self.assertEqual([(entry['text'], entry['acceptedAt'], entry['replacedAt']) for entry in reading['earlier']],
+                         [('Reading A', '2026-11-26T09:00:00Z', None)])
+        # Written before this change: neither field.
+        self.edit_active(lambda active: active.pop('accepted_at'))
+        reading, = self.item(1)['accepted']
+        self.assertIsNone(reading['acceptedAt'])
+        self.assertEqual([entry['text'] for entry in reading['earlier']], ['Reading A'])
+
+    def test_an_older_record_with_inline_history_opens_whole_and_unchanged(self):
+        from rag_worker.recognition import reading_field
+        field = reading_field(1)
+        self.accept_page(1, 'Current lantern')
+        with vault_store(self.place()) as store:      # history as an older build could have left it inline
+            record = store.load(self.path)
+            record.meta['machine']['entries'][field]['earlier'] = [
+                {'text': 'Inline lantern, no id'},
+                {'id': 'not-an-id', 'text': 'Odd id', 'recognition': 'not a mapping', 'generated_at': 7},
+                {'id': '0' * 20, 'reading_body': 'missing', 'text': '', 'recognition': {'model_name': 'Old reader', 'page': 1}},
+                {'id': ['a', 'list'], 'text': 'List id', 'replaces': ['not', 'an', 'id']},
+                {'id': {'a': 'mapping'}, 'text': 'Mapping id', 'reading_body': 'missing', 'replaces': {'x': 1}},
+            ]
+            store.save(record)
+        stored = next(self.record.rglob('scan.pdf.md')).read_bytes()
+        view = self.item(1)
+        reading, = view['accepted']
+        self.assertEqual(reading['text'], 'Current lantern')
+        self.assertEqual(len(reading['earlier']), 5)
+        texts = {entry['text'] for entry in reading['earlier']}
+        self.assertIn('List id', texts)
+        self.assertIn('Inline lantern, no id', texts)
+        self.assertIn('Odd id', texts)
+        damaged, = [entry for entry in reading['earlier'] if entry['recognition'].get('model_name') == 'Old reader']
+        self.assertTrue(damaged['recognition']['unavailable'])
+        self.assertTrue(all(entry['acceptedAt'] is None and entry['replacedAt'] is None for entry in reading['earlier']))
+        self.assertEqual(next(self.record.rglob('scan.pdf.md')).read_bytes(), stored, 'Reading the record writes nothing.')
+
+    def test_an_unreadable_earlier_reading_keeps_its_dates(self):
+        from rag_worker.recognition import reading_field
+        with self.stamped('2026-11-26T09:00:00Z'):
+            self.accept_page(1, 'First lantern')
+        first = self.store().load(self.path).machine_entry(reading_field(1))['active']
+        with self.stamped('2026-11-27T10:15:00Z'):
+            self.accept_page(1, 'Second lantern')
+        body, = self.record.rglob(f"bodies/{first['reading_body']}.json")
+        body.unlink()
+        earlier, = self.item(1)['accepted'][0]['earlier']
+        self.assertTrue(earlier['recognition']['unavailable'])
+        self.assertEqual((earlier['text'], earlier['acceptedAt'], earlier['replacedAt']), ('', '2026-11-26T09:00:00Z', '2026-11-27T10:15:00Z'))
+
+    def test_only_the_ten_most_recently_replaced_readings_are_listed(self):
+        stamps = [f'2026-11-{day:02d}T09:00:00Z' for day in range(1, 14)]
+        for number, stamp in enumerate(stamps):
+            with self.stamped(stamp):
+                self.accept_page(1, f'Reading {number}')
+        reading, = self.item(1)['accepted']
+        self.assertEqual(reading['text'], 'Reading 12')
+        self.assertEqual(len(reading['earlier']), 10)
+        self.assertEqual(reading['earlierMore'], 2)
+        self.assertEqual([entry['text'] for entry in reading['earlier']], [f'Reading {n}' for n in range(11, 1, -1)])
+        self.assertEqual(reading['earlier'][0]['replacedAt'], stamps[12])
+
+    def test_accepting_an_archived_reading_again_reuses_its_date_and_leaves_its_file_as_it_was(self):
+        from rag_worker.recognition import reading_field
+        field = reading_field(1)
+        task = self.task({'type': 'item', 'path': self.path, 'pages': [1]})
+        with self.read(lambda *_: 'First lantern'):
+            self.verb('run', taskId=task['id'])
+            self.work()
+        proposal = dict(self.store().load(self.path).pending_proposals()[0])
+        with self.stamped('2026-11-26T09:00:00Z'):
+            self.decide(task, self.review(task)[0])
+        first = self.store().load(self.path).machine_entry(field)['active']
+        with self.stamped('2026-11-27T10:15:00Z'):
+            self.accept_page(1, 'Second lantern')
+        before = self.archived(first['id']).read_bytes()
+        with vault_store(self.place()) as store:      # the same proposal comes back and is accepted again
+            record = store.load(self.path)
+            record.meta.setdefault('proposals', []).append(proposal)
+            with self.stamped():                      # no new date may be taken
+                record.accept_proposal(proposal['id'])
+            store.save(record)
+        again = self.store().load(self.path).machine_entry(field)['active']
+        self.assertEqual((again['id'], again['accepted_at']), (first['id'], '2026-11-26T09:00:00Z'))
+        with self.stamped('2026-11-28T11:00:00Z'):
+            self.accept_page(1, 'Third lantern')
+        self.assertEqual(self.archived(first['id']).read_bytes(), before)
+        # The re-accepted reading keeps what its archive holds (no link to the reading it displaced), so that reading
+        # is listed without a replacement date rather than with a guessed one.
+        texts = [(entry['text'], entry['acceptedAt'], entry['replacedAt']) for entry in self.item(1)['accepted'][0]['earlier']]
+        self.assertEqual(texts, [('First lantern', '2026-11-26T09:00:00Z', '2026-11-28T11:00:00Z'),
+                                 ('Second lantern', '2026-11-27T10:15:00Z', None)])
 
     def test_kept_copy_update_keeps_readings_on_the_previous_copy(self):
         from rag_worker import kept_copy

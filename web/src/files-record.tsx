@@ -59,7 +59,7 @@ function Accepted({ record }: { record: ItemRecord }) {
           {/* Plain text: rendered as a text node, never as markup. */}
           <p>{entry.recognition ? readingWords(entry.text, entry.recognition.unavailable) : entry.text}</p>
           {entry.recognition && (entry.recognition.stale ?? (record.original === 'changed')) && <p>Original changed since this reading.</p>}
-          {entry.recognition ? <RecognitionProvenance value={entry.recognition} hasPositions={Boolean(entry.pageXml?.layout?.lines.some(line => line.polygon_px?.length || line.baseline_px?.length))} /> : <small>{provenanceWords(entry)}</small>}
+          {entry.recognition ? <RecognitionProvenance value={entry.recognition} hasPositions={Boolean(entry.pageXml?.layout?.lines.some(line => line.polygon_px?.length || line.baseline_px?.length))} acceptedAt={entry.acceptedAt} earlier={entry.earlier} earlierMore={entry.earlierMore} /> : <small>{provenanceWords(entry)}</small>}
         </div>)}
         {record.pending > 0 && <p className="fr-line">{waiting(record.pending)}.</p>}
       </section>}

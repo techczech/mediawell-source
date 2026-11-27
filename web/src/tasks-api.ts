@@ -569,7 +569,12 @@ export type PageXmlDetails = {
     polygon_px: [number, number][] | null; baseline_px: [number, number][] | null;
   }[] } | null;
 };
-export type AcceptedEntry = { field: string; text: string; model: string; provider: string | null; instructionVersion: string; generatedAt: string; recognition?: RecognitionProvenance; pageXml?: PageXmlDetails };
+export type AcceptedEntry = { field: string; text: string; model: string; provider: string | null; instructionVersion: string; generatedAt: string; recognition?: RecognitionProvenance; pageXml?: PageXmlDetails;
+  /** Readings only. When this reading was accepted, if the record holds it; absent from older engines. */
+  acceptedAt?: string | null; earlier?: EarlierReading[]; earlierMore?: number };
+/** An accepted reading that was replaced, with only the dates its record holds. */
+export type EarlierReading = { text: string; acceptedAt: string | null; replacedAt: string | null;
+  recognition: { model_name: string; model_id: string; connection_label: string; engine: string; completed_at: string; destination: string; method: string; unavailable?: boolean } };
 export type ItemRecord = {
   transcript?: { text: string; model: string } | null;
   pageXmlProposal?: { id: string; text: string; recognition: RecognitionProvenance; details: PageXmlDetails | null; activeChanged: boolean };
