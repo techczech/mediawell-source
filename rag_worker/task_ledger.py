@@ -367,6 +367,15 @@ def send_rows(run_id):
         return [dict(row) for row in db.execute('SELECT * FROM task_send_items WHERE run_id=? ORDER BY seq,candidate', (run_id,))]
 
 
+def sample_sent(sample_id, path, page, source, model):
+    """Whether the sample run sent this page to this model: a later send of it is a second send."""
+    with _db() as db:
+        rows = db.execute("""SELECT page_scope FROM task_send_items
+            WHERE run_id=? AND sent=1 AND path=? AND source=? AND model=? AND page_scope IS NOT NULL""",
+                          (sample_id, path, source, model)).fetchall()
+    return any(json.loads(row['page_scope']).get('page') == page for row in rows)
+
+
 def send_left_out(run_id):
     with _db() as db:
         row = db.execute('SELECT left_out FROM task_send_asks WHERE run_id=?', (run_id,)).fetchone()

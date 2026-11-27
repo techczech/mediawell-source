@@ -13,7 +13,7 @@ from .task_embedding import (
     REBUILD_COST, blocked as search_blocked, coverage as search_coverage,
     plan as search_plan, readiness as search_readiness, task_spec as search_task,
 )
-from .task_execution import REVOKED, SEND_CHANGED, RunSend, _binding, _current, _plan_of, _runs_of, _still_confirmed, plan_matches
+from .task_execution import REVOKED, SEND_CHANGED, RunSend, _binding, _current, _plan_of, _runs_of, _still_confirmed, page_run_kind, plan_matches
 from .task_models import LEAVES, ModelRef, ModelRefused, NeedsConfirmation, model_info, model_issue, model_leaves, offers, read_text_model_label, saved_read_text_models, vault_access
 from .task_records import MAX_ITEM_PATH
 from .task_reports import _changed_proposals, _coalesced, _view_of
@@ -220,6 +220,7 @@ class TaskRuns:
             return {'asks': False, 'view': self.status(run['id'])}
         sends = {}
         subject = None
+        sample_of = run['plan'].get('sample_of')
         if reading:
             first = uploads[0]
             subject = {'files': len({row['path'] for row in uploads}), 'pages': len(uploads),
@@ -245,6 +246,9 @@ class TaskRuns:
                 line = sends[key]
                 line['items'] += 1
                 line['kinds'].add(row['kind'])
+                # Words only: a page the sample of this run already sent goes again, and the question says so.
+                if sample_of and ledger.sample_sent(sample_of, row['path'], scope['page'], source, row['model']):
+                    line['again'] = True
                 continue
             company = model_info(ModelRef(row['source'], row['model'])).provider
             line = sends.setdefault((company, row['model']), {'company': company, 'model': row['model'], 'items': 0, 'kinds': set()})
@@ -735,7 +739,15 @@ class TaskRuns:
         if run['mode'] != 'sample':
             raise TaskError('This run is not a sample.')
         items = ledger.items(runId)
+        candidates = run['plan']['candidates']
+        records = {}
         for item in items:
+            if item['path'] not in records:
+                try:
+                    records[item['path']] = self.store.load(item['path'])
+                except (RecordError, OSError):
+                    records[item['path']] = None
+            item['pageRun'] = page_run_kind(candidates[item['candidate']], item, records[item['path']])
             if item['result']:
                 item['result'].pop('pageXmlEvidence', None)
                 item['result'].pop('recognition_request', None)

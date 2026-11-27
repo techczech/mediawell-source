@@ -66,7 +66,7 @@ export type TaskBridge = {
   edit(vault: string, task: string, changes: Partial<TaskSpec>): Promise<TaskRow>;
   sample(vault: string, task: string, candidates?: {model: TaskSpec['model']; instruction: string}[], sampleTarget?: {path: string; page?: number; compare?: true} | {compareRunId: string}): Promise<RunAnswer>;
   acceptSample?(vault: string, run: string): Promise<{saved: boolean; indexPending?: boolean}>;
-  sampleResults(vault: string, run: string): Promise<RunView & {candidates: {model: TaskSpec['model']; instruction: string}[]; items: {path: string; page?: number | null; candidate: number; kind?: string; state: string; reason: string | null; result: {text?: string; recognition?: RecognitionProvenance; method?: string; layout?: RecognitionLayout | null} | null}[]}>;
+  sampleResults(vault: string, run: string): Promise<RunView & {candidates: {model: TaskSpec['model']; instruction: string}[]; items: {path: string; page?: number | null; candidate: number; kind?: string; state: string; reason: string | null; pageRun?: 'keeps' | 'sends' | 'reads' | 'waiting' | null; result: {text?: string; recognition?: RecognitionProvenance; method?: string; layout?: RecognitionLayout | null} | null}[]}>;
   archiveItems?(vault: string, offset?: number, tag?: string, kinds?: Kind[]): Promise<ArchivePage>;
   reviewItems?(vault: string, task: string, offset?: ReviewOffset): Promise<ReviewPage>;
   decideProposal?(vault: string, task: string, path: string, proposal: string, action: 'accept' | 'edit' | 'reject', revision: string, text?: string): Promise<{saved: boolean; indexPending?: boolean}>;
