@@ -80,6 +80,12 @@ class ImageFrameSafetyTests(unittest.TestCase):
         self.assertEqual(opened,[])
     def test_unknown_cache_preserved(self):
         frame=self.data/'frames/image/image-v1.jpg';frame.parent.mkdir(parents=True)
+        # Checking an existing regular file may advance its access time.
+        fields = ('st_dev', 'st_ino', 'st_mode', 'st_nlink', 'st_uid', 'st_gid',
+                  'st_size', 'st_mtime_ns', 'st_ctime_ns')
+        def metadata():
+            current = frame.lstat()
+            return tuple(getattr(current, field) for field in fields)
         for kind in ('fifo','oversize','regular','symlink'):
             with self.subTest(kind=kind):
                 sentinel=self.base/'sentinel';sentinel.write_bytes(b'untouched')
@@ -88,10 +94,13 @@ class ImageFrameSafetyTests(unittest.TestCase):
                 elif kind=='oversize':
                     with frame.open('wb') as stream:stream.truncate(cm.MAX_JPEG+1)
                 else:frame.write_bytes(b'unknown')
-                before=frame.lstat()
+                before=metadata()
                 try:
                     with self.indexing(self.encode),self.assertRaises(Exception):ing.index_image(self.row)
-                    self.assertEqual(frame.lstat(),before);self.assertEqual(sentinel.read_bytes(),b'untouched')
+                    self.assertEqual(metadata(),before)
+                    if kind == 'regular':
+                        self.assertEqual(frame.read_bytes(), b'unknown')
+                    self.assertEqual(sentinel.read_bytes(),b'untouched')
                 finally:frame.unlink()
     def test_generated_oversize_refused_before_publication(self):
         with self.indexing(self.encode),patch('rag_worker.media_sources.image_jpeg',return_value=b'\xff\xd8'+b'x'*cm.MAX_JPEG+b'\xff\xd9'):

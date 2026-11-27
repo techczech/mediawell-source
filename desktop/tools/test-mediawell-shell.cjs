@@ -33,13 +33,17 @@ async function main() {
     await fs.writeFile(path.join(state, 'browser-fixture.html'), '<!doctype html><html><head><meta charset="UTF-8"><link rel="stylesheet" href="/browser-fixture.css"></head><body><div id="root"></div><script src="/browser-fixture.js"></script></body></html>');
     child = spawn(require('electron'), [path.join(root, 'desktop/tests/mediawell-shell.electron.cjs')], { cwd: root,
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '', MEDIAWELL_SHELL_TEST_ROOT: state }, stdio: ['ignore', 'pipe', 'pipe'] });
-    let output = '';
+    let output = '', errors = '';
     child.stdout.on('data', chunk => { output += chunk; });
-    child.stderr.resume();
+    child.stderr.on('data', chunk => { errors = (errors + chunk).slice(-2000); });
     const timer = setTimeout(() => child.kill('SIGTERM'), 90_000);
-    const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('exit', resolve); }).finally(() => clearTimeout(timer));
+    const { code, signal } = await new Promise((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (code, signal) => resolve({ code, signal }));
+    }).finally(() => clearTimeout(timer));
     const result = output.split('\n').find(line => line.startsWith('MEDIAWELL_SHELL_TEST '));
-    if (!result || code !== 0) throw new Error(result || `Hidden shell test exited ${code} without a result.`);
+    for (const line of output.split('\n').filter(line => line.startsWith('MEDIAWELL_SHELL_SKIP '))) process.stdout.write(line + '\n');
+    if (!result || code !== 0) throw new Error(`Hidden shell test exited ${signal || code}.\n${result || 'No structured result.'}\n${errors}`);
     process.stdout.write(result + '\n');
   } finally { if (child && child.exitCode === null) child.kill('SIGKILL'); await fs.rm(state, { recursive: true, force: true }); }
 }

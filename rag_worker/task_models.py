@@ -337,6 +337,25 @@ def call_model(ref, request, *, vault_id, send=None, clock=time.monotonic):
     return ModelOutcome(result, info, elapsed)
 
 
+def model_display(ref, name, label, connection_id, engine):
+    return {'source': ref.source, 'id': ref.id, 'name': name, 'connection': {'id': connection_id, 'label': label},
+            'engine': engine}
+
+
+def saved_read_text_models():
+    """Saved display metadata only. This catalogue never grants an offer or reads the server."""
+    return [model for source in _sources.values() if hasattr(source, 'saved_read_text_models')
+            for model in source.saved_read_text_models()]
+
+
+def read_text_model_label(task, saved_models):
+    wanted = task['model']
+    for model in saved_models:
+        if (model['source'], model['id']) == (wanted['source'], wanted['id']):
+            return {'name': model['name'], 'connection': model['connection']['label']}
+    return None
+
+
 def offers(vault_id=None, kind=None):
     """The models that can read this kind of file, for this vault. No vault is the shelf's view,
     which is the same as a Local only vault's: no external model. Sources without a list are ones
@@ -366,7 +385,12 @@ def offers(vault_id=None, kind=None):
                              'runs': info.runs, 'provider': info.provider, 'outputs': sorted(info.outputs), 'packages_ready': info.packages_ready,
                              'issue': source.ready(ref),
                              **({'recognition_connection': info.recognition_connection} if info.recognition_connection else {})})
-    return {'models': rows, 'states': states}
+    withheld = []
+    if vault_id and kind in (None, 'image'):
+        policy = policy or vault_access(vault_id, 'read-text-policy')
+        if policy.local_only:
+            withheld = [model | {'reason': 'local-only'} for model in saved_read_text_models()]
+    return {'models': rows, 'states': states, 'withheld': withheld}
 
 
 def item_words(data):

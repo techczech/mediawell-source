@@ -8,7 +8,7 @@ export type Standing = { state: 'available' } | { state: 'away'; reason: AwayRea
 export type VaultFolder = Place & Standing & { folderId: string; keptAt?: string; copiedFrom?: { vaultId: string; folderId: string } };
 export type VaultRecord = Place & Standing;
 export type VaultView = {
-  vaultId: string; name: string; createdAt: string; lastOpenedAt: string | null; localOnly: boolean;
+  vaultId: string; name: string; createdAt: string; lastOpenedAt: string | null; localOnly: boolean; localOnlyLocked?: true;
   folders: VaultFolder[]; record: VaultRecord; durabilityUnconfirmed?: true;
 };
 export type VaultOpened = { opened: true; released: string[]; searchable: boolean; copyFallback?: { folderId: string; disk: string | null }; vault: Omit<VaultView, 'folders'> & { folders: (VaultFolder & { location: BrowseLocationState | null })[] } };

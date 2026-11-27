@@ -255,6 +255,36 @@ class TranskribusJourney(Base):
         self.assertEqual(self.requests, [('POST', '/v2/processes'), ('GET', JOB)])
 
 
+    def test_rejected_page_slot_does_not_submit_again_after_account_recovers(self):
+        self.refusal = 401
+        run = self.prepare()
+        self.assertEqual(self.work(run)['state'], 'waiting')
+        self.refusal = None
+        self.assertEqual(self.work(run)['done'], 0)
+        self.assertEqual(self.requests, [('POST', '/v2/processes')])
+
+    def test_bounded_status_and_page_responses_do_not_schedule_an_extra_request(self):
+        for bounded_route, content, expected_state, expected_requests in (
+            (JOB, b' ' * (8 * 1024 * 1024 + 1), 'waiting', [('POST', '/v2/processes'), ('GET', JOB)]),
+            (JOB + '/page', b' ' * (1024 * 1024 + 1), 'waiting',
+             [('POST', '/v2/processes'), ('GET', JOB), ('GET', JOB + '/page')]),
+        ):
+            with self.subTest(route=bounded_route):
+                respond = self.respond
+                self.requests.clear()
+
+                def oversized(request):
+                    response = respond(request)
+                    if request.url.path == bounded_route:
+                        return httpx.Response(200, stream=httpx.ByteStream(content))
+                    return response
+
+                with patch.object(self, 'respond', side_effect=oversized):
+                    run = self.prepare()
+                    self.assertEqual(self.work(run)['state'], expected_state)
+                self.assertEqual(self.requests, expected_requests)
+                self.assertEqual(self.records(), [])
+
     def prepare_large_picture(self, size):
         self.size = size
         self.photo = self.one / f'synthetic-noise-{size[0]}.png'

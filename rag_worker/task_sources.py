@@ -21,15 +21,12 @@ from hashlib import sha256
 import ipaddress
 import json
 import re
-import socket
-import threading
 import time
 from typing import Callable
 from urllib.parse import quote, urlsplit
 
-import httpx
-
 from .local_vision import forwarding, listener
+from .model_exchange import NoAnswer as _NoAnswer, exchange as _exchange
 from .read_text_consent import AMBIGUOUS, ReadTextTransport, unsolicited_location
 from .recognition import READ_TEXT, recognition_result
 from .task_models import (DEFAULT_OUTPUTS, LEAVES, READS_ALONE, READS_PICTURES, THIS_MAC, ItemFailed, ModelInfo, ModelRef, ModelRefused, ModelResult, ModelUnavailable, ReadTextDestination, check_picture,
@@ -39,17 +36,12 @@ LM_STUDIO_ORIGIN = 'http://127.0.0.1:1234'
 BASES = {'openai': 'https://api.openai.com', 'openrouter': 'https://openrouter.ai',
          'anthropic': 'https://api.anthropic.com', 'google': 'https://generativelanguage.googleapis.com'}
 PICTURES = {'.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif'}
-MAX_ANSWER_BYTES = 8 * 1024 * 1024
 MAX_LISTED = 1000
 MAX_ANSWER_TOKENS = 4096        # Anthropic requires a limit; the others take their own default
 LISTING_SECONDS = 5             # how long what LM Studio reported is believed
 MODEL_ID = re.compile(r'^[A-Za-z0-9](?:[A-Za-z0-9_:/+-]|\.(?!\.)){0,127}$')
 NOT_TEXT_MODEL = re.compile(r'embed|moderation|whisper|tts|dall-e|image|audio|realtime|transcribe|sora', re.IGNORECASE)
 NOT_RUNNING = 'LM Studio is not running. Open LM Studio and start its server, then check again.'
-
-
-class _NoAnswer(Exception):
-    """Nothing usable came back. Its text is never shown."""
 
 
 def loopback_origin(value):
@@ -65,78 +57,6 @@ def loopback_origin(value):
     except ValueError:
         raise ModelRefused('LM Studio can only be reached on this Mac.') from None
     return value
-
-
-def _exchange(base, method, path, *, headers=None, payload=None, seconds=600, check=None, transport=None, raw_limit=None):
-    """(status, parsed body or None), within `seconds` for the whole exchange. A timeout on the
-    socket is per read, so a server that trickles would hold it for ever, in the headers as well as
-    the body. The exchange has its own thread, and at the deadline its socket is shut, which ends
-    the thread: nothing is left behind. Nothing about a failure survives but that it failed."""
-    answers, sockets, late = [], [], threading.Event()
-
-    def trace(name, info):
-        """httpcore names each connection as it is made, so it can be shut before a response starts."""
-        if name in ('connection.connect_tcp.complete', 'connection.start_tls.complete') and info.get('return_value') is not None:
-            sockets.append(info['return_value'].get_extra_info('socket'))
-            if late.is_set():
-                _shut(sockets)
-
-    def exchange():
-        try:
-            answers.append(_fetch(base, method, path, headers, payload, seconds, time.monotonic() + seconds, trace,
-                                  strict=check is not None, transport=transport, raw_limit=raw_limit))
-        except Exception:  # noqa: BLE001 - its text may carry anything the server or the transport held
-            pass
-    if check:
-        check()
-    worker = threading.Thread(target=exchange, daemon=True)
-    end = time.monotonic() + seconds
-    worker.start()
-    try:
-        while worker.is_alive() and time.monotonic() < end:
-            worker.join(min(0.1 if check else seconds, max(0, end - time.monotonic())))
-            if check:
-                check()
-    finally:
-        if worker.is_alive():
-            late.set()
-            _shut(sockets)
-            worker.join(1)
-    if not answers:
-        raise _NoAnswer
-    return answers[0]
-
-
-def _shut(sockets):
-    for sock in list(sockets):
-        try:
-            sock.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-
-
-def _fetch(base, method, path, headers, payload, seconds, end, trace, *, strict=False, transport=None, raw_limit=None):
-    with httpx.Client(base_url=base, timeout=httpx.Timeout(seconds, connect=min(seconds, 10)), trust_env=False,
-                      follow_redirects=False, transport=transport) as client:
-        with client.stream(method, path, headers=headers, extensions={'trace': trace}, **({} if payload is None else {'json': payload})) as response:
-            if strict and 400 <= response.status_code < 500:
-                return response.status_code, None
-            if (strict or raw_limit is not None) and (300 <= response.status_code < 400 or 'location' in response.headers
-                           or response.headers.get('content-encoding', 'identity') != 'identity'):
-                raise _NoAnswer
-            raw, total = [], 0
-            for chunk in response.iter_bytes():
-                total += len(chunk)
-                if total > (MAX_ANSWER_BYTES if raw_limit is None else raw_limit) or time.monotonic() > end:
-                    raise _NoAnswer
-                raw.append(chunk)
-            status = response.status_code
-    if raw_limit is not None:
-        return status, b''.join(raw)
-    try:
-        return status, json.loads(b''.join(raw))
-    except ValueError:
-        return status, None
 
 
 def _pictures(request):
@@ -433,7 +353,7 @@ register_source('lmstudio', LMStudioSource())
 for _name in SERVICES:
     register_source(_name, ExternalSource(_name))
 
-# Import after defining the transport used by the installed Ollama adapter.
+# Import after defining the loopback validator and registering the built-in sources.
 from .mlx_recognition import MLXRecognitionSource, SOURCE as MLX_RECOGNITION
 from .ollama_recognition import OllamaRecognitionSource, SOURCE as OLLAMA_RECOGNITION
 

@@ -7,7 +7,8 @@ const { spawn } = require('node:child_process');
 const root = path.resolve(__dirname, '../..');
 async function main() {
   const base = path.join(root, '.build/registration-interface-repairs');
-  const shots = process.env.MEDIAWELL_BROWSE_SCREENS || await fs.mkdtemp(path.join(base, 'screens-')); 
+  await fs.mkdir(base, { recursive: true });
+  const shots = process.env.MEDIAWELL_BROWSE_SCREENS || await fs.mkdtemp(path.join(base, 'screens-'));
   await fs.mkdir(shots, { recursive: true });
   const scratch = await fs.mkdtemp(path.join(base, 'ui-'));
   const webSrc = process.env.MEDIAWELL_WEB_SRC ? path.resolve(process.env.MEDIAWELL_WEB_SRC) : path.join(root, 'web/src');

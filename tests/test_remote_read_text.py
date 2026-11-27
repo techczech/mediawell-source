@@ -7,13 +7,13 @@ from email.parser import BytesParser
 from io import BytesIO, StringIO
 import json
 import logging
-import os
 import socket
 import sys
 from threading import Event, Thread
 from unittest import skipUnless
 from unittest.mock import patch
 
+import httpx
 from PIL import Image
 
 from rag_worker import recognition, task_ledger, task_models, task_runner, task_sources
@@ -21,7 +21,7 @@ from rag_worker.read_text_consent import AMBIGUOUS, REMOTE_UNCONFIRMED
 from rag_worker.task_store import TaskError
 from rag_worker.vault_index import indexes
 from tests import test_polyscriptor as fixture
-from tests.test_model_sources import FakeMain, Recorder
+from tests.test_model_sources import Recorder
 from tests.test_task_runner import FAKE, VAULT, spec
 
 VISION = {'source': 'openai', 'id': 'gpt-4o-mini'}
@@ -29,34 +29,110 @@ MARKER = 'synthetic-broker-fixture'
 
 
 class RemoteReadText(fixture.PolyscriptorFixture):
-    def setUp(self):
-        super().setUp()
-        self.draft['local'] = False
-        self.main = FakeMain()
-        self.main.local_only[VAULT] = False
-        self.main.policy_revision = 'fixture-policy-1'
-        self.addCleanup(self.main.close)
-        self.enterContext(patch.dict(os.environ, SESSION_SEARCH_SETTINGS_ORIGIN=self.main.url,
-                                     SESSION_SEARCH_SETTINGS_TOKEN='synthetic-settings-fixture'))
+    def test_polyscriptor_exchange_and_ledger_order(self):
+        inventory = ('GET', '/api/engines')
+        upload = ('POST', '/api/image/upload')
+        submit = ('POST', '/api/v1/jobs')
+        poll = ('GET', fixture.JOB_PATH)
+        cancel = ('DELETE', fixture.JOB_PATH)
+        submitted = [inventory, ('slot', 'upload'), upload, ('slot', 'submit'), submit]
+        bound = [*submitted, ('slot', 'bind'), poll]
+        trace = []
+        mode = 'success'
+        advance = task_ledger.advance_page_send
 
-    def prepare(self, ask='askSample', count=1, **args):
-        prepared = self.verb(ask, **args)
-        self.assertTrue(prepared['preparing'])
-        run = prepared['runId']
-        uploads = len(self.server.uploads)
-        task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
-        question = self.verb('askStatus', runId=run)
-        if count:
-            self.assertTrue(question['asks'])
-            self.assertEqual(question['items'], count)
-            self.assertEqual(question['runId'], run)
-        else:
-            self.assertFalse(question['asks'])
-        self.assertEqual(len(self.server.uploads), uploads)
-        return run, question
+        class Reply(httpx.AsyncByteStream):
+            def __init__(self, value):
+                self.body = json.dumps(value).encode()
 
-    def confirm(self, question):
-        return self.verb('grantSend', runId=question['runId'], nonce=question['nonce'])
+            async def __aiter__(self):
+                yield self.body
+
+        async def respond(_transport, request):
+            nonlocal raster_revision
+            self.assertEqual(str(request.url.copy_with(path='')), self.origin)
+            operation = (request.method, request.url.path)
+            trace.append(operation)
+            headers, status = {}, 200
+            if operation == inventory:
+                headers['Set-Cookie'] = 'polyscriptor_session=fixture; Path=/'
+                value = {'protocol': fixture.ps.PROTOCOL, 'revision': fixture.ps.UPSTREAM_REVISION,
+                         'models': [fixture.OFFER]}
+            elif operation == upload:
+                self.assertEqual(request.headers['Cookie'], 'polyscriptor_session=fixture')
+                raw = await request.aread()
+                media = BytesParser(policy=policy.default).parsebytes(
+                    f"Content-Type: {request.headers['Content-Type']}\r\n\r\n".encode() + raw)
+                raster_revision = fixture.sha256(next(media.iter_parts()).get_payload(decode=True)).hexdigest()
+                value = {'image_id': fixture.IMAGE, 'width': 160, 'height': 100}
+            elif operation == submit:
+                self.assertEqual(json.loads(await request.aread()), {
+                    'image_id': fixture.IMAGE, 'model_id': fixture.OFFER['id'], 'model_version': fixture.OFFER['version']})
+                status = 422 if mode == 'rejection' else 202
+                value = {'status': 'queued'}
+                if mode != 'ambiguity':
+                    value['job_id'] = fixture.JOB
+            elif operation == poll:
+                if mode == 'lost':
+                    raise httpx.ReadError('synthetic lost reply')
+                if mode == 'revocation':
+                    self.main.local_only[VAULT] = True
+                if mode == 'stop':
+                    self.assertTrue(task_ledger.set_send_state(run, 'live', 'stopping'))
+                    trace.append(('send', 'stopping'))
+                value = {'job_id': fixture.JOB, 'image_id': fixture.IMAGE, 'image_sha256': raster_revision,
+                         'model_id': fixture.OFFER['id'], 'model_version': fixture.OFFER['version'],
+                         'engine': fixture.OFFER['engine'], 'lines': [],
+                         'status': 'running' if mode in ('revocation', 'stop') else 'done'}
+            else:
+                self.assertEqual(operation, cancel)
+                self.assertEqual(task_ledger.send_state(run), 'cancelling')
+                self.assertEqual(request.headers['Cookie'], 'polyscriptor_session=fixture')
+                value = {'job_id': fixture.JOB, 'status': 'cancelled'}
+            return httpx.Response(status, headers=headers, stream=Reply(value))
+
+        def record_slot(row, ref, scope, step, **ids):
+            changed = advance(row, ref, scope, step, **ids)
+            if changed:
+                trace.append(('slot', step))
+                if step in ('submit', 'bind', 'cancel'):
+                    self.assertEqual(ids['image_id'], fixture.IMAGE)
+                if step in ('bind', 'cancel'):
+                    self.assertEqual(ids['job_id'], fixture.JOB)
+            return changed
+
+        task = self.task(self.add())
+        raster_revision = None
+        with patch.object(httpx.AsyncHTTPTransport, 'handle_async_request', new=respond), \
+                patch.object(task_ledger, 'advance_page_send', side_effect=record_slot), \
+                patch.object(fixture.ps, 'POLL_SECONDS', 0):
+            unconfirmed = self.start(task)
+            self.assertEqual(self.verb('status', runId=unconfirmed)['state'], 'paused')
+            self.assertEqual(trace, [])
+            for mode, expected in (
+                ('success', bound),
+                ('rejection', [*submitted, ('slot', 'reject')]),
+                ('ambiguity', submitted),
+                ('revocation', bound),
+                ('stop', [*bound, ('send', 'stopping'), cancel, ('slot', 'cancel')]),
+                ('lost', bound),
+            ):
+                with self.subTest(mode=mode):
+                    ask = 'askRun' if mode == 'lost' else 'askSample'
+                    run, question = self.prepare(ask=ask, taskId=task['id'])
+                    self.confirm(question)
+                    trace.clear()
+                    outcome = self.work(run, cancelled=lambda: mode == 'revocation' and self.main.local_only[VAULT])
+                    self.assertEqual(trace, expected)
+                    self.assertEqual(outcome['done'], int(mode == 'success'))
+                    if mode == 'lost':
+                        mode = 'success'
+                        self.prepare(ask='askRun', count=0, taskId=task['id'], runId=run)
+                        trace.clear()
+                        self.assertEqual(self.work(run)['done'], 1)
+                        self.assertEqual(trace, [inventory, poll])
+                    if mode == 'revocation':
+                        self.main.local_only[VAULT] = False
 
     def test_credentialless_page_requires_grant_and_follows_up_on_one_slot(self):
         task = self.task(self.add())
@@ -64,6 +140,10 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         self.assertEqual(self.verb('status', runId=unconfirmed)['state'], 'paused')
         self.assertEqual(self.server.uploads, [])
         run, question = self.prepare(taskId=task['id'])
+        self.assertEqual(question['subject']['files'], 1)
+        self.assertEqual(question['subject']['pages'], 1)
+        self.assertNotIn('/', question['subject']['first']['name'])
+        self.assertEqual(question['sends'][0]['modelName'], fixture.OFFER['name'])
         self.assertEqual(question['sends'][0]['destination'], self.origin)
         self.confirm(question)
         status = self.work(run)
@@ -434,7 +514,15 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         task = self.task(saved)
         self.assertIn(saved['models'][0]['ref']['id'], {row['id'] for row in self.verb('models')['models']})
         self.main.local_only[VAULT] = True
-        self.assertNotIn(saved['models'][0]['ref']['id'], {row['id'] for row in self.verb('models')['models']})
+        offers = self.verb('models')
+        model = saved['models'][0]
+        self.assertNotIn(model['ref']['id'], {row['id'] for row in offers['models']})
+        withheld = {'name': model['name'], 'connection': {'id': saved['id'], 'label': saved['label']},
+                    'engine': model['engine'], 'reason': 'local-only', **model['ref']}
+        self.assertEqual(offers['withheld'], [withheld])
+        label = {'name': model['name'], 'connection': saved['label']}
+        self.assertEqual(self.verb('get', taskId=task['id'])['modelLabel'], label)
+        self.assertEqual(next(row for row in self.verb('list') if row['id'] == task['id'])['modelLabel'], label)
         self.assertEqual(self.verb('askSample', taskId=task['id']), {'asks': False})
         self.assertEqual(self.verb('status', runId=self.start(task))['state'], 'refused')
         self.settings('check', self.draft | {'local': None}, 422)
@@ -486,6 +574,43 @@ class RemoteReadText(fixture.PolyscriptorFixture):
                       action='reject', revision=proposal['revision'])
             _, fresh = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=run)
             self.assertEqual(fresh['sends'][0]['destination'], self.origin)
+
+    def test_replacing_a_failed_comparison_send_requires_fresh_consent(self):
+        task = self.task(self.add())
+        readers = []
+        for key, model_id in [('b', 'reader-b'), ('c', 'reader-c')]:
+            server, origin = self.enterContext(fixture.fake_server(fixture.OFFER | {'id': model_id}))
+            connection = self.settings('save', self.draft | {'id': 'ps-' + key * 32, 'origin': origin})
+            readers.append((server, connection['models'][0]['ref']))
+        sample, question = self.prepare(taskId=task['id'], sampleTarget={'path': self.path, 'compare': True})
+        self.confirm(question)
+        self.assertEqual(self.work(sample)['done'], 1)
+
+        def ask_for(model):
+            return self.prepare(taskId=task['id'], sampleTarget={'compareRunId': sample},
+                                candidates=[{'model': model, 'instruction': task['instruction']}])
+
+        failing, model_b = readers[0]
+        _, declined = ask_for(model_b)
+        self.verb('cancelSend', runId=sample)
+        self.assertEqual(failing.uploads, [])
+        _, allowed = ask_for(model_b)
+        with self.assertRaises(TaskError):
+            self.confirm(declined)
+        # A stale reply cancels the current question rather than granting it.
+        _, allowed = ask_for(model_b)
+        failing.mode = 'error'
+        self.confirm(allowed)
+        self.assertEqual(self.work(sample)['failed'], 1)
+        replacement, model_c = readers[1]
+        _, proposed = ask_for(model_c)
+        self.assertEqual(replacement.uploads, [])
+        self.confirm(proposed)
+        self.assertEqual(self.work(sample)['done'], 2)
+        self.assertEqual([len(server.uploads) for server in (self.server, failing, replacement)], [1, 1, 1])
+        self.verb('stop', runId=sample)
+        with indexes.using(VAULT):
+            self.assertIsNone(task_ledger.comparison_page(sample))
 
     def test_running_a_finished_remote_first_side_releases_the_comparison_raster(self):
         task = self.task(self.add())
@@ -562,6 +687,8 @@ class RemoteReadText(fixture.PolyscriptorFixture):
                         scope={'type': 'item', 'path': f'{fixture.ONE}/{source.name}', 'pages': [1, 3]}))
         run, question = self.prepare(ask='askRun', count=2, taskId=task['id'])
         self.assertEqual(question['sends'][0]['kinds'], ['pdf'])
+        self.assertEqual(question['subject'], {'files': 1, 'pages': 2, 'first': {'name': source.name, 'page': 1}})
+        self.assertEqual(question['sends'][0]['modelName'], fixture.OFFER['name'])
         self.confirm(question)
         self.assertEqual(self.work(run)['done'], 2)
         self.assertEqual(len(self.server.uploads), 2)

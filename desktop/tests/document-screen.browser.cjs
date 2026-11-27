@@ -220,9 +220,22 @@ async function main() {
     await openFile('Scan.pdf');
     await until(`document.querySelector('.do-scan')?.textContent.includes('This is a scan, so its words cannot be searched yet.')`, 'scan banner');
     await until(PAINTED, 'scan painted');
+    const missingPage = `[...document.querySelectorAll('.do-scan')].find(node => node.textContent.includes('is no longer in this PDF.'))?.textContent ?? ''`;
+    assert.equal(await evaluate(missingPage), '', 'opening a scan from Files has no missing citation');
     assert.equal(await evaluate(`document.querySelector('.do-scan button').textContent`), 'Make this folder searchable…');
     await until(`(async () => { const picture = document.querySelector('.do-pgw.sel img'); if (!picture) return false; await picture.decode(); const c = document.createElement('canvas'); c.width = picture.naturalWidth; c.height = picture.naturalHeight; const x = c.getContext('2d'); x.drawImage(picture, 0, 0); const d = x.getImageData(0, 0, c.width, c.height).data; for (let i = 0; i < d.length; i += 4) if (d[i] < 200) return true; return false; })()`, 'the thumbnail shows the page');
     await shot('document-scan');
+    await back();
+    const scan = files.items.find(item => item.name === 'Scan.pdf').itemId;
+    await evaluate(`window.fixtureOpenCitedPage(${JSON.stringify(scan)}, 2)`);
+    await until(CAP + ` === 'Scan.pdf, page 2 of 3'`, 'existing cited page');
+    await evaluate(`document.querySelector('[aria-label="Next page"]').click()`);
+    await until(CAP + ` === 'Scan.pdf, page 3 of 3'`, 'turn after a valid citation');
+    assert.equal(await evaluate(missingPage), '', 'turning away from a valid citation does not make it missing');
+    await back();
+    await evaluate(`window.fixtureOpenCitedPage(${JSON.stringify(scan)}, 9)`);
+    await until(CAP + ` === 'Scan.pdf, page 3 of 3'`, 'a missing cited page falls back to the last page');
+    assert.equal(await evaluate(missingPage), 'The page this search result pointed to is no longer in this PDF. Search again to find the current reading.');
     await back();
     await openFile('Old scan.pdf');
     await until(`!!document.querySelector('.do-scan')`, 'JPEG 2000 scan banner');
@@ -394,13 +407,31 @@ async function main() {
 // exhaust the renderer's page deadlines before that worker has had time on the CPU.
 async function checkVault(pageUrl, profile) {
   const chrome = await browser(profile, ['--allow-file-access-from-files']);
+  const diagnostics = () => {
+    const messages = chrome.events.flatMap(({ method, params }) => {
+      if (method === 'Runtime.exceptionThrown') {
+        const details = params.exceptionDetails;
+        return [details.exception?.description ?? details.text];
+      }
+      if (method === 'Log.entryAdded' && ['error', 'warning'].includes(params.entry.level)) return [params.entry.text];
+      if (method === 'Runtime.consoleAPICalled' && ['error', 'warning'].includes(params.type)) {
+        return [params.args.map(arg => arg.value ?? arg.description ?? arg.type).join(' ')];
+      }
+      return [];
+    });
+    return messages.slice(-8).map(message => `Browser: ${message.slice(0, 500)}`).join('\n');
+  };
   try {
     await chrome.page('Page.navigate', { url: pageUrl });
     const result = await chrome.until(`(() => {
       const node = document.getElementById('result');
       return node?.dataset.state === 'done' ? node.textContent.trim() : null;
     })()`, 'Vault renderer fixture', 120_000);
-    process.stdout.write(result + '\n');
+    const detail = /^PASS(?: \d+)?$/.test(result) ? '' : diagnostics();
+    process.stdout.write([result, detail].filter(Boolean).join('\n') + '\n');
+  } catch (error) {
+    const active = await chrome.evaluate(`JSON.stringify(document.getElementById('result')?.dataset)`).catch(() => '');
+    throw new Error([error.message, active && `Fixture progress: ${active}`, diagnostics()].filter(Boolean).join('\n'), { cause: error });
   } finally {
     chrome.stop();
   }

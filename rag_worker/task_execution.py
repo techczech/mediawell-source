@@ -339,7 +339,7 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, pdf=None, resume
         else:
             page.read_raster()
         between()
-        if comparison and row['candidate'] == 0:
+        if comparison and ledger.comparison_page(run['id']) is None:
             ledger.save_comparison_page(run['id'], identity.fingerprint, page.prepared)
     speak = None
     if speech:
@@ -439,12 +439,6 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
     finally:
         if pdf is not None:
             pdf.close()
-        if run['plan'].get('compare_readings'):
-            settled = ledger.run(run_id)
-            second = len(run['plan']['candidates']) == 2
-            abandoned = len(settled['plan']['candidates']) == 1 and settled['state'] != 'finished'
-            if second or abandoned:
-                ledger.drop_comparison_page(run_id)
 
 
 def _run_items(store, run, cancelled, update, revoked, pdf):
@@ -467,7 +461,7 @@ def _run_items(store, run, cancelled, update, revoked, pdf):
             if isinstance(error, _Revoked):
                 ledger.set_state(run_id, 'paused', REVOKED)
             else:
-                ledger.set_state(run_id, 'stopped' if run['plan'].get('compare_readings') else 'paused')
+                ledger.set_state(run_id, 'stopped' if run['plan'].get('compare_readings') else 'paused', keep_comparison=True)
             update(state='idle', phase='', completed=0, queued=0)
             return
         ledger.plan_items(run_id, entries, len(run['plan']['candidates']), run['task_id'] if run['plan'].get('paths') is not None else None)
@@ -482,7 +476,7 @@ def _run_items(store, run, cancelled, update, revoked, pdf):
     cancelled_state = 'stopped' if run['plan'].get('compare_readings') else 'paused'
     for row in pending:
         if cancelled():
-            ledger.set_state(run_id, cancelled_state)
+            ledger.set_state(run_id, cancelled_state, keep_comparison=True)
             update(state='idle', phase='', completed=finished, queued=total)  # the run says it is paused, not the job
             return
         update(state='processing', phase='task', completed=finished, queued=total)
@@ -490,7 +484,7 @@ def _run_items(store, run, cancelled, update, revoked, pdf):
             attempt = _do_item(store, run, row, revoked, cancelled, pdf, resumed)
             ledger.finish_item(row, attempt.state, attempt.reason, result=attempt.result)
         except _Paused:
-            ledger.set_state(run_id, cancelled_state)
+            ledger.set_state(run_id, cancelled_state, keep_comparison=True)
             update(state='idle', phase='', completed=finished, queued=total)
             return
         except (_Revoked, read_text_consent.StopRequested):
@@ -547,8 +541,8 @@ def _transkribus_sample(run, row, identity, ref):
 
 
 def _recognition_page(store, run, row, identity, suffix, pdf):
-    if run['plan'].get('compare_readings') and row['candidate'] == 1:
-        prepared = recognition_work.comparison_page(identity, run['id'])
+    if run['plan'].get('compare_readings'):
+        prepared = recognition_work.comparison_page(identity, run['id'], first_side=row['candidate'] == 0)
         if prepared is not None:
             return RecognitionPage(identity.path, identity.fingerprint, lambda: prepared, row['page'])
     return page_of(store, identity, suffix, row['page'], pdf=pdf if row['page'] is not None else None)
@@ -578,7 +572,10 @@ def _page_going(store, run, row, ref, info, pdf, resolutions):
     origin = info.read_text_destination.origin
     if origin not in resolutions:
         resolutions[origin] = read_text_consent.resolve_destination(origin)
-    return identity, read_text_consent.scope_for(info, page, revision, resolutions[origin])
+    scope = read_text_consent.scope_for(info, page, revision, resolutions[origin])
+    if run['plan'].get('compare_readings') and ledger.comparison_page(run['id']) is None:
+        ledger.save_comparison_page(run['id'], identity.fingerprint, page.prepared)
+    return identity, scope
 
 
 def _going(store, run, row, candidate, info):

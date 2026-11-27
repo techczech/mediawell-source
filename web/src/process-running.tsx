@@ -8,7 +8,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessCalls, ProcessView } from './process-worklist';
 import { jobName, showJob } from './process-work-line';
-import { ACTIVE, count, noun, taskBridge, type RunItem, type RunSummary, type RunView, type TaskLine } from './tasks-api';
+import { ACTIVE, count, kindOfPath, kindsOfScope, noun, taskBridge, type RunItem, type RunSummary, type RunView, type TaskLine } from './tasks-api';
 import type { VaultFolder } from './vault-api';
 import type { ScopeAsk } from './files-scope-review';
 import './process-running.css';
@@ -152,10 +152,17 @@ export function changedFilesAsk(taskId: string, changedPaths: string[] | null | 
 
 /** What a row of the run says. Done is a result made, never an accepted one. */
 function itemWords(item: RunItem, line: TaskLine, going: boolean): string {
+  if (line.task.output.kind === 'read_text') {
+    if (item.state === 'done') return 'Read · waits for review';
+    if (item.state === 'skipped') return item.reason?.startsWith('A reading for this page is waiting')
+      ? 'Already waiting for review · not read again' : 'Already accepted · not read again';
+    if (item.state === 'failed') return item.reason || 'No reason was reported.';
+    if (item.state === 'running') return 'Being read';
+  }
   const embedding = line.task.output.kind === 'embedding';
   switch (item.state) {
     case 'done': return embedding ? 'Searchable' : line.task.review ? 'Proposal ready' : 'In the record';
-    case 'skipped': return embedding ? 'Already searchable' : line.task.output.kind === 'read_text' ? item.reason ?? 'Reading already accepted' : 'Already in the record';
+    case 'skipped': return embedding ? 'Already searchable' : 'Already in the record';
     case 'failed': return 'Failed';
     case 'incomplete': return 'Incomplete';
     case 'pending': return going ? 'Waiting' : 'Not done yet';
@@ -179,6 +186,38 @@ function acceptanceWords(line: TaskLine): string {
 }
 const where = (line: TaskLine) => `${line.modelName} · ${line.leaves ?? 'this Mac'}`;
 
+function readingRun(line: TaskLine, run: RunView, phase: RunPhase, work: ModelWork) {
+  const scope = line.task.scope;
+  const kinds = scope.type === 'item' ? [typeof scope.path === 'string' ? kindOfPath(scope.path) : null]
+    : scope.type === 'selection' && Array.isArray(scope.paths)
+      ? scope.paths.map(path => typeof path === 'string' ? kindOfPath(path) : null)
+      : kindsOfScope(scope)?.filter(kind => kind === 'image' || kind === 'pdf');
+  const unit = !run.onRequest && kinds?.length && kinds.every(kind => kind === 'image') ? 'picture' : 'page';
+  const offer = work.offered.find(model => model.source === line.task.model.source && model.id === line.task.model.id);
+  const connection = offer?.recognition_connection?.label ?? offer?.provider ?? line.task.modelLabel?.connection;
+  const place = line.leaves || line.task.modelLabel ? 'leaves this Mac' : offer?.runs === 'this-mac' ? 'on this Mac' : null;
+  const model = [line.modelName, connection, place].filter(Boolean).join(' · ');
+  const progress = `${count(run.done)} of ${count(run.total)} read`;
+  const waiting = line.waitingCount === 1 ? '1 reading waits' : `${count(line.waitingCount)} readings wait`;
+  const base = { model, heading: 'Reading…', big: '', notice: '', failed: '', next: 'during' as 'during' | 'review' | 'failures' | 'open' | 'ask' };
+  if (phase === 'active') return { ...base, heading: run.total ? `Reading ${noun(run.total, unit)}` : 'Reading…',
+    big: run.total ? progress : 'Checking what there is to read…' };
+  if (phase === 'paused') return { ...base, heading: `Paused: ${progress}`, notice: `Paused. The ${count(run.done)} finished readings are kept.` };
+  if (phase !== 'done') return base;
+  if (run.reason === 'Cancelled. Nothing was sent.') {
+    return { ...base, heading: 'Nothing was sent', next: 'ask' as const,
+      notice: `You said no to sending ${noun(run.total, unit)} to ${connection ?? 'the connection'}. Nothing was read.` };
+  }
+  if (run.state !== 'finished') return { ...base, heading: `Stopped: ${progress}`, next: 'review' as const,
+    notice: `The ${count(run.done)} finished readings are kept.` };
+  if (run.failed > 0) return { ...base, heading: `Finished: ${noun(run.done, unit)} read, ${count(run.failed)} could not be read`, next: 'failures' as const,
+    notice: `${noun(run.failed, unit)} could not be read.${line.waitingCount ? ` ${waiting} for your review.` : ''}`, failed: noun(run.failed, unit) };
+  if (!run.done && run.skipped) return { ...base, heading: 'Nothing new to read', next: 'open' as const,
+    notice: `All ${count(run.skipped)} ${unit}s already have a reading from this model. No ${unit} was read again.` };
+  return { ...base, heading: `Finished: ${noun(run.done, unit)} read`, next: 'review' as const,
+    notice: line.waitingCount ? `${waiting} for your review. Nothing is in the record until you accept it.` : '' };
+}
+
 type Props = { vault: string; vaultName: string; work: ModelWork; view: ProcessView; go: (view: ProcessView) => void; back: () => void; calls: ProcessCalls; onOpenVault?: (vaultId: string) => void };
 
 export function RunningView({ vault, vaultName, work, view, go, back, calls, onOpenVault }: Props) {
@@ -190,7 +229,8 @@ export function RunningView({ vault, vaultName, work, view, go, back, calls, onO
   const blocker = work.planError ? null : work.plan?.blocker ?? null;
   const elsewhere = blocker && blocker.vaultId !== vault ? blocker : null;
   const show = showJob(blocker, vault, work.tasks, go, onOpenVault);
-  const review = line?.counts?.review ?? 0;
+  const read = line?.task.output.kind === 'read_text' && run ? readingRun(line, run, phase, work) : null;
+  const review = (read ? line?.waitingCount : line?.counts?.review) ?? 0;
   const finishedReading = run?.state === 'finished' && run.done > 0 && line?.task.output.kind === 'read_text' ? run.runId : null;
   const refreshed = useRef<string | null>(null);
   useEffect(() => {
@@ -202,8 +242,8 @@ export function RunningView({ vault, vaultName, work, view, go, back, calls, onO
   const going = phase === 'active' || phase === 'queued';
   const recovery = () => run && go({ at: 'recovery', taskId: line!.task.id, runId: run.runId });
   const pause = () => { if (!run) return; void work.pause(run.runId).then(() => go({ at: 'recovery', taskId: line!.task.id, runId: run.runId })); };
-  return <section className="pt-view pt-running" aria-label="Work in progress" data-running-state={phase}>
-    <div className="pt-actions"><h2>Work in progress — keep browsing</h2><button type="button" onClick={back}>Back to worklist</button></div>
+  return <section className="pt-view pt-running" aria-label={read ? read.heading : "Work in progress"} data-running-state={phase}>
+    <div className="pt-actions"><h2>{read?.heading ?? 'Work in progress — keep browsing'}</h2><button type="button" onClick={back}>Back to worklist</button></div>
     <div className="pt-work">
       <section className="pt-list" aria-label="Current work">
         <h3>Current work</h3>
@@ -222,6 +262,13 @@ export function RunningView({ vault, vaultName, work, view, go, back, calls, onO
             <p>{line.task.name} · {vaultName} · {noun(run.total || run.remaining, 'item')}</p>
             <p>{blocker ? `Waits for ${jobName(blocker)}${elsewhere ? ` in ${elsewhere.vaultName ?? 'another vault'}` : ''}.` : 'Waits for the worker. It starts when the worker is free.'}</p>
             {blocker && <button type="button" className="vs-btn" disabled={!show} onClick={() => show?.()}>Show blocking job</button>}
+          </> : read ? <>
+            {read.big && <p className="pt-big">{read.big}</p>}
+            {phase === 'active' && run.total > 0 && <progress value={run.done} max={run.total} />}
+            <p>{read.model}</p>
+            {read.notice && <p className={read.failed ? 'pt-notice warn' : 'pt-notice'} role="status">{read.notice}</p>}
+            {phase === 'waiting' && <p className="pt-notice warn" role="status">{run.reason}</p>}
+            {phase === 'interrupted' && <p className="pt-notice warn" role="status">This run was interrupted. The {count(run.done)} finished readings are kept.</p>}
           </> : <>
             <p className="pt-big">{phase === 'active' && run.total === 0 ? 'Checking items…' : `${count(run.done)} of ${count(run.total)} complete`}</p>
             {run.total > 0 && <progress value={run.done} max={run.total} />}
@@ -235,7 +282,7 @@ export function RunningView({ vault, vaultName, work, view, go, back, calls, onO
           </>}
           {reads.itemsError && <p role="alert">{reads.itemsError}</p>}
           {reads.page && reads.page.length > 0 && <ol className="pt-items" start={reads.offset + 1} aria-label="Items of this run">
-            {reads.page.map((item, n) => <li key={`${item.path}:${n}`} data-item={item.state}><span>{name(item.path)}{item.page != null ? ` · page ${item.page}` : ''}</span><b>{itemWords(item, line, going)}</b>{['failed', 'incomplete'].includes(item.state) && <small>{item.reason || 'No reason was reported.'}</small>}</li>)}
+            {reads.page.map((item, n) => <li key={`${item.path}:${n}`} data-item={item.state}><span>{name(item.path)}{item.page != null ? ` · page ${item.page}` : ''}</span><b>{itemWords(item, line, going)}</b>{(item.state === 'incomplete' || !read && item.state === 'failed') && <small>{item.reason || 'No reason was reported.'}</small>}</li>)}
           </ol>}
           {reads.page && (reads.offset > 0 || reads.page.length === PAGE) && <div className="pt-actions">
             {reads.offset > 0 && <button type="button" onClick={() => reads.setOffset(Math.max(0, reads.offset - PAGE))}>Previous</button>}
@@ -248,11 +295,28 @@ export function RunningView({ vault, vaultName, work, view, go, back, calls, onO
             {(phase === 'paused' || phase === 'interrupted') && <button type="button" className="vs-btn pri" onClick={recovery}>See what is kept</button>}
             {phase === 'waiting' && <button type="button" className="vs-btn" onClick={() => go({ at: 'task', taskId: line.task.id })}>Review task</button>}
             {phase === 'done' && run.state === 'stopped' && run.remaining > 0 && line.task.output.kind !== 'read_text' && <button type="button" className="vs-btn" disabled={acting || !work.available} onClick={() => calls.run(line.task.id)}>Run the remaining {count(run.remaining)}</button>}
-            {run.failed > 0 && <button type="button" className="vs-btn" onClick={() => go({ at: 'failures', taskId: line.task.id, runId: run.runId })}>Review failures</button>}
+            {!read && run.failed > 0 && <button type="button" className="vs-btn" onClick={() => go({ at: 'failures', taskId: line.task.id, runId: run.runId })}>Review failures</button>}
           </div>
         </div>}
       </section>
-      <aside className="pt-next" aria-label="Carry on with the archive">
+      {read && line && run ? <aside className="pt-next" aria-label={read.next === 'during' ? 'While it reads' : 'Next'}>
+        <h3>{read.next === 'during' ? 'While it reads' : 'Next'}</h3>
+        {read.next === 'during' && <p>You can keep browsing. Readings that are finished are kept if you pause or cancel.</p>}
+        {read.next === 'review' && review > 0 && <p>Check each reading against its page, then accept or discard it.</p>}
+        {read.next === 'open' && <p>To read a page again, choose another model in the task.</p>}
+        <div className="pt-actions">
+          {read.next === 'failures' && <button type="button" className="vs-btn pri" onClick={() => go({ at: 'failures', taskId: line.task.id, runId: run.runId })}>See the {read.failed} that failed</button>}
+          {read.next === 'ask' && <button type="button" className="vs-btn pri" disabled={acting || !work.available} onClick={() => calls.run(line.task.id)}>Ask again</button>}
+          {read.next === 'open' && review === 0 && <button type="button" className="vs-btn pri" onClick={back}>Back to worklist</button>}
+          {read.next === 'during' && <button type="button" className="vs-btn pri" onClick={calls.files}>Continue in Files</button>}
+          {read.next !== 'ask' && review > 0 && <button type="button" className={`vs-btn${['review', 'open'].includes(read.next) ? ' pri' : ''}`} onClick={() => go({ at: 'triage', taskId: line.task.id })}>Review {noun(review, 'reading')}</button>}
+          {read.next === 'review' && <button type="button" className={`vs-btn${review === 0 ? ' pri' : ''}`} onClick={calls.files}>Continue in Files</button>}
+          {['open', 'ask'].includes(read.next) && <button type="button" className="vs-btn" onClick={() => go({ at: 'task', taskId: line.task.id })}>Open the task</button>}
+        </div>
+        <details><summary>Details</summary>
+          <dl><dt>Run</dt><dd>{run.runId}</dd><dt>State</dt><dd>{run.state}</dd>{run.reason && <><dt>Reason</dt><dd>{run.reason}</dd></>}</dl>
+        </details>
+      </aside> : <aside className="pt-next" aria-label="Carry on with the archive">
         <h3>Carry on with the archive</h3>
         <p>You can browse originals and read accepted records while work runs.</p>
         <div className="pt-actions">
@@ -263,7 +327,7 @@ export function RunningView({ vault, vaultName, work, view, go, back, calls, onO
         <details><summary>Details</summary>
           {run ? <dl><dt>Run</dt><dd>{run.runId}</dd><dt>State</dt><dd>{run.state}</dd>{run.reason && <><dt>Reason</dt><dd>{run.reason}</dd></>}</dl> : <p>No run details.</p>}
         </details>
-      </aside>
+      </aside>}
     </div>
   </section>;
 }

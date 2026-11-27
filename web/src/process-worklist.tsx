@@ -78,7 +78,7 @@ function Row({ outcome, work, go, calls }: { outcome: Outcome; work: ModelWork; 
   return <div className="pt-row" data-outcome={outcome.id}>
     <div>{open ? <button type="button" className="pt-name" aria-label={outcome.open!.label} onClick={() => go(open)}>{outcome.name}</button> : <b className="pt-name">{outcome.name}</b>}<small>{outcome.model}</small></div>
     <div>{outcome.scope}<small>{outcome.status}</small></div>
-    <div className="pt-row-acts">{outcome.actions.map(action => <ActionButton key={action.do + action.label} action={action} work={work} go={go} calls={calls} />)}</div>
+    <div className="pt-row-acts">{outcome.actions.map(action => <ActionButton key={action.do + action.label} action={action} primary={outcome.id === 'starter:scans' && action.label === 'Set up Read text'} work={work} go={go} calls={calls} />)}</div>
   </div>;
 }
 
@@ -116,7 +116,7 @@ export function Worklist({ vault, work, go, calls, extra, lead }: { vault: strin
       {!work.available && <p role="alert">Task work is unavailable in this window.</p>}
       {!view ? <p role="status">Reading this vault's task coverage…</p>
         : view.outcomes.map(outcome => <Row key={outcome.id} outcome={outcome} work={work} go={go} calls={calls} />)}
-      {view?.ready && <div className="pt-notice" role="status">{view.ready.text} <button type="button" className="vs-btn" onClick={() => go({ at: 'triage', taskId: view.ready!.taskId })}>Review proposals</button></div>}
+      {view?.ready && <div className="pt-notice" role="status">{view.ready.text} <button type="button" className="vs-btn" onClick={() => go({ at: 'triage', taskId: view.ready!.taskId })}>{view.ready.label ?? 'Review proposals'}</button></div>}
       <div className="pt-actions">
         <button type="button" className="vs-btn" disabled={!work.available} onClick={() => go({ at: 'task' })}>New task</button>
         <button type="button" className="vs-btn" onClick={calls.files}>Choose files</button>
@@ -127,7 +127,7 @@ export function Worklist({ vault, work, go, calls, extra, lead }: { vault: strin
       <h3>Next useful step</h3>
       {view && <>
         <p className="pt-big">{view.next.says}</p>
-        <p>{view.next.why}</p>
+        {view.next.why && <p>{view.next.why}</p>}
         <ActionButton action={view.next.action} primary work={work} go={go} calls={calls} />
         {view.attention.map(item => <div key={item.id} className="pt-notice warn" data-attention={item.kind}>
           <p>{item.text}{item.kind === 'failed' ? ` ${causes[item.id] ?? 'Reading the reasons…'}` : ''}</p>

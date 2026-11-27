@@ -14,6 +14,7 @@ async function readers(runtime, root) {
   const child = runtime.launch(runtime.spec.executable, [...runtime.spec.prefix, '-c', `
 import json
 import sys
+from pathlib import Path
 from threading import Event
 sys.path.insert(0, sys.argv[1])
 from tests.test_polyscriptor import fake_server, OFFER
@@ -23,10 +24,11 @@ def trace(model, method, route, status):
         print(json.dumps([model, method, route, status]), file=log)
 
 with fake_server(OFFER | {'id': 'reader-a', 'name': 'Reader A'}, 'Amber lighthouse', on_reply=trace) as (_, a):
-    with fake_server(OFFER | {'id': 'reader-b', 'name': 'Reader B'}, 'Cobalt harbour', on_reply=trace) as (_, b):
+    with fake_server(OFFER | {'id': 'reader-b', 'name': 'Reader B'}, 'Cobalt harbour', on_reply=trace) as (second, b):
+        second.before_poll = lambda: setattr(second, 'mode', 'error' if Path(sys.argv[3]).exists() else 'success')
         print(json.dumps([a, b]), flush=True)
         Event().wait()
-`, repo, path.join(root, 'fake-http.log')], { ...runtime.spec.env, SESSION_SEARCH_DATA: path.join(root, 'fake-data') });
+`, repo, path.join(root, 'fake-http.log'), path.join(root, 'reader-b-fails')], { ...runtime.spec.env, SESSION_SEARCH_DATA: path.join(root, 'fake-data') });
   return new Promise((resolve, reject) => {
     const lines = readline.createInterface({ input: child.stdout });
     const timer = setTimeout(() => finish(new Error('The fake readers did not start.')), 15_000);
@@ -49,7 +51,29 @@ with fake_server(OFFER | {'id': 'reader-a', 'name': 'Reader A'}, 'Amber lighthou
   });
 }
 
-async function compare({ window, runtime, support, root }) {
+async function compare(context) {
+  const { dialog } = require('electron');
+  const showMessageBox = dialog.showMessageBox;
+  const questions = [];
+  let declinedB = false;
+  dialog.showMessageBox = async (_window, question) => {
+    questions.push(question);
+    if (question.message === 'Send sample.png to Fixture desk 2?' && !declinedB) {
+      declinedB = true;
+      return { response: 0 };
+    }
+    const allowed = question.message === 'Turn off Local only for Reading fixture?' ||
+      /^Send sample\.png to Fixture desk [12]\?$/.test(question.message);
+    return { response: allowed ? 1 : 0 };
+  };
+  try {
+    return await compareReadings(context, questions);
+  } finally {
+    dialog.showMessageBox = showMessageBox;
+  }
+}
+
+async function compareReadings({ window, runtime, support, root }, questions) {
   const originals = path.join(root, 'originals');
   const record = path.join(root, 'record');
   await fs.mkdir(originals);
@@ -65,13 +89,24 @@ async function compare({ window, runtime, support, root }) {
   const models = [];
   for (const [index, origin] of origins.entries()) {
     const response = await runtime.request('/api/desktop/polyscriptor/save', {
-      method: 'POST', body: { id: 'ps-' + String(index + 1).repeat(32), label: `Fixture desk ${index + 1}`, origin, local: true },
+      method: 'POST', body: { id: 'ps-' + String(index + 1).repeat(32), label: `Fixture desk ${index + 1}`, origin, local: false },
     });
-    assert.equal(response.status, 200, 'The engine must verify the fake local reader.');
+    assert.equal(response.status, 200, 'The engine must verify the fixture reader.');
     const saved = await response.json();
     models.push(saved.models[0].ref);
   }
-  const js = code => window.webContents.executeJavaScript(code);
+  const js = async code => {
+    try {
+      return await window.webContents.executeJavaScript(code);
+    } catch (error) {
+      throw new Error(`Browser check failed (${code.replace(/\s+/g, ' ').slice(0, 160)}): ${error.message}`, { cause: error });
+    }
+  };
+  const key = async (keyCode, modifiers = []) => {
+    window.webContents.sendInputEvent({ type: 'keyDown', keyCode, modifiers });
+    window.webContents.sendInputEvent({ type: 'keyUp', keyCode, modifiers });
+    await new Promise(resolve => setTimeout(resolve, 120));
+  };
   const until = async (condition, description) => {
     const deadline = Date.now() + 25_000;
     do {
@@ -79,7 +114,12 @@ async function compare({ window, runtime, support, root }) {
       await new Promise(resolve => setTimeout(resolve, 100));
     } while (Date.now() < deadline);
     const detail = await js('document.body.innerText.slice(-600)');
-    throw new Error(`Timed out waiting for ${description}. ${detail}`);
+    const focus = await js(`({
+      active: document.activeElement?.textContent?.trim().slice(0, 100),
+      documentFocused: document.hasFocus(),
+      overlays: [...document.querySelectorAll('svg.px-overlay g')].map(group => group.getAttribute('class')),
+    })`);
+    throw new Error(`Timed out waiting for ${description}. Focus: ${JSON.stringify(focus)}. ${detail}`);
   };
   const click = (label, within = 'body') => until(`(() => {
     const button = Array.from(document.querySelectorAll(${JSON.stringify(within + ' button')}))
@@ -95,19 +135,58 @@ async function compare({ window, runtime, support, root }) {
     select.dispatchEvent(new Event('change', { bubbles: true }));
     return true;
   })()`, `selecting ${selector}`);
+  const readTextWords = async selector => {
+    const content = await js(`(() => {
+      const screen = document.querySelector(${JSON.stringify(selector)}).cloneNode(true);
+      screen.querySelectorAll('.vf-places, .mx-fbar').forEach(node => node.remove());
+      return screen.textContent;
+    })()`);
+    assert.doesNotMatch(content, /\b(candidate|proposal|proposed|reject(ed)?|triage)\b/i);
+  };
   const taskCall = (verb, ...args) => js(`window.archiveDesktop.tasks[${JSON.stringify(verb)}](...${JSON.stringify([vaultId, ...args])})`);
 
-  await window.loadURL(runtime.origin);
-  await until(`(() => {
-    const card = [...document.querySelectorAll('.vs-card')].find(card => card.querySelector('b')?.textContent === 'Reading fixture');
-    if (card && !card.disabled) { card.click(); return true; }
-    return false;
-  })()`, 'opening the fixture vault');
-  await click('Process and triage', '.vf-places');
+  const openProcess = async () => {
+    await window.loadURL(runtime.origin);
+    await until(`(() => {
+      const card = [...document.querySelectorAll('.vs-card')].find(card => card.querySelector('b')?.textContent === 'Reading fixture');
+      if (card && !card.disabled) { card.click(); return true; }
+      return false;
+    })()`, 'opening the fixture vault');
+    await click('Process and triage', '.vf-places');
+  };
+  await openProcess();
+  const offered = async () => (await taskCall('models')).models.filter(model => model.source === 'polyscriptor');
+  assert.deepEqual(await offered(), [], 'Local only hides both loopback servers.');
   await click('New task');
   await select('.pt-task-main select:has(option[value="read_text"])', 'read_text');
+  await until(`[...document.querySelectorAll('.pt-task-needs select option')].some(option =>
+    option.disabled && option.textContent.includes('not offered while this vault is Local only'))`, 'the withheld connections are listed');
+  await until(`(() => {
+    const toggle = [...document.querySelectorAll('label input[type=checkbox]')]
+      .find(input => input.closest('label').textContent.trim() === 'Local only');
+    if (!toggle || !toggle.checked || toggle.disabled) return false;
+    toggle.click();
+    return true;
+  })()`, 'turning off Local only in the fixture vault');
+  await until(`window.archiveDesktop.tasks.models(${JSON.stringify(vaultId)})
+    .then(answer => answer.models.filter(model => model.source === 'polyscriptor').length === 2)`,
+  'both readers offered after saving the policy');
+  await click('Back to worklist', '.pt-task-main');
+  await until(`[...document.querySelectorAll('.pt-row .pt-name')].some(name => name.textContent === 'Read text on pictures and scanned pages') &&
+    ![...document.querySelectorAll('.pt-row .pt-name')].some(name => name.textContent === 'Read scanned text')`, 'the Read text worklist row');
+  await click('Set up Read text', '[data-outcome="starter:scans"]');
+  await until(`document.querySelector('.pt-task-main')?.textContent.includes('Output: Read text') &&
+    !!document.querySelector('.pt-task-needs select')`, 'the Read text starter form');
+  await click('Back to worklist');
+  await click('New task');
+  await select('.pt-task-main select:has(option[value="read_text"])', 'read_text');
+  await until(`!document.querySelector('[data-requirement]') &&
+    document.querySelector('.pt-task').textContent.includes('Choose a model to try a sample or save the task.') &&
+    document.querySelector('.pt-task-needs button.pri')?.disabled`, 'choose a model with no setup warning');
   await select('.pt-task-needs label:first-of-type select', models[0].id.split('/')[0]);
   await select('.pt-task-needs label:last-of-type select', `${models[0].source}:${models[0].id}`);
+  await until(`document.querySelector('.pt-task-needs button.pri')?.textContent === 'Run on 2 pictures'`,
+    'the run button names the picture scope');
   const samplePath = `[...document.querySelectorAll('.pt-task-main select option')].find(option => option.value.endsWith('/sample.png'))?.value`;
   await until(samplePath, 'the sample in the vault');
   const picture = await js(samplePath);
@@ -132,27 +211,124 @@ async function compare({ window, runtime, support, root }) {
   assert.equal(rasterCount(), 0, 'Back releases the first comparison raster.');
   await firstReading();
   await select('.pt-recognition-controls select', JSON.stringify([models[1].source, models[1].id]));
-  await click('Compare another model');
-  await until(`document.querySelector('[aria-labelledby="sample-candidate-B"]')?.textContent.includes('Cobalt harbour')`, 'the second reading');
+  const b = '[aria-labelledby="sample-candidate-B"]';
+  const failureMarker = path.join(root, 'reader-b-fails');
+  const uploads = async model => (await fs.readFile(path.join(root, 'fake-http.log'), 'utf8')).trim().split('\n')
+    .map(line => JSON.parse(line)).filter(([reader, method, route]) =>
+      reader === model && method === 'POST' && route === '/api/image/upload').length;
+  const firstUploadCount = await uploads('reader-a');
+  await click('Read with this model', b);
+  await until(`document.querySelector(${JSON.stringify(b)})?.textContent.includes('Not sent. You said no to sending this page to Fixture desk 2.')`, 'declined Reading B');
+  assert.equal(await uploads('reader-b'), 0);
+  await fs.writeFile(failureMarker, 'fail');
+  await click('Ask again', b);
+  await until(`[...document.querySelectorAll(${JSON.stringify(b + ' button')})].some(button => !button.disabled && button.textContent === 'Try again')`, 'failed Reading B');
+  assert.equal(await uploads('reader-b'), 1);
+  await fs.rename(failureMarker, path.join(root, 'reader-b-failed'));
+  await click('Try again', b);
+  await until(`document.querySelector(${JSON.stringify(b)})?.textContent.includes('Cobalt harbour')`, 'the second reading');
+  assert.equal(await uploads('reader-a'), firstUploadCount, 'Retrying leaves Reading A and its upload untouched.');
+  assert.equal(await uploads('reader-b'), 2);
+  assert.equal(rasterCount(), 1, 'Both sides and their retries share one prepared page.');
   assert.ok(await js(`document.querySelector('[aria-labelledby="sample-candidate-A"]')?.textContent.includes('Amber lighthouse')`));
   const [task] = await taskCall('list');
   assert.equal(task.output.kind, 'read_text');
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
-  await click('Use this one', '[aria-labelledby="sample-candidate-B"]');
+  await click('Use this model for the task', '[aria-labelledby="sample-candidate-B"]');
   assert.deepEqual((await taskCall('get', task.id)).model, models[0], 'Selecting B stays in the draft.');
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
 
-  await click('Run on this page');
-  await click('Review 1 proposal');
+  await readTextWords('.pt-recognition-sample');
+  await key('P', ['meta', 'shift']);
+  await until(`!!document.querySelector('[aria-label="Find a command"]')`, 'command palette');
+  await js(`(() => {
+    const input = document.querySelector('[aria-label="Find a command"]');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, 'Run on this page');
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await until(`[...document.querySelectorAll('.command-row button')].some(button => button.textContent === 'Run on this page')`, 'the page command');
+  await key('Enter');
+  await until(`document.querySelector('.pt-running h2')?.textContent === 'Finished: 1 page read'`, 'finished heading');
+  await until(`document.querySelector('.pt-running aside .vs-btn.pri')?.textContent === 'Review 1 reading'`, 'Review as the primary action');
+  assert.ok(await js(`!document.querySelector('.pt-running').textContent.includes('Work in progress')`));
+  await click('Review 1 reading', '.pt-running aside');
   await until(`document.querySelector('[aria-label="Review results"]')?.textContent.includes('Cobalt harbour')`, 'B in Review');
+  await until(`(() => {
+    const image = document.querySelector('[aria-label="Review results"] img')?.getBoundingClientRect();
+    const reading = document.querySelector('.tq-proposal')?.getBoundingClientRect();
+    return image?.width >= 480 && reading?.left > image.right;
+  })()`, 'the full-width original beside the reading');
+  assert.equal(await js(`document.querySelectorAll('.aw-bar, .mx-fbar').length`), 2, 'Only the two existing bars sit above Review.');
+  await readTextWords('[aria-label="Review results"]');
+  await until(`[...document.querySelectorAll('.tq-list .tq-tag')].some(tag => tag.textContent === 'Waits for review')`, 'the reading waiting state');
   const pending = (await taskCall('reviewItems', task.id)).items;
   assert.deepEqual(pending.map(item => item.path), [picture], 'Only the sampled picture reached Review.');
   assert.deepEqual((await taskCall('itemRecord', picture)).accepted, []);
-  await click('Accept reading');
+  await click('Accept this reading');
+  await until(`(() => {
+      const record = document.querySelector('[aria-label="Review results"] .tq-accepted');
+      return record?.querySelector('h4')?.textContent === 'In the record now' && record.textContent.includes('Cobalt harbour');
+    })()`, 'the current reading in Review');
+  assert.ok(await js(`document.querySelector('[aria-label="Review results"]').textContent.includes('Accepted. This reading is now in the record of sample.png')`));
+  assert.ok(await js(`!document.querySelector('[aria-label="Review results"]').textContent.includes('No reading of this picture has been accepted yet')`));
   await until(`window.archiveDesktop.tasks.itemRecord(${JSON.stringify(vaultId)}, ${JSON.stringify(picture)})
     .then(record => record.accepted.some(entry => entry.text === 'Cobalt harbour\\nPaper boat'))`, 'the accepted reading');
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
+  await click('Open sample.png in Files', '.tq-current');
+  await until(`document.querySelector('.sr .rp-facts')?.textContent.includes('Reader B')`, 'provenance in Files');
+  assert.deepEqual(await js(`[...document.querySelectorAll('.sr .rp-facts:first-child dt')].map(node => node.textContent)`),
+    ['Model', 'Connection', 'Where it ran', 'Read on']);
+  assert.doesNotMatch(await js(`document.querySelector('.sr .sr-entry').innerText`), /[0-9a-f]{16,}/i);
+  window.webContents.focus();
+  await js(`document.querySelector('.sr .rp-more summary').focus()`);
+  await key('Tab');
+  await until(`document.activeElement.textContent === 'Show lines'`, 'Tab reaches Show lines');
+  await click('Show lines', '.sr');
+  await until(`document.querySelectorAll('svg.px-overlay polygon, svg.px-overlay polyline').length === 2`, 'two line positions on the original');
+  await js(`document.querySelector('.sr .px-review button[aria-pressed="true"]').focus()`);
+  await key('Tab');
+  await until(`document.activeElement.textContent.includes('Cobalt harbour') &&
+    !!document.querySelector('svg.px-overlay g:first-child.focused')`, 'Tab reaches and highlights the first line');
+  await key('Tab');
+  await until(`document.activeElement.textContent.includes('Paper boat') &&
+    !!document.querySelector('svg.px-overlay g:nth-child(2).focused')`, 'Tab reaches and highlights the second line');
+  await openProcess();
+  await until(`!!document.querySelector('.pt-list[aria-label="Work on this archive"] [data-last-work]') &&
+    !document.querySelector('.pt-complete')`, 'a one-page run returns to the worklist after its receipt loads');
+  const second = await taskCall('create', {
+    name: 'Try the other reader', model: models[0], instruction: task.instruction,
+    scope: { type: 'item', path: picture }, output: { kind: 'read_text' }, review: true, schedule: 'manual',
+  });
+  const anotherRun = await taskCall('run', second.id);
+  assert.ok(anotherRun.runId, 'The fixture task starts through the normal permission path.');
+  await until(`window.archiveDesktop.tasks.reviewItems(${JSON.stringify(vaultId)}, ${JSON.stringify(second.id)})
+    .then(page => page.items.some(item => item.path === ${JSON.stringify(picture)}))`, 'the replacement reading');
+  await openProcess();
+  if (await js(`!!document.querySelector('.pt-complete')`)) await click('Back to worklist', '.pt-complete');
+  await click('Review 1 reading', '.pt-row');
+  await until(`document.querySelector('[aria-label="Review results"] .tq-proposal')?.textContent.includes('Amber lighthouse')`, 'the other reader in Review');
+  assert.ok(await js(`[...document.querySelectorAll('.tq-decide button')].some(button => button.textContent === 'Replace the accepted reading with this one')`));
+  await click('Keep the accepted reading, discard this one');
+  await until(`document.querySelector('.tq-current [role="status"]')?.textContent.includes('Discarded. The record of sample.png stays as it was.')`, 'the discard outcome');
+  assert.ok((await taskCall('itemRecord', picture)).accepted.some(entry => entry.text === 'Cobalt harbour\nPaper boat'));
   assert.deepEqual(await fs.readFile(path.join(originals, 'sample.png')), photo);
+  assert.deepEqual(questions.map(question => question.message), [
+    'Turn off Local only for Reading fixture?',
+    ...[1, 1, 2, 2, 2, 2, 1].map(desk => `Send sample.png to Fixture desk ${desk}?`),
+  ]);
+  assert.ok(questions.slice(1).every(question => question.detail.includes('the page may be passed on')));
+  await until(`(() => {
+    const toggle = [...document.querySelectorAll('label input[type=checkbox]')]
+      .find(input => input.closest('label').textContent.trim() === 'Local only');
+    if (!toggle || toggle.checked || toggle.disabled) return false;
+    toggle.click();
+    return true;
+  })()`, 'turning Local only back on');
+  await until(`window.archiveDesktop.tasks.models(${JSON.stringify(vaultId)})
+    .then(answer => answer.withheld?.length === 2)`, 'withheld offers after enabling Local only');
+  await openProcess();
+  await until(`[...document.querySelectorAll('.pt-row')].some(row => row.textContent.includes('Reader B · Fixture desk 2 · leaves this Mac · not offered while this vault is Local only') &&
+    !row.textContent.includes('ps-'))`, 'worklist names the saved model');
   return { readings: 2, queued: 1, acceptedThroughReview: 1 };
 }
 

@@ -9,7 +9,7 @@ import type { Coverage, EmbedCover, FindAnswer, FindHit, FindVault, Kind, WordCo
 export type SearchMethod = 'meaning' | 'words' | 'names';
 export const METHODS: { id: SearchMethod; label: string; reads: string }[] = [
   { id: 'meaning', label: 'By meaning', reads: 'Find related ideas in indexed text, pictures, sampled video frames and transcripts.' },
-  { id: 'words', label: 'Exact words', reads: 'The words as typed, in descriptions, notes, tags and transcripts of the records. Field coverage is reported with the results.' },
+  { id: 'words', label: 'Exact words', reads: 'The words as typed, in descriptions, recognised text, notes, tags and transcripts of the records. Field coverage is reported with the results.' },
   { id: 'names', label: 'File names', reads: 'File names in the chosen vaults. No text inside records is searched in this mode.' },
 ];
 

@@ -65,28 +65,28 @@ export function recordStructure(record: ItemRecord): string {
 
 // ---- the panel ----
 function Machine({ record }: { record: ItemRecord }) {
-  const imported = record.accepted.some(entry => entry.pageXml);
-  const label = imported ? 'Accepted results' : 'Accepted from models';
+  const model = record.accepted.some(entry => !entry.pageXml && entry.recognition?.method !== 'page_xml_import');
+  const label = model ? 'Accepted from models' : record.accepted.length ? 'Accepted results' : 'In the record';
   return <section className="sr-part" data-part="machine" aria-label={label}>
-    <h3>{label}{!imported && <span className="sr-by machine">Made by a model</span>}</h3>
+    <h3>{label}{model && <span className="sr-by machine">Made by a model</span>}</h3>
     {record.accepted.length === 0
-      ? <p className="sr-none">{record.pageXmlProposal ? 'No accepted reading.' : 'No accepted description. No model result has been added.'}</p>
+      ? <p className="sr-none">Nothing has been accepted for this {record.kind === 'image' ? 'picture' : 'file'} yet.</p>
       : record.accepted.map(entry => <div key={entry.field} className="sr-entry">
         <h4>{heading(entry.field)}</h4>
         {/* Plain text: rendered as a text node, never as markup. */}
         <p>{entry.recognition ? readingWords(entry.text, entry.recognition.unavailable) : entry.text}</p>
           {entry.recognition && (entry.recognition.stale ?? (record.original === 'changed')) && <p>Original changed since this reading.</p>}
           {entry.recognition?.stale === false && record.original === 'changed' && <p>This reading uses the current original.</p>}
-        {entry.recognition ? <RecognitionProvenance value={entry.recognition} /> : <small data-part="provenance">{sourceProvenance(entry)}</small>}
+        {entry.recognition ? <RecognitionProvenance value={entry.recognition} hasPositions={Boolean(entry.pageXml?.layout?.lines.some(line => line.polygon_px?.length || line.baseline_px?.length))} /> : <small data-part="provenance">{sourceProvenance(entry)}</small>}
       </div>)}
   </section>;
 }
 
-function Waiting({ pending, taskId, onReview }: { pending: number; taskId?: string; onReview?: (taskId?: string) => void }) {
+function Waiting({ pending, taskId, reading, onReview }: { pending: number; taskId?: string; reading?: boolean; onReview?: (taskId?: string) => void }) {
   if (!pending) return null;
   return <section className="sr-part sr-waiting" data-part="pending" aria-label="Waiting for review">
-    <p><b>{waitingWords(pending)}.</b> {pending === 1 ? 'It is not part of the record until you accept it.' : 'They are not part of the record until you accept them.'}</p>
-    {onReview && <button type="button" className="sr-btn" onClick={() => onReview(taskId)}><ListChecks size={14} aria-hidden="true" />Review proposal</button>}
+    <p><b>{reading ? pending === 1 ? '1 reading waits for review' : `${pending} readings wait for review` : waitingWords(pending)}.</b> {pending === 1 ? reading ? 'It is not in the record until you accept it.' : 'It is not part of the record until you accept it.' : 'They are not part of the record until you accept them.'}</p>
+    {onReview && <button type="button" className="sr-btn" onClick={() => onReview(taskId)}><ListChecks size={14} aria-hidden="true" />{reading ? 'Review reading' : 'Review proposal'}</button>}
   </section>;
 }
 
@@ -128,7 +128,7 @@ export function SourceRecord({ item, evidence, page }: { item: CollectionItem; e
         {staleCitation && <p className="sr-none" role="status">The cited reading is no longer current. Search again for the current reading.</p>}
         <Machine record={record} />
         {evidence.readingReview}
-        <Waiting pending={record.pending - (record.pageXmlProposal ? 1 : 0)} taskId={record.pendingTasks?.[0]?.taskId} onReview={onReview} />
+        <Waiting pending={record.pending - (record.pageXmlProposal ? 1 : 0)} taskId={record.pendingTasks?.[0]?.taskId} reading={record.pendingTasks?.[0]?.reading} onReview={onReview} />
         <Person record={record} />
         <Categories record={record} />
         {organisation}

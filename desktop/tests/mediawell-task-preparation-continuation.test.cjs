@@ -30,9 +30,33 @@ test('task-bound real planner and installer retain downloads, activate explicitl
  const before=await Promise.all(['A','B','C'].map(async id=>{const f=path.join(data,'sources',id+'.png');return{f,bytes:await fs.readFile(f),ino:(await fs.stat(f)).ino};}));
  const wheels=[await buildWheel(dir,{name:'mw-fixture-base',module:'mw_fixture_base'}),await buildWheel(dir,{name:'mw-fixture-search',module:'mw_fixture_search'})];
  let block=true,blocked=false;const requests=[];
- server=http.createServer(async(req,res)=>{const wheel=wheels.find(w=>'/'+w.filename===req.url);assert(wheel);requests.push(wheel.filename);res.writeHead(200,{'Content-Length':wheel.data.length});if(block&&wheel===wheels[1]){blocked=true;res.write(wheel.data.subarray(0,8));req.on('close',()=>res.destroy());}else res.end(wheel.data);});server.listen(0,'127.0.0.1');await once(server,'listening');const origin='http://127.0.0.1:'+server.address().port;
+ server=http.createServer((req,res)=>{
+   const wheel=wheels.find(w=>'/'+w.filename===req.url);
+   assert(wheel);
+   requests.push(wheel.filename);
+   // The GET can finish while the response is held. The client's abort closes the response.
+   req.resume();
+   res.writeHead(200,{'Content-Length':wheel.data.length});
+   if(block&&wheel===wheels[1]) res.write(wheel.data.subarray(0,8));
+   else res.end(wheel.data);
+ });
+ server.listen(0,'127.0.0.1');await once(server,'listening');const origin='http://127.0.0.1:'+server.address().port;
  // Catalogue URLs stay pinned. This fixture-only transport maps exactly those URLs to loopback.
- const transport=async(url,{signal})=>{const wheel=wheels.find(w=>w.source===url);assert(wheel);const response=await fetch(origin+'/'+wheel.filename,{signal});return{length:Number(response.headers.get('content-length')),body:response.body};};
+ const transport=async(url,{signal})=>{
+   const wheel=wheels.find(w=>w.source===url);
+   assert(wheel);
+   const response=await fetch(origin+'/'+wheel.filename,{signal});
+   const length=Number(response.headers.get('content-length'));
+   if(!block||wheel!==wheels[1]) return {length,body:response.body};
+   const body=(async function*(){
+     for await(const chunk of response.body){
+       yield chunk;
+       // Preparation has written the first bytes and is asking for the held remainder.
+       blocked=true;
+     }
+   })();
+   return {length,body};
+ };
  const manifest=manifestOf({base:[wheels[0]],local_search:[wheels[1]]});const models={embedding:{...task.requirements.embedding.model,files:['fixture.bin'],licence:'CC0-1.0'}};await writeCatalogue(resources,manifest,models);
  const environments=new RuntimeEnvironments({resources,support,spawnProcess:safeSpawn});environments.python=python;runtime.environments=environments;runtime.resources=resources;
  const {createRuntimeSetup}=await import('../mediawell-runtime-setup.mjs');setup=await createRuntimeSetup({runtime,support,catalogue:{manifest,models},settings:()=>({inference_mode:'local'}),transport,preparation:{python,uv,spawnProcess:safeSpawn,groupImports:{base:['mw_fixture_base'],local_search:['mw_fixture_search']}},measure:{computer:async()=>({os:'darwin',architecture:'arm64',osVersion:'26.5',pythonAbi:'cp312',backends:['cpu','mlx'],memoryBytes:17179869184,memoryPressure:'normal',libraryAvailable:true}),destination:async()=>({destinationRootId:'fixture',writable:true,freeBytes:1e12})}});

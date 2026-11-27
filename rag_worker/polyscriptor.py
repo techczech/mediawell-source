@@ -15,19 +15,18 @@ import httpx
 
 from . import task_ledger as ledger
 from .desktop_config import DesktopError, private_json
-from .local_vision import forwarding, listener, local_tcp_peers
+from .local_vision import forwarding
 from .recognition import MAX_TEXT, READ_TEXT, RecognitionLayout, recognition_result
 from .storage import DATA, DESKTOP
 from .read_text_consent import (
     AMBIGUOUS, REMOTE_UNCONFIRMED, AsyncReadTextTransport, check_resolution, policy, require_job, unsolicited_location,
 )
-from .task_models import ItemFailed, LEAVES, NOT_CONFIRMED, ModelInfo, ModelRef, ModelRefused, ModelUnavailable, ReadTextDestination, THIS_MAC, check_picture
+from .task_models import ItemFailed, LEAVES, NOT_CONFIRMED, ModelInfo, ModelRef, ModelRefused, ModelUnavailable, ReadTextDestination, check_picture, model_display
 
 SOURCE = 'polyscriptor'
 UPSTREAM_REVISION = '52524ed1f7b32c3b983e6533c442cbe197e34fb0'
 PROTOCOL = 'multiwell-polyscriptor-1'
 LOCAL_ENGINES = {'CRNN-CTC (PyLaia-inspired)', 'Kraken', 'Kraken 7 (PP-OCR)'}
-SERVER_PROCESSES = {'Python', 'python', 'python3', 'uvicorn', *(f'python3.{minor}' for minor in range(9, 16))}
 ORIGIN = re.compile(r'http://(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})')
 CONNECTION_ID = re.compile(r'ps-[a-f0-9]{32}')
 MODEL_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:+/-]{0,95}')
@@ -40,16 +39,14 @@ MAX_LINES = 1000
 MAX_MODELS = 40
 MAX_CONNECTIONS = 8
 
-LOCAL_ONLY = 'Use a Polyscriptor server running directly on this Mac at a numeric loopback address, such as http://127.0.0.1:8766.'
-INCOMPATIBLE = 'This server does not advertise the compatible Polyscriptor model-binding protocol. Check the server version.'
+EXTERNAL_SERVER = 'Polyscriptor server connections require permission to send pages, including at a loopback address.'
+INCOMPATIBLE = 'This server is not a version of Polyscriptor that MultiWell can use. Update Polyscriptor, then check again.'
 NOT_RUNNING = 'Polyscriptor could not be reached. Check that the server is running and try again.'
-WILDCARD_BINDING = 'Polyscriptor is listening on all interfaces. Start Polyscriptor with --host 127.0.0.1 and check again.'
-PEER_UNVERIFIED = 'MultiWell could not confirm that Polyscriptor runs on this Mac. Check for forwarded ports and tunnels, then try again.'
 SETTINGS_UNREADABLE = 'Saved Polyscriptor settings could not be read. Restore the settings file and reopen Settings.'
 NOT_READY = 'The selected Polyscriptor model is no longer ready. Prepare it on the server, then check the connection in Settings.'
-MISSING = 'The Polyscriptor selection changed. Check the connection in Settings and choose an offered model again.'
+MISSING = 'The server no longer offers this model. Check the connection in Settings, then choose a model again.'
 BAD_RESULT = 'Polyscriptor returned an invalid reading or layout. Check the server version and try again.'
-BAD_IDENTITY = 'Polyscriptor did not confirm the job, image and selected model identity.'
+BAD_IDENTITY = 'Polyscriptor answered for a different page or model than the one sent, so the reading was not kept. Check the connection in Settings and try again.'
 TIMED_OUT = 'The Polyscriptor job timed out. Check the server before trying another sample.'
 JOB_LOST = 'Polyscriptor stopped responding during the reading. Check the server before trying another sample.'
 KEY_UNAVAILABLE = 'The Polyscriptor key is unavailable in macOS Keychain. Reconnect the server in Settings.'
@@ -62,7 +59,7 @@ class ExchangeFailed(Exception):
 def local_origin(value):
     match = ORIGIN.fullmatch(value)
     if not match or int(match[1]) > 65535:
-        raise DesktopError(LOCAL_ONLY)
+        raise DesktopError('Enter a numeric loopback address for this saved Polyscriptor connection.')
     return value
 
 
@@ -90,23 +87,6 @@ def connection_origin(value, local, has_key=False):
     return origin
 
 
-def _listener(origin, *, wildcard=False):
-    host, port = local_origin(origin).removeprefix('http://').rsplit(':', 1)
-    return listener(int(port), SERVER_PROCESSES, host=host.strip('[]'), wildcard=wildcard)
-
-
-def _local_peer(origin):
-    owner = _listener(origin)
-    if not owner:
-        raise DesktopError(WILDCARD_BINDING if _listener(origin, wildcard=True) else NOT_RUNNING)
-    return owner
-
-
-def _confirm_local(owner, origin):
-    if not local_tcp_peers(owner, local_origin(origin).removeprefix('http://')):
-        raise DesktopError(PEER_UNVERIFIED)
-
-
 def _text(value, limit):
     return (isinstance(value, str) and 0 < len(value) <= limit and bool(value.strip())
             and all(ord(char) >= 32 and ord(char) != 127 and not 0xD800 <= ord(char) <= 0xDFFF for char in value))
@@ -122,6 +102,7 @@ def _object_id(value):
 
 
 def _model_ref(connection, model):
+    # The historical local flag remains part of saved task identity only.
     identity_fields = [connection['origin'], model['engine'], model['id'], model['version']]
     if connection['local'] is False:
         identity_fields.append('remote')
@@ -184,7 +165,8 @@ def history():
 
 
 def _snapshot(connection):
-    return connection | {'models': [model | {'ref': {'source': SOURCE, 'id': _model_ref(connection, model).id}}
+    return connection | {'local': False,
+                         'models': [model | {'ref': {'source': SOURCE, 'id': _model_ref(connection, model).id}}
                                     for model in connection['models']]}
 
 
@@ -207,13 +189,10 @@ def _record(rows, action, connection):
     private_json(_catalogue(), {'connections': rows, 'history': [*history(), entry][-100:]})
 
 
-async def _exchange(client, origin, method, route, *, seconds=CALL_SECONDS, check=None, owner=None, submission=False, **kwargs):
+async def _exchange(client, origin, method, route, *, seconds=CALL_SECONDS, check=None, submission=False, **kwargs):
     # A checked literal origin per request and fixed relative routes. No proxy,
     # redirects or decoded compressed responses from this independently run server.
     server_origin(origin)
-    if owner is not None and _listener(origin) != owner:
-        raise ExchangeFailed()
-
     async def receive():
         async with asyncio.timeout(seconds):
             async with client.stream(method, origin + route, **kwargs) as response:
@@ -297,7 +276,7 @@ async def _discover(client, origin, **bounds):
     except ExchangeFailed:
         raise DesktopError(NOT_RUNNING) from None
     if status in (401, 403):
-        raise DesktopError('Polyscriptor refused access. Check the API key for this local server.')
+        raise DesktopError('Polyscriptor refused access. Check the API key for this server.')
     if status != 200:
         raise DesktopError(INCOMPATIBLE)
     return _inventory(answer)
@@ -323,21 +302,22 @@ async def _saved_key(connection):
 
 
 def check(label, origin, local, key=None):
+    if local is True:
+        raise DesktopError(EXTERNAL_SERVER)
     origin = connection_origin(origin, local, key is not None)
     label = label.strip()
     if not _text(label, 80):
         raise DesktopError('Give the engine server a short connection name.')
 
     async def probe():
-        owner = _local_peer(origin) if local else None
-        if local:
-            _confirm_local(owner, origin)
         async with _client(key) as client:
-            return await _discover(client, origin, owner=owner)
+            return await _discover(client, origin)
     return {'label': label, 'origin': origin, 'local': local, 'has_key': key is not None, 'models': asyncio.run(probe())}
 
 
 def save(id, label, origin, local, has_key):
+    if local is True:
+        raise DesktopError(EXTERNAL_SERVER)
     origin = connection_origin(origin, local, has_key)
     state = _settings()
     if state is None:
@@ -355,7 +335,7 @@ def save(id, label, origin, local, has_key):
 
 def refresh(id):
     row = _connection(id)
-    models = check(row['label'], row['origin'], row['local'], asyncio.run(_saved_key(row)))['models']
+    models = check(row['label'], row['origin'], False, asyncio.run(_saved_key(row)))['models']
     updated = row | {'models': models}
     if updated != row:
         _record(connections() | {id: updated}, 'engine-server-checked', updated)
@@ -433,110 +413,90 @@ def _layout(answer, page):
                              ordered, tuple(line['id'] for line in ordered))
 
 
-async def _read(ref, request, connection, model):
-    origin, page = connection['origin'], request.page
-    clock = asyncio.get_running_loop().time
-    deadline = clock() + JOB_SECONDS
-    local = connection['local']
-    permit = request.page_permit
-    destination = _destination(connection, model)
-    if not local and permit is None or local and permit is not None:
-        raise ModelRefused(MISSING)
-    owner = _local_peer(origin) if local else None
+class _PageJob:
+    """One Polyscriptor page grant, with a fixed destination and job deadline."""
 
-    def current():
-        row, selected = _selected(ref)
-        if _destination(row, selected) != destination:
+    def __init__(self, ref, request, connection, model):
+        self.ref, self.request, self.connection, self.model = ref, request, connection, model
+        self.clock = asyncio.get_running_loop().time
+        self.deadline = self.clock() + JOB_SECONDS
+        self.permit = request.page_permit
+        # Every manually configured listener requires a page-bound grant.
+        if self.permit is None:
+            raise ModelRefused(NOT_CONFIRMED)
+        self.destination = _destination(connection, model)
+
+    def check(self):
+        if _destination(*_selected(self.ref)) != self.destination:
             raise ModelRefused(MISSING)
+        self.permit.check(self.destination)
+        if self.deadline <= self.clock():
+            raise ItemFailed(TIMED_OUT + ' ' + REMOTE_UNCONFIRMED)
 
-    def check():
-        current()
-        if permit:
-            permit.check(destination)
-        else:
-            request.checkpoint()
-        if deadline <= clock():
-            raise ItemFailed(TIMED_OUT + (' ' + REMOTE_UNCONFIRMED if permit else ''))
+    def exchange_seconds(self):
+        return min(CALL_SECONDS, self.deadline - self.clock())
 
-    async def send(method, path, *, ambiguous=False, **kwargs):
-        check()
+    async def send(self, client, method, path, *, ambiguous=False, **kwargs):
+        self.check()
         try:
-            status, answer = await _exchange(client, origin, method, path, seconds=min(CALL_SECONDS, deadline - clock()),
-                                             check=check, owner=owner, submission=permit is not None and ambiguous, **kwargs)
-            if permit and unsolicited_location(answer):
+            status, answer = await _exchange(client, self.destination.origin, method, path, seconds=self.exchange_seconds(),
+                                             check=self.check, submission=ambiguous, **kwargs)
+            if unsolicited_location(answer):
                 raise ExchangeFailed()
             return status, answer
         except ExchangeFailed:
-            if permit and ambiguous:
+            if ambiguous:
                 raise ItemFailed(AMBIGUOUS) from None
-            if clock() >= deadline:
-                raise ItemFailed(TIMED_OUT + (' ' + REMOTE_UNCONFIRMED if permit else '')) from None
-            if permit:
-                raise ModelUnavailable(JOB_LOST + ' Run again to resume checking this job. ' + REMOTE_UNCONFIRMED) from None
-            raise ItemFailed(JOB_LOST) from None
+            if self.clock() >= self.deadline:
+                raise ItemFailed(TIMED_OUT + ' ' + REMOTE_UNCONFIRMED) from None
+            raise ModelUnavailable(JOB_LOST + ' Run again to resume checking this job. ' + REMOTE_UNCONFIRMED) from None
 
-    check()
-    job = permit.job(destination) if permit else None
-    key = await _saved_key(connection)
-    check()
-    transport = AsyncReadTextTransport(permit.addresses) if permit else None
-    async with _client(key, transport=transport) as client:
-        live = await _discover(client, origin, seconds=min(CALL_SECONDS, deadline - clock()), check=check, owner=owner)
-        selected = next((row for row in live if _model_ref(connection, row) == ref), None)
-        if not selected or not selected['ready']:
-            raise ItemFailed(NOT_READY)
-        if job is None:
-            raster = page.read_raster()
-            check_picture(len(raster))
-            name = 'page.png' if page.mime == 'image/png' else 'page.jpg'
-            check()
-            if local:
-                _confirm_local(owner, origin)
-            else:
-                permit.upload(destination, raster)
-            status, uploaded = await send('POST', '/api/image/upload', ambiguous=True, files={'file': (name, raster, page.mime)})
-            if permit and 400 <= status < 500:
-                permit.reject()
-                raise ItemFailed('Polyscriptor refused the prepared page. Check the server and try again.')
-            size = (uploaded.get('width'), uploaded.get('height')) if isinstance(uploaded, dict) else ()
-            if (status != 200 or size != (page.width_px, page.height_px) or any(type(side) is not int for side in size)):
-                raise ItemFailed(AMBIGUOUS if permit else 'Polyscriptor could not use the prepared page. Check the server and try again.')
-            try:
-                image_id = _object_id(uploaded.get('image_id'))
-            except ItemFailed:
-                if permit:
-                    raise ItemFailed(AMBIGUOUS) from None
-                raise
-            if permit:
-                permit.submit(destination, image_id)
-            status, queued = await send('POST', '/api/v1/jobs', ambiguous=True, json={
-                'image_id': image_id, 'model_id': model['id'], 'model_version': model['version']})
-            refused = 'Polyscriptor refused the job. Check that the model is ready and the server has capacity.'
-            if permit and 400 <= status < 500:
-                permit.reject()
-                raise ItemFailed(refused)
-            if status != 202 or not isinstance(queued, dict):
-                raise ItemFailed(AMBIGUOUS if permit else refused)
-            try:
-                job_id = _object_id(queued.get('job_id'))
-            except ItemFailed:
-                if permit:
-                    raise ItemFailed(AMBIGUOUS) from None
-                raise
-            if permit:
-                permit.bind(image_id, job_id)
-        else:
-            image_id, job_id = job
+    async def submit(self, client):
+        page, model, permit, destination = self.request.page, self.model, self.permit, self.destination
+        raster = page.read_raster()
+        check_picture(len(raster))
+        name = 'page.png' if page.mime == 'image/png' else 'page.jpg'
+        self.check()
+        permit.upload(destination, raster)
+        status, uploaded = await self.send(client, 'POST', '/api/image/upload', ambiguous=True, files={'file': (name, raster, page.mime)})
+        if 400 <= status < 500:
+            permit.reject()
+            raise ItemFailed('Polyscriptor refused the prepared page. Check the server and try again.')
+        size = (uploaded.get('width'), uploaded.get('height')) if isinstance(uploaded, dict) else ()
+        if (status != 200 or size != (page.width_px, page.height_px) or any(type(side) is not int for side in size)):
+            raise ItemFailed(AMBIGUOUS)
+        try:
+            image_id = _object_id(uploaded.get('image_id'))
+        except ItemFailed:
+            raise ItemFailed(AMBIGUOUS) from None
+        permit.submit(destination, image_id)
+        status, queued = await self.send(client, 'POST', '/api/v1/jobs', ambiguous=True, json={
+            'image_id': image_id, 'model_id': model['id'], 'model_version': model['version']})
+        refused = 'Polyscriptor refused the job. Check that the model is ready and the server has capacity.'
+        if 400 <= status < 500:
+            permit.reject()
+            raise ItemFailed(refused)
+        if status != 202 or not isinstance(queued, dict):
+            raise ItemFailed(AMBIGUOUS)
+        try:
+            job_id = _object_id(queued.get('job_id'))
+        except ItemFailed:
+            raise ItemFailed(AMBIGUOUS) from None
+        permit.bind(image_id, job_id)
+        return (image_id, job_id), queued
+
+    async def poll(self, client, job, queued, key):
+        page, model, permit, destination = self.request.page, self.model, self.permit, self.destination
+        image_id, job_id = job
         path = '/api/v1/jobs/' + job_id
         raster_revision = page.raster_revision
         finished = False
         try:
-            if job is None and queued.get('status') != 'queued':
+            if queued is not None and queued.get('status') != 'queued':
                 raise ItemFailed(BAD_IDENTITY)
             while True:
-                if permit:
-                    permit.follow(destination, image_id, job_id)
-                status, answer = await send('GET', path)
+                permit.follow(destination, image_id, job_id)
+                status, answer = await self.send(client, 'GET', path)
                 if status in (403, 404):
                     raise ItemFailed('Polyscriptor no longer has this job. Check the server before trying another sample.')
                 if status != 200 or not isinstance(answer, dict):
@@ -547,7 +507,7 @@ async def _read(ref, request, connection, model):
                     raise ItemFailed(BAD_IDENTITY)
                 state = answer.get('status')
                 if state in ('queued', 'running'):
-                    await asyncio.sleep(min(POLL_SECONDS, max(0, deadline - clock())))
+                    await asyncio.sleep(min(POLL_SECONDS, max(0, self.deadline - self.clock())))
                     continue
                 finished = True
                 if state == 'error':
@@ -556,28 +516,40 @@ async def _read(ref, request, connection, model):
                     raise ItemFailed('The Polyscriptor server cancelled the reading.')
                 if state != 'done' or answer.get('engine') != model['engine'] or forwarding(answer):
                     raise ItemFailed(BAD_IDENTITY)
-                check()
+                self.check()
                 layout = _layout(answer, page)
                 if key and any(key in line['text'] for line in layout.lines):
                     raise ItemFailed(BAD_RESULT)
-                result = recognition_result(request, '\n'.join(line['text'] for line in layout.lines),
+                result = recognition_result(self.request, '\n'.join(line['text'] for line in layout.lines),
                     engine=f"Polyscriptor / {model['engine']}", engine_version=UPSTREAM_REVISION,
                     model_id=model['id'], model_name=model['name'], model_version=model['version'],
-                    method='engine', instruction_revision=PROTOCOL, connection_label=connection['label'],
-                    destination='This Mac' if local else origin)
+                    method='engine', instruction_revision=PROTOCOL, connection_label=self.connection['label'],
+                    destination=destination.origin)
                 return replace(result, payload=replace(result.payload, layout=layout))
         finally:
-            if local and not finished:
-                try:
-                    current()
-                    await _exchange(client, origin, 'DELETE', path, seconds=1, owner=owner)
-                except (DesktopError, ModelRefused, ExchangeFailed):
-                    pass
-
-            if permit and not finished and ledger.send_state(permit.send.run_id) == 'stopping':
+            if not finished and ledger.send_state(permit.send.run_id) == 'stopping':
                 # A credentialless job may be owned by the cookie on this client.
-                await _cancel_remote(client, permit.use.vault_id, permit.send.row, ref, permit.scope,
+                await _cancel_remote(client, permit.use.vault_id, permit.send.row, self.ref, permit.scope,
                                      image_id, job_id, destination, permit.send.unchanged, 'stopping')
+
+
+async def _read(ref, request, connection, model):
+    page_job = _PageJob(ref, request, connection, model)
+    page_job.check()
+    permit = page_job.permit
+    job = permit.job(page_job.destination)
+    key = await _saved_key(connection)
+    page_job.check()
+    transport = AsyncReadTextTransport(permit.addresses)
+    async with _client(key, transport=transport) as client:
+        live = await _discover(client, page_job.destination.origin, seconds=page_job.exchange_seconds(), check=page_job.check)
+        selected = next((row for row in live if _model_ref(connection, row) == ref), None)
+        if not selected or not selected['ready']:
+            raise ItemFailed(NOT_READY)
+        queued = None
+        if job is None:
+            job, queued = await page_job.submit(client)
+        return await page_job.poll(client, job, queued, key)
 
 
 async def _cancel_remote(client, vault_id, slot, ref, raw_scope, image_id, job_id, destination, unchanged, state):
@@ -615,7 +587,7 @@ def cancel_bound_job(vault_id, slot, unchanged):
         image_id, job_id = _object_id(slot['image_id']), _object_id(slot['job_id'])
         connection, model = _selected(ref)
         destination = _destination(connection, model)
-        if (connection['local'] or scope['output'] != READ_TEXT or scope['connection'] != asdict(destination)
+        if (scope['output'] != READ_TEXT or scope['connection'] != asdict(destination)
                 or policy(vault_id) != scope['policy']):
             return False
 
@@ -632,20 +604,23 @@ def cancel_bound_job(vault_id, slot, unchanged):
 
 
 class PolyscriptorSource:
+    def saved_read_text_models(self):
+        return [model_display(_model_ref(row, model), model['name'], row['label'], row['id'], model['engine'])
+                for row in connections().values() for model in row['models']]
+
     def listing(self, vault):
         try:
-            remote = bool(policy(vault))
+            policy(vault)
         except ModelRefused:
-            remote = False
-        return [_model_ref(row, model) for row in connections().values() if row['local'] or remote for model in row['models']]
+            return []
+        return [_model_ref(row, model) for row in connections().values() for model in row['models']]
 
     def info(self, ref):
         row, model = _selected(ref)
-        local = row['local']
-        return ModelInfo(model['name'], frozenset({'image'}), THIS_MAC if local else LEAVES,
-                         None if local else row['label'], outputs=frozenset({READ_TEXT}),
+        return ModelInfo(model['name'], frozenset({'image'}), LEAVES,
+                         row['label'], outputs=frozenset({READ_TEXT}),
                          recognition_version=model['version'],
-                         read_text_destination=None if local else _destination(row, model),
+                         read_text_destination=_destination(row, model),
                          recognition_connection={'id': row['id'], 'label': row['label'],
                                                  **{field: model[field] for field in ('engine', 'material', 'scripts')}})
 

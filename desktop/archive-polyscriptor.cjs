@@ -6,7 +6,7 @@ const CONNECTION = /^ps-[a-f0-9]{32}$(?![\s\S])/;
 const LOCAL = /^http:\/\/(?:127\.0\.0\.1|\[::1\]):([1-9][0-9]{0,4})$/;
 const REMOTE = /^https?:\/\/(?:[A-Za-z0-9][A-Za-z0-9.-]*|\[[0-9A-Fa-f:]+\])(?::[1-9][0-9]{0,4})?$(?![\s\S])/;
 const KEY = /^[A-Za-z0-9._~+/=:-]{8,1024}$(?![\s\S])/;
-const REFUSED = 'Use a Polyscriptor server running directly on this Mac at a numeric loopback address, such as http://127.0.0.1:8766.';
+const BAD_ORIGIN = 'Enter the HTTP or HTTPS origin of the Polyscriptor server.';
 const KEY_ERROR = 'The Polyscriptor key could not be saved in macOS Keychain.';
 const account = (id, origin) => id + '-' + createHash('sha256').update(origin).digest('hex').slice(0, 32);
 
@@ -24,16 +24,17 @@ function validOrigin(origin) {
 
 function polyscriptorKey(keychain) {
   return async ({ id, origin }) => {
-    if (typeof id !== 'string' || !CONNECTION.test(id) || !validOrigin(origin)) throw new TypeError(REFUSED);
+    if (typeof id !== 'string' || !CONNECTION.test(id) || !validOrigin(origin)) throw new TypeError(BAD_ORIGIN);
     const key = await keychain.get(account(id, origin));
     return { key: typeof key === 'string' && KEY.test(key) ? key : null };
   };
 }
 
 function draft(input, BrowseRefused) {
-  if (input.local === true && !localOrigin(input.origin)) throw new BrowseRefused(REFUSED);
-  if (input.local !== true && input.local !== false) throw new BrowseRefused('Choose where this Polyscriptor server runs.');
-  if (!validOrigin(input.origin)) throw new BrowseRefused('Enter the HTTP or HTTPS origin of the Polyscriptor server.');
+  if (input.local !== false) {
+    throw new BrowseRefused('Polyscriptor server connections require permission to send pages, including at a loopback address.');
+  }
+  if (!validOrigin(input.origin)) throw new BrowseRefused(BAD_ORIGIN);
   if (input.key && !input.origin.startsWith('https://') && !localOrigin(input.origin)) {
     throw new BrowseRefused('Use HTTPS for an API key on a remote Polyscriptor server.');
   }

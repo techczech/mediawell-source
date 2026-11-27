@@ -110,7 +110,7 @@ export default function MediaWellApp() {
   const [findStart,setFindStart]=useState<FindStart|null>(null);
   const openedId=session.current?.view.vaultId;
   // Keep task progress alive while moving among vault screens.
-  const vaultWork=useModelWork(openedId ?? '');
+  const vaultWork=useModelWork(openedId ?? '',session.current?.view.localOnly);
   // Where Process and triage is: its worklist or one of its views. Opening the place shows the worklist; other places open a view directly.
   const [processView,setProcessView]=useState<ProcessView>(WORKLIST);
   const openProcess=(view: ProcessView=WORKLIST) => { setProcessView(view); setPlace('models'); };
@@ -185,11 +185,11 @@ export default function MediaWellApp() {
   // Your vaults is read again each time it is shown, and New vault reads the names already used.
   useEffect(() => { if(atHome||creating)
     void session.reload(); },[atHome,creating]); // eslint-disable-line react-hooks/exhaustive-deps
-  /** The starters ticked in New vault are saved as tasks of the new vault. */
+  /** Save the starters that already have a model. Read text opens from the worklist once a model can be chosen. */
   const saveStarters=async (vaultId: string,ids: string[]) => {
     const bridge=window.archiveDesktop?.tasks;
     const failed: string[]=[];
-    for(const starter of STARTERS.filter(entry => ids.includes(entry.id)&&entry.spec)) {
+    for(const starter of STARTERS.filter(entry => ids.includes(entry.id)&&entry.spec?.model.id)) {
       try { await bridge?.create(vaultId,starter.spec!); }
       catch { failed.push(starter.name); }
     }
