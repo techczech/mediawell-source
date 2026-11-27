@@ -402,8 +402,8 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
           : `Leaves this Mac for ${eligibleOffer?.recognition_connection?.label ?? need.provider ?? 'an external service'}. You are asked before every send.`}</p>}
         {withheldModel ? <div className="pt-notice warn" data-requirement>
           <p><b>This task cannot run while this vault {localOnlyLocked ? 'stays' : 'is'} Local only.</b></p>
-          <p>It uses {withheldModel.name} on {withheldModel.connection.label}, which leaves this Mac. Choose a model on this Mac below{localOnlyLocked ? '.' : ', or untick Local only at the top of this vault.'}</p>
-        </div> : missingConnection ? <p className="pt-notice warn" data-requirement>This task's model is no longer offered: its connection was removed in Settings. Choose another model below.</p>
+          <p>It uses {withheldModel.name} on {withheldModel.connection.label}, which leaves this Mac. Choose a model on this Mac above{localOnlyLocked ? '.' : ', or untick Local only at the top of this vault.'}</p>
+        </div> : missingConnection ? <p className="pt-notice warn" data-requirement>This task's model is no longer offered: its connection was removed in Settings. Choose another model above.</p>
           : ((work.loaded && !eligibleModels.length) || (spec.model.id && need.state === 'needs')) && <div className="pt-notice warn" data-requirement>
           <p>{spec.model.id && need.state === 'needs' ? eligibleOffer?.issue ?? 'This model is no longer offered. Choose another model.'
             : 'No Read text model is set up yet. Add a local model or an engine server in Settings, or start LM Studio or Ollama with a vision model.'}</p>

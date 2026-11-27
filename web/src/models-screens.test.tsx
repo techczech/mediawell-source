@@ -81,10 +81,11 @@ function world(name: string): World {
     emb: { kinds: { audio: { items: 220, embedded: 0, changed: 0, waiting: 220, places: 0, words: 0 }, image: { items: 610, embedded: 100, changed: 0, waiting: 510, places: 100, words: 0 }, pdf: { items: 260, embedded: 190, changed: 0, waiting: 70, places: 400, words: 120 }, document: { items: 190, embedded: 0, changed: 0, waiting: 190, places: 0, words: 0 } }, total: { items: 1280, embedded: 290, changed: 0, waiting: 990, places: 500, words: 120 }, removed: 0, compatible: true },
     plan: { items: 1280, toDo: { audio: 220, image: 510, pdf: 70, document: 190 }, coverage: null as never, blocked: null, model: { name: 'Recording search', status: 'ready', sizeBytes: 1.5 * GB, downloadBytes: 0 }, time: { measured: false, items: 990 }, runs: 'this-mac', leaves: false, rebuild: { needed: false, vectors: 500, cost: '' } },
   };
-  if (name === 'task-read-text' || name === 'task-read-text-retry') {
+  if (['task-read-text', 'task-read-text-retry', 'task-read-text-one-model'].includes(name)) {
     w.offered.push({ ...OCR, name: OCR_MODEL.name, reads: ['image'], runs: 'this-mac', provider: null, issue: null, outputs: ['read_text'] },
       { ...PS_MODEL, name: 'Church Slavonic', reads: ['image'], runs: 'this-mac', provider: null, issue: null, outputs: ['read_text'],
         recognition_connection: { id: PS_CONNECTION, label: 'Reading desk', engine: 'CRNN-CTC', material: [], scripts: [] } });
+    if (name === 'task-read-text-one-model') w.offered.pop();
     w.sample = { ...run('finished', 1, 0), mode: 'sample', runId: 'sample-one',
       candidates: [{ model: OCR, instruction: 'Read the picture' }], items: [{ path: 'synthetic/picture.jpg', candidate: 0, kind: 'image', state: 'done', reason: null,
         result: { text: '<b>Amber lighthouse</b>\nPaper boat', method: 'engine',
@@ -105,11 +106,15 @@ function world(name: string): World {
     w.offered.push({ source: 'openai', id: 'gpt-4o-mini', name: 'Fixture vision', reads: ['image'],
       runs: 'leaves-this-mac', provider: 'OpenAI', issue: null, outputs: ['read_text'] });
   }
-  if (name === 'task-read-text-withheld' || name === 'process-read-text-withheld') {
+  if (['task-read-text-withheld', 'process-read-text-withheld', 'task-read-text-removed'].includes(name)) {
     w.withheld = [{ ...PS_MODEL, name: 'Church Slavonic', connection: { id: PS_CONNECTION, label: 'Reading desk' },
       engine: 'CRNN-CTC', reason: 'local-only' }];
     w.tasks = [task('Read the notices', ['image'], PS_MODEL, { output: { kind: 'read_text', field: 'read_text' },
       modelLabel: { name: 'Church Slavonic', connection: 'Reading desk' } })];
+    if (name === 'task-read-text-removed') {
+      w.withheld = [];
+      w.tasks[0].modelLabel = null;
+    }
   }
   if (name === 'task-polyscriptor') {
     w.localOnly = false;
@@ -624,7 +629,7 @@ function draw(scene: string) {
     onMakeSearchable={() => { calls.push('makeSearchable?'); }} onReviewCategories={id => { calls.push(`triage:${id}`); }} />);
   else if (scene.startsWith('explore-')) wrap(<ExploreHarness browse={exploreBrowse()} shell={shellOf()} initial={scene === 'explore-names' ? 'canal' : scene === 'explore-none' ? 'zeppelin' : 'bridge'}
     initialMethod={scene === 'explore-words' ? 'words' : scene === 'explore-names' ? 'names' : 'meaning'} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}`); }} onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
-  else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-') || scene.startsWith('compare-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : scene === 'task-read-text-withheld' ? { at: 'task', taskId: 'read-the-notices' } : scene === 'task-waiting' ? { at: 'task', taskId: 'describe-pictures' } : ['task-read-text', 'task-read-text-retry'].includes(scene) ? { at: 'task' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : scene.startsWith('compare-') ? { at: 'compare', taskId: 'describe-pictures', runId: 'sample-one' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
+  else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-') || scene.startsWith('compare-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : ['task-read-text-withheld', 'task-read-text-removed'].includes(scene) ? { at: 'task', taskId: 'read-the-notices' } : scene === 'task-waiting' ? { at: 'task', taskId: 'describe-pictures' } : ['task-read-text', 'task-read-text-retry', 'task-read-text-one-model'].includes(scene) ? { at: 'task' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : scene.startsWith('compare-') ? { at: 'compare', taskId: 'describe-pictures', runId: 'sample-one' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
   else if (scene.startsWith('shelf-')) wrap(<ShelfScreen shell={shellOf()} focusId={null} onBack={() => { calls.push('back'); }} onProcessing={() => { calls.push('processing'); }} />);
   else wrap(<ExploreHarness browse={browseOf()} shell={shellOf()} initial={scene === 'find-this' ? 'interview' : 'attention and memory'} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}:${h?.place.start ?? h?.place.page ?? ''}`); }}
     onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${id.slice(-1)}:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
@@ -731,9 +736,12 @@ async function checks() {
     element.dispatchEvent(new Event('change', { bubbles: true }));
   };
   await scene('task-read-text-withheld', 'This task cannot run while this vault is Local only.');
+  check(text().includes('Choose a model on this Mac above'), 'The Local only notice points to the model list above');
   check([...document.querySelectorAll('select option')].some(option => (option as HTMLOptionElement).disabled &&
     option.textContent?.includes('Reading desk · leaves this Mac — not offered while this vault is Local only')),
     'Withheld connection appears only as a disabled option');
+  await scene('task-read-text-removed', "This task's model is no longer offered");
+  check(text().includes('Choose another model above.'), 'The removed connection notice points to the model list above');
   await scene('process-read-text-withheld', 'Church Slavonic · Reading desk · leaves this Mac · not offered while this vault is Local only');
   check(!text().includes(PS_CONNECTION), 'Worklist uses saved display names, without the model identifier');
   await scene('task-read-text-none', 'Define the work');
@@ -788,6 +796,8 @@ async function checks() {
   const comparison = () => document.querySelector('[aria-label="Try on a sample"]');
   const readyToCompare = await until(() => !!comparison()?.querySelector('img') && buttons('Use this model for the task').length === 1);
   check(readyToCompare, 'Comparison presents the source and Reading A alongside Reading B');
+  check(comparison()?.querySelector('select option')?.textContent?.trim() === 'Church Slavonic · Reading desk · this Mac',
+    'Compare with shows the model, connection and place');
   check(comparison()?.textContent?.includes('second.jpg') === true, 'Comparison identifies the selected picture');
   check(comparison()?.textContent?.includes('<b>Amber lighthouse</b>\nPaper boat') === true && !comparison()?.querySelector('p b'),
     'Comparison preserves literal model text and line breaks');
@@ -840,6 +850,16 @@ async function checks() {
   } else {
     check(false, 'The comparison offers the PDF reading and can queue the chosen model on that page');
   }
+  await scene('task-read-text-one-model', 'Define the work');
+  select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
+  await delay(60);
+  select(document.querySelector<HTMLSelectElement>('.pt-task-needs label:first-of-type select')!, 'local');
+  await delay(60);
+  select(document.querySelector<HTMLSelectElement>('.pt-task-needs label:last-of-type select')!, `${OCR.source}:${OCR.id}`);
+  await delay(60);
+  await click('Try on a sample');
+  check(await until(() => comparison()?.textContent?.includes('Add another Read text model in Settings to compare.') === true),
+    'Reading B says what to add when there is no second model');
   await scene('task-read-text-retry', 'Define the work');
   select(document.querySelector<HTMLSelectElement>('.pt-task-main select')!, 'read_text');
   await delay(60);
@@ -1285,8 +1305,9 @@ async function checks() {
   narrowReview.remove();
   const facts = document.querySelector('.tq-proposal .rp-facts');
   check([...facts?.querySelectorAll('dt') ?? []].map(node => node.textContent).join(',') === 'Model,Connection,Where it ran,Read on' &&
-    facts?.textContent?.includes('Left this Mac, to Fixture desk') === true && facts.textContent.includes('26 Nov 2026'),
-    'Engine reading provenance names the connection and where it ran');
+    facts?.textContent?.includes('Left this Mac, to Fixture desk') === true && facts.textContent.includes(
+      new Date('2026-11-26').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })),
+    'Engine reading provenance names the connection, where it ran and the local date');
   check(document.querySelector<HTMLDetailsElement>('.tq-proposal details')?.open === false &&
     document.querySelector('.tq-proposal details [title="' + 'a'.repeat(40) + '"]')?.textContent === 'aaaaaaaa',
     'Versions are shortened under the closed disclosure');

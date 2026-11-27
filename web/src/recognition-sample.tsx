@@ -119,7 +119,7 @@ export function RecognitionSample({ sample, target, primary, original, offers, s
         selected={!!selected && keyOf(selected) === primaryKey} choose={() => choose(primary)}
         stop={busyA ? stop : undefined} retry={retryable(a, statusA) ? () => compare(primary) : undefined} />
       <Reading letter="B" item={b} offer={compared ? offerOf(compared) : undefined} busy={busy}
-        status={compared ? statusB : alternatives.length ? 'Choose a model to read the same page.' : 'Add another eligible model in Settings to compare.'}
+        status={compared ? statusB : alternatives.length ? 'Choose a model to read the same page.' : 'Add another Read text model in Settings to compare.'}
         selected={!!selected && !!compared && keyOf(selected) === keyOf(compared)}
         choose={() => { if (compared) choose(compared); }} stop={busyB ? stop : undefined}
         retry={compared && retryable(b, statusB) ? () => compare(compared) : undefined}>
@@ -129,7 +129,8 @@ export function RecognitionSample({ sample, target, primary, original, offers, s
               onChange={event => setWanted(event.target.value)}>
               {!alternatives.length && <option value="" />}
               {alternatives.map(offer => <option key={keyOf(offer)} value={keyOf(offer)}>
-                {[offer.name, offer.recognition_connection?.engine, offer.recognition_connection?.label ?? offer.provider, offer.runs === 'leaves-this-mac' ? 'Leaves this Mac' : null].filter(Boolean).join(' · ')}
+                {[offer.name, offer.recognition_connection?.label ?? offer.provider,
+                  offer.runs === 'leaves-this-mac' ? 'leaves this Mac' : 'this Mac'].filter(Boolean).join(' · ')}
               </option>)}
             </select>
           </label>

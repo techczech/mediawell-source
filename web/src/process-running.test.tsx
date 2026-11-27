@@ -50,12 +50,13 @@ function world(name: string): World {
   if (name.startsWith('running-read-')) {
     const variant = name.slice('running-read-'.length);
     const done = variant === 'finished' || variant === 'failed' ? 1 : 0;
+    const single = variant === 'one-page' || variant === 'one-picture';
     w.tasks[0].name = 'Read pages';
     w.tasks[0].output = { kind: 'read_text', field: 'read_text' };
-    w.tasks[0].scope = { type: 'kind', kinds: ['pdf'] };
+    w.tasks[0].scope = { type: 'kind', kinds: [variant === 'one-picture' ? 'image' : 'pdf'] };
     w.cover.kinds.pdf = { items: 3, recorded: 0, fields: {}, waiting: done, waitingBy: { 'describe-pictures': done } };
     w.tasks[0].lastRun = run(variant === 'active' ? 'running' : 'finished', done, variant === 'active' ? 3 : 0, {
-      total: 3, skipped: variant === 'nothing-new' ? 3 : 0, failed: variant === 'failed' ? 2 : 0,
+      total: single ? 1 : 3, skipped: single ? 1 : variant === 'nothing-new' ? 3 : 0, failed: variant === 'failed' ? 2 : 0,
     });
   }
   if (name === 'running-active' || name === 'running-narrow') w.summary = summary({});
@@ -212,6 +213,8 @@ async function checks() {
     ['finished', 'Finished: 1 page read', '1 reading waits for your review. Nothing is in the record until you accept it.', 'Review 1 reading'],
     ['failed', 'Finished: 1 page read, 2 could not be read', '2 pages could not be read. 1 reading waits for your review.', 'See the 2 pages that failed'],
     ['nothing-new', 'Nothing new to read', 'All 3 pages already have a reading from this model. No page was read again.', 'Back to worklist'],
+    ['one-page', 'Nothing new to read', 'This page already has a reading from this model. It was not read again.', 'Back to worklist'],
+    ['one-picture', 'Nothing new to read', 'This picture already has a reading from this model. It was not read again.', 'Back to worklist'],
   ]) {
     await scene(`running-read-${variant}`, () => document.querySelector('.pt-running h2')?.textContent === heading, heading);
     check(!notice || document.querySelector('.pt-running [role="status"]')?.textContent === notice, `${variant}: notice`);
