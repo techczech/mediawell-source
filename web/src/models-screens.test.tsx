@@ -1288,11 +1288,23 @@ async function checks() {
     const screen = fixture.querySelector('.tq')!;
     const image = screen.querySelector('img')!.getBoundingClientRect();
     const reading = screen.querySelector('.tq-proposal')!.getBoundingClientRect();
-    const controls = [...screen.querySelectorAll('button')].map(button => button.textContent);
-    const ordered = ['Canal-01.jpg', 'Open original', 'Accept this reading', 'Discard this reading'].map(label => controls.indexOf(label));
+    const reviewControls = ['Canal-01.jpg', 'Open original', 'Accept this reading', 'Discard this reading'];
+    const focusOrder = [...screen.querySelectorAll<HTMLButtonElement>('button')]
+      .filter(button => !button.disabled && button.tabIndex >= 0 && button.getClientRects().length &&
+        fixture.defaultView?.getComputedStyle(button).visibility === 'visible' &&
+        !button.closest('[inert]'))
+      // Positive tab indices take precedence. Buttons with index zero stay in tree order.
+      .sort((a, b) => (a.tabIndex || Infinity) - (b.tabIndex || Infinity))
+      .map(button => button.textContent?.trim())
+      .filter(label => reviewControls.includes(label ?? ''));
     check(screen.scrollWidth <= screen.clientWidth && reading.left >= image.right && image.width >= (width === 1440 ? 480 : 300),
       `Review original and reading fit side by side at ${width}px`);
-    check(ordered[0] >= 0 && ordered.every((index, i) => i === 0 || index > ordered[i - 1]), `Review button order at ${width}px`);
+    check(focusOrder.join('|') === reviewControls.join('|'), `Review tab order at ${width}px (${focusOrder.join(', ')})`);
+    const heading = screen.querySelector('h2')!.getBoundingClientRect();
+    const bars = [...fixture.querySelectorAll('.mw-top, .aw-bar, .mx-fbar, .vf-places')]
+      .filter(bar => bar.getClientRects().length && bar.getBoundingClientRect().bottom <= heading.top);
+    check(bars.filter(bar => !bars.some(other => other !== bar && other.contains(bar))).length <= 2,
+      `At most two bars above Review results at ${width}px`);
   };
   reviewGeometry(document, 1440);
   const narrowReview = document.createElement('iframe');
@@ -1322,13 +1334,16 @@ async function checks() {
     document.querySelector('.tq-accepted')?.textContent?.includes('Earlier reading') === true, 'discard keeps the earlier reading');
   for (const state of ['accepted', 'last']) {
     await scene(`triage-reading-${state}`, 'Accept this reading');
+    check(document.querySelector('.tq-accepted p')?.textContent === 'No reading of this picture has been accepted yet.',
+      `reading ${state}: the record is empty before accepting`);
     await click('Accept this reading');
     check(await until(() => text().includes('Accepted. This reading is now in the record of Canal-01.jpg, and Exact words can find it.') &&
       text().includes(state === 'last' ? 'Every reading of this task has been reviewed.' : '1 reading still waits for review.')),
       `reading ${state}: the outcome names the next step`);
-    check(document.querySelector('.tq-accepted')?.textContent?.includes('Cobalt harbour') === true &&
-      enabled('Open Canal-01.jpg in Files') && enabled(state === 'last' ? 'Back to worklist' : 'Next reading'),
-      `reading ${state}: the record is refreshed and the next action is available`);
+    check(document.querySelector('.tq-accepted p')?.textContent === 'Cobalt harbour',
+      `reading ${state}: In the record now shows the saved text after the queue refreshes`);
+    check(enabled('Open Canal-01.jpg in Files') && enabled(state === 'last' ? 'Back to worklist' : 'Next reading'),
+      `reading ${state}: the next action is available`);
   }
 
   await scene('triage-pending', 'Does this belong in the record?');

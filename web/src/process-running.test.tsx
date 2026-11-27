@@ -54,6 +54,7 @@ function world(name: string): World {
     w.tasks[0].name = 'Read pages';
     w.tasks[0].output = { kind: 'read_text', field: 'read_text' };
     w.tasks[0].scope = { type: 'kind', kinds: [variant === 'one-picture' ? 'image' : 'pdf'] };
+    if (variant === 'one-picture') w.cover.kinds.image = { items: 1, recorded: 1, fields: {}, waiting: 0 };
     w.cover.kinds.pdf = { items: 3, recorded: 0, fields: {}, waiting: done, waitingBy: { 'describe-pictures': done } };
     w.tasks[0].lastRun = run(variant === 'active' ? 'running' : 'finished', done, variant === 'active' ? 3 : 0, {
       total: single ? 1 : 3, skipped: single ? 1 : variant === 'nothing-new' ? 3 : 0, failed: variant === 'failed' ? 2 : 0,

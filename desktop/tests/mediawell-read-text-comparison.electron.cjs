@@ -335,21 +335,26 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
     const reading = document.querySelector('.tq-proposal')?.getBoundingClientRect();
     return image?.width >= 480 && reading?.left > image.right;
   })()`, 'the full-width original beside the reading');
-  assert.equal(await js(`document.querySelectorAll('.aw-bar, .mx-fbar').length`), 2, 'Only the two existing bars sit above Review.');
+  const topBars = await js(`(() => {
+    const heading = document.querySelector('[aria-label="Review results"] h2').getBoundingClientRect();
+    const bars = [...document.querySelectorAll('.mw-top, .aw-bar, .mx-fbar, .vf-places')]
+      .filter(bar => bar.getClientRects().length && bar.getBoundingClientRect().bottom <= heading.top);
+    return bars.filter(bar => !bars.some(other => other !== bar && other.contains(bar))).map(bar => bar.className);
+  })()`);
+  assert.deepEqual(topBars, ['aw-bar', 'mx-fbar'], 'Only the two existing bars sit above Review results.');
   await readTextWords('[aria-label="Review results"]');
   await until(`[...document.querySelectorAll('.tq-list .tq-tag')].some(tag => tag.textContent === 'Waits for review')`, 'the reading waiting state');
   const pending = (await taskCall('reviewItems', task.id)).items;
   assert.deepEqual(pending.map(item => item.path), [picture], 'Only the sampled picture reached Review.');
   assert.deepEqual((await taskCall('itemRecord', picture)).accepted, []);
   await click('Accept this reading');
-  await until(`(() => {
-      const record = document.querySelector('[aria-label="Review results"] .tq-accepted');
-      return record?.querySelector('h4')?.textContent === 'In the record now' && record.textContent.includes('Cobalt harbour');
-    })()`, 'the current reading in Review');
-  assert.ok(await js(`document.querySelector('[aria-label="Review results"]').textContent.includes('Accepted. This reading is now in the record of sample.png')`));
-  assert.ok(await js(`!document.querySelector('[aria-label="Review results"]').textContent.includes('No reading of this picture has been accepted yet')`));
-  await until(`window.archiveDesktop.tasks.itemRecord(${JSON.stringify(vaultId)}, ${JSON.stringify(picture)})
-    .then(record => record.accepted.some(entry => entry.text === 'Cobalt harbour\\nPaper boat'))`, 'the accepted reading');
+  await until(`document.querySelector('[aria-label="Review results"] [data-decision-status]')
+    ?.textContent.includes('Accepted. This reading is now in the record of sample.png')`, 'the saved outcome in Review');
+  const [accepted] = (await taskCall('itemRecord', picture)).accepted.filter(entry => entry.field === 'read_text');
+  assert.equal(accepted?.text, 'Cobalt harbour\nPaper boat');
+  assert.equal(await js(`document.querySelector('[aria-label="Review results"] .tq-accepted h4')?.textContent`), 'In the record now');
+  assert.equal(await js(`document.querySelector('[aria-label="Review results"] .tq-accepted p')?.textContent`), accepted.text,
+    'In the record now shows the saved reading after the queue refreshes.');
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
   await click('Open sample.png in Files', '.tq-current');
   await until(`document.querySelector('.sr .rp-facts')?.textContent.includes('Reader B')`, 'provenance in Files');
