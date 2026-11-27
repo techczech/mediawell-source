@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs/promises');
+const net = require('node:net');
 const path = require('node:path');
 const readline = require('node:readline');
 const { pathToFileURL } = require('node:url');
@@ -73,7 +74,86 @@ async function compare(context) {
   }
 }
 
-async function compareReadings({ window, runtime, support, root }, questions) {
+async function checkEngineSettings(window, host, readyOrigin) {
+  const closedPort = await new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const port = server.address().port;
+      server.close(error => error ? reject(error) : resolve(port));
+    });
+  });
+  assert.equal(await window.webContents.executeJavaScript("window.archiveDesktop.openSettings('models')"), true);
+  const settings = host.settingsWindow();
+  assert.equal(settings.isVisible(), false);
+  const js = code => settings.webContents.executeJavaScript(code);
+  const wait = async (code, description) => {
+    const deadline = Date.now() + 15_000;
+    do {
+      if (await js(code)) return;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    } while (Date.now() < deadline);
+    assert.fail(`Settings did not show ${description}.`);
+  };
+  const section = '[data-purpose="engine-servers"]';
+  const form = section + ' .mw-recognition-add';
+  const click = label => wait(`(() => {
+    const button = [...document.querySelectorAll('${section} button')].find(button => !button.disabled &&
+      button.textContent === ${JSON.stringify(label)});
+    if (button) button.click();
+    return !!button;
+  })()`, label);
+  const fill = values => js(`(() => {
+    const inputs = document.querySelectorAll('${form} input');
+    const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    for (const [index, value] of Object.entries(${JSON.stringify(values)})) {
+      set.call(inputs[index], value);
+      inputs[index].dispatchEvent(new Event('input', { bubbles: true }));
+    }
+  })()`);
+  try {
+    await wait('document.readyState === "complete"', 'the Models window');
+    await click('Add engine server…');
+    await wait(`!!document.querySelector('${form}')`, 'the engine server form');
+    assert.ok(await js(`document.querySelector('${form}').textContent.includes(
+      'MultiWell asks you before every page it sends to this server, wherever the server runs, including at an address on this Mac. A vault set to Local only cannot use it.')`));
+    assert.equal(await js(`document.querySelector('${form} select') === null`), true);
+    const fields = await js(`[...document.querySelectorAll('${form} label')].map(label => {
+      const { width, top } = label.getBoundingClientRect();
+      return { width, top };
+    })`);
+    assert.equal(fields.length, 3);
+    assert.ok(fields.every(field => field.width >= 300));
+    assert.equal(new Set(fields.map(field => field.top)).size, 3);
+    await fill({ 0: 'Fixture desk 1', 1: `http://127.0.0.1:${closedPort}` });
+    await click('Check connection');
+    await wait(`document.querySelector('${form} [role="alert"]')?.textContent ===
+      'Polyscriptor could not be reached. Check that the server is running and try again.'`, 'the connection refusal');
+    assert.ok(await js(`(() => {
+      const save = [...document.querySelectorAll('${form} button')].find(button => button.textContent === 'Save connection');
+      return save.disabled && document.querySelector('${form} [role="alert"]').getBoundingClientRect().top >=
+        save.getBoundingClientRect().bottom;
+    })()`));
+    await fill({ 1: readyOrigin });
+    await click('Check connection');
+    await wait(`document.querySelector('${form} [role="status"]')?.textContent ===
+      'Connected. 1 model is ready on this server.'`, 'the ready model notice');
+    assert.ok(await js(`(() => {
+      const buttons = [...document.querySelectorAll('${form} button')];
+      const save = buttons.find(button => button.textContent === 'Save connection');
+      const check = buttons.find(button => button.textContent === 'Check again');
+      return !save.disabled && check && getComputedStyle(save).backgroundColor !== getComputedStyle(check).backgroundColor;
+    })()`));
+    await click('Save connection');
+    await wait(`document.querySelector('${section} article small')?.textContent ===
+      ${JSON.stringify(`Polyscriptor · ${readyOrigin} · asks before every page`)}`, 'the saved connection');
+    return (await js("window.mediawellModels.polyscriptor('list')")).connections[0].models[0].ref;
+  } finally {
+    settings.destroy();
+  }
+}
+
+async function compareReadings({ window, runtime, sharedShell, support, root }, questions) {
   const originals = path.join(root, 'originals');
   const record = path.join(root, 'record');
   await fs.mkdir(originals);
@@ -86,15 +166,6 @@ async function compareReadings({ window, runtime, support, root }, questions) {
   await registerKeptVault(support, { id: vaultId, name: 'Reading fixture', folder: originals, record });
 
   const origins = await readers(runtime, root);
-  const models = [];
-  for (const [index, origin] of origins.entries()) {
-    const response = await runtime.request('/api/desktop/polyscriptor/save', {
-      method: 'POST', body: { id: 'ps-' + String(index + 1).repeat(32), label: `Fixture desk ${index + 1}`, origin, local: false },
-    });
-    assert.equal(response.status, 200, 'The engine must verify the fixture reader.');
-    const saved = await response.json();
-    models.push(saved.models[0].ref);
-  }
   const js = async code => {
     try {
       return await window.webContents.executeJavaScript(code);
@@ -155,6 +226,12 @@ async function compareReadings({ window, runtime, support, root }, questions) {
     await click('Process and triage', '.vf-places');
   };
   await openProcess();
+  const firstModel = await checkEngineSettings(window, sharedShell.host, origins[0]);
+  const secondResponse = await runtime.request('/api/desktop/polyscriptor/save', {
+    method: 'POST', body: { id: 'ps-' + '2'.repeat(32), label: 'Fixture desk 2', origin: origins[1], local: false },
+  });
+  assert.equal(secondResponse.status, 200, 'The engine must verify the second fixture reader.');
+  const models = [firstModel, (await secondResponse.json()).models[0].ref];
   const offered = async () => (await taskCall('models')).models.filter(model => model.source === 'polyscriptor');
   assert.deepEqual(await offered(), [], 'Local only hides both loopback servers.');
   await click('New task');

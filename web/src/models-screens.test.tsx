@@ -34,6 +34,7 @@ import { GENERIC_REASON, UNKNOWN_REASON, type FailedItem, type ReasonFilter, typ
 import './session-styles.css';
 import './archive-desktop.css';
 import './mediawell-views.css';
+import settingsStyles from './mediawell-settings-window.css?inline';
 
 const respond = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } });
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
@@ -585,7 +586,11 @@ function draw(scene: string) {
   window.mediawellModels.polyscriptor = scene === 'models-polyscriptor' ? (async (action: string, input?: object) => {
     if (action === 'list') return { connections: [] };
     calls.push(`engine-server:${action}:${JSON.stringify(input)}`);
-    const checked = { ...input, has_key: false, models: PS_INVENTORY };
+    if (action === 'refresh' || (action === 'check' && (input as { label: string }).label === 'Offline desk')) {
+      throw new Error('BrowseRefused: Polyscriptor could not be reached. Check that the server is running and try again.');
+    }
+    const models = (input as { label: string }).label === 'Unprepared desk' ? PS_INVENTORY.map(model => ({ ...model, ready: false })) : PS_INVENTORY;
+    const checked = { ...input, has_key: false, models };
     return action === 'save' ? { ...checked, id: PS_CONNECTION } : checked;
   }) as NonNullable<typeof window.mediawellModels.polyscriptor> : undefined;
   let transkribus: { id: string; email: string; models: { id: string; name: string }[] } | null = null;
@@ -613,7 +618,7 @@ function draw(scene: string) {
   const wrap = (child: React.ReactNode) => root!.render(<div className="mw-app mw-view-folder" style={{ height: '100vh' }}>{child}</div>);
   if (scene.startsWith('triage-')) wrap(<ModelsHarness start={{ at: 'triage', taskId: scene.startsWith('triage-reading-') ? 'read-pictures' : 'describe-pictures' }} onShelf={() => {}} onProcessing={() => {}} />);
   else if (scene.startsWith('failures-')) wrap(<ModelsHarness start={{ at: 'failures', taskId: 'describe-pictures', ...(scene === 'failures-run' ? { runId: 'run1' } : {}) }} onShelf={() => {}} onProcessing={() => {}} />);
-  else if (scene.startsWith('models-')) wrap(<ModelsSettingsPage />);
+  else if (scene.startsWith('models-')) root.render(<><style>{settingsStyles}</style><ModelsSettingsPage /></>);
   else if (scene.startsWith('searchable-')) wrap(<ModelsHarness start={{ at: 'searchable' }} onShelf={() => {}} onProcessing={() => {}} />);
   else if (ORG) wrap(<ExploreHarness browse={exploreBrowse()} shell={shellOf()} initial="" onOpenHere={it => { calls.push(`openHere:${it.name}`); }} onOpenElsewhere={() => {}}
     onMakeSearchable={() => { calls.push('makeSearchable?'); }} onReviewCategories={id => { calls.push(`triage:${id}`); }} />);
@@ -667,18 +672,46 @@ async function checks() {
 
   await scene('models-polyscriptor', 'Add engine server');
   await click('Add engine server…');
-  check(!buttons('Check connection')[0].disabled && buttons('Save connection')[0].disabled,
-    'Engine server requires a check before saving');
-  const engineForm = document.querySelector('[data-purpose="engine-servers"]')!;
-  check(!engineForm.querySelector('select') && text().includes('Engine servers are unavailable in Local only vaults.'),
-    'Settings explains the send rule and offers no local classification');
-  setValue(engineForm.querySelector('input')!, 'Reading desk');
+  const engineSection = document.querySelector('[data-purpose="engine-servers"]')!;
+  const engineForm = engineSection.querySelector('.mw-recognition-add')!;
+  const fieldBounds = [...engineForm.querySelectorAll('label')].map(label => label.getBoundingClientRect());
+  check(fieldBounds.length === 3 && fieldBounds.every(rect => rect.width >= 300) &&
+    new Set(fieldBounds.map(rect => rect.top)).size === 3, 'Engine server labels are full-width and stacked in Settings');
+  check(!engineForm.querySelector('select') && engineForm.textContent?.includes(
+    'MultiWell asks you before every page it sends to this server, wherever the server runs, including at an address on this Mac. A vault set to Local only cannot use it.') === true,
+    'The standing notice explains the send rule inside the form');
+  const nameInput = engineForm.querySelector('input')!;
+  check(nameInput.value === '' && nameInput.placeholder === 'For example: Polyscriptor on my desk' &&
+    buttons('Check connection')[0].disabled && buttons('Save connection')[0].disabled,
+    'Engine server needs a name and a check before saving');
+  setValue(nameInput, 'Offline desk');
   await click('Check connection');
-  check(text().includes('Church Slavonic') && text().includes('Ready when checked'), 'Check shows the offered model and readiness');
+  const refusal = engineForm.querySelector('[role="alert"]');
+  check(refusal?.textContent === 'Polyscriptor could not be reached. Check that the server is running and try again.' &&
+    refusal.getBoundingClientRect().top >= buttons('Save connection')[0].getBoundingClientRect().bottom &&
+    buttons('Save connection')[0].disabled, 'Check refusal appears below the form actions');
+  setValue(nameInput, 'Unprepared desk');
+  await click('Check connection');
+  check(engineForm.querySelector('[role="status"]')?.textContent ===
+    'Connected, but no model is ready. Prepare a model that reads full pages on the server, then check again.' &&
+    buttons('Save connection')[0].disabled, 'A server with only unready models cannot be saved from the form');
+  setValue(nameInput, 'Reading desk');
+  await click('Check connection');
+  check(engineForm.querySelector('[role="status"]')?.textContent === 'Connected. 1 model is ready on this server.' &&
+    engineForm.textContent?.includes('CRNN-CTC · checkpoint-1 · reads full pages · handwriting · Cyrillic · Ready') === true,
+    'Check shows the offered model and readiness');
+  check(buttons('Check again').length === 1 && !buttons('Save connection')[0].disabled &&
+    getComputedStyle(buttons('Save connection')[0]).backgroundColor !== getComputedStyle(buttons('Check again')[0]).backgroundColor,
+    'Saving becomes the primary action after a successful check');
   await click('Save connection');
-  check(text().includes('Leaves this Mac') && calls.some(call => call.startsWith('engine-server:save:') &&
+  const savedServer = engineSection.querySelector('article')!;
+  check(savedServer.querySelector('small')?.textContent === 'Polyscriptor · http://127.0.0.1:8766 · asks before every page' &&
+    calls.some(call => call.startsWith('engine-server:save:') &&
     call.includes('Reading desk') && call.includes('127.0.0.1:8766') && call.includes('"local":false')),
-    'Save labels a loopback engine server as an external destination');
+    'The saved row explains the page permission rule and the form still sends local: false');
+  await click('Check connection');
+  check(!!savedServer.querySelector('[role="alert"]') && !engineSection.querySelector(':scope > [role="alert"]'),
+    'A saved server check refusal belongs to that row');
 
   await scene('models-read-text', 'Add local Read text model');
   await click('Add local Read text model…');
