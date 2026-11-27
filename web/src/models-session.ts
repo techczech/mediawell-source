@@ -107,7 +107,9 @@ export function useModelWork(vaultId: string, localOnly?: boolean) {
   /** Run the task's whole scope, or with `runId` resume only that run of it (a recovery view's Resume). */
   const run = (task: TaskRow, runId?: string) => act(`run:${task.id}`, async () => {
     const answer = runId === undefined ? await bridge!.run(vaultId, task.id) : await bridge!.run(vaultId, task.id, runId);
-    if (currentVault.current === vaultId && answer.cancelled) setNote('Nothing was sent, and the task did not run.');
+    if (currentVault.current === vaultId && answer.cancelled) setNote(answer.timedOut
+      ? 'The question about sending this page timed out, so nothing was sent. Choose Resume to be asked again.'
+      : 'Nothing was sent, and the task did not run.');
   });
   /** Retry exactly these failed items of one run, after the person reviewed them in Choose files. */
   const retry = (taskId: string, runId: string | null, paths: string[]) => act(`retry:${taskId}`, async () => {

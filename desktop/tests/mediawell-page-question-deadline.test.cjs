@@ -119,3 +119,41 @@ test('a whole run question has no two-minute limit', async () => {
   await authority.run(VAULT, 'task');
   assert.deepEqual(calls, ['askRun', 'grantSend']);
 });
+
+test('a look at a page preparation that fails at the transport still records the expiry', async () => {
+  const { createTaskAuthority } = await tasks();
+  const { calls, runtime, vaults } = engine({ askSample: { preparing: true, runId: RUN, pageOnly: true, view: { runId: RUN, state: 'preparing' } },
+    askStatus: () => { throw new Error('The engine did not answer in time.'); }, expireSend: EXPIRED });
+  const dialog = { showMessageBox: async () => assert.fail('nothing is asked') };
+  const authority = createTaskAuthority({ runtime, vaults, dialog, pollMs: 1, pageAskMs: 1000 });
+  const answer = await PAGE_ASKS[1][1](authority);
+  assert.equal(answer.timedOut, true);
+  assert.deepEqual(calls, ['askSample', 'askStatus', 'expireSend']);
+});
+
+test('a page run resumed by its run id is timed like any page question', async () => {
+  const { createTaskAuthority } = await tasks();
+  const { calls, runtime, vaults } = engine({ askRun: { ...ASKED, pageOnly: true }, expireSend: EXPIRED, grantSend: { runId: RUN, state: 'starting' } });
+  let late;
+  const dialog = { showMessageBox: (_window, options) => {
+    assert.ok(options.signal, 'the page question can be closed');
+    return new Promise(resolve => { late = () => resolve({ response: 1 }); });
+  } };
+  const authority = createTaskAuthority({ runtime, vaults, dialog, pollMs: 1, pageAskMs: 30 });
+  const answer = await authority.run(VAULT, 'task', RUN);
+  assert.equal(answer.timedOut, true);
+  late();
+  await wait(20);
+  assert.deepEqual(calls, ['askRun', 'expireSend']);
+});
+
+test('a page run resumed by its run id while it prepares is held to the same limits', async () => {
+  const { createTaskAuthority } = await tasks();
+  const preparing = { preparing: true, runId: RUN, pageOnly: true, view: { runId: RUN, state: 'preparing' } };
+  const { calls, runtime, vaults } = engine({ askRun: preparing, askStatus: preparing, expireSend: EXPIRED });
+  const dialog = { showMessageBox: async () => assert.fail('nothing is asked') };
+  const authority = createTaskAuthority({ runtime, vaults, dialog, pollMs: 2, pageAskMs: 30 });
+  const answer = await authority.run(VAULT, 'task', RUN);
+  assert.equal(answer.timedOut, true);
+  assert.equal(calls.at(-1), 'expireSend');
+});

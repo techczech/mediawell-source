@@ -273,24 +273,41 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     return send(id, 'grantSend', { runId: asked.runId, nonce: asked.nonce });
   }
 
+  // A look at a preparation about one page that has to end by `end`. A look that fails or does not come back in
+  // time is LATE, like the deadline itself; only a vault that is no longer open is passed on as it is.
+  const look = (id, runId, end) => Date.now() >= end ? Promise.resolve(LATE)
+    : within(call(id, 'askStatus', { runId }), end - Date.now()).catch(error => {
+      if (error?.message === AWAY) throw error;
+      return LATE;
+    });
+
   // A worker is reading what would leave, which can take a while, so the window has its answer
   // already. The question comes up here when the worker knows. A run that ends says so itself.
+  // A question about one page keeps its two-minute limits here too.
   function follow(id, runId) {
     if (following.has(runId)) return;
     following.add(runId);
-    const look = async () => {
+    const end = Date.now() + pageAskMs;
+    let page = false;
+    const glance = async () => {
       let going = true;
       if (!asking) {
         asking = true;
         try {
-          const seen = await call(id, 'askStatus', { runId });
+          const seen = page ? await look(id, runId, end) : await call(id, 'askStatus', { runId });
+          if (seen === LATE) { going = false; await expired(id, runId).catch(() => null); return; }
+          page ||= seen?.pageOnly === true;
           going = seen?.preparing === true;
-          if (seen?.asks === true) await question(id, seen);
-        } catch { going = false; } finally { asking = false; }
+          if (going && page && Date.now() >= end) { going = false; await expired(id, runId).catch(() => null); return; }
+          if (seen?.asks === true) await question(id, seen, page ? pageAskMs : null);
+        } catch { going = false; } finally {
+          asking = false;
+          if (!going) following.delete(runId);
+        }
       }
-      if (going) setTimeout(look, pollMs).unref?.(); else following.delete(runId);
+      if (going) setTimeout(glance, pollMs).unref?.(); else following.delete(runId);
     };
-    setTimeout(look, pollMs).unref?.();
+    setTimeout(glance, pollMs).unref?.();
   }
 
   // What the engine asks, then the person's answer, then the verb. Only one question at a time: a
@@ -306,14 +323,15 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
       const comparison = ask === 'askSample' && (args.sampleTarget?.compare === true ||
         typeof args.sampleTarget?.compareRunId === 'string');
       // A question about one page holds the latch, so it has a deadline: for its preparation, then for the answer.
-      const pageOnly = args.sampleRunId !== undefined || comparison;
+      // The engine says which questions are about one page, so a page run resumed by its id is timed too.
+      const pageOnly = args.sampleRunId !== undefined || comparison || asked?.pageOnly === true;
       if (asked?.preparing === true && pageOnly) {
         const { runId } = asked;
         const end = Date.now() + pageAskMs;
         do {
           await new Promise(resolve => setTimeout(resolve, Math.min(pollMs, Math.max(0, end - Date.now()))));
           stillAsking(id, epoch);
-          const seen = Date.now() < end ? await within(call(id, 'askStatus', { runId }), end - Date.now()) : LATE;
+          const seen = await look(id, runId, end);
           stillAsking(id, epoch);
           if (seen === LATE) return (await expired(id, runId)).result;
           asked = seen;
@@ -323,7 +341,7 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
       }
       if (asked?.preparing === true) { follow(id, asked.runId); return { ...asked.view, preparing: true }; }
       if (asked?.asks !== true) return asked?.expired ? { ...asked.view, cancelled: true, timedOut: true } : asked?.view ?? go();
-      const { result, epoch: answerEpoch } = await question(id, asked, pageOnly ? pageAskMs : null);
+      const { result, epoch: answerEpoch } = await question(id, asked, pageOnly || asked.pageOnly === true ? pageAskMs : null);
       stillAsking(id, answerEpoch);
       return result;
     } finally { asking = false; }

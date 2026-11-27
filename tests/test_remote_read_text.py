@@ -16,8 +16,9 @@ from unittest.mock import patch
 import httpx
 from PIL import Image
 
-from rag_worker import recognition, task_ledger, task_models, task_runner, task_sources
+from rag_worker import recognition, task_ledger, task_models, task_run_control, task_runner, task_sources
 from rag_worker.read_text_consent import AMBIGUOUS, REMOTE_UNCONFIRMED
+from rag_worker.desktop_config import DesktopError
 from rag_worker.task_store import TaskError
 from rag_worker.vault_index import indexes
 from tests import test_polyscriptor as fixture
@@ -597,8 +598,7 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         _, allowed = ask_for(model_b)
         with self.assertRaises(TaskError):
             self.confirm(declined)
-        # A stale reply cancels the current question rather than granting it.
-        _, allowed = ask_for(model_b)
+        # A stale reply neither grants nor cancels the newer question about this page.
         failing.mode = 'error'
         self.confirm(allowed)
         self.assertEqual(self.work(sample)['failed'], 1)
@@ -779,7 +779,7 @@ class RemoteReadText(fixture.PolyscriptorFixture):
             self.assertIsNone(self.result(run)['result'])
 
 
-OLD_ASK = '2026-01-01T00:00:00Z'   # long past: an ask made then is over two minutes old
+OLD_ASK = '2026-01-01T00:00:00Z'   # a wall-clock time long past, for the record only
 
 
 class PageQuestionDeadline(fixture.PolyscriptorFixture):
@@ -795,9 +795,8 @@ class PageQuestionDeadline(fixture.PolyscriptorFixture):
 
     def test_late_yes_after_two_minutes_neither_asks_again_nor_sends(self):
         task = self.task(self.add())
-        with patch.object(task_ledger, '_now', return_value=OLD_ASK):
-            sample, question = self.page_question(task)
-        with self.assertRaisesRegex(TaskError, 'timed out'):
+        sample, question = self.page_question(task)
+        with self.later(), self.assertRaisesRegex(TaskError, 'timed out'):
             self.confirm(question)
         self.assertEqual(self.asked(sample), 'expired')
         late = self.verb('askStatus', runId=sample)
@@ -818,9 +817,8 @@ class PageQuestionDeadline(fixture.PolyscriptorFixture):
         self.assertEqual(len(self.server.uploads), 1)
 
         # A page run from the chosen reading is held to the same two minutes.
-        with patch.object(task_ledger, '_now', return_value=OLD_ASK):
-            page_run, asked = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=sample)
-        with self.assertRaisesRegex(TaskError, 'timed out'):
+        page_run, asked = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=sample)
+        with self.later(), self.assertRaisesRegex(TaskError, 'timed out'):
             self.confirm(asked)
         self.assertEqual(self.verb('status', runId=page_run)['state'], 'stopped')
         self.assertTrue(self.verb('askStatus', runId=page_run)['ended'])
@@ -853,11 +851,76 @@ class PageQuestionDeadline(fixture.PolyscriptorFixture):
         self.assertEqual(self.asked(sample), 'expired')
         self.assertEqual(self.server.uploads, [])
 
+    def later(self, seconds=121):
+        """The engine's own elapsed-time clock moves on; the wall clock does not (or goes back)."""
+        from time import monotonic
+        start = monotonic()
+        return patch.object(task_run_control, 'monotonic', create=True, side_effect=lambda: start + seconds + (monotonic() - start))
+
+    def test_a_yes_after_two_minutes_is_refused_even_if_the_wall_clock_went_back(self):
+        task = self.task(self.add())
+        sample, question = self.page_question(task)
+        with self.later(), patch.object(task_ledger, '_now', return_value=OLD_ASK):
+            with self.assertRaisesRegex(TaskError, 'timed out'):
+                self.confirm(question)
+        self.assertEqual(self.asked(sample), 'expired')
+        self.assertEqual(self.server.uploads, [])
+
+    def test_a_stopping_worker_cannot_leave_an_answerable_question(self):
+        task = self.task(self.add())
+        prepared = self.verb('askSample', taskId=task['id'], sampleTarget={'path': self.path, 'compare': True})
+        sample = prepared['runId']
+        self.manager.is_busy = True
+
+        def slow_stop():
+            raise DesktopError('The owned worker is still stopping. Wait briefly, then retry.')
+
+        with patch.object(self.manager, 'stop', side_effect=slow_stop):
+            try:
+                self.verb('expireSend', runId=sample)
+            except (TaskError, DesktopError):
+                pass
+        self.assertEqual(self.asked(sample), 'expired', 'expiry is recorded before waiting for the worker')
+        # The worker finishes its preparation after all: no question can come of it.
+        self.manager.is_busy = False
+        task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
+        late = self.verb('askStatus', runId=sample)
+        self.assertNotIn('nonce', late)
+        self.assertFalse(late.get('asks'))
+        self.assertEqual(self.server.uploads, [])
+
+    def test_a_stale_yes_does_not_cancel_a_newer_page_question(self):
+        task = self.task(self.add())
+        sample, stale = self.page_question(task)
+        fresh = self.verb('askStatus', runId=sample)
+        self.assertNotEqual(fresh['nonce'], stale['nonce'])
+        with self.assertRaises(TaskError):
+            self.confirm(stale)
+        self.assertEqual(self.asked(sample), 'asked', 'the newer question is still open')
+        self.confirm(fresh)
+        self.assertEqual(self.work(sample)['done'], 1)
+        self.assertEqual(len(self.server.uploads), 1)
+
+    def test_every_entry_point_says_when_a_question_is_about_one_page(self):
+        task = self.task(self.add())
+        prepared = self.verb('askSample', taskId=task['id'], sampleTarget={'path': self.path, 'compare': True})
+        self.assertTrue(prepared['pageOnly'])
+        task_runner.run_job(self.manager.started[-1], lambda: False, lambda **_: None)
+        question = self.verb('askStatus', runId=prepared['runId'])
+        self.assertTrue(question['pageOnly'])
+        self.confirm(question)
+        self.assertEqual(self.work(prepared['runId'])['done'], 1)
+        # A page run interrupted before upload and resumed by its run id is still a page question.
+        page_run = self.verb('askRun', taskId=task['id'], sampleRunId=prepared['runId'])
+        self.assertTrue(page_run['pageOnly'])
+        whole = self.verb('askRun', taskId=task['id'])
+        self.assertFalse(whole.get('pageOnly'))
+
     def test_a_whole_run_question_has_no_two_minute_limit(self):
         task = self.task(self.add())
-        with patch.object(task_ledger, '_now', return_value=OLD_ASK):
-            run, question = self.prepare(ask='askRun', taskId=task['id'])
-        self.confirm(question)
+        run, question = self.prepare(ask='askRun', taskId=task['id'])
+        with self.later():
+            self.confirm(question)
         self.assertEqual(self.work(run)['done'], 1)
         with self.assertRaises(TaskError):
             self.verb('expireSend', runId=run)

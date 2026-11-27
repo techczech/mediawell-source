@@ -1,9 +1,9 @@
 """Task admission, run ownership, failure recovery and scheduling."""
 
-from datetime import datetime, timezone
 import hashlib
 import json
 import secrets
+from time import monotonic
 
 from . import polyscriptor, task_ledger as ledger
 from .desktop_config import DesktopError
@@ -71,12 +71,24 @@ def _page_only(run):
     return bool(run['plan'].get('compare_readings')) or 'sample_of' in run['plan']
 
 
+# When each open page question was first given a nonce, on this engine's elapsed-time clock. The stored
+# time in the ledger is for the record only: a wall clock can move back. A question whose start this
+# engine does not know (it restarted since) counts as expired, so a yes for it is refused.
+_page_asked = {}
+
+
+def _page_question_shown(run_id):
+    _page_asked.setdefault(run_id, monotonic())
+
+
 def _ask_expired(run_id):
-    asked = ledger.send_asked_at(run_id)
-    if asked is None:
-        return False
-    shown = datetime.strptime(asked, '%Y-%m-%dT%H:%M:%SZ').replace(tzinfo=timezone.utc)
-    return (datetime.now(timezone.utc) - shown).total_seconds() > ASK_SECONDS
+    shown = _page_asked.get(run_id)
+    return shown is None or monotonic() - shown > ASK_SECONDS
+
+
+def _page_flag(run):
+    """Every reply about a question says whether it is about one page, so main can time it."""
+    return {'pageOnly': True} if _page_only(run) else {}
 
 
 class TaskRuns:
@@ -192,6 +204,7 @@ class TaskRuns:
         ledger.set_send_state(run_id, 'granted', 'preparing')
         if ledger.send_state(run_id) == 'expired':    # the person asked again
             ledger.drop_send(run_id)
+        _page_asked.pop(run_id, None)
         ledger.set_state(run_id, 'preparing')
         place, task = self.place, self._task_of(ledger.run(run_id))
         try:
@@ -203,18 +216,23 @@ class TaskRuns:
         return self._preparing(ledger.run(run_id))
 
     def _preparing(self, run):
-        return {'preparing': True, 'runId': run['id'], 'view': self._view(run)}
+        return {'preparing': True, 'runId': run['id'], 'view': self._view(run), **_page_flag(run)}
 
     def _question(self, run, task):
         """The prepared items, as main's question. Only this holds a nonce, and it goes no further."""
-        if _page_only(run) and _ask_expired(run['id']):
-            return self._expire(run)
+        if ledger.send_state(run['id']) == 'expired':    # no question, and no nonce, after expiry
+            return self._ended(run, expired=True)
+        if _page_only(run):
+            if ledger.send_state(run['id']) == 'asked' and _ask_expired(run['id']):
+                return self._expire(run)
+            _page_question_shown(run['id'])
         rows = ledger.send_rows(run['id'])
         nonce = secrets.token_hex(32)
         ledger.ask_send(run['id'], self._digest(nonce), _binding(run, rows))
         reading = task['output']['kind'] == READ_TEXT
         uploads = [row for row in rows if not reading or not row['sent']]
         if not uploads:    # no new upload: a known job can still need polling
+            _page_asked.pop(run['id'], None)
             ledger.grant_send(run['id'], self._digest(nonce), _binding(run, rows))
             self._launch(run['id'])
             return {'asks': False, 'view': self.status(run['id'])}
@@ -254,7 +272,7 @@ class TaskRuns:
             line = sends.setdefault((company, row['model']), {'company': company, 'model': row['model'], 'items': 0, 'kinds': set()})
             line['items'] += 1
             line['kinds'].add(row['kind'])
-        return {'asks': True, 'runId': run['id'], 'nonce': nonce, 'taskName': task['name'], 'items': len(uploads), 'leftOut': ledger.send_left_out(run['id']),
+        return {'asks': True, 'runId': run['id'], 'nonce': nonce, **_page_flag(run), 'taskName': task['name'], 'items': len(uploads), 'leftOut': ledger.send_left_out(run['id']),
                 **({'readText': True, 'subject': subject, 'retry': ledger.retried_page(run, uploads)} if reading else {}),
                 'sends': [line | {'kinds': sorted(line['kinds'])} for line in sends.values()]}
 
@@ -325,20 +343,26 @@ class TaskRuns:
         task = self._task_of(run)
         if run['state'] == 'asking' and plan_matches(run, task):
             return self._question(run, task)
-        return {'ended': True, 'view': self._view(run)}
+        return self._ended(run, expired=ledger.send_state(run['id']) == 'expired')
+
+    def _ended(self, run, expired=False):
+        return {'asks': False, 'ended': True, **({'expired': True} if expired else {}), **_page_flag(run), 'view': self._view(ledger.run(run['id']))}
 
     def grantSend(self, runId, nonce):
         """The person's yes, carried by main. It holds only for what they were shown: the rows are
         fixed, and each is proved again as it leaves, so nothing here reads an item."""
         run = self._own_settled_run(runId)
-        if _page_only(run) and _ask_expired(run['id']):
+        page = _page_only(run)
+        if page and (ledger.send_state(run['id']) == 'expired' or _ask_expired(run['id'])):
             self._expire(run)
             raise TaskError(ASK_EXPIRED)
         same = isinstance(nonce, str) and plan_matches(run, self._task_of(run))
         if not same or not ledger.grant_send(run['id'], self._digest(nonce), _binding(run, ledger.send_rows(run['id']))):
-            if ledger.send_state(run['id']) == 'asked':
+            # A stale yes about one page leaves the newer question open; it can only be answered with its own nonce.
+            if ledger.send_state(run['id']) == 'asked' and not page:
                 self.cancelSend(runId)
             raise TaskError(SEND_CHANGED)
+        _page_asked.pop(run['id'], None)
         self._launch(run['id'])
         return self.status(runId)
 
@@ -363,11 +387,16 @@ class TaskRuns:
     def _expire(self, run):
         """The wait for a yes about one page has ended. Its preparation stops if it is still going,
         no yes can answer it, and nothing starts. Asking again is a fresh question."""
-        if self._holds(run['id']):
-            self.manager.stop()
+        # Expiry is recorded first, so a preparation that finishes later, or a late look, finds it.
         ledger.expire_send(run['id'])
+        _page_asked.pop(run['id'], None)
         self._unanswered(run, ASK_EXPIRED)
-        return {'asks': False, 'ended': True, 'expired': True, 'view': self._view(ledger.run(run['id']))}
+        if self._holds(run['id']):
+            try:
+                self.manager.stop()
+            except DesktopError:
+                pass    # the worker finishes on its own; prepared_send refuses an expired question
+        return self._ended(run, expired=True)
 
     def expireSend(self, runId):
         """Main's deadline for the person's answer about one page has passed."""
@@ -375,7 +404,7 @@ class TaskRuns:
         if not _page_only(run):
             raise TaskError('Only a question about one page has a time limit.')
         if run['state'] not in ('asking', 'preparing'):
-            return {'asks': False, 'ended': True, 'expired': ledger.send_state(run['id']) == 'expired', 'view': self._view(run)}
+            return self._ended(run, expired=ledger.send_state(run['id']) == 'expired')
         return self._expire(run)
 
     # -- verbs
