@@ -88,7 +88,7 @@ function Single({ item, view, queue, outside, rootUnavailable, picture, text, ac
       {item.source === 'folder' && item.kind !== 'text' && item.kind !== 'unsupported' && <section className="mw-related" aria-label="Related material">
         <h4>Related material</h4>
         {link ? <>
-          <button type="button" className="mw-related-link" onClick={() => actions.onView('text')}><span className="mw-name" title={link.text.name}>{link.text.name ?? 'Linked text'}</span><small>{link.text.locationName ?? ''}{link.text.folder ? ` / ${link.text.folder}` : ''}</small></button>
+          <button type="button" className="mw-related-link" onClick={() => actions.onView('text')}><span className="mw-name" title={link.text.name ?? undefined}>{link.text.name ?? 'Linked text'}</span><small>{link.text.locationName ?? ''}{link.text.folder ? ` / ${link.text.folder}` : ''}</small></button>
           <small>{link.availability === 'available' ? link.remembered ? 'Remembered association · freshly validated sources' : 'Linked by you · Not remembered after this folder or MultiWell closes' : link.availability === 'changed' ? 'Linked text changed after it was linked' : 'Linked text is not available'}</small>
         </> : <>
           <small>{text.linkError ?? 'No accompanying text is linked.'}</small>
