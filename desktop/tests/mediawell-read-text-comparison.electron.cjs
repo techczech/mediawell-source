@@ -274,8 +274,22 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
       const firstPage = await taskCall('reviewItems', pdf.id);
       const pdfPath = firstPage.items[0].path;
       assert.ok(pdfPath.endsWith('/Tide notice.pdf'));
+      const large = pdfReview === 42;
+      let records;
+      if (large) {
+        const folder = pdfPath.split('/')[0];
+        execFileSync(runtime.spec.executable, [...runtime.spec.prefix, '-B', '-c', `
+from pathlib import Path
+import sys
+sys.path.insert(0, sys.argv[1])
+from tests.fixtures.review_count import seed_records
+seed_records(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], 1000, 0, sys.argv[5])
+`, repo, record, originals, folder, pdf.id], { env: runtime.spec.env });
+        records = (await fs.readdir(path.join(record, folder))).filter(name => name.endsWith('.md')).length;
+        assert.equal(records, 1001);
+      }
       const control = runtime.browseControl;
-      let releaseCoverage, pageHeld, reads = 0;
+      let releaseCoverage, pageHeld, countHeld, releaseCount, reads = 0;
       const held = new Promise(resolve => { releaseCoverage = resolve; });
       runtime.browseControl = function (route, payload) {
         if (route === 'task' && payload.verb === 'coverage') {
@@ -285,15 +299,26 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
         if (route === 'task' && payload.verb === 'reviewItems' && payload.args.offset && pageHeld) {
           return pageHeld.then(() => control.call(this, route, payload));
         }
+        if (route === 'task' && payload.verb === 'reviewCount' && countHeld) {
+          return countHeld.then(() => control.call(this, route, payload));
+        }
         return control.call(this, route, payload);
       };
       const header = () => js("document.querySelector('.tq-subhead')?.textContent");
-      const firstCount = 'Read the tide notice · 22 readings wait for review';
+      const firstCount = `Read the tide notice · ${pdfReview} readings wait for review`;
+      const waitForCount = () => until(async () => await header() === firstCount, firstCount);
+      const holdCount = () => { countHeld = new Promise(resolve => { releaseCount = resolve; }); };
+      const finishCount = () => { releaseCount?.(); countHeld = null; };
       try {
+        if (large) holdCount();
         await click('Review results', '.pt-task');
         await until(`document.querySelectorAll('.tq-list .tq-pick').length === 20`, 'the first Review page');
         await until(() => reads > 0, 'a worklist refresh waiting for coverage');
-        assert.equal(await header(), firstCount);
+        if (large) {
+          await until(async () => (await header())?.endsWith('Review count updating…'), 'the page opens before the total');
+          finishCount();
+        }
+        await waitForCount();
         let releasePage;
         pageHeld = new Promise(resolve => { releasePage = resolve; });
         try {
@@ -304,22 +329,32 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
           releasePage();
           pageHeld = null;
         }
-        await until(`document.querySelectorAll('.tq-list .tq-pick').length === 2 &&
-          document.querySelector('.tq-list .tq-pick').textContent.endsWith('page 21')`, 'PDF pages 21 and 22');
-        assert.equal(await header(), firstCount);
+        await until(`document.querySelectorAll('.tq-list .tq-pick').length === ${large ? 20 : 2} &&
+          document.querySelector('.tq-list .tq-pick').textContent.endsWith('page 21')`, 'the second Review page');
+        await waitForCount();
         await click('Previous page', '.tq-queue');
-        await until(`document.querySelectorAll('.tq-list .tq-pick').length === 20`, 'the previous Review page');
-        assert.equal(await header(), firstCount);
-        await click('Next page', '.tq-queue');
-        await until(`document.querySelector('.tq-list .tq-pick')?.textContent.endsWith('page 21')`, 'page 21 again');
+        await until(`document.querySelector('.tq-list .tq-pick')?.textContent.endsWith('page 1')`, 'the previous Review page');
+        await waitForCount();
+        if (large) {
+          holdCount();
+        } else {
+          await click('Next page', '.tq-queue');
+          await until(`document.querySelector('.tq-list .tq-pick')?.textContent.endsWith('page 21')`, 'page 21 again');
+        }
         await click('Discard this reading', '.tq');
-        await until(`document.querySelector('.tq-subhead')?.textContent ===
-          'Read the tide notice · 21 readings wait for review'`, 'the new total after discarding from the second page');
-        assert.equal((await taskCall('itemRecord', pdfPath, 21)).accepted.length, 0);
-        assert.equal(questions.at(-1).message, 'Send 22 pages to Fixture desk 1?');
-        return { pdfPagesInReview: 22, nextPage: 22, afterDiscard: 21 };
+        if (large) {
+          await until(`document.querySelector('[data-decision-status]')?.textContent.includes(
+            'More pages are available to check.')`, 'the decision status when the fresh count is held');
+          finishCount();
+        }
+        await until(async () => await header() === `Read the tide notice · ${pdfReview - 1} readings wait for review`,
+          'the new total after discarding');
+        assert.equal((await taskCall('itemRecord', pdfPath, large ? 1 : 21)).accepted.length, 0);
+        assert.equal(questions.at(-1).message, `Send ${pdfReview} pages to Fixture desk 1?`);
+        return { ...(large ? { records } : {}), pdfPagesInReview: pdfReview, nextPage: pdfReview, afterDiscard: pdfReview - 1 };
       } finally {
         runtime.browseControl = control;
+        finishCount();
         releaseCoverage();
       }
     }
