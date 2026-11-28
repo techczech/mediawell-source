@@ -28,7 +28,7 @@ const KINDS = { text: 'text files', document: 'documents', image: 'pictures', pd
 const ALL_KINDS = Object.keys(KINDS);
 const VERBS = {
   archiveItems: ['offset', 'tag', 'kinds'],
-  reviewCount: ['taskId'], reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
+  reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
   list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId', 'runId'], sample: ['taskId', 'candidates', 'sampleTarget'],
   status: ['runId'], pause: ['runId'], stop: ['runId', 'keepComparison'], failures: ['runId', 'offset', 'reason'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], receipt: ['taskId'], receipts: [], reask: ['taskId', 'path'],
   failureReasons: ['runId'], retryItems: ['taskId', 'runId', 'paths'], outstandingFailures: ['taskId', 'offset', 'reason'], outstandingReasons: ['taskId'],
@@ -153,21 +153,23 @@ export function rebuildQuestion({ vaultName, needed, items, vectors, time, cost 
 
 export function createTaskAuthority({ runtime, vaults, dialog = null, window = null, idleSeconds = () => 0, every = TICK_MS, pollMs = PREPARE_POLL_MS, leased = work => work() }) {
   let timer = null, ticking = null, asking = false;
-  let nameSearch = null;
+  let nameSearch = null, readingCount = null;
   const following = new Set();
   // Vaults with a rebuild question open. Nothing is scheduled there until it is answered.
   const rebuilding = new Set();
 
   // The reply and the grant it was asked under. `before` is the last check before the engine is asked: nothing is
   // awaited between it and the request.
-  async function send(id, verb, args, before = null) {
+  async function send(id, verb, args, before = null, signal) {
     // A record read goes where the vault's records are, with the ids of all its stored folders: the record of an
     // original whose folder is away stays readable. Every other verb needs the folders that are here.
     const place = await (RECORD_PLACE.includes(verb) ? vaults.recordPlace(id, RECORD_READS.includes(verb)) : vaults.workPlace(id));
     if (!place) throw new BrowseRefused(AWAY);
     before?.();
+    signal?.throwIfAborted();
     const epoch = place.epoch;
-    const result = await engineJson(await runtime.browseControl('task', { vaultId: id, verb, args, ...place }));
+    const result = await engineJson(await runtime.browseControl('task', { vaultId: id, verb, args, ...place }, { signal }));
+    signal?.throwIfAborted();
     // Read results must still belong to this grant after the reply is decoded.
     if (STILL_HELD.includes(verb) && !vaults.stillHeld(id, epoch)) throw new BrowseRefused(AWAY);
     return { result, epoch };
@@ -383,8 +385,28 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     if (typeof id === 'string' && id === nameSearch?.id) nameSearch.controller.abort();
   }
 
+  async function reviewCount(id, taskId, requestId) {
+    if (requestId !== undefined && (typeof requestId !== 'string' || !/^[a-f0-9-]{36}$/.test(requestId))) {
+      throw new TypeError('Invalid task request.');
+    }
+    readingCount?.controller.abort();
+    const count = { requestId, controller: new AbortController() };
+    readingCount = count;
+    try {
+      return (await send(id, 'reviewCount', { taskId }, null, count.controller.signal)).result;
+    } finally {
+      if (readingCount === count) readingCount = null;
+    }
+  }
+
+  function cancelReviewCount(requestId) {
+    if (requestId && requestId === readingCount?.requestId) readingCount.controller.abort();
+  }
+
   return {
     ...verbs,
+    reviewCount,
+    cancelReviewCount,
     importPageXml: (id, path) => leased(() => importPageXml(id, path)),
     decidePageXml: (...args) => leased(() => verbs.decidePageXml(...args)),
     searchReadiness: id => described(id, 'searchReadiness'),
@@ -415,7 +437,7 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
 // trusted main frame. The tick is not one of them, and these are not in BROWSE_ACTIONS, so the
 // headless content broker does not reach them.
 export function installTaskIpc({ ipcMain, validateMain, authority }) {
-  const channels = [['rebuildIndex', []], ['pauseBlocking', []], ['find', ['request']], ['cancelFind', []], ['importPageXml', ['path']], ...Object.entries(VERBS)];
+  const channels = [['reviewCount', ['taskId', 'requestId']], ['cancelReviewCount', []], ['rebuildIndex', []], ['pauseBlocking', []], ['find', ['request']], ['cancelFind', []], ['importPageXml', ['path']], ...Object.entries(VERBS)];
   return channels.map(([verb, names]) => {
     const channel = `mediawell:task-${verb}`;
     ipcMain.handle(channel, (event, ...args) => {

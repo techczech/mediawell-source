@@ -285,9 +285,9 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
     stage(mode);
     const pdfReview = process.env.ARCHIVE_SEARCH_SMOKE_PDF_REVIEW;
     journey = await require('./tests/mediawell-read-text-comparison.electron.cjs').compare(
-      { window, runtime, sharedShell, support, root }, { pdfReview: pdfReview === 'large' ? 42
+      { window, runtime, sharedShell, support, root }, { pdfReview: ['large', 'external'].includes(pdfReview) ? 42
         : pdfReview === 'benchmark' || pdfReview === 'paged' ? 22 : pdfReview === '1' ? 2 : 0,
-        benchmark: pdfReview === 'benchmark' });
+        externalEdit: pdfReview === 'external', benchmark: pdfReview === 'benchmark' ? Number(process.env.ARCHIVE_SEARCH_SMOKE_BENCHMARK_RECORDS) : 0 });
   }
   if (mode === 'models') {
     // The model journey needs every optional package; the basic engine has none, so the

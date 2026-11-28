@@ -2,7 +2,6 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 
 from . import task_execution, task_run_control
@@ -55,6 +54,7 @@ def revoke(manager, vault_id, epoch):
     """A folder or the record folder of this vault changed: no task starts from what main knew
     before, and any running on it stops."""
     _fences[vault_id] = max(epoch, _fences.get(vault_id, 0))
+    indexes.drop_review_counts(vault_id)
     stop_worker(manager, vault_id)
 
 
@@ -222,7 +222,7 @@ VERBS.update(importPageXml=('path', 'xml'), decidePageXml=('path', 'proposalId',
 READ_ONLY_VERBS = frozenset({'reviewCount', 'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt', 'receipts'})
 
 
-def handle(manager, place, verb, args):
+def handle(manager, place, verb, args, *, cancelled=lambda: False):
     """One verb from main. The vault must be open; a task never reaches beyond this vault's place."""
     if verb not in VERBS or not set(args) <= set(VERBS[verb]):
         raise TaskError('This is not something a task can do.')
@@ -236,7 +236,10 @@ def handle(manager, place, verb, args):
         raise TaskError('The record folder is not connected.')
     try:
         with (record_store if record_read else vault_store)(place) as store:
-            watch = partial(_watch, place)
+            def watch():
+                if cancelled():
+                    raise TaskError('The count was cancelled.')
+                _watch(place)
             if record_read or verb in ('archiveItems', 'reviewItems', 'reviewCount', 'decideProposal', 'importPageXml'):
                 target = TaskRecordViews(place, store, TaskStore(store), watch)
             elif verb in ('receipt', 'receipts'):

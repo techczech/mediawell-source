@@ -52,7 +52,7 @@ with fake_server(OFFER | {'id': 'reader-a', 'name': 'Reader A'}, 'Amber lighthou
   });
 }
 
-async function compare(context, { pdfReview = 0, benchmark = false } = {}) {
+async function compare(context, { pdfReview = 0, benchmark = 0, externalEdit = false } = {}) {
   assert.equal(context.window.isVisible(), false, 'The comparison window stays hidden.');
   const { dialog } = require('electron');
   const showMessageBox = dialog.showMessageBox;
@@ -70,7 +70,7 @@ async function compare(context, { pdfReview = 0, benchmark = false } = {}) {
     return { response: allowed ? 1 : 0 };
   };
   try {
-    return await compareReadings(context, questions, pdfReview, benchmark);
+    return await compareReadings(context, questions, pdfReview, benchmark, externalEdit);
   } finally {
     dialog.showMessageBox = showMessageBox;
   }
@@ -155,7 +155,7 @@ async function checkEngineSettings(window, host, readyOrigin) {
   }
 }
 
-async function compareReadings({ window, runtime, sharedShell, support, root }, questions, pdfReview, benchmark) {
+async function compareReadings({ window, runtime, sharedShell, support, root }, questions, pdfReview, benchmark, externalEdit) {
   const originals = path.join(root, 'originals');
   const record = path.join(root, 'record');
   await fs.mkdir(originals);
@@ -252,7 +252,7 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
   'both readers offered after saving the policy');
   await click('Back to worklist', '.pt-task-main');
   if (pdfReview) {
-    // Run scanned pages through the bridge while the worklist still has its earlier coverage.
+    // Run scanned pages through the bridge with the worklist coverage held during Review.
     const { scanPdf } = require('./fixtures/pdf-fixtures.cjs');
     await fs.writeFile(path.join(originals, 'Tide notice.pdf'), scanPdf(pdfReview));
     const pdf = await taskCall('create', {
@@ -277,8 +277,8 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
       const large = pdfReview === 42;
       let records;
       if (large || benchmark) {
-        const totalRecords = benchmark ? 40_000 : 1001;
-        const newPending = benchmark ? 3000 - pdfReview : 0;
+        const totalRecords = benchmark || 1001;
+        const newPending = benchmark ? 3000 - pdfReview : Number(externalEdit);
         const folder = pdfPath.split('/')[0];
         execFileSync(runtime.spec.executable, [...runtime.spec.prefix, '-B', '-c', `
 from pathlib import Path
@@ -293,49 +293,58 @@ seed_records(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], int(sys.argv[6])
         assert.equal(records, totalRecords);
       }
       if (benchmark) {
-        const times = await js(`new Promise((resolve, reject) => {
-          const button = [...document.querySelectorAll('.pt-task button')].find(button => button.textContent.trim() === 'Review results');
-          if (!button || button.disabled) throw new Error('The Review results button is unavailable.');
-          let pageMs;
+        // Observe the renderer from the click to the changed view and its final count.
+        const measure = (label, view, expected) => js(`new Promise((resolve, reject) => {
+          const button = [...document.querySelectorAll('button')].find(
+            action => !action.disabled && action.textContent.trim() === ${JSON.stringify(label)});
+          if (!button) throw new Error('The benchmark action is unavailable.');
+          let viewMs;
           const observer = new MutationObserver(() => {
-            if (pageMs === undefined && document.querySelector('.tq-list .tq-pick')) {
-              pageMs = performance.now() - start;
-            }
-            if (document.querySelector('.tq-subhead')?.textContent === 'Read the tide notice · 3,000 readings wait for review' &&
-                pageMs !== undefined) {
-              clearTimeout(timer);
-              observer.disconnect();
-              resolve({ pageMs, countMs: performance.now() - start });
-            }
+            if (viewMs === undefined && (${view})) viewMs = performance.now() - start;
+            if (viewMs === undefined) return;
+            const caption = document.querySelector('.tq-subhead')?.textContent ?? '';
+            const waitingTotal = caption.endsWith('Count unavailable') ? null
+              : Number(caption.match(/([0-9,]+) readings? waits? for review$/)?.[1].replaceAll(',', ''));
+            if (waitingTotal !== null && waitingTotal !== ${expected}) return;
+            clearTimeout(timer);
+            observer.disconnect();
+            resolve({ viewMs, countMs: performance.now() - start, waitingTotal });
           });
           const timer = setTimeout(() => {
             observer.disconnect();
-            reject(new Error('Timed out waiting for the benchmark page and its total.'));
-          }, 60_000);
+            reject(new Error('Timed out waiting for the benchmark view and its count.'));
+          }, 65_000);
           observer.observe(document.body, { childList: true, subtree: true, characterData: true });
           const start = performance.now();
           button.click();
         })`);
-        return { records, waitingTotal: 3000, ...times };
+        const first = await measure('Review results', "document.querySelector('.tq-list .tq-pick')", 3000);
+        const afterDiscard = await measure('Discard this reading',
+          "document.querySelector('[data-decision-status]')?.textContent.includes('Discarded.')", 2999);
+        const pageTurn = await measure('Next page',
+          "!document.querySelector('.tq-list .tq-pick')?.textContent.endsWith('page 1') && document.querySelector('.tq-list .tq-pick')",
+          2999);
+        return { records, first, afterDiscard, pageTurn };
       }
       const control = runtime.browseControl;
-      let releaseCoverage, pageHeld, countHeld, releaseCount, reads = 0;
+      let releaseCoverage, pageHeld, countHeld, releaseCount, countReads = 0;
       const held = new Promise(resolve => { releaseCoverage = resolve; });
-      runtime.browseControl = function (route, payload) {
+      runtime.browseControl = function (route, payload, options) {
         if (route === 'task' && payload.verb === 'coverage') {
-          reads++;
-          return held.then(() => control.call(this, route, payload));
+          return held.then(() => control.call(this, route, payload, options));
         }
         if (route === 'task' && payload.verb === 'reviewItems' && payload.args.offset && pageHeld) {
-          return pageHeld.then(() => control.call(this, route, payload));
+          return pageHeld.then(() => control.call(this, route, payload, options));
         }
-        if (route === 'task' && payload.verb === 'reviewCount' && countHeld) {
-          return countHeld.then(() => control.call(this, route, payload));
+        if (route === 'task' && payload.verb === 'reviewCount') {
+          countReads++;
+          if (countHeld) return countHeld.then(() => control.call(this, route, payload, options));
         }
-        return control.call(this, route, payload);
+        return control.call(this, route, payload, options);
       };
       const header = () => js("document.querySelector('.tq-subhead')?.textContent");
-      const firstCount = `Read the tide notice · ${pdfReview} readings wait for review`;
+      const headingFor = total => `Read the tide notice · ${total} readings wait for review`;
+      const firstCount = headingFor(pdfReview + Number(externalEdit));
       const waitForCount = () => until(async () => await header() === firstCount, firstCount);
       const holdCount = () => { countHeld = new Promise(resolve => { releaseCount = resolve; }); };
       const finishCount = () => { releaseCount?.(); countHeld = null; };
@@ -343,12 +352,24 @@ seed_records(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], int(sys.argv[6])
         if (large) holdCount();
         await click('Review results', '.pt-task');
         await until(`document.querySelectorAll('.tq-list .tq-pick').length === 20`, 'the first Review page');
-        await until(() => reads > 0, 'a worklist refresh waiting for coverage');
         if (large) {
           await until(async () => (await header())?.endsWith('Review count updating…'), 'the page opens before the total');
           finishCount();
         }
         await waitForCount();
+        if (externalEdit) {
+          const changed = path.join(record, pdfPath.split('/')[0], 'Z-review-000000.png.md');
+          const before = await fs.readFile(changed, 'utf8');
+          assert.match(before, /state: pending/);
+          await fs.writeFile(changed, before.replace('state: pending', 'state: rejected'));
+          await click('Back to worklist', '.tq');
+          await click('Read the tide notice', '.pt-row');
+          await click('Review results', '.pt-task');
+          await until(async () => await header() === headingFor(pdfReview), 'the total after editing a record outside Review');
+          assert.equal(countReads, 2);
+          return { records, beforeEdit: pdfReview + 1, afterEdit: pdfReview };
+        }
+        const initialReads = countReads;
         let releasePage;
         pageHeld = new Promise(resolve => { releasePage = resolve; });
         try {
@@ -365,6 +386,7 @@ seed_records(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], int(sys.argv[6])
         await click('Previous page', '.tq-queue');
         await until(`document.querySelector('.tq-list .tq-pick')?.textContent.endsWith('page 1')`, 'the previous Review page');
         await waitForCount();
+        assert.equal(countReads, initialReads, 'Turning Review pages reuses the count.');
         if (large) {
           holdCount();
         } else {

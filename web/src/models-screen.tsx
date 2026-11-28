@@ -44,7 +44,12 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
   onOpenGallery?:(entry:Organisation)=>void;
 }) {
   const vault = session.current!.view;
-  const back = () => onView(WORKLIST);
+  const back = () => {
+    onView(WORKLIST);
+    if (surface === 'triage' && work.tasks.some(task => task.id === view.taskId && task.output.kind === 'read_text')) {
+      void work.reload();
+    }
+  };
   const surface = surfaceOf(view);
   const receipts = useReceipts(vault.vaultId, work, surface === 'worklist' || surface === 'complete');
   useReturnLanding(vault.vaultId, view, receipts, onView);

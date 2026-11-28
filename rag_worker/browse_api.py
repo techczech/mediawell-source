@@ -287,6 +287,9 @@ async def task(request: Request):
         raise HTTPException(422, 'Invalid request. Check the selected values and retry.')
     record = body.record.model_dump(exclude={'id'}) if body.record is not None else None
     place = Place(body.vaultId, record, tuple(folder.model_dump() for folder in body.folders), body.epoch, tuple(body.members or ()))
+    if body.verb == 'reviewCount':
+        return await _while_connected(request, lambda cancelled: handle(
+            manager, place, body.verb, body.args, cancelled=cancelled))
     if body.verb in READ_ONLY_VERBS:
         return await run_in_threadpool(_unlocked, lambda: handle(manager, place, body.verb, body.args))
     return await run_in_threadpool(safe_control, lambda: handle(manager, place, body.verb, body.args))
@@ -365,6 +368,11 @@ async def find(request: Request):
 
 
 async def _find_names(request, body, places):
+    return await _while_connected(request, lambda cancelled: indexes.find_names(
+        places, body.query.strip(), kinds=body.kinds, limit=body.limit, cancelled=cancelled))
+
+
+async def _while_connected(request, operation):
     cancelled = threading.Event()
 
     async def disconnected():
@@ -374,8 +382,7 @@ async def _find_names(request, body, places):
 
     monitor = asyncio.create_task(disconnected())
     try:
-        return await run_in_threadpool(_unlocked, lambda: indexes.find_names(
-            places, body.query.strip(), kinds=body.kinds, limit=body.limit, cancelled=cancelled.is_set))
+        return await run_in_threadpool(_unlocked, lambda: operation(cancelled.is_set))
     finally:
         cancelled.set()
         monitor.cancel()
