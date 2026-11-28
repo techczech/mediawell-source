@@ -12,7 +12,7 @@ from .task_execution import NOT_READ
 from .recognition import MAX_TEXT as MAX_RECOGNITION_TEXT, READ_TEXT, is_reading_field, page_of_field, reading_field
 from .task_store import TaskError
 from .vault_index import indexes
-from .vault_record import KIND_EXTENSIONS, MAX_TAG_CHARS, ContainmentError, RecordError, check_rel, kind_for
+from .vault_record import KIND_EXTENSIONS, MAX_TAG_CHARS, ContainmentError, IndexRow, RecordError, check_rel, kind_for
 
 # Conservative JSON-byte budgets (ASCII escaping is larger than the UTF-8 wire).
 # Leave headroom beneath the bridge's 4 MiB hard ceiling, including page metadata.
@@ -224,7 +224,7 @@ class TaskRecordViews:
         Cursor revision/path pin the intra-record position. A changed record requires refresh,
         rather than silently skipping a newly pending candidate after a decision or external edit.
         """
-        self.tasks.get(taskId)
+        reading = self.tasks.get(taskId)['output']['kind'] == 'read_text'
         cursor = offset if isinstance(offset, dict) else None
         if cursor is not None:
             if (set(cursor) != {'record', 'proposal', 'path', 'revision'}
@@ -240,14 +240,27 @@ class TaskRecordViews:
         items, blocked, unreadable, used, count = [], [], 0, 16384, 0
         next_offset = None
         found_cursor = cursor is None
+        waiting_total = 0 if reading else None
+        page_end = None
         for index, row in enumerate(self.store.rebuild()):
-            if index < start:
-                continue
-            self._watch()
-            if index - start >= RECORD_SCAN_PAGE or count >= 20:
-                next_offset = index
+            if index >= start or waiting_total is not None:
+                self._watch()
+            if index >= start and next_offset is None and (index - start >= RECORD_SCAN_PAGE or count >= 20):
+                next_offset, page_end = index, index
+            # Keep counting from the same record walk after filling the page. Only a complete,
+            # readable walk can say how many readings are waiting. Bound the extra work.
+            if next_offset is not None and (waiting_total is None or index - page_end >= RECORD_SCAN_PAGE):
+                waiting_total = None
                 break
-            if not hasattr(row, 'path'):
+            if waiting_total is not None:
+                if isinstance(row, IndexRow):
+                    row_waiting = dict(row.pending_tasks).get(taskId, 0)
+                    waiting_total += row_waiting
+                else:
+                    waiting_total = None
+            if index < start or next_offset is not None:
+                continue
+            if not isinstance(row, IndexRow):
                 if index == start and cursor:
                     raise TaskError('The record changed. Refresh the results.')
                 unreadable += 1
@@ -262,14 +275,18 @@ class TaskRecordViews:
                 found_cursor = True
             if record is None:
                 unreadable += 1
+                waiting_total = None
                 continue
             proposals = [p for p in record.pending_proposals() if record._task_of(p) == taskId]
+            if waiting_total is not None and len(proposals) != row_waiting:
+                waiting_total = None
             begin = proposal_start if index == start else 0
             for position in range(begin, len(proposals)):
                 proposal = proposals[position]
                 here = {'record': index, 'proposal': position, 'path': row.path, 'revision': record._base}
                 if count >= 20:
-                    return {'items': items, 'blocked': blocked, 'nextOffset': here, 'unreadable': unreadable}
+                    next_offset, page_end = here, index
+                    break
                 item = _review_item(record, row.path, proposal)
                 size = _json_bytes(item)
                 if size > REVIEW_CANDIDATE_BYTES:
@@ -279,13 +296,17 @@ class TaskRecordViews:
                 else:
                     target, value = items, item
                 if used + size > RECORD_PAGE_BYTES:
-                    return {'items': items, 'blocked': blocked, 'nextOffset': here, 'unreadable': unreadable}
+                    next_offset, page_end = here, index
+                    break
                 target.append(value)
                 used += size
                 count += 1
         if not found_cursor:
             raise TaskError('The record changed. Refresh the results.')
-        return {'items': items, 'blocked': blocked, 'nextOffset': next_offset, 'unreadable': unreadable}
+        result = {'items': items, 'blocked': blocked, 'nextOffset': next_offset, 'unreadable': unreadable}
+        if reading:
+            result['waitingTotal'] = waiting_total
+        return result
 
     def decideProposal(self, taskId, path, proposalId, action, revision, text=None):
         """Use existing optimistic record writes; bind the decision to task, source and proposal."""

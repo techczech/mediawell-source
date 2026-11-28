@@ -9,8 +9,8 @@ const repo = path.resolve(__dirname, '../..');
 
 async function main() {
   const [requestedScratch, shippedRuntime, testMode] = process.argv.slice(2);
-  assert.ok(testMode === undefined || testMode === '--pdf-review');
-  const pdfReview = testMode === '--pdf-review';
+  assert.ok(testMode === undefined || testMode === '--pdf-review' || testMode === '--paged-pdf-review');
+  const pdfReview = testMode === '--paged-pdf-review' ? 22 : testMode === '--pdf-review' ? 2 : 0;
   assert.ok(path.isAbsolute(requestedScratch ?? '') && path.isAbsolute(shippedRuntime ?? ''),
     'Supply an absolute empty scratch directory and an absolute staged runtime directory.');
   const mode = await fs.lstat(requestedScratch);
@@ -45,14 +45,15 @@ async function main() {
       // The production PDF reader applies its own sandbox. macOS refuses that profile
       // inside the comparison test's additional outer sandbox. Both readers are loopback fixtures.
       ARCHIVE_SEARCH_SMOKE_OFFLINE: pdfReview ? '0' : '1',
-      ARCHIVE_SEARCH_SMOKE_PDF_REVIEW: pdfReview ? '1' : '0',
+      ARCHIVE_SEARCH_SMOKE_PDF_REVIEW: pdfReview === 22 ? 'paged' : pdfReview ? '1' : '0',
     },
   });
   console.log(JSON.stringify(run));
   assert.equal(run.code, 0);
   assert.equal(run.failure, null);
   assert.equal(run.result?.ok, true);
-  assert.deepEqual(run.result.journey, pdfReview ? { pdfPagesInReview: 2 } : { readings: 3, queued: 1, acceptedThroughReview: 2 });
+  assert.deepEqual(run.result.journey, pdfReview === 22 ? { pdfPagesInReview: 22, nextPage: 22, afterDiscard: 21 }
+    : pdfReview ? { pdfPagesInReview: 2 } : { readings: 3, queued: 1, acceptedThroughReview: 2 });
   assert.ok(run.stages.includes('quit-engine-stopped'));
 }
 
