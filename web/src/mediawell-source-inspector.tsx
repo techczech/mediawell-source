@@ -70,7 +70,7 @@ function Single({ item, view, queue, outside, rootUnavailable, picture, text, ac
       {preview?.state === 'ready' ? <img src={preview.url} alt={item.name} /> : <p>{previewNote(item, preview?.state === 'failed', rootUnavailable, refusal) ?? 'Preparing preview…'}</p>}
       {preview?.state === 'ready' && rootUnavailable && <p className="mw-inspector-cached" role="status">Cached preview. The original is unavailable.</p>}
     </div>}
-    <h3 title={item.name}>{item.name}</h3>
+    <h3 className="mw-name" title={item.name}>{item.name}</h3>
     <p className="mw-inspector-kind">{itemMeta(item)}</p>
     <Tabs view={view} onView={actions.onView} />
     {view === 'text' ? <TextView item={item} text={text} actions={actions} /> : <>
@@ -88,7 +88,7 @@ function Single({ item, view, queue, outside, rootUnavailable, picture, text, ac
       {item.source === 'folder' && item.kind !== 'text' && item.kind !== 'unsupported' && <section className="mw-related" aria-label="Related material">
         <h4>Related material</h4>
         {link ? <>
-          <button type="button" className="mw-related-link" onClick={() => actions.onView('text')}><span>{link.text.name ?? 'Linked text'}</span><small>{link.text.locationName ?? ''}{link.text.folder ? ` / ${link.text.folder}` : ''}</small></button>
+          <button type="button" className="mw-related-link" onClick={() => actions.onView('text')}><span className="mw-name" title={link.text.name}>{link.text.name ?? 'Linked text'}</span><small>{link.text.locationName ?? ''}{link.text.folder ? ` / ${link.text.folder}` : ''}</small></button>
           <small>{link.availability === 'available' ? link.remembered ? 'Remembered association · freshly validated sources' : 'Linked by you · Not remembered after this folder or MultiWell closes' : link.availability === 'changed' ? 'Linked text changed after it was linked' : 'Linked text is not available'}</small>
         </> : <>
           <small>{text.linkError ?? 'No accompanying text is linked.'}</small>

@@ -81,7 +81,7 @@ export function MediaBrowser({ browse, onOpenSource, onManageLibrary }: { browse
       <button type="button" disabled={workspaces.busy || !active} onClick={() => void workspaces.saveView()}>Save view</button>
       <p className="mw-rail-label">Saved locations</p>
       {workspaces.saved.map(saved => <div key={saved.workspaceId} className="mw-location mw-saved-location">
-        <button type="button" disabled={workspaces.busy} onClick={() => void workspaces.load(saved.workspaceId)}>{saved.root.name}<small>Saved references</small></button>
+        <button type="button" disabled={workspaces.busy} onClick={() => void workspaces.load(saved.workspaceId)}><span className="mw-name" title={saved.root.name}>{saved.root.name}</span><small>Saved references</small></button>
         <button type="button" disabled={workspaces.busy} onClick={() => void workspaces.reconnect(saved.workspaceId)}>Reconnect…</button>
       </div>)}
       {workspaces.nextSavedOffset !== null && <button type="button" disabled={workspaces.busy} onClick={() => void workspaces.moreSaved()}>More saved locations</button>}
@@ -91,7 +91,7 @@ export function MediaBrowser({ browse, onOpenSource, onManageLibrary }: { browse
         return <div key={key} className={`mw-location${key === state.activeKey ? ' active' : ''}`}>
           <button type="button" aria-pressed={key === state.activeKey} onClick={() => browse.activate(key)}>
             {key === CATALOGUE_KEY ? <Library size={15} /> : <Folder size={15} />}
-            <span>{collection.title}<small>{key === CATALOGUE_KEY ? `${collection.items.length} sources` : collection.key.startsWith('saved:') ? 'Saved references' : collection.disconnected ? 'Disconnected' : 'Originals in place'}</small></span>
+            <span><b className="mw-name" title={collection.title}>{collection.title}</b><small>{key === CATALOGUE_KEY ? `${collection.items.length} sources` : collection.key.startsWith('saved:') ? 'Saved references' : collection.disconnected ? 'Disconnected' : 'Originals in place'}</small></span>
           </button>
           {key !== CATALOGUE_KEY && <button type="button" className="mw-location-close" aria-label={`Close ${collection.title}`} onClick={() => void browse.closeFolder(key)}><X size={13} /></button>}
         </div>;
@@ -106,7 +106,7 @@ export function MediaBrowser({ browse, onOpenSource, onManageLibrary }: { browse
       <button type="button" disabled={browse.registration.busy || !selection.length} onClick={() => void browse.registration.start(selection)}>Add selected to library…</button>
       {browse.registration.review && !browse.registration.shown && <button onClick={browse.registration.reopen}>Show registration outcome</button>}
       <div className="mw-collection-header">
-        <div><p className="mw-breadcrumb">Locations{active ? ` / ${active.title}` : ''}</p><h1>{active?.title ?? 'MultiWell'}</h1></div>
+        <div><p className="mw-breadcrumb mw-name" title={active?.title}>Locations{active ? ` / ${active.title}` : ''}</p><h1 title={active?.title}>{active?.title ?? 'MultiWell'}</h1></div>
         {active && active.items.length > 0 && <div className="mw-view-switch" role="group" aria-label="Collection view">
           <button type="button" aria-pressed={!picture} onClick={() => browse.setMode('gallery')}><Grid2x2 size={15} />Gallery</button>
           <button type="button" aria-pressed={picture} disabled={!selected} title={selected ? undefined : 'Select a source to see it as a picture.'} onClick={() => browse.setMode('picture-strip')}><PanelBottom size={15} />Picture and strip</button>

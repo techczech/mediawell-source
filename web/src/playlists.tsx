@@ -327,7 +327,7 @@ export function RecordOrganisation({ organised, path, record, find, onOpenAnchor
     {found && found.links.length > 0 && <>
       <h4>Related media</h4>
       <ul className="pl-in">{found.links.map(({ entry, other }) => <li key={entry.id} data-link={entry.id}>
-        <span><b>{anchorWords(other, find)}</b> <small>linked to this {KIND_WORD[record?.kind ?? ''] ?? 'item'} · {entry.name}</small></span>
+        <span><b className="mw-name" title={anchorWords(other, find)}>{anchorWords(other, find)}</b> <small>linked to this {KIND_WORD[record?.kind ?? ''] ?? 'item'} · {entry.name}</small></span>
         {onOpenAnchor && <button type="button" className="sr-btn" onClick={() => onOpenAnchor(other)}>{placeWords(other.place) ? `Open ${placeWords(other.place)}` : `Open ${nameOf(other.path, find)}`}</button>}</li>)}</ul>
     </>}
   </section>;
@@ -361,7 +361,7 @@ export function PlaylistTab({ vault, organised, find, show, chosen, onChoose, on
         <button type="button" className="vs-btn pri" disabled={!items.length} onClick={() => playInOrder(vault, entry, find, show)}><Play size={14} aria-hidden="true" />Play in order</button></div>
       {!items.length && <p className="mx-mut">Nothing in it yet. Add a moment, a page or a picture with Add to playlist… where it opens.</p>}
       <ol className="pl-items" data-playlist={entry.id} aria-label={`Moments in ${entry.name}`}>{items.map((item, index) => <li key={`${index}:${item.path}:${placeWords(item.place)}`} data-path={item.path}>
-        <span className="pl-n" aria-hidden="true">{index + 1}</span><span className="pl-it"><b>{nameOf(item.path, find)}</b><span className="mx-mut">{placeWords(item.place) || 'whole item'}</span></span>
+        <span className="pl-n" aria-hidden="true">{index + 1}</span><span className="pl-it"><b className="mw-name" title={nameOf(item.path, find)}>{nameOf(item.path, find)}</b><span className="mx-mut">{placeWords(item.place) || 'whole item'}</span></span>
         <span className="pt-actions">
           <button type="button" className="vs-btn sm" onClick={() => void openSaved(vault, item, find, show)}>Open</button>
           <button type="button" className="vs-btn sm" disabled={busy || index === 0} onClick={() => void change(moved(entry, index, -1), `Moved ${anchorWords(item, find)} up.`)}><ArrowUp size={13} aria-hidden="true" />Move up</button>

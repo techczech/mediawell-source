@@ -382,7 +382,7 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
       {error && <p role="alert">{error}</p>}
       {sample && !recognition && <section className="pt-sample" aria-label="Sample results"><h3>Sample · {sample.state}</h3><p>Samples stay outside the record. {sample.done} complete, {sample.failed} failed.</p>
         {saved && <button type="button" className="vs-btn" disabled={dirty} title={dirty ? 'Save or try your changes first.' : undefined} onClick={() => go({ at: 'compare', taskId: saved.id, runId: sample.runId })}>Compare side by side</button>}
-        {[...new Set(sample.items.map(item => item.path))].map(path => <article key={path}><b>{path.split('/').pop()}</b><div className="pt-compare">{sample.candidates.map((candidate, column) => {
+        {[...new Set(sample.items.map(item => item.path))].map(path => <article key={path}><b className="mw-name" title={path.split('/').pop()}>{path.split('/').pop()}</b><div className="pt-compare">{sample.candidates.map((candidate, column) => {
           const item = sample.items.find(entry => entry.path === path && entry.candidate === column);
           return <section key={column}><b>{candidate.model.source} · {candidate.model.id}</b><small>{candidate.instruction}</small><p>{item?.result?.text ?? item?.reason ?? item?.state ?? 'Waiting'}</p></section>; })}</div></article>)}
         {!['finished', 'stopped', 'refused'].includes(sample.state) && <button type="button" onClick={() => void act(async () => { await bridge.stop(vault, sample.runId); })}>Stop sample</button>}

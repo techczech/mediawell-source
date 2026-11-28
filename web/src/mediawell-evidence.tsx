@@ -24,7 +24,7 @@ export function EvidenceList({ app,items=app.results }: {
 
         {preview? <img src={preview} alt="" loading="lazy" />:<MediaIcon kind={p.media_kind} />}
         <span>
-          <strong>
+          <strong className="mw-name" title={p.title}>
             {p.title}
           </strong>
           <small>
@@ -74,7 +74,7 @@ export function SourceInspection({ app,large=false }: {
     <div className="mw-source-title">
       <MediaIcon kind={p.media_kind} />
       <div>
-        <h2>
+        <h2 className="mw-name" title={p.title}>
           {p.title}
         </h2>
         <small>

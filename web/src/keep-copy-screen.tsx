@@ -117,7 +117,7 @@ export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, 
             {kept && <p className="kc-meta">Removing the copy leaves the originals where they are.</p>}
           </>}
         />}
-        {job && <div className="kc-work"><h2>{title}</h2>
+        {job && <div className="kc-work"><h2 className="mw-name" title={title}>{title}</h2>
         {progress?.state === 'copying' && <>
           <p role="status">{number(progress.files)} of {number(progress.total)} files copied and verified. {copySize(progress.bytes)} copied.</p>
           <progress aria-label="Files copied and verified" max={progress.total || 1} value={progress.files} />
@@ -138,7 +138,7 @@ export function KeepCopyScreen({ source, folder, vaults, shell, onBack, onOpen, 
           {kept && <p>{progress.checkMode === 'every-file' ? 'Checked every file.' : 'Used the quick check for unchanged files.'}</p>}
           {!!progress.keptAside?.length && <>
             <p>MultiWell kept earlier versions under these names.</p>
-            <ul>{progress.keptAside.map(name => <li key={name}>{name}</li>)}</ul>
+            <ul>{progress.keptAside.map(name => <li key={name}><span className="mw-name" title={name}>{name}</span></li>)}</ul>
           </>}
           {kept && <div className="pt-actions"><button className="vs-btn pri" onClick={() => onOpen(progress.vaultId)}>Open the vault</button></div>}
         </>}

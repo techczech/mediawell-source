@@ -9,7 +9,6 @@
 .pf-rows{padding-left:30px}
 .pf-row{display:grid;grid-template-columns:1fr auto;column-gap:12px;align-items:center}
 .pf-row label{display:flex;gap:8px;align-items:center;min-width:0}
-.pf-row label b{display:inline;overflow-wrap:anywhere}
 .pf-row small{grid-column:1;margin-left:24px}
 .pf-row .vs-btn{grid-column:2;grid-row:1 / span 2}
 .pf-row[data-unreported] small{font-style:italic}

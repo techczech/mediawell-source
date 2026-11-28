@@ -38,6 +38,9 @@
   align-items:start;
   padding:17px 16px 10px
 }
+.mw-source-title > div {
+  min-width:0
+}
 .mw-source-title h2 {
   font-size:13px;
   line-height:1.4

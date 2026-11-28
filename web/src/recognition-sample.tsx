@@ -132,7 +132,7 @@ export function RecognitionSample({ sample, target, primary, original, offers, s
   });
   return <section className="pt-recognition-sample" aria-label="Try on a sample">
     <header className="pt-actions pt-recognition-header">
-      <div><h2 ref={heading} tabIndex={-1}>Try on a sample</h2><p>{name}{target.page != null ? ` · Page ${target.page}` : ''}</p></div>
+      <div><h2 ref={heading} tabIndex={-1}>Try on a sample</h2><p className="mw-name" title={name}>{name}{target.page != null ? ` · Page ${target.page}` : ''}</p></div>
       <button type="button" className="vs-btn" disabled={busy} onClick={back}>Back to task</button>
     </header>
     <div className="pt-recognition-grid">

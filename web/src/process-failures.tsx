@@ -112,8 +112,8 @@ export function FailuresView({ vault, work, view, back, original, onRetry, onRea
           <ol className="pt-failures pf-rows" start={offset + 1}>{rows.map((item, n) => {
             const at = original?.(item.path) ?? null;
             return <li key={`${item.path}:${n}`} className="pf-row" data-failure-row data-unreported={unreported(item.reason) || undefined}>
-              {reading ? <b>{nameOf(item.path)}{item.page != null ? ` · page ${item.page}` : ''}</b>
-                : <label><input type="checkbox" checked={checked.has(item.path)} onChange={() => toggle(item.path)} data-retry-item /> <b>{nameOf(item.path)}</b></label>}
+              {reading ? <b className="mw-name" title={nameOf(item.path)}>{nameOf(item.path)}{item.page != null ? ` · page ${item.page}` : ''}</b>
+                : <label><input type="checkbox" checked={checked.has(item.path)} onChange={() => toggle(item.path)} data-retry-item /> <b className="mw-name" title={nameOf(item.path)}>{nameOf(item.path)}</b></label>}
               <small>{reasonWords(item.reason)}</small>
               <button type="button" className="vs-btn sm" disabled={!at} title={at ? undefined : 'Not listed in a connected folder of this vault now.'} onClick={() => at?.open(item.page ?? undefined)}>{item.page != null ? `Open page ${item.page}` : 'Open original'}</button>
             </li>;

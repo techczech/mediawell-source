@@ -287,7 +287,7 @@ export function RunningView({ vault, vaultName, work, view, go, back, calls, onO
           </>}
           {reads.itemsError && <p role="alert">{reads.itemsError}</p>}
           {reads.page && reads.page.length > 0 && <ol className="pt-items" start={reads.offset + 1} aria-label="Items of this run">
-            {reads.page.map((item, n) => <li key={`${item.path}:${n}`} data-item={item.state}><span>{name(item.path)}{item.page != null ? ` · page ${item.page}` : ''}</span><b>{itemWords(item, line, going)}</b>{(item.state === 'incomplete' || !read && item.state === 'failed') && <small>{item.reason || 'No reason was reported.'}</small>}</li>)}
+            {reads.page.map((item, n) => <li key={`${item.path}:${n}`} data-item={item.state}><span className="mw-name" title={name(item.path)}>{name(item.path)}{item.page != null ? ` · page ${item.page}` : ''}</span><b>{itemWords(item, line, going)}</b>{(item.state === 'incomplete' || !read && item.state === 'failed') && <small>{item.reason || 'No reason was reported.'}</small>}</li>)}
           </ol>}
           {reads.page && (reads.offset > 0 || reads.page.length === PAGE) && <div className="pt-actions">
             {reads.offset > 0 && <button type="button" onClick={() => reads.setOffset(Math.max(0, reads.offset - PAGE))}>Previous</button>}

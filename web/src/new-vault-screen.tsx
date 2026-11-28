@@ -132,7 +132,7 @@ export function NewVaultScreen({ shell, existing, onBack, onCreated }: {
               {!folders.length && <div className="nv-empty">No folders yet. Add one or more.</div>}
               {folders.map(folder => <div key={folder.pick} className="nv-row">
                 <span className="vs-ico"><Folder size={18} aria-hidden="true" /></span>
-                <span className="vs-t"><b>{folder.name}</b><span className="m path">{folder.displayPath}</span></span>
+                <span className="vs-t"><b className="mw-name" title={folder.name}>{folder.name}</b><span className="m path mw-name" title={folder.displayPath}>{folder.displayPath}</span></span>
                 <button type="button" className="vs-icobtn" aria-label={`Remove ${folder.name} from the list`} onClick={() => setFolders(held => held.filter(other => other.pick !== folder.pick))}><X size={14} aria-hidden="true" /></button>
               </div>)}
               <button type="button" className="vs-btn" onClick={() => void add()} disabled={!bridge || busy}><Plus size={14} aria-hidden="true" /><span>Add a folder…</span></button>
@@ -142,7 +142,7 @@ export function NewVaultScreen({ shell, existing, onBack, onCreated }: {
             <div role="group" aria-labelledby="nv-record">
               {!folders.length ? <div className="nv-empty">Add a folder first. The record folder is suggested from it.</div> : <>
                 <div className={`nv-rec${strictlyInside ? ' bad' : ''}`}>
-                  <span className="path">{record ? record.pick.displayPath : exists ? 'No place chosen' : 'Looking for a place…'}</span>
+                  <span className="path" title={record?.pick.displayPath}>{record ? record.pick.displayPath : exists ? 'No place chosen' : 'Looking for a place…'}</span>
                   <button type="button" className="vs-btn sm" onClick={() => void change()} disabled={busy}><span>Change…</span></button>
                 </div>
                 {record && <span className="nv-sub">{record.kind === 'suggested' ? 'Suggested: on the same disk as your first folder, outside it.' : 'Chosen by you.'}</span>}

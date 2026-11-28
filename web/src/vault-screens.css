@@ -65,10 +65,10 @@
 .nv-acts{display:flex;align-items:center;gap:12px;border-top:1px solid var(--line);padding:16px 24px 0;margin-top:2px}
 .nv-hint{font-size:13px;color:var(--muted)}
 /* The vault frame */
-.vf-h1{display:flex;align-items:center;overflow:visible}
+.vf-h1{display:flex;align-items:center;overflow:visible;min-width:0}
 .aw-loc:has(.vf-switch){overflow:visible}
-.vf-switch{position:relative;display:inline-flex}
-.mw-app .vf-namebtn{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 6px;border:0;border-radius:6px;background:transparent;font:inherit;font-weight:650;color:var(--text)}
+.vf-switch{position:relative;display:inline-flex;min-width:0}
+.mw-app .vf-namebtn{display:inline-flex;min-width:0;max-width:100%;align-items:center;gap:5px;height:26px;padding:0 6px;border:0;border-radius:6px;background:transparent;font:inherit;font-weight:650;color:var(--text)}
 .mw-app .vf-namebtn:hover,.mw-app .vf-namebtn[aria-expanded=true]{background:var(--selected)}
 .vf-dim{position:fixed;inset:46px 0 28px 0;background:#16334a40;z-index:5}
 .vf-pop{position:absolute;left:0;top:32px;width:400px;z-index:6;background:var(--surface);border:1px solid var(--line);border-radius:10px;box-shadow:0 14px 40px #16334a55;padding:6px;font-weight:400}
@@ -121,4 +121,4 @@
 @media (max-width:760px){.vs-cards{grid-template-columns:1fr}}
 
 /* Vault chrome shares the single content toolbar; persistent facts live below. */
-.fo-bar:has(.vf-places){gap:10px;flex-wrap:nowrap;overflow:visible}.vf-folders{position:relative;font-size:13px;flex:none}.vf-folders summary{cursor:pointer;white-space:nowrap}.vf-folderpop{position:absolute;top:28px;left:0;z-index:20;min-width:220px;max-height:320px;overflow:auto;padding:8px;background:var(--surface);border:1px solid var(--line);border-radius:6px;box-shadow:0 6px 20px #0002}.vf-folderpop button{display:block;width:100%;text-align:left;padding:7px}.aw-status .vf-record{padding:0;border:0;background:transparent;font-size:11px;max-width:390px}.aw-status .vf-record .vf-path{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.aw-status-l{min-width:0}.aw-status .vf-record~.banner{max-width:400px}.vf-places{flex:none}
+.fo-bar:has(.vf-places){gap:10px;flex-wrap:nowrap;overflow:visible}.vf-folders{position:relative;font-size:13px;min-width:0;max-width:45%}.vf-folders summary{cursor:pointer;white-space:nowrap}.vf-folderpop{position:absolute;top:28px;left:0;z-index:20;width:320px;max-width:75vw;max-height:320px;overflow:auto;padding:8px;background:var(--surface);border:1px solid var(--line);border-radius:6px;box-shadow:0 6px 20px #0002}.vf-folderpop button{display:block;width:100%;text-align:left;padding:7px}.aw-status .vf-record{padding:0;border:0;background:transparent;font-size:11px;max-width:390px}.aw-status .vf-record .vf-path{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.aw-status-l{min-width:0}.aw-status .vf-record~.banner{max-width:400px}.vf-places{flex:none}

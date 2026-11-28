@@ -57,7 +57,7 @@ function LibraryTable({ app }: {
                 onClick={() => { app.setScope(r.id); void app.selectSource(r.id); }}>
                 <MediaIcon kind={r.media_kind} />
                 <span>
-                  <strong>
+                  <strong className="mw-name">
                     {r.title}
                   </strong>
                   <small>
@@ -327,7 +327,7 @@ export function EarlierPages({ app,teaching,bindings,overlays,setupPanel }: {
           {app.view==='media'&&<div className="mw-source-picker">
             {app.visible.map(r => <button key={r.id} aria-pressed={app.sourceId===r.id} onClick={() => void app.selectSource(r.id)}>
               <MediaIcon kind={r.media_kind} />
-              {r.title}
+              <span className="mw-name" title={r.title}>{r.title}</span>
             </button>)}
           </div>}
           </>
@@ -375,7 +375,7 @@ export function EarlierPages({ app,teaching,bindings,overlays,setupPanel }: {
               <section className="mw-contact-sheet" aria-label="Image contact sheet">
                 {app.recordings.filter(r => r.media_kind==='image'&&(!app.mediaKind||app.mediaKind==='image')).map(r => <button key={r.id} onClick={() => void app.selectSource(r.id)}>
                   {r.source_available !== false ? <img src={imagePreviewUrl(r, r.id)} alt={r.title} loading="lazy" /> : <MediaIcon kind="image" />}
-                  <span>
+                  <span className="mw-name" title={r.title}>
                     {r.title}
                   </span>
                   <small>
