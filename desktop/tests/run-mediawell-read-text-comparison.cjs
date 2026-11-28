@@ -9,7 +9,8 @@ const repo = path.resolve(__dirname, '../..');
 
 async function main() {
   const [requestedScratch, shippedRuntime, testMode] = process.argv.slice(2);
-  const pdfModes = { '--pdf-review': '1', '--paged-pdf-review': 'paged', '--large-pdf-review': 'large' };
+  const pdfModes = { '--pdf-review': '1', '--paged-pdf-review': 'paged', '--large-pdf-review': 'large',
+    '--benchmark-review-count': 'benchmark' };
   assert.ok(testMode === undefined || Object.hasOwn(pdfModes, testMode));
   const pdfReview = pdfModes[testMode] ?? '0';
   assert.ok(path.isAbsolute(requestedScratch ?? '') && path.isAbsolute(shippedRuntime ?? ''),
@@ -59,7 +60,14 @@ async function main() {
     paged: { pdfPagesInReview: 22, nextPage: 22, afterDiscard: 21 },
     large: { records: 1001, pdfPagesInReview: 42, nextPage: 42, afterDiscard: 41 },
   };
-  assert.deepEqual(run.result.journey, journeys[pdfReview]);
+  if (pdfReview === 'benchmark') {
+    const { records, waitingTotal, pageMs, countMs } = run.result.journey;
+    assert.equal(records, 40_000);
+    assert.equal(waitingTotal, 3_000);
+    assert.ok(Number.isFinite(pageMs) && Number.isFinite(countMs) && countMs >= pageMs);
+  } else {
+    assert.deepEqual(run.result.journey, journeys[pdfReview]);
+  }
   assert.ok(run.stages.includes('quit-engine-stopped'));
 }
 

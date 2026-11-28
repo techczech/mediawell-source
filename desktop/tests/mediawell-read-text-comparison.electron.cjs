@@ -52,7 +52,7 @@ with fake_server(OFFER | {'id': 'reader-a', 'name': 'Reader A'}, 'Amber lighthou
   });
 }
 
-async function compare(context, { pdfReview = 0 } = {}) {
+async function compare(context, { pdfReview = 0, benchmark = false } = {}) {
   assert.equal(context.window.isVisible(), false, 'The comparison window stays hidden.');
   const { dialog } = require('electron');
   const showMessageBox = dialog.showMessageBox;
@@ -70,7 +70,7 @@ async function compare(context, { pdfReview = 0 } = {}) {
     return { response: allowed ? 1 : 0 };
   };
   try {
-    return await compareReadings(context, questions, pdfReview);
+    return await compareReadings(context, questions, pdfReview, benchmark);
   } finally {
     dialog.showMessageBox = showMessageBox;
   }
@@ -155,7 +155,7 @@ async function checkEngineSettings(window, host, readyOrigin) {
   }
 }
 
-async function compareReadings({ window, runtime, sharedShell, support, root }, questions, pdfReview) {
+async function compareReadings({ window, runtime, sharedShell, support, root }, questions, pdfReview, benchmark) {
   const originals = path.join(root, 'originals');
   const record = path.join(root, 'record');
   await fs.mkdir(originals);
@@ -276,17 +276,45 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
       assert.ok(pdfPath.endsWith('/Tide notice.pdf'));
       const large = pdfReview === 42;
       let records;
-      if (large) {
+      if (large || benchmark) {
+        const totalRecords = benchmark ? 40_000 : 1001;
+        const newPending = benchmark ? 3000 - pdfReview : 0;
         const folder = pdfPath.split('/')[0];
         execFileSync(runtime.spec.executable, [...runtime.spec.prefix, '-B', '-c', `
 from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
 from tests.fixtures.review_count import seed_records
-seed_records(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], 1000, 0, sys.argv[5])
-`, repo, record, originals, folder, pdf.id], { env: runtime.spec.env });
+seed_records(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], int(sys.argv[6]), int(sys.argv[7]), sys.argv[5])
+`, repo, record, originals, folder, pdf.id, String(totalRecords - 1), String(newPending)], { env: runtime.spec.env });
         records = (await fs.readdir(path.join(record, folder))).filter(name => name.endsWith('.md')).length;
-        assert.equal(records, 1001);
+        assert.equal(records, totalRecords);
+      }
+      if (benchmark) {
+        const times = await js(`new Promise((resolve, reject) => {
+          const button = [...document.querySelectorAll('.pt-task button')].find(button => button.textContent.trim() === 'Review results');
+          if (!button || button.disabled) throw new Error('The Review results button is unavailable.');
+          let pageMs;
+          const observer = new MutationObserver(() => {
+            if (pageMs === undefined && document.querySelector('.tq-list .tq-pick')) {
+              pageMs = performance.now() - start;
+            }
+            if (document.querySelector('.tq-subhead')?.textContent === 'Read the tide notice · 3,000 readings wait for review' &&
+                pageMs !== undefined) {
+              clearTimeout(timer);
+              observer.disconnect();
+              resolve({ pageMs, countMs: performance.now() - start });
+            }
+          });
+          const timer = setTimeout(() => {
+            observer.disconnect();
+            reject(new Error('Timed out waiting for the benchmark page and its total.'));
+          }, 60_000);
+          observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+          const start = performance.now();
+          button.click();
+        })`);
+        return { records, waitingTotal: 3000, ...times };
       }
       const control = runtime.browseControl;
       let releaseCoverage, pageHeld, countHeld, releaseCount, reads = 0;
