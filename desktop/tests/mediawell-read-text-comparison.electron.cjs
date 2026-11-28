@@ -64,7 +64,8 @@ async function compare(context) {
       return { response: 0 };
     }
     const allowed = question.message === 'Turn off Local only for Reading fixture?' ||
-      /^Send sample\.png to Fixture desk [12]\?$/.test(question.message);
+      /^Send sample\.png to Fixture desk [12]\?$/.test(question.message) ||
+      question.message === 'Send 2 pages to Fixture desk 1?';
     return { response: allowed ? 1 : 0 };
   };
   try {
@@ -438,6 +439,35 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
   ]);
   assert.ok(questions.slice(1).every(question => question.detail.includes('This address is on this Mac. MultiWell cannot see what the server does with the page, so it asks as it does for any other server.')));
   assert.deepEqual(questions.slice(1).map(question => question.detail.includes('previously, for the sample')), [false, false, false, false, false, true, false, false]);
+  // Run two pages through the bridge while the worklist still has its earlier coverage.
+  const { scanPdf } = require('./fixtures/pdf-fixtures.cjs');
+  await fs.writeFile(path.join(originals, 'Tide notice.pdf'), scanPdf(2));
+  const pdf = await taskCall('create', {
+    name: 'Read the tide notice', model: models[0], instruction: task.instruction,
+    scope: { type: 'kind', kinds: ['pdf'] }, output: { kind: 'read_text' }, review: true, schedule: 'manual',
+  });
+  await openProcess();
+  await click('Read the tide notice', '.pt-row');
+  const pdfRun = await taskCall('run', pdf.id);
+  assert.ok(pdfRun.runId, 'The PDF task starts through the bridge.');
+  await until(`window.archiveDesktop.tasks.status(${JSON.stringify(vaultId)}, ${JSON.stringify(pdfRun.runId)})
+    .then(run => run.state === 'finished' && run.done === 2)`, 'two completed PDF readings');
+  await js(`void (window.firstPdfQueueHeader = new Promise(resolve => {
+    const observer = new MutationObserver(() => {
+      if (document.querySelectorAll('.tq-list .tq-pick').length !== 2) return;
+      observer.disconnect();
+      resolve(document.querySelector('.tq-subhead')?.textContent);
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  }))`);
+  await click('Review results', '.pt-task');
+  await until(`document.querySelectorAll('.tq-list .tq-pick').length === 2`, 'both PDF pages in Review');
+  assert.equal(await js('window.firstPdfQueueHeader'), 'Read the tide notice · 2 readings wait for review');
+  assert.equal(questions.at(-1).message, 'Send 2 pages to Fixture desk 1?');
+  await click('Accept this reading', '.tq');
+  await until(`document.querySelector('.tq-subhead')?.textContent === 'Read the tide notice · 1 reading waits for review'`,
+    'one remaining PDF reading after accepting the first');
+  await click('Back to worklist', '.tq');
   await until(`(() => {
     const toggle = [...document.querySelectorAll('label input[type=checkbox]')]
       .find(input => input.closest('label').textContent.trim() === 'Local only');
@@ -450,7 +480,7 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
   await openProcess();
   await until(`[...document.querySelectorAll('.pt-row')].some(row => row.textContent.includes('Reader B · Fixture desk 2 · leaves this Mac · not offered while this vault is Local only') &&
     !row.textContent.includes('ps-'))`, 'worklist names the saved model');
-  return { readings: 3, queued: 1, acceptedThroughReview: 2 };
+  return { readings: 3, queued: 1, acceptedThroughReview: 2, pdfPagesInReview: 2 };
 }
 
 module.exports = { compare };

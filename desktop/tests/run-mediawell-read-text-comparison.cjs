@@ -47,7 +47,7 @@ async function main() {
   assert.equal(run.code, 0);
   assert.equal(run.failure, null);
   assert.equal(run.result?.ok, true);
-  assert.deepEqual(run.result.journey, { readings: 3, queued: 1, acceptedThroughReview: 2 });
+  assert.deepEqual(run.result.journey, { readings: 3, queued: 1, acceptedThroughReview: 2, pdfPagesInReview: 2 });
   assert.ok(run.stages.includes('quit-engine-stopped'));
 }
 
