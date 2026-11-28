@@ -2,6 +2,7 @@
 // shared/document-read.mjs owns the rules (what is opened, how, under which limits); this file adds what only a window
 // can do: a page on a canvas, its text layer and thumbnails. It holds no path and no URL of the source.
 import { DERIVED_FORMATS, DocumentRefused, documentFormat, openPdf, openTextDocument, untilPrepared, type OpenDocument, type OpenTextDocument } from '../../shared/document-read.mjs';
+import { readPdfFigures, type PdfFigure } from './document-figures';
 import { browseApi } from './mediawell-browse-api';
 import type { BrowseItemRef, BrowsePrepared } from './mediawell-browse-types';
 
@@ -32,6 +33,7 @@ export type Reader = OpenDocument & {
   textLayer(number: number, slot: HTMLElement, width: number, signal: AbortSignal): Promise<void>;
   /** A small picture of a page. `wanted` is asked again at the page's turn, so pages scrolled past are skipped. */
   thumbnail(number: number, wanted: () => boolean): Promise<string | null>;
+  figures(number: number, signal: AbortSignal): Promise<{ figures: PdfFigure[]; limited: boolean }>;
 };
 
 /** `signal` stops the reading, while it opens too: its requests end and its worker goes. With `made`, the PDF read is the one
@@ -120,14 +122,18 @@ export async function openReader(ref: BrowseItemRef, size: number, password: str
     return turn;
   };
 
-  return { ...opened, draw, textLayer, thumbnail, close: async () => {
-    if (closed) return;
-    closed = true;
-    controller.abort();
-    await opened.close();
-    for (const url of pictures.values()) URL.revokeObjectURL(url);
-    pictures.clear();
-  } };
+  return {
+    ...opened, draw, textLayer, thumbnail,
+    figures: (number, signal) => readPdfFigures(opened, number, library.AnnotationMode.DISABLE, signal),
+    close: async () => {
+      if (closed) return;
+      closed = true;
+      controller.abort();
+      await opened.close();
+      for (const url of pictures.values()) URL.revokeObjectURL(url);
+      pictures.clear();
+    },
+  };
 }
 
 /** A text-like document: text, Markdown, HTML, RTF, Word or ODT, one page, shown without a canvas or thumbnails. */

@@ -2,8 +2,8 @@
 // with its words selectable, previous and next page, and the three states the contract names: Has text, Scanned and
 // Password. Text, Markdown, HTML, RTF, Word and ODT files (ticket 25) read in the same screen as one sanitised, read-only
 // page of words: page thumbnails and page turning do not apply to them and are not drawn, and two quiet notes (a guessed
-// text encoding, a long file cut short) sit under the toolbar in the same plain style as the opening note. Add to a selection and Show figures are drawn disabled until the Selection screen and the figures reader
-// exist. The folder controller keeps the selection and the gallery position; this file reads only through
+// text encoding, a long file cut short) sit under the toolbar in the same plain style as the opening note.
+// PDF figures are read on demand. The folder controller keeps the selection and the gallery position; this file reads only through
 // document-reader.ts and writes nothing anywhere. Presentations open as slides from a PDF the engine makes, and sheets,
 // old word processors and EPUB as its text: the engine does that work apart from the request, so this screen shows a
 // quiet Preparing note until it is done, and names a tool that is missing. The screen has no control for any of it. A password lives in this screen's form until it is handed to the
@@ -16,6 +16,8 @@ import { BrowseRequestError, isDisconnected } from './mediawell-browse-api';
 import type { CollectionItem } from './mediawell-browse-state';
 import { refOf } from './mediawell-browse-text';
 import { DocumentRefused, isMadeFormat, isSlides, isTextFormat, openMadeText, openReader, openTextReader, preparedForm, type Reader, type TextReader } from './document-reader';
+import { FigurePanel } from './document-figure-panel';
+import type { PdfFigure } from './document-figures';
 import { documentFormat } from '../../shared/document-read.mjs';
 import { AppWindow } from './app-window';
 import { SourceAway, SourceRecord, type SourceEvidence } from './source-record';
@@ -174,12 +176,19 @@ function Thumb({ reader, number, top, on, onPick, live }: { reader: Reader; numb
 }
 
 /** The page, sized to read comfortably, with its words laid over it so they can be selected and copied. */
-function Sheet({ reader, page, onFailed }: { reader: Reader; page: number; onFailed: (error: unknown) => void }) {
+type FigureFocus = { figure: PdfFigure };
+
+function Sheet({ reader, page, focus, onFailed }: { reader: Reader; page: number; focus: FigureFocus | null; onFailed: (error: unknown) => void }) {
   const [broken, setBroken] = useState(false);
   const mid = useRef<HTMLElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const words = useRef<HTMLDivElement>(null);
+  const target = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
+  const [drawnPage, setDrawnPage] = useState<number | null>(null);
+  useLayoutEffect(() => {
+    if (focus && drawnPage === page) target.current?.scrollIntoView({ block: 'center', inline: 'nearest' });
+  }, [focus, drawnPage, page]);
   useEffect(() => {
     const box = mid.current;
     if (!box) return;
@@ -200,15 +209,26 @@ function Sheet({ reader, page, onFailed }: { reader: Reader; page: number; onFai
     const stale = new AbortController();
     let here = true;
     setBroken(false);
-    drawing.done.then(drawn => drawn && here ? reader.textLayer(page, slot, width, stale.signal) : undefined).catch(error => {
+    drawing.done.then(drawn => {
+      if (!drawn || !here) return;
+      setDrawnPage(page);
+      return reader.textLayer(page, slot, width, stale.signal);
+    }).catch(error => {
       if (!here) return;
       // One bad page leaves the rest readable; a lost source or a stuck file ends the reading.
       if (error instanceof BrowseRequestError || (error instanceof DocumentRefused && error.reason === 'timeout')) onFailed(error); else setBroken(true);
     });
     return () => { here = false; stale.abort(); drawing.cancel(); };
   }, [reader, page, width, onFailed]);
+  const bounds = focus?.figure.bounds;
   return <section className="do-mid" ref={mid} data-part="page" aria-label={`Page ${count(page)}`} tabIndex={0}>
-    <div className="do-sheet"><canvas ref={canvas} /><div ref={words} className="do-words" />{broken && <p className="do-broken" role="alert">This page could not be shown. The other pages may still open.</p>}</div>
+    <div className="do-sheet">
+      <canvas ref={canvas} /><div ref={words} className="do-words" />
+      {bounds && drawnPage === page && <div ref={target} className="do-figure-focus" aria-hidden="true" style={{
+        inset: `${bounds.top * 100}% ${(1 - bounds.right) * 100}% ${(1 - bounds.bottom) * 100}% ${bounds.left * 100}%`,
+      }} />}
+      {broken && <p className="do-broken" role="alert">This page could not be shown. The other pages may still open.</p>}
+    </div>
   </section>;
 }
 
@@ -304,11 +324,14 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
   const asked = browse.leaf?.id === item.id ? browse.leaf : null;
   const citation = evidence?.readingAnchor;
   const [page, setPage] = useState(asked?.page ?? 1);
+  const [showFigures, setShowFigures] = useState(false);
+  const [figureFocus, setFigureFocus] = useState<FigureFocus | null>(null);
   const pages = reading.state === 'open' ? reading.reader.pages : 0;
   const shown = pages ? Math.min(Math.max(page, 1), pages) : page;
-  const go = (to: number) => { if (to >= 1 && to <= pages) setPage(to); };
+  const turnPage = (to: number) => { setPage(to); setFigureFocus(null); };
+  const go = (to: number) => { if (to >= 1 && to <= pages) turnPage(to); };
   // Asked again while here (the same result chosen again): turn to it.
-  useEffect(() => { if (asked) setPage(asked.page); }, [asked?.token]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (asked) turnPage(asked.page); }, [asked?.token]); // eslint-disable-line react-hooks/exhaustive-deps
   // Focus lands on the screen so the arrow keys act at once.
   useEffect(() => { if (!view.current?.contains(document.activeElement)) view.current?.focus({ preventScroll: true }); }, []);
 
@@ -326,6 +349,9 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
   const [cut, setCut] = useState(false);
   const markCut = useCallback(() => setCut(true), []);
   const live = !!open || reading.state === 'text';
+  const pdf = documentFormat(item.name) === 'pdf';
+  const figuresReader = pdf && open && showFigures ? open.reader : null;
+  const focus = figuresReader && figureFocus?.figure.page === shown ? figureFocus : null;
   return <div ref={view} className="do" tabIndex={-1} onKeyDown={key} role="group" aria-label="Document">
     {notices}
     <div className="do-tool">
@@ -339,7 +365,10 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
         {/* Inside a vault: Add to playlist… and Link to… at the page or slide in view; a text-like document is kept whole. */}
         {actions ? actions(open ? isSlides(item.name) ? { slide: shown } : { page: shown } : undefined, { className: 'do-btn' })
           : <button type="button" className="do-btn" disabled title="Selections arrive with the Selection screen."><ListPlus size={15} aria-hidden="true" /><span>Add to a selection</span></button>}
-        <button type="button" className="do-btn" disabled title="Figures arrive with the figures reader."><Images size={15} aria-hidden="true" /><span>Show figures</span></button>
+        <button type="button" className="do-btn do-show-figures" disabled={!pdf || !open} aria-pressed={!!figuresReader} onClick={() => {
+          setShowFigures(current => !current);
+          setFigureFocus(null);
+        }}><Images size={15} aria-hidden="true" /><span>Show figures</span></button>
       </div>
     </div>
     {open?.scanned && <div className="do-scan" data-state="scan" role="status">
@@ -351,8 +380,8 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
     {reading.state === 'text' && <TextNotes reader={reading.reader} cut={cut} note={reading.note} />}
     <div className="do-body">
       {reading.state === 'text' ? <TextSheet reader={reading.reader} onCut={markCut} onFailed={failed} /> : open ? <>
-        <Pages reader={open.reader} pages={pages} page={shown} onPick={setPage} />
-        <Sheet reader={open.reader} page={shown} onFailed={failed} />
+        <Pages reader={open.reader} pages={pages} page={shown} onPick={turnPage} />
+        <Sheet reader={open.reader} page={shown} focus={focus} onFailed={failed} />
       </> : <>
         {!textual && <aside className="do-pages" data-part="pages" aria-label="Pages">
           <div className="do-secbar"><span>Pages</span></div>
@@ -365,7 +394,11 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
           {reading.state === 'failed' && <div className="do-failed" role="alert"><FileWarning size={26} aria-hidden="true" /><b>{reading.message}</b></div>}
         </section>
       </>}
-      {evidence && <SourceRecord item={item} evidence={evidence} page={item.name.toLowerCase().endsWith('.pdf') ? shown : undefined} />}
+      {(figuresReader || evidence) && <div className="do-side">
+        {figuresReader && <FigurePanel key={shown} reader={figuresReader} page={shown} name={item.name} selected={focus?.figure.number}
+          onPick={figure => { go(figure.page); setFigureFocus({ figure }); }} />}
+        {evidence && <SourceRecord item={item} evidence={evidence} page={pdf ? shown : undefined} />}
+      </div>}
     </div>
   </div>;
 }
