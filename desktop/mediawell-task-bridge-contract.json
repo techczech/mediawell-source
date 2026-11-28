@@ -34,6 +34,7 @@
   "recordStates": {"surface": "shared", "lockFree": true, "grantRecheck": true, "recordPlace": true},
   "removeOrganisation": {"surface": "shared", "lockFree": false, "grantRecheck": false, "recordPlace": true},
   "retryItems": {"surface": "shared", "lockFree": false, "grantRecheck": true},
+  "reviewCount": {"surface": "shared", "lockFree": true, "grantRecheck": true},
   "reviewItems": {"surface": "shared", "lockFree": false, "grantRecheck": true},
   "run": {"surface": "shared", "lockFree": false, "grantRecheck": true},
   "runItems": {"surface": "shared", "lockFree": true, "grantRecheck": true},

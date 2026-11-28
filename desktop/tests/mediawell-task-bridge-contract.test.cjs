@@ -184,6 +184,7 @@ test('every preload task verb delivers its arguments through main to the engine'
     removeOrganisation: [['gallery-6', revision], recordCall('removeOrganisation', { id: 'gallery-6', revision })],
     retryItems: [[taskId, runId, paths], taskCall('askRetry', { taskId, runId, paths }),
       taskCall('retryItems', { taskId, runId, paths })],
+    reviewCount: [[taskId], taskCall('reviewCount', { taskId })],
     reviewItems: [[taskId, offset], taskCall('reviewItems', { taskId, offset })],
     run: [[taskId, runId], taskCall('askRun', { taskId, runId }), taskCall('run', { taskId, runId })],
     runItems: [[runId, offset], taskCall('runItems', { runId, offset })],

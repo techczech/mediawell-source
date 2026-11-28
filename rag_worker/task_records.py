@@ -218,6 +218,21 @@ class TaskRecordViews:
         return {'items': items, 'categories': sorted(categories), 'categoriesLimited': limited,
                 'nextOffset': next_offset, 'unreadable': unreadable}
 
+    def reviewCount(self, taskId):
+        """Count the pending proposals of a Read text task from its current canonical records."""
+        if self.tasks.get(taskId)['output']['kind'] != 'read_text':
+            raise TaskError('Choose a Read text task.')
+        total = 0
+        with self.store.watch_receipt_files() as unchanged:
+            for row in self.store.rebuild():
+                self._watch()
+                if not isinstance(row, IndexRow):
+                    return {'waitingTotal': None}
+                total += dict(row.pending_tasks).get(taskId, 0)
+            steady = unchanged(self._watch)
+        self._watch()
+        return {'waitingTotal': total if steady else None}
+
     def reviewItems(self, taskId, offset=0):
         """At most 20 candidates/512 KiB; an explicit cursor also advances within a record.
 
@@ -240,26 +255,13 @@ class TaskRecordViews:
         items, blocked, unreadable, used, count = [], [], 0, 16384, 0
         next_offset = None
         found_cursor = cursor is None
-        waiting_total = 0 if reading else None
-        page_end = None
         for index, row in enumerate(self.store.rebuild()):
-            if index >= start or waiting_total is not None:
-                self._watch()
-            if index >= start and next_offset is None and (index - start >= RECORD_SCAN_PAGE or count >= 20):
-                next_offset, page_end = index, index
-            # Keep counting from the same record walk after filling the page. Only a complete,
-            # readable walk can say how many readings are waiting. Bound the extra work.
-            if next_offset is not None and (waiting_total is None or index - page_end >= RECORD_SCAN_PAGE):
-                waiting_total = None
-                break
-            if waiting_total is not None:
-                if isinstance(row, IndexRow):
-                    row_waiting = dict(row.pending_tasks).get(taskId, 0)
-                    waiting_total += row_waiting
-                else:
-                    waiting_total = None
-            if index < start or next_offset is not None:
+            if index < start:
                 continue
+            self._watch()
+            if index - start >= RECORD_SCAN_PAGE or count >= 20:
+                next_offset = index
+                break
             if not isinstance(row, IndexRow):
                 if index == start and cursor:
                     raise TaskError('The record changed. Refresh the results.')
@@ -275,17 +277,14 @@ class TaskRecordViews:
                 found_cursor = True
             if record is None:
                 unreadable += 1
-                waiting_total = None
                 continue
             proposals = [p for p in record.pending_proposals() if record._task_of(p) == taskId]
-            if waiting_total is not None and len(proposals) != row_waiting:
-                waiting_total = None
             begin = proposal_start if index == start else 0
             for position in range(begin, len(proposals)):
                 proposal = proposals[position]
                 here = {'record': index, 'proposal': position, 'path': row.path, 'revision': record._base}
                 if count >= 20:
-                    next_offset, page_end = here, index
+                    next_offset = here
                     break
                 item = _review_item(record, row.path, proposal)
                 size = _json_bytes(item)
@@ -296,16 +295,18 @@ class TaskRecordViews:
                 else:
                     target, value = items, item
                 if used + size > RECORD_PAGE_BYTES:
-                    next_offset, page_end = here, index
+                    next_offset = here
                     break
                 target.append(value)
                 used += size
                 count += 1
+            if next_offset is not None:
+                break
         if not found_cursor:
             raise TaskError('The record changed. Refresh the results.')
         result = {'items': items, 'blocked': blocked, 'nextOffset': next_offset, 'unreadable': unreadable}
         if reading:
-            result['waitingTotal'] = waiting_total
+            result['waitingTotal'] = count if start == 0 and cursor is None and next_offset is None and not unreadable else None
         return result
 
     def decideProposal(self, taskId, path, proposalId, action, revision, text=None):

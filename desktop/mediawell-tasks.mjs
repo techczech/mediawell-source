@@ -28,7 +28,7 @@ const KINDS = { text: 'text files', document: 'documents', image: 'pictures', pd
 const ALL_KINDS = Object.keys(KINDS);
 const VERBS = {
   archiveItems: ['offset', 'tag', 'kinds'],
-  reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
+  reviewCount: ['taskId'], reviewItems: ['taskId', 'offset'], decideProposal: ['taskId', 'path', 'proposalId', 'action', 'revision', 'text'],
   list: [], get: ['taskId'], create: ['spec'], edit: ['taskId', 'changes'], run: ['taskId', 'runId'], sample: ['taskId', 'candidates', 'sampleTarget'],
   status: ['runId'], pause: ['runId'], stop: ['runId', 'keepComparison'], failures: ['runId', 'offset', 'reason'], runItems: ['runId', 'offset'], runSummary: ['runId'], sampleResults: ['runId'], coverage: [], receipt: ['taskId'], receipts: [], reask: ['taskId', 'path'],
   failureReasons: ['runId'], retryItems: ['taskId', 'runId', 'paths'], outstandingFailures: ['taskId', 'offset', 'reason'], outstandingReasons: ['taskId'],
@@ -42,7 +42,7 @@ const RECORD_READS = ['itemRecord', 'recordStates'];
 // goes: a gallery stays readable, and changeable, while one of the vault's folders is away.
 export const RECORD_PLACE = [...RECORD_READS, 'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories', 'decidePageXml'];
 // Replies tied to the captured grant are checked again after decoding.
-export const STILL_HELD = ['archiveItems', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations',
+export const STILL_HELD = ['archiveItems', 'reviewCount', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations',
   'failures', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt', 'receipts', 'status',
   'run', 'sample', 'retryItems', 'sampleResults', 'importPageXml', 'decidePageXml'];
 const MAX_RETRY = 512;

@@ -69,6 +69,8 @@ function useTriageQueue(vault: string, taskId: string, after: () => void, readin
   const bridge = taskBridge();
   const [queue, setQueueState] = useState<Queue>(EMPTY_QUEUE);
   const [meta, setMeta] = useState<Meta | null>(null);
+  const [countResult, setCountResult] = useState<{ page: Meta; total: number | null } | null>(null);
+  const countRead = useRef(Promise.resolve());
   const [offset, setOffsetState] = useState<ReviewOffset>(0);
   const [previous, setPrevious] = useState<ReviewOffset[]>([]);
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), [say, setSay] = useState('');
@@ -78,6 +80,21 @@ function useTriageQueue(vault: string, taskId: string, after: () => void, readin
   const setOffset = (value: ReviewOffset) => { at.current = value; setOffsetState(value); };
   latest.current = queue;
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+
+  const getCount = reading && meta && meta.waitingTotal == null ? bridge?.reviewCount : undefined;
+  useEffect(() => {
+    if (!meta || !getCount) return;
+    let current = true;
+    // Rapid paging can replace a queued count. Let only one scan run at a time,
+    // and discard answers for pages that have been replaced or closed.
+    countRead.current = countRead.current.then(async () => {
+      if (!current) return;
+      let total: number | null = null;
+      try { total = (await getCount(vault, taskId)).waitingTotal; } catch { /* The header reports that the count is unavailable. */ }
+      if (current) setCountResult({ page: meta, total });
+    });
+    return () => { current = false; };
+  }, [getCount, meta, taskId, vault]);
 
   const act = async (fn: () => Promise<void>) => {
     if (locked.current) return;
@@ -187,7 +204,10 @@ function useTriageQueue(vault: string, taskId: string, after: () => void, readin
   });
   const edit = (key: string, text: string) => setQueue(current => ({ ...current, drafts: { ...current.drafts, [key]: text } }));
   const check = (key: string, on: boolean) => setQueue(current => ({ ...current, checked: on ? [...current.checked.filter(entry => entry !== key), key] : current.checked.filter(entry => entry !== key) }));
-  return { available: !!bridge?.reviewItems, queue, meta, offset, previous, busy, error, say, decide, bulk, reload, page, edit, check };
+  return { available: !!bridge?.reviewItems, queue, meta,
+    countPending: !!getCount && countResult?.page !== meta,
+    fetchedTotal: countResult?.page === meta ? countResult?.total : null,
+    offset, previous, busy, error, say, decide, bulk, reload, page, edit, check };
 }
 
 function Source({ entry, original, reading }: { entry: Entry; reading?: boolean; original?: (path: string) => Original | null }) {
@@ -272,7 +292,7 @@ function Current({ entry, mark, draft, busy, waiting, more, readingWaiting, orig
       : `Accept puts this reading in the record of ${recordName} and makes its words searchable. Discard removes it from review; the record stays as it is. The ${source === 'page' ? 'PDF' : 'picture'} itself is never changed.`}</p>}
     {mark?.recordFailed && <p className="pt-notice warn" role="alert">MultiWell could not read the record again. Reopen Review results to see it.</p>}
     {settledReading ? <>
-      <p className="pt-notice" role="status" data-decision-status>{mark.says}{' '}{readingWaiting === null ? '' : readingWaiting > 0
+      <p className="pt-notice" role="status" data-decision-status>{mark.says}{' '}{readingWaiting === null ? (more ? 'More pages are available to check.' : '') : readingWaiting > 0
         ? `${noun(readingWaiting, 'reading')} still ${readingWaiting === 1 ? 'waits' : 'wait'} for review.`
         : 'Every reading of this task has been reviewed.'}</p>
       <div className="pt-actions">
@@ -306,10 +326,11 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
   const more = q.meta?.nextOffset != null;
   const meta = q.meta;
   const pageTotal = meta && q.offset === 0 && !more && !meta.unreadable ? meta.waiting : null;
-  const readingCount = q.busy || q.error ? null : meta?.waitingTotal === undefined ? pageTotal : meta.waitingTotal;
+  const readingCount = q.busy || q.error ? null
+    : meta?.waitingTotal === undefined ? q.fetchedTotal ?? pageTotal : meta.waitingTotal ?? q.fetchedTotal;
   const readingHeading = reading && taskName && <p className="tq-subhead" role="status">{taskName} · {
     !q.available || q.error ? 'Count unavailable'
-      : q.busy ? (meta ? 'Review count updating…' : 'Counting readings…')
+      : q.busy || q.countPending ? (meta ? 'Review count updating…' : 'Counting readings…')
         : readingCount === null ? (meta ? 'Count unavailable' : 'Counting readings…')
           : readingCount === 0 ? 'Nothing waits for review'
             : `${noun(readingCount, 'reading')} ${readingCount === 1 ? 'waits' : 'wait'} for review`}</p>;
@@ -369,7 +390,8 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
       {!reading && <h3>Does this belong in the record?</h3>}
       {q.error && <p role="alert">{q.error}</p>}
       {q.say && <p className="pt-notice" role="status">{q.say}</p>}
-      {current ? <Current key={current.key} entry={current} mark={marks[current.key]} draft={drafts[current.key] ?? shown(current.proposal)} busy={q.busy} waiting={waiting} more={more}
+      {current ? <Current key={current.key} entry={current} mark={marks[current.key]} draft={drafts[current.key] ?? shown(current.proposal)}
+        busy={q.busy} waiting={waiting} more={more && (!reading || (!q.busy && !q.error))}
         readingWaiting={readingCount} original={original?.(current.item.path)} back={back}
         onEdit={text => q.edit(current.key, text)} onDecide={(action, text) => decide(current.key, action, text)} onReload={() => void q.reload()} onNext={next} />
         : q.meta && <p>Nothing on this page can be decided here.</p>}
