@@ -9,7 +9,7 @@ from .vault_record import RecordChangedWhileReading
 
 
 CACHE_RECORDS = 100_000
-CACHE_BYTES = 64 * 1024 * 1024
+CACHE_BYTES = 96 * 1024 * 1024
 
 
 class ReviewFacts(NamedTuple):
@@ -35,7 +35,8 @@ def _size(value):
 
 
 class ReviewCounts:
-    def __init__(self):
+    def __init__(self, *, retain=True):
+        self._retain = retain
         self._lock = Lock()
         self._entries = {}
         self.bytes = 0
@@ -52,11 +53,17 @@ class ReviewCounts:
         try:
             watch()
             stamps, unseen = store.record_stats(change_time=True, watch=watch)
-            entries, facts, problems, size = {}, [], len(unseen), 0
+            entries = self._entries
+            for path in entries.keys() - stamps.keys():
+                self.bytes -= entries.pop(path)[2]
+            facts, problems = [], len(unseen)
             for path, stamp in stamps.items():
                 watch()
-                stored = self._entries.get(path)
-                if stored is None or stored[0] != stamp:
+                stored = entries.get(path)
+                if stored is not None and stored[0] != stamp:
+                    self.bytes -= entries.pop(path)[2]
+                    stored = None
+                if stored is None:
                     try:
                         try:
                             reading = store.read_review_record(path)
@@ -66,18 +73,16 @@ class ReviewCounts:
                             continue
                         stamp, record = reading
                         facts_for_record = _facts(record)
-                        cost = _size((path, stamp, facts_for_record)) + 144
+                        cost = _size((path, stamp, facts_for_record)) + 144 if self._retain else 0
                         stored = stamp, facts_for_record, cost
                     except Exception:  # Same per-file refusal as the canonical record walk.
                         problems += 1
                         continue
+                    if self._retain and len(entries) < CACHE_RECORDS and self.bytes + stored[2] <= CACHE_BYTES:
+                        entries[path] = stored
+                        self.bytes += stored[2]
                 facts.append(stored[1])
-                if len(entries) < CACHE_RECORDS and size + stored[2] <= CACHE_BYTES:
-                    entries[path] = stored
-                    size += stored[2]
             watch()
-            self._entries = entries
-            self.bytes = size
             return facts, problems
         finally:
             self._lock.release()

@@ -240,7 +240,7 @@ class VaultIndexes:
             if vault_id not in self._open:
                 raise VaultNotOpen('This vault is not open.')
             if vault_id != self._review_vault:
-                return ReviewCounts()
+                return ReviewCounts(retain=False)
             if self._review_counts is None:
                 self._review_counts = ReviewCounts()
             return self._review_counts
