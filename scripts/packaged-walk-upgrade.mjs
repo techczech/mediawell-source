@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Upgrade leg of the hidden packaged walk. The release harness supplies native.cjs and old-seed.py.
+// Upgrade leg of the hidden packaged walk. The release harness supplies native.cjs.
 import { execFileSync, spawnSync } from 'node:child_process';
 import { accessSync, constants, globSync, lstatSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
@@ -79,7 +79,7 @@ function upgrade(previous, current, harness, work) {
     throw new Error('Supply an empty, private, canonical scratch directory with a short path.');
   }
   const driver = join(harness, 'native.cjs');
-  const seed = join(harness, 'old-seed.py');
+  const seed = join(import.meta.dirname, 'packaged-walk-seed.py');
   accessSync(driver, constants.R_OK);
   accessSync(seed, constants.R_OK);
   const recording = join(root, 'desktop/teaching-example/synthetic-harbour-briefing.m4a');
