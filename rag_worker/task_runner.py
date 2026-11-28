@@ -208,7 +208,7 @@ def _watch(place):
         raise TaskError("This vault's folders changed. Try again.")
 
 
-VERBS = {'archiveItems': ('offset', 'tag', 'kinds'), 'reviewItems': ('taskId', 'offset'), 'decideProposal': ('taskId', 'path', 'proposalId', 'action', 'revision', 'text'), 'list': (), 'get': ('taskId',), 'create': ('spec',), 'edit': ('taskId', 'changes'), 'run': ('taskId', 'runId', 'sampleRunId'),
+VERBS = {'archiveItems': ('offset', 'tag', 'kinds'), 'reviewItems': ('taskId', 'offset'), 'reviewCount': ('taskId',), 'decideProposal': ('taskId', 'path', 'proposalId', 'action', 'revision', 'text'), 'list': (), 'get': ('taskId',), 'create': ('spec',), 'edit': ('taskId', 'changes'), 'run': ('taskId', 'runId', 'sampleRunId'),
          'sample': ('taskId', 'candidates', 'sampleTarget'), 'status': ('runId',), 'pause': ('runId',), 'stop': ('runId', 'keepComparison'),
          'failures': ('runId', 'offset', 'reason'), 'failureReasons': ('runId',), 'outstandingFailures': ('taskId', 'offset', 'reason'), 'outstandingReasons': ('taskId',), 'retryItems': ('taskId', 'runId', 'paths'), 'askRetry': ('taskId', 'runId', 'paths'),
          'runItems': ('runId', 'offset'), 'runSummary': ('runId',), 'sampleResults': ('runId',), 'coverage': (), 'receipt': ('taskId',), 'receipts': (), 'reask': ('taskId', 'path'),
@@ -219,7 +219,7 @@ VERBS = {'archiveItems': ('offset', 'tag', 'kinds'), 'reviewItems': ('taskId', '
          'organisations': (), 'saveOrganisation': ('entry', 'revision'), 'removeOrganisation': ('id', 'revision'), 'setCategories': ('path', 'tags', 'revision')}
 VERBS.update(importPageXml=('path', 'xml'), decidePageXml=('path', 'proposalId', 'action', 'revision'))
 # These reads do not admit work. Folder walks and readiness hold no control lock (browse_api).
-READ_ONLY_VERBS = frozenset({'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt', 'receipts'})
+READ_ONLY_VERBS = frozenset({'reviewCount', 'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt', 'receipts'})
 
 
 def handle(manager, place, verb, args):
@@ -237,7 +237,7 @@ def handle(manager, place, verb, args):
     try:
         with (record_store if record_read else vault_store)(place) as store:
             watch = partial(_watch, place)
-            if record_read or verb in ('archiveItems', 'reviewItems', 'decideProposal', 'importPageXml'):
+            if record_read or verb in ('archiveItems', 'reviewItems', 'reviewCount', 'decideProposal', 'importPageXml'):
                 target = TaskRecordViews(place, store, TaskStore(store), watch)
             elif verb in ('receipt', 'receipts'):
                 target = TaskReceipts(place, store, TaskStore(store), watch)

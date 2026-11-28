@@ -15,11 +15,13 @@ def seed_records(record_root, originals, folder, records, pending, task):
     digest = sha256(pixels).hexdigest()
     record_folder = record_root / folder
     record_folder.mkdir(exist_ok=True)
+    first = min(20, pending)
+    last = records - (pending - first)
     for ordinal in range(records):
         name = f'Z-review-{ordinal:06}.png'
         meta = {'schema_version': SCHEMA_VERSION, 'path': f'{folder}/{name}',
                 'kind': 'image', 'fingerprint': digest}
-        if ordinal < pending:
+        if ordinal < first or ordinal >= last:
             meta['proposals'] = [{
                 'id': f'{ordinal:064x}', 'field': 'read_text', 'text': 'A synthetic reading.',
                 'state': 'pending', 'model': 'Fixture reader', 'task': task,
