@@ -287,7 +287,9 @@ sys.path.insert(0, sys.argv[1])
 from tests.fixtures.review_count import seed_records
 seed_records(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], int(sys.argv[6]), int(sys.argv[7]), sys.argv[5])
 `, repo, record, originals, folder, pdf.id, String(totalRecords - 1), String(newPending)], { env: runtime.spec.env });
-        records = (await fs.readdir(path.join(record, folder))).filter(name => name.endsWith('.md')).length;
+        // Kept revisions also end in .md but are hidden from the canonical record walk.
+        records = (await fs.readdir(path.join(record, folder)))
+          .filter(name => !name.startsWith('.') && name.endsWith('.md')).length;
         assert.equal(records, totalRecords);
       }
       if (benchmark) {
