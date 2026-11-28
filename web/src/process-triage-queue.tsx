@@ -5,7 +5,7 @@
 // checked and Reject checked call it once per checked, shown, unedited proposal, in order, and each item says its
 // own outcome: there is no bulk verb and no new authority. A refusal because the record changed blocks that item
 // until "Reload latest record" reads it again.
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
 import type { Command } from './session-types';
@@ -63,7 +63,7 @@ export function merge(queue: Queue, fresh: Entry[]): Queue {
   return { entries, marks, drafts, checked: queue.checked.filter(key => undecided(marks[key]) && same(key)) };
 }
 
-type Meta = Pick<ReviewPage, 'nextOffset' | 'unreadable' | 'blocked'>;
+type Meta = Pick<ReviewPage, 'nextOffset' | 'unreadable' | 'blocked'> & { waiting: number };
 /** One task's queue: the page shown, what happened to each of its proposals, and the decisions. */
 function useTriageQueue(vault: string, taskId: string, after: () => void, reading?: boolean) {
   const bridge = taskBridge();
@@ -97,11 +97,14 @@ function useTriageQueue(vault: string, taskId: string, after: () => void, readin
       if (alive.current) { setPrevious([]); setSay('A record on this page changed, so the queue was read again from its first page.'); }
     }
     if (!alive.current) return undefined;
-    setOffset(from); setMeta({ nextOffset: page.nextOffset, unreadable: page.unreadable, blocked: page.blocked });
-    setQueue(current => keep ? merge(current, entriesOf(page)) : { ...EMPTY_QUEUE, entries: entriesOf(page) });
+    const fresh = entriesOf(page);
+    setOffset(from);
+    setMeta({ nextOffset: page.nextOffset, unreadable: page.unreadable, blocked: page.blocked,
+      waiting: fresh.length + (page.blocked?.length ?? 0) });
+    setQueue(current => keep ? merge(current, fresh) : { ...EMPTY_QUEUE, entries: fresh });
     return from;
   };
-  // The header's count comes from the vault's task counts, which a run that finished unseen leaves behind; read them with the list.
+  // Refresh the worklist's coverage too, in case this window did not see the run finish.
   useEffect(() => {
     let current = true;
     setQueue(() => EMPTY_QUEUE); setMeta(null); setPrevious([]); setSay('');
@@ -209,7 +212,7 @@ function Source({ entry, original, reading }: { entry: Entry; reading?: boolean;
 
 function Current({ entry, mark, draft, busy, waiting, more, readingWaiting, original, back, onEdit, onDecide, onReload, onNext }: {
   entry: Entry; mark?: Mark; draft: string; busy: boolean; waiting: number; more: boolean;
-  readingWaiting: number; original?: Original | null; back: () => void;
+  readingWaiting: number | null; original?: Original | null; back: () => void;
   onEdit: (text: string) => void; onDecide: (action: 'accept' | 'edit' | 'reject', text?: string) => void; onReload: () => void; onNext: (() => void) | null;
 }) {
   const { item, proposal } = entry;
@@ -269,7 +272,7 @@ function Current({ entry, mark, draft, busy, waiting, more, readingWaiting, orig
       : `Accept puts this reading in the record of ${recordName} and makes its words searchable. Discard removes it from review; the record stays as it is. The ${source === 'page' ? 'PDF' : 'picture'} itself is never changed.`}</p>}
     {mark?.recordFailed && <p className="pt-notice warn" role="alert">MultiWell could not read the record again. Reopen Review results to see it.</p>}
     {settledReading ? <>
-      <p className="pt-notice" role="status" data-decision-status>{mark.says}{' '}{readingWaiting > 0
+      <p className="pt-notice" role="status" data-decision-status>{mark.says}{' '}{readingWaiting === null ? 'More pages are available to check.' : readingWaiting > 0
         ? `${noun(readingWaiting, 'reading')} still ${readingWaiting === 1 ? 'waits' : 'wait'} for review.`
         : 'Every reading of this task has been reviewed.'}</p>
       <div className="pt-actions">
@@ -288,8 +291,9 @@ const TAG: Record<Mark['state'], string> = { accepted: 'Accepted', rejected: 'Re
 const READING_COMMANDS: Record<string, string> = { 'triage-accept': 'Accept this reading', 'triage-reject': 'Discard this reading', 'triage-next': 'Show next reading' };
 const COMMANDS: Record<string, string> = { 'triage-accept': 'Accept this proposal', 'triage-reject': 'Reject this proposal', 'triage-next': 'Show next proposal' };
 
-function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, onOrganise, reading, back }: {
+function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, onOrganise, reading, back, taskName, taskPicker }: {
   vault: string; taskId: string; waitingCount: number | null; back: () => void; work: ModelWork; reading?: boolean;
+  taskName?: string; taskPicker: ReactNode;
   original?: (path: string) => Original | null; onCommands?: (commands: Command[]) => void; onOrganise?: () => void;
 }) {
   const q = useTriageQueue(vault, taskId, () => void work.reload(), reading);
@@ -300,6 +304,18 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
   const chosen = included(q.queue);
   const left = q.queue.checked.length - chosen.length;
   const more = q.meta?.nextOffset != null;
+  // A complete first page gives the count from the same read as the list. The worklist's
+  // cached coverage can still predate a bridge run, especially while its full refresh is pending.
+  const wholeQueue = q.meta && q.offset === 0 && !more;
+  const pageWaiting = q.meta?.waiting ?? 0;
+  const coveredQueue = waitingCount != null && waitingCount >= pageWaiting && (!more || waitingCount > 0);
+  const readingCount = wholeQueue ? pageWaiting : coveredQueue ? waitingCount : null;
+  const readingHeading = reading && taskName && <p className="tq-subhead">{taskName} · {
+    !q.meta ? (!q.available || q.error ? 'Count unavailable' : 'Counting readings…')
+      : readingCount === null ? 'Review count updating…'
+        : readingCount === 0 ? 'Nothing waits for review'
+          : `${noun(readingCount, 'reading')} ${readingCount === 1 ? 'waits' : 'wait'} for review`}</p>;
+  const frame = (body: ReactNode) => <>{readingHeading}{taskPicker}{body}</>;
   /** The next open proposal after the current one, then from the top; then the next page. */
   const following = current ? [...entries.slice(entries.indexOf(current) + 1), ...entries.slice(0, entries.indexOf(current))].find(entry => undecided(marks[entry.key])) : undefined;
   const next = following ? () => setPicked(following.key) : more ? () => { setPicked(null); void q.page('next'); } : null;
@@ -316,17 +332,17 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
   useEffect(() => { onCommands?.(ids ? ids.split(',').map(id => ({ id, label: (reading ? READING_COMMANDS : COMMANDS)[id], shortcut: '', run: () => run.current[id]() })) : []); }, [ids, reading]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => () => onCommands?.([]), []); // eslint-disable-line react-hooks/exhaustive-deps
 
-  if (!q.available) return <p role="alert">Record review is unavailable in this window.</p>;
+  if (!q.available) return frame(<p role="alert">Record review is unavailable in this window.</p>);
   const empty = !!q.meta && !entries.length && !q.meta.blocked?.length && !more;
-  if (empty) return <div className="tq-empty" data-state="empty">
+  if (empty) return frame(<div className="tq-empty" data-state="empty">
     {q.error && <p role="alert">{q.error}</p>}
     <p className="pt-big">{q.offset === 0 && !q.previous.length ? reading ? 'No readings wait for review.' : 'No proposals waiting for this task.' : reading ? 'No readings on this page.' : 'No proposals on this page.'}</p>
     {q.offset === 0 && !q.previous.length ? <p>{reading ? "Every reading of this task has been reviewed. Accepted readings are in each item's record."
       : "Review is complete for this task. What you accepted is in each item's record, and organisation remains available."}</p>
       : <button type="button" className="vs-btn" disabled={q.busy} onClick={() => void q.page('first')}>Back to the first page</button>}
     {!reading && onOrganise && <button type="button" className="vs-btn" onClick={onOrganise}>Organise accepted records</button>}
-  </div>;
-  return <div className={`tq-layout${reading ? " tq-read-layout" : ""}`}>
+  </div>);
+  return frame(<div className={`tq-layout${reading ? " tq-read-layout" : ""}`}>
     <section className="tq-queue" aria-label="Review queue">
       <h3>{reading ? 'Readings of this task' : waitingCount != null ? `${count(waitingCount)} to review` : 'To review'}</h3>
       {current && !reading && <Source entry={current} original={original} />}
@@ -353,7 +369,7 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
       {q.error && <p role="alert">{q.error}</p>}
       {q.say && <p className="pt-notice" role="status">{q.say}</p>}
       {current ? <Current key={current.key} entry={current} mark={marks[current.key]} draft={drafts[current.key] ?? shown(current.proposal)} busy={q.busy} waiting={waiting} more={more}
-        readingWaiting={waitingCount ?? waiting} original={original?.(current.item.path)} back={back}
+        readingWaiting={readingCount} original={original?.(current.item.path)} back={back}
         onEdit={text => q.edit(current.key, text)} onDecide={(action, text) => decide(current.key, action, text)} onReload={() => void q.reload()} onNext={next} />
         : q.meta && <p>Nothing on this page can be decided here.</p>}
       {!reading && <div className="tq-bulk">
@@ -365,7 +381,7 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
       </div>}
       {!reading && onOrganise && <button type="button" className="vs-btn" onClick={onOrganise}>Organise accepted records</button>}
     </section>
-  </div>;
+  </div>);
 }
 
 /** The `triage` view of Process and triage: a switcher of tasks with proposals waiting, then that task's queue. */
@@ -377,13 +393,12 @@ export function TriageView({ vault, work, view, go, back, original, onCommands, 
   const taskId = view.taskId ?? lines.find(line => line.waitingCount > 0)?.task.id;
   const line = work.view?.lines.find(entry => entry.task.id === taskId);
   const reading = line?.task.output.kind === 'read_text';
+  const taskPicker = lines.length > (reading ? 1 : 0) && <div className="tq-tasks" role="group" aria-label="Task to review">{lines.map(entry =>
+    <button key={entry.task.id} type="button" className="vs-btn" aria-pressed={entry.task.id === taskId} onClick={() => go({ at: 'triage', taskId: entry.task.id })}>{entry.task.name} · {entry.task.output.kind === 'read_text' ? noun(entry.waitingCount, 'reading') : count(entry.waitingCount)} waiting</button>)}</div>;
   return <section className="pt-view tq" aria-label={reading ? 'Review results' : 'Triage'}>
     <div className="pt-actions"><h2>{reading ? 'Review results' : 'Triage — keep, edit or reject'}</h2><button type="button" onClick={back}>Back to worklist</button></div>
-    {reading && line && <p className="tq-subhead">{line.task.name} · {line.waitingCount
-      ? `${noun(line.waitingCount, 'reading')} ${line.waitingCount === 1 ? 'waits' : 'wait'} for review` : 'Nothing waits for review'}</p>}
-    {lines.length > (reading ? 1 : 0) && <div className="tq-tasks" role="group" aria-label="Task to review">{lines.map(entry =>
-      <button key={entry.task.id} type="button" className="vs-btn" aria-pressed={entry.task.id === taskId} onClick={() => go({ at: 'triage', taskId: entry.task.id })}>{entry.task.name} · {entry.task.output.kind === 'read_text' ? noun(entry.waitingCount, 'reading') : count(entry.waitingCount)} waiting</button>)}</div>}
-    {taskId ? <TaskQueue key={taskId} vault={vault} taskId={taskId} reading={reading} back={back} waitingCount={line ? line.waitingCount : null} work={work} original={original} onCommands={onCommands} onOrganise={onOrganise} />
+    {taskId ? <TaskQueue key={`${vault}:${taskId}`} vault={vault} taskId={taskId} reading={reading} back={back} waitingCount={line?.waitingCount ?? null}
+        taskName={line?.task.name} taskPicker={taskPicker} work={work} original={original} onCommands={onCommands} onOrganise={onOrganise} />
       : <div className="tq-empty" data-state="empty">
         <p className="pt-big">{work.loaded ? 'No proposals waiting in this vault.' : 'Reading this vault’s tasks…'}</p>
         {work.loaded && <p>Review is complete. Organisation remains available.</p>}

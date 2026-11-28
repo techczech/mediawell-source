@@ -283,7 +283,8 @@ async function smokeArchiveWindow({ window, runtime, sharedShell, mediaWindows, 
   if (mode === 'read-text-comparison') {
     assert.equal(packaged, false, 'Use the development checkout for this test.');
     stage(mode);
-    journey = await require('./tests/mediawell-read-text-comparison.electron.cjs').compare({ window, runtime, sharedShell, support, root });
+    journey = await require('./tests/mediawell-read-text-comparison.electron.cjs').compare(
+      { window, runtime, sharedShell, support, root }, { pdfReview: process.env.ARCHIVE_SEARCH_SMOKE_PDF_REVIEW === '1' });
   }
   if (mode === 'models') {
     // The model journey needs every optional package; the basic engine has none, so the

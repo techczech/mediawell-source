@@ -52,7 +52,7 @@ with fake_server(OFFER | {'id': 'reader-a', 'name': 'Reader A'}, 'Amber lighthou
   });
 }
 
-async function compare(context) {
+async function compare(context, { pdfReview = false } = {}) {
   const { dialog } = require('electron');
   const showMessageBox = dialog.showMessageBox;
   const questions = [];
@@ -64,11 +64,12 @@ async function compare(context) {
       return { response: 0 };
     }
     const allowed = question.message === 'Turn off Local only for Reading fixture?' ||
-      /^Send sample\.png to Fixture desk [12]\?$/.test(question.message);
+      /^Send sample\.png to Fixture desk [12]\?$/.test(question.message) ||
+      (pdfReview && question.message === 'Send 2 pages to Fixture desk 1?');
     return { response: allowed ? 1 : 0 };
   };
   try {
-    return await compareReadings(context, questions);
+    return await compareReadings(context, questions, pdfReview);
   } finally {
     dialog.showMessageBox = showMessageBox;
   }
@@ -153,7 +154,7 @@ async function checkEngineSettings(window, host, readyOrigin) {
   }
 }
 
-async function compareReadings({ window, runtime, sharedShell, support, root }, questions) {
+async function compareReadings({ window, runtime, sharedShell, support, root }, questions, pdfReview) {
   const originals = path.join(root, 'originals');
   const record = path.join(root, 'record');
   await fs.mkdir(originals);
@@ -249,6 +250,42 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
     .then(answer => answer.models.filter(model => model.source === 'polyscriptor').length === 2)`,
   'both readers offered after saving the policy');
   await click('Back to worklist', '.pt-task-main');
+  if (pdfReview) {
+    // Run two pages through the bridge while the worklist still has its earlier coverage.
+    const { scanPdf } = require('./fixtures/pdf-fixtures.cjs');
+    await fs.writeFile(path.join(originals, 'Tide notice.pdf'), scanPdf(2));
+    const pdf = await taskCall('create', {
+      name: 'Read the tide notice', model: models[0], instruction: 'Read the words on each page.',
+      scope: { type: 'kind', kinds: ['pdf'] }, output: { kind: 'read_text' }, review: true, schedule: 'manual',
+    });
+    await openProcess();
+    await click('Read the tide notice', '.pt-row');
+    const pdfRun = await taskCall('run', pdf.id);
+    assert.ok(pdfRun.runId, 'The PDF task starts through the bridge.');
+    await until(`window.archiveDesktop.tasks.status(${JSON.stringify(vaultId)}, ${JSON.stringify(pdfRun.runId)})
+      .then(run => {
+        if (['finished', 'stopped', 'refused'].includes(run.state) && run.done !== 2) {
+          throw new Error('The PDF fixture did not produce two readings: ' + JSON.stringify(run));
+        }
+        return run.state === 'finished';
+      })`, 'two completed PDF readings');
+    await js(`void (window.firstPdfQueueHeader = new Promise(resolve => {
+      const observer = new MutationObserver(() => {
+        if (document.querySelectorAll('.tq-list .tq-pick').length !== 2) return;
+        observer.disconnect();
+        resolve(document.querySelector('.tq-subhead')?.textContent);
+      });
+      observer.observe(document.body, { childList: true, subtree: true });
+    }))`);
+    await click('Review results', '.pt-task');
+    await until(`document.querySelectorAll('.tq-list .tq-pick').length === 2`, 'both PDF pages in Review');
+    assert.equal(await js('window.firstPdfQueueHeader'), 'Read the tide notice · 2 readings wait for review');
+    assert.equal(questions.at(-1).message, 'Send 2 pages to Fixture desk 1?');
+    await click('Accept this reading', '.tq');
+    await until(`document.querySelector('.tq-subhead')?.textContent === 'Read the tide notice · 1 reading waits for review'`,
+      'one remaining PDF reading after accepting the first');
+    return { pdfPagesInReview: 2 };
+  }
   await until(`[...document.querySelectorAll('.pt-row .pt-name')].some(name => name.textContent === 'Read text on pictures and scanned pages') &&
     ![...document.querySelectorAll('.pt-row .pt-name')].some(name => name.textContent === 'Read scanned text')`, 'the Read text worklist row');
   await click('Set up Read text', '[data-outcome="starter:scans"]');
