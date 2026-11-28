@@ -77,6 +77,8 @@ const OCR_MODEL = { id: OCR.id, repo: 'mlx-community/PaddleOCR-VL-4bit', name: '
   licence: 'Apache-2.0', size_bytes: 715_000_000, licence_url: 'https://huggingface.co/mlx-community/PaddleOCR-VL-4bit' };
 let recognitionModels: (typeof OCR_MODEL & { status: 'ready'; packages_ready: boolean; downloaded_bytes: number })[] = [];
 const GEN = { source: 'multiwell', id: 'generation' };
+const LONG_READING_NAME = 'HarbourNotice'.repeat(16) + '.pdf';
+
 function world(name: string): World {
   const installed = [own('transcription', 'Speech transcription', 2.5), own('embedding', 'Recording search', 1.5), own('generation', 'Grounded answers', 3.1)];
   const w: World = {
@@ -223,6 +225,7 @@ function world(name: string): World {
     return w;
   }
   if (name.startsWith('triage-reading-')) {
+    const long = name === 'triage-reading-long';
     const readingTask = task('Read pictures', ['image'], OCR, { output: { kind: 'read_text', field: 'read_text' } });
     w.tasks = [readingTask];
     w.cover.kinds.image!.waitingBy = { [readingTask.id]: name === 'triage-reading-accepted' || name === 'triage-reading-stale' ? 2 : 1 };
@@ -230,12 +233,12 @@ function world(name: string): World {
     if (name === 'triage-reading-stale') w.staleCover = { ...structuredClone(w.cover), kinds: { ...structuredClone(w.cover.kinds), image: { ...w.cover.kinds.image!, waitingBy: {} } } };
     w.readingRecord = {};
     const stale = name === 'triage-reading-stale';
-    w.queue = (stale ? ['Tide notice.pdf', 'Tide notice.pdf'] : ['Canal-01.jpg', 'Street-02.jpg']).slice(0, w.cover.kinds.image!.waitingBy[readingTask.id]).map((file, index): ReviewItem => {
+    w.queue = (long ? [LONG_READING_NAME] : stale ? ['Tide notice.pdf', 'Tide notice.pdf'] : ['Canal-01.jpg', 'Street-02.jpg']).slice(0, w.cover.kinds.image!.waitingBy[readingTask.id]).map((file, index): ReviewItem => {
       const path = `${hex(10)}/${file}`;
       const reading = { field: 'read_text', text: 'Cobalt harbour', model: 'Fixture reader', provider: null,
         instructionVersion: 'reading-1', generatedAt: '2026-11-26',
         recognition: { engine: 'Fixture', model_id: 'fixture', model_version: '1', instruction_revision: 'reading-1',
-          completed_at: '2026-11-26', destination: name === 'triage-reading-first' ? 'http://127.0.0.1:19422' : 'This Mac', ...(stale ? { page: index + 1 } : {}),
+          completed_at: '2026-11-26', destination: name === 'triage-reading-first' ? 'http://127.0.0.1:19422' : 'This Mac', ...(stale || long ? { page: index + 1 } : {}),
           connection_label: 'Fixture desk', model_name: 'Fixture reader', engine_version: 'a'.repeat(40),
           layout: { width_px: 240, height_px: 125, reading_order: ['line-1'],
             lines: [{ id: 'line-1', text: 'Cobalt harbour', polygon_px: [[10, 10], [200, 10], [200, 36], [10, 36]] as [number, number][] }] } } };
@@ -1457,6 +1460,16 @@ async function checks() {
   check(picks.map(node => node.textContent).join('|') === 'Tide notice.pdf · page 1|Tide notice.pdf · page 2' &&
     picks.every(node => node.scrollWidth <= node.clientWidth && node.scrollHeight <= node.clientHeight + 1),
     `Each reading in the list shows its whole name and page (${picks.map(node => `${node.scrollWidth}/${node.clientWidth}`).join(', ')})`);
+
+  await scene('triage-reading-long', 'Accept this reading');
+  const longPick = document.querySelector<HTMLElement>('.tq-pick');
+  const longTitle = document.querySelector<HTMLElement>('.tq-current h3');
+  const label = LONG_READING_NAME + ' · page 1';
+  check(longPick?.title === label && longPick.textContent === label && longTitle?.title === label &&
+    [longPick.querySelector<HTMLElement>('span'), longTitle].every(node =>
+      node && getComputedStyle(node).textOverflow === 'ellipsis' && getComputedStyle(node).whiteSpace !== 'normal' &&
+      node.scrollWidth > node.clientWidth) && longPick.scrollWidth <= longPick.clientWidth + 1,
+    'A long PDF name fits the Review list and header, with the full name on hover and the page number kept in the list.');
 
   {
     // Leaving for another vault while Review results is still reading its queue: the late reply must not upset the new vault's load.

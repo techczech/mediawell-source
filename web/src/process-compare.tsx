@@ -148,7 +148,7 @@ export function CompareView({ vault, vaultName, work, view, go, back, original }
         <h3>Same original for both</h3>
         {selected ? <>
           <label>Sample<select data-sample value={selected} onChange={e => setAt(e.target.value)}>{paths.map(path => <option key={path} value={path}>{original?.(path)?.name ?? nameOf(path)}</option>)}</select></label>
-          <p data-sample-ref>{found?.name ?? nameOf(selected)} · original {kind ? unitOf([kind])[0] : 'item'}</p>
+          <p className="mw-name" title={found?.name ?? nameOf(selected)} data-sample-ref>{found?.name ?? nameOf(selected)} · original {kind ? unitOf([kind])[0] : 'item'}</p>
           <button type="button" className="vs-btn" disabled={!found} onClick={() => found?.open()}>Open full original</button>
           {!found && <small>This original is not listed in the connected folders right now.</small>}
         </> : <p>{running || runId ? 'Reading the sample…' : `Trying picks up to ${noun(size, scope.one, scope.many)} from this task’s scope. Both candidates see the same originals, and trying again keeps them.`}</p>}

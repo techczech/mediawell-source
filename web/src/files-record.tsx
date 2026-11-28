@@ -98,7 +98,7 @@ export function FilesInspector({ items, item, queue, read, away, work, canOpen, 
     <div className="mw-inspector-body">
       {one ? <>
         <Preview item={one} queue={queue} away={!!away} />
-        <h3 title={one.name}>{one.name}</h3>
+        <h3 className="mw-name" title={one.name}>{one.name}</h3>
         <p className="fr-kind">{originalWords(one.kind, record, !!away)}</p>
         <RecordPart read={read} />
       </> : <><h3>{plural(items.length, 'original')} selected</h3><ul className="mw-aggregate-list" aria-label="Selected originals">

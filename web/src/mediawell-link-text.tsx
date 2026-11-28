@@ -47,7 +47,7 @@ export function LinkTextDialog({ target, collections, onClose, onLinked }: {
         <label className="filter-input"><input autoFocus aria-label="Find a text file" placeholder="Find a text file…" value={filter} onChange={event => setFilter(event.target.value)} /></label>
         <div className="mw-link-list" role="list" aria-label="Text files">
           {candidates.slice(0, SHOWN).map(({ item, collection }) => <button type="button" role="listitem" key={collection.key + item.id} onClick={() => setChosen({ item, collection })}>
-            <FileText size={14} aria-hidden="true" /><span>{item.name}<small>{collection.title}{item.folder ? ` / ${item.folder}` : ''}</small></span>
+            <FileText size={14} aria-hidden="true" /><span><span className="mw-name" title={item.name}>{item.name}</span><small>{collection.title}{item.folder ? ` / ${item.folder}` : ''}</small></span>
           </button>)}
           {!candidates.length && <p className="mw-inspector-note">{filter.trim() ? 'No text file matches that name.' : 'No plain-text files have been found in the open folders.'}</p>}
           {candidates.length > SHOWN && <p className="mw-inspector-note">Showing {SHOWN} of {candidates.length.toLocaleString('en-GB')}. Type part of a name to narrow the list.</p>}

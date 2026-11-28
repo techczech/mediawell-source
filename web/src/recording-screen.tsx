@@ -91,7 +91,7 @@ export function RecordingScreen({ browse, shell, player, recordings, active, tit
       <div className="rc-body">
         <section className="rc-main">
           <div className="rc-pl" data-part="player">
-            <h2 className="rc-title">{active.name}{duration > 0 && <>, <span className="rc-mut">{clock(duration)}</span></>}</h2>
+            <h2 className="rc-title" title={active.name}>{active.name}{duration > 0 && <>, <span className="rc-mut">{clock(duration)}</span></>}</h2>
             {away
               ? <div className="rc-vid moved" data-state="away"><SourceAway away={away} /></div>
               : moved

@@ -140,7 +140,7 @@ export function SelectedTaskPanel({controller:c,onRegister,onResult}:{controller
   return <section className="mw-registration mw-selected-task" aria-label="Process captured sources">
     <div className="mw-selected-task-content"><h2>Process selected sources</h2>
     <p>{c.items.length} captured sources. Browsing elsewhere keeps this task fixed.</p>
-    <ul>{c.items.map(item=><li key={item.id}>{item.name}</li>)}</ul>
+    <ul>{c.items.map(item=><li key={item.id}><span className="mw-name" title={item.name}>{item.name}</span></li>)}</ul>
     <p>Index images and transcribe recordings with the existing engine. OCR and document processing are unavailable.</p>
     {c.message&&<p role="alert">{c.message}</p>}
     {c.preparationUncertain&&<p role="alert">Preparation outcome is unresolved. Check linked preparation; starting another preparation is disabled.</p>}

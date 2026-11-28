@@ -333,7 +333,7 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
         <button type="button" className="do-ico" aria-label="Previous page" onClick={() => go(shown - 1)} disabled={!pages || shown <= 1}><ChevronLeft size={16} aria-hidden="true" /></button>
         <button type="button" className="do-ico" aria-label="Next page" onClick={() => go(shown + 1)} disabled={!pages || shown >= pages}><ChevronRight size={16} aria-hidden="true" /></button>
       </>}
-      <span className="do-cap" data-part="page" aria-live="polite">{caption}</span>
+      <span className="do-cap" title={item.name} data-part="page" aria-live="polite">{caption}</span>
       <span className="do-sp" />
       <div className={`do-acts${live ? '' : ' dim'}`} data-part="actions">
         {/* Inside a vault: Add to playlist… and Link to… at the page or slide in view; a text-like document is kept whole. */}

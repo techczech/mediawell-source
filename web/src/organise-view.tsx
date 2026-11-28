@@ -79,7 +79,8 @@ function Memberships({ row }: { row: ArchiveRow }) {
 export function RecordsGrid({ rows, layout, locate, onOpen }: { rows: ArchiveRow[]; layout: Layout; locate: Locate; onOpen: (item: CollectionItem) => void }) {
   return <div className={layout === 'gallery' ? 'pt-archive-grid og-grid' : 'pt-archive-list og-list'} data-layout={layout}>{rows.map(row => {
     const item = locate(row.path);
-    return <article key={row.path} data-kind={row.kind}>{item?.previewUrl && <img src={item.previewUrl} alt="" />}<b>{item?.name ?? nameOf(row.path, locate)}</b>
+    const name = item?.name ?? nameOf(row.path, locate);
+    return <article key={row.path} data-kind={row.kind}>{item?.previewUrl && <img src={item.previewUrl} alt="" />}<b className="mw-name" title={name}>{name}</b>
       <Memberships row={row} /><p>{row.description || 'No accepted description.'}</p>
       {item ? <button type="button" className="vs-btn sm" onClick={() => onOpen(item)}>Open original</button> : <span className="mx-mut">Original not listed or unavailable</span>}</article>;
   })}</div>;
@@ -150,7 +151,7 @@ function CategoriesTab({ vault, locate, tagsTask, onReviewCategories, onSaved }:
     <p className="mx-sum">One item can belong to several categories.</p>
     <PageNotes page={page} error={error} readable={readable} empty="No accepted records with this category" />
     <div className="og-rows" role="list" aria-label="Items and their categories">{page?.items.map(row => <div key={row.path} className="og-row" role="listitem" data-path={row.path}>
-      <div className="og-row-head"><b>{nameOf(row.path, locate)}</b><Memberships row={row} />
+      <div className="og-row-head"><b className="mw-name" title={nameOf(row.path, locate)}>{nameOf(row.path, locate)}</b><Memberships row={row} />
         {editable && editing?.path !== row.path && <button type="button" className="vs-btn sm" onClick={() => setEditing({ path: row.path, name: nameOf(row.path, locate), state: 'loading', own: [], made: [], revision: null, word: '', message: '' })}>Edit categories</button>}</div>
       {editing?.path === row.path && <CategoryEditor vault={vault} editing={editing} setEditing={setEditing} onSaved={name => { setRefresh(n => n + 1); onSaved(`Categories saved for ${name}.`); }} />}
     </div>)}</div>

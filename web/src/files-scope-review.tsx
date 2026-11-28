@@ -130,7 +130,7 @@ export function ScopeReview({ session, browse, shell, ask, status, onConfirm, on
           <section className="pt-list sr-list" aria-label="Originals to use" data-part="3">
             <h3>{ask.retry ? 'Retry' : 'Use'} these {plural(entries.length, 'original')}</h3>
             <ul>{entries.map(entry => <li key={entry.key} data-scope-item={entry.key} className={changed.includes(entry.key) ? 'changed' : undefined}>
-              <label><input type="checkbox" checked={ticked.has(entry.key) && usable(entry)} disabled={!usable(entry)} onChange={() => toggle(entry.key)} /> <span>{entry.name}</span></label>
+              <label><input type="checkbox" checked={ticked.has(entry.key) && usable(entry)} disabled={!usable(entry)} onChange={() => toggle(entry.key)} /> <span className="mw-name" title={entry.name}>{entry.name}</span></label>
               {(changed.includes(entry.key) || entry.reason) && <small>{changed.includes(entry.key) ? 'Changed since it was chosen. Refresh to use it as it is now.' : entry.reason}</small>}
             </li>)}</ul>
             <p className="sr-count" data-scope-count role="status">{plural(n, 'original')} selected</p>

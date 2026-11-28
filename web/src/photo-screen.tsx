@@ -90,7 +90,7 @@ export function PhotoScreen({ browse, shell, queue, pictures, active, title, pat
           {shown === 'details' && <aside className="ph-det" aria-label="Details">
             <h2>Details</h2>
             <dl>
-              <dt>Name</dt><dd>{active.name}</dd>
+              <dt>Name</dt><dd className="mw-name" title={active.name}>{active.name}</dd>
               <dt>Kind</dt><dd>{kindLabel[active.kind]}</dd>
               <dt>Size</dt><dd>{fileSize(active.sizeBytes)}</dd>
               {active.width && active.height && <><dt>Dimensions</dt><dd>{count(active.width)} × {count(active.height)} pixels</dd></>}
@@ -117,7 +117,7 @@ export function PhotoScreen({ browse, shell, queue, pictures, active, title, pat
       <Strip className="ph-strip" items={pictures} active={active} selectedIds={browse.state.selectedIds} queue={queue} rootUnavailable={rootUnavailable}
         onClick={({ id }) => browse.select(id, false)} empty="No pictures here." />
       <div className="ph-foot">
-        <span className="ph-facts" data-part="facts">{factsLine(active)}</span>
+        <span className="ph-facts" title={active.name} data-part="facts">{factsLine(active)}</span>
         <span className="ph-sp" />
         <div className="ph-acts" data-part="actions">
           {evidence?.actions ? evidence.actions(undefined, { className: 'ph-btn', up: true })

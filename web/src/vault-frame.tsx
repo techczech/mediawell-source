@@ -63,7 +63,7 @@ export function Switcher({ name, session, onVaults, onNew, onSwitch }: { name: s
   const choose = (action: () => void) => () => { setOpen(false); action(); };
   return <span className="vf-switch" ref={wrap}>
     <button type="button" className="vf-namebtn" aria-haspopup="menu" aria-expanded={open} onClick={toggle}>
-      <span>{name}</span><ChevronDown size={14} aria-hidden="true" />
+      <span className="mw-name" title={name}>{name}</span><ChevronDown size={14} aria-hidden="true" />
     </button>
     {open && <>
       <div className="vf-dim" aria-hidden="true" onMouseDown={() => setOpen(false)} />
@@ -71,13 +71,13 @@ export function Switcher({ name, session, onVaults, onNew, onSwitch }: { name: s
         <div className="vf-cap">Switch vault</div>
         <button type="button" role="menuitem" className="vf-row cur" onClick={() => setOpen(false)}>
           <Check size={16} aria-hidden="true" />
-          <span className="vf-t"><b>{name}</b><span>{`${foldersLine(session.current!.view)}, current vault`}</span></span>
+          <span className="vf-t"><b className="mw-name" title={name}>{name}</b><span>{`${foldersLine(session.current!.view)}, current vault`}</span></span>
         </button>
         {others.map(vault => {
           const away = vaultAwayShort(vault);
           return <button key={vault.vaultId} type="button" role="menuitem" className="vf-row" onClick={choose(() => onSwitch(vault.vaultId))}>
             <span className={`vf-ico${away ? ' warn' : ''}`}>{away ? <HardDrive size={15} aria-hidden="true" /> : <Layers size={15} aria-hidden="true" />}</span>
-            <span className="vf-t"><b>{vault.name}</b>{away ? <span className="warn">{away}</span> : <span>{foldersLine(vault)}</span>}</span>
+            <span className="vf-t"><b className="mw-name" title={vault.name}>{vault.name}</b>{away ? <span className="warn">{away}</span> : <span>{foldersLine(vault)}</span>}</span>
           </button>;
         })}
         {session.vaults && !others.length && <p className="vf-none">No other vaults yet.</p>}
@@ -183,10 +183,11 @@ function RecordBar({ session }: { session: VaultSession }) {
   const { record, folders } = session.current!.view;
   const keptRecordsHere = folders.some(folder => folder.keptAt && folder.location);
   const away = record.state === 'away';
+  const label = away ? `${record.name}${record.disk ? `, on ${record.disk}` : ''}` : `${record.name}, ${record.displayPath}`;
   return <>
     <div className="vf-record" data-part="record">
       <b className={away ? 'warn' : ''}>{away ? 'Record folder not connected' : 'Record folder'}</b>
-      <span className="vf-path">{away ? `${record.name}${record.disk ? `, on ${record.disk}` : ''}` : `${record.name}, ${record.displayPath}`}</span>
+      <span className="vf-path mw-name" title={label}>{label}</span>
       <span className="vf-sp" />
       {away && <button type="button" className="vf-link" disabled={!!session.opening} onClick={() => void session.chooseRecord()}>Choose where it moved…</button>}
     </div>
@@ -257,7 +258,7 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
       <h1 ref={heading} tabIndex={-1} className="fo-name vf-h1">
         <Switcher name={open.view.name} session={session} onVaults={onVaults} onNew={onNew} onSwitch={onSwitch} />
       </h1>
-      {(focused || shown) && <span className="fo-count">{[focused?.name, shown].filter(Boolean).join(' · ')}</span>}
+      {(focused || shown) && <span className="fo-count mw-name" title={focused?.name}>{[focused?.name, shown].filter(Boolean).join(' · ')}</span>}
     </>,
     tools: <VaultMenu session={session} onRename={() => dialogs.set('rename')} onRemove={() => dialogs.set('remove')}
       onKeepCopy={vaultBridge()?.keepCopyPlan ? onKeepCopy : undefined}
@@ -267,10 +268,10 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
     above: null,
     toolbar: <>
       {onModels && <PlaceSwitch place="files" onFiles={() => {}} onModels={onModels} onExplore={onFind ? () => onFind('') : undefined} />}
-      <details className="vf-folders"><summary>{focused?.name ?? 'All folders'}{away.length ? `, ${away.length} away` : ''} ▾</summary><div className="vf-folderpop">
+      <details className="vf-folders"><summary className="mw-name" title={focused?.name}>{focused?.name ?? 'All folders'}{away.length ? `, ${away.length} away` : ''} ▾</summary><div className="vf-folderpop">
         <button type="button" onClick={() => browse.focusGroup(null)}>All folders {everything?.counts.media ?? ''}</button>
         {open.view.folders.map(folder => <div key={folder.folderId}>
-          {folder.state === 'available' && folder.location ? <button type="button" onClick={() => browse.focusGroup(folder.location!.locationId)}>{folder.name} · {counts(folder.location.locationId)?.counts.media ?? 'Counting…'}</button> : <span>{folder.name} · away</span>}
+          {folder.state === 'available' && folder.location ? <button type="button" className="mw-name" title={folder.name} onClick={() => browse.focusGroup(folder.location!.locationId)}>{folder.name} · {counts(folder.location.locationId)?.counts.media ?? 'Counting…'}</button> : <span className="mw-name" title={folder.name}>{folder.name} · away</span>}
         </div>)}
       </div></details>
     </>,

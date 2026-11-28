@@ -23,7 +23,6 @@
 .og-rows{display:flex;flex-direction:column;border-top:1px solid var(--line)}
 .og-row{border-bottom:1px solid var(--line);padding:8px 2px}
 .og-row-head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:13.5px}
-.og-row-head b{min-width:140px;overflow-wrap:anywhere}
 .og-row-head .vs-btn{margin-left:auto}
 .og-edit{margin:8px 0 2px;padding:10px 12px;border-left:3px solid var(--green);background:var(--soft);border-radius:4px;display:flex;flex-direction:column;gap:8px;font-size:13px}
 .og-add{display:flex;gap:8px;align-items:center}

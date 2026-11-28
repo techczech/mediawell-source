@@ -70,7 +70,7 @@ export function VaultsScreen({ session, shell, banners, example, earlier, onNew,
               return <button key={vault.vaultId} type="button" className="vs-card" disabled={!!opening} onClick={() => onOpen(vault.vaultId)}>
                 <span className={`vs-ico${away ? ' warn' : ''}`}>{away ? <HardDrive size={20} aria-hidden="true" /> : <Layers size={20} aria-hidden="true" />}</span>
                 <span className="vs-t">
-                  <b>{vault.name}</b>
+                  <b className="mw-name" title={vault.name}>{vault.name}</b>
                   <span className="m">{foldersLine(vault)}</span>
                   {away && <span className="m warn">{away}</span>}
                 </span>

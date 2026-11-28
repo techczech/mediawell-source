@@ -11,7 +11,7 @@ export function CopySetup({ title, bytes, settings, destination, space, actions 
 }) {
   return <div className="kc-setup">
     <div className="kc-source">
-      <h2>{title}</h2>
+      <h2 className="mw-name" title={title}>{title}</h2>
       <p data-part="why">The copy opens when the original disk is not connected. Your original files stay where they are.</p>
       <div className="kc-flow">
         <div><HardDrive aria-hidden="true" /><span><b>Original disk</b><span>Stays as it is</span></span></div>

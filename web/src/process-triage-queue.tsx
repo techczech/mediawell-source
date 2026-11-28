@@ -199,7 +199,7 @@ function Source({ entry, original, reading }: { entry: Entry; reading?: boolean;
   return <div className="tq-source">
     <ReadingSourcePreview source={found} page={page} overlay={showLines && layout
       ? media => <PageXmlOverlay image={media} layout={layout} focused={focused} /> : undefined} />
-    {!reading && <><b>{entryName(entry)}</b>
+    {!reading && <><b className="mw-name" title={entryName(entry)}>{entryName(entry)}</b>
       <small>The original stays unchanged. Its fingerprint is checked again when you decide.</small></>}
     <button type="button" className="vs-btn" disabled={!found} onClick={() => found?.open(page ?? undefined)}>{page != null ? `Open page ${page}` : 'Open original'}</button>
     {reading && <small>The original stays unchanged.</small>}
@@ -245,7 +245,7 @@ function Current({ entry, mark, draft, busy, waiting, more, readingWaiting, orig
       </div>
   );
   return <div className="tq-current" data-state={state} data-proposal={entry.key}>
-    {reading && <h3>{entryName(entry)}</h3>}
+    {reading && <h3 className="mw-name" title={entryName(entry)}>{entryName(entry)}</h3>}
     <div className="tq-compare">
       {!reading && recordPanel}
       <article className="tq-proposal"><h4>{reading ? 'This reading' : `Proposed ${field}`}</h4>
@@ -278,7 +278,7 @@ function Current({ entry, mark, draft, busy, waiting, more, readingWaiting, orig
       <div className="pt-actions">
         {readingWaiting === 0 ? <button type="button" className="vs-btn pri" onClick={back}>Back to worklist</button>
           : onNext && <button type="button" className="vs-btn pri" onClick={onNext}>Next reading</button>}
-        {original && <button type="button" className="vs-btn" onClick={() => original.open(reading.page ?? undefined)}>Open {file} in Files</button>}
+        {original && <button type="button" className="vs-btn tq-open" title={file} onClick={() => original.open(reading.page ?? undefined)}><span className="mw-name">Open {file} in Files</span></button>}
       </div>
     </> : <>
       {(!reading || mark) && <p className="tq-status" role="status" data-decision-status>{status}</p>}
@@ -351,12 +351,13 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
         const mark = marks[entry.key];
         return <li key={entry.key} className={entry === current ? 'on' : undefined}>
           {!reading && <input type="checkbox" aria-label={`Check ${entryName(entry)}`} checked={q.queue.checked.includes(entry.key)} disabled={!undecided(mark)} onChange={e => q.check(entry.key, e.target.checked)} />}
-          <button type="button" className="tq-pick" aria-current={entry === current ? 'true' : undefined} onClick={() => setPicked(entry.key)}>{entryName(entry)}</button>
+          <button type="button" className="tq-pick" title={entryName(entry)} aria-current={entry === current ? 'true' : undefined} onClick={() => setPicked(entry.key)}><span className="mw-name">{nameOf(entry.item.path)}</span>{entry.proposal.recognition?.page
+            ? <span className="tq-page-number">{` · page ${entry.proposal.recognition.page}`}</span> : null}</button>
           {mark ? <small className={`tq-tag ${mark.state}`}>{reading && mark.state === 'rejected' ? 'Discarded' : TAG[mark.state]}</small>
             : reading && <small className="tq-tag waiting">Waits for review</small>}
         </li>;
       })}</ul>
-      {q.meta?.blocked?.map(item => <div key={`${item.path}:${item.proposalId}`} className="pt-notice warn"><b>{nameOf(item.path)}</b><p>{item.reason}</p></div>)}
+      {q.meta?.blocked?.map(item => <div key={`${item.path}:${item.proposalId}`} className="pt-notice warn"><b className="mw-name" title={nameOf(item.path)}>{nameOf(item.path)}</b><p>{item.reason}</p></div>)}
       {q.meta?.unreadable ? <p role="alert">{noun(q.meta.unreadable, 'record')} could not be read.</p> : null}
       <div className="pt-actions">
         {q.previous.length > 0 && <button type="button" className="vs-btn" disabled={q.busy} onClick={() => void q.page('previous')}>Previous page</button>}

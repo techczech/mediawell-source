@@ -8,6 +8,7 @@
 .mw-app .mw-location>button:first-child{flex:1;min-width:0;border-color:transparent;background:transparent;text-align:left;padding:8px;align-items:flex-start}
 .mw-app .mw-location.active>button:first-child{background:var(--selected);border-color:var(--line)}
 .mw-location span{display:flex;flex-direction:column;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mw-location b{font-weight:inherit}
 .mw-location small{color:var(--muted);font-size:11px}
 .mw-app .mw-location-close{border-color:transparent;background:transparent;padding:4px;align-self:center}
 .mw-rail-status{margin-top:auto;font-size:11px;color:var(--muted);padding:8px 4px 0}

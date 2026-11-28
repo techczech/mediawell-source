@@ -25,7 +25,6 @@
 .pl-items li{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:7px 2px;border-bottom:1px solid var(--line);font-size:13.5px}
 .pl-n{width:20px;flex:none;text-align:right;color:var(--muted);font-variant-numeric:tabular-nums}
 .pl-items .pl-it{flex:1;min-width:200px;display:flex;align-items:baseline;gap:10px}
-.pl-items .pl-it b{overflow-wrap:anywhere}
 .pl-items .pt-actions{display:flex;gap:6px;flex-wrap:wrap;margin-left:auto}
 /* The record panel */
 .pl-in{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px}
