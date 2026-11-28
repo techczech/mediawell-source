@@ -31,7 +31,7 @@ function listing(remotePort) {
   const kinds = { 'Notes.md': 'text', 'Old.txt': 'text', 'Big.txt': 'text', 'dump.sql': 'unsupported' };
   const more = { 'Page.html': Buffer.from(REMOTE_PAGE().replaceAll('{{PORT}}', remotePort)), 'Notes.md': Buffer.from('# Notes\n\nSome *made-up* words.\n'), 'Old.txt': Buffer.from('caf\xe9 \x93quoted\x94 words', 'latin1'), 'Big.txt': BIG_TEXT,
     'Many.html': Buffer.from('<html><body>' + '<p>a</p>'.repeat(240_000) + '</body></html>'), 'Letter.docx': Buffer.from('PK made up'), 'Broken.docx': Buffer.from('PK made up too'), 'dump.sql': Buffer.from('DROP TABLE people;'), 'Legacy.html001': Buffer.from('<html><head><meta charset="iso-8859-1"></head><body><p>caf\xe9 legacy</p></body></html>', 'latin1') };
-  const files = { 'Essay.pdf': pdfs.textPdf(24), 'Scan.pdf': pdfs.scanPdf(3), 'Locked.pdf': pdfs.textPdf(3, { password: PASSWORD }), 'Broken.pdf': pdfs.garbagePdf(), 'Web page.pdf': Buffer.from('<!doctype html><script>alert(1)</script>'), 'Scripted.pdf': pdfs.scriptedPdf(), 'Huge page.pdf': pdfs.hugePagePdf(), 'Slides.pages': Buffer.from('PK made up'), 'Deck.pptx': Buffer.from('PK made up deck'), 'Words only.pptx': Buffer.from('PK made up words'), 'Old deck.ppt': Buffer.from('made up old deck'), 'Stuck.ppt': Buffer.from('made up stuck deck'), 'Book.xls': Buffer.from('made up book'), 'Old scan.pdf': pdfs.jpxScanPdf(), 'Slow.pdf': pdfs.textPdf(2), 'Dies.pdf': pdfs.textPdf(3000), ...more };
+  const files = { 'Essay.pdf': pdfs.textPdf(24), 'Figures.pdf': pdfs.figuresPdf(), 'Scan.pdf': pdfs.scanPdf(3), 'Locked.pdf': pdfs.textPdf(3, { password: PASSWORD }), 'Broken.pdf': pdfs.garbagePdf(), 'Web page.pdf': Buffer.from('<!doctype html><script>alert(1)</script>'), 'Scripted.pdf': pdfs.scriptedPdf(), 'Huge page.pdf': pdfs.hugePagePdf(), 'Slides.pages': Buffer.from('PK made up'), 'Deck.pptx': Buffer.from('PK made up deck'), 'Words only.pptx': Buffer.from('PK made up words'), 'Old deck.ppt': Buffer.from('made up old deck'), 'Stuck.ppt': Buffer.from('made up stuck deck'), 'Book.xls': Buffer.from('made up book'), 'Old scan.pdf': pdfs.jpxScanPdf(), 'Slow.pdf': pdfs.textPdf(2), 'Dies.pdf': pdfs.textPdf(3000), ...more };
   const items = Object.entries(files).map(([name, bytes], index) => ({ locationId: LOCATION, itemId: hex(index + 1, 32), revision: hex(index + 1, 64), name, folder: '', kind: kinds[name] ?? 'document', availability: 'available', sizeBytes: bytes.length, width: null, height: null, duration: null, catalogueId: null, previewState: 'unsupported' }));
   const id = name => items.find(item => item.name === name).itemId;
   return { items, bytes: new Map(items.map(item => [item.itemId, files[item.name]])), names: new Map(items.map(item => [item.itemId, item.name])), slow: id('Slow.pdf'), dies: id('Dies.pdf') };
@@ -182,7 +182,7 @@ async function main() {
     assert.ok(await evaluate(`document.querySelectorAll('.do-pgw').length < 16`), 'only nearby thumbnails exist');
     assert.equal(await evaluate(`document.querySelector('.aw-back').textContent`), 'Back to Exhibition research');
     assert.equal(await evaluate(`document.querySelector('.do-loc').textContent`), `Document ${files.items.findIndex(item => item.name === 'Essay.pdf') + 1} of ${files.items.filter(item => item.kind !== 'unsupported').length}`);
-    assert.equal(await evaluate(`[...document.querySelectorAll('.do-acts button')].map(button => button.textContent + ':' + button.disabled).join()`), 'Add to a selection:true,Show figures:true');
+    assert.equal(await evaluate(`[...document.querySelectorAll('.do-acts button')].map(button => button.textContent + ':' + button.disabled).join()`), 'Add to a selection:true,Show figures:false');
     assert.ok(await evaluate(`parseFloat(getComputedStyle(document.querySelector('.do-sheet canvas')).width) >= 800`), 'the page reads at a comfortable size');
     await shot('document-text');
     await evaluate(`document.querySelector('[aria-label="Next page"]').click()`);
@@ -215,6 +215,46 @@ async function main() {
     await back();
     await evaluate(`window.fixtureBrowse.openDocument(${JSON.stringify(essay)}, 99)`);
     await until(CAP + ` === 'Essay.pdf, page 24 of 24'`, 'past the end');
+    await back();
+    // The checked reader shows real crops and nearby words from the selected PDF page.
+    await openFile('Figures.pdf');
+    await until(CAP + ` === 'Figures.pdf, page 1 of 3'`, 'the illustrated PDF');
+    assert.equal(await evaluate(`document.querySelector('[data-part="figures"]') === null`), true);
+    const toggleFigures = () => evaluate(`[...document.querySelectorAll('.do-acts button')].find(button => button.textContent === 'Show figures').click()`);
+    const figurePanel = "document.querySelector('[data-part=figures]')";
+    const figures = async (length) => {
+      await until(`${figurePanel}?.querySelectorAll('img').length === ${length}`, 'the figures for the current page');
+      return evaluate(`Promise.all([...(${figurePanel}).querySelectorAll('img')].map(async image => {
+        await image.decode();
+        const canvas = document.createElement('canvas'); canvas.width = image.width; canvas.height = image.height;
+        const ctx = canvas.getContext('2d'); ctx.drawImage(image, 0, 0, canvas.width, canvas.height);
+        const pixel = [...ctx.getImageData(canvas.width >> 1, canvas.height >> 1, 1, 1).data];
+        return [image.closest('li').textContent, pixel.indexOf(Math.max(...pixel.slice(0, 3)))];
+      }))`);
+    };
+    await toggleFigures();
+    let cards = await figures(2);
+    assert.match(cards[0][0], /The red boat at the harbour.*Figures.pdf, page 1/s);
+    assert.match(cards[1][0], /The blue shed beside the pier.*Figures.pdf, page 1/s);
+    assert.doesNotMatch(cards[0][0], /blue shed/);
+    assert.doesNotMatch(cards[1][0], /red boat/);
+    assert.deepEqual(cards.map(card => card[1]), [0, 2], 'each figure preview contains the right picture');
+    await evaluate(`(${figurePanel}).querySelectorAll('li button')[1].click()`);
+    await until(`${CAP} === 'Figures.pdf, page 1 of 3' &&
+      document.querySelector('.do-figure-focus')?.getBoundingClientRect().bottom <= document.querySelector('.do-mid').getBoundingClientRect().bottom`,
+    'picking the lower figure scrolls to its source on page 1');
+    await shot('document-figures');
+    await evaluate(`document.querySelector('[aria-label="Next page"]').click()`);
+    await until(`${CAP} === 'Figures.pdf, page 2 of 3' && (${figurePanel}).textContent.includes('No figures on this page.')`, 'a page without figures');
+    await evaluate(`document.querySelector('[aria-label="Next page"]').click()`);
+    await until(CAP + ` === 'Figures.pdf, page 3 of 3'`, 'the third page');
+    cards = await figures(1);
+    assert.match(cards[0][0], /The red boat seen from the south.*Figures.pdf, page 3/s);
+    assert.equal(cards[0][1], 0, 'the rotated reuse has its own crop');
+    await evaluate(`(${figurePanel}).querySelector('li button').click()`);
+    await until(`${CAP} === 'Figures.pdf, page 3 of 3' && !!document.querySelector('.do-figure-focus')`, 'the selected figure points to page 3');
+    await toggleFigures();
+    assert.equal(await evaluate(`${figurePanel} === null`), true);
     await back();
     // Scanned.
     await openFile('Scan.pdf');

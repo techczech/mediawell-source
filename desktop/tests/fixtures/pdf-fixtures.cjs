@@ -66,6 +66,18 @@ function grey(width, height) {
   return zlib.deflateSync(Buffer.from(rows));
 }
 const imageXObject = () => ({ dict: '/Type/XObject/Subtype/Image/Width 120/Height 160/ColorSpace/DeviceGray/BitsPerComponent 8/Filter/FlateDecode', data: grey(120, 160) });
+// Two different pictures in reading order on page 1, a text-only page, and a rotated reuse on page 3.
+function figuresPdf() {
+  const rgb = colour => ({ dict: '/Type/XObject/Subtype/Image/Width 24/Height 24/ColorSpace/DeviceRGB/BitsPerComponent 8/Filter/FlateDecode',
+    data: zlib.deflateSync(Buffer.from(Array.from({ length: 24 * 24 }, () => colour).flat())) });
+  const line = (x, y, text) => `BT /F1 15 Tf ${x} ${y} Td (${text}) Tj ET`;
+  return assemble(pagesOf(3, page => {
+    if (page === 2) return words(page);
+    if (page === 3) return 'q 0 110 -170 0 340 210 cm /Red Do Q ' + line(171, 192, 'The red boat seen from the south.');
+    return 'q 160 0 0 100 78 565 cm /Red Do Q ' + line(78, 545, 'The red boat at the harbour.') +
+      ' q 180 0 0 120 80 140 cm /Blue Do Q ' + line(80, 120, 'The blue shed beside the pier.');
+  }, { resources: '/Font<</F1 3 0 R>>/XObject<</Red 4 0 R/Blue 5 0 R>>', extraObjects: [rgb([200, 35, 20]), rgb([15, 45, 200])] }));
+}
 const scanPdf = (count = 3) => assemble(pagesOf(count, () => 'q 595 0 0 842 0 0 cm /Im0 Do Q', { resources: '/XObject<</Im0 4 0 R>>', extraObjects: [imageXObject()] }));
 // A made-up 32 by 32 grey JPEG 2000 picture, the filter that needs PDF.js's image decoder.
 const JPX = Buffer.from('AAAADGpQICANCocKAAAAFGZ0eXBqcDIgAAAAAGpwMiAAAAAtanAyaAAAABZpaGRyAAAAIAAAACAAAQcHAAAAAAAPY29scgEAAAAAABEAAAF/anAyY/9P/1EAKQAAAAAAIAAAACAAAAAAAAAAAAAAACAAAAAgAAAAAAAAAAAAAQcBAf9SAAwAAAABAAUEBAAB/1wAE0BASEhQSEhQSEhQSEhQSEhQ/2QAJQABQ3JlYXRlZCBieSBPcGVuSlBFRyB2ZXJzaW9uIDIuNS40/5AACgAAAAAA/gAB/5PH1AQG78faBQ+oCgHwggCfAb8Ix9oJB84SD6gQDZyLfwt/Wx8QcKSfz8AiH1BMPtCQJMDiD4treh8k1Ayfhtg07j8e0shdPvbina/PwFI+0Vj8BMBc5SWI56i7csQwIRWcKADkOVWLT1068HaEWOYftucm8zCxIwYb8gIYp1w4bg4LyrgVWBUQBLQHSDN9KXrfmSR9pDH4CQCLiIpkQKqbuXDyt4BBx+0WSyNQOxpgrWnsm/TCRg4fmYjRUh+LmcE3Sqk/hKAyzOCUtAzDqBLn/3S7IgqV/KQ9KwoUWkeLqaN4lV4W7wS98AgGX89J/3//2Q==', 'base64');
@@ -81,4 +93,4 @@ function lyingCountPdf() { const objects = pagesOf(1, words); objects[1] = objec
 const garbagePdf = () => Buffer.concat([Buffer.from('%PDF-1.7\n'), crypto.createHash('sha512').update('made up').digest(), Buffer.alloc(4096, 0x41)]);
 const truncatedPdf = () => textPdf(3).subarray(0, 400);
 
-module.exports = { textPdf, scanPdf, jpxScanPdf, inlineJpxScanPdf, densePdf, scriptedPdf, hugePagePdf, lyingCountPdf, garbagePdf, truncatedPdf };
+module.exports = { figuresPdf, textPdf, scanPdf, jpxScanPdf, inlineJpxScanPdf, densePdf, scriptedPdf, hugePagePdf, lyingCountPdf, garbagePdf, truncatedPdf };

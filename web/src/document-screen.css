@@ -82,3 +82,21 @@
 .do-html ul{list-style:disc}.do-html ol{list-style:decimal}
 /* Inside a vault the readable record is a column beside the page (source-record.css); away, the page area holds only the notice. */
 .do-mid .sr-away{margin-top:84px}
+
+/* The reader's right column. A vault can show the figures and its record in the same space. */
+.do-side{width:min(340px,32vw);flex:none;display:flex;flex-direction:column;min-height:0}
+.do-side:not(:has(.sr)){width:min(300px,30vw)}
+.do-side > .sr,.do-figures{width:100%;flex:1;min-height:0}
+.do-figures{display:flex;flex-direction:column;border-left:1px solid var(--line);background:var(--surface)}
+.do-figures:has(+ .sr){border-bottom:1px solid var(--line)}
+.do-figures-body{overflow:auto;flex:1;padding:12px;min-height:0}
+.do-figures-body ul{display:flex;flex-direction:column;gap:12px;margin:0;padding:0;list-style:none}
+.do-figures-body p{margin:8px 0;color:var(--muted);font-size:13px}
+.mw-app .do-figure{display:flex;flex-direction:column;align-items:stretch;gap:6px;width:100%;text-align:start;height:auto;padding:10px;border:1px solid var(--line);border-radius:9px;background:var(--surface);color:var(--text);white-space:normal;overflow-wrap:anywhere}
+.mw-app .do-figure:hover,.mw-app .do-figure[aria-current]{border-color:var(--green)}
+.do-figure img{height:118px;width:100%;object-fit:contain;background:var(--soft);border-radius:4px}
+.do-figure b{font-size:13.5px}
+.do-figure-context{font:italic 12.5px/1.45 Georgia,serif}
+.do-figure-source{color:var(--muted);font-size:12px}
+.mw-app .do-show-figures[aria-pressed=true]{border-color:var(--green);background:var(--selected)}
+.do-figure-focus{position:absolute;z-index:2;outline:3px solid var(--green);outline-offset:1px;pointer-events:none}
