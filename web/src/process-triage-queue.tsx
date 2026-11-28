@@ -390,7 +390,8 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
       {!reading && <h3>Does this belong in the record?</h3>}
       {q.error && <p role="alert">{q.error}</p>}
       {q.say && <p className="pt-notice" role="status">{q.say}</p>}
-      {current ? <Current key={current.key} entry={current} mark={marks[current.key]} draft={drafts[current.key] ?? shown(current.proposal)} busy={q.busy} waiting={waiting} more={more}
+      {current ? <Current key={current.key} entry={current} mark={marks[current.key]} draft={drafts[current.key] ?? shown(current.proposal)}
+        busy={q.busy} waiting={waiting} more={more && (!reading || (!q.busy && !q.error))}
         readingWaiting={readingCount} original={original?.(current.item.path)} back={back}
         onEdit={text => q.edit(current.key, text)} onDecide={(action, text) => decide(current.key, action, text)} onReload={() => void q.reload()} onNext={next} />
         : q.meta && <p>Nothing on this page can be decided here.</p>}
