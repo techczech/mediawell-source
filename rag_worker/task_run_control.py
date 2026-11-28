@@ -708,7 +708,7 @@ class TaskRuns:
         return {**self._view(run), 'candidates': run['plan']['candidates'], 'items': items}
 
     def coverage(self):
-        return coverage(self.store)
+        return coverage(self.store, indexes.review_counts(self.place.vault_id), self._watch)
 
     # -- making the vault searchable: the runner's own task, and what a person sees before starting it
     def searchPlan(self):

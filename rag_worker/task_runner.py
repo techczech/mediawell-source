@@ -55,6 +55,7 @@ def revoke(manager, vault_id, epoch):
     """A folder or the record folder of this vault changed: no task starts from what main knew
     before, and any running on it stops."""
     _fences[vault_id] = max(epoch, _fences.get(vault_id, 0))
+    indexes.drop_review_counts(vault_id)
     stop_worker(manager, vault_id)
 
 

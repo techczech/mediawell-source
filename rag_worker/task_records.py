@@ -222,16 +222,10 @@ class TaskRecordViews:
         """Count the pending proposals of a Read text task from its current canonical records."""
         if self.tasks.get(taskId)['output']['kind'] != 'read_text':
             raise TaskError('Choose a Read text task.')
-        total = 0
-        with self.store.watch_receipt_files() as unchanged:
-            for row in self.store.rebuild():
-                self._watch()
-                if not isinstance(row, IndexRow):
-                    return {'waitingTotal': None}
-                total += dict(row.pending_tasks).get(taskId, 0)
-            steady = unchanged(self._watch)
+        facts, problems = indexes.review_counts(self.place.vault_id).read(self.store, self._watch)
+        total = None if problems else sum(dict(row.pending).get(taskId, 0) for row in facts)
         self._watch()
-        return {'waitingTotal': total if steady else None}
+        return {'waitingTotal': total}
 
     def reviewItems(self, taskId, offset=0):
         """At most 20 candidates/512 KiB; an explicit cursor also advances within a record.

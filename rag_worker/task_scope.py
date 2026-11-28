@@ -10,7 +10,6 @@ import os
 import time
 
 from .browse_documents import has_sql_name
-from .recognition import READ_TEXT, is_reading_field
 from .vault_record import Original, RecordError, kind_for
 
 SAMPLE_SIZE = 5
@@ -106,7 +105,7 @@ def pick_sample(items, count=SAMPLE_SIZE):
     return sorted(chosen, key=lambda entry: entry.path)
 
 
-def coverage(store):
+def coverage(store, counts, watch):
     """Per kind: how many items the folders hold, how many have a record, how many records hold
     each field, how many proposals are waiting, in all and by the task that asked, and how many accepted
     entries each task made (`acceptedBy`). Counted from the record itself, never the index."""
@@ -114,20 +113,20 @@ def coverage(store):
 
     def line(kind):
         return kinds.setdefault(kind, {'items': 0, 'recorded': 0, 'fields': {}, 'waiting': 0, 'waitingBy': {}, 'acceptedBy': {}})
-    for entry in listed(store):
+    for entry in listed(store, watch):
         line(entry.kind)['items'] += 1
-    rows, problems = store.rebuild_all()
+    rows, problems = counts.read(store, watch)
     for row in rows:
         counts = line(row.kind)
         counts['recorded'] += 1
-        counts['waiting'] += row.pending_proposals
-        for task, number in row.pending_tasks:
+        counts['waiting'] += row.waiting
+        for task, number in row.pending:
             counts['waitingBy'][task] = counts['waitingBy'].get(task, 0) + number
-        for task, number in row.accepted_by:
+        for task, number in row.accepted:
             counts['acceptedBy'][task] = counts['acceptedBy'].get(task, 0) + number
-        for field in {READ_TEXT if is_reading_field(name) else name for name in row.machine}:
+        for field in row.fields:
             counts['fields'][field] = counts['fields'].get(field, 0) + 1
-    return {'kinds': kinds, 'unreadable_records': len(problems)}
+    return {'kinds': kinds, 'unreadable_records': problems}
 
 
 def new_items(store, seen, within, *, now=None):

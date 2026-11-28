@@ -128,6 +128,10 @@ class FutureSchema(RecordError):
     """The record has a newer schema version: readable by name only, never written."""
 
 
+class RecordChangedWhileReading(RecordError):
+    pass
+
+
 class ConflictError(RecordError):
     """The file on disk changed since it was read; reload and retry."""
 
@@ -248,7 +252,11 @@ def _step(name: str) -> None:
     """Fault-injection point; tests replace this to simulate a crash after a named step."""
 
 
-def _read_at(dir_fd: int, name: str) -> bytes | None:
+def _review_stamp(st):
+    return st.st_size, st.st_ctime_ns, st.st_ino
+
+
+def _read_at(dir_fd: int, name: str, *, stamped=False):
     """Bytes of a regular file (never following a symlink), or None if absent."""
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0), dir_fd=dir_fd)
@@ -259,7 +267,8 @@ def _read_at(dir_fd: int, name: str) -> bytes | None:
             raise ContainmentError(f'not a regular file: {name}') from exc
         raise
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
             raise ContainmentError(f'not a regular file: {name}')
         chunks, total = [], 0
         while True:
@@ -270,7 +279,13 @@ def _read_at(dir_fd: int, name: str) -> bytes | None:
             if total > MAX_RECORD_BYTES:
                 raise CorruptRecord('record file is too large')
             chunks.append(chunk)
-        return b''.join(chunks)
+        raw = b''.join(chunks)
+        if stamped:
+            before = _review_stamp(opened)
+            if _review_stamp(os.fstat(fd)) != before:
+                raise RecordChangedWhileReading('record changed during the read')
+            return before, raw
+        return raw
     finally:
         os.close(fd)
 
@@ -1381,7 +1396,7 @@ class RecordStore:
             return False
 
     # -- reading and writing records
-    def _read_doc(self, parts: tuple[str, ...]) -> tuple[bytes | None]:
+    def _read_doc(self, parts: tuple[str, ...], *, stamped=False):
         root_fd, parts = self._record_base(parts)
         try:
             try:
@@ -1389,7 +1404,7 @@ class RecordStore:
             except FileNotFoundError:
                 return (None,)
             try:
-                return (_read_at(dir_fd, parts[-1]),)
+                return (_read_at(dir_fd, parts[-1], stamped=stamped),)
             finally:
                 os.close(dir_fd)
         finally:
@@ -1412,6 +1427,15 @@ class RecordStore:
         if raw is None:
             return None
         return self._parse_item(parts, raw)
+
+    def read_review_record(self, record: str):
+        """Read the canonical file and take its stamp from the same file descriptor."""
+        parts = tuple(record.split('/'))
+        reading, = self._read_doc(parts, stamped=True)
+        if reading is None:
+            return None
+        stamp, raw = reading
+        return stamp, self._parse_item(parts, raw)
 
     def create(self, identity: ItemIdentity) -> Record:
         """A new, unsaved record for a fingerprinted original. Refused if one already exists on disk."""
@@ -1510,16 +1534,16 @@ class RecordStore:
         """Yield an IndexRow per readable record and a RebuildProblem per unreadable one. Nothing is rewritten or deleted."""
         yield from self._record_rows()
 
-    def _record_rows(self, stats=False):
+    def _record_rows(self, stats=False, *, change_time=False):
         root_fd = self._root_fd()
         try:
-            yield from self._scan(root_fd, (), stats)
+            yield from self._scan(root_fd, (), stats, change_time=change_time)
         finally:
             os.close(root_fd)
         for folder in sorted(self._beside_folders):
             fd = os.dup(self._fds['folder:' + folder])
             try:
-                yield from self._scan(fd, (folder,), stats)
+                yield from self._scan(fd, (folder,), stats, change_time=change_time)
             finally:
                 os.close(fd)
 
@@ -1527,12 +1551,13 @@ class RecordStore:
         """Where an item's record is, relative to the store root, as `IndexRow.record` says it."""
         return '/'.join(self._record_parts(rel))
 
-    def record_stats(self) -> tuple[dict[str, tuple[int, int, int]], tuple[str, ...]]:
+    def record_stats(self, *, change_time=False, watch=lambda: None) -> tuple[dict[str, tuple[int, int, int]], tuple[str, ...]]:
         """({record path: (size, modified ns, inode)} of every record file `rebuild` would read, without reading one,
         the folders and files that could not be looked at). A saved record is a new file, so a change to it changes
         this. What could not be looked at says nothing about the records in it: a caller keeps what it knew of them."""
         found, unseen = {}, []
-        for item in self._record_rows(stats=True):
+        for item in self._record_rows(stats=True, change_time=change_time):
+            watch()
             if isinstance(item, RebuildProblem):
                 unseen.append(item.record)
             else:
@@ -1558,7 +1583,7 @@ class RecordStore:
             return None
         return (st.st_size, st.st_mtime_ns, st.st_ino) if stat.S_ISREG(st.st_mode) else None
 
-    def _scan(self, fd: int, prefix: tuple[str, ...], stats: bool = False) -> Iterator[IndexRow | RebuildProblem]:
+    def _scan(self, fd: int, prefix: tuple[str, ...], stats: bool = False, *, change_time=False) -> Iterator[IndexRow | RebuildProblem]:
         beside = bool(prefix and prefix[0] in self._beside_folders)
         receipt_files = self._note_receipt_directory('folder:' + prefix[0] if beside else 'root', prefix[1:] if beside else prefix, fd)
         try:
@@ -1579,7 +1604,7 @@ class RecordStore:
                 if entry.is_dir(follow_symlinks=False):
                     sub = _open_dir(name, fd, False)
                     try:
-                        yield from self._scan(sub, prefix + (name,), stats)
+                        yield from self._scan(sub, prefix + (name,), stats, change_time=change_time)
                     finally:
                         os.close(sub)
                     continue
@@ -1596,7 +1621,7 @@ class RecordStore:
                     yield RebuildProblem(where, f'cannot read: {exc.strerror}')
                     continue
                 if stat.S_ISREG(st.st_mode):
-                    yield where, (st.st_size, st.st_mtime_ns, st.st_ino)
+                    yield where, _review_stamp(st) if change_time else (st.st_size, st.st_mtime_ns, st.st_ino)
                 continue
             try:
                 if receipt_files is not None:

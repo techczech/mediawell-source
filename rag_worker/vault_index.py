@@ -31,6 +31,7 @@ from urllib.parse import parse_qs
 from weakref import WeakValueDictionary
 
 from .desktop_config import DesktopError
+from .review_counts import ReviewCounts
 from .vault_record import RecordError
 from .storage import database, initialise, scoped_index
 
@@ -173,6 +174,8 @@ class VaultIndexes:
         self._generations = {}      # counts each close: a search that spans one answers from nothing
         self._lock = threading.Lock()
         self._name_walks = WeakValueDictionary()
+        self._review_vault = None
+        self._review_counts = None
 
     def _root(self, vault_id):
         if not isinstance(vault_id, str) or not ID.match(vault_id):
@@ -195,6 +198,8 @@ class VaultIndexes:
         root = self._root(vault_id)
         with self._lock:
             if vault_id in self._open:
+                if not worker:
+                    self._select_review_vault(vault_id)
                 return root
             if len(self._open) >= MAX_OPEN:
                 raise VaultNotOpen('Too many vaults are open.')
@@ -209,12 +214,36 @@ class VaultIndexes:
                     from .task_ledger import sweep_comparison_pages
                     sweep_comparison_pages()
             self._open[vault_id] = root
+            if not worker:
+                self._select_review_vault(vault_id)
         return root
 
     def close(self, vault_id):
         with self._lock:
             self._open.pop(vault_id, None)
+            if self._review_vault == vault_id:
+                self._select_review_vault(None)
             self._generations[vault_id] = self._generations.get(vault_id, 0) + 1
+
+    def _select_review_vault(self, vault_id):
+        if vault_id != self._review_vault:
+            self._review_vault = vault_id
+            self._review_counts = None
+
+    def drop_review_counts(self, vault_id):
+        with self._lock:
+            if self._review_vault == vault_id:
+                self._review_counts = None
+
+    def review_counts(self, vault_id):
+        with self._lock:
+            if vault_id not in self._open:
+                raise VaultNotOpen('This vault is not open.')
+            if vault_id != self._review_vault:
+                return ReviewCounts()
+            if self._review_counts is None:
+                self._review_counts = ReviewCounts()
+            return self._review_counts
 
     def opened(self):
         with self._lock:
