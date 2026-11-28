@@ -223,7 +223,7 @@ class TaskRecordViews:
         if self.tasks.get(taskId)['output']['kind'] != 'read_text':
             raise TaskError('Choose a Read text task.')
         facts, problems = indexes.review_counts(self.place.vault_id).read(self.store, self._watch)
-        total = None if problems else sum(dict(row.pending).get(taskId, 0) for row in facts)
+        total = None if problems else sum(number for row in facts for task, number in row.pending if task == taskId)
         self._watch()
         return {'waitingTotal': total}
 

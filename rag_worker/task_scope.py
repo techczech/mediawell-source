@@ -105,7 +105,7 @@ def pick_sample(items, count=SAMPLE_SIZE):
     return sorted(chosen, key=lambda entry: entry.path)
 
 
-def coverage(store, counts, watch):
+def coverage(store, review, watch):
     """Per kind: how many items the folders hold, how many have a record, how many records hold
     each field, how many proposals are waiting, in all and by the task that asked, and how many accepted
     entries each task made (`acceptedBy`). Counted from the record itself, never the index."""
@@ -115,7 +115,7 @@ def coverage(store, counts, watch):
         return kinds.setdefault(kind, {'items': 0, 'recorded': 0, 'fields': {}, 'waiting': 0, 'waitingBy': {}, 'acceptedBy': {}})
     for entry in listed(store, watch):
         line(entry.kind)['items'] += 1
-    rows, problems = counts.read(store, watch)
+    rows, problems = review.read(store, watch)
     for row in rows:
         counts = line(row.kind)
         counts['recorded'] += 1

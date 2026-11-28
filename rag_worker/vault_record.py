@@ -253,11 +253,15 @@ def _step(name: str) -> None:
 
 
 def _review_stamp(st):
-    return st.st_size, st.st_ctime_ns, st.st_ino
+    return st.st_size, st.st_ctime_ns, st.st_ino, st.st_dev
 
 
-def _read_at(dir_fd: int, name: str, *, stamped=False):
+def _read_at(dir_fd: int, name: str) -> bytes | None:
     """Bytes of a regular file (never following a symlink), or None if absent."""
+    return _read_file(dir_fd, name, stamped=False)
+
+
+def _read_file(dir_fd: int, name: str, *, stamped):
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0), dir_fd=dir_fd)
     except FileNotFoundError:
@@ -1404,7 +1408,9 @@ class RecordStore:
             except FileNotFoundError:
                 return (None,)
             try:
-                return (_read_at(dir_fd, parts[-1], stamped=stamped),)
+                if stamped:
+                    return (_read_file(dir_fd, parts[-1], stamped=True),)
+                return (_read_at(dir_fd, parts[-1]),)
             finally:
                 os.close(dir_fd)
         finally:
@@ -1551,11 +1557,11 @@ class RecordStore:
         """Where an item's record is, relative to the store root, as `IndexRow.record` says it."""
         return '/'.join(self._record_parts(rel))
 
-    def record_stats(self, *, change_time=False, watch=lambda: None) -> tuple[dict[str, tuple[int, int, int]], tuple[str, ...]]:
+    def record_stats(self, *, change_time=False, watch=lambda: None) -> tuple[dict[str, tuple[int, ...]], tuple[str, ...]]:
         """({record path: (size, modified ns, inode)} of every record file `rebuild` would read, without reading one,
         the folders and files that could not be looked at). Review uses change time instead of modified
-        time to catch same-size edits where the writer restored the original modified time. A saved record is a new file, so a change to it changes
-        this. What could not be looked at says nothing about the records in it: a caller keeps what it knew of them."""
+        time to catch same-size edits with restored modification times, and includes the device. A saved
+        record is a new file, so its stamp changes. A caller may retain its knowledge of unseen records."""
         found, unseen = {}, []
         for item in self._record_rows(stats=True, change_time=change_time):
             watch()
