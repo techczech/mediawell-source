@@ -63,14 +63,14 @@ export function merge(queue: Queue, fresh: Entry[]): Queue {
   return { entries, marks, drafts, checked: queue.checked.filter(key => undecided(marks[key]) && same(key)) };
 }
 
-type Meta = Pick<ReviewPage, 'nextOffset' | 'unreadable' | 'blocked' | 'waitingTotal'> & { waiting: number };
+type Meta = Pick<ReviewPage, 'nextOffset' | 'unreadable' | 'blocked'>;
 /** One task's queue: the page shown, what happened to each of its proposals, and the decisions. */
 function useTriageQueue(vault: string, taskId: string, after: () => void, reading?: boolean) {
   const bridge = taskBridge();
   const [queue, setQueueState] = useState<Queue>(EMPTY_QUEUE);
   const [meta, setMeta] = useState<Meta | null>(null);
-  const [countResult, setCountResult] = useState<{ page: Meta; total: number | null } | null>(null);
-  const countRead = useRef(Promise.resolve());
+  const [countBasis, setCountBasis] = useState<{ inline: number | null; legacy: number | null } | null>(null);
+  const [countResult, setCountResult] = useState<{ basis: typeof countBasis; total: number | null } | null>(null);
   const [offset, setOffsetState] = useState<ReviewOffset>(0);
   const [previous, setPrevious] = useState<ReviewOffset[]>([]);
   const [busy, setBusy] = useState(false), [error, setError] = useState(''), [say, setSay] = useState('');
@@ -81,20 +81,21 @@ function useTriageQueue(vault: string, taskId: string, after: () => void, readin
   latest.current = queue;
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
 
-  const getCount = reading && meta && meta.waitingTotal == null ? bridge?.reviewCount : undefined;
+  const getCount = reading && countBasis && countBasis.inline === null ? bridge?.reviewCount : undefined;
+  const cancelCount = bridge?.cancelReviewCount;
   useEffect(() => {
-    if (!meta || !getCount) return;
+    if (!countBasis || !getCount) return;
     let current = true;
-    // Rapid paging can replace a queued count. Let only one scan run at a time,
-    // and discard answers for pages that have been replaced or closed.
-    countRead.current = countRead.current.then(async () => {
-      if (!current) return;
-      let total: number | null = null;
-      try { total = (await getCount(vault, taskId)).waitingTotal; } catch { /* The header reports that the count is unavailable. */ }
-      if (current) setCountResult({ page: meta, total });
-    });
-    return () => { current = false; };
-  }, [getCount, meta, taskId, vault]);
+    const requestId = crypto.randomUUID();
+    void getCount(vault, taskId, requestId).then(
+      ({ waitingTotal }) => { if (current) setCountResult({ basis: countBasis, total: waitingTotal }); },
+      () => { if (current) setCountResult({ basis: countBasis, total: null }); },
+    );
+    return () => {
+      current = false;
+      void cancelCount?.(requestId).catch(() => {});
+    };
+  }, [cancelCount, countBasis, getCount, taskId, vault]);
 
   const act = async (fn: () => Promise<void>) => {
     if (locked.current) return;
@@ -103,7 +104,7 @@ function useTriageQueue(vault: string, taskId: string, after: () => void, readin
     finally { locked.current = false; if (alive.current) setBusy(false); }
   };
   /** Reads a page. `keep` lays it over what is shown (a reload); otherwise it replaces it (another page). */
-  const read = async (want: ReviewOffset, keep: boolean): Promise<ReviewOffset | undefined> => {
+  const read = async (want: ReviewOffset, keep: boolean, refreshCount = true): Promise<ReviewOffset | undefined> => {
     if (!bridge?.reviewItems) throw new Error('Record review is unavailable in this window.');
     let page: ReviewPage, from = want;
     try { page = await bridge.reviewItems(vault, taskId, want); }
@@ -115,16 +116,20 @@ function useTriageQueue(vault: string, taskId: string, after: () => void, readin
     }
     if (!alive.current) return undefined;
     const fresh = entriesOf(page);
+    if (reading && refreshCount) {
+      const legacy = page.waitingTotal === undefined && from === 0 && page.nextOffset == null && !page.unreadable
+        ? fresh.length + (page.blocked?.length ?? 0) : null;
+      setCountBasis({ inline: page.waitingTotal ?? null, legacy });
+    }
     setOffset(from);
-    setMeta({ nextOffset: page.nextOffset, unreadable: page.unreadable, blocked: page.blocked, waitingTotal: page.waitingTotal,
-      waiting: fresh.length + (page.blocked?.length ?? 0) });
+    setMeta({ nextOffset: page.nextOffset, unreadable: page.unreadable, blocked: page.blocked });
     setQueue(current => keep ? merge(current, fresh) : { ...EMPTY_QUEUE, entries: fresh });
     return from;
   };
-  // Refresh the worklist's coverage too, in case this window did not see the run finish.
+  // Other proposal queues still refresh worklist coverage when they open.
   useEffect(() => {
     let current = true;
-    setQueue(() => EMPTY_QUEUE); setMeta(null); setPrevious([]); setSay('');
+    setQueue(() => EMPTY_QUEUE); setMeta(null); setCountBasis(null); setPrevious([]); setSay('');
     void act(async () => { if (await read(0, false) !== undefined && current) after(); });
     return () => { current = false; };
   }, [vault, taskId]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -198,15 +203,16 @@ function useTriageQueue(vault: string, taskId: string, after: () => void, readin
   const reload = () => act(async () => { setSay(''); await read(at.current, true); });
   const page = (step: 'next' | 'previous' | 'first') => act(async () => {
     setSay('');
-    if (step === 'next' && meta?.nextOffset != null) { const from = at.current; if (await read(meta.nextOffset, false) === meta.nextOffset) setPrevious(stack => [...stack, from]); }
-    else if (step === 'previous' && previous.length) { const target = previous[previous.length - 1]; if (await read(target, false) === target) setPrevious(stack => stack.slice(0, -1)); }
-    else if (step === 'first') { await read(0, false); setPrevious([]); }
+    if (step === 'next' && meta?.nextOffset != null) { const from = at.current; if (await read(meta.nextOffset, false, false) === meta.nextOffset) setPrevious(stack => [...stack, from]); }
+    else if (step === 'previous' && previous.length) { const target = previous[previous.length - 1]; if (await read(target, false, false) === target) setPrevious(stack => stack.slice(0, -1)); }
+    else if (step === 'first') { await read(0, false, false); setPrevious([]); }
   });
   const edit = (key: string, text: string) => setQueue(current => ({ ...current, drafts: { ...current.drafts, [key]: text } }));
   const check = (key: string, on: boolean) => setQueue(current => ({ ...current, checked: on ? [...current.checked.filter(entry => entry !== key), key] : current.checked.filter(entry => entry !== key) }));
   return { available: !!bridge?.reviewItems, queue, meta,
-    countPending: !!getCount && countResult?.page !== meta,
-    fetchedTotal: countResult?.page === meta ? countResult?.total : null,
+    countPending: !!getCount && countResult?.basis !== countBasis,
+    readingTotal: countBasis?.inline ?? (countResult?.basis === countBasis ? countResult?.total : null)
+      ?? countBasis?.legacy ?? null,
     offset, previous, busy, error, say, decide, bulk, reload, page, edit, check };
 }
 
@@ -316,7 +322,7 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
   taskName?: string; taskPicker: ReactNode;
   original?: (path: string) => Original | null; onCommands?: (commands: Command[]) => void; onOrganise?: () => void;
 }) {
-  const q = useTriageQueue(vault, taskId, () => void work.reload(), reading);
+  const q = useTriageQueue(vault, taskId, () => { if (!reading) void work.reload(); }, reading);
   const { entries, marks, drafts } = q.queue;
   const [picked, setPicked] = useState<string | null>(null);
   const current = entries.find(entry => entry.key === picked) ?? entries.find(entry => undecided(marks[entry.key])) ?? entries[0] ?? null;
@@ -325,9 +331,7 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
   const left = q.queue.checked.length - chosen.length;
   const more = q.meta?.nextOffset != null;
   const meta = q.meta;
-  const pageTotal = meta && q.offset === 0 && !more && !meta.unreadable ? meta.waiting : null;
-  const readingCount = q.busy || q.error ? null
-    : meta?.waitingTotal === undefined ? q.fetchedTotal ?? pageTotal : meta.waitingTotal ?? q.fetchedTotal;
+  const readingCount = q.busy || q.error ? null : q.readingTotal;
   const readingHeading = reading && taskName && <p className="tq-subhead" role="status">{taskName} · {
     !q.available || q.error ? 'Count unavailable'
       : q.busy || q.countPending ? (meta ? 'Review count updating…' : 'Counting readings…')

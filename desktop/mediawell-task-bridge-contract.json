@@ -5,6 +5,7 @@
   "askRun": {"surface": "engine", "lockFree": false, "grantRecheck": false},
   "askSample": {"surface": "engine", "lockFree": false, "grantRecheck": false},
   "askStatus": {"surface": "engine", "lockFree": false, "grantRecheck": false},
+  "cancelReviewCount": {"surface": "bridge", "lockFree": false, "grantRecheck": false},
   "cancelFind": {"surface": "bridge", "lockFree": false, "grantRecheck": false, "note": "Main aborts only the pending File names request with this identifier."},
   "cancelSend": {"surface": "engine", "lockFree": false, "grantRecheck": false},
   "coverage": {"surface": "shared", "lockFree": false, "grantRecheck": false},

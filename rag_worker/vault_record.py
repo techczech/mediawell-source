@@ -1553,7 +1553,8 @@ class RecordStore:
 
     def record_stats(self, *, change_time=False, watch=lambda: None) -> tuple[dict[str, tuple[int, int, int]], tuple[str, ...]]:
         """({record path: (size, modified ns, inode)} of every record file `rebuild` would read, without reading one,
-        the folders and files that could not be looked at). A saved record is a new file, so a change to it changes
+        the folders and files that could not be looked at). Review uses change time instead of modified
+        time to catch same-size edits where the writer restored the original modified time. A saved record is a new file, so a change to it changes
         this. What could not be looked at says nothing about the records in it: a caller keeps what it knew of them."""
         found, unseen = {}, []
         for item in self._record_rows(stats=True, change_time=change_time):
@@ -1622,6 +1623,8 @@ class RecordStore:
                     continue
                 if stat.S_ISREG(st.st_mode):
                     yield where, _review_stamp(st) if change_time else (st.st_size, st.st_mtime_ns, st.st_ino)
+                elif change_time:
+                    yield RebuildProblem(where, 'not a regular file')
                 continue
             try:
                 if receipt_files is not None:

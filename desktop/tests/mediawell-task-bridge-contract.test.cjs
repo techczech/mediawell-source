@@ -206,6 +206,7 @@ test('every preload task verb delivers its arguments through main to the engine'
     pauseBlocking: [[vaultId], taskCall('searchReadiness'), taskCall('pause', { runId: 'blocking-run' }, blockerId)],
     find: [[[vaultId], request], ['find', { ...request, vaults: [{ vaultId, ...place }] }]],
     cancelFind: [['closed-search']],
+    cancelReviewCount: [['closed-count']],
   };
   const bridgeVerbs = Object.keys(contract).filter(verb => contract[verb].surface !== 'engine');
   assertVerbs('Bridge call expectations', [...Object.keys(cases), ...Object.keys(special)], bridgeVerbs);
