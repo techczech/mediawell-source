@@ -52,7 +52,7 @@ with fake_server(OFFER | {'id': 'reader-a', 'name': 'Reader A'}, 'Amber lighthou
   });
 }
 
-async function compare(context, { pdfReview = 0, benchmark = false } = {}) {
+async function compare(context, { pdfReview = 0, benchmark = 0 } = {}) {
   assert.equal(context.window.isVisible(), false, 'The comparison window stays hidden.');
   const { dialog } = require('electron');
   const showMessageBox = dialog.showMessageBox;
@@ -277,7 +277,7 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
       const large = pdfReview === 42;
       let records;
       if (large || benchmark) {
-        const totalRecords = benchmark ? 40_000 : 1001;
+        const totalRecords = benchmark || 1001;
         const newPending = benchmark ? 3000 - pdfReview : 0;
         const folder = pdfPath.split('/')[0];
         execFileSync(runtime.spec.executable, [...runtime.spec.prefix, '-B', '-c', `
@@ -293,30 +293,38 @@ seed_records(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], int(sys.argv[6])
         assert.equal(records, totalRecords);
       }
       if (benchmark) {
-        const times = await js(`new Promise((resolve, reject) => {
-          const button = [...document.querySelectorAll('.pt-task button')].find(button => button.textContent.trim() === 'Review results');
-          if (!button || button.disabled) throw new Error('The Review results button is unavailable.');
-          let pageMs;
+        // Observe the renderer from the click to the changed view and its final count.
+        const measure = (label, view, expected) => js(`new Promise((resolve, reject) => {
+          const button = [...document.querySelectorAll('button')].find(
+            action => !action.disabled && action.textContent.trim() === ${JSON.stringify(label)});
+          if (!button) throw new Error('The benchmark action is unavailable.');
+          let viewMs;
           const observer = new MutationObserver(() => {
-            if (pageMs === undefined && document.querySelector('.tq-list .tq-pick')) {
-              pageMs = performance.now() - start;
-            }
-            if (document.querySelector('.tq-subhead')?.textContent === 'Read the tide notice · 3,000 readings wait for review' &&
-                pageMs !== undefined) {
-              clearTimeout(timer);
-              observer.disconnect();
-              resolve({ pageMs, countMs: performance.now() - start });
-            }
+            if (viewMs === undefined && (${view})) viewMs = performance.now() - start;
+            if (viewMs === undefined) return;
+            const caption = document.querySelector('.tq-subhead')?.textContent ?? '';
+            const waitingTotal = caption.endsWith('Count unavailable') ? null
+              : Number(caption.match(/([0-9,]+) readings? waits? for review$/)?.[1].replaceAll(',', ''));
+            if (waitingTotal !== null && waitingTotal !== ${expected}) return;
+            clearTimeout(timer);
+            observer.disconnect();
+            resolve({ viewMs, countMs: performance.now() - start, waitingTotal });
           });
           const timer = setTimeout(() => {
             observer.disconnect();
-            reject(new Error('Timed out waiting for the benchmark page and its total.'));
-          }, 60_000);
+            reject(new Error('Timed out waiting for the benchmark view and its count.'));
+          }, 65_000);
           observer.observe(document.body, { childList: true, subtree: true, characterData: true });
           const start = performance.now();
           button.click();
         })`);
-        return { records, waitingTotal: 3000, ...times };
+        const first = await measure('Review results', "document.querySelector('.tq-list .tq-pick')", 3000);
+        const afterDiscard = await measure('Discard this reading',
+          "document.querySelector('[data-decision-status]')?.textContent.includes('Discarded.')", 2999);
+        const pageTurn = await measure('Next page',
+          "!document.querySelector('.tq-list .tq-pick')?.textContent.endsWith('page 1') && document.querySelector('.tq-list .tq-pick')",
+          2999);
+        return { records, first, afterDiscard, pageTurn };
       }
       const control = runtime.browseControl;
       let releaseCoverage, pageHeld, countHeld, releaseCount, reads = 0;

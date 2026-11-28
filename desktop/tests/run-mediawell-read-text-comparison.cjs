@@ -8,11 +8,12 @@ const { launchBounded } = require('../tools/smoke-launch.cjs');
 const repo = path.resolve(__dirname, '../..');
 
 async function main() {
-  const [requestedScratch, shippedRuntime, testMode] = process.argv.slice(2);
+  const [requestedScratch, shippedRuntime, testMode, benchmarkSize = '40000'] = process.argv.slice(2);
   const pdfModes = { '--pdf-review': '1', '--paged-pdf-review': 'paged', '--large-pdf-review': 'large',
     '--benchmark-review-count': 'benchmark' };
   assert.ok(testMode === undefined || Object.hasOwn(pdfModes, testMode));
   const pdfReview = pdfModes[testMode] ?? '0';
+  if (pdfReview === 'benchmark') assert.ok(['40000', '100000'].includes(benchmarkSize));
   assert.ok(path.isAbsolute(requestedScratch ?? '') && path.isAbsolute(shippedRuntime ?? ''),
     'Supply an absolute empty scratch directory and an absolute staged runtime directory.');
   const mode = await fs.lstat(requestedScratch);
@@ -38,7 +39,7 @@ async function main() {
 
   const run = await launchBounded(require('electron'), [repo, '--smoke-test'], {
     cwd: repo,
-    timeout: 180_000,
+    timeout: pdfReview === 'benchmark' ? 360_000 : 180_000,
     env: {
       HOME: profile, PATH: '/usr/bin:/bin:/usr/sbin:/sbin', TMPDIR: scratch, LANG: 'en_GB.UTF-8',
       ARCHIVE_SEARCH_RESOURCES: resources,
@@ -48,6 +49,7 @@ async function main() {
       // inside the comparison test's additional outer sandbox. Both readers are loopback fixtures.
       ARCHIVE_SEARCH_SMOKE_OFFLINE: pdfReview === '0' ? '1' : '0',
       ARCHIVE_SEARCH_SMOKE_PDF_REVIEW: pdfReview,
+      ARCHIVE_SEARCH_SMOKE_BENCHMARK_RECORDS: benchmarkSize,
     },
   });
   console.log(JSON.stringify(run));
@@ -61,10 +63,13 @@ async function main() {
     large: { records: 1001, pdfPagesInReview: 42, nextPage: 42, afterDiscard: 41 },
   };
   if (pdfReview === 'benchmark') {
-    const { records, waitingTotal, pageMs, countMs } = run.result.journey;
-    assert.equal(records, 40_000);
-    assert.equal(waitingTotal, 3_000);
-    assert.ok(Number.isFinite(pageMs) && Number.isFinite(countMs) && countMs >= pageMs);
+    const { records, first, afterDiscard, pageTurn } = run.result.journey;
+    assert.equal(records, Number(benchmarkSize));
+    for (const [measure, expected] of [[first, 3000], [afterDiscard, 2999], [pageTurn, 2999]]) {
+      assert.ok(Number.isFinite(measure.viewMs) && measure.countMs >= measure.viewMs);
+      assert.ok(measure.waitingTotal === expected || measure.waitingTotal === null,
+        'A missing count is a benchmark result, but a displayed count must be right.');
+    }
   } else {
     assert.deepEqual(run.result.journey, journeys[pdfReview]);
   }
