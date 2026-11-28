@@ -10,7 +10,7 @@ const repo = path.resolve(__dirname, '../..');
 async function main() {
   const [requestedScratch, shippedRuntime, testMode, benchmarkSize = '40000'] = process.argv.slice(2);
   const pdfModes = { '--pdf-review': '1', '--paged-pdf-review': 'paged', '--large-pdf-review': 'large',
-    '--benchmark-review-count': 'benchmark' };
+    '--benchmark-review-count': 'benchmark', '--external-review-count': 'external' };
   assert.ok(testMode === undefined || Object.hasOwn(pdfModes, testMode));
   const pdfReview = pdfModes[testMode] ?? '0';
   if (pdfReview === 'benchmark') assert.ok(['40000', '100000'].includes(benchmarkSize));
@@ -61,6 +61,7 @@ async function main() {
     '1': { pdfPagesInReview: 2 },
     paged: { pdfPagesInReview: 22, nextPage: 22, afterDiscard: 21 },
     large: { records: 1001, pdfPagesInReview: 42, nextPage: 42, afterDiscard: 41 },
+    external: { records: 1001, beforeEdit: 43, afterEdit: 42 },
   };
   if (pdfReview === 'benchmark') {
     const { records, first, afterDiscard, pageTurn } = run.result.journey;
