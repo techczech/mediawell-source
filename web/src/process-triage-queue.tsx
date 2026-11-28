@@ -63,7 +63,7 @@ export function merge(queue: Queue, fresh: Entry[]): Queue {
   return { entries, marks, drafts, checked: queue.checked.filter(key => undecided(marks[key]) && same(key)) };
 }
 
-type Meta = Pick<ReviewPage, 'nextOffset' | 'unreadable' | 'blocked'> & { waiting: number };
+type Meta = Pick<ReviewPage, 'nextOffset' | 'unreadable' | 'blocked' | 'waitingTotal'> & { waiting: number };
 /** One task's queue: the page shown, what happened to each of its proposals, and the decisions. */
 function useTriageQueue(vault: string, taskId: string, after: () => void, reading?: boolean) {
   const bridge = taskBridge();
@@ -99,7 +99,7 @@ function useTriageQueue(vault: string, taskId: string, after: () => void, readin
     if (!alive.current) return undefined;
     const fresh = entriesOf(page);
     setOffset(from);
-    setMeta({ nextOffset: page.nextOffset, unreadable: page.unreadable, blocked: page.blocked,
+    setMeta({ nextOffset: page.nextOffset, unreadable: page.unreadable, blocked: page.blocked, waitingTotal: page.waitingTotal,
       waiting: fresh.length + (page.blocked?.length ?? 0) });
     setQueue(current => keep ? merge(current, fresh) : { ...EMPTY_QUEUE, entries: fresh });
     return from;
@@ -272,7 +272,7 @@ function Current({ entry, mark, draft, busy, waiting, more, readingWaiting, orig
       : `Accept puts this reading in the record of ${recordName} and makes its words searchable. Discard removes it from review; the record stays as it is. The ${source === 'page' ? 'PDF' : 'picture'} itself is never changed.`}</p>}
     {mark?.recordFailed && <p className="pt-notice warn" role="alert">MultiWell could not read the record again. Reopen Review results to see it.</p>}
     {settledReading ? <>
-      <p className="pt-notice" role="status" data-decision-status>{mark.says}{' '}{readingWaiting === null ? 'More pages are available to check.' : readingWaiting > 0
+      <p className="pt-notice" role="status" data-decision-status>{mark.says}{' '}{readingWaiting === null ? '' : readingWaiting > 0
         ? `${noun(readingWaiting, 'reading')} still ${readingWaiting === 1 ? 'waits' : 'wait'} for review.`
         : 'Every reading of this task has been reviewed.'}</p>
       <div className="pt-actions">
@@ -304,17 +304,15 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
   const chosen = included(q.queue);
   const left = q.queue.checked.length - chosen.length;
   const more = q.meta?.nextOffset != null;
-  // A complete first page gives the count from the same read as the list. The worklist's
-  // cached coverage can still predate a bridge run, especially while its full refresh is pending.
-  const wholeQueue = q.meta && q.offset === 0 && !more;
-  const pageWaiting = q.meta?.waiting ?? 0;
-  const coveredQueue = waitingCount != null && waitingCount >= pageWaiting && (!more || waitingCount > 0);
-  const readingCount = wholeQueue ? pageWaiting : coveredQueue ? waitingCount : null;
-  const readingHeading = reading && taskName && <p className="tq-subhead">{taskName} · {
-    !q.meta ? (!q.available || q.error ? 'Count unavailable' : 'Counting readings…')
-      : readingCount === null ? 'Review count updating…'
-        : readingCount === 0 ? 'Nothing waits for review'
-          : `${noun(readingCount, 'reading')} ${readingCount === 1 ? 'waits' : 'wait'} for review`}</p>;
+  const meta = q.meta;
+  const pageTotal = meta && q.offset === 0 && !more && !meta.unreadable ? meta.waiting : null;
+  const readingCount = q.busy || q.error ? null : meta?.waitingTotal === undefined ? pageTotal : meta.waitingTotal;
+  const readingHeading = reading && taskName && <p className="tq-subhead" role="status">{taskName} · {
+    !q.available || q.error ? 'Count unavailable'
+      : q.busy ? (meta ? 'Review count updating…' : 'Counting readings…')
+        : readingCount === null ? (meta ? 'Count unavailable' : 'Counting readings…')
+          : readingCount === 0 ? 'Nothing waits for review'
+            : `${noun(readingCount, 'reading')} ${readingCount === 1 ? 'waits' : 'wait'} for review`}</p>;
   const frame = (body: ReactNode) => <>{readingHeading}{taskPicker}{body}</>;
   /** The next open proposal after the current one, then from the top; then the next page. */
   const following = current ? [...entries.slice(entries.indexOf(current) + 1), ...entries.slice(0, entries.indexOf(current))].find(entry => undecided(marks[entry.key])) : undefined;
@@ -334,12 +332,14 @@ function TaskQueue({ vault, taskId, waitingCount, work, original, onCommands, on
 
   if (!q.available) return frame(<p role="alert">Record review is unavailable in this window.</p>);
   const empty = !!q.meta && !entries.length && !q.meta.blocked?.length && !more;
+  const firstPage = q.offset === 0 && !q.previous.length;
+  const complete = firstPage && (!reading || readingCount === 0);
   if (empty) return frame(<div className="tq-empty" data-state="empty">
     {q.error && <p role="alert">{q.error}</p>}
-    <p className="pt-big">{q.offset === 0 && !q.previous.length ? reading ? 'No readings wait for review.' : 'No proposals waiting for this task.' : reading ? 'No readings on this page.' : 'No proposals on this page.'}</p>
-    {q.offset === 0 && !q.previous.length ? <p>{reading ? "Every reading of this task has been reviewed. Accepted readings are in each item's record."
+    <p className="pt-big">{complete ? reading ? 'No readings wait for review.' : 'No proposals waiting for this task.' : reading ? 'No readings on this page.' : 'No proposals on this page.'}</p>
+    {complete ? <p>{reading ? "Every reading of this task has been reviewed. Accepted readings are in each item's record."
       : "Review is complete for this task. What you accepted is in each item's record, and organisation remains available."}</p>
-      : <button type="button" className="vs-btn" disabled={q.busy} onClick={() => void q.page('first')}>Back to the first page</button>}
+      : !firstPage && <button type="button" className="vs-btn" disabled={q.busy} onClick={() => void q.page('first')}>Back to the first page</button>}
     {!reading && onOrganise && <button type="button" className="vs-btn" onClick={onOrganise}>Organise accepted records</button>}
   </div>);
   return frame(<div className={`tq-layout${reading ? " tq-read-layout" : ""}`}>

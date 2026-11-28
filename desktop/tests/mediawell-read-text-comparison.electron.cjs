@@ -52,7 +52,8 @@ with fake_server(OFFER | {'id': 'reader-a', 'name': 'Reader A'}, 'Amber lighthou
   });
 }
 
-async function compare(context, { pdfReview = false } = {}) {
+async function compare(context, { pdfReview = 0 } = {}) {
+  assert.equal(context.window.isVisible(), false, 'The comparison window stays hidden.');
   const { dialog } = require('electron');
   const showMessageBox = dialog.showMessageBox;
   const questions = [];
@@ -65,7 +66,7 @@ async function compare(context, { pdfReview = false } = {}) {
     }
     const allowed = question.message === 'Turn off Local only for Reading fixture?' ||
       /^Send sample\.png to Fixture desk [12]\?$/.test(question.message) ||
-      (pdfReview && question.message === 'Send 2 pages to Fixture desk 1?');
+      (pdfReview && question.message === `Send ${pdfReview} pages to Fixture desk 1?`);
     return { response: allowed ? 1 : 0 };
   };
   try {
@@ -182,7 +183,7 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
   const until = async (condition, description) => {
     const deadline = Date.now() + 25_000;
     do {
-      if (await js(condition)) return;
+      if (await (typeof condition === 'function' ? condition() : js(condition))) return;
       await new Promise(resolve => setTimeout(resolve, 100));
     } while (Date.now() < deadline);
     const detail = await js('document.body.innerText.slice(-600)');
@@ -251,9 +252,9 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
   'both readers offered after saving the policy');
   await click('Back to worklist', '.pt-task-main');
   if (pdfReview) {
-    // Run two pages through the bridge while the worklist still has its earlier coverage.
+    // Run scanned pages through the bridge while the worklist still has its earlier coverage.
     const { scanPdf } = require('./fixtures/pdf-fixtures.cjs');
-    await fs.writeFile(path.join(originals, 'Tide notice.pdf'), scanPdf(2));
+    await fs.writeFile(path.join(originals, 'Tide notice.pdf'), scanPdf(pdfReview));
     const pdf = await taskCall('create', {
       name: 'Read the tide notice', model: models[0], instruction: 'Read the words on each page.',
       scope: { type: 'kind', kinds: ['pdf'] }, output: { kind: 'read_text' }, review: true, schedule: 'manual',
@@ -264,11 +265,64 @@ async function compareReadings({ window, runtime, sharedShell, support, root }, 
     assert.ok(pdfRun.runId, 'The PDF task starts through the bridge.');
     await until(`window.archiveDesktop.tasks.status(${JSON.stringify(vaultId)}, ${JSON.stringify(pdfRun.runId)})
       .then(run => {
-        if (['finished', 'stopped', 'refused'].includes(run.state) && run.done !== 2) {
-          throw new Error('The PDF fixture did not produce two readings: ' + JSON.stringify(run));
+        if (['finished', 'stopped', 'refused'].includes(run.state) && run.done !== ${pdfReview}) {
+          throw new Error('The PDF fixture did not produce all its readings: ' + JSON.stringify(run));
         }
         return run.state === 'finished';
-      })`, 'two completed PDF readings');
+      })`, 'completed PDF readings');
+    if (pdfReview > 20) {
+      const firstPage = await taskCall('reviewItems', pdf.id);
+      const pdfPath = firstPage.items[0].path;
+      assert.ok(pdfPath.endsWith('/Tide notice.pdf'));
+      const control = runtime.browseControl;
+      let releaseCoverage, pageHeld, reads = 0;
+      const held = new Promise(resolve => { releaseCoverage = resolve; });
+      runtime.browseControl = function (route, payload) {
+        if (route === 'task' && payload.verb === 'coverage') {
+          reads++;
+          return held.then(() => control.call(this, route, payload));
+        }
+        if (route === 'task' && payload.verb === 'reviewItems' && payload.args.offset && pageHeld) {
+          return pageHeld.then(() => control.call(this, route, payload));
+        }
+        return control.call(this, route, payload);
+      };
+      const header = () => js("document.querySelector('.tq-subhead')?.textContent");
+      const firstCount = 'Read the tide notice · 22 readings wait for review';
+      try {
+        await click('Review results', '.pt-task');
+        await until(`document.querySelectorAll('.tq-list .tq-pick').length === 20`, 'the first Review page');
+        await until(() => reads > 0, 'a worklist refresh waiting for coverage');
+        assert.equal(await header(), firstCount);
+        let releasePage;
+        pageHeld = new Promise(resolve => { releasePage = resolve; });
+        try {
+          await click('Next page', '.tq-queue');
+          await until(`document.querySelector('.tq-subhead')?.textContent.endsWith('Review count updating…')`,
+            'the updating count while the second page is held');
+        } finally {
+          releasePage();
+          pageHeld = null;
+        }
+        await until(`document.querySelectorAll('.tq-list .tq-pick').length === 2 &&
+          document.querySelector('.tq-list .tq-pick').textContent.endsWith('page 21')`, 'PDF pages 21 and 22');
+        assert.equal(await header(), firstCount);
+        await click('Previous page', '.tq-queue');
+        await until(`document.querySelectorAll('.tq-list .tq-pick').length === 20`, 'the previous Review page');
+        assert.equal(await header(), firstCount);
+        await click('Next page', '.tq-queue');
+        await until(`document.querySelector('.tq-list .tq-pick')?.textContent.endsWith('page 21')`, 'page 21 again');
+        await click('Discard this reading', '.tq');
+        await until(`document.querySelector('.tq-subhead')?.textContent ===
+          'Read the tide notice · 21 readings wait for review'`, 'the new total after discarding from the second page');
+        assert.equal((await taskCall('itemRecord', pdfPath, 21)).accepted.length, 0);
+        assert.equal(questions.at(-1).message, 'Send 22 pages to Fixture desk 1?');
+        return { pdfPagesInReview: 22, nextPage: 22, afterDiscard: 21 };
+      } finally {
+        runtime.browseControl = control;
+        releaseCoverage();
+      }
+    }
     await js(`void (window.firstPdfQueueHeader = new Promise(resolve => {
       const observer = new MutationObserver(() => {
         if (document.querySelectorAll('.tq-list .tq-pick').length !== 2) return;

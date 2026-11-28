@@ -546,7 +546,7 @@ export type ReviewItem = {path: string; fingerprint: string; revision: string; p
  * remain supported at record boundaries. Changes require a refresh from the first page. */
 export type ReviewCursor = {record: number; proposal: number; path: string; revision: string};
 export type ReviewOffset = number | ReviewCursor;
-export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; unreadable: number; blocked?: {path: string; proposalId: string; revision: string; reason: string}[]};
+export type ReviewPage = {items: ReviewItem[]; nextOffset: ReviewOffset | null; unreadable: number; waitingTotal?: number | null; blocked?: {path: string; proposalId: string; revision: string; reason: string}[]};
 
 /** What Files reads of one item's record (`itemRecord`): accepted model entries with their provenance, how many
  *  model results wait for review, the person's tags and notes apart from the models' tags. Text is cut at 2,000
