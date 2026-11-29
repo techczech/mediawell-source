@@ -31,6 +31,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import fcntl
 import hashlib
+import logging
 import os
 import plistlib
 import re
@@ -59,6 +60,7 @@ VERSION_SECONDS = 5.0
 TURN_WAIT = 600.0
 _STOP_SECONDS = 5.0
 _POLL = 0.05
+_log = logging.getLogger(__name__)
 
 _SAFE_PATH = re.compile(r'[A-Za-z0-9/_.+-]+')
 _CONTROLS = re.compile('[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]')
@@ -407,6 +409,7 @@ class Made:
     sheets: tuple = ()
     cut: bool = False
     pages_only: bool = False       # slides whose text could not be taken: the PDF still opens
+    notes: list | None = None
 
 
 _PANDOC_GIVEN = {'.docx': 'docx', '.odt': 'odt', '.rtf': 'rtf', '.epub': 'epub', '.pptx': 'pptx'}
@@ -470,7 +473,33 @@ def _slides(run, suffix):
         if made.pdf is None or error.reason != 'document-unreadable':
             raise
         made.pages_only = True    # the slides are the point; their text is a bonus
+    if made.pdf is not None and suffix == '.pptx':
+        made.notes = _speaker_notes(run, made.pdf)
     return made
+
+
+def _speaker_notes(run, pdf):
+    from .pdf_pages import LockedPdf, TooManyPages, prepared_page_count
+    from .pptx_notes import read_notes
+
+    def deadline_reached():
+        if run.cancelled():
+            raise SourceRefused('cancelled')
+        return time.monotonic() >= run.end
+
+    if deadline_reached():
+        return None
+    try:
+        pages = prepared_page_count(run, pdf)
+    except SourceRefused as error:
+        if error.reason == 'cancelled':
+            raise
+        _log.warning('PPTX speaker notes omitted: PDF page count unavailable (%s)', error.reason)
+        return None
+    except (OSError, LockedPdf, TooManyPages):
+        _log.warning('PPTX speaker notes omitted: PDF page count unavailable')
+        return None
+    return read_notes(run.space.input, pages, stopped=deadline_reached)
 
 
 def _sheet(run):

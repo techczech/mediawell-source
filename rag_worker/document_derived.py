@@ -7,7 +7,7 @@ A conversion is a small folder, named by the original's fingerprint and the tool
 (`<fingerprint>-<tools>`), so opening the same file again is immediate and a file made without a tool is
 made again once that tool is there. It holds `manifest.json` (tools, versions, date), `text.md` (what a
 reader and a task read; a spreadsheet's sheets one after the other), `sheet-001.csv` and so on, and
-`slides.pdf`. The bytes are keyed on their content, so a folder says nothing about which file they came
+`slides.pdf` and optionally `notes.json` for PPTX. The bytes are keyed on their content, so a folder says nothing about which file they came
 from: two copies of a file share one. A shelf is read as untrusted: only fixed names are ever opened, sheet
 files are numbered from the manifest's position and never named by it, and a manifest that does not fit
 its schema is no manifest. Those folders sit on a `Shelf`:
@@ -53,6 +53,7 @@ import threading
 from .browse_documents import CONVERT_FORMATS, DERIVE_FORMATS, HEAD_BYTES, document_format
 from .browse_locations import BrowseError, REFUSALS, refusal
 from .document_tools import INPUT_MAX, MAX_SHEETS, PDF_MAX, TEXT_MAX, check_source, digest_file, find_tools, libreoffice_turn, make, missing_for, tool_versions, workspace
+from .pptx_notes import NOTES_FILE_MAX, valid_notes
 from .source_handles import SourceRefused
 from .storage import DATA
 from .vault_record import ConflictError, RecordError, RecordStore, TooLarge, _fsync
@@ -65,14 +66,15 @@ _MANIFEST_MAX = 256 * 1024
 _NAME_MAX = 1024
 _FILE_OPEN = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _KEY = re.compile(r'[0-9a-f]{64}-[a-z+]{1,32}')
-_FILES = re.compile(r'manifest\.json|text\.md|slides\.pdf|sheet-[0-9]{3}\.csv')
+_FILES = re.compile(r'manifest\.json|text\.md|slides\.pdf|notes\.json|sheet-[0-9]{3}\.csv')
 _MANIFEST_KEYS = {'schema_version', 'fingerprint', 'format', 'tools', 'made_at', 'pdf', 'text', 'truncated', 'sheets'}
 _DIR_OPEN = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _TEXT_READ_MAX = 2 * TEXT_MAX    # the kept text and each sheet's heading
 FIELD_TEXT = 'converted-text'
 CONVERSION = 'conversion-1'
-_TEXT_NAME, _PDF_NAME = 'text.md', 'slides.pdf'
-OUTPUT_FILES = {'pdf': _PDF_NAME, 'text': _TEXT_NAME}
+_TEXT_NAME, _PDF_NAME, _NOTES_NAME = 'text.md', 'slides.pdf', 'notes.json'
+OUTPUT_FILES = {'pdf': _PDF_NAME, 'text': _TEXT_NAME, 'notes': _NOTES_NAME}
+_OUTPUT_MIME = {'pdf': 'application/pdf', 'text': 'text/plain', 'notes': 'application/json'}
 NO_SANDBOX = 'MultiWell cannot run this conversion safely on this computer, so it did not run it.'
 UNLOCKS = {'LibreOffice': 'presentations as slides, spreadsheets and old word-processor files', 'pandoc': 'clean Markdown text, and EPUB books'}
 
@@ -108,14 +110,29 @@ def _write_new(dir_fd, name, data=None, source=None):
 def valid_manifest(found, fingerprint):
     """Whether what a shelf holds is what this module writes, for these bytes. A shelf can be written by anything
     that can write the record folder, so nothing in it is taken on trust."""
-    if not isinstance(found, dict) or set(found) != _MANIFEST_KEYS or found['schema_version'] != 1 or found['fingerprint'] != fingerprint:
+    if not isinstance(found, dict) or found.get('fingerprint') != fingerprint:
+        return False
+    version = found.get('schema_version')
+    if type(version) is not int or version not in (1, 2):
+        return False
+    keys = _MANIFEST_KEYS | ({'notes'} if version == 2 else set())
+    if set(found) != keys or (version == 2 and not isinstance(found['notes'], bool)):
         return False
     tools, sheets = found['tools'], found['sheets']
-    return (found['format'] in DERIVE_FORMATS | CONVERT_FORMATS and isinstance(found['made_at'], str) and len(found['made_at']) <= 32
+    return (isinstance(found['format'], str) and found['format'] in DERIVE_FORMATS | CONVERT_FORMATS
+            and (not found.get('notes') or (found['format'] == 'slides' and found['pdf'] is True))
+            and isinstance(found['made_at'], str) and len(found['made_at']) <= 32
             and all(isinstance(found[name], bool) for name in ('pdf', 'text', 'truncated'))
             and isinstance(tools, dict) and len(tools) <= 2 and all(isinstance(name, str) and isinstance(version, str) and len(name) <= 32 and len(version) <= 64 for name, version in tools.items())
             and isinstance(sheets, list) and len(sheets) <= MAX_SHEETS
             and all(isinstance(sheet, dict) and set(sheet) == {'name'} and isinstance(sheet['name'], str) and len(sheet['name']) <= _NAME_MAX for sheet in sheets))
+
+
+def _unique_object(pairs):
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError('duplicate JSON keys')
+    return found
 
 
 class Shelf:
@@ -177,6 +194,16 @@ class Shelf:
             raise OSError(errno.EFBIG, 'not a file of a conversion')
         return data.decode('utf-8', 'ignore')
 
+    def notes(self, key):
+        data, size = self.read(key, _NOTES_NAME, 0, NOTES_FILE_MAX + 1)
+        if size == len(data) and size <= NOTES_FILE_MAX:
+            try:
+                if valid_notes(json.loads(data, object_pairs_hook=_unique_object)):
+                    return data
+            except (ValueError, RecursionError):
+                pass
+        raise OSError(errno.EINVAL, 'not a notes file of a conversion')
+
     def publish(self, key, manifest, made, last_check=None):
         """Puts a conversion here whole. If a good one is already here, that one stands. Anything else under this
         name is moved aside, never used and never deleted."""
@@ -198,6 +225,8 @@ class Shelf:
                 add(sheet_file(number), data=text.encode())
             if made.pdf is not None:
                 add(_PDF_NAME, source=made.pdf)
+            if made.notes:
+                add(_NOTES_NAME, data=json.dumps(made.notes, ensure_ascii=False, separators=(',', ':')).encode())
             add('manifest.json', data=json.dumps(manifest, ensure_ascii=False, indent=1).encode())
             _fsync(folder)
             if last_check is not None:
@@ -241,9 +270,14 @@ def private_cache(root):
     return Shelf(fd)
 
 
+def conversion_key(fingerprint, tools, name):
+    notes = '+notes' if os.path.splitext(name)[1].lower() == '.pptx' else ''
+    return f'{fingerprint}-{tools.signature}{notes}'
+
+
 def _manifest(fingerprint, fmt, versions, made):
-    return {'schema_version': 1, 'fingerprint': fingerprint, 'format': fmt, 'tools': versions, 'made_at': _now(),
-            'pdf': made.pdf is not None, 'text': made.text is not None, 'truncated': made.cut,
+    return {'schema_version': 2, 'fingerprint': fingerprint, 'format': fmt, 'tools': versions, 'made_at': _now(),
+            'pdf': made.pdf is not None, 'text': made.text is not None, 'truncated': made.cut, 'notes': bool(made.notes),
             'sheets': [{'name': name} for name, _text in made.sheets]}
 
 
@@ -290,15 +324,18 @@ def item_text(store, identity, fmt, keep=False, tools=None, lock=None, deadline=
     name = identity.path.rsplit('/', 1)[-1]
     suffix = os.path.splitext(name)[1].lower()
     tools, versions = tool_versions(tools or find_tools())
-    key = f'{identity.fingerprint}-{tools.signature}'
+    required, _better = missing_for(fmt, suffix, tools)
+    key = conversion_key(identity.fingerprint, tools, name)
     try:
         shelf = Shelf(store.derived_folder(create=keep))
     except FileNotFoundError:
         shelf = None
     try:
         manifest = shelf.manifest(key, identity.fingerprint) if shelf else None
+        if manifest is None and shelf and (not keep or required) and key.endswith('+notes'):
+            key = key.removesuffix('+notes')
+            manifest = shelf.manifest(key, identity.fingerprint)
         if manifest is None:
-            required, _better = missing_for(fmt, suffix, tools)
             if required:
                 raise MissingTool(required)
             manifest, text = _convert_item(store, identity, fmt, suffix, tools, versions, shelf if keep else None, key, lock, deadline)
@@ -323,13 +360,17 @@ def slides_pdf(store, identity, target_fd, tools=None):
     """The PDF a finished conversion holds for these slides, copied into an open file. False if there is none
     on the shelf. Read as untrusted, as all of a shelf is: only ever parsed in the sandbox (pdf_pages)."""
     tools, _versions = tool_versions(tools or find_tools())
-    key = f'{identity.fingerprint}-{tools.signature}'
+    key = conversion_key(identity.fingerprint, tools, identity.path)
     try:
         shelf = Shelf(store.derived_folder())
     except FileNotFoundError:
         return False
     with shelf:
         manifest = shelf.manifest(key, identity.fingerprint)
+        if manifest is None and key.endswith('+notes'):
+            # A read-only sample can rely on a prepared PDF from before notes were kept.
+            key = key.removesuffix('+notes')
+            manifest = shelf.manifest(key, identity.fingerprint)
         if manifest is None or not manifest['pdf']:
             return False
         offset = 0
@@ -448,12 +489,20 @@ class Conversions:
             raise BrowseError(409, 'This document is not ready yet.')
         try:
             with self._shelf(location) as shelf:
-                data, size = shelf.read(known['_key'], OUTPUT_FILES[output], offset, length)
+                if output == 'notes':
+                    key = known['_key']
+                    manifest = shelf.manifest(key, key.split('-', 1)[0])
+                    if not manifest or not manifest.get('notes'):
+                        raise OSError(errno.EINVAL, 'no notes for this conversion')
+                    notes = shelf.notes(key)
+                    data, size = notes[offset:offset + length], len(notes)
+                else:
+                    data, size = shelf.read(known['_key'], OUTPUT_FILES[output], offset, length)
         except (OSError, RecordError):
             raise refusal('unavailable') from None
         self.registry.ensure_granted(location_id)
         return {'locationId': location.id, 'itemId': item.id, 'revision': item.revision, 'output': output,
-                'mime': 'application/pdf' if output == 'pdf' else 'text/plain', 'offset': offset, 'length': len(data), 'sizeBytes': size,
+                'mime': _OUTPUT_MIME[output], 'offset': offset, 'length': len(data), 'sizeBytes': size,
                 'eof': offset + len(data) >= size, 'data': _b64(data)}
 
     def stop(self, location_id):
@@ -549,7 +598,7 @@ class Conversions:
             check_source(handle.read(0, HEAD_BYTES), suffix)
             fingerprint = handle.sha256(cancelled)
             handle.ensure_unchanged()
-        key = f'{fingerprint}-{tools.signature}'
+        key = conversion_key(fingerprint, tools, item.name)
         required, better = missing_for(fmt, suffix, tools)
         with self._shelf(location) as shelf:
             manifest = shelf.manifest(key, fingerprint)
@@ -565,8 +614,10 @@ class Conversions:
                     manifest = _manifest(fingerprint, fmt, versions, made)
                     shelf.publish(key, manifest, made, lambda: self._still_wanted(job, location))
                     manifest = shelf.manifest(key, fingerprint) or manifest
-            sizes = {output: _size_of(shelf, key, name) for output, name in OUTPUT_FILES.items()}
-        return {'state': 'ready', '_key': key, 'pdfBytes': sizes['pdf'], 'textBytes': sizes['text'], 'tools': manifest['tools'], 'truncated': manifest['truncated'],
+            sizes = {output: _size_of(shelf, key, name) for output, name in OUTPUT_FILES.items()
+                     if output != 'notes' or manifest.get('notes')}
+        return {'state': 'ready', '_key': key, 'pdfBytes': sizes['pdf'], 'textBytes': sizes['text'],
+                'notesBytes': sizes.get('notes', 0), 'tools': manifest['tools'], 'truncated': manifest['truncated'],
                 'missing': list(better), 'message': needs_text(better) if better else None,
                 'sheets': [sheet['name'] for sheet in manifest['sheets']]}
 

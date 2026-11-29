@@ -80,6 +80,42 @@ class TooManyPages(Exception):
     pass
 
 
+def _pdfkit(run, path, script, what):
+    profile = _profile(run.space.folder, (OSASCRIPT,), ())
+    run.tool(profile, [OSASCRIPT, '-l', 'JavaScript', script, path, run.space.out, what, str(MAX_PAGES + 1)])
+
+
+def _page_result(out, room):
+    path = os.path.join(out, 'pages.json')
+    raw, cut = _text_of(path, room)
+    if cut:
+        raise SourceRefused('too-large')
+    os.unlink(path)
+    try:
+        found = json.loads(raw)
+    except ValueError:
+        raise SourceRefused('document-unreadable') from None
+    if not isinstance(found, dict):
+        raise SourceRefused('document-unreadable')
+    if found.get('locked') is True:
+        raise LockedPdf
+    count = found.get('count')
+    if type(count) is not int or count < 0:
+        raise SourceRefused('document-unreadable')
+    if count > MAX_PAGES:
+        raise TooManyPages
+    return count, found.get('pages')
+
+
+def prepared_page_count(run, path):
+    """Count a converter's PDF in its private workspace, within the conversion's own budget."""
+    script = os.path.join(run.space.home, 'notes-pages.js')
+    with open(script, 'x', encoding='utf-8') as stream:
+        stream.write(SCRIPT)
+    _pdfkit(run, path, script, 'count')
+    return _page_result(run.space.out, 4096)[0]
+
+
 class Pages:
     """One PDF, open in its private folder. Numbers are the page numbers a person reads, from 1."""
 
@@ -104,35 +140,18 @@ class Pages:
         return self._count
 
     def _tool(self, what):
-        profile = _profile(self.space.folder, (OSASCRIPT,), ())
         remaining = self.end - time.monotonic()
         if remaining <= 0:      # the file has one budget: a tool gets what is left of it
             raise SourceRefused('timeout')
         run = _Run(self.space, Tools(), remaining, lambda: False)
-        run.tool(profile, [OSASCRIPT, '-l', 'JavaScript', self.script, self.space.input, self.space.out, what, str(MAX_PAGES + 1)])
+        _pdfkit(run, self.space.input, self.script, what)
 
     def _read_text(self):
         return self._read_pages(text=True)[1]
 
     def _read_pages(self, *, text):
         self._tool('text' if text else 'count')
-        raw, cut = _text_of(os.path.join(self.space.out, 'pages.json'), TEXT_ROOM if text else 4096)
-        if cut:
-            raise SourceRefused('too-large')
-        os.unlink(os.path.join(self.space.out, 'pages.json'))
-        try:
-            found = json.loads(raw)
-        except ValueError:
-            raise SourceRefused('document-unreadable') from None
-        if not isinstance(found, dict):
-            raise SourceRefused('document-unreadable')
-        if found.get('locked') is True:
-            raise LockedPdf
-        count, pages = found.get('count'), found.get('pages')
-        if type(count) is not int or count < 0:
-            raise SourceRefused('document-unreadable')
-        if count > MAX_PAGES:
-            raise TooManyPages
+        count, pages = _page_result(self.space.out, TEXT_ROOM if text else 4096)
         if text and (not isinstance(pages, list) or len(pages) != count or not all(isinstance(page, str) for page in pages)):
             raise SourceRefused('document-unreadable')
         return count, pages
