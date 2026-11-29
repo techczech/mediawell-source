@@ -158,6 +158,26 @@ caseOf('Resume by run id times the page dialog in follow', async () => {
   assert.deepEqual(fake.verbs(), ['askRun', 'askStatus', 'endQuestion']);
 });
 
+caseOf('a different open question expires the wait without blaming preparation', async () => {
+  const { promise: ended, resolve: settle } = Promise.withResolvers();
+  const { pageOnly, ...whole } = ASKED;
+  const fake = engine({
+    askRun: body => body.args.runId === RUN ? PREPARING : { ...whole, runId: SAMPLE },
+    endQuestion: body => { settle(body.args); return ENDED; },
+    grantSend: STARTED,
+  });
+  const dialog = holdingDialog();
+  const authority = await authorityFor(fake, dialog.show);
+  assert.equal((await authority.run(VAULT, 'task', RUN)).preparing, true);
+  const other = authority.run(VAULT, 'other-task');
+  await dialog.opened;
+  const closing = await ended;
+  dialog.click({ response: 1 });
+  assert.equal((await other).state, 'starting', 'the other question can still be answered');
+  assert.deepEqual(closing, { runId: RUN, cause: 'busy' });
+  assert.deepEqual(fake.verbs(), ['askRun', 'askRun', 'endQuestion', 'grantSend']);
+});
+
 caseOf('Resume of a known job opens no dialog or answer timer', async () => {
   const fake = engine({ askRun: PREPARING, askStatus: { asks: false, pageOnly: true, view: STARTED }, endQuestion: ENDED });
   const authority = await authorityFor(fake, () => assert.fail('known job requires no dialog'));

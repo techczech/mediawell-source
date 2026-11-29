@@ -22,6 +22,7 @@ const QUESTION_CLOSED = 'The question about sending this page closed before you 
 const QUESTION_END_REASONS = {
   answer: 'The question about sending this page timed out, so nothing was sent.',
   preparation: 'Getting this page ready to send took too long, so nothing was sent.',
+  busy: 'Another question was still open, so MultiWell did not ask about sending this page.',
 };
 
 // A timed-out operation may ignore its signal and complete anyway. The race releases main,
@@ -339,10 +340,13 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     const { runId, pageOnly } = asked;
     if (following.has(runId)) return;
     following.add(runId);
-    let ownsLatch = false;
+    let ownsLatch = false, waitedForQuestion = false;
     const take = () => {
       if (ownsLatch) return true;
-      if (asking) return false;
+      if (asking) {
+        waitedForQuestion = true;
+        return false;
+      }
       asking = ownsLatch = true;
       return true;
     };
@@ -353,8 +357,10 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
       const looked = pageOnly
         ? await within(prepareMs, signal => pollPreparation(id, runId, epoch, signal, take))
         : await pollPreparation(id, runId, null, undefined, take, release);
-      if (looked === DEADLINE) await endQuestion(id, runId, 'preparation', epoch);
-      else if (looked.result?.asks === true) await question(id, looked.result, looked.epoch);
+      if (looked === DEADLINE) {
+        const cause = !ownsLatch && (asking || waitedForQuestion) ? 'busy' : 'preparation';
+        await endQuestion(id, runId, cause, epoch);
+      } else if (looked.result?.asks === true) await question(id, looked.result, looked.epoch);
     } catch { /* The run reports its state to the worklist. */ }
     finally { release(); following.delete(runId); }
   }
