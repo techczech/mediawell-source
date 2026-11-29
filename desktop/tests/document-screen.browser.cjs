@@ -1,7 +1,8 @@
 'use strict';
-// The Document screen in chrome-headless-shell: the real folder screen, controller and PDF.js worker, generated PDFs,
+// The Document screen in chrome-headless-shell or hidden Electron: the real folder screen, controller and PDF.js worker, generated PDFs,
 // and a fake engine over HTTP that sends the app's own page policy, so a blocked worker, font or decoder fails here.
 // Run: `node desktop/tests/document-screen.browser.cjs [folder for screenshots]`. Not part of `npm test`: it builds.
+// For Electron, set MW_DOCUMENT_FIXTURE_SCRATCH to a fresh absolute directory and run this file with the dev Electron binary.
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
@@ -9,9 +10,11 @@ const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const pdfs = require('./fixtures/pdf-fixtures.cjs');
+const { installFigureStall, checkFigureStalls } = require('./fixtures/document-figure-stalls.cjs');
 const { ENGINE_CSP } = require('../archive-security.cjs');
 
 const root = path.resolve(__dirname, '../..');
+const electron = process.versions.electron ? require('electron') : null;
 const PASSWORD = 'made-up secret';
 const LOCATION = 'a'.repeat(32);
 const hex = (n, width) => n.toString(16).padStart(width, '0');
@@ -130,6 +133,38 @@ async function browser(profile, extra = []) {
   const { targetId } = await call('Target.createTarget', { url: 'about:blank', width: 1440, height: 960 });
   const { sessionId } = await call('Target.attachToTarget', { targetId, flatten: true });
   const page = (method, params) => call(method, params, sessionId);
+  return connectPage(page, events, () => { socket.close(); child.kill('SIGKILL'); });
+}
+
+async function hiddenElectron(profile) {
+  fs.mkdirSync(profile, { recursive: true });
+  electron.app.setPath('userData', profile);
+  electron.app.setPath('sessionData', profile);
+  electron.app.enableSandbox();
+  await electron.app.whenReady();
+  electron.app.dock?.hide();
+  const win = new electron.BrowserWindow({
+    width: 1440, height: 960, show: false,
+    webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false, backgroundThrottling: false, offscreen: true },
+  });
+  assert.equal(win.isVisible(), false);
+  await win.loadURL('about:blank');
+  const devtools = win.webContents.debugger;
+  const events = [];
+  devtools.attach('1.3');
+  devtools.on('message', (_event, method, params) => events.push({ method, params }));
+  const page = async (method, params) => {
+    let timer;
+    const expired = new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`Electron ${method} did not return: ${params?.expression?.slice(0, 100) ?? ''}`)), 15_000);
+    });
+    try { return await Promise.race([devtools.sendCommand(method, params), expired]); }
+    finally { clearTimeout(timer); }
+  };
+  return connectPage(page, events, () => win.destroy());
+}
+
+async function connectPage(page, events, stop) {
   for (const domain of ['Runtime', 'Log', 'Page']) await page(`${domain}.enable`);
   await page('Emulation.setDeviceMetricsOverride', { width: 1440, height: 960, deviceScaleFactor: 2, mobile: false });
   const evaluate = async expression => {
@@ -146,7 +181,7 @@ async function browser(profile, extra = []) {
       await new Promise(resolve => setTimeout(resolve, 40));
     }
   };
-  return { child, page, evaluate, until, events, stop: () => { socket.close(); child.kill('SIGKILL'); } };
+  return { page, evaluate, until, events, stop };
 }
 
 const CAP = `document.querySelector('.do-cap')?.textContent`;
@@ -154,17 +189,23 @@ const PAINTED = `(() => { const c = document.querySelector('.do-sheet canvas'); 
 
 async function main() {
   const shots = process.argv[2] ? path.resolve(process.argv[2]) : null;
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'document-screen-'));
+  const keptScratch = process.env.MW_DOCUMENT_FIXTURE_SCRATCH;
+  if (electron && !keptScratch) throw new Error('Set MW_DOCUMENT_FIXTURE_SCRATCH for the Electron run.');
+  if (keptScratch && (!path.isAbsolute(keptScratch) || fs.readdirSync(keptScratch).length)) {
+    throw new Error('MW_DOCUMENT_FIXTURE_SCRATCH must be an empty directory with an absolute path.');
+  }
+  const scratch = keptScratch || fs.mkdtempSync(path.join(os.tmpdir(), 'document-screen-'));
   const dist = path.join(scratch, 'dist');
   let chrome, engine, remote;
   try {
-    const built = spawnSync('npx', ['vite', 'build', '--config', 'vite.fixture.config.ts'], { cwd: path.join(root, 'web'), env: { ...process.env, MW_FIXTURE_OUT: dist }, encoding: 'utf8' });
+    const built = spawnSync('node', ['node_modules/vite/bin/vite.js', 'build', '--config', 'vite.fixture.config.ts'], { cwd: path.join(root, 'web'), env: { ...process.env, MW_FIXTURE_OUT: dist }, encoding: 'utf8' });
     if (built.status !== 0) throw new Error('Fixture build failed: ' + built.stderr);
     remote = await remoteServer();
     const files = listing(remote.port);
     engine = await serve(dist, files);
-    chrome = await browser(path.join(scratch, 'profile'));
+    chrome = await (electron ? hiddenElectron : browser)(path.join(scratch, 'profile'));
     const { page, evaluate, until, events } = chrome;
+    await page('Page.addScriptToEvaluateOnNewDocument', { source: `(${installFigureStall})()` });
     const shot = async name => { if (shots) { fs.mkdirSync(shots, { recursive: true }); fs.writeFileSync(path.join(shots, `${name}.png`), Buffer.from((await page('Page.captureScreenshot', { format: 'png' })).data, 'base64')); } };
     const tile = name => `[...document.querySelectorAll('.mw-tile')].find(card => card.textContent.includes(${JSON.stringify(name)}))`;
     const openFile = async name => { await until(tile(name) + ' && true', `tile ${name}`); await evaluate(`${tile(name)}.click()`); };
@@ -232,6 +273,14 @@ async function main() {
         return [image.closest('li').textContent, pixel.indexOf(Math.max(...pixel.slice(0, 3)))];
       }))`);
     };
+    const beforeStalls = events.length;
+    await checkFigureStalls(chrome, {
+      panel: figurePanel, toggle: toggleFigures, figures,
+      next: () => evaluate(`document.querySelector('[aria-label="Next page"]').click()`),
+      previous: () => evaluate(`document.querySelector('[aria-label="Previous page"]').click()`),
+    });
+    assert.deepEqual(events.slice(beforeStalls).filter(event => event.method === 'Runtime.exceptionThrown'), [], 'the figure stalls caused no uncaught renderer errors');
+    await until(CAP + ` === 'Figures.pdf, page 1 of 3'`, 'back on page 1 after the stall checks');
     await toggleFigures();
     let cards = await figures(2);
     assert.match(cards[0][0], /The red boat at the harbour.*Figures.pdf, page 1/s);
@@ -313,6 +362,8 @@ async function main() {
     await evaluate(`document.querySelector('.do-lock button[type=submit]').click()`);
     await until(CAP + ` === 'Locked.pdf, page 1 of 3'`, 'unlocked');
     await until(`document.querySelector('.textLayer')?.textContent.includes('page 1')`, 'unlocked words');
+    await toggleFigures();
+    await until(`${figurePanel}?.textContent.includes('No figures on this page.')`, 'figure previews can read the unlocked PDF');
     assert.ok(!(await evaluate(`document.documentElement.outerHTML + JSON.stringify({ ...localStorage, ...sessionStorage }) + location.href`)).includes(PASSWORD), 'password left the form');
     await back();
     assert.ok(!engine.requests.some(url => decodeURIComponent(url).includes(PASSWORD)), 'password in a request');
@@ -440,7 +491,7 @@ async function main() {
     remote?.server.close();
     engine?.server.closeAllConnections();
     engine?.server.close();
-    fs.rmSync(scratch, { recursive: true, force: true });
+    if (!keptScratch) fs.rmSync(scratch, { recursive: true, force: true });
   }
 }
 // The Files-to-PDF journey waits on a real PDF.js worker too. Chrome's virtual clock can
@@ -480,4 +531,8 @@ async function checkVault(pageUrl, profile) {
 const entry = process.argv[2] === '--check-vault'
   ? checkVault(process.argv[3], process.argv[4])
   : main();
-entry.catch(error => { process.stderr.write(error.stack + '\n'); process.exitCode = 1; });
+entry.then(() => electron?.app.exit(0), error => {
+  process.stderr.write(error.stack + '\n');
+  if (electron) electron.app.exit(1);
+  else process.exitCode = 1;
+});

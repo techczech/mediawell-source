@@ -44,10 +44,16 @@ export async function openReader(ref: BrowseItemRef, size: number, password: str
   const controller = new AbortController();
   signal.addEventListener('abort', () => controller.abort(), { once: true });
   if (signal.aborted) controller.abort();
-  const read = async (offset: number, length: number) => decoded((await (made ? browseApi.derived(ref, 'pdf', offset, length, controller.signal) : browseApi.read(ref, offset, length, controller.signal))).data);
-  const opened = await openPdf({ pdfjs: library, size, read, password, signal: controller.signal, options: {
+  const options = {
     standardFontDataUrl: `${assets}standard_fonts/`, cMapUrl: `${assets}cmaps/`, cMapPacked: true, iccUrl: `${assets}iccs/`, wasmUrl: `${assets}wasm/`,
-  } });
+  };
+  const openChecked = (signal: AbortSignal, worker?: InstanceType<Pdfjs['PDFWorker']>) => openPdf({
+    pdfjs: library, size, password, signal, options: worker ? { ...options, worker } : options,
+    read: async (offset, length) => decoded((await (made
+      ? browseApi.derived(ref, 'pdf', offset, length, signal)
+      : browseApi.read(ref, offset, length, signal))).data),
+  });
+  const opened = await openChecked(controller.signal);
   const pictures = new Map<number, string>();
   let queue: Promise<unknown> = Promise.resolve();
   let closed = false;
@@ -124,7 +130,9 @@ export async function openReader(ref: BrowseItemRef, size: number, password: str
 
   return {
     ...opened, draw, textLayer, thumbnail,
-    figures: (number, signal) => readPdfFigures(opened, number, library.AnnotationMode.DISABLE, signal),
+    // The preview reads the same checked source with its own lifetime and worker.
+    figures: (number, signal) =>
+      readPdfFigures(library, openChecked, number, AbortSignal.any([controller.signal, signal])),
     close: async () => {
       if (closed) return;
       closed = true;

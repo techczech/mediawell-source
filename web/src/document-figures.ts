@@ -1,6 +1,6 @@
 // Session-only previews of figures as they appear on a checked PDF page.
 import type { TextItem } from 'pdfjs-dist/types/src/display/api';
-import type { OpenDocument } from '../../shared/document-read.mjs';
+import { DOCUMENT_LIMITS, type OpenDocument } from '../../shared/document-read.mjs';
 
 type Box = { left: number; top: number; right: number; bottom: number };
 type Point = readonly [number, number];
@@ -63,7 +63,41 @@ function near(box: Box, words: { box: Box; text: string }[], width: number, heig
     .sort((a, b) => a.order - b.order).map(word => word.text).join(' ').trim();
 }
 
-export function readPdfFigures(reader: OpenDocument, number: number, annotationMode: number, signal: AbortSignal) {
+type Pdfjs = typeof import('pdfjs-dist');
+
+export async function readPdfFigures(
+  pdfjs: Pdfjs,
+  open: (signal: AbortSignal, worker: InstanceType<Pdfjs['PDFWorker']>) => Promise<OpenDocument>,
+  number: number,
+  signal: AbortSignal,
+) {
+  const preview = new AbortController();
+  const stop = AbortSignal.any([signal, preview.signal, AbortSignal.timeout(DOCUMENT_LIMITS.pageMs)]);
+  stop.throwIfAborted();
+
+  // Own this worker so a stalled preview can be stopped even if PDF.js cannot finish its shutdown handshake.
+  const port = new Worker(pdfjs.PDFWorker.workerSrc, { type: 'module' });
+  const worker = pdfjs.PDFWorker.create({ port, verbosity: pdfjs.VerbosityLevel.ERRORS });
+  let cancel!: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    cancel = () => reject(stop.reason);
+    stop.addEventListener('abort', cancel, { once: true });
+  });
+  const collect = async () => {
+    const document = await open(stop, worker);
+    try { return await collectFigures(document, number, pdfjs.AnnotationMode.DISABLE, stop); }
+    finally { await document.close(); }
+  };
+  try { return await Promise.race([collect(), cancelled]); }
+  finally {
+    stop.removeEventListener('abort', cancel);
+    preview.abort();
+    worker.destroy();
+    port.terminate();
+  }
+}
+
+function collectFigures(reader: OpenDocument, number: number, annotationMode: number, signal: AbortSignal) {
   return reader.withPage(number, async page => {
     if (signal.aborted) return { figures: [], limited: false };
     const base = page.getViewport({ scale: 1 });
