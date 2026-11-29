@@ -667,13 +667,13 @@ def review_count_snapshot(vault_id):
             has_runs = con is not None and con.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_runs'").fetchone() is not None
             active = has_runs and _has_active_run(con, vault_id)
-        except (ReceiptLedgerChanged, sqlite3.Error):
+        except (ReceiptLedgerChanged, sqlite3.Error, OSError):
             active = True
 
         def current():
             try:
                 return not active and ledger_unchanged()
-            except sqlite3.Error:
+            except (sqlite3.Error, OSError):
                 return False
 
         yield current
