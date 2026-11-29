@@ -1057,7 +1057,11 @@ async function checks() {
     await until(() => text('.do-cap') === `Notes.pdf, page ${PAGE} of 5`, 'the document at the page of the result', 20000);
     check(q('.do-pgw.sel')?.getAttribute('aria-label') === `Page ${PAGE}`, 'the page of the result is the one shown');
     await until(() => text('.sr').includes('Field notes.'), 'the record beside the page');
-    check(q('.do-body > .sr'), 'the record is a column beside the page');
+    const pageBounds = q('.do-body > [data-part=page]')?.getBoundingClientRect();
+    const recordBounds = q('.do-body .sr')?.getBoundingClientRect();
+    check(pageBounds && recordBounds && pageBounds.width > 0 && recordBounds.width > 0 &&
+      recordBounds.left >= pageBounds.right - 1 && recordBounds.top < pageBounds.bottom && recordBounds.bottom > pageBounds.top,
+      'the record is a column beside the page');
     check(all('.sr-entry small').map(el => el.textContent).includes('GPT-4.1 mini · via OpenAI · instruction read-scans.1 · 8 Nov 2026'), 'a provider is named where a model ran elsewhere');
     check(text('[data-part=pending]').includes('2 results waiting for review.'), 'waiting results are counted');
     same([text('[data-part=person-categories]'), text('[data-part=machine-categories]')], ['None', 'notes'], 'no categories of the person are claimed');

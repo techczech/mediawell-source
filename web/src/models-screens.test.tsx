@@ -458,7 +458,8 @@ window.archiveDesktop = {
     reviewItems: async (_vault:string,id:string) => W.queue ? (() => { calls.push(`review:${id}`); const items = id === W.tasks[0]?.id ? structuredClone(W.queue!) : [];
       // Someone else changes the first record after it was read: the next decision on it is refused.
       if (W.changeAfterRead && W.queue!.length) { W.changeAfterRead = false; W.queue![0].revision += '-changed'; W.queue![0].notes = 'Check bridge location against the map. The 1930 photograph shows it too.'; }
-      return { items, nextOffset: null, unreadable: 0 }; })() : ({items:calls.includes(`decision:${id}:accept`) ? [] : [{path:'synthetic/picture.jpg',fingerprint:'synthetic-fingerprint',revision:'synthetic-revision',entries:{description:{active:{text:'Accepted earlier description',model:'Earlier local model'}}},proposals:[{id:'proposal-one',field:'description',text:'Proposed new description',model:'Synthetic model',instruction_version:'instruction-v2',generated_at:'2026-11-04',task:id}]}],nextOffset:null,unreadable:0}),
+      const reading = W.tasks.find(task => task.id === id)?.output.kind === 'read_text';
+      return { items, nextOffset: null, unreadable: 0, ...(reading ? { waitingTotal: items.length } : {}) }; })() : ({items:calls.includes(`decision:${id}:accept`) ? [] : [{path:'synthetic/picture.jpg',fingerprint:'synthetic-fingerprint',revision:'synthetic-revision',entries:{description:{active:{text:'Accepted earlier description',model:'Earlier local model'}}},proposals:[{id:'proposal-one',field:'description',text:'Proposed new description',model:'Synthetic model',instruction_version:'instruction-v2',generated_at:'2026-11-04',task:id}]}],nextOffset:null,unreadable:0}),
     decideProposal: async (_vault:string,id:string,path:string,proposal:string,action:string,revision:string,text?:string) => {
       if (!W.queue) { calls.push(`decision:${id}:${action}`); return {saved:true}; }
       calls.push(`decision:${id}:${path.split('/').pop()}:${action}:${revision}`); await delay(30);
@@ -1476,7 +1477,22 @@ async function checks() {
       `reading ${state}: the next action is available`);
   }
 
-  await scene('triage-reading-stale', 'Accept this reading');
+  {
+    // Direct entry starts the queue and the worklist together. Deliver the queue first.
+    const tasks = window.archiveDesktop!.tasks!;
+    const list = tasks.list;
+    let releaseList = () => {};
+    const heldList = new Promise<void>(resolve => { releaseList = resolve; });
+    tasks.list = async (...args) => { await heldList; return list(...args); };
+    try {
+      draw('triage-reading-stale');
+      check(await until(() => document.querySelectorAll('.tq-pick').length === 2) &&
+        !document.querySelector('.tq-subhead'), 'Review page arrives before the task list identifies it as Read text');
+    } finally {
+      tasks.list = list;
+      releaseList();
+    }
+  }
   check(await until(() => document.querySelector('.tq-subhead')?.textContent === 'Read pictures · 2 readings wait for review'),
     `Review results counts the readings its list shows, after a run this window did not see finish (${document.querySelector('.tq-subhead')?.textContent})`);
   const picks = [...document.querySelectorAll<HTMLElement>('.tq-pick')];
