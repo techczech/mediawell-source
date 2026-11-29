@@ -9,7 +9,7 @@ These tables are not catalogue content, so writing them is not the second writer
 docs/plans/2026-10-31-mediawell-screen-redesign/note-22-one-index-per-vault-obstacles.md rules out.
 The worker writes a run while it holds the job; the engine writes one only when no worker has it.
 """
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import json
 import secrets
 import sqlite3
@@ -620,6 +620,32 @@ def receipt_snapshot():
         con.close()
 
 
+def _has_active_run(con, vault_id):
+    return con.execute(f'SELECT 1 FROM task_runs WHERE state IN (?,?,?) AND {_IN_VAULT_HISTORY} LIMIT 1',
+                       (*ACTIVE, vault_id)).fetchone() is not None
+
+
+@contextmanager
+def review_count_snapshot(vault_id):
+    """A Review total is provisional during a run, including one that started and ended during the walk."""
+    with ExitStack() as stack:
+        try:
+            con, ledger_unchanged = stack.enter_context(receipt_snapshot())
+            has_runs = con is not None and con.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_runs'").fetchone() is not None
+            active = has_runs and _has_active_run(con, vault_id)
+        except (ReceiptLedgerChanged, sqlite3.Error):
+            active = True
+
+        def current():
+            try:
+                return not active and ledger_unchanged()
+            except sqlite3.Error:
+                return False
+
+        yield current
+
+
 def receipt_reads(vault_id, tasks, con):
     """Latest run, sample existence and outstanding failures per task, in one read transaction.
     Missing task tables read as empty. A ledger from before attempts were numbered has no outstanding failures
@@ -644,8 +670,7 @@ def receipt_reads(vault_id, tasks, con):
                 if 'attempt' in columns:
                     receipt['outstanding'] = {item['path'] for item in con.execute(history, (task_id, label, vault_id))}
             receipt['sampled'] = con.execute(f"SELECT 1 FROM task_runs WHERE task_id=? AND mode='sample' AND {_IN_VAULT_HISTORY} LIMIT 1", (task_id, vault_id)).fetchone() is not None
-        running = con.execute(f'SELECT 1 FROM task_runs WHERE state IN (?,?,?) AND {_IN_VAULT_HISTORY} LIMIT 1', (*ACTIVE, vault_id)).fetchone() is not None
-        return receipts, running
+        return receipts, _has_active_run(con, vault_id)
     finally:
         con.rollback()
 
