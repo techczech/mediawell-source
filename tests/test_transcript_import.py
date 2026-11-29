@@ -1,4 +1,5 @@
 """Legacy transcript import through the real engine dispatcher, using invented recordings."""
+from dataclasses import replace
 import hashlib
 import json
 import wave
@@ -27,7 +28,12 @@ def row(relative_path, payload):
     return {'relativePath': relative_path, 'json': payload if isinstance(payload, str) else json.dumps(payload)}
 
 
-class LegacyTranscriptPreview(fixture.Base):
+class TranscriptVault(fixture.Base):
+    def place(self):
+        return replace(super().place(), members=(fixture.ONE, fixture.TWO))
+
+
+class LegacyTranscriptPreview(TranscriptVault):
     def test_preview_matches_path_and_bytes_and_reports_each_refusal_without_writing(self):
         original = recording(self.one, 'talks/interview.wav')
         sibling = recording(self.two, 'talks/interview.wav', sample=2)
@@ -63,6 +69,16 @@ class LegacyTranscriptPreview(fixture.Base):
         self.assertEqual(self.tree(), before)
         self.assertNotEqual(sibling.read_bytes(), original.read_bytes())
         self.assertEqual(self.manager.started, [])
+
+    def test_an_away_folder_prevents_a_unique_match(self):
+        path = recording(self.one, 'interview.wav')
+        recording(self.two, 'interview.wav')
+        place = self.place()
+        away = replace(place, folders=place.folders[:1])
+        result, = fixture.handle(self.manager, away, 'previewTranscripts',
+                                 {'rows': [row(path.name, legacy(path))]})['rows']
+        self.assertEqual(result['status'], 'unreadable')
+        self.assertEqual(list(self.record.iterdir()), [])
 
     def test_invalid_and_oversized_cues_leave_the_record_absent(self):
         path = recording(self.one, 'interview.wav')

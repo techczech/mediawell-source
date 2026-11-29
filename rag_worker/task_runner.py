@@ -21,7 +21,7 @@ from .vault_record import ConflictError, CorruptRecord, FutureSchema, RecordErro
 # changed, while one of the vault's folders is away (organisation_store.py).
 ORGANISE_VERBS = frozenset({'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories'})
 ITEM_RECORD_VERBS = frozenset({'itemRecord', 'recordStates'})
-RECORD_VERBS = ITEM_RECORD_VERBS | ORGANISE_VERBS | {'decidePageXml'}
+RECORD_VERBS = ITEM_RECORD_VERBS | ORGANISE_VERBS | {'decidePageXml', 'previewTranscripts'}
 
 
 @dataclass(frozen=True)
@@ -242,7 +242,7 @@ def handle(manager, place, verb, args, *, cancelled=lambda: False):
                     raise TaskError('The count was cancelled.')
                 _watch(place)
             if verb == 'previewTranscripts':
-                return transcript_import.preview(store, args.get('rows'), watch)
+                return transcript_import.preview(store, place, args.get('rows'), watch)
             if record_read or verb in ('archiveItems', 'reviewItems', 'reviewCount', 'decideProposal', 'importPageXml'):
                 target = TaskRecordViews(place, store, TaskStore(store), watch)
             elif verb in ('receipt', 'receipts'):

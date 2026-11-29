@@ -99,14 +99,14 @@ def _exact_path(store, path, deadline):
         os.close(directory)
 
 
-def _match(store, row, watch, deadline):
+def _match(store, place, row, watch, deadline):
     try:
         relative_path, kind, fingerprint, engine, cues, json_sha = _legacy(row)
         text, latest_end_ms = legacy_vtt(cues)
     except ValueError as error:
         return {'status': 'malformed', 'reason': str(error)}
 
-    hits, unreadable = [], False
+    hits, unreadable = [], set(store.folders) != set(place.members)
     for folder in store.folders:
         watch()
         path = f'{folder}/{relative_path}'
@@ -127,7 +127,7 @@ def _match(store, row, watch, deadline):
     if len(hits) > 1:
         return {'status': 'ambiguous', 'reason': 'Multiple vault items match the relative path and fingerprint.'}
     if unreadable:
-        return {'status': 'unreadable', 'reason': 'A candidate could not be checked within the recording reader limits.'}
+        return {'status': 'unreadable', 'reason': 'A vault folder is away or a candidate could not be checked.'}
     if not hits:
         return {'status': 'missing', 'reason': 'No vault item matches both the relative path and fingerprint.'}
 
@@ -145,11 +145,11 @@ def _match(store, row, watch, deadline):
     return Match(identity, file_key, engine, text, len(cues), json_sha)
 
 
-def preview(store, rows, watch):
+def preview(store, place, rows, watch):
     if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_ROWS:
         raise TaskError(f'Provide 1 to {MAX_ROWS} legacy transcript rows.')
     deadline = time.monotonic() + PREVIEW_SECONDS
-    matches = [_match(store, row, watch, deadline) for row in rows]
+    matches = [_match(store, place, row, watch, deadline) for row in rows]
     counts = Counter(item.identity.path for item in matches if isinstance(item, Match))
     results = []
     for index, item in enumerate(matches):
