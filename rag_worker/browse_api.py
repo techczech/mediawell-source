@@ -583,7 +583,7 @@ async def item_prepare(request: Request, location_id: str = LocationId, item_id:
 
 
 @router.get('/items/{location_id}/{item_id}/derived')
-def item_derived(location_id: str = LocationId, item_id: str = ItemId, revision: str = Revision, output: Literal['pdf', 'text'] = Query(),
+def item_derived(location_id: str = LocationId, item_id: str = ItemId, revision: str = Revision, output: Literal['pdf', 'text', 'notes'] = Query(),
                  offset: int = Query(ge=0, le=2**53), length: int = Query(ge=1, le=READ_MAX_BYTES)):
     return _call(conversions.read, location_id, item_id, revision, output, offset, length)
 

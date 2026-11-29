@@ -15,6 +15,7 @@ import threading
 import time
 import unittest
 import zipfile
+from zlib import crc32
 from unittest import mock
 
 from rag_worker.browse_documents import document_format
@@ -33,6 +34,10 @@ needs_office = unittest.skipUnless(OFFICE, 'LibreOffice is not installed')
 needs_pandoc = unittest.skipUnless(PANDOC, 'pandoc is not installed')
 FOLDER_ID = 'a' * 32
 VAULT_ID = 'b' * 32
+PPTX_NOTES = Path(__file__).parent / 'fixtures' / 'pptx-notes'
+_NOTES_PART = 'ppt/notesSlides/notesSlide2.xml'
+_NOTES_RELS = 'ppt/notesSlides/_rels/notesSlide2.xml.rels'
+_SLIDE_RELS = 'ppt/slides/_rels/slide3.xml.rels'
 
 FODP = '''<?xml version="1.0" encoding="UTF-8"?>
 <office:document xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" xmlns:xlink="http://www.w3.org/1999/xlink" office:version="1.3" office:mimetype="application/vnd.oasis.opendocument.presentation">
@@ -162,6 +167,168 @@ class Samples(unittest.TestCase):
 
 
 class Presentations(Samples):
+    def changed_notes_deck(self, name, part=None, change=None, *, excess_entries=False, forged_size=False):
+        target = self.samples / name
+        with (zipfile.ZipFile(PPTX_NOTES / 'notes-reordered.pptx') as original,
+              zipfile.ZipFile(target, 'w', zipfile.ZIP_DEFLATED) as modified):
+            for member in original.namelist():
+                data = original.read(member)
+                modified.writestr(member, change(data) if member == part else data)
+            if excess_entries:
+                for number in range(10_000):
+                    modified.writestr(f'unused/{number}.txt', '')
+            if forged_size:
+                prefix = original.read(part)
+                # Even a matching CRC for the declared prefix must not hide extra output.
+                info = modified.getinfo(part)
+                info.file_size, info.CRC = len(prefix), crc32(prefix)
+        if forged_size:
+            # Keep the two headers consistent so the ZIP still opens in the slide converter.
+            with target.open('r+b') as stream:
+                stream.seek(info.header_offset + 14)
+                stream.write(info.CRC.to_bytes(4, 'little'))
+                stream.seek(info.header_offset + 22)
+                stream.write(info.file_size.to_bytes(4, 'little'))
+
+    def test_pptx_speaker_notes_follow_the_slide_and_pdf_page(self):
+        names = ('notes-reordered.pptx', 'notes-reordered-hidden.pptx')
+        for name in names:
+            shutil.copyfile(PPTX_NOTES / name, self.samples / name)
+        folder, record, registry, location = self.vault_copy(*names)
+        before = {path.name: path.read_bytes() for path in folder.iterdir()}
+        conversions, _cache = self.service(registry)
+        rows = self.items(registry, location)
+        for name, pages in zip(names, ([1, 2, 3], [1, None, 2])):
+            with self.subTest(name=name):
+                row = rows[name]
+                answer = self.settled(conversions, row)
+                self.assertEqual(answer['state'], 'ready', answer)
+                self.assertGreater(answer['notesBytes'], 0)
+                notes = json.loads(self.bytes_of(conversions, row, 'notes', answer['notesBytes']))
+                self.assertEqual([(note['slide'], note['page'], note['notes'], note['cut']) for note in notes], [
+                    (1, pages[0], 'NOTE-A: mention the tide tables first.', False),
+                    (2, pages[1], '', False),
+                    (3, pages[2], 'NOTE-C: close on the lighthouse photograph.', False),
+                ])
+                self.assertNotIn(b'NOTE-', self.bytes_of(conversions, row, 'text', answer['textBytes']))
+                self.assertTrue(self.bytes_of(conversions, row, 'pdf', answer['pdfBytes']).startswith(b'%PDF-'))
+        self.assertEqual({path.name: path.read_bytes() for path in folder.iterdir()}, before)
+        self.assertEqual([path.name for path in record.iterdir()], ['_multiwell'])
+        self.assertEqual([path.name for path in (record / '_multiwell').iterdir()], ['derived'])
+
+    def test_unsafe_pptx_note_parts_are_omitted_and_the_deck_still_opens(self):
+        target = b'Target="../notesSlides/notesSlide2.xml"'
+        self.changed_notes_deck('doctype.pptx', _NOTES_PART,
+                                lambda data: data.replace(b'?><p:notes', b'?><!DOCTYPE p:notes [<!ENTITY sample "fixture">]><p:notes'))
+        self.changed_notes_deck('entries.pptx', excess_entries=True)
+        self.changed_notes_deck('forged-size.pptx', _NOTES_PART, lambda data: data + b' ', forged_size=True)
+        self.changed_notes_deck('oversized-part.pptx', _NOTES_PART, lambda data: data + b' ' * (4 * 1024**2))
+        self.changed_notes_deck('external.pptx', _SLIDE_RELS, lambda data: data.replace(
+            target, b'Target="file:///__multiwell_fixture__/outside.xml" TargetMode="External"'))
+        self.changed_notes_deck('outside.pptx', _SLIDE_RELS, lambda data: data.replace(
+            target, b'Target="../../../outside.xml"'))
+        names = ('doctype.pptx', 'entries.pptx', 'forged-size.pptx', 'oversized-part.pptx', 'external.pptx', 'outside.pptx')
+        folder, registry, location = self.folder_copy(*names)
+        before = {path.name: path.read_bytes() for path in folder.iterdir()}
+        conversions, _cache = self.service(registry)
+        for name, row in self.items(registry, location).items():
+            with self.subTest(name=name):
+                answer = self.settled(conversions, row, seconds=document_tools.DEADLINE + 5)
+                self.assertEqual(answer['state'], 'ready', answer)
+                self.assertEqual(answer['notesBytes'], 0)
+                self.assertTrue(self.bytes_of(conversions, row, 'pdf', answer['pdfBytes']).startswith(b'%PDF-'))
+        self.assertEqual({path.name: path.read_bytes() for path in folder.iterdir()}, before)
+
+    def test_a_wrong_backlink_and_an_oversized_body_leave_other_slide_notes(self):
+        self.changed_notes_deck('wrong-slide.pptx', _NOTES_RELS,
+                                lambda data: data.replace(b'../slides/slide3.xml', b'../slides/slide1.xml'))
+        self.changed_notes_deck('oversized-note.pptx', _NOTES_PART,
+                                lambda data: data.replace(b'NOTE-A', b'x' * (64 * 1024 + 1)))
+        _folder, registry, location = self.folder_copy('wrong-slide.pptx', 'oversized-note.pptx')
+        conversions, _cache = self.service(registry)
+        for name, row in self.items(registry, location).items():
+            with self.subTest(name=name):
+                answer = self.settled(conversions, row)
+                self.assertEqual(answer['state'], 'ready', answer)
+                self.assertGreater(answer['notesBytes'], 0)
+                notes = json.loads(self.bytes_of(conversions, row, 'notes', answer['notesBytes']))
+                self.assertEqual(notes[0], {'slide': 1, 'page': 1, 'notes': '', 'cut': name == 'oversized-note.pptx'})
+                self.assertEqual(notes[2]['notes'], 'NOTE-C: close on the lighthouse photograph.')
+
+    def test_pptx_notes_require_a_matching_pdf_page_count(self):
+        name = 'notes-reordered.pptx'
+        shutil.copyfile(PPTX_NOTES / name, self.samples / name)
+        _folder, registry, location = self.folder_copy(name)
+        conversions, _cache = self.service(registry)
+        row = self.items(registry, location)[name]
+        with (mock.patch('rag_worker.pdf_pages.prepared_page_count', return_value=2),
+              self.assertLogs('rag_worker.pptx_notes', 'WARNING') as logged):
+            answer = self.settled(conversions, row)
+        self.assertEqual((answer['state'], answer['notesBytes']), ('ready', 0))
+        self.assertIn('3 visible slides but 2 PDF pages', logged.output[0])
+        self.assertTrue(self.bytes_of(conversions, row, 'pdf', answer['pdfBytes']).startswith(b'%PDF-'))
+
+    def test_pptx_shelf_reads_version_one_and_refuses_tampered_notes(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from rag_worker import browse_api
+        from rag_worker.document_derived import slides_pdf
+        from rag_worker.pptx_notes import NOTES_FILE_MAX
+
+        name = 'notes-reordered.pptx'
+        shutil.copyfile(PPTX_NOTES / name, self.samples / name)
+        folder, record, registry, location = self.vault_copy(name)
+        store = RecordStore.for_vault(record, {FOLDER_ID: folder})
+        self.addCleanup(store.close)
+        identity = store.identify(f'{FOLDER_ID}/{name}')
+        tools, versions = tool_versions(find_tools())
+        old_key = f'{identity.fingerprint}-{tools.signature}'
+        shelf_path = record / '_multiwell' / 'derived'
+        old = shelf_path / old_key
+        old.mkdir(parents=True)
+        legacy = {'schema_version': 1, 'fingerprint': identity.fingerprint, 'format': 'slides', 'tools': versions,
+                  'made_at': '2026-11-28T11:00:00Z', 'pdf': True, 'text': True, 'truncated': False, 'sheets': []}
+        (old / 'manifest.json').write_text(json.dumps(legacy))
+        (old / 'text.md').write_text('Words kept by an earlier conversion')
+        (old / 'slides.pdf').write_bytes(b'%PDF-1.7 synthetic earlier slides')
+        old_bytes = {file.name: file.read_bytes() for file in old.iterdir()}
+        with Shelf(store.derived_folder()) as shelf:
+            self.assertEqual(shelf.manifest(old_key, identity.fingerprint), legacy)
+        with mock.patch.object(document_derived, 'make', side_effect=AssertionError('reconverted during read')):
+            self.assertEqual(item_text(store, identity, 'slides', tools=tools), old_bytes['text.md'].decode())
+        with tempfile.TemporaryFile() as target:
+            self.assertTrue(slides_pdf(store, identity, target.fileno(), tools))
+            target.seek(0)
+            self.assertEqual(target.read(), old_bytes['slides.pdf'])
+
+        conversions, _cache = self.service(registry)
+        row = self.items(registry, location)[name]
+        answer = self.settled(conversions, row)
+        self.assertEqual(answer['state'], 'ready', answer)
+        self.assertGreater(answer['notesBytes'], 0)
+        self.assertEqual({file.name: file.read_bytes() for file in old.iterdir()}, old_bytes)
+        sidecar = shelf_path / (old_key + '+notes') / 'notes.json'
+        notes = json.loads(sidecar.read_bytes())
+
+        app = FastAPI()
+        app.include_router(browse_api.router)
+        route = f'/api/browse/items/{row["locationId"]}/{row["itemId"]}/derived'
+        query = dict(revision=row['revision'], output='notes', offset=0, length=19)
+        with mock.patch.object(browse_api, 'conversions', conversions), TestClient(app) as client:
+            result = client.get(route, params=query)
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(result.json()['mime'], 'application/json')
+            self.assertEqual(base64.b64decode(result.json()['data']), sidecar.read_bytes()[:19])
+            malformed = [
+                json.dumps([notes[0] | {'extra': 'fixture'}, *notes[1:]]).encode(),
+                json.dumps([notes[0] | {'page': 2}, notes[1] | {'page': 1}, notes[2]]).encode(),
+                b' ' * (NOTES_FILE_MAX + 1),
+            ]
+            for data in malformed:
+                sidecar.write_bytes(data)
+                self.assertEqual(client.get(route, params=query).status_code, REFUSALS['unavailable'][0])
+            self.assertEqual(client.get(route, params=query | {'output': 'pdf'}).status_code, 200)
+
     def test_each_presentation_opens_as_slides_addressed_as_pages(self):
         names = ('deck.ppt', 'deck.pptx', 'deck.odp', 'deck.pps', 'macro.pptm')
         folder, registry, location = self.folder_copy(*names)
