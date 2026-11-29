@@ -3,7 +3,7 @@
 // can do: a page on a canvas, its text layer and thumbnails. It holds no path and no URL of the source.
 import { DERIVED_FORMATS, DocumentRefused, documentFormat, openPdf, openTextDocument, untilPrepared, type OpenDocument, type OpenTextDocument } from '../../shared/document-read.mjs';
 import { withPdfPreviewWorker } from './document-preview-worker';
-import { readPdfFigures, type PdfFigure } from './document-figures';
+import { pdfFigurePreviews } from './document-figures';
 import { browseApi } from './mediawell-browse-api';
 import type { BrowseItemRef, BrowsePrepared } from './mediawell-browse-types';
 
@@ -76,7 +76,7 @@ export type Reader = OpenDocument & {
   textLayer(number: number, slot: HTMLElement, width: number, signal: AbortSignal): Promise<void>;
   /** A small picture of a page. `wanted` is asked again at the page's turn, so pages scrolled past are skipped. */
   thumbnail(number: number, wanted: () => boolean): Promise<string | null>;
-  figures(number: number, signal: AbortSignal): Promise<{ figures: PdfFigure[]; limited: boolean }>;
+  figurePreviews: ReturnType<typeof pdfFigurePreviews>;
 };
 
 /** `signal` stops the reading, while it opens too: its requests end and its worker goes. With `made`, the PDF read is the one
@@ -88,6 +88,9 @@ export async function openReader(ref: BrowseItemRef, size: number, password: str
   if (signal.aborted) controller.abort();
   const openChecked = checkedPdf(library, ref, size, password, made);
   const opened = await openChecked(controller.signal);
+  // A stalled preview must only end its worker, leaving the reading document usable.
+  const figurePreviews = pdfFigurePreviews(library, openChecked);
+  controller.signal.addEventListener('abort', figurePreviews.close, { once: true });
   const pictures = new Map<number, string>();
   let queue: Promise<unknown> = Promise.resolve();
   let closed = false;
@@ -156,10 +159,7 @@ export async function openReader(ref: BrowseItemRef, size: number, password: str
   };
 
   return {
-    ...opened, draw, textLayer, thumbnail,
-    // The preview reads the same checked source with its own lifetime and worker.
-    figures: (number, signal) =>
-      readPdfFigures(library, openChecked, number, AbortSignal.any([controller.signal, signal])),
+    ...opened, draw, textLayer, thumbnail, figurePreviews,
     close: async () => {
       if (closed) return;
       closed = true;

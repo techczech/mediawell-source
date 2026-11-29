@@ -5,10 +5,13 @@ const assert = require('node:assert/strict');
 // boundary so the fixture still uses real PDFs, checked reads and PDF.js rendering.
 function installFigureStall() {
   let trial;
+  let previewOpens = 0, livePreviews = 0;
+  const opens = new WeakMap(), previews = new WeakSet();
   const timeout = AbortSignal.timeout.bind(AbortSignal);
   // Shorten the preview's timeout only for trials where no reply will arrive.
   AbortSignal.timeout = ms => timeout(trial?.shortenDeadline ? Math.min(ms, 3_000) : ms);
   window.figureStall = {
+    previewWorkers() { return { opens: previewOpens, live: livePreviews }; },
     arm(action, stallShutdown, shortenDeadline) { trial = { action, stallShutdown, shortenDeadline, replies: [], terminated: false }; },
     held() { return trial.replies.length; },
     terminated() { return trial.terminated; },
@@ -33,9 +36,18 @@ function installFigureStall() {
       });
     }
     postMessage(message, ...args) {
-      if (trial && !trial.worker && message.action === 'GetOperatorList' && (message.data.intent & 0x40)) {
-        // PDF.js sets 0x40 for the panel's annotation-disabled draw.
-        trial.worker = this;
+      if (message.action === 'GetDocRequest') {
+        opens.set(this, (opens.get(this) ?? 0) + 1);
+        if (previews.has(this)) previewOpens++;
+      }
+      // PDF.js sets 0x40 for the panel's annotation-disabled draw.
+      if (message.action === 'GetOperatorList' && (message.data.intent & 0x40)) {
+        if (!previews.has(this)) {
+          previews.add(this);
+          previewOpens += opens.get(this) ?? 0;
+          livePreviews++;
+        }
+        if (trial && !trial.worker) trial.worker = this;
       }
       if (trial?.worker === this) {
         if (message.action === 'Terminate' && trial.stallShutdown) return;
@@ -44,6 +56,7 @@ function installFigureStall() {
       return super.postMessage(message, ...args);
     }
     terminate() {
+      if (previews.delete(this)) livePreviews--;
       if (trial?.worker === this) trial.terminated = true;
       return super.terminate();
     }
@@ -108,7 +121,7 @@ async function checkFigureStalls({ page, evaluate, until }, { panel, toggle, nex
   assert.equal(await evaluate(`${panel} === null`), true, 'the panel stays closed after a late reply');
 
   await start('GetTextContent');
-  await evaluate(`document.querySelector('[aria-label="Page 3"]').click()`);
+  await evaluate(`for (const page of [2, 3]) document.querySelector('[aria-label="Page ' + page + '"]').click()`);
   assert.match((await figures(1))[0][0], /Figures.pdf, page 3/);
   await verifyStopped();
   assert.match((await figures(1))[0][0], /Figures.pdf, page 3/);

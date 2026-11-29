@@ -281,6 +281,8 @@ async function main() {
     });
     assert.deepEqual(events.slice(beforeStalls).filter(event => event.method === 'Runtime.exceptionThrown'), [], 'the figure stalls caused no uncaught renderer errors');
     await until(CAP + ` === 'Figures.pdf, page 1 of 3'`, 'back on page 1 after the stall checks');
+    const previewWorkers = 'window.figureStall.previewWorkers()';
+    const beforeDraws = await evaluate(previewWorkers);
     await toggleFigures();
     let cards = await figures(2);
     assert.match(cards[0][0], /The red boat at the harbour.*Figures.pdf, page 1/s);
@@ -302,8 +304,18 @@ async function main() {
     assert.equal(cards[0][1], 0, 'the rotated reuse has its own crop');
     await evaluate(`(${figurePanel}).querySelector('li button').click()`);
     await until(`${CAP} === 'Figures.pdf, page 3 of 3' && !!document.querySelector('.do-figure-focus')`, 'the selected figure points to page 3');
+    assert.deepEqual(await evaluate(previewWorkers), { opens: beforeDraws.opens + 1, live: 1 },
+      'three successful page draws prepare the checked preview PDF once');
     await toggleFigures();
     assert.equal(await evaluate(`${figurePanel} === null`), true);
+    await until(`${previewWorkers}.live === 0`, 'closing the panel releases the idle preview worker');
+    await toggleFigures();
+    await figures(1);
+    assert.deepEqual(await evaluate(previewWorkers), { opens: beforeDraws.opens + 2, live: 1 },
+      'reopening the panel prepares a fresh preview PDF');
+    const scan = files.items.find(item => item.name === 'Scan.pdf').itemId;
+    await evaluate(`window.fixtureOpenCitedPage(${JSON.stringify(scan)}, 1)`);
+    await until(`${CAP} === 'Scan.pdf, page 1 of 3' && ${previewWorkers}.live === 0`, 'changing documents releases the preview worker');
     await back();
     // Scanned.
     await openFile('Scan.pdf');
@@ -315,7 +327,6 @@ async function main() {
     await until(`(async () => { const picture = document.querySelector('.do-pgw.sel img'); if (!picture) return false; await picture.decode(); const c = document.createElement('canvas'); c.width = picture.naturalWidth; c.height = picture.naturalHeight; const x = c.getContext('2d'); x.drawImage(picture, 0, 0); const d = x.getImageData(0, 0, c.width, c.height).data; for (let i = 0; i < d.length; i += 4) if (d[i] < 200) return true; return false; })()`, 'the thumbnail shows the page');
     await shot('document-scan');
     await back();
-    const scan = files.items.find(item => item.name === 'Scan.pdf').itemId;
     await evaluate(`window.fixtureOpenCitedPage(${JSON.stringify(scan)}, 2)`);
     await until(CAP + ` === 'Scan.pdf, page 2 of 3'`, 'existing cited page');
     await evaluate(`document.querySelector('[aria-label="Next page"]').click()`);

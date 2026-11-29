@@ -1,7 +1,7 @@
 // Session-only previews of figures as they appear on a checked PDF page.
 import type { TextItem } from 'pdfjs-dist/types/src/display/api';
 import { DOCUMENT_LIMITS, type OpenDocument } from '../../shared/document-read.mjs';
-import { withPdfPreviewWorker } from './document-preview-worker';
+import { startPdfPreviewWorker } from './document-preview-worker';
 
 type Box = { left: number; top: number; right: number; bottom: number };
 type Point = readonly [number, number];
@@ -65,18 +65,51 @@ function near(box: Box, words: { box: Box; text: string }[], width: number, heig
 }
 
 type Pdfjs = typeof import('pdfjs-dist');
+type Preview = { controller: AbortController; opened: Promise<OpenDocument>; dispose: () => void };
 
-export async function readPdfFigures(
+/** Keep the checked preview open between draws while the figure panel is open. */
+export function pdfFigurePreviews(
   pdfjs: Pdfjs,
   open: (signal: AbortSignal, worker: InstanceType<Pdfjs['PDFWorker']>) => Promise<OpenDocument>,
-  number: number,
-  signal: AbortSignal,
 ) {
-  return withPdfPreviewWorker(pdfjs, signal, DOCUMENT_LIMITS.pageMs, async (stop, worker) => {
-    const document = await open(stop, worker);
-    try { return await collectFigures(document, number, pdfjs.AnnotationMode.DISABLE, stop); }
-    finally { await document.close(); }
-  });
+  let current: Preview | undefined;
+  const release = (preview = current) => {
+    if (!preview || preview !== current) return;
+    current = undefined;
+    preview.controller.abort();
+    preview.dispose();
+  };
+
+  const start = (): Preview => {
+    const controller = new AbortController();
+    const { worker, close } = startPdfPreviewWorker(pdfjs);
+    const preview = { controller, opened: open(controller.signal, worker), dispose: close };
+    void preview.opened.then(document => {
+      // PDF.js can fail after a draw, for example if its cache cleanup stalls.
+      void document.fatal.then(() => release(preview));
+    }, () => release(preview));
+    return preview;
+  };
+
+  const read = async (number: number, signal: AbortSignal) => {
+    signal.throwIfAborted();
+    const preview = current ??= start();
+    const stop = AbortSignal.any([signal, preview.controller.signal, AbortSignal.timeout(DOCUMENT_LIMITS.pageMs)]);
+    let cancel!: () => void;
+    const cancelled = new Promise<never>((_, reject) => {
+      cancel = () => {
+        reject(stop.reason);
+        // Pending worker replies cannot be relied on to release a superseded draw.
+        release(preview);
+      };
+      stop.addEventListener('abort', cancel, { once: true });
+    });
+    const draw = preview.opened.then(document => collectFigures(document, number, pdfjs.AnnotationMode.DISABLE, stop));
+    try { return await Promise.race([draw, cancelled]); }
+    catch (error) { release(preview); throw error; }
+    finally { stop.removeEventListener('abort', cancel); }
+  };
+  return { read, close: () => release() };
 }
 
 function collectFigures(reader: OpenDocument, number: number, annotationMode: number, signal: AbortSignal) {
