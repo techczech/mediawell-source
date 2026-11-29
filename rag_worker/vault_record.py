@@ -1580,6 +1580,10 @@ class RecordStore:
         """Visit canonical files for Review while their checked parent descriptors are open."""
         yield from self._record_rows(review=read)
 
+    def review_roots(self):
+        """Borrow the checked descriptors for precisely the roots visited by scan_review."""
+        return {'': self._fds['root']} | {folder: self._fds['folder:' + folder] for folder in self._beside_folders}
+
     def record_stat(self, record: str) -> tuple[int, int, int] | None:
         """`record_stats` for one record path: None if there is no such record file, OSError if it cannot be looked at."""
         parts = tuple(record.split('/'))

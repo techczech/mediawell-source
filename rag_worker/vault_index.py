@@ -31,6 +31,7 @@ from urllib.parse import parse_qs
 from weakref import WeakValueDictionary
 
 from .desktop_config import DesktopError
+from .review_cache import CACHE_ERRORS, revoke_cache
 from .review_counts import ReviewCounts
 from .vault_record import RecordError
 from .storage import database, initialise, scoped_index
@@ -158,6 +159,34 @@ class VaultNotOpen(Exception):
 
 
 @dataclass(frozen=True)
+class ReviewAccess:
+    indexes: 'VaultIndexes'
+    vault_id: str
+    root: Path
+    generation: int
+    scan_lock: object
+    counts: ReviewCounts
+
+    def watch(self):
+        with self.indexes._lock:
+            if (self.indexes._open.get(self.vault_id) != self.root
+                    or self.indexes._review_generations.get(self.vault_id, 0) != self.generation):
+                raise VaultNotOpen("This vault's folders changed. Try again.")
+
+    @contextmanager
+    def publication(self, watch):
+        # The final check and the short SQLite transaction share the lifecycle
+        # lock. No canonical filesystem walk is done under this lock.
+        with self.indexes._lock:
+            self.watch()
+            watch()
+            yield watch
+
+    def read(self, store, watch, *, may_prune=lambda: True):
+        return self.counts.read(store, watch, access=self, may_prune=may_prune)
+
+
+@dataclass(frozen=True)
 class SearchGuard:
     """What one search may return from one vault, from what main says now (task_runner.find_places)."""
     vault_id: str
@@ -172,8 +201,10 @@ class VaultIndexes:
         self._base = base
         self._open = {}
         self._generations = {}      # counts each close: a search that spans one answers from nothing
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._name_walks = WeakValueDictionary()
+        self._review_walks = WeakValueDictionary()
+        self._review_generations = {}
         self._review_vault = None
         self._review_counts = None
 
@@ -221,19 +252,41 @@ class VaultIndexes:
     def close(self, vault_id):
         with self._lock:
             self._open.pop(vault_id, None)
-            if self._review_vault == vault_id:
-                self._select_review_vault(None)
+            self._fence_review(vault_id)
+            if vault_id == self._review_vault:
+                self._review_vault = None
             self._generations[vault_id] = self._generations.get(vault_id, 0) + 1
 
     def _select_review_vault(self, vault_id):
         if vault_id != self._review_vault:
+            if self._review_vault is not None:
+                self._fence_review(self._review_vault)
+            self._fence_review(vault_id)
             self._review_vault = vault_id
+
+    def _fence_review(self, vault_id):
+        self._review_generations[vault_id] = self._review_generations.get(vault_id, 0) + 1
+        if self._review_vault == vault_id:
             self._review_counts = None
 
     def drop_review_counts(self, vault_id):
         with self._lock:
-            if self._review_vault == vault_id:
-                self._review_counts = None
+            self._fence_review(vault_id)
+
+    def revoke_review_counts(self, vault_id):
+        with self._lock:
+            self._fence_review(vault_id)
+            try:
+                revoke_cache(self._root(vault_id))
+            except CACHE_ERRORS:
+                raise VaultNotOpen("The vault's Review cache could not be invalidated. Try again.") from None
+
+    def rebuild_with_review_fence(self, vault_id, rebuild):
+        with self._lock:
+            if not rebuild():
+                return False
+            self._fence_review(vault_id)
+            return True
 
     def review_counts(self, vault_id):
         with self._lock:
@@ -245,13 +298,24 @@ class VaultIndexes:
                 self._review_counts = ReviewCounts()
             return self._review_counts
 
+    def review_access(self, vault_id):
+        with self._lock:
+            counts = self.review_counts(vault_id)
+            gate = self._review_walks.get(vault_id)
+            if gate is None:
+                gate = self._review_walks[vault_id] = threading.Lock()
+            return ReviewAccess(self, vault_id, self._open[vault_id],
+                                self._review_generations.get(vault_id, 0), gate, counts)
+
     def opened(self):
         with self._lock:
             return sorted(self._open)
 
     @contextmanager
-    def using(self, vault_id):
+    def using(self, vault_id, *, review=None):
         with self._lock:
+            if review is not None:
+                review.watch()
             root = self._open.get(vault_id)
         if root is None:
             raise VaultNotOpen('This vault is not open.')
