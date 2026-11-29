@@ -9,7 +9,7 @@ These tables are not catalogue content, so writing them is not the second writer
 docs/plans/2026-10-31-mediawell-screen-redesign/note-22-one-index-per-vault-obstacles.md rules out.
 The worker writes a run while it holds the job; the engine writes one only when no worker has it.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import secrets
 import sqlite3
@@ -161,16 +161,13 @@ def runs(task_id=None, states=None, mode=None, vault_id=None, *, include_legacy=
 
 
 def set_state(run_id, state, reason=None, *, keep_comparison=False, unless_question_ended=False, db=None):
-    if db is None:
-        with _db() as opened:
-            return set_state(run_id, state, reason, keep_comparison=keep_comparison,
-                             unless_question_ended=unless_question_ended, db=opened)
     finished = _now() if state in ('finished', 'stopped', 'refused') else None
-    changed = db.execute("""UPDATE task_runs SET state=?,reason=?,finished_at=? WHERE id=?
-        AND (NOT ? OR NOT EXISTS (SELECT 1 FROM task_send_asks WHERE run_id=? AND state='ended'))""",
-                         (state, reason, finished, run_id, unless_question_ended, run_id)).rowcount
-    if changed and state in ('stopped', 'refused') and not keep_comparison:
-        db.execute('DELETE FROM task_comparison_page WHERE run_id=?', (run_id,))
+    with (_db() if db is None else nullcontext(db)) as connection:
+        changed = connection.execute("""UPDATE task_runs SET state=?,reason=?,finished_at=? WHERE id=?
+            AND (NOT ? OR NOT EXISTS (SELECT 1 FROM task_send_asks WHERE run_id=? AND state='ended'))""",
+                                     (state, reason, finished, run_id, unless_question_ended, run_id)).rowcount
+        if changed and state in ('stopped', 'refused') and not keep_comparison:
+            connection.execute('DELETE FROM task_comparison_page WHERE run_id=?', (run_id,))
 
 
 def set_trigger(run_id, trigger):
@@ -313,7 +310,7 @@ def prepared_send(run_id, rows, left_out):
                         row['fingerprint'], row.get('content_digest'), row.get('page_scope'),
                         row.get('sent', 0),
                         row.get('image_id'), row.get('job_id'), row.get('submission_rejected', 0)))
-        db.execute("UPDATE task_runs SET state='asking',reason=NULL,finished_at=NULL WHERE id=?", (run_id,))
+        set_state(run_id, 'asking', db=db)
 
 
 def revoke_page_grant(run_id):
@@ -520,11 +517,9 @@ def pending(run_id):
 
 
 def finish_item(row, state, reason=None, result=None, *, db=None):
-    if db is None:
-        with _db() as opened:
-            return finish_item(row, state, reason, result, db=opened)
-    db.execute(f"UPDATE task_run_items SET state=?,reason=?,result=?,attempt=CASE WHEN ? = 'pending' THEN NULL ELSE {NEXT_ATTEMPT} END WHERE run_id=? AND seq=? AND candidate=?",
-               (state, reason, None if result is None else json.dumps(result), state, row['run_id'], row['seq'], row['candidate']))
+    with (_db() if db is None else nullcontext(db)) as connection:
+        connection.execute(f"UPDATE task_run_items SET state=?,reason=?,result=?,attempt=CASE WHEN ? = 'pending' THEN NULL ELSE {NEXT_ATTEMPT} END WHERE run_id=? AND seq=? AND candidate=?",
+                           (state, reason, None if result is None else json.dumps(result), state, row['run_id'], row['seq'], row['candidate']))
 
 
 def counts(run_id):
