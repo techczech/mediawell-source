@@ -380,7 +380,7 @@ function taskOutcome(line: TaskLine, cover: Coverage, open: ProcessAction | null
     actions = [{ do: 'pause', label: 'Pause', runId: run.runId }, { do: 'stop', label: 'Stop', runId: run.runId }];
   } else if (line.state === 'paused' && run) {
     const knownJob = questionAction === 'Resume';
-    const resumeThisRun = run.onRequest || (task.output.kind === 'read_text' && (run.sent ?? 0) > 0);
+    const resumeThisRun = run.onRequest || (task.output.kind === 'read_text' && typeof run.sent === 'number' && run.sent > 0);
     status = `Paused · ${count(run.done)} of ${count(run.total)} kept${knownJob ? ` · ${run.reason}` : ''}`;
     actions = [{ do: 'resume', label: 'Resume', taskId: task.id, ...(resumeThisRun ? { runId: run.runId } : {}) },
       { do: 'stop', label: 'Stop', runId: run.runId }];
