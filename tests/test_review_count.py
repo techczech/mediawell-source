@@ -2,6 +2,7 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
 from threading import Event
 from unittest.mock import patch
 
@@ -33,6 +34,52 @@ class ReviewCountTests(Base):
         self.assertEqual(len(page['items']), 20)
         self.assertIsNotNone(page['nextOffset'])
         self.assertEqual(self.verb('reviewCount', taskId=task['id']), {'waitingTotal': 22})
+
+    def test_ledger_permission_error_leaves_each_review_page_usable(self):
+        task_id = self.verb('create', spec=spec(output={'kind': 'read_text'}))['id']
+        seed_records(self.record, self.one, ONE, records=22, pending=22, task=task_id)
+        first = self.verb('reviewItems', taskId=task_id)
+        second = self.verb('reviewItems', taskId=task_id, offset=first['nextOffset'])
+        self.assertEqual([len(page['items']) for page in (first, second)], [20, 2])
+        path, = (self.base_path / 'indexes').rglob('session-search.sqlite3')
+        original_stat = Path.stat
+
+        def unreadable(candidate, *args, **kwargs):
+            if candidate == path:
+                raise PermissionError('Synthetic receipt ledger permission failure')
+            return original_stat(candidate, *args, **kwargs)
+
+        with patch.object(Path, 'stat', unreadable):
+            self.assertEqual(self.verb('reviewItems', taskId=task_id), first)
+            self.assertEqual(self.verb('reviewItems', taskId=task_id, offset=first['nextOffset']), second)
+            self.assertEqual(self.verb('reviewCount', taskId=task_id), {'waitingTotal': None})
+        self.assertEqual(self.verb('reviewCount', taskId=task_id), {'waitingTotal': 22})
+
+    def test_ledger_permission_error_at_revalidation_withholds_total(self):
+        task_id = self.verb('create', spec=spec(output={'kind': 'read_text'}))['id']
+        seed_records(self.record, self.one, ONE, records=1, pending=1, task=task_id)
+        page = self.verb('reviewItems', taskId=task_id)
+        self.assertEqual(page['waitingTotal'], 1)
+        path, = (self.base_path / 'indexes').rglob('session-search.sqlite3')
+        original_stat = Path.stat
+
+        for verb, expected in [('reviewItems', page | {'waitingTotal': None}), ('reviewCount', {'waitingTotal': None})]:
+            with self.subTest(verb=verb):
+                reads = 0
+
+                def becomes_unreadable(candidate, *args, **kwargs):
+                    nonlocal reads
+                    if candidate == path:
+                        reads += 1
+                        if reads > 1:
+                            raise PermissionError('Synthetic receipt ledger permission failure')
+                    return original_stat(candidate, *args, **kwargs)
+
+                with patch.object(Path, 'stat', becomes_unreadable):
+                    self.assertEqual(self.verb(verb, taskId=task_id), expected)
+                self.assertGreater(reads, 1)
+        self.assertEqual(self.verb('reviewItems', taskId=task_id), page)
+        self.assertEqual(self.verb('reviewCount', taskId=task_id), {'waitingTotal': 1})
 
     def test_only_the_changed_record_is_read_again(self):
         task = self.verb('create', spec=spec(output={'kind': 'read_text'}))
