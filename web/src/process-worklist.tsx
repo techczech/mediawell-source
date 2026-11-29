@@ -45,7 +45,7 @@ export function surfaceOf(view: ProcessView): 'worklist' | 'task' | 'compare' | 
 }
 
 /** What an action does that is not a change of view. */
-export type ProcessCalls = { run: (taskId: string) => void; pause: (runId: string) => void; stop: (runId: string) => void; files: () => void; processing: () => void };
+export type ProcessCalls = { run: (taskId: string, runId?: string) => void; pause: (runId: string) => void; stop: (runId: string) => void; files: () => void; processing: () => void };
 export function viewOf(action: ProcessAction): ProcessView | null {
   switch (action.do) {
     case 'task': return { at: 'task', taskId: action.taskId, starter: action.taskId ? undefined : action.starter };
@@ -63,7 +63,7 @@ function ActionButton({ action, primary, work, go, calls }: { action: ProcessAct
   const press = () => {
     const view = viewOf(action);
     if (view) return go(view);
-    if (action.do === 'run' || action.do === 'resume') calls.run(action.taskId!);
+    if (action.do === 'run' || action.do === 'resume') calls.run(action.taskId!, action.runId);
     else if (action.do === 'pause') calls.pause(action.runId!);
     else if (action.do === 'stop') calls.stop(action.runId!);
     else if (action.do === 'files') calls.files();

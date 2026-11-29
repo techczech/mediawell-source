@@ -627,8 +627,7 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         _, allowed = ask_for(model_b)
         with self.assertRaises(TaskError):
             self.confirm(declined)
-        # A stale reply cancels the current question rather than granting it.
-        _, allowed = ask_for(model_b)
+        # The stale reply leaves the newer question open and its answer still works.
         failing.mode = 'error'
         self.confirm(allowed)
         self.assertEqual(self.work(sample)['failed'], 1)
@@ -807,6 +806,207 @@ class RemoteReadText(fixture.PolyscriptorFixture):
             for private in echoed:
                 self.assertFalse(private in diagnostic, 'A provider echo reached diagnostics.')
             self.assertIsNone(self.result(run)['result'])
+
+
+class PageQuestionDeadline(fixture.PolyscriptorFixture):
+    ANSWER = 'The question about sending this page timed out, so nothing was sent.'
+    PREPARATION = 'Getting this page ready to send took too long, so nothing was sent.'
+    CLOSED = 'The question about sending this page closed before you answered, so nothing was sent.'
+    KEPT = 'A page sent earlier is still recorded, and Resume tries again.'
+
+    def waiting_pdf(self):
+        source = self.one / 'two-pages.pdf'
+        first, second = [Image.new('RGB', (160, 100), colour) for colour in ('red', 'green')]
+        first.save(source, save_all=True, append_images=[second])
+        model = self.add()['models'][0]['ref']
+        task = self.verb('create', spec=spec(model=model, output={'kind': 'read_text'},
+                         scope={'type': 'item', 'path': f'{fixture.ONE}/{source.name}', 'pages': [1, 2]}))
+        run, question = self.prepare(ask='askRun', count=2, taskId=task['id'])
+        self.confirm(question)
+        self.server.mode = 'gone'
+        self.assertEqual(self.work(run)['state'], 'waiting')
+        self.assertEqual(len(self.server.uploads), 1)
+        return task['id'], run
+
+    def known_slot(self, run):
+        with indexes.using(VAULT):
+            slot, = task_ledger.send_rows(run)
+        self.assertEqual((slot['seq'], slot['sent'], slot['image_id'], slot['job_id']),
+                         (0, 1, fixture.IMAGE, fixture.JOB))
+
+    def finish_pdf(self, task, run):
+        self.server.mode = 'success'
+        resumed, question = self.prepare(ask='askRun', taskId=task, runId=run)
+        self.assertEqual(resumed, run)
+        self.assertEqual(question['subject']['first']['page'], 2)
+        self.confirm(question)
+        self.assertEqual(self.work(run)['done'], 2)
+        self.assertEqual((len(self.server.uploads), len(self.server.submissions)), (2, 2))
+
+    @skipUnless(sys.platform == 'darwin', 'The prepared PDF reader uses macOS PDFKit')
+    def test_no_on_resume_keeps_the_known_job(self):
+        task, run = self.waiting_pdf()
+        self.prepare(ask='askRun', taskId=task, runId=run)
+        ended = self.verb('cancelSend', runId=run)
+        self.assertEqual(ended['state'], 'paused')
+        self.assertEqual(ended['reason'], 'Cancelled. Nothing was sent. ' + self.KEPT)
+        self.known_slot(run)
+        self.finish_pdf(task, run)
+
+    @skipUnless(sys.platform == 'darwin', 'The prepared PDF reader uses macOS PDFKit')
+    def test_pause_of_waiting_keeps_the_known_job(self):
+        task, run = self.waiting_pdf()
+        self.assertEqual(self.verb('pause', runId=run)['state'], 'paused')
+        self.known_slot(run)
+        self.finish_pdf(task, run)
+
+    def sample_page(self):
+        task = self.task(self.add())
+        sample, question = self.prepare(taskId=task['id'], sampleTarget={'path': self.path, 'compare': True})
+        self.confirm(question)
+        self.assertEqual(self.work(sample)['done'], 1)
+        return task, sample
+
+    def test_end_an_open_page_question_and_ask_again(self):
+        task, sample = self.sample_page()
+        args = dict(taskId=task['id'], sampleRunId=sample)
+        run, question = self.prepare(ask='askRun', **args)
+        self.assertTrue(question['pageOnly'])
+        view = self.verb('endQuestion', runId=run, cause='answer')['view']
+        self.assertEqual((view['state'], view['reason']), ('stopped', self.ANSWER))
+        seen = self.verb('askStatus', runId=run)
+        self.assertTrue(seen['ended'])
+        self.assertNotIn('nonce', seen)
+        with self.assertRaises(TaskError):
+            self.confirm(question)
+        self.assertEqual(len(self.server.uploads), 1)
+        fresh, next_question = self.prepare(ask='askRun', **args)
+        self.assertNotEqual(fresh, run)
+        self.assertNotEqual(next_question['nonce'], question['nonce'])
+
+    def preparing_known_page(self):
+        task, sample = self.sample_page()
+        run, question = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=sample)
+        self.confirm(question)
+        self.server.mode = 'gone'
+        self.assertEqual(self.work(run)['state'], 'waiting')
+        prepared = self.verb('askRun', taskId=task['id'], runId=run)
+        self.assertTrue(prepared['preparing'])
+        return task['id'], run
+
+    def end_preparing_known_page(self, task, run):
+        self.manager.is_busy = True
+        self.assertTrue(self.verb('askStatus', runId=run)['pageOnly'])
+        with patch.object(self.manager, 'stop', wraps=self.manager.stop) as stop:
+            view = self.verb('endQuestion', runId=run, cause='preparation')['view']
+            stop.assert_called_once_with()
+        self.assertEqual((view['state'], view['reason']), ('paused', self.PREPARATION + ' ' + self.KEPT))
+        self.known_slot(run)
+        return task, run
+
+    def test_end_preparing_resume_keeps_job_even_if_worker_finishes_late(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        task, run = self.preparing_known_page()
+        request = self.manager.started[-1]
+        ready, release = Event(), Event()
+        scope_for = read_text_consent.scope_for
+
+        def preparing(*args, **kwargs):
+            ready.set()
+            self.assertTrue(release.wait(10), 'the test releases the preparation')
+            return scope_for(*args, **kwargs)
+
+        with patch.object(read_text_consent, 'scope_for', side_effect=preparing), ThreadPoolExecutor(1) as pool:
+            worker = pool.submit(task_runner.run_job, request, lambda: False, lambda **_: None)
+            try:
+                self.assertTrue(ready.wait(10), 'preparation reached the page scope')
+                self.end_preparing_known_page(task, run)
+            finally:
+                release.set()
+            worker.result(timeout=10)
+        task_runner.run_job(request, lambda: False, lambda **_: None)
+        view = self.verb('status', runId=run)
+        self.assertEqual((view['state'], view['reason']), ('paused', self.PREPARATION + ' ' + self.KEPT))
+        self.assertNotIn('nonce', self.verb('askStatus', runId=run))
+        self.server.mode = 'success'
+        before = (len(self.server.uploads), len(self.server.submissions))
+        self.assertEqual(self.prepare(ask='askRun', count=0, taskId=task, runId=run)[0], run)
+        self.assertEqual(self.work(run)['done'], 1)
+        self.assertEqual(before, (2, 2))  # one sample send and one run send
+        self.assertEqual((len(self.server.uploads), len(self.server.submissions)), before)
+
+    def test_stop_after_end_still_cancels_known_job(self):
+        _, run = self.end_preparing_known_page(*self.preparing_known_page())
+        view = self.verb('stop', runId=run)
+        self.assertIn(('DELETE', fixture.JOB_PATH), self.server.requests)
+        self.assertEqual((view['state'], view['reason']),
+                         ('stopped', 'The server cancelled the job. Deletion of the uploaded page could not be confirmed.'))
+
+    def test_stale_yes_leaves_newer_question_open(self):
+        task = self.task(self.add())
+        run, original = self.prepare(ask='askRun', taskId=task['id'])
+        current = self.verb('askStatus', runId=run)
+        self.assertNotEqual(original['nonce'], current['nonce'])
+        with self.assertRaises(TaskError):
+            self.confirm(original)
+        with indexes.using(VAULT):
+            self.assertEqual(task_ledger.send_state(run), 'asked')
+        self.assertEqual(self.verb('status', runId=run)['state'], 'asking')
+        self.confirm(current)
+        self.assertEqual(self.work(run)['done'], 1)
+        self.assertEqual(len(self.server.uploads), 1)
+
+    def test_restart_settles_orphaned_page_question_and_keeps_known_job(self):
+        from rag_worker import task_run_control
+        task, sample = self.sample_page()
+        run, question = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=sample)
+        task_run_control.asked_here.clear()
+        with self.assertRaises(TaskError):
+            self.confirm(question)
+        view = self.verb('status', runId=run)
+        self.assertEqual((view['state'], view['reason']), ('stopped', self.CLOSED))
+        self.assertEqual(len(self.server.uploads), 1)
+
+        run, question = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=sample)
+        self.confirm(question)
+        self.server.mode = 'gone'
+        self.assertEqual(self.work(run)['state'], 'waiting')
+        # A normal one-page Resume polls without a question. Model an orphaned ask
+        # alongside the real known job to exercise the defensive settlement path.
+        with indexes.using(VAULT):
+            task_ledger.set_send_state(run, 'live', 'prepared')
+            task_ledger.ask_send(run, 'orphaned-digest', 'orphaned-binding')
+            task_ledger.set_state(run, 'asking')
+        task_run_control.asked_here.clear()
+        last = self.verb('list')[0]['lastRun']
+        self.assertEqual((last['state'], last['reason']), ('paused', self.CLOSED + ' ' + self.KEPT))
+        self.known_slot(run)
+        self.assertEqual(len(self.server.uploads), 2)
+
+    def test_end_comparison_side_keeps_checked_page(self):
+        task, sample = self.sample_page()
+        server, origin = self.enterContext(fixture.fake_server(fixture.OFFER | {'id': 'reader-b'}))
+        connection = self.settings('save', self.draft | {'id': 'ps-' + 'b' * 32, 'origin': origin})
+        args = dict(taskId=task['id'], sampleTarget={'compareRunId': sample},
+                    candidates=[{'model': connection['models'][0]['ref'], 'instruction': task['instruction']}])
+        _, question = self.prepare(**args)
+        # Ask again also works if main timed out and the engine never saw endQuestion.
+        replaced = self.verb('askSample', **args)
+        self.assertTrue(replaced['asks'])
+        self.assertNotEqual(replaced['nonce'], question['nonce'])
+        with self.assertRaises(TaskError):
+            self.confirm(question)
+        view = self.verb('endQuestion', runId=sample, cause='answer')['view']
+        self.assertEqual(view['state'], 'finished')
+        first, second = self.verb('sampleResults', runId=sample)['items']
+        self.assertEqual(first['state'], 'done')
+        self.assertEqual((second['state'], second['reason']), ('failed', self.ANSWER))
+        with indexes.using(VAULT):
+            self.assertIsNotNone(task_ledger.comparison_page(sample))
+        _, fresh = self.prepare(**args)
+        self.assertNotEqual(fresh['nonce'], replaced['nonce'])
+        self.assertEqual(server.uploads, [])
 
 
 class BrokenSendPlan(fixture.PolyscriptorFixture):

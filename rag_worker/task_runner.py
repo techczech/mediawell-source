@@ -213,7 +213,7 @@ VERBS = {'archiveItems': ('offset', 'tag', 'kinds'), 'reviewItems': ('taskId', '
          'failures': ('runId', 'offset', 'reason'), 'failureReasons': ('runId',), 'outstandingFailures': ('taskId', 'offset', 'reason'), 'outstandingReasons': ('taskId',), 'retryItems': ('taskId', 'runId', 'paths'), 'askRetry': ('taskId', 'runId', 'paths'),
          'runItems': ('runId', 'offset'), 'runSummary': ('runId',), 'sampleResults': ('runId',), 'coverage': (), 'receipt': ('taskId',), 'receipts': (), 'reask': ('taskId', 'path'),
          'timeRange': ('taskId', 'scope', 'model'), 'tick': ('idleSeconds',), 'models': ('kind',),
-         'askRun': ('taskId', 'runId', 'sampleRunId'), 'askSample': ('taskId', 'candidates', 'sampleTarget'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',),
+         'askRun': ('taskId', 'runId', 'sampleRunId'), 'askSample': ('taskId', 'candidates', 'sampleTarget'), 'askStatus': ('runId',), 'grantSend': ('runId', 'nonce'), 'cancelSend': ('runId',), 'endQuestion': ('runId', 'cause'),
          'searchPlan': (), 'searchReadiness': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',),
          'itemRecord': ('path', 'page'), 'recordStates': ('paths',),
          'organisations': (), 'saveOrganisation': ('entry', 'revision'), 'removeOrganisation': ('id', 'revision'), 'setCategories': ('path', 'tags', 'revision')}

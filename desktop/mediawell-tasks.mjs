@@ -9,11 +9,52 @@
 // A run that sends anything off this Mac is confirmed here, by a native question main words from
 // the engine's own numbers. The page can neither answer it nor see the nonce the engine binds to
 // what was shown, the way it cannot answer Turn off Local only. So there is no verb that says yes.
+import { setTimeout as wait } from 'node:timers/promises';
 import { BrowseRefused, engineJson } from './mediawell-browse.mjs';
 import { readPageXml } from './mediawell-page-xml.mjs';
 
 export const TICK_MS = 120_000;
 const PREPARE_POLL_MS = 1000;
+const PAGE_QUESTION_MS = 120_000;
+const END_QUESTION_MS = 10_000;
+const DEADLINE = Symbol('page question deadline');
+const QUESTION_CLOSED = 'The question about sending this page closed before you answered, so nothing was sent.';
+const QUESTION_END_REASONS = {
+  answer: 'The question about sending this page timed out, so nothing was sent.',
+  preparation: 'Getting this page ready to send took too long, so nothing was sent.',
+};
+
+// A timed-out operation may ignore its signal and complete anyway. The race releases main,
+// and the monotonic check also rejects a reply that overtakes the timer callback.
+async function within(ms, work, powerMonitor) {
+  const end = performance.now() + ms;
+  const controller = new AbortController();
+  const { promise: timedOut, resolve } = Promise.withResolvers();
+  const expire = () => {
+    controller.abort();
+    resolve(DEADLINE);
+  };
+  const timer = setTimeout(expire, ms);
+  powerMonitor?.once?.('suspend', expire);
+  const late = () => {
+    if (performance.now() >= end && !controller.signal.aborted) expire();
+    return controller.signal.aborted;
+  };
+  const completed = (async () => {
+    try {
+      const value = await work(controller.signal);
+      return late() ? DEADLINE : value;
+    } catch (error) {
+      if (late()) return DEADLINE;
+      throw error;
+    }
+  })();
+  try { return await Promise.race([completed, timedOut]); }
+  finally {
+    clearTimeout(timer);
+    powerMonitor?.removeListener?.('suspend', expire);
+  }
+}
 const AWAY = 'This vault is not open, or its record folder is not connected.';
 const NO_QUESTION = 'MultiWell could not ask you about this run, so nothing was sent.';
 const NO_REBUILD_QUESTION = 'MultiWell could not ask you about this, so the search index was not changed.';
@@ -151,7 +192,9 @@ export function rebuildQuestion({ vaultName, needed, items, vectors, time, cost 
   };
 }
 
-export function createTaskAuthority({ runtime, vaults, dialog = null, window = null, idleSeconds = () => 0, every = TICK_MS, pollMs = PREPARE_POLL_MS, leased = work => work() }) {
+export function createTaskAuthority({ runtime, vaults, dialog = null, window = null, powerMonitor,
+  idleSeconds = () => 0, every = TICK_MS, pollMs = PREPARE_POLL_MS,
+  pageAskMs = PAGE_QUESTION_MS, prepareMs = PAGE_QUESTION_MS, endQuestionMs = END_QUESTION_MS, leased = work => work() }) {
   let timer = null, ticking = null, asking = false;
   let nameSearch = null, readingCount = null;
   const following = new Set();
@@ -234,64 +277,111 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     await ticking;
   }
 
+  async function endQuestion(id, runId, cause, epoch) {
+    const ended = await within(endQuestionMs, signal =>
+      send(id, 'endQuestion', { runId, cause }, () => stillAsking(id, epoch), signal)).catch(() => null);
+    return { epoch, result: { runId, reason: QUESTION_END_REASONS[cause], ...ended?.result?.view,
+      cancelled: true, timedOut: true } };
+  }
+
   // The person's answer. The nonce stays in here.
-  async function question(id, asked) {
-    const answer = await (dialog ? Promise.resolve().then(() => dialog.showMessageBox(window, sendQuestion(asked))).catch(() => null) : null);
+  async function question(id, asked, epoch, pageOnly = asked.pageOnly === true) {
+    let answer;
+    if (dialog) {
+      try {
+        const options = sendQuestion(asked);
+        const show = signal => dialog.showMessageBox(window, signal ? { ...options, signal } : options);
+        answer = pageOnly ? await within(pageAskMs, show, powerMonitor) : await show();
+      } catch { /* A dialog that cannot be shown grants nothing. */ }
+    }
+    if (answer === DEADLINE) return endQuestion(id, asked.runId, 'answer', epoch);
     if (answer?.response !== 1) {
       const { result, epoch } = await send(id, 'cancelSend', { runId: asked.runId });
       if (!dialog) throw new BrowseRefused(NO_QUESTION);
       return { result: { ...result, cancelled: true }, epoch };
     }
-    return send(id, 'grantSend', { runId: asked.runId, nonce: asked.nonce });
+    try {
+      return await send(id, 'grantSend', { runId: asked.runId, nonce: asked.nonce });
+    } catch (error) {
+      // A replacement engine can settle the orphan when it sees the old Yes.
+      if (pageOnly && error instanceof BrowseRefused) {
+        const ended = await send(id, 'status', { runId: asked.runId }).catch(() => null);
+        if (ended?.result?.reason?.startsWith(QUESTION_CLOSED)) {
+          return { ...ended, result: { ...ended.result, cancelled: true } };
+        }
+      }
+      throw error;
+    }
   }
 
-  // A worker is reading what would leave, which can take a while, so the window has its answer
-  // already. The question comes up here when the worker knows. A run that ends says so itself.
-  function follow(id, runId) {
+  async function pollPreparation(id, runId, epoch, signal, take = () => true, release = () => {}) {
+    for (;;) {
+      await wait(pollMs, undefined, { signal, ref: epoch !== null });
+      if (!take()) continue;
+      const check = epoch === null ? null : () => stillAsking(id, epoch);
+      let looked;
+      try {
+        looked = await send(id, 'askStatus', { runId }, check, signal);
+      } catch (error) {
+        // The transport's own timeout can precede the page's preparation budget.
+        if (!signal || signal.aborted || error instanceof BrowseRefused) throw error;
+        continue;
+      }
+      check?.();
+      if (looked.result?.preparing !== true) return looked;
+      release();
+    }
+  }
+
+  // The window already has the run view. Take the latch for each look, and keep it across
+  // the last look and the dialog so someone else cannot replace the question in between.
+  async function follow(id, asked, epoch) {
+    const { runId, pageOnly } = asked;
     if (following.has(runId)) return;
     following.add(runId);
-    const look = async () => {
-      let going = true;
-      if (!asking) {
-        asking = true;
-        try {
-          const seen = await call(id, 'askStatus', { runId });
-          going = seen?.preparing === true;
-          if (seen?.asks === true) await question(id, seen);
-        } catch { going = false; } finally { asking = false; }
-      }
-      if (going) setTimeout(look, pollMs).unref?.(); else following.delete(runId);
+    let ownsLatch = false;
+    const take = () => {
+      if (ownsLatch) return true;
+      if (asking) return false;
+      asking = ownsLatch = true;
+      return true;
     };
-    setTimeout(look, pollMs).unref?.();
+    const release = () => {
+      if (ownsLatch) asking = ownsLatch = false;
+    };
+    try {
+      const looked = pageOnly
+        ? await within(prepareMs, signal => pollPreparation(id, runId, epoch, signal, take))
+        : await pollPreparation(id, runId, null, undefined, take, release);
+      if (looked === DEADLINE) await endQuestion(id, runId, 'preparation', epoch);
+      else if (looked.result?.asks === true) await question(id, looked.result, looked.epoch);
+    } catch { /* The run reports its state to the worklist. */ }
+    finally { release(); following.delete(runId); }
   }
 
-  // What the engine asks, then the person's answer, then the verb. Only one question at a time: a
-  // page cannot stack them up.
+  // What the engine asks, then the person's answer, then the verb. Only one question at a time.
   async function confirmed(id, ask, args, go) {
     if (asking) throw new BrowseRefused(ONE_QUESTION);
     asking = true;
     try {
-      // The ask and the native answer can return a run view without calling the plain verb.
       let { result: asked, epoch } = await send(id, ask, args);
       stillAsking(id, epoch);
-      // The comparison screen needs the native answer for the side it just started.
       const comparison = ask === 'askSample' && (args.sampleTarget?.compare === true ||
         typeof args.sampleTarget?.compareRunId === 'string');
-      if (asked?.preparing === true && (args.sampleRunId !== undefined || comparison)) {
+      const samplePage = args.sampleRunId !== undefined || comparison;
+      if (asked?.preparing === true && samplePage) {
         const { runId } = asked;
-        do {
-          await new Promise(resolve => setTimeout(resolve, pollMs));
-          stillAsking(id, epoch);
-          asked = await call(id, 'askStatus', { runId });
-          stillAsking(id, epoch);
-        } while (asked?.preparing === true);
+        const looked = await within(prepareMs, signal => pollPreparation(id, runId, epoch, signal));
+        if (looked === DEADLINE) return (await endQuestion(id, runId, 'preparation', epoch)).result;
+        asked = looked.result;
+        if (asked?.ended && asked.view?.reason?.startsWith(QUESTION_CLOSED)) return { ...asked.view, cancelled: true };
         if (asked?.ended && !comparison) throw new BrowseRefused(asked.view?.reason || 'The page run could not be prepared.');
       }
-      if (asked?.preparing === true) { follow(id, asked.runId); return { ...asked.view, preparing: true }; }
+      if (asked?.preparing === true) { void follow(id, asked, epoch); return { ...asked.view, preparing: true }; }
       if (asked?.asks !== true) return asked?.view ?? go();
-      const { result, epoch: answerEpoch } = await question(id, asked);
-      stillAsking(id, answerEpoch);
-      return result;
+      const answer = await question(id, asked, epoch, asked.pageOnly === true || samplePage);
+      if (!answer.result.timedOut) stillAsking(id, answer.epoch);
+      return answer.result;
     } finally { asking = false; }
   }
 

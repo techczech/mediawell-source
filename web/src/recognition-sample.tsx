@@ -4,7 +4,7 @@ import type { Command } from './session-types';
 import type { Original } from './process-triage-queue';
 import { ReadingSourcePreview } from './reading-source';
 import { RecognitionProvenance, readingWords } from './recognition-provenance';
-import type { OfferedModel, TaskBridge, TaskSpec } from './tasks-api';
+import { SEND_DECLINED, pageQuestionAction, type OfferedModel, type TaskBridge, type TaskSpec } from './tasks-api';
 
 export type SamplePicture = { path: string; name: string };
 export type RecognitionSampleSource = { path: string; page?: number };
@@ -31,8 +31,6 @@ export function useReadTextCommands(onCommands: ((commands: Command[]) => void) 
     return () => onCommands?.([]);
   }, [enabled, onCommands]);
 }
-
-const SEND_DECLINED = 'Cancelled. Nothing was sent.';
 
 /** What Run on this page will do with the chosen reading's page, from the engine's own answer. Words only. */
 export function whatRunDoes(pageRun: CandidateItem['pageRun'], offer: OfferedModel | undefined): string | null {
@@ -77,7 +75,7 @@ function Reading({ letter, item, offer, status, selected, busy, choose, stop, re
       {status && <p className={retry ? 'pt-notice warn' : undefined} role="status">{declined
         ? `Not sent. You said no to sending this page to ${connection ?? 'this connection'}.` : status}</p>}
       {stop && <button type="button" className="vs-btn" disabled={busy} onClick={stop}>Stop</button>}
-      {retry && <button type="button" className="vs-btn" disabled={busy} onClick={retry}>{declined ? 'Ask again' : 'Try again'}</button>}
+      {retry && <button type="button" className="vs-btn" disabled={busy} onClick={retry}>{pageQuestionAction(status) ?? 'Try again'}</button>}
       {item?.state === 'done' && result && <button type="button" className={`vs-btn${selected ? ' pri' : ''}`}
         aria-pressed={selected} disabled={busy} onClick={choose}>Use this model for the task</button>}
       {children}
@@ -85,11 +83,12 @@ function Reading({ letter, item, offer, status, selected, busy, choose, stop, re
   </section>;
 }
 
-export function RecognitionSample({ sample, target, primary, original, offers, selected, busy, pending, declinedModel,
+export function RecognitionSample({ sample, target, primary, original, offers, selected, busy, pending, declinedModel, declinedReason, pageRunNotice,
   choose, compare, back, stop, run, error, onCommands }: {
   sample: Sample | null; target: RecognitionSampleSource; primary: ModelRef;
   original?: (path: string) => Original | null; offers: OfferedModel[];
   selected: ModelRef | null; busy: boolean; pending: boolean; declinedModel: ModelRef | null; error: string;
+  declinedReason?: string; pageRunNotice?: string | null;
   choose: (model: ModelRef) => void; compare: (model: ModelRef) => void;
   back: () => void; stop: () => void; run: () => void; onCommands?: (commands: Command[]) => void;
 }) {
@@ -116,15 +115,17 @@ export function RecognitionSample({ sample, target, primary, original, offers, s
   const chosenItem = selected ? keyOf(selected) === primaryKey ? a : b : undefined;
   const pageRunWords = selected ? whatRunDoes(chosenItem?.pageRun, chosen ?? undefined) : null;
   const statusOf = (item: CandidateItem | undefined, active: boolean, declined: boolean) => {
-    if (declined) return SEND_DECLINED;
+    if (declined) return declinedReason ?? SEND_DECLINED;
     if (active) return 'Reading the page…';
-    if (sample?.state === 'stopped' && (!item || item.state === 'pending')) return STOPPED;
+    if (sample?.state === 'stopped' && (!item || item.state === 'pending')) {
+      return sample.reason && pageQuestionAction(sample.reason) ? sample.reason : STOPPED;
+    }
     return item?.reason ?? (item?.state === 'pending' || !item ? sample?.reason ?? undefined : undefined);
   };
   const statusA = statusOf(a, busyA, declinedA);
   const statusB = statusOf(b, busyB, declinedB);
   const retryable = (item: CandidateItem | undefined, status: string | undefined) =>
-    !busyA && !busyB && (item?.state === 'failed' || status === STOPPED || status === SEND_DECLINED);
+    !busyA && !busyB && (item?.state === 'failed' || status === STOPPED || !!pageQuestionAction(status));
   useReadTextCommands(onCommands, {
     'read-text-use-model-a': !busy && a?.state === 'done' && !!a.result && (() => choose(primary)),
     'read-text-use-model-b': !busy && b?.state === 'done' && !!b.result && !!compared && (() => choose(compared)),
@@ -166,9 +167,9 @@ export function RecognitionSample({ sample, target, primary, original, offers, s
     <div className="pt-actions pt-recognition-footer">
       <div className="pt-recognition-footer-words" role="status">
         <span>{selected ? `This task will use ${chosenName ?? 'this model'}.` : 'Choose the model this task should use.'}</span>
-        {pageRunWords && <p className="small">{pageRunWords}</p>}
+        {pageRunNotice ? <p className="pt-notice warn">{pageRunNotice}</p> : pageRunWords && <p className="small">{pageRunWords}</p>}
       </div>
-      <button type="button" className="vs-btn pri" disabled={!selected || busy || pending} onClick={run}>Run on this page</button>
+      <button type="button" className="vs-btn pri" disabled={!selected || busy || pending} onClick={run}>{pageQuestionAction(pageRunNotice) ?? 'Run on this page'}</button>
     </div>
   </section>;
 }

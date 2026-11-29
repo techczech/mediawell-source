@@ -701,7 +701,7 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, text_run):
     run_id = run['id']
 
     def halt(reason=None):
-        ledger.set_state(run_id, 'paused', reason)
+        ledger.set_state(run_id, 'paused', reason, unless_question_ended=True)
         update(state='idle', phase='', completed=0, queued=0)
     def checkpoint():
         if cancelled() or revoked() or clock() > end:
@@ -711,9 +711,10 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, text_run):
         # Nothing is asked and nothing more is sent. A run that already spent a page slot or holds a known job stays
         # resumable, with its slots intact, so the job can still be collected.
         if any(row['sent'] or row['job_id'] for row in ledger.send_rows(run_id)):
-            ledger.set_state(run_id, 'paused', PLAN_BROKEN_AFTER_SEND.format(step=step))
+            ledger.set_state(run_id, 'paused', PLAN_BROKEN_AFTER_SEND.format(step=step), unless_question_ended=True)
         else:
-            ledger.set_state(run_id, 'stopped', PLAN_BROKEN.format(step=step), keep_comparison=True)
+            ledger.set_state(run_id, 'stopped', PLAN_BROKEN.format(step=step), keep_comparison=True,
+                             unless_question_ended=True)
         update(state='idle', phase='', completed=0, queued=0)
 
     if not run['planned']:
@@ -724,7 +725,8 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, text_run):
             return halt(PREPARE_LATE if clock() > end else None)
         except SendPlanBroken as error:
             return broken(error.step)
-        ledger.plan_items(run_id, entries, len(run['plan']['candidates']), run['task_id'] if run['plan'].get('paths') is not None else None)
+        ledger.plan_items(run_id, entries, len(run['plan']['candidates']),
+                          run['task_id'] if run['plan'].get('paths') is not None else None, unless_question_ended=True)
     rows, left, kept = [], {}, 0
     pending = ledger.pending(run_id)
     if text_run is not None:
@@ -772,5 +774,4 @@ def _prepare_send(store, run, cancelled, update, revoked, end, clock, text_run):
     if kept:
         left_out.append({'reason': KEPT_ROW, 'items': kept, 'kept': True})
     ledger.prepared_send(run_id, rows, left_out)
-    ledger.set_state(run_id, 'asking')
     update(state='idle', phase='', completed=len(pending), queued=len(pending))

@@ -583,7 +583,7 @@ def cancel_bound_job(vault_id, slot, unchanged):
     ref = ModelRef(slot['source'], slot['model'])
     try:
         state = ledger.send_state(slot['run_id'])
-        if state not in ('live', 'stopping'):
+        if state not in ('live', 'stopping', 'ended'):
             return False
         raw_scope = slot['page_scope']
         scope = json.loads(raw_scope)

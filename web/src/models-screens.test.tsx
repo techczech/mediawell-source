@@ -36,7 +36,7 @@ import type { VaultSession } from './vault-session';
 import type { BrowseController } from './mediawell-browse-controller';
 import type { Command } from './session-types';
 import type { JobProgress, PlanView, SetupState } from '../../desktop/mediawell-runtime-setup.mjs';
-import { GENERIC_REASON, UNKNOWN_REASON, type FailedItem, type ReasonFilter, type ArchiveRow, type Organisation, type OrganisationDraft, type TaskBridge, type AcceptedEntry, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type FindRequest, type OfferedModel, type EarlierReading, type WithheldModel, type SearchPlan, type Service, type TaskRow, type TaskSpec } from './tasks-api';
+import { GENERIC_REASON, UNKNOWN_REASON, type FailedItem, type ReasonFilter, type ArchiveRow, type Organisation, type OrganisationDraft, type TaskBridge, type AcceptedEntry, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type FindRequest, type OfferedModel, type EarlierReading, type WithheldModel, type SearchPlan, type Service, type TaskRow, type RunAnswer, type TaskSpec } from './tasks-api';
 import './session-styles.css';
 import './archive-desktop.css';
 import './mediawell-views.css';
@@ -52,7 +52,9 @@ const calls: string[] = [];
 /** What `sample` was asked to try and what `edit` was asked to change, in order. */
 const sampled: unknown[][] = [], sampleTargets: {path: string; page?: number}[] = [], edits: { id: string; changes: Partial<TaskSpec> }[] = [];
 type SampleAnswer = Awaited<ReturnType<TaskBridge['sampleResults']>>;
-type World = { /** Answered once by coverage, then W.cover: the count as it stood before a run finished. */ staleCover?: Coverage; failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; secondReadingFails?: boolean; declineSecondReading?: boolean; recoverFirstReading?: SampleAnswer['items'][number]['result']; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; readingRecord?: Record<string, AcceptedEntry>; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; withheld?: WithheldModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
+const PAGE_QUESTION_TIMEOUT = 'The question about sending this page timed out, so nothing was sent.';
+const KEPT_PAGE = 'A page sent earlier is still recorded, and Resume tries again.';
+type World = { /** Answered once by coverage, then W.cover: the count as it stood before a run finished. */ staleCover?: Coverage; failed?: FailedItem[]; /** Hold back each outstanding-failure reply until the test releases it. */ deferFailures?: boolean; secondReadingFails?: boolean; declineSecondReading?: boolean; timeOutSecondReading?: boolean; pageRunAnswer?: RunAnswer; recoverFirstReading?: SampleAnswer['items'][number]['result']; sample?: SampleAnswer; sampleRefusal?: string; /** sampleResults calls, to see that polling stopped. */ sampleReads?: number; readFails?: boolean; pauseRefusal?: string; queue?: ReviewItem[]; readingRecord?: Record<string, AcceptedEntry>; refuse?: string[]; changeAfterRead?: boolean; models: DesktopModelRow[]; tasks: TaskRow[]; cover: Coverage; emb: EmbedCover; plan: SearchPlan; lm: 'running' | 'not-running'; offered: OfferedModel[]; withheld?: WithheldModel[]; services: Service[]; localOnly: boolean; keyAnswer: { ok: true } | { ok: false; error: string } };
 const own = (id: string, name: string, size: number, status = 'ready', extra: Partial<DesktopModelRow> = {}): DesktopModelRow => ({ id, name, size_bytes: size * GB, status, packages_ready: true, licence: 'x', ...extra });
 const kinds = (a: number, v: number, i: number, p: number, d: number): Coverage['kinds'] => ({
   audio: { items: a, recorded: 0, fields: {}, waiting: 0 }, video: { items: v, recorded: 0, fields: {}, waiting: 0 }, image: { items: i, recorded: 0, fields: {}, waiting: 0 },
@@ -430,15 +432,17 @@ window.archiveDesktop = {
           W.sample.failed = 0;
           return structuredClone(W.sample);
         }
-        const failed = W.secondReadingFails || W.declineSecondReading;
+        const failed = W.secondReadingFails || W.declineSecondReading || W.timeOutSecondReading;
         W.sample = { ...W.sample, done: failed ? 1 : 2, failed: failed ? 1 : 0,
           candidates: [W.sample.candidates[0], requested],
           items: [first, { ...first, candidate: 1, state: failed ? 'failed' : 'done',
-            reason: W.declineSecondReading ? 'Cancelled. Nothing was sent.' : failed ? 'The model timed out.' : null,
+            reason: W.timeOutSecondReading ? PAGE_QUESTION_TIMEOUT
+              : W.declineSecondReading ? 'Cancelled. Nothing was sent.' : failed ? 'The model timed out.' : null,
             result: failed ? null : { text: requested.model.id === PS_ALTERNATIVE.id ? 'Third reader’s words' : 'First line\nSecond line',
               method: 'vision_transcription',
               recognition: { engine: 'CRNN-CTC', model_id: requested.model.id, model_version: 'fixture-1',
                 instruction_revision: 'fixture-1', destination: 'This Mac', completed_at: '2026-11-22T12:00:00Z' } } }] };
+        if (W.timeOutSecondReading) return { ...W.sample, reason: PAGE_QUESTION_TIMEOUT, cancelled: true, timedOut: true };
         if (W.declineSecondReading) return { ...W.sample, cancelled: true as const };
       } else if (W.sample && candidates) {
         W.sample = { ...W.sample, candidates: structuredClone(candidates) as SampleAnswer['candidates'],
@@ -477,9 +481,10 @@ window.archiveDesktop = {
     archiveItems: async (_vault: string, offset?: number, tag?: string, kinds?: string[]) => ORG ? orgArchive(tag, kinds) : ({items:[],categories:[],nextOffset:null,unreadable:0}),
     ...organiseFake,
     run: async (_vault: string, id: string, target?: string | {sampleRunId: string}) => {
+      if (typeof target === 'string') calls.push(`resume:${id}:${target}`);
       const sampleRunId = typeof target === 'object' ? target.sampleRunId : undefined;
       calls.push(sampleRunId ? `run:${id}:page:${sampleRunId}` : `run:${id}`);
-      return sampleRunId ? run('running', 0, 1) : { cancelled: true as const };
+      return sampleRunId ? W.pageRunAnswer ?? run('running', 0, 1) : typeof target === 'string' ? run('running', 0, 1) : { cancelled: true as const };
     },
     pause: async (_vault: string, id: string) => { calls.push(`pause:${id}`); return run('paused', 47, 81); }, stop: async (_vault: string, id: string) => { calls.push(`stop:${id}`); return run('stopped', 47, 81); },
     failures: async (_vault: string, id: string, offset = 0, reason?: ReasonFilter) => { calls.push(`failures:${id}:${offset}${reason === undefined ? '' : `:${JSON.stringify(reason)}`}`);
@@ -948,11 +953,29 @@ async function checks() {
       buttons('Ask again').some(button => !button.disabled)), 'Declining a send settles Reading B and offers Ask again');
     check(buttons('Stop').length === 0, 'No Stop control remains after declining the send');
     W.declineSecondReading = false;
+    W.timeOutSecondReading = true;
     await click('Ask again');
+    check(await until(() => comparison()?.textContent?.includes(PAGE_QUESTION_TIMEOUT) === true &&
+      buttons('Ask again').some(button => !button.disabled)), 'A timed-out comparison question offers Ask again');
+    W.timeOutSecondReading = false;
+    // Baseline offers Try again. Continue the fixture to exercise page-run recovery too.
+    await click(buttons('Ask again').length ? 'Ask again' : 'Try again');
     check(await until(() => buttons('Use this model for the task').length === 2), 'Reading B can be tried again without losing Reading A');
     await click('Use this model for the task');
+    W.pageRunAnswer = { runId: 'ended-page', state: 'stopped', reason: PAGE_QUESTION_TIMEOUT, cancelled: true, timedOut: true };
     await click('Run on this page');
-    check(calls.includes('run:new-task:page:sample-one') && calls.includes('view:running'), 'Run on this page uses the queue with the sample page');
+    check(await until(() => comparison()?.textContent?.includes(PAGE_QUESTION_TIMEOUT) === true &&
+      buttons('Ask again').some(button => !button.disabled)), 'A timed-out page run offers Ask again');
+    W.pageRunAnswer = { runId: 'paused-page', state: 'paused', reason: `${PAGE_QUESTION_TIMEOUT} ${KEPT_PAGE}`,
+      cancelled: true, timedOut: true };
+    await click(buttons('Ask again').length ? 'Ask again' : 'Run on this page');
+    check(await until(() => comparison()?.textContent?.includes(KEPT_PAGE) === true &&
+      buttons('Resume').some(button => !button.disabled)) && buttons('Ask again').length === 0,
+      'A paused page run with a known job offers Resume');
+    W.pageRunAnswer = undefined;
+    await click(buttons('Resume').length ? 'Resume' : 'Run on this page');
+    check(calls.includes('resume:new-task:paused-page') && calls.includes('view:running'), 'Resume uses the same page run');
+    check(calls.includes('run:new-task:page:sample-one'), 'Run on this page uses the queue with the sample page');
   } else {
     check(false, 'The comparison offers the PDF reading and can queue the chosen model on that page');
   }

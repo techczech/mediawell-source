@@ -54,7 +54,7 @@ export function ModelsScreen({session,shell,work,view,onView,itemsLine,onVaults,
   const receipts = useReceipts(vault.vaultId, work, surface === 'worklist' || surface === 'complete');
   useReturnLanding(vault.vaultId, view, receipts, onView);
   const calls: ProcessCalls = {
-    run: id => {const task = work.tasks.find(entry => entry.id === id); if(task) void work.run(task);},
+    run: (id, runId) => {const task = work.tasks.find(entry => entry.id === id); if(task) void work.run(task, runId);},
     pause: id => void work.pause(id), stop: id => void work.stop(id), files: onFiles, processing: onProcessing,
   };
   return <AppWindow back={{label:'Your vaults',onBack:onVaults}} location={<><h1 ref={shell.heading} tabIndex={-1} className="fo-name vf-h1"><Switcher name={vault.name} session={session} onVaults={onVaults} onNew={onNew} onSwitch={onSwitch}/></h1><span className="fo-count">{itemsLine}</span></>} find={null} bindings={shell.bindings} onPalette={shell.onPalette} onCheat={shell.onCheat} onSettings={shell.onSettings} status={status ?? (work.busy ? 'Working…' : 'Process and triage')}>
