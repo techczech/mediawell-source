@@ -230,10 +230,10 @@ class Presentations(Samples):
         names = ('doctype.pptx', 'entries.pptx', 'forged-size.pptx', 'oversized-part.pptx', 'external.pptx', 'outside.pptx')
         folder, registry, location = self.folder_copy(*names)
         before = {path.name: path.read_bytes() for path in folder.iterdir()}
-        conversions, _cache = self.service(registry, deadline=40)
+        conversions, _cache = self.service(registry)
         for name, row in self.items(registry, location).items():
             with self.subTest(name=name):
-                answer = self.settled(conversions, row, seconds=45)
+                answer = self.settled(conversions, row, seconds=document_tools.DEADLINE + 5)
                 self.assertEqual(answer['state'], 'ready', answer)
                 self.assertEqual(answer['notesBytes'], 0)
                 self.assertTrue(self.bytes_of(conversions, row, 'pdf', answer['pdfBytes']).startswith(b'%PDF-'))
