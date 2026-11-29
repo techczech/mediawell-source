@@ -79,9 +79,9 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from itertools import takewhile
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable, Iterator, NamedTuple
 
-from .recognition import is_reading_field, reading_index_entry
+from .recognition import READ_TEXT, is_reading_field, reading_index_entry
 
 import yaml  # PyYAML, declared in pyproject.toml; safe_load only, and anchors/aliases are refused
 
@@ -674,6 +674,14 @@ class Match:
 
 # ---------------------------------------------------------------- record
 
+class ReviewFacts(NamedTuple):
+    kind: str
+    waiting: int
+    pending: tuple
+    accepted: tuple
+    fields: tuple
+
+
 def _proposal_id(field_: str, model: str, provider: str | None, instruction_version: str, input_digest: str) -> str:
     return digest_of('\x1f'.join([field_, model, provider or '', instruction_version, input_digest]))[:20]
 
@@ -983,17 +991,28 @@ class Record:
             del self.meta['proposals']
 
     # -- index view
+    def review_facts(self) -> ReviewFacts:
+        """Counts for the index, Review and coverage, without loading any reading bodies."""
+        entries = self.meta.get('machine', {}).get('entries', {})
+        pending = self.pending_proposals()
+        pending_tasks = Counter(task for proposal in pending if (task := self._task_of(proposal))) if pending else {}
+        accepted_tasks = Counter(task for entry in entries.values() if (task := self._task_of(entry['active']))) if entries else {}
+        fields = tuple(dict.fromkeys(READ_TEXT if is_reading_field(name) else name for name in entries)) if entries else ()
+        return ReviewFacts(self.meta['kind'], len(pending), tuple(sorted(pending_tasks.items())),
+                           tuple(sorted(accepted_tasks.items())), fields)
+
     def row(self, record_path: str) -> IndexRow:
         entries = self.meta.get('machine', {}).get('entries', {})
         active = {key: self.reading_value(entry['active']) for key, entry in entries.items()}
+        facts = self.review_facts()
         return IndexRow(
             fingerprint=self.meta['fingerprint'], path=self.meta['path'], kind=self.meta['kind'],
             work_id=self.meta.get('work_id'), tags=tuple(self.tags), notes=self.notes,
             machine={key: value.get('text', '') for key, value in active.items()},
             readings={key: reading for key, value in active.items() if (reading := reading_index_entry(key, value)) is not None},
-            pending_proposals=len(self.pending_proposals()), record=record_path,
-            pending_tasks=tuple(sorted(Counter(t for t in map(self._task_of, self.pending_proposals()) if t).items())),
-            accepted_by=tuple(sorted(Counter(t for t in (self._task_of(v['active']) for v in entries.values()) if t).items())),
+            pending_proposals=facts.waiting, record=record_path,
+            pending_tasks=facts.pending,
+            accepted_by=facts.accepted,
             rejected_by=tuple(sorted(Counter(t for t in (self._task_of(p) for p in self.proposals
                                                        if p.get('state') == 'rejected' and not p.get('reasked_at')) if t).items())),
             machine_tags=tuple(dict.fromkeys(t for v in entries.values() for t in v['active'].get('tags', ()))))
@@ -1400,7 +1419,7 @@ class RecordStore:
             return False
 
     # -- reading and writing records
-    def _read_doc(self, parts: tuple[str, ...], *, stamped=False):
+    def _read_doc(self, parts: tuple[str, ...]):
         root_fd, parts = self._record_base(parts)
         try:
             try:
@@ -1408,8 +1427,6 @@ class RecordStore:
             except FileNotFoundError:
                 return (None,)
             try:
-                if stamped:
-                    return (_read_file(dir_fd, parts[-1], stamped=True),)
                 return (_read_at(dir_fd, parts[-1]),)
             finally:
                 os.close(dir_fd)
@@ -1433,15 +1450,6 @@ class RecordStore:
         if raw is None:
             return None
         return self._parse_item(parts, raw)
-
-    def read_review_record(self, record: str):
-        """Read the canonical file and take its stamp from the same file descriptor."""
-        parts = tuple(record.split('/'))
-        reading, = self._read_doc(parts, stamped=True)
-        if reading is None:
-            return None
-        stamp, raw = reading
-        return stamp, self._parse_item(parts, raw)
 
     def create(self, identity: ItemIdentity) -> Record:
         """A new, unsaved record for a fingerprinted original. Refused if one already exists on disk."""
@@ -1540,16 +1548,16 @@ class RecordStore:
         """Yield an IndexRow per readable record and a RebuildProblem per unreadable one. Nothing is rewritten or deleted."""
         yield from self._record_rows()
 
-    def _record_rows(self, stats=False, *, change_time=False):
+    def _record_rows(self, stats=False, *, review=None):
         root_fd = self._root_fd()
         try:
-            yield from self._scan(root_fd, (), stats, change_time=change_time)
+            yield from self._scan(root_fd, (), stats, review=review)
         finally:
             os.close(root_fd)
         for folder in sorted(self._beside_folders):
             fd = os.dup(self._fds['folder:' + folder])
             try:
-                yield from self._scan(fd, (folder,), stats, change_time=change_time)
+                yield from self._scan(fd, (folder,), stats, review=review)
             finally:
                 os.close(fd)
 
@@ -1557,19 +1565,20 @@ class RecordStore:
         """Where an item's record is, relative to the store root, as `IndexRow.record` says it."""
         return '/'.join(self._record_parts(rel))
 
-    def record_stats(self, *, change_time=False, watch=lambda: None) -> tuple[dict[str, tuple[int, ...]], tuple[str, ...]]:
+    def record_stats(self) -> tuple[dict[str, tuple[int, int, int]], tuple[str, ...]]:
         """({record path: (size, modified ns, inode)} of every record file `rebuild` would read, without reading one,
-        the folders and files that could not be looked at). Review uses change time instead of modified
-        time to catch same-size edits with restored modification times, and includes the device. A saved
-        record is a new file, so its stamp changes. A caller may retain its knowledge of unseen records."""
+        the folders and files that could not be looked at). A caller may retain its knowledge of unseen records."""
         found, unseen = {}, []
-        for item in self._record_rows(stats=True, change_time=change_time):
-            watch()
+        for item in self._record_rows(stats=True):
             if isinstance(item, RebuildProblem):
                 unseen.append(item.record)
             else:
                 found[item[0]] = item[1]
         return found, tuple(unseen)
+
+    def scan_review(self, read):
+        """Visit canonical files for Review while their checked parent descriptors are open."""
+        yield from self._record_rows(review=read)
 
     def record_stat(self, record: str) -> tuple[int, int, int] | None:
         """`record_stats` for one record path: None if there is no such record file, OSError if it cannot be looked at."""
@@ -1590,7 +1599,7 @@ class RecordStore:
             return None
         return (st.st_size, st.st_mtime_ns, st.st_ino) if stat.S_ISREG(st.st_mode) else None
 
-    def _scan(self, fd: int, prefix: tuple[str, ...], stats: bool = False, *, change_time=False) -> Iterator[IndexRow | RebuildProblem]:
+    def _scan(self, fd: int, prefix: tuple[str, ...], stats: bool = False, *, review=None):
         beside = bool(prefix and prefix[0] in self._beside_folders)
         receipt_files = self._note_receipt_directory('folder:' + prefix[0] if beside else 'root', prefix[1:] if beside else prefix, fd)
         try:
@@ -1611,7 +1620,7 @@ class RecordStore:
                 if entry.is_dir(follow_symlinks=False):
                     sub = _open_dir(name, fd, False)
                     try:
-                        yield from self._scan(sub, prefix + (name,), stats, change_time=change_time)
+                        yield from self._scan(sub, prefix + (name,), stats, review=review)
                     finally:
                         os.close(sub)
                     continue
@@ -1621,6 +1630,14 @@ class RecordStore:
             if not name.endswith('.md') or kind_for(name[:-3]) is None:
                 continue  # not a record name: ordinary files, originals, and .sql never become records
             parts = prefix + (name,)
+            if review is not None:
+                try:
+                    regular = entry.is_file(follow_symlinks=False)
+                except OSError as exc:
+                    yield RebuildProblem(where, f'cannot read: {exc.strerror}')
+                    continue
+                yield review(fd, parts, where) if regular else RebuildProblem(where, 'not a regular file')
+                continue
             if stats:
                 try:
                     st = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -1628,9 +1645,7 @@ class RecordStore:
                     yield RebuildProblem(where, f'cannot read: {exc.strerror}')
                     continue
                 if stat.S_ISREG(st.st_mode):
-                    yield where, _review_stamp(st) if change_time else (st.st_size, st.st_mtime_ns, st.st_ino)
-                elif change_time:
-                    yield RebuildProblem(where, 'not a regular file')
+                    yield where, (st.st_size, st.st_mtime_ns, st.st_ino)
                 continue
             try:
                 if receipt_files is not None:
