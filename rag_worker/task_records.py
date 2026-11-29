@@ -7,7 +7,7 @@ import os
 import time
 
 from .organisation_store import Organisation
-from . import page_xml_import
+from . import page_xml_import, task_ledger
 from .task_execution import NOT_READ
 from .recognition import MAX_TEXT as MAX_RECOGNITION_TEXT, READ_TEXT, is_reading_field, page_of_field, reading_field
 from .task_store import TaskError
@@ -222,18 +222,32 @@ class TaskRecordViews:
         """Count the pending proposals of a Read text task from its current canonical records."""
         if self.tasks.get(taskId)['output']['kind'] != 'read_text':
             raise TaskError('Choose a Read text task.')
-        facts, problems = indexes.review_counts(self.place.vault_id).read(self.store, self._watch)
-        total = None if problems else sum(number for row in facts for task, number in row.pending if task == taskId)
-        self._watch()
-        return {'waitingTotal': total}
+        with task_ledger.review_count_snapshot(self.place.vault_id) as current:
+            if not current():
+                self._watch()
+                return {'waitingTotal': None}
+            facts, problems = indexes.review_counts(self.place.vault_id).read(self.store, self._watch)
+            total = None if problems else sum(number for row in facts for task, number in row.pending if task == taskId)
+            self._watch()
+            return {'waitingTotal': total if current() else None}
 
     def reviewItems(self, taskId, offset=0):
+        reading = self.tasks.get(taskId)['output']['kind'] == 'read_text'
+        if not reading:
+            return self._review_items(taskId, offset)
+        # Even a short first page can look complete while a worker is writing records.
+        with task_ledger.review_count_snapshot(self.place.vault_id) as current:
+            result = self._review_items(taskId, offset)
+            complete = offset == 0 and result['nextOffset'] is None and not result['unreadable']
+            result['waitingTotal'] = len(result['items']) + len(result['blocked']) if complete and current() else None
+            return result
+
+    def _review_items(self, taskId, offset):
         """At most 20 candidates/512 KiB; an explicit cursor also advances within a record.
 
         Cursor revision/path pin the intra-record position. A changed record requires refresh,
         rather than silently skipping a newly pending candidate after a decision or external edit.
         """
-        reading = self.tasks.get(taskId)['output']['kind'] == 'read_text'
         cursor = offset if isinstance(offset, dict) else None
         if cursor is not None:
             if (set(cursor) != {'record', 'proposal', 'path', 'revision'}
@@ -298,10 +312,7 @@ class TaskRecordViews:
                 break
         if not found_cursor:
             raise TaskError('The record changed. Refresh the results.')
-        result = {'items': items, 'blocked': blocked, 'nextOffset': next_offset, 'unreadable': unreadable}
-        if reading:
-            result['waitingTotal'] = count if start == 0 and cursor is None and next_offset is None and not unreadable else None
-        return result
+        return {'items': items, 'blocked': blocked, 'nextOffset': next_offset, 'unreadable': unreadable}
 
     def decideProposal(self, taskId, path, proposalId, action, revision, text=None):
         """Use existing optimistic record writes; bind the decision to task, source and proposal."""
