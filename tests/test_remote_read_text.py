@@ -812,6 +812,7 @@ class PageQuestionDeadline(fixture.PolyscriptorFixture):
     ANSWER = 'The question about sending this page timed out, so nothing was sent.'
     PREPARATION = 'Getting this page ready to send took too long, so nothing was sent.'
     CLOSED = 'The question about sending this page closed before you answered, so nothing was sent.'
+    BUSY = 'Another question was still open, so MultiWell did not ask about sending this page.'
     KEPT = 'A page sent earlier is still recorded, and Resume tries again.'
 
     def waiting_pdf(self):
@@ -860,6 +861,31 @@ class PageQuestionDeadline(fixture.PolyscriptorFixture):
         self.known_slot(run)
         self.finish_pdf(task, run)
 
+    @skipUnless(sys.platform == 'darwin', 'The prepared PDF reader uses macOS PDFKit')
+    def test_closing_question_keeps_an_unconfirmed_send_resumable(self):
+        task, run = self.waiting_pdf()
+        # Model a lost submission reply: the upload and submission happened,
+        # but the process did not record the job ID before the interruption.
+        with indexes.using(VAULT), task_ledger._db() as db:
+            db.execute('UPDATE task_send_items SET job_id=NULL WHERE run_id=? AND sent=1', (run,))
+        self.prepare(ask='askRun', taskId=task, runId=run)
+        closed = self.verb('cancelSend', runId=run)
+        self.assertEqual(closed['state'], 'paused')
+        self.assertIn('without resending', closed['reason'])
+        with indexes.using(VAULT):
+            slot, = task_ledger.send_rows(run)
+            # The previous release could already have saved this stopped state.
+            task_ledger.set_state(run, 'stopped', 'Cancelled. Nothing was sent.')
+        self.assertEqual((slot['sent'], slot['job_id']), (1, None))
+        self.assertEqual(self.verb('status', runId=run)['state'], 'paused')
+        self.server.mode = 'success'
+        resumed, question = self.prepare(ask='askRun', taskId=task, runId=run)
+        self.assertEqual(resumed, run)
+        self.assertEqual(question['subject']['first']['page'], 2)
+        self.confirm(question)
+        self.assertEqual(self.work(run)['done'], 1)
+        self.assertEqual((len(self.server.uploads), len(self.server.submissions)), (2, 2))
+
     def sample_page(self):
         task = self.task(self.add())
         sample, question = self.prepare(taskId=task['id'], sampleTarget={'path': self.path, 'compare': True})
@@ -880,9 +906,20 @@ class PageQuestionDeadline(fixture.PolyscriptorFixture):
         with self.assertRaises(TaskError):
             self.confirm(question)
         self.assertEqual(len(self.server.uploads), 1)
-        fresh, next_question = self.prepare(ask='askRun', **args)
+        retry = dict(taskId=task['id'], runId=run)
+        fresh, next_question = self.prepare(ask='askRun', **retry)
         self.assertNotEqual(fresh, run)
         self.assertNotEqual(next_question['nonce'], question['nonce'])
+        with self.assertRaisesRegex(TaskError, 'already been tried again'):
+            self.verb('askRun', **retry)
+        self.assertEqual(self.verb('status', runId=fresh)['state'], 'asking')
+        closed = self.verb('endQuestion', runId=fresh, cause='busy')['view']
+        self.assertEqual((closed['state'], closed['reason']), ('stopped', self.BUSY))
+        with self.assertRaisesRegex(TaskError, 'already been tried again'):
+            self.verb('askRun', **retry)
+        latest, _ = self.prepare(ask='askRun', taskId=task['id'], runId=fresh)
+        self.assertNotIn(latest, (run, fresh))
+        self.assertEqual(len(self.server.uploads), 1)
 
     def preparing_known_page(self):
         task, sample = self.sample_page()
@@ -939,7 +976,8 @@ class PageQuestionDeadline(fixture.PolyscriptorFixture):
     def test_stop_after_end_still_cancels_known_job(self):
         _, run = self.end_preparing_known_page(*self.preparing_known_page())
         view = self.verb('stop', runId=run)
-        self.assertIn(('DELETE', fixture.JOB_PATH), self.server.requests)
+        self.assertEqual([request for request in self.server.requests if request[0] == 'DELETE'],
+                         [('DELETE', fixture.JOB_PATH)])
         self.assertEqual((view['state'], view['reason']),
                          ('stopped', 'The server cancelled the job. Deletion of the uploaded page could not be confirmed.'))
 

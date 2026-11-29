@@ -47,8 +47,10 @@ QUESTION_CLOSED = 'The question about sending this page closed before you answer
 QUESTION_END_REASONS = {
     'answer': 'The question about sending this page timed out, so nothing was sent.',
     'preparation': 'Getting this page ready to send took too long, so nothing was sent.',
+    'busy': 'Another question was still open, so MultiWell did not ask about sending this page.',
 }
 TIME_SINGLE_PAGE_TASK_QUESTIONS = False
+PAGE_QUESTION_RETRIED = 'This page run has already been tried again. Open the newer run to see its state.'
 MAX_OFFSET = 2 ** 63 - 1            # SQLite's largest integer: a page past it is refused before the query
 
 # An engine restart loses the record of which nonces it gave main.
@@ -99,6 +101,9 @@ class TaskRuns:
         if (run['state'] == 'asking' and run['id'] not in asked_here and _page_flag(run)
                 and ledger.send_state(run['id']) == 'asked'):
             self._settle_question(run, QUESTION_CLOSED)
+            return ledger.run(run['id'])
+        if (run['state'] == 'stopped' and run['reason'] in (SEND_CANCELLED, QUESTION_CLOSED, *QUESTION_END_REASONS.values())
+                and ledger.recover_spent_question(run['id'], run['reason'])):
             return ledger.run(run['id'])
         if run['state'] in ledger.ACTIVE and not self._holds(run['id']):
             # The worker can finish between reading this run and observing its release.
@@ -310,7 +315,10 @@ class TaskRuns:
                     and run['reason'] in (QUESTION_CLOSED, *QUESTION_END_REASONS.values())
                     and ledger.send_state(run['id']) == 'ended' and plan_matches(run, task)):
                 self._free()
-                return self._prepare(ledger.new_run(taskId, 'run', run['plan'], 'preparing'))
+                retry = ledger.retry_page_question(run['id'])
+                if retry is None:
+                    raise TaskError(PAGE_QUESTION_RETRIED)
+                return self._prepare(retry)
         if target is not None:
             return {'asks': False}      # nothing to resume: `run` says why
         self._free()
@@ -386,10 +394,10 @@ class TaskRuns:
             raise TaskError('Choose why the page question closed.')
         run = self._own_run(runId)
         awaiting = run['state'] == 'asking' and ledger.send_state(runId) == 'asked'
-        preparing = cause == 'preparation' and run['state'] in ('preparing', 'asking')
+        preparing = cause in ('preparation', 'busy') and run['state'] in ('preparing', 'asking')
         if _page_flag(run) and (awaiting or preparing):
             self._settle_question(run, QUESTION_END_REASONS[cause])
-            if cause == 'preparation' and self._holds(runId):
+            if preparing and self._holds(runId):
                 # Record the end before signalling the worker, which may take time to stop.
                 self.manager.stop()
         return {'ended': True, 'view': self.status(runId)} | _page_flag(run)

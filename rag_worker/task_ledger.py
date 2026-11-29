@@ -135,6 +135,22 @@ def new_run(task_id, mode, plan, state):
     return run_id
 
 
+def retry_page_question(run_id):
+    """Only the latest stopped run of this sample can start a successor."""
+    retry_id = secrets.token_hex(16)
+    with _db() as db:
+        created = db.execute("""INSERT INTO task_runs(id,task_id,mode,state,plan,created_at)
+            SELECT ?, previous.task_id, previous.mode, 'preparing', previous.plan, ?
+            FROM task_runs previous WHERE previous.id=? AND previous.state='stopped'
+            AND NOT EXISTS (
+                SELECT 1 FROM task_runs newer WHERE newer.task_id=previous.task_id
+                AND newer.mode=previous.mode AND newer.rowid>previous.rowid
+                AND json_extract(newer.plan,'$.vault_id')=json_extract(previous.plan,'$.vault_id')
+                AND json_extract(newer.plan,'$.sample_of') IS json_extract(previous.plan,'$.sample_of')
+            )""", (retry_id, _now(), run_id)).rowcount
+    return retry_id if created else None
+
+
 def run(run_id):
     with _db() as db:
         row = db.execute('SELECT * FROM task_runs WHERE id=?', (run_id,)).fetchone()
@@ -385,9 +401,28 @@ def drop_unsent(run_id, db):
     db.execute('DELETE FROM task_send_items WHERE run_id=? AND sent=0', (run_id,))
 
 
-def _settle_unanswered_known_job(db, run_id, reason):
-    # Resume collects the earlier job after fresh consent for any pages left to send.
-    set_state(run_id, 'paused', reason + ' A page sent earlier is still recorded, and Resume tries again.', db=db)
+def _pause_spent_page(db, run_id, reason):
+    # An unfinished spent slot can be collected by job ID or marked uncertain on Resume.
+    # Cancelled jobs have an empty ID and are no longer recoverable.
+    known = db.execute("""SELECT MAX(job_id IS NOT NULL) FROM task_send_items
+        JOIN task_run_items USING(run_id,seq,candidate)
+        WHERE run_id=? AND task_run_items.state='pending' AND sent=1 AND page_scope IS NOT NULL
+        AND (job_id IS NULL OR job_id<>'')""", (run_id,)).fetchone()[0]
+    if known is None:
+        return False
+    detail = ('A page sent earlier is still recorded, and Resume tries again.' if known else
+              'A page may already have been sent. Resume checks the run without resending that page.')
+    set_state(run_id, 'paused', reason + ' ' + detail, db=db)
+    return True
+
+
+def recover_spent_question(run_id, reason):
+    """An older ledger may have stopped a question despite a spent, unfinished send."""
+    with _db() as db:
+        db.execute('BEGIN IMMEDIATE')
+        stopped = db.execute("""SELECT 1 FROM task_runs JOIN task_send_asks ON task_runs.id=task_send_asks.run_id
+            WHERE task_runs.id=? AND task_runs.state='stopped' AND task_send_asks.state='ended'""", (run_id,)).fetchone()
+        return stopped is not None and _pause_spent_page(db, run_id, reason)
 
 
 def end_question(run_id, reason=None, *, comparison=False):
@@ -398,10 +433,8 @@ def end_question(run_id, reason=None, *, comparison=False):
         drop_unsent(run_id, db)
         if reason is None:  # The person paused a waiting or queued run.
             set_state(run_id, 'paused', db=db)
-        elif db.execute("""SELECT 1 FROM task_send_items JOIN task_run_items USING(run_id,seq,candidate)
-            WHERE run_id=? AND task_run_items.state='pending' AND sent=1 AND page_scope IS NOT NULL AND job_id<>''""",
-                        (run_id,)).fetchone():
-            _settle_unanswered_known_job(db, run_id, reason)
+        elif _pause_spent_page(db, run_id, reason):
+            return
         elif comparison:
             for row in db.execute("SELECT * FROM task_run_items WHERE run_id=? AND state='pending'", (run_id,)).fetchall():
                 finish_item(row, 'failed', reason, db=db)

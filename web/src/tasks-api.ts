@@ -62,8 +62,10 @@ export type RunAnswer = Partial<RunView> & { cancelled?: true; preparing?: true;
 
 export const SEND_DECLINED = 'Cancelled. Nothing was sent.';
 export function pageQuestionAction(reason?: string | null): 'Ask again' | 'Try again' | 'Resume' | undefined {
-  if (reason?.endsWith('A page sent earlier is still recorded, and Resume tries again.')) return 'Resume';
+  if (reason?.endsWith('A page sent earlier is still recorded, and Resume tries again.') ||
+      reason?.endsWith('A page may already have been sent. Resume checks the run without resending that page.')) return 'Resume';
   if (reason === SEND_DECLINED ||
+      reason === 'Another question was still open, so MultiWell did not ask about sending this page.' ||
       reason === 'The question about sending this page timed out, so nothing was sent.' ||
       reason === 'The question about sending this page closed before you answered, so nothing was sent.') return 'Ask again';
   if (reason === 'Getting this page ready to send took too long, so nothing was sent.') return 'Try again';
@@ -379,9 +381,9 @@ function taskOutcome(line: TaskLine, cover: Coverage, open: ProcessAction | null
     status = `Queued${run.reason ? ` · ${run.reason}` : ''}`;
     actions = [{ do: 'pause', label: 'Pause', runId: run.runId }, { do: 'stop', label: 'Stop', runId: run.runId }];
   } else if (line.state === 'paused' && run) {
-    const knownJob = questionAction === 'Resume';
+    const earlierSend = questionAction === 'Resume';
     const resumeThisRun = run.onRequest || (task.output.kind === 'read_text' && typeof run.sent === 'number' && run.sent > 0);
-    status = `Paused · ${count(run.done)} of ${count(run.total)} kept${knownJob ? ` · ${run.reason}` : ''}`;
+    status = `Paused · ${count(run.done)} of ${count(run.total)} kept${earlierSend ? ` · ${run.reason}` : ''}`;
     actions = [{ do: 'resume', label: 'Resume', taskId: task.id, ...(resumeThisRun ? { runId: run.runId } : {}) },
       { do: 'stop', label: 'Stop', runId: run.runId }];
   } else if (run?.state === 'stopped' && run.reason && run.reason !== SEND_DECLINED && questionAction) {
