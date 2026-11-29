@@ -351,6 +351,7 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
   const live = !!open || reading.state === 'text';
   const pdf = documentFormat(item.name) === 'pdf';
   const figuresReader = pdf && open && showFigures ? open.reader : null;
+  useEffect(() => () => figuresReader?.figurePreviews.close(), [figuresReader]);
   const focus = figuresReader && figureFocus?.figure.page === shown ? figureFocus : null;
   return <div ref={view} className="do" tabIndex={-1} onKeyDown={key} role="group" aria-label="Document">
     {notices}

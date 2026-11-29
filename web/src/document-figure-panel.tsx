@@ -10,7 +10,7 @@ export function FigurePanel({ reader, page, name, selected, onPick }: {
   const [result, setResult] = useState<Result>(null);
   useEffect(() => {
     const stop = new AbortController();
-    void reader.figures(page, stop.signal).then(
+    void reader.figurePreviews.read(page, stop.signal).then(
       figures => { if (!stop.signal.aborted) setResult(figures); },
       () => { if (!stop.signal.aborted) setResult('unavailable'); },
     );
