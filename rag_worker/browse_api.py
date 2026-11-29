@@ -290,6 +290,10 @@ async def task(request: Request):
     if body.verb == 'reviewCount':
         return await _while_connected(request, lambda cancelled: handle(
             manager, place, body.verb, body.args, cancelled=cancelled))
+    if body.verb in ('askStatus', 'endQuestion'):
+        # A request abandoned while it waits for control must not change a later question.
+        return await _while_connected(request, lambda cancelled: safe_control(
+            lambda: None if cancelled() else handle(manager, place, body.verb, body.args)))
     if body.verb in READ_ONLY_VERBS:
         return await run_in_threadpool(_unlocked, lambda: handle(manager, place, body.verb, body.args))
     return await run_in_threadpool(safe_control, lambda: handle(manager, place, body.verb, body.args))

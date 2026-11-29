@@ -10,7 +10,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
-import { ALL_KINDS, MW_NAMES, count, isSpeechModel, kindOfPath, kindsOfScope, noun, suffix, taskBridge, unitOf, type Coverage, type DesktopModelRow, type Kind, type OfferedModel, type TaskBridge, type TaskRow, type TaskSpec } from './tasks-api';
+import { ALL_KINDS, MW_NAMES, count, pageQuestionAction, isSpeechModel, kindOfPath, kindsOfScope, noun, suffix, taskBridge, unitOf, type Coverage, type DesktopModelRow, type Kind, type OfferedModel, type RunAnswer, type TaskBridge, type TaskRow, type TaskSpec } from './tasks-api';
 import { runGone, vaultRefusal } from './vault-api';
 import { TaskPreparation, preparationAvailable } from './task-preparation';
 import { ReadTextModelPicker } from './read-text-model-picker';
@@ -128,7 +128,8 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
   const [sample, setSample] = useState<Sample | null>(null);
   const [readingSample, setReadingSample] = useState<{ target: RecognitionSampleSource; primary: TaskSpec['model']; task: TaskRow } | null>(null);
   const [chosenReading, setChosenReading] = useState<TaskSpec['model'] | null>(null);
-  const [declinedModel, setDeclinedModel] = useState<TaskSpec['model'] | null>(null);
+  const [declined, setDeclined] = useState<{ model: TaskSpec['model']; reason?: string } | null>(null);
+  const [pageRunAnswer, setPageRunAnswer] = useState<RunAnswer | null>(null);
   const [sampleId, setSampleId] = useState<string | null>(null), [alternative, setAlternative] = useState('');
   const alive = useRef(true), locked = useRef(false);
   const comparisonRun = useRef<string | null>(null);
@@ -151,7 +152,14 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
     if (!sampleId || sample?.runId === sampleId && ['finished', 'stopped', 'refused'].includes(sample.state)) return;
     let current = true;
     const load = async () => {
-      try { const value = await bridge.sampleResults(vault, sampleId); if (current) { setSample(value); setDeclinedModel(null); } } catch (e) {
+      try {
+        const value = await bridge.sampleResults(vault, sampleId);
+        if (current) {
+          setSample(value);
+          // A lost endQuestion reply can leave an inert ask in the engine.
+          if (value.state !== 'asking' && value.state !== 'preparing') setDeclined(null);
+        }
+      } catch (e) {
         if (!current) return;
         // A sample that is gone, or not this vault's, does not come back: stop asking and show none of its old results.
         if (runGone(e)) { setSampleId(null); setSample(null); }
@@ -250,7 +258,8 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
     if (recognition && sampleTarget) {
       comparisonRun.current = started.runId;
       setChosenReading(null);
-      setDeclinedModel(started.cancelled ? task.model : null);
+      setDeclined(started.cancelled ? { model: task.model, reason: started.reason ?? undefined } : null);
+      setPageRunAnswer(null);
       setReadingSample({ target: sampleTarget, primary: task.model, task });
     }
     setSampleId(started.runId);
@@ -265,8 +274,8 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
   if (readingSample) {
     const pending = !!sampleId && (!sample || ['preparing', 'asking', 'starting', 'running', 'queued', 'waiting'].includes(sample.state));
     return <RecognitionSample onCommands={onCommands} sample={sample} target={readingSample.target} primary={readingSample.primary}
-      original={original} offers={eligibleModels} selected={chosenReading} busy={busy} pending={pending} declinedModel={declinedModel} error={error}
-      choose={model => { setChosenReading(model); setSpec(current => ({ ...current, model })); }}
+      original={original} offers={eligibleModels} selected={chosenReading} busy={busy} pending={pending} declinedModel={declined?.model ?? null} declinedReason={declined?.reason} pageRunNotice={pageRunAnswer?.reason} error={error}
+      choose={model => { setPageRunAnswer(null); setChosenReading(model); setSpec(current => ({ ...current, model })); }}
       compare={model => void act(async () => {
         if (!sampleId) return;
         const { task } = readingSample;
@@ -277,11 +286,11 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
           setChosenReading(null);
           setSpec(current => ({ ...current, model: readingSample.primary }));
         }
-        setDeclinedModel(started.cancelled ? model : null);
+        setDeclined(started.cancelled ? { model, reason: started.reason ?? undefined } : null);
         const updated = await bridge.sampleResults(vault, sampleId);
         if (alive.current) {
           setSample(updated);
-          setDeclinedModel(null);
+          if (!started.timedOut || updated.items.some(item => item.reason === started.reason)) setDeclined(null);
         }
       })}
       back={() => void act(async () => {
@@ -307,8 +316,13 @@ function TaskForm({ fixedOutput, localOnlyLocked, vault, vaultName, choice, star
         if (!sampleId || !chosenReading) return;
         const task = await persist();
         if (!alive.current) return;
-        const began = await bridge.run(vault, task.id, { sampleRunId: sampleId });
-        if (alive.current && !began.cancelled) {
+        const resumeId = pageRunAnswer?.state === 'paused' && pageQuestionAction(pageRunAnswer.reason) === 'Resume'
+          ? pageRunAnswer.runId : undefined;
+        const began = await bridge.run(vault, task.id, resumeId ?? { sampleRunId: sampleId });
+        if (!alive.current) return;
+        if (began.cancelled) {
+          setPageRunAnswer(pageQuestionAction(began.reason) ? began : null);
+        } else {
           comparisonRun.current = null;
           go({ at: 'running', taskId: task.id, runId: began.runId });
         }

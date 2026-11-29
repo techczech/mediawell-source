@@ -58,7 +58,16 @@ export type Offers = { models: OfferedModel[]; states: Record<string, string>; w
 export type Service = { id: string; company: string; key: boolean };
 export type Shelf = Offers & { services: Service[] };
 /** What `run` answers: the run's view, or that the person said no to the native question. */
-export type RunAnswer = Partial<RunView> & { cancelled?: true; preparing?: true };
+export type RunAnswer = Partial<RunView> & { cancelled?: true; preparing?: true; timedOut?: true };
+
+export const SEND_DECLINED = 'Cancelled. Nothing was sent.';
+export function pageQuestionAction(reason?: string | null): 'Ask again' | 'Try again' | 'Resume' | undefined {
+  if (reason?.endsWith('A page sent earlier is still recorded, and Resume tries again.')) return 'Resume';
+  if (reason === SEND_DECLINED ||
+      reason === 'The question about sending this page timed out, so nothing was sent.' ||
+      reason === 'The question about sending this page closed before you answered, so nothing was sent.') return 'Ask again';
+  if (reason === 'Getting this page ready to send took too long, so nothing was sent.') return 'Try again';
+}
 
 export type TaskBridge = {
   list(vault: string): Promise<TaskRow[]>;
@@ -362,6 +371,7 @@ function taskOutcome(line: TaskLine, cover: Coverage, open: ProcessAction | null
     : `${line.modelName} · ${line.leaves ?? (line.state === 'waiting' && task.model.source === 'multiwell' ? 'not on this Mac yet' : 'on this Mac')}`;
   const taskOpen: ProcessAction = open ?? { do: 'task', label: `Open ${task.name}`, taskId: task.id };
   let status: string, actions: ProcessAction[];
+  const questionAction = pageQuestionAction(run?.reason);
   if (line.state === 'running' && run) {
     status = `${count(run.done)} of ${count(run.total)} complete${run.failed ? ` · ${count(run.failed)} failed` : ''}`;
     actions = [{ do: 'pause', label: 'Pause', runId: run.runId }, { do: 'stop', label: 'Stop', runId: run.runId }];
@@ -369,8 +379,14 @@ function taskOutcome(line: TaskLine, cover: Coverage, open: ProcessAction | null
     status = `Queued${run.reason ? ` · ${run.reason}` : ''}`;
     actions = [{ do: 'pause', label: 'Pause', runId: run.runId }, { do: 'stop', label: 'Stop', runId: run.runId }];
   } else if (line.state === 'paused' && run) {
-    status = `Paused · ${count(run.done)} of ${count(run.total)} kept`;
-    actions = [{ do: 'resume', label: 'Resume', taskId: task.id }, { do: 'stop', label: 'Stop', runId: run.runId }];
+    const knownJob = questionAction === 'Resume';
+    const resumeThisRun = run.onRequest || (task.output.kind === 'read_text' && typeof run.sent === 'number' && run.sent > 0);
+    status = `Paused · ${count(run.done)} of ${count(run.total)} kept${knownJob ? ` · ${run.reason}` : ''}`;
+    actions = [{ do: 'resume', label: 'Resume', taskId: task.id, ...(resumeThisRun ? { runId: run.runId } : {}) },
+      { do: 'stop', label: 'Stop', runId: run.runId }];
+  } else if (run?.state === 'stopped' && run.reason && run.reason !== SEND_DECLINED && questionAction) {
+    status = run.reason;
+    actions = [{ do: 'resume', label: questionAction, taskId: task.id, runId: run.runId }];
   } else if (line.state === 'waiting') {
     status = `Waiting: ${line.waitingFor ?? 'the reason was not reported'}`;
     actions = [{ do: 'task', label: 'Review task', taskId: task.id }];

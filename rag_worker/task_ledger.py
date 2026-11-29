@@ -9,7 +9,7 @@ These tables are not catalogue content, so writing them is not the second writer
 docs/plans/2026-10-31-mediawell-screen-redesign/note-22-one-index-per-vault-obstacles.md rules out.
 The worker writes a run while it holds the job; the engine writes one only when no worker has it.
 """
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 import json
 import secrets
 import sqlite3
@@ -37,7 +37,7 @@ SCHEMA = (
     'CREATE INDEX IF NOT EXISTS task_measure_model ON task_measures(model, kind)',
     'CREATE TABLE IF NOT EXISTS task_seen (task_id TEXT NOT NULL, path TEXT NOT NULL, PRIMARY KEY (task_id, path))',
     # What one launch of a run may send: prepared by a worker, asked, granted, then live while a
-    # worker holds it. The nonce is only its digest. A resumed run asks again, and that replaces all of this.
+    # worker holds it. The nonce is only its digest. Ending a question keeps spent page slots.
     'CREATE TABLE IF NOT EXISTS task_send_asks (run_id TEXT PRIMARY KEY, nonce TEXT NOT NULL, binding TEXT NOT NULL, state TEXT NOT NULL, left_out TEXT NOT NULL, at TEXT NOT NULL)',
     '''CREATE TABLE IF NOT EXISTS task_send_items (
         run_id TEXT NOT NULL, seq INTEGER NOT NULL, candidate INTEGER NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL,
@@ -160,12 +160,14 @@ def runs(task_id=None, states=None, mode=None, vault_id=None, *, include_legacy=
         return [_run(row) for row in db.execute(query + ' ORDER BY rowid', values)]
 
 
-def set_state(run_id, state, reason=None, *, keep_comparison=False):
+def set_state(run_id, state, reason=None, *, keep_comparison=False, unless_question_ended=False, db=None):
     finished = _now() if state in ('finished', 'stopped', 'refused') else None
-    with _db() as db:
-        db.execute('UPDATE task_runs SET state=?,reason=?,finished_at=? WHERE id=?', (state, reason, finished, run_id))
-        if state in ('stopped', 'refused') and not keep_comparison:
-            db.execute('DELETE FROM task_comparison_page WHERE run_id=?', (run_id,))
+    with (_db() if db is None else nullcontext(db)) as connection:
+        changed = connection.execute("""UPDATE task_runs SET state=?,reason=?,finished_at=? WHERE id=?
+            AND (NOT ? OR NOT EXISTS (SELECT 1 FROM task_send_asks WHERE run_id=? AND state='ended'))""",
+                                     (state, reason, finished, run_id, unless_question_ended, run_id)).rowcount
+        if changed and state in ('stopped', 'refused') and not keep_comparison:
+            connection.execute('DELETE FROM task_comparison_page WHERE run_id=?', (run_id,))
 
 
 def set_trigger(run_id, trigger):
@@ -174,11 +176,13 @@ def set_trigger(run_id, trigger):
         db.execute('UPDATE task_runs SET plan=? WHERE id=?', (json.dumps(json.loads(row['plan']) | {'trigger': trigger}), run_id))
 
 
-def plan_items(run_id, entries, candidates, seen_task=None):
+def plan_items(run_id, entries, candidates, seen_task=None, *, unless_question_ended=False):
     """The items of a run, once: a resumed run keeps the plan it made. For a run on new files, the
     same transaction counts them as seen, so they cannot start a second run."""
     with _db() as db:
         db.execute('BEGIN IMMEDIATE')
+        if unless_question_ended and _question_ended(db, run_id):
+            return
         run = db.execute('SELECT planned,plan FROM task_runs WHERE id=?', (run_id,)).fetchone()
         if run['planned']:
             return
@@ -282,10 +286,16 @@ def drop_comparison_page(run_id):
         db.execute('DELETE FROM task_comparison_page WHERE run_id=?', (run_id,))
 
 
+def _question_ended(db, run_id):
+    return db.execute("SELECT 1 FROM task_send_asks WHERE run_id=? AND state='ended'", (run_id,)).fetchone() is not None
+
+
 def prepared_send(run_id, rows, left_out):
-    """Replace the question. A matching spent page retains its provider IDs."""
+    """Publish the question and its run state together. A spent page retains its provider IDs."""
     with _db() as db:
         db.execute('BEGIN IMMEDIATE')
+        if _question_ended(db, run_id):
+            return
         before = {(row['seq'], row['candidate']): dict(row)
                   for row in db.execute('SELECT * FROM task_send_items WHERE run_id=? AND sent=1 AND page_scope IS NOT NULL', (run_id,))}
         drop_send(run_id, db)
@@ -300,6 +310,7 @@ def prepared_send(run_id, rows, left_out):
                         row['fingerprint'], row.get('content_digest'), row.get('page_scope'),
                         row.get('sent', 0),
                         row.get('image_id'), row.get('job_id'), row.get('submission_rejected', 0)))
+        set_state(run_id, 'asking', db=db)
 
 
 def revoke_page_grant(run_id):
@@ -368,6 +379,43 @@ def drop_send(run_id, db=None):
             return drop_send(run_id, opened)
     db.execute('DELETE FROM task_send_asks WHERE run_id=?', (run_id,))
     db.execute('DELETE FROM task_send_items WHERE run_id=?', (run_id,))
+
+
+def drop_unsent(run_id, db):
+    db.execute('DELETE FROM task_send_items WHERE run_id=? AND sent=0', (run_id,))
+
+
+def _settle_unanswered_known_job(db, run_id, reason):
+    # Resume collects the earlier job after fresh consent for any pages left to send.
+    set_state(run_id, 'paused', reason + ' A page sent earlier is still recorded, and Resume tries again.', db=db)
+
+
+def end_question(run_id, reason=None, *, comparison=False):
+    """Close and settle together. The worker may not have created its ask row yet."""
+    with _db() as db:
+        db.execute("""INSERT INTO task_send_asks VALUES(?,?,?,'ended','[]',?)
+            ON CONFLICT(run_id) DO UPDATE SET state='ended',nonce='',binding=''""", (run_id, '', '', _now()))
+        drop_unsent(run_id, db)
+        if reason is None:  # The person paused a waiting or queued run.
+            set_state(run_id, 'paused', db=db)
+        elif db.execute("""SELECT 1 FROM task_send_items JOIN task_run_items USING(run_id,seq,candidate)
+            WHERE run_id=? AND task_run_items.state='pending' AND sent=1 AND page_scope IS NOT NULL AND job_id<>''""",
+                        (run_id,)).fetchone():
+            _settle_unanswered_known_job(db, run_id, reason)
+        elif comparison:
+            for row in db.execute("SELECT * FROM task_run_items WHERE run_id=? AND state='pending'", (run_id,)).fetchall():
+                finish_item(row, 'failed', reason, db=db)
+            set_state(run_id, 'finished', reason, db=db)
+        else:
+            begun = db.execute("SELECT 1 FROM task_run_items WHERE run_id=? AND state<>'pending'", (run_id,)).fetchone()
+            set_state(run_id, 'paused' if begun else 'stopped', reason, db=db)
+
+
+def asks_with(run_id, nonce):
+    """Whether this digest answers the question currently open for this run."""
+    with _db() as db:
+        return db.execute("SELECT 1 FROM task_send_asks WHERE run_id=? AND state='asked' AND nonce=? AND nonce<>''",
+                          (run_id, nonce)).fetchone() is not None
 
 
 def grant_send(run_id, nonce, binding):
@@ -468,10 +516,10 @@ def pending(run_id):
             "SELECT * FROM task_run_items WHERE run_id=? AND state='pending' ORDER BY seq,candidate", (run_id,))]
 
 
-def finish_item(row, state, reason=None, result=None):
-    with _db() as db:
-        db.execute(f"UPDATE task_run_items SET state=?,reason=?,result=?,attempt=CASE WHEN ? = 'pending' THEN NULL ELSE {NEXT_ATTEMPT} END WHERE run_id=? AND seq=? AND candidate=?",
-                   (state, reason, None if result is None else json.dumps(result), state, row['run_id'], row['seq'], row['candidate']))
+def finish_item(row, state, reason=None, result=None, *, db=None):
+    with (_db() if db is None else nullcontext(db)) as connection:
+        connection.execute(f"UPDATE task_run_items SET state=?,reason=?,result=?,attempt=CASE WHEN ? = 'pending' THEN NULL ELSE {NEXT_ATTEMPT} END WHERE run_id=? AND seq=? AND candidate=?",
+                           (state, reason, None if result is None else json.dumps(result), state, row['run_id'], row['seq'], row['candidate']))
 
 
 def counts(run_id):
