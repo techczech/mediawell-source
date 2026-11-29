@@ -116,7 +116,8 @@ function useTriageQueue(vault: string, taskId: string, after: () => void, readin
     }
     if (!alive.current) return undefined;
     const fresh = entriesOf(page);
-    if (reading && refreshCount) {
+    // Direct entry can load the queue before the task list identifies it as Read text.
+    if (refreshCount) {
       const legacy = page.waitingTotal === undefined && from === 0 && page.nextOffset == null && !page.unreadable
         ? fresh.length + (page.blocked?.length ?? 0) : null;
       setCountBasis({ inline: page.waitingTotal ?? null, legacy });
