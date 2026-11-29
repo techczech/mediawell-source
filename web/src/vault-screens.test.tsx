@@ -54,7 +54,7 @@ const itemOf = (locationId: string, serial: number, n: number) => {
   const named = locations.get(locationId)!.names?.[n];
   const kind = named ? KIND_OF[named.split('.').pop()!] : KINDS[n % KINDS.length];
   return { locationId, itemId: hex(serial * 1000 + n), revision: hex(n + 1, 64), name: named ?? `${locations.get(locationId)!.name} ${kind === 'image' ? 'picture' : kind} ${n + 1}.${kind === 'image' ? 'jpg' : kind === 'video' ? 'mp4' : kind === 'audio' ? 'm4a' : 'pdf'}`, folder: '', kind,
-    availability: 'available', sizeBytes: named === 'Notes.pdf' ? madePdf.length : 2000 + n, width: kind === 'image' ? 480 : null, height: kind === 'image' ? 320 : null, duration: kind === 'video' ? 3125 : kind === 'audio' ? 1700 : null, catalogueId: null, previewState: kind === 'image' ? 'not-prepared' : 'unsupported' };
+    availability: 'available', sizeBytes: (named ? coverPdfs.get(named)?.length : undefined) ?? (named === 'Notes.pdf' ? madePdf.length : 2000 + n), width: kind === 'image' ? 480 : null, height: kind === 'image' ? 320 : null, duration: kind === 'video' ? 3125 : kind === 'audio' ? 1700 : null, catalogueId: null, previewState: kind === 'image' ? 'not-prepared' : 'unsupported' };
 };
 const stateOf = (id: string) => { const l = locations.get(id)!; return { locationId: id, engineEpoch: 'epoch-1', name: l.name, displayPath: l.path, discovery: 'complete', inventoryComplete: true, foundCount: l.items, foundBytes: l.items * 2000, skipped: 0, limitReached: false }; };
 
@@ -159,6 +159,8 @@ window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
   if (m) return respond({ locationId: m[1], engineEpoch: 'epoch-1', root: files.away.has(m[1]) ? 'unavailable' : 'available' });
   m = url.match(/^\/api\/browse\/locations\/([0-9a-f]{32})$/);
   if (m) return locations.has(m[1]) ? respond(stateOf(m[1])) : respond({ detail: 'Unknown folder.' }, 404);
+  const cover = coverFetch(url);
+  if (cover) return cover;
   const evidence = await sourceFetch(url);
   if (evidence) return evidence;
   if (/^\/api\/browse\/items\/.+\/preview/.test(url)) return new Response(decodeURIComponent(art('preview', '#cfdfdf').replace('data:image/svg+xml,', '')), { headers: { 'Content-Type': 'image/svg+xml' } });
@@ -287,10 +289,10 @@ const scopeTick = async (name: string) => { (scopeBox(name)!.querySelector('inpu
 // ---- Opening an item (ticket 16): a real PDF and a silent recording for the viewers, and Explore results with anchors ----
 // Notes.pdf is five made-up pages; Interview-01.wav plays a silent tone from memory, so the moment 12:40 can be reached.
 const MOMENT = 760, PAGE = 3;
-const madePdf = (() => {
-  const pages = 5, objects = ['<</Type/Catalog/Pages 2 0 R>>', `<</Type/Pages/Kids[${Array.from({ length: pages }, (_, i) => `${4 + i * 2} 0 R`).join(' ')}]/Count ${pages}>>`, '<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>'];
+const makePdf = (first = '', pages = 5) => {
+  const objects = ['<</Type/Catalog/Pages 2 0 R>>', `<</Type/Pages/Kids[${Array.from({ length: pages }, (_, i) => `${4 + i * 2} 0 R`).join(' ')}]/Count ${pages}>>`, '<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/WinAnsiEncoding>>'];
   for (let page = 1; page <= pages; page++) {
-    const words = `BT /F1 26 Tf 72 760 Td (Field notes) Tj ET BT /F1 14 Tf 72 720 Td (Made-up words on page ${page} of five.) Tj ET`;
+    const words = (page === 1 ? first : '') + `BT /F1 26 Tf 72 760 Td (Field notes) Tj ET BT /F1 14 Tf 72 720 Td (Made-up words on page ${page} of five.) Tj ET`;
     objects.push(`<</Type/Page/Parent 2 0 R/MediaBox[0 0 595 842]/Resources<</Font<</F1 3 0 R>>>>/Contents ${4 + (page - 1) * 2 + 1} 0 R>>`, `<</Length ${words.length}>>\nstream\n${words}\nendstream`);
   }
   let out = '%PDF-1.7\n';
@@ -298,7 +300,32 @@ const madePdf = (() => {
   const xref = out.length;
   out += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map(at => `${String(at).padStart(10, '0')} 00000 n \n`).join('')}trailer\n<</Size ${objects.length + 1}/Root 1 0 R>>\nstartxref\n${xref}\n%%EOF\n`;
   return out;
-})();
+};
+const madePdf = makePdf();
+const coverPdfs = new Map([
+  ['Red.pdf', makePdf('1 0 0 rg 0 0 595 842 re f 0 g\n', 2)],
+  ['Blue.pdf', makePdf('0 0 1 rg 0 0 595 842 re f 0 g\n', 3)],
+  ['Broken.pdf', '%PDF-1.7\nNo pages here.'],
+  ['Missing.pdf', madePdf],
+]);
+const coverReads = new Set<string>();
+let coverChanged = false;
+function coverFetch(url: string) {
+  const path = url.match(/^\/api\/browse\/items\/([0-9a-f]{32})\/([0-9a-f]{32})(\/read)?\?/);
+  const folder = path && locations.get(path[1]);
+  if (!path || !folder || folder.name !== 'Cover samples') return null;
+  const index = Number(BigInt('0x' + path[2]) - BigInt(folder.serial * 1000));
+  const row = itemOf(path[1], folder.serial, index);
+  const bytes = coverPdfs.get(row.name);
+  if (!bytes) return null;
+  const availability = row.name === 'Missing.pdf' ? 'missing' : row.name === 'Red.pdf' && coverChanged ? 'changed' : 'available';
+  if (!path[3]) return respond({ ...row, availability });
+  coverReads.add(row.name);
+  if (availability !== 'available') return respond({ detail: 'The source is no longer available.' }, 409);
+  const query = new URLSearchParams(url.split('?')[1]), offset = Number(query.get('offset'));
+  const part = bytes.slice(offset, offset + Number(query.get('length')));
+  return respond({ ...row, mime: 'application/pdf', offset, length: part.length, sizeBytes: bytes.length, eof: offset + part.length >= bytes.length, data: btoa(part) });
+}
 let silence: string | null = null;
 const silentWav = () => {
   if (silence) return silence;
@@ -949,6 +976,40 @@ async function checks() {
   /** Back out of a viewer, Explore or Process to Your vaults, whatever the section left open. */
   const outToHome = async () => { for (let step = 0; step < 4 && !q('.vs-name'); step++) { if (!q('.vf-places') && !q('.aw-back')) break; if (q('.vf-places button[aria-pressed=true]')?.textContent !== 'Files' && q('.vf-places')) byText('.vf-places button', 'Files')?.click(); else q('.aw-back')?.click(); await delay(80); } };
   const sourceSection = (name: string, run: () => Promise<void>) => filesSection(name, async () => { plantSources(); try { await run(); } finally { await outToHome(); } });
+
+  await sourceSection('Folder PDF covers follow the visible, checked source', async () => {
+    const names = ['Broken.pdf', 'Missing.pdf', 'Red.pdf', ...Array.from({ length: 120 }, (_, i) => `Fixture ${i}.jpg`), 'Blue.pdf'];
+    specs.push({ ...picsSpec(names.length), folders: [{ name: 'Cover samples', path: '/invented/covers', disk: null, items: names.length, names }] });
+    pdfjsBeside();
+    coverReads.clear();
+    coverChanged = false;
+    await refreshHome();
+    await click('.vs-card', 'My pics', false);
+    const image = (name: string) => tile(name)?.querySelector('img');
+    const colour = async (name: string) => {
+      const img = await until(() => { const found = image(name); return found?.naturalWidth ? found : null; }, `decoded first-page cover of ${name}`, 7000);
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 1;
+      const context = canvas.getContext('2d')!;
+      context.drawImage(img!, 0, 0, 1, 1);
+      return [...context.getImageData(0, 0, 1, 1).data].slice(0, 3).map(channel => channel > 200 ? 255 : 0);
+    };
+    same(await colour('Red.pdf'), [255, 0, 0], 'the first visible document shows its red first page');
+    check(coverReads.has('Broken.pdf') && !image('Broken.pdf') && !image('Missing.pdf') && !!tile('Missing.pdf'), 'failed previews leave usable placeholders and the next PDF still draws');
+    check(!coverReads.has('Blue.pdf'), 'a PDF below the grid viewport has not been read');
+    const grid = q('.mw-gallery-scroll')!;
+    grid.scrollTop = grid.scrollHeight;
+    same(await colour('Blue.pdf'), [0, 0, 255], 'scrolling to the second document draws its blue first page');
+    await openTile('Blue.pdf');
+    await until(() => text('.do-cap') === 'Blue.pdf, page 1 of 3', 'the second tile opens its own document', 10000);
+    q('.aw-back')!.click();
+    await until(() => q('.mw-gallery-scroll'), 'return to Folder');
+    q('.mw-gallery-scroll')!.scrollTop = 0;
+    await colour('Red.pdf');
+    coverChanged = true;
+    await until(() => tile('Red.pdf')?.textContent?.includes('Changed since listed') && !image('Red.pdf'), 'same listed revision loses its cached cover when the source changes', 14000);
+    check(!!tile('Red.pdf'), 'a changed PDF still has a tile');
+  });
 
   await sourceSection('leaving Explore cancels its pending File names search', async () => {
     await intoPics();
