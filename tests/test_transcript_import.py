@@ -46,10 +46,13 @@ class LegacyTranscriptPreview(fixture.Base):
             row('duplicate.wav', legacy(duplicate)),
             row('duplicate.wav', legacy(duplicate, engine='Another producer')),
         ]
+        # On a case-insensitive volume the alias opens the same bytes, but it is not the
+        # stored relative path that the normal recording screen uses to find its record.
+        rows.append(row('Talks/interview.wav', legacy(original)))
         preview = self.verb('previewTranscripts', rows=rows)
         self.assertEqual([item['row'] for item in preview['rows']], list(range(len(rows))))
         self.assertEqual([item['status'] for item in preview['rows']], [
-            'matched', 'ambiguous', 'missing', 'malformed', 'missing', 'malformed', 'ambiguous', 'ambiguous',
+            'matched', 'ambiguous', 'missing', 'malformed', 'missing', 'malformed', 'ambiguous', 'ambiguous', 'missing',
         ])
         matched = preview['rows'][0]
         self.assertEqual(matched['path'], f'{fixture.ONE}/talks/interview.wav')

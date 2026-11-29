@@ -9,6 +9,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 import re
 import time
 
@@ -18,7 +19,7 @@ from .task_models import ItemFailed
 from .task_records import FINGERPRINT_LIMIT, _NotChecked, _bounded_fingerprint
 from .task_store import TaskError
 from .timed_transcript import legacy_vtt
-from .vault_record import ContainmentError, ItemIdentity, RecordError, check_rel, kind_for
+from .vault_record import ContainmentError, ItemIdentity, RecordError, _open_dir, check_rel, kind_for
 
 MAX_ROWS = 16
 MAX_JSON_BYTES = 1024 * 1024
@@ -76,6 +77,28 @@ def _legacy(row):
     return path, kind_for(parts[-1]), fingerprint, engine, transcript.get('cues'), hashlib.sha256(data).hexdigest()
 
 
+def _exact_path(store, path, deadline):
+    """Require the directory-entry spelling the vault uses for its item record."""
+    directory, names = store._source(check_rel(path))
+    try:
+        for index, name in enumerate(names):
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if time.monotonic() > deadline:
+                        raise _NotChecked
+                    if entry.name == name:
+                        break
+                else:
+                    return False
+            if index + 1 < len(names):
+                child = _open_dir(name, directory, False)
+                os.close(directory)
+                directory = child
+        return True
+    finally:
+        os.close(directory)
+
+
 def _match(store, row, watch, deadline):
     try:
         relative_path, kind, fingerprint, engine, cues, json_sha = _legacy(row)
@@ -90,6 +113,8 @@ def _match(store, row, watch, deadline):
         try:
             before = store.file_key(path)
             digest, size = _bounded_fingerprint(store, path, FINGERPRINT_LIMIT, deadline)
+            if digest == fingerprint and not _exact_path(store, path, deadline):
+                continue
             if store.file_key(path) != before:
                 raise _NotChecked
         except FileNotFoundError:
