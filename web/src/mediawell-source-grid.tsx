@@ -3,6 +3,7 @@ import { documentFormat } from '../../shared/document-read.mjs';
 import { File, FileText, Film, Image as ImageIcon, Music } from 'lucide-react';
 import type { CollectionItem } from './mediawell-browse-state';
 import { PreviewQueue } from './mediawell-browse-previews';
+import { PDF_COVER_UNAVAILABLE, useFolderPdfCover } from './folder-pdf-cover';
 import { anchorAt, columnsFor, scrollToIndex, topFor, windowRange, type Geometry } from './mediawell-browse-window';
 import type { GalleryPosition } from './mediawell-browse-state';
 import { stamp } from './session-types';
@@ -62,26 +63,30 @@ export function usePreview(queue: PreviewQueue, id: string, url: string | null) 
 /** What a click on a card asks for: Command toggles, Shift extends a range, a plain click selects. */
 export type CardClick = { id: string; toggle: boolean; extend: boolean };
 
-function Card({ item, queue, selected, active, tab, rootUnavailable, length, caption, onClick, onOpen }: {
-  item: CollectionItem; queue: PreviewQueue; selected: boolean; active: boolean; tab: boolean; rootUnavailable: boolean; length: boolean;
+function Card({ item, queue, covers, selected, active, tab, rootUnavailable, length, caption, onClick, onOpen }: {
+  item: CollectionItem; queue: PreviewQueue; covers?: PreviewQueue; selected: boolean; active: boolean; tab: boolean; rootUnavailable: boolean; length: boolean;
   caption: string | null; onClick: (click: CardClick) => void; onOpen: (id: string) => void;
 }) {
-  const preview = usePreview(queue, item.id, item.previewUrl);
+  const picture = usePreview(queue, item.id, item.previewUrl);
+  const cover = useFolderPdfCover(covers, item);
+  const preview = cover.wanted ? cover.result : picture;
   // A picture the browser cannot decode or is not allowed to show falls back to the placeholder, never the broken-image glyph.
   const [brokenUrl, setBrokenUrl] = useState<string | null>(null);
   const shown = preview?.state === 'ready' && preview.url !== brokenUrl ? preview : null;
   const failed = preview?.state === 'failed' || (preview?.state === 'ready' && !shown);
-  const note = shown ? null : previewNote(item, failed, rootUnavailable, preview?.state === 'failed' ? preview.refusal : undefined);
+  const refusal = preview?.state === 'failed' ? preview.refusal : undefined;
+  const note = shown || (cover.wanted && !preview) ? null
+    : previewNote(item, failed, rootUnavailable, refusal ?? (cover.wanted && failed ? PDF_COVER_UNAVAILABLE : undefined));
   return <button
     type="button" className={`mw-tile${selected ? ' selected' : ''}${active ? ' active' : ''}`} data-id={item.id} aria-pressed={selected} tabIndex={tab ? 0 : -1}
     style={{ height: ROW }} title={item.name}
     onClick={event => onClick({ id: item.id, toggle: event.metaKey, extend: event.shiftKey && !event.metaKey })}
     onDoubleClick={event => { if (!event.metaKey && !event.shiftKey) onOpen(item.id); }}>
     <span className="mw-tile-art" style={{ height: CARD.image }}>
-      {shown ? <img src={shown.url} alt="" draggable={false} onError={() => setBrokenUrl(shown.url)} /> : <span className="mw-tile-placeholder">
+      {shown ? <img className={cover.wanted ? "mw-pdf-cover" : undefined} src={shown.url} alt="" draggable={false} onError={() => setBrokenUrl(shown.url)} /> : <span className="mw-tile-placeholder">
         <Glyph kind={item.kind} />
         {note && <small>{note}</small>}
-        {!note && item.previewUrl && <small>Preparing preview…</small>}
+        {!note && (item.previewUrl || cover.wanted) && <small>Preparing preview…</small>}
       </span>}
       {length && (item.kind === 'audio' || item.kind === 'video') && item.duration !== null && <span className="mw-tile-length">{stamp(item.duration)}</span>}
     </span>
@@ -98,8 +103,8 @@ export type GridPosition = {
   report: (anchorId: string | null, offset: number) => void;
 };
 
-export function SourceGrid({ items, selectedIds, activeId, queue, onClick, onMove, onOpen, onClear, label, rootUnavailable = false, position, lengthBadge = false, caption, onShown }: {
-  items: CollectionItem[]; selectedIds: readonly string[]; activeId: string | null; queue: PreviewQueue;
+export function SourceGrid({ items, selectedIds, activeId, queue, covers, onClick, onMove, onOpen, onClear, label, rootUnavailable = false, position, lengthBadge = false, caption, onShown }: {
+  items: CollectionItem[]; selectedIds: readonly string[]; activeId: string | null; queue: PreviewQueue; covers?: PreviewQueue;
   onClick: (click: CardClick) => void; onMove: (id: string, extend: boolean) => void; onOpen: (id: string) => void; onClear: () => void;
   label: string; rootUnavailable?: boolean; position?: GridPosition; lengthBadge?: boolean;
   /** A caption in place of the tile's own line (a vault's record state), or null to keep it. */
@@ -125,6 +130,7 @@ export function SourceGrid({ items, selectedIds, activeId, queue, onClick, onMov
   const geometry: Geometry = { columns, rowHeight: ROW, gap: CARD.gap };
   const range = windowRange(items.length, geometry, top, box.height);
   const mounted = items.slice(range.start, range.end);
+  const inView = covers && box.measured ? windowRange(items.length, geometry, top, box.height, 0) : null;
   const mountedIds = mounted.map(item => item.id).join(' ');
   useEffect(() => { onShown?.(mounted); }, [mountedIds, onShown]); // eslint-disable-line react-hooks/exhaustive-deps
   const selected = new Set(selectedIds);
@@ -191,7 +197,8 @@ export function SourceGrid({ items, selectedIds, activeId, queue, onClick, onMov
   return <div ref={scroller} className="mw-gallery-scroll" onScroll={scrolled} onKeyDown={key} role="group" aria-label={label}>
     <div className="mw-gallery-spacer" style={{ height: range.totalHeight, paddingTop: range.padTop }}>
       <div className="mw-gallery-grid" style={{ gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))`, gap: CARD.gap }} data-mounted={mounted.length}>
-        {mounted.map(item => <Card key={item.id} item={item} queue={queue} selected={selected.has(item.id)} active={item.id === activeId} tab={item.id === tabId}
+        {mounted.map((item, index) => <Card key={item.id} item={item} queue={queue}
+          covers={inView && range.start + index >= inView.start && range.start + index < inView.end ? covers : undefined} selected={selected.has(item.id)} active={item.id === activeId} tab={item.id === tabId}
           rootUnavailable={rootUnavailable} length={lengthBadge} caption={caption?.(item) ?? null} onClick={onClick} onOpen={onOpen} />)}
       </div>
     </div>

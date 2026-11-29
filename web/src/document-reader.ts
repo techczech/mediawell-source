@@ -2,6 +2,7 @@
 // shared/document-read.mjs owns the rules (what is opened, how, under which limits); this file adds what only a window
 // can do: a page on a canvas, its text layer and thumbnails. It holds no path and no URL of the source.
 import { DERIVED_FORMATS, DocumentRefused, documentFormat, openPdf, openTextDocument, untilPrepared, type OpenDocument, type OpenTextDocument } from '../../shared/document-read.mjs';
+import { withPdfPreviewWorker } from './document-preview-worker';
 import { readPdfFigures, type PdfFigure } from './document-figures';
 import { browseApi } from './mediawell-browse-api';
 import type { BrowseItemRef, BrowsePrepared } from './mediawell-browse-types';
@@ -26,6 +27,48 @@ const decoded = (data: string) => {
 export const boundedScale = (width: number, height: number, wanted: number) =>
   Math.min(wanted, Math.sqrt(CANVAS_PIXELS / (width * height)), CANVAS_EDGE / Math.max(width, height));
 
+function checkedPdf(library: Pdfjs, ref: BrowseItemRef, size: number, password?: string, made = false) {
+  const assets = new URL('pdfjs/', document.baseURI).href;
+  const options = {
+    standardFontDataUrl: `${assets}standard_fonts/`, cMapUrl: `${assets}cmaps/`, cMapPacked: true, iccUrl: `${assets}iccs/`, wasmUrl: `${assets}wasm/`,
+  };
+  return (signal: AbortSignal, worker?: InstanceType<Pdfjs['PDFWorker']>) => openPdf({
+    pdfjs: library, size, password, signal, options: worker ? { ...options, worker } : options,
+    read: async (offset, length) => decoded((await (made
+      ? browseApi.derived(ref, 'pdf', offset, length, signal)
+      : browseApi.read(ref, offset, length, signal))).data),
+  });
+}
+
+function thumbnailBlob(opened: OpenDocument, number: number, edge?: number) {
+  return opened.withPage(number, async page => {
+    const base = page.getViewport({ scale: 1 });
+    const fit = edge ? edge / Math.max(base.width, base.height) : THUMB_WIDTH / base.width;
+    const viewport = page.getViewport({ scale: boundedScale(base.width, base.height, fit) });
+    const paper = document.createElement('canvas');
+    paper.width = Math.max(1, Math.floor(viewport.width)); paper.height = Math.max(1, Math.floor(viewport.height));
+    const render = page.render({ canvas: paper, viewport });
+    try {
+      await opened.bounded(render.promise);
+      return await opened.bounded(new Promise<Blob | null>(resolve => paper.toBlob(resolve, 'image/jpeg', .8)));
+    } finally {
+      render.cancel();
+      paper.width = paper.height = 0;
+    }
+  });
+}
+
+/** The first page through the native PDF reader, without a password prompt or a prepared form. */
+export async function readPdfCover(ref: BrowseItemRef, size: number, signal: AbortSignal, timeout: number) {
+  const library = await pdfjs();
+  const open = checkedPdf(library, ref, size);
+  return withPdfPreviewWorker(library, signal, timeout, async (stop, worker) => {
+    const opened = await open(stop, worker);
+    try { return await thumbnailBlob(opened, 1, THUMB_WIDTH); }
+    finally { await opened.close(); }
+  });
+}
+
 export type Reader = OpenDocument & {
   /** Draws one page into `canvas` at `width` CSS pixels. `drawn.cancel()` stops it; a cancelled draw never settles as a failure. */
   draw(number: number, canvas: HTMLCanvasElement, width: number): { done: Promise<boolean>; cancel: () => void };
@@ -40,19 +83,10 @@ export type Reader = OpenDocument & {
  *  the engine made of this file, not the file. */
 export async function openReader(ref: BrowseItemRef, size: number, password: string | undefined, signal: AbortSignal, made = false): Promise<Reader> {
   const library = await pdfjs();
-  const assets = new URL('pdfjs/', document.baseURI).href;
   const controller = new AbortController();
   signal.addEventListener('abort', () => controller.abort(), { once: true });
   if (signal.aborted) controller.abort();
-  const options = {
-    standardFontDataUrl: `${assets}standard_fonts/`, cMapUrl: `${assets}cmaps/`, cMapPacked: true, iccUrl: `${assets}iccs/`, wasmUrl: `${assets}wasm/`,
-  };
-  const openChecked = (signal: AbortSignal, worker?: InstanceType<Pdfjs['PDFWorker']>) => openPdf({
-    pdfjs: library, size, password, signal, options: worker ? { ...options, worker } : options,
-    read: async (offset, length) => decoded((await (made
-      ? browseApi.derived(ref, 'pdf', offset, length, signal)
-      : browseApi.read(ref, offset, length, signal))).data),
-  });
+  const openChecked = checkedPdf(library, ref, size, password, made);
   const opened = await openChecked(controller.signal);
   const pictures = new Map<number, string>();
   let queue: Promise<unknown> = Promise.resolve();
@@ -104,21 +138,14 @@ export async function openReader(ref: BrowseItemRef, size: number, password: str
     if (!signal.aborted) slot.replaceChildren(layer);
   });
 
-  const makeThumbnail = (number: number) => opened.withPage(number, async page => {
-    const base = page.getViewport({ scale: 1 });
-    const viewport = page.getViewport({ scale: boundedScale(base.width, base.height, THUMB_WIDTH / base.width) });
-    const paper = document.createElement('canvas');
-    paper.width = Math.max(1, Math.floor(viewport.width)); paper.height = Math.max(1, Math.floor(viewport.height));
-    try {
-      await opened.bounded(page.render({ canvas: paper, viewport }).promise);
-      const blob = await new Promise<Blob | null>(resolve => paper.toBlob(resolve, 'image/jpeg', .8));
-      if (!blob || closed) return null;
-      const url = URL.createObjectURL(blob);
-      pictures.set(number, url);
-      if (pictures.size > THUMBS_KEPT) { const [oldest, stale] = pictures.entries().next().value!; pictures.delete(oldest); URL.revokeObjectURL(stale); }
-      return url;
-    } finally { paper.width = paper.height = 0; }
-  });
+  const makeThumbnail = async (number: number) => {
+    const blob = await thumbnailBlob(opened, number);
+    if (!blob || closed) return null;
+    const url = URL.createObjectURL(blob);
+    pictures.set(number, url);
+    if (pictures.size > THUMBS_KEPT) { const [oldest, stale] = pictures.entries().next().value!; pictures.delete(oldest); URL.revokeObjectURL(stale); }
+    return url;
+  };
   // One at a time, in the order asked: the open page's own drawing stays ahead of a long column of thumbnails.
   const thumbnail: Reader['thumbnail'] = (number, wanted) => {
     const held = pictures.get(number);

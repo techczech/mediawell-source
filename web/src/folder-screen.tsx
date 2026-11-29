@@ -85,7 +85,9 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
   vault?: VaultFrame;
 }) {
   const queue = useMemo(() => new PreviewQueue(), []);
-  useEffect(() => () => queue.dispose(), [queue]);
+  // PDF workers use their own single slot so a slow document cannot hold up pictures.
+  const covers = useMemo(() => new PreviewQueue(undefined, 1), []);
+  useEffect(() => () => { queue.dispose(); covers.dispose(); }, [queue, covers]);
   // The player outlives the Recording screen (playback goes on behind the folder) but not the Folder screen.
   useEffect(() => () => playback.stop(), []);
   // A refused preview (source moved, changed or replaced) asks for a fresh checked answer about the folder.
@@ -203,7 +205,7 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
       {notices}
       <div className="mw-collection-stage">
         <div className="mw-collection-main">
-          {shown.length ? <SourceGrid items={shown} selectedIds={state.selectedIds} activeId={state.activeId} queue={queue} onClick={click}
+          {shown.length ? <SourceGrid items={shown} selectedIds={state.selectedIds} activeId={state.activeId} queue={queue} covers={opened && !rootUnavailable && !folder.disconnected ? covers : undefined} onClick={click}
               onMove={(id, extend) => extend ? browse.extend(id) : browse.select(id)} onOpen={openItem} onClear={browse.clearSelection} lengthBadge
               label={`${title} items`} rootUnavailable={rootUnavailable} caption={vault?.caption} onShown={vault?.onShown}
               position={{ restore: browse.galleryPosition, queryRevision: browse.queryRevision, report: (anchorId, offset) => { browse.galleryAt.current = { anchorId, offset }; } }} />

@@ -12,7 +12,8 @@ export class PreviewRefused extends Error {
 
 export type PreviewResult = { state: 'ready'; url: string } | { state: 'failed'; refusal?: string };
 type Waiter = (result: PreviewResult) => void;
-type Job = { key: string; url: string; waiters: Set<Waiter>; controller: AbortController | null; running: boolean };
+type LoadPreview = (signal: AbortSignal) => Promise<Blob>;
+type Job = { key: string; load: LoadPreview; waiters: Set<Waiter>; controller: AbortController | null };
 
 export type PreviewDeps = {
   fetchImage: (url: string, signal: AbortSignal) => Promise<Blob>;
@@ -76,13 +77,14 @@ export class PreviewQueue {
   }
 
   /** Ask for a preview; returns a cancel function. Repeated requests for one key share one job. */
-  request(key: string, url: string, onResult: Waiter): () => void {
+  request(key: string, source: string | LoadPreview, onResult: Waiter): () => void {
     if (this.disposed) return () => {};
     const hit = this.peek(key);
     if (hit) { onResult(hit); return () => {}; }
     let job = this.jobs.get(key);
     if (!job) {
-      job = { key, url, waiters: new Set(), controller: null, running: false };
+      const load = typeof source === 'string' ? (signal: AbortSignal) => this.deps.fetchImage(source, signal) : source;
+      job = { key, load, waiters: new Set(), controller: null };
       this.jobs.set(key, job);
       this.pending.push(job);
     }
@@ -105,7 +107,6 @@ export class PreviewQueue {
   private pump() {
     while (!this.disposed && this.active < this.concurrency && this.pending.length) {
       const job = this.pending.shift()!;
-      job.running = true;
       job.controller = new AbortController();
       this.active++;
       this.peak = Math.max(this.peak, this.active);
@@ -116,7 +117,7 @@ export class PreviewQueue {
   private async run(job: Job) {
     let result: PreviewResult;
     try {
-      const blob = await this.deps.fetchImage(job.url, job.controller!.signal);
+      const blob = await job.load(job.controller!.signal);
       if (this.jobs.get(job.key) !== job || job.controller!.signal.aborted || this.disposed) result = { state: 'failed' }; // stale: dropped
       else { result = { state: 'ready', url: this.keep(job.key, blob) }; }
     } catch (error) {
@@ -131,15 +132,21 @@ export class PreviewQueue {
     this.pump();
   }
 
+  forget(key: string) {
+    const old = this.kept.get(key);
+    if (!old) return;
+    this.kept.delete(key);
+    this.keptBytes -= old.bytes;
+    this.deps.revokeURL(old.url);
+  }
+
   private keep(key: string, blob: Blob): string {
     const url = this.deps.createURL(blob);
-    const old = this.kept.get(key);
-    if (old) { this.deps.revokeURL(old.url); this.keptBytes -= old.bytes; this.kept.delete(key); }
+    this.forget(key);
     this.kept.set(key, { url, bytes: blob.size });
     this.keptBytes += blob.size;
     while (this.kept.size > 1 && (this.kept.size > PREVIEW_RETAINED.entries || this.keptBytes > PREVIEW_RETAINED.bytes)) {
-      const [oldest, value] = this.kept.entries().next().value!;
-      this.kept.delete(oldest); this.keptBytes -= value.bytes; this.deps.revokeURL(value.url);
+      this.forget(this.kept.keys().next().value!);
     }
     return url;
   }

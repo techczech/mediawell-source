@@ -24,6 +24,7 @@
 .fo .mw-collection-stage{position:relative}
 .fo .mw-gallery-scroll{padding:14px}
 .fo .mw-tile-art{position:relative}
+.fo .mw-tile-art .mw-pdf-cover{object-fit:contain}
 .fo .mw-tile-length{position:absolute;right:5px;bottom:5px;background:#0f1418cc;color:#fff;font-size:11px;font-weight:500;padding:1px 6px;border-radius:4px;font-variant-numeric:tabular-nums}
 .fo-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;text-align:center;background:var(--stage)}
 .fo-empty b{font-size:18px;font-weight:650;margin-top:6px}
