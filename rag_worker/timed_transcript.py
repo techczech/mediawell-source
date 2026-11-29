@@ -4,11 +4,19 @@ import re
 HEADER = 'WEBVTT\n\n'
 STAMP = r'([0-9]{2,3}):([0-5][0-9]):([0-5][0-9])\.([0-9]{3})'
 TIMING = re.compile(f'{STAMP} --> {STAMP}')
+# Cue-like spoken words would be parsed as a timing line by the recording screen.
+_TIMING_LINE = re.compile(r'^(?:[0-9]{1,3}:)?[0-9]{1,2}:[0-9]{2}(?:[.,][0-9]{1,3})?\s+--> ')
+_CONTROL_TEXT = re.compile(r'[\x00-\x1f\x7f-\x9f\ud800-\udfff]')
+_MAX_STAMP_MS = 1000 * 3600 * 1000 - 1
 MAX_TEXT = 512 * 1024
 
 
 def _stamp(seconds):
-    whole, ms = divmod(round(seconds * 1000), 1000)
+    return _stamp_ms(round(seconds * 1000))
+
+
+def _stamp_ms(milliseconds):
+    whole, ms = divmod(milliseconds, 1000)
     minutes, second = divmod(whole, 60)
     hours, minute = divmod(minutes, 60)
     return f'{hours:02d}:{minute:02d}:{second:02d}.{ms:03d}'
@@ -35,6 +43,33 @@ def cues_of(text):
             return []
         cues.append({'start': start, 'end': end, 'text': words})
     return cues
+
+
+def legacy_vtt(cues):
+    """Encode validated legacy cues in the same one-line format as native transcription."""
+    if not isinstance(cues, list) or not cues:
+        raise ValueError('at least one timed cue is required')
+    lines, total = [], len(HEADER)
+    previous, latest_end = -1, 0
+    for number, cue in enumerate(cues, 1):
+        if not isinstance(cue, dict):
+            raise ValueError(f'cue {number} must be an object')
+        start, end, words = (cue.get(key) for key in ('start', 'end', 'text'))
+        if not all(type(value) in (float, int) and 0 <= value <= _MAX_STAMP_MS / 1000 for value in (start, end)):
+            raise ValueError(f'cue {number} has invalid timestamps')
+        start_ms, end_ms = round(start * 1000), round(end * 1000)
+        if start < previous or end_ms <= start_ms:
+            raise ValueError(f'cue {number} is out of order or has no duration')
+        words = ' '.join(words.split()) if isinstance(words, str) else ''
+        if not words or _CONTROL_TEXT.search(words) or _TIMING_LINE.match(words):
+            raise ValueError(f'cue {number} has invalid text')
+        line = f'{_stamp_ms(start_ms)} --> {_stamp_ms(end_ms)}\n{words}\n'
+        total += len(line.encode('utf-8')) + bool(lines)
+        if total > MAX_TEXT:
+            raise ValueError('the timed transcript exceeds 512 KiB')
+        lines.append(line)
+        previous, latest_end = start, max(latest_end, end_ms)
+    return HEADER + '\n'.join(lines), latest_end
 
 
 def transcribe(job, decoder):
