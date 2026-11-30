@@ -6,7 +6,7 @@ import unittest
 import wave
 
 from rag_worker.vault_record import RecordStore
-from rag_worker.vault_tag_browse import read_tag_membership
+from rag_worker.vault_tag_browse import TagBrowseUnavailable, page_tags, read_tag_membership
 
 
 PICTURES = '1' * 32
@@ -93,3 +93,76 @@ class VaultTagBrowseTests(unittest.TestCase):
             [(image, 'image', EXACT), (document, 'text', (EXACT[0],)), (recording, 'audio', (EXACT[0],))],
         )
         self.assertEqual(file_state(self.root), before)
+
+    def test_counts_match_pages_and_keep_readable_away_items_separate(self):
+        central, pictures, others = (self.folder(name) for name in ('record', 'pictures', 'others'))
+        away_id = '3' * 32
+        away = self.folder('away')
+        members = {PICTURES: pictures, OTHER: others, away_id: away}
+        writer = self.store(central, members)
+        tag = EXACT[0]
+        photo_paths = [save_item(writer, PICTURES, pictures, f'{i}.png', [tag]) for i in range(3)]
+        doc = save_item(writer, OTHER, others, 'one.txt', EXACT)
+        rec = save_item(writer, OTHER, others, 'one.wav', [tag])
+        save_item(writer, away_id, away, 'one.txt', [tag])
+        save_item(writer, away_id, away, 'one.wav', [tag, 'Away only'])
+
+        # RecordStore's writer deduplicates. Existing hand-authored YAML can repeat a tag.
+        record_file = central / writer.record_file(photo_paths[0])
+        data = record_file.read_text(encoding='utf-8')
+        record_file.write_text(data.replace('- To quote\n', '- To quote\n  - To quote\n'), encoding='utf-8')
+        self.assertEqual(writer.load(photo_paths[0]).tags, [tag, tag])
+        before = file_state(self.root)
+
+        def collect(membership, kinds=None):
+            paths, offset = [], 0
+            while offset is not None:
+                page = page_tags(membership, tag=tag, kinds=kinds, offset=offset, limit=2)
+                paths.extend(item['path'] for item in page['items'])
+                self.assertLessEqual(len(page['items']), 2)
+                offset = page['nextOffset']
+            self.assertEqual(page['matches'], len(paths))
+            self.assertEqual(len(set(paths)), len(paths))
+            return paths, page
+
+        full = read_tag_membership(writer, members)
+        all_paths, full_page = collect(full)
+        self.assertEqual(len(all_paths), 7)
+        self.assertEqual(full_page['status'], 'complete')
+
+        # The source is away but its mirrored record root remains available.
+        away.rename(self.root / 'disconnected')
+        reader = self.store(central, {PICTURES: pictures, OTHER: others})
+        partial = read_tag_membership(reader, members)
+        paths, page = collect(partial)
+        self.assertEqual(paths, [*photo_paths, doc, rec])
+        self.assertEqual(page['status'], 'incomplete')
+        self.assertEqual(page['unavailableFolders'], [away_id])
+        self.assertEqual(page['notChecked'], {away_id: 2})
+        self.assertEqual({entry['tag']: (entry['total'], entry['notChecked']) for entry in page['tags']},
+                         {tag: (7, 2), EXACT[1]: (1, 0), EXACT[2]: (1, 0), EXACT[3]: (1, 0),
+                          'Away only': (1, 1)})
+        self.assertEqual({kind: count for kind, count in page['byKind'].items() if count},
+                         {'image': 3, 'text': 1, 'audio': 1})
+        filtered, audio = collect(partial, ('audio',))
+        self.assertEqual(filtered, [rec])
+        self.assertEqual(audio['notChecked'], {away_id: 1})
+        self.assertEqual(audio['byKind'], page['byKind'])
+
+        (self.root / 'disconnected').rename(away)
+        self.assertEqual(file_state(self.root), before)
+
+    def test_corrupt_and_unavailable_records_are_distinguished_from_an_empty_vault(self):
+        central, pictures = self.folder('record'), self.folder('pictures')
+        store = self.store(central, {PICTURES: pictures})
+        empty = page_tags(read_tag_membership(store, (PICTURES,)))
+        self.assertEqual((empty['status'], empty['tags']), ('complete', []))
+
+        bad = save_item(store, PICTURES, pictures, 'bad.png', ['Unreadable'])
+        (central / store.record_file(bad)).write_bytes(b'broken record')
+        corrupt = page_tags(read_tag_membership(store, (PICTURES,)))
+        self.assertEqual((corrupt['status'], corrupt['recordProblems'], corrupt['tags']), ('incomplete', 1, []))
+
+        store.close()
+        with self.assertRaises(TagBrowseUnavailable):
+            read_tag_membership(store, (PICTURES,))
