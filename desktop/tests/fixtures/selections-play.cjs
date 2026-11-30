@@ -3,13 +3,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 
-async function play({ js, click, wait, shot, cli, start, runtime, vault, folder, files }) {
+async function play({ js, click, wait, shot, cli, start, runtime, vault, folder, files, input }) {
   const anchor = (name, place) => ({ path: `${vault.folders[0].folderId}/${name}`, ...(place ? { place } : {}) });
   const draft = { type: 'selection', name: 'Harbour study', items: [
     anchor('Harbour.png'), anchor('Interview.wav', { start: 1, end: 1.8 }),
     anchor('Report.pdf', { page: 1, figure: 2 }), anchor('Interview.wav', { start: 5, end: 5.8 }),
   ] };
   const saved = await js(`window.archiveDesktop.tasks.saveOrganisation(${JSON.stringify(vault.vaultId)}, ${JSON.stringify(draft)}, null)`);
+  await start();
   const open = async () => {
     await js(`document.querySelector('[aria-label="Folder menu"]').click()`);
     await click('[aria-label=Selections] button', 'Harbour study');
@@ -42,6 +43,11 @@ async function play({ js, click, wait, shot, cli, start, runtime, vault, folder,
   await click('button', 'Back to Harbour research');
 
   await fs.rename(path.join(folder, 'Harbour.png'), path.join(folder, 'Moved Harbour.png'));
+  const copies = path.join(folder, 'Copies');
+  await fs.mkdir(copies);
+  await fs.writeFile(path.join(copies, 'Harbour.png'), Buffer.concat([files['Harbour.png'], Buffer.of(1)]));
+  await runtime.switchProject(runtime.project);
+  await start(4);
   await open();
   await wait(`document.querySelector('.se-row.gone')?.textContent.includes('Harbour.png')`, 'missing ref stays');
   assert.equal(await js(`document.querySelectorAll('.se-row').length`), 4);
@@ -49,6 +55,12 @@ async function play({ js, click, wait, shot, cli, start, runtime, vault, folder,
   await click('.se-row.gone button', 'Find the file…');
   await wait(`!!document.querySelector('[role=dialog][aria-label="Find the file"]')`, 'explicit repair chooser');
   await shot('selection-find-file');
+  await input('[aria-label="Find the file"] input', 'Copies/Harbour.png');
+  await click('.se-candidates button', 'Copies / Harbour.png');
+  await wait(`document.querySelector('.se-error')?.textContent.includes('changed')`, 'same basename and different bytes rejected');
+  await input('[aria-label="Find the file"] input', 'Moved Harbour.png');
+  await click('.se-candidates button', 'Moved Harbour.png');
+  await wait(`document.querySelectorAll('[data-anchor-state=available]').length === 4`, 'explicit digest-matched repair succeeds');
   for (const [name, bytes] of Object.entries(files)) {
     const current = name === 'Harbour.png' ? 'Moved Harbour.png' : name;
     assert.deepEqual(await fs.readFile(path.join(folder, current)), bytes);

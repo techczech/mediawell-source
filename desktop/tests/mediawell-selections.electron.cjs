@@ -128,15 +128,15 @@ async function run() {
   };
   const cli = id => promisify(execFile)(process.env.MW_SELECTION_TEST_NODE || 'node',
     [path.join(root, 'desktop/mediawell-library-cli.mjs'), 'selections', id, '--support', support]);
-  const start = async () => {
+  const start = async (count = 3) => {
     await window.loadURL(runtime.origin);
     await click('button', 'Harbour research');
-    await wait(`[...document.querySelectorAll('.mw-tile')].length === 3`, 'three invented sources');
+    await wait(`document.querySelectorAll('.mw-tile').length === ${count}`, 'invented sources');
   };
   await start();
   if (process.env.MW_SELECTION_TEST_JOB === 'play') {
     const { play } = require('./fixtures/selections-play.cjs');
-    await play({ js, click, wait, shot, cli, start, runtime, vault, folder, files });
+    await play({ js, click, wait, shot, cli, start, runtime, vault, folder, files, input });
     return;
   }
   await assert.rejects(cli(second.vaultId), /vault|access|open/i);
