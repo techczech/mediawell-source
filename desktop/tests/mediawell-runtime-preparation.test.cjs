@@ -168,8 +168,8 @@ test('pause and cancel stop a download at once; cancel removes only what prepara
   const describe = ({ state, phase, code, reason, packages }) =>
     `state=${state} phase=${phase} code=${code} reason=${reason} verified=${packages.verified}/${packages.total}`;
   const trace = () => timeline.join('\n');
-  let release;
-  const blocked = new Promise(resolve => { release = resolve; });
+  const { promise: downloading, resolve: downloadingStarted } = Promise.withResolvers();
+  const { promise: blocked, resolve: release } = Promise.withResolvers();
   const transport = async (data, { signal }) => {
     note(`second wheel transport entered (aborted=${signal.aborted})`);
     return {
@@ -180,7 +180,11 @@ test('pause and cancel stop a download at once; cancel removes only what prepara
         // Also when the pause landed before this wait began (an abort event fires only once).
         if (!signal.aborted) {
           note('second wheel waiting for abort or release');
-          await new Promise(resolve => { signal.addEventListener('abort', resolve, { once: true }); blocked.then(resolve); });
+          await new Promise(resolve => {
+            signal.addEventListener('abort', resolve, { once: true });
+            blocked.then(resolve);
+            downloadingStarted(true);
+          });
         }
         note(`second wheel remaining bytes yielded (aborted=${signal.aborted}, reason=${signal.reason})`);
         yield data.subarray(8);
@@ -191,28 +195,31 @@ test('pause and cancel stop a download at once; cancel removes only what prepara
   const stage = await s.create();
   const onProgress = progress => note(describe(progress));
   s.preparation.on('progress', onProgress);
-  let settled = false;
   const running = s.preparation.run(stage.id);
-  running.then(result => {
+  const settled = running.then(result => {
     note(`run settled: ${describe(result)}`);
-    settled = true;
+    return false;
   }, error => {
     note(`run rejected: ${error.message}`);
-    settled = true;
+    return false;
   });
-  // The partial can appear before the second wheel's transport is entered.
   const wheels = path.join(s.preparation.folder(stage.id), 'wheels');
-  while (!(await fs.readdir(wheels)).some(n => n.startsWith('.' + s.search.filename) && n.endsWith('.part'))) {
-    if (settled) assert.fail(`Preparation settled before the partial was observed.\n${trace()}`);
-    await new Promise(r => setTimeout(r, 10));
+  try {
+    assert.ok(await Promise.race([downloading, settled]), `Preparation settled before the second wheel blocked.\n${trace()}`);
+    // The runtime has written the first chunk before it asks the stream for more.
+    const partial = (await fs.readdir(wheels)).find(name => name.startsWith('.' + s.search.filename) && name.endsWith('.part'));
+    assert.ok(partial, trace());
+    assert.deepEqual(await fs.readFile(path.join(wheels, partial)), s.search.data.subarray(0, 8), trace());
+    note('second wheel blocked with partial bytes written; requesting pause');
+    s.preparation.pause(stage.id);
+    assert.equal((await running).state, 'paused', trace());
+  } finally {
+    release();
+    await settled;
+    s.preparation.off('progress', onProgress);
   }
-  note('second wheel partial observed; requesting pause');
-  s.preparation.pause(stage.id);
-  const paused = await running;
-  s.preparation.off('progress', onProgress);
-  assert.equal(paused.state, 'paused', trace());
-  assert.deepEqual(await fs.readdir(path.join(s.preparation.folder(stage.id), 'wheels')), [s.base.filename], 'the partial file is removed');
-  release();
+  assert.deepEqual(await fs.readdir(wheels), [s.base.filename], 'the partial file is removed');
+  assert.deepEqual(await fs.readFile(path.join(wheels, s.base.filename)), s.base.data, 'verified bytes are retained');
   const surprise = path.join(s.preparation.folder(stage.id), 'notes.txt');
   await fs.writeFile(surprise, 'not created by preparation');
   const cancelled = await s.preparation.cancel(stage.id);
