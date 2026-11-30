@@ -8,6 +8,7 @@ import wave
 
 from PIL import Image
 
+from rag_worker import vault_tag_browse
 from rag_worker.vault_record import RecordStore
 from rag_worker.vault_tag_browse import (
     TAG_QUERY_TIMEOUT_SECONDS, CheckedDirectory, TagBrowseInterrupted, TagBrowseRefused, TagBrowseStale, TagBrowseUnavailable,
@@ -125,6 +126,65 @@ class VaultTagBrowseTests(unittest.TestCase):
 
         result = query_vault_tags(lambda: initial, tag='Shared')
         self.assertEqual((result['status'], result['matches']), ('complete', count))
+
+    def test_verified_count_and_pages_reuse_one_walk_until_the_records_or_scope_change(self):
+        count = 2048
+        writer, scope = self.generated_records(count)
+        current = lambda: scope
+        rebuild = RecordStore.rebuild
+        with mock.patch.object(RecordStore, 'rebuild', autospec=True, side_effect=rebuild) as walk:
+            counts = query_vault_tags(current)
+            self.assertEqual(counts['tags'], [{'tag': 'Shared', 'total': count, 'notChecked': 0}])
+            pages = [query_vault_tags(current, tag='Shared', limit=3)]
+            for _ in range(3):
+                pages.append(query_vault_tags(current, tag='Shared', limit=3, cursor=pages[-1]['nextCursor']))
+            self.assertEqual(walk.call_count, 1)
+        expected = [f'{PICTURES}/{number:06d}.txt' for number in range(12)]
+        self.assertEqual([row['path'] for page in pages for row in page['items']], expected)
+
+        with mock.patch.object(vault_tag_browse, '_MAX_CACHED_BYTES', 0):
+            with mock.patch.object(vault_tag_browse, '_TAG_CACHE', vault_tag_browse._TagCache()):
+                for index, page in enumerate(pages):
+                    cursor = pages[index - 1]['nextCursor'] if index else None
+                    self.assertEqual(query_vault_tags(current, tag='Shared', limit=3, cursor=cursor), page)
+
+        # An in-place edit changes the record without changing its folder stamp or tag membership.
+        record = writer.root / writer.record_file(expected[-1])
+        folder_mtime = record.parent.stat().st_mtime_ns
+        with record.open('ab') as stream:
+            stream.write(b'\nAn invented note.\n')
+        self.assertEqual(record.parent.stat().st_mtime_ns, folder_mtime)
+        with self.assertRaises(TagBrowseStale):
+            query_vault_tags(current, tag='Shared', limit=3, cursor=pages[0]['nextCursor'])
+        first = query_vault_tags(current, tag='Shared', limit=3)
+        self.assertEqual(first['items'], pages[0]['items'])
+        self.assertNotEqual(first['nextCursor'], pages[0]['nextCursor'])
+
+        original = scope
+        scope = None
+        with self.assertRaises(TagBrowseRefused):
+            query_vault_tags(current, tag='Shared', limit=3, cursor=first['nextCursor'])
+        scope = replace(original, generation=2)
+        with self.assertRaises(TagBrowseStale):
+            query_vault_tags(current, tag='Shared', limit=3, cursor=first['nextCursor'])
+        reopened = query_vault_tags(current, tag='Shared', limit=3)
+        scope = replace(scope, generation=3, folders=(TagFolder(PICTURES),))
+        with self.assertRaises(TagBrowseStale):
+            query_vault_tags(current, tag='Shared', limit=3, cursor=reopened['nextCursor'])
+        self.assertEqual(query_vault_tags(current)['tags'], [])
+
+    def test_oversized_receipt_can_page_cold_without_retaining_a_snapshot(self):
+        _, scope = self.generated_records(64)
+        current = lambda: scope
+        rebuild = RecordStore.rebuild
+        with mock.patch.object(vault_tag_browse, '_MAX_CACHED_BYTES', 1024):
+            with mock.patch.object(RecordStore, 'rebuild', autospec=True, side_effect=rebuild) as walk:
+                first = query_vault_tags(current, tag='Shared', limit=1)
+                second = query_vault_tags(current, tag='Shared', limit=1, cursor=first['nextCursor'])
+                self.assertEqual(walk.call_count, 2)
+        self.assertEqual(first['matches'], 64)
+        self.assertEqual(second['matches'], 64)
+        self.assertNotEqual(first['items'], second['items'])
 
     def test_reads_person_tags_across_placements_and_one_vault_only(self):
         record, pictures, kept = (self.folder(name) for name in ('record', 'pictures', 'kept'))
