@@ -231,7 +231,7 @@ def _page_pieces(identity, pages, name, always_picture):
 
 
 @contextmanager
-def _pptx_pieces(store, identity, keep, *, try_conversion, on_legacy):
+def _pptx_pieces(store, identity, keep, *, try_conversion=True, on_legacy=None):
     unreadable = None
     if keep and try_conversion:
         try:
@@ -324,14 +324,14 @@ def _image(store, identity):
 
 
 @contextmanager
-def pieces_of(store, identity, keep, frame_seconds, transcript, *, try_pptx=True, on_legacy_pptx=None):
+def pieces_of(store, identity, keep, frame_seconds, transcript):
     """The places of an item, in order, with whatever they read from held open."""
     kind = identity.kind
     if kind == 'pdf':
         with open_pdf(store, identity) as pages:
             yield _page_pieces(identity, pages, 'page', False)
     elif _pptx(identity):
-        with _pptx_pieces(store, identity, keep, try_conversion=try_pptx, on_legacy=on_legacy_pptx) as pieces:
+        with _pptx_pieces(store, identity, keep) as pieces:
             yield pieces
     elif kind == 'document' and document_format(identity.path.rsplit('/', 1)[-1]) == 'slides':
         with slide_pages(store, identity, keep) as pages:
@@ -428,7 +428,6 @@ class EmbedWork:
         stored = tried = 0
         keep = not sample
         attempt_version = _notes_attempt_version()
-        try_pptx = not (pptx and keep and places.pptx_notes_failed_in(space.id, identity, attempt_version))
 
         def old_pdf(error):
             nonlocal signature
@@ -441,8 +440,12 @@ class EmbedWork:
                     # report the failed upgrade instead of publishing a new signature.
                     raise ItemFailed(_reason_for(error)) from None
 
-        with pieces_of(job.store, identity, keep, self._frame_seconds(job), transcript,
-                       try_pptx=try_pptx, on_legacy_pptx=old_pdf if keep and pptx else None) as pieces:
+        if pptx and keep:
+            tried_this_version = places.pptx_notes_failed_in(space.id, identity, attempt_version)
+            inputs = _pptx_pieces(job.store, identity, keep, try_conversion=not tried_this_version, on_legacy=old_pdf)
+        else:
+            inputs = pieces_of(job.store, identity, keep, self._frame_seconds(job), transcript)
+        with inputs as pieces:
             prepared = time.monotonic()
             if len(pieces) > MAX_PLACES:
                 raise ItemFailed(TOO_MANY_PLACES)
