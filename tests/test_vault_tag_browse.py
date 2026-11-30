@@ -10,7 +10,7 @@ from PIL import Image
 
 from rag_worker.vault_record import RecordStore
 from rag_worker.vault_tag_browse import (
-    CheckedDirectory, TagBrowseRefused, TagBrowseStale, TagBrowseUnavailable,
+    TAG_QUERY_TIMEOUT_SECONDS, CheckedDirectory, TagBrowseInterrupted, TagBrowseRefused, TagBrowseStale, TagBrowseUnavailable,
     TagFolder, VaultTagScope, page_tags, query_vault_tags, read_tag_membership,
 )
 
@@ -71,6 +71,60 @@ class VaultTagBrowseTests(unittest.TestCase):
         store = RecordStore.for_vault(record, sources, beside_folders=beside)
         self.addCleanup(store.close)
         return store
+
+    def generated_records(self, count):
+        central, source = self.folder('record'), self.folder('generated')
+        writer = self.store(central, {PICTURES: source})
+        seed = save_item(writer, PICTURES, source, '000000.txt', ['Shared'])
+        seed_record = central / writer.record_file(seed)
+        template = seed_record.read_bytes()
+        for number in range(1, count):
+            name = f'{number:06d}.txt'
+            (source / name).write_text('A generated document.\n', encoding='utf-8')
+            (seed_record.parent / (name + '.md')).write_bytes(template.replace(b'000000.txt', name.encode()))
+        return writer, VaultTagScope('a' * 32, 1, location(central), (TagFolder(PICTURES, location(source)),))
+
+    def test_large_cold_walk_stops_before_advancing_after_interruption(self):
+        count, stop_after = 512, 17
+        _, initial = self.generated_records(count)
+        with mock.patch.object(RecordStore, 'rebuild') as rebuild:
+            with self.assertRaisesRegex(TagBrowseInterrupted, 'cancelled'):
+                query_vault_tags(lambda: initial, cancelled=lambda: True)
+            rebuild.assert_not_called()
+
+        rebuild = RecordStore.rebuild
+        for interruption, error in (('cancelled', TagBrowseInterrupted), ('deadline', TagBrowseInterrupted),
+                                    ('grant', TagBrowseStale)):
+            with self.subTest(interruption=interruption):
+                scope, cancelled, now = initial, False, 0.0
+                steps = 0
+                closed = False
+
+                def interrupt(store):
+                    nonlocal scope, cancelled, now, steps, closed
+                    try:
+                        for row in rebuild(store):
+                            steps += 1
+                            if steps == stop_after:
+                                if interruption == 'cancelled':
+                                    cancelled = True
+                                elif interruption == 'deadline':
+                                    now += TAG_QUERY_TIMEOUT_SECONDS
+                                else:
+                                    scope = replace(scope, generation=2, folders=(TagFolder(PICTURES),))
+                            yield row
+                    finally:
+                        closed = True
+
+                with mock.patch.object(RecordStore, 'rebuild', interrupt):
+                    with self.assertRaisesRegex(error, {'cancelled': 'cancelled', 'deadline': 'time limit',
+                                                       'grant': 'access changed'}[interruption]):
+                        query_vault_tags(lambda: scope, tag='Shared', cancelled=lambda: cancelled, clock=lambda: now)
+                self.assertEqual(steps, stop_after)
+                self.assertTrue(closed)
+
+        result = query_vault_tags(lambda: initial, tag='Shared')
+        self.assertEqual((result['status'], result['matches']), ('complete', count))
 
     def test_reads_person_tags_across_placements_and_one_vault_only(self):
         record, pictures, kept = (self.folder(name) for name in ('record', 'pictures', 'kept'))
