@@ -1,4 +1,5 @@
 {
+  "acceptTranscript": {"surface": "engine", "lockFree": false, "grantRecheck": true, "recordPlace": true},
   "archiveItems": {"surface": "shared", "lockFree": false, "grantRecheck": true},
   "askRebuild": {"surface": "engine", "lockFree": false, "grantRecheck": false},
   "askRetry": {"surface": "engine", "lockFree": false, "grantRecheck": false},
