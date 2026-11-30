@@ -399,7 +399,7 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
       {(figuresReader || evidence) && <div className="do-side">
         {figuresReader && <FigurePanel key={shown} reader={figuresReader} page={shown} name={item.name} selected={focus?.figure.number}
           onPick={figure => { go(figure.page); setFigureFocus({ figure }); }}
-          addSelection={evidence?.addSelection && (figure => evidence.addSelection?.({ page: figure.page, figure: figure.number }, { className: 'do-btn' }))} />}
+          addSelection={evidence?.addSelection && (figure => evidence.addSelection?.({ page: figure.page, figure: figure.number }, { className: 'do-btn', inline: true }))} />}
         {evidence && <SourceRecord item={item} evidence={evidence} page={pdf ? shown : undefined} />}
       </div>}
     </div>

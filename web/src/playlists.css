@@ -4,6 +4,9 @@
 .pl-pop{position:absolute;top:calc(100% + 6px);right:0;z-index:40;width:320px;display:flex;flex-direction:column;gap:8px;padding:12px;background:var(--surface);color:var(--text);border:1px solid var(--line);border-radius:10px;box-shadow:0 8px 28px #0f1b2433;text-align:left;font-size:13px;white-space:normal}
 .pl-pop.up{top:auto;bottom:calc(100% + 6px)}
 .pl-pop.start{right:auto;left:0}
+.pl-wrap.pl-inline{display:flex;flex-direction:column;align-items:stretch}
+.pl-inline>button{align-self:flex-start}
+.pl-inline .pl-pop{position:static;width:100%;max-width:100%;box-shadow:none}
 .pl-what{font-size:13px;overflow-wrap:anywhere}
 .pl-mut{color:var(--muted);margin:0;line-height:1.45}
 .pl-warn{color:#8a5a12;background:#fbf3df;border-left:3px solid #b39149;border-radius:4px;padding:6px 10px;margin:0;line-height:1.45}

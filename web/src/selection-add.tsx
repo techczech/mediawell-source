@@ -9,12 +9,14 @@ import type { Organisation, OrganisationItem, SourcePlace } from './tasks-api';
 import { plural } from './vault-api';
 import './playlists.css';
 
+export type SelectionChooserLook = { className: string; up?: boolean; start?: boolean; inline?: boolean };
+
 type Props = {
   organised: OrganiseState;
   item: CollectionItem;
   path: string;
   place?: SourcePlace;
-  look: { className: string; up?: boolean; start?: boolean };
+  look: SelectionChooserLook;
   moment?: boolean;
   inactive?: boolean;
 };
@@ -34,6 +36,9 @@ export function AddToSelection({ organised, item, path, place, look, moment, ina
     setHeld(null);
   };
   const wrap = useDismiss(!!held, close);
+  useLayoutEffect(() => {
+    if (held && look.inline) wrap.current?.querySelector('[role="dialog"]')?.scrollIntoView({ block: 'nearest' });
+  }, [held, look.inline, wrap]);
   useLayoutEffect(() => {
     if (disabled) close();
     return () => { pending.current?.abort(); pending.current = null; };
@@ -75,7 +80,7 @@ export function AddToSelection({ organised, item, path, place, look, moment, ina
     }
   }
 
-  return <span className="pl-wrap" ref={wrap}>
+  return <span className={`pl-wrap${look.inline ? ' pl-inline' : ''}`} ref={wrap}>
     <button type="button" className={look.className} aria-haspopup="dialog" aria-expanded={!!held} disabled={disabled}
       onClick={() => { setMessage(null); if (held) close(); else setHeld(place ? { path, place } : { path }); }}>
       <ListPlus size={15} aria-hidden="true" /><span>{label}</span>
