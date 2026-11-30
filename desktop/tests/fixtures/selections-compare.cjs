@@ -16,13 +16,14 @@ async function compare({ js, click, wait, shot, start, vault, folder, input, pau
   await click('[data-part=compare]', 'Compare');
   const figure = '[aria-label="Comparison A"] [data-part="selection-figure"] img';
   const position = '[aria-label="Comparison B"] input[aria-label="Playback position"]';
+  const clock = '[aria-label="Comparison B"] .se-transport span';
   await wait(`document.querySelector('${figure}')?.naturalWidth > 0`, 'figure in A');
   await wait(`Number(document.querySelector('${position}')?.value) === 5`, 'saved moment in B');
   assert.equal(await js(`document.querySelector('${figure}').alt`), 'Figure 2, page 1');
   await shot('compare-figure-moment');
 
   await input(position, '8');
-  await wait(`Number(document.querySelector('${position}')?.value) === 8`, 'B sought independently');
+  await wait(`document.querySelector('${clock}')?.textContent.startsWith('00:08 /')`, 'B sought independently');
   const released = hold();
   await click('[aria-label="Choose source for A"]', 'A');
   await click('.se-pick', 'page 2');
@@ -38,7 +39,7 @@ async function compare({ js, click, wait, shot, start, vault, folder, input, pau
   await wait(`document.querySelectorAll('.se-row.gone').length === 2`, 'both references to the missing PDF stay in the list');
   assert.equal(await js(`Number(document.querySelector('${position}')?.value)`), 6);
   await input(position, '9');
-  await wait(`Number(document.querySelector('${position}')?.value) === 9`, 'B can still seek');
+  await wait(`document.querySelector('${clock}')?.textContent.startsWith('00:09 /')`, 'B can still seek');
   await shot('compare-missing-source');
   console.log('SELECTIONS_COMPARE_OK', JSON.stringify({ panes: 2, screenshots: 2, retainedSeconds: 6, seekAfterLoss: 9 }));
 }
