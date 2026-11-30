@@ -1,0 +1,213 @@
+"""Disposable Review facts in the private vault index, separate from the task ledger."""
+from contextlib import closing
+import ctypes
+import json
+import os
+import sqlite3
+import stat
+import sys
+from uuid import uuid4
+
+from .embedding_space import PLACES_GENERATION
+from .storage import CATALOGUE
+from .vault_record import KIND_EXTENSIONS, ReviewFacts
+
+
+CACHE_FILE = 'review-facts.sqlite3'
+CACHE_VERSION = 1
+BATCH_ROWS = 5000
+REVOKE_KEY = 'review-facts-revocation'
+CACHE_ERRORS = (sqlite3.Error, OSError, OverflowError, UnicodeError)
+
+
+if sys.platform == 'darwin':
+    class _MacStatFS(ctypes.Structure):
+        # Darwin's 64-bit inode layout, from sys/mount.h.
+        _fields_ = [
+            ('sizes', ctypes.c_uint32 * 2),
+            ('counts', ctypes.c_uint64 * 5),
+            ('ids_and_flags', ctypes.c_uint32 * 6),
+            ('filesystem', ctypes.c_char * 16),
+            ('mount_names', ctypes.c_char * 2048),
+            ('extension', ctypes.c_uint32 * 8),
+        ]
+
+    _libc = ctypes.CDLL(None)
+    _fstatfs = getattr(_libc, 'fstatfs$INODE64', _libc.fstatfs)
+    _fstatfs.argtypes = (ctypes.c_int, ctypes.POINTER(_MacStatFS))
+    _fstatfs.restype = ctypes.c_int
+
+
+def reliable_change_time(fd):
+    """Allow known local filesystems on the open record root. An uncertain mount stays RAM-only."""
+    if sys.platform == 'darwin':
+        info = _MacStatFS()
+        return _fstatfs(fd, ctypes.byref(info)) == 0 and info.filesystem in (b'apfs', b'hfs')
+    return False
+
+
+def _connect(path, mode):
+    # No waiting on a cache reader or writer. In WAL, a held write reservation
+    # can still allow point lookups, and failure to publish costs only a future read.
+    return sqlite3.connect(f'{path.as_uri()}?mode={mode}', uri=True, timeout=0, isolation_level=None)
+
+
+def _authority(root):
+    path = root / CATALOGUE
+    st = path.stat()
+    with closing(_connect(path, 'ro')) as db:
+        markers = dict(db.execute('SELECT key,value FROM metadata WHERE key IN (?,?)',
+                                  (PLACES_GENERATION, REVOKE_KEY)))
+    return json.dumps([st.st_dev, st.st_ino, markers.get(PLACES_GENERATION), markers.get(REVOKE_KEY)])
+
+
+def revoke_cache(root):
+    """Invalidate earlier facts durably, even when the sidecar is busy or unreadable.
+
+    Only an actual access reset writes this marker. Normal cache activity never
+    changes the catalogue. Rebuild uses the generation in its existing transaction.
+    """
+    try:
+        (root / CACHE_FILE).lstat()
+    except FileNotFoundError:
+        return
+    with closing(_connect(root / CATALOGUE, 'rw')) as db:
+        db.execute('INSERT OR REPLACE INTO metadata VALUES(?,?)', (REVOKE_KEY, uuid4().hex))
+
+
+def _cache_file(root):
+    path = root / CACHE_FILE
+    for file in (path, path.with_suffix('.sqlite3-wal'), path.with_suffix('.sqlite3-shm')):
+        try:
+            st = file.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+            raise OSError('Unsafe Review facts cache file.')
+    return path
+
+
+def _facts(raw):
+    def pairs(items):
+        if not isinstance(items, list) or any(
+            not isinstance(pair, list) or len(pair) != 2 or not isinstance(pair[0], str)
+            or type(pair[1]) is not int or pair[1] < 1 for pair in items
+        ):
+            raise ValueError('Invalid counters.')
+        return tuple(tuple(pair) for pair in items)
+
+    kind, waiting, pending, accepted, fields = json.loads(raw)
+    if (kind not in KIND_EXTENSIONS or type(waiting) is not int or waiting < 0
+            or not isinstance(fields, list) or any(not isinstance(field, str) for field in fields)):
+        raise ValueError('Invalid Review facts.')
+    return ReviewFacts(kind, waiting, pairs(pending), pairs(accepted), tuple(fields))
+
+
+class DiskReviewFacts:
+    """A scan uses only this binding of catalogue authority and cache format."""
+
+    def __init__(self, root, db, authority, generation):
+        self.root, self.db, self.authority, self.generation = root, db, authority, generation
+        self.version = CACHE_VERSION
+
+    @classmethod
+    def open(cls, root):
+        db = None
+        try:
+            authority = _authority(root)
+            db = _connect(_cache_file(root), 'rwc')
+            try:
+                row = db.execute('SELECT version,authority,generation FROM basis WHERE id=1').fetchone()
+            except sqlite3.OperationalError:
+                row = None
+            if row is None or row[:2] != (CACHE_VERSION, authority):
+                cls._bind(db, authority)
+                row = db.execute('SELECT version,authority,generation FROM basis WHERE id=1').fetchone()
+            if row is not None and row[:2] == (CACHE_VERSION, authority) and isinstance(row[2], str):
+                return cls(root, db, authority, row[2])
+        except CACHE_ERRORS:
+            pass
+        if db is not None:
+            db.close()
+        return None
+
+    @staticmethod
+    def _bind(db, authority):
+        if db.execute('PRAGMA journal_mode=WAL').fetchone()[0] != 'wal':
+            raise sqlite3.OperationalError('Review facts cache needs WAL.')
+        db.execute('BEGIN IMMEDIATE')
+        with db:
+            db.execute("""CREATE TABLE IF NOT EXISTS basis (
+                id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL,
+                authority TEXT NOT NULL, generation TEXT NOT NULL)""")
+            db.execute("""CREATE TABLE IF NOT EXISTS facts (
+                scope TEXT NOT NULL, path TEXT NOT NULL, root_id TEXT NOT NULL,
+                generation TEXT NOT NULL, size INTEGER NOT NULL, ctime INTEGER NOT NULL,
+                inode TEXT NOT NULL, device TEXT NOT NULL, value TEXT NOT NULL,
+                PRIMARY KEY(scope,path)) WITHOUT ROWID""")
+            row = db.execute('SELECT version,authority FROM basis WHERE id=1').fetchone()
+            if row != (CACHE_VERSION, authority):
+                # Change eligibility in one small commit. Old slots are reused
+                # as the current generation is visited, without a bulk DELETE.
+                db.execute('INSERT OR REPLACE INTO basis VALUES(1,?,?,?)',
+                           (CACHE_VERSION, authority, uuid4().hex))
+
+    def lookup(self, scope, path, root_id, stamp):
+        size, ctime, inode, device = stamp
+        try:
+            row = self.db.execute(
+                """SELECT value FROM facts WHERE scope=? AND path=? AND root_id=? AND generation=?
+                   AND size=? AND ctime=? AND inode=? AND device=?""",
+                (scope, path, root_id, self.generation, size, ctime, str(inode), str(device))).fetchone()
+            return _facts(row[0]) if row is not None else None
+        except (*CACHE_ERRORS, TypeError, ValueError, RecursionError):
+            return None
+
+    def _commit(self, publication, operation, *, current=lambda: True):
+        with publication() as watch:
+            try:
+                if self.version != CACHE_VERSION or _authority(self.root) != self.authority:
+                    return False
+                self.db.execute('BEGIN IMMEDIATE')
+                with self.db:
+                    bound = self.db.execute('SELECT version,authority,generation FROM basis WHERE id=1').fetchone()
+                    if bound != (self.version, self.authority, self.generation) or not current():
+                        return False
+                    operation()
+                    watch()
+                    if not current():
+                        self.db.rollback()
+                        return False
+                return True
+            except CACHE_ERRORS:
+                return False
+
+    def upsert(self, rows, publication):
+        def values():
+            for scope, path, root_id, (size, ctime, inode, device), facts in rows:
+                yield (scope, path, root_id, self.generation, size, ctime, str(inode), str(device), json.dumps(facts))
+        return self._commit(publication, lambda: self.db.executemany('INSERT OR REPLACE INTO facts VALUES(?,?,?,?,?,?,?,?,?)', values()))
+
+    def prune(self, seen, excluded, publication, current):
+        for scope, (root_id, paths) in seen.items():
+            after = ''
+            while True:
+                try:
+                    rows = self.db.execute(
+                        'SELECT path FROM facts WHERE scope=? AND root_id=? AND path>? ORDER BY path LIMIT ?',
+                        (scope, root_id, after, BATCH_ROWS)).fetchall()
+                except CACHE_ERRORS:
+                    return
+                if not rows:
+                    break
+                gone = [(scope, path, root_id) for (path,) in rows if path not in paths
+                        and (scope or path.split('/', 1)[0] not in excluded)]
+                if gone and not self._commit(
+                    publication, lambda: self.db.executemany(
+                        'DELETE FROM facts WHERE scope=? AND path=? AND root_id=?', gone), current=current,
+                ):
+                    return
+                after = rows[-1][0]
+
+    def close(self):
+        self.db.close()

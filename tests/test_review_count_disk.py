@@ -1,0 +1,361 @@
+"""Review count persistence through the task runner, using only invented files."""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
+from dataclasses import replace
+import os
+import sqlite3
+from threading import Event
+import time
+from unittest.mock import patch
+
+from PIL import Image
+
+from rag_worker import review_cache, task_records, task_run_control, task_runner, vault_record
+from rag_worker.recognition import READ_TEXT, recognition_result
+from rag_worker.review_cache import DiskReviewFacts
+from rag_worker.task_store import TaskError
+from rag_worker.vault_index import VaultIndexes
+from rag_worker.vault_record import RecordStore
+from tests.fixtures.review_count import seed_records
+from tests.test_review_count import discard_in_place
+from tests.test_task_runner import Base, ONE, TWO, VAULT, spec
+
+
+OTHER_VAULT = 'b' * 32
+
+
+def record_path(index):
+    return f'{ONE}/Z-review-{index:06}.png.md'
+
+
+def identified(path, **extra):
+    st = path.stat()
+    return dict(path=str(path), device=str(st.st_dev), inode=str(st.st_ino), **extra)
+
+
+class DiskReviewCountTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(patch.object(task_runner, '_fences', {}))
+        self.enterContext(patch('rag_worker.review_counts.time_ns', return_value=time.time_ns() + 10**12))
+        self.place_epoch = 0
+
+    def place(self):
+        return replace(super().place(), epoch=self.place_epoch)
+
+    @property
+    def index_root(self):
+        return self.base_path / 'indexes' / VAULT
+
+    @contextmanager
+    def fresh_manager(self):
+        fresh = VaultIndexes(self.base_path / 'indexes')
+        with (patch.object(task_runner, 'indexes', fresh),
+              patch.object(task_records, 'indexes', fresh),
+              patch.object(task_run_control, 'indexes', fresh)):
+            fresh.open(VAULT)
+            yield fresh
+
+    @contextmanager
+    def recording_reads(self, expected):
+        bodies, parses = [], []
+        read, parse = vault_record._read_file, RecordStore._parse_item
+
+        def read_file(parent, name, *args, **kwargs):
+            if kwargs.get('stamped'):
+                bodies.append(name)
+            return read(parent, name, *args, **kwargs)
+
+        def parse_item(store, parts, raw):
+            parses.append('/'.join(parts))
+            return parse(store, parts, raw)
+
+        with patch.object(vault_record, '_read_file', read_file), patch.object(RecordStore, '_parse_item', parse_item):
+            yield
+        self.assertCountEqual(bodies, [path.rsplit('/', 1)[-1] for path in expected])
+        self.assertCountEqual(parses, expected)
+
+    def library(self, records=3, pending=3, scope=None):
+        task = self.verb('create', spec=spec(output={'kind': READ_TEXT}, **({'scope': scope} if scope else {})))['id']
+        seed_records(self.record, self.one, ONE, records=records, pending=pending, task=task)
+        return task
+
+    def count(self, task):
+        return self.verb('reviewCount', taskId=task)['waitingTotal']
+
+    def cached_paths(self, vault=VAULT, *, eligible=True):
+        root = self.index_root.with_name(vault)
+        with closing(sqlite3.connect(root / review_cache.CACHE_FILE)) as db:
+            if eligible:
+                return [row[0] for row in db.execute(
+                    """SELECT path FROM facts JOIN basis USING(generation)
+                       WHERE version=? AND authority=? ORDER BY path""",
+                    (review_cache.CACHE_VERSION, review_cache._authority(root)),
+                )]
+            return db.execute('SELECT * FROM facts ORDER BY scope,path').fetchall()
+
+    @contextmanager
+    def held_batch(self, call):
+        reached, release = Event(), Event()
+        upsert = DiskReviewFacts.upsert
+
+        def hold(cache, rows, publication):
+            reached.set()
+            if not release.wait(10):
+                raise RuntimeError('Test did not release the Review batch.')
+            return upsert(cache, rows, publication)
+
+        with patch.object(DiskReviewFacts, 'upsert', hold), ThreadPoolExecutor(max_workers=1) as pool:
+            old = pool.submit(call)
+            try:
+                self.assertTrue(reached.wait(10), 'scan reached its batch before publication')
+                yield old, release
+            finally:
+                release.set()
+
+    def worker_reads(self, task, photos):
+        def read(ref, request):
+            return recognition_result(request, 'A new reading', engine='Fixture', model_id=ref.id,
+                                      model_name='Fixture', instruction_revision='fixture-1')
+
+        info = replace(self.model.info(None), outputs=frozenset({READ_TEXT}))
+        with patch.object(self.model, 'info', return_value=info), patch.object(self.model, 'call', side_effect=read):
+            for index, photo in enumerate(photos):
+                if index:
+                    self.verb('edit', taskId=task, changes={'scope': {'type': 'item', 'path': photo}})
+                self.verb('run', taskId=task)
+                self.assertEqual(self.work()['done'], 1)
+
+    def worker_story(self):
+        photos = ['A-new.png', 'A-second.png']
+        for photo in photos:
+            Image.new('RGB', (32, 32), 'white').save(self.one / photo)
+        paths = [f'{ONE}/{photo}' for photo in photos]
+        task = self.library(records=60, scope={'type': 'item', 'path': paths[0]})
+        self.assertEqual(self.count(task), 3)
+        self.worker_reads(task, paths)
+        edited = 'Z-review-000001.png.md'
+        discard_in_place(self.record / ONE / edited)
+        return task, [*(path + '.md' for path in paths), f'{ONE}/{edited}']
+
+    def test_worker_results_and_external_edit_survive_fresh_manager(self):
+        task, changed = self.worker_story()
+        with self.fresh_manager() as reopened:
+            with self.recording_reads(changed):
+                self.assertEqual(self.count(task), 4)
+            reopened.close(VAULT)
+            reopened.open(VAULT)
+            with self.recording_reads([]):
+                self.assertEqual(self.count(task), 4)
+        with self.fresh_manager() as switched:
+            with self.recording_reads([]):
+                self.assertEqual(self.count(task), 4)
+            other_source, other_records = self.base_path / 'other-source', self.base_path / 'other-records'
+            other_source.mkdir()
+            other_records.mkdir()
+            other = task_runner.Place(OTHER_VAULT, identified(other_records), (identified(other_source, id=ONE),))
+            switched.open(OTHER_VAULT)
+            with patch.object(self, 'place', return_value=other):
+                other_task = self.verb('create', spec=spec(output={'kind': READ_TEXT}))['id']
+                seed_records(other_records, other_source, ONE, records=1, pending=0, task=other_task)
+                with self.recording_reads([record_path(0)]):
+                    self.assertEqual(self.count(other_task), 0)
+                self.assertEqual(self.cached_paths(OTHER_VAULT), [record_path(0)])
+            self.assertIn(VAULT, switched.opened())
+            switched.open(VAULT)
+            with self.recording_reads([]):
+                self.assertEqual(self.count(task), 4)
+
+            # The old A request has already checked every folder and parsed the
+            # new record. Closing and reopening still must stop publication.
+            added = f'{ONE}/A-third.png.md'
+            raw = (self.record / record_path(0)).read_bytes()
+            (self.record / added).write_bytes(raw.replace(b'Z-review-000000.png', b'A-third.png'))
+            before = self.cached_paths(eligible=False)
+            for boundary in ('switch', 'reopen'):
+                with self.subTest(boundary=boundary), self.held_batch(lambda: self.count(task)) as (old, release):
+                    if boundary == 'switch':
+                        switched.open(OTHER_VAULT)
+                    else:
+                        switched.close(VAULT)
+                    switched.open(VAULT)
+                    release.set()
+                    with self.assertRaisesRegex(TaskError, 'folders changed'):
+                        old.result(timeout=10)
+                self.assertEqual(self.cached_paths(eligible=False), before)
+            with self.recording_reads([added]):
+                self.assertEqual(self.count(task), 5)
+
+    def test_modified_time_would_miss_same_size_external_edit(self):
+        def modified_time(st):
+            return st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev
+
+        with patch.object(vault_record, '_review_stamp', modified_time):
+            task, _ = self.worker_story()
+            with self.fresh_manager():
+                self.assertEqual(self.count(task), 5)
+
+    def test_recent_coarse_stamp_is_never_written_to_disk(self):
+        task = self.library(records=1, pending=1)
+        changed = self.record / record_path(0)
+        before = changed.stat()
+        tick = 2_000_000_000
+        bucket = before.st_ctime_ns // tick * tick
+
+        def coarse(st):
+            return st.st_size, bucket, st.st_ino, st.st_dev
+
+        with patch.object(vault_record, '_review_stamp', coarse):
+            with (patch('rag_worker.review_counts.time_ns', return_value=bucket + tick - 1),
+                  self.recording_reads([record_path(0)])):
+                self.assertEqual(self.count(task), 1)
+            self.assertEqual(self.cached_paths(eligible=False), [])
+            discard_in_place(changed)
+            self.assertEqual(coarse(changed.stat()), coarse(before))
+            with (patch('rag_worker.review_counts.time_ns', return_value=bucket + tick + 1),
+                  self.fresh_manager(), self.recording_reads([record_path(0)])):
+                self.assertEqual(self.count(task), 0)
+            self.assertEqual(self.cached_paths(), [record_path(0)])
+
+    def test_revoke_rebuild_and_format_reset_fence_a_prepared_batch(self):
+        task = self.library()
+        paths = [record_path(n) for n in range(3)]
+        edited = self.record / paths[0]
+        unseen = self.record / paths[2]
+        parked = self.base_path / 'parked'
+        with self.fresh_manager() as active:
+            for reset in ('revoke', 'rebuild', 'version', 'revoke-unselected'):
+                with self.subTest(reset=reset):
+                    active.open(VAULT)
+                    self.assertEqual(self.count(task), 3)
+                    before = self.cached_paths(eligible=False)
+                    self.assertEqual(self.cached_paths(), paths)
+                    if reset == 'rebuild':
+                        with self.assertRaises(TaskError):
+                            self.verb('rebuildIndex', nonce='refused')
+                        with self.recording_reads([]):
+                            self.assertEqual(self.count(task), 3)
+                        nonce = self.verb('askRebuild')['nonce']
+                    if reset == 'revoke-unselected':
+                        active.open(OTHER_VAULT)
+                    edited.write_bytes(edited.read_bytes() + b'\n')
+                    unseen.rename(parked)
+                    scan = (lambda: self.verb('coverage')) if reset == 'revoke-unselected' else (lambda: self.count(task))
+                    with self.held_batch(scan) as (old, release):
+                        if reset.startswith('revoke'):
+                            self.place_epoch += 1
+                            task_runner.revoke(self.manager, VAULT, self.place_epoch)
+                        elif reset == 'rebuild':
+                            self.verb('rebuildIndex', nonce=nonce)
+                        else:
+                            self.enterContext(patch.object(review_cache, 'CACHE_VERSION', review_cache.CACHE_VERSION + 1))
+                            with closing(DiskReviewFacts.open(self.index_root)):
+                                pass
+                        self.assertEqual(self.cached_paths(), [])
+                        release.set()
+                        if reset == 'version':
+                            self.assertEqual(old.result(timeout=10), 2)
+                        else:
+                            with self.assertRaisesRegex(TaskError, 'folders changed'):
+                                old.result(timeout=10)
+                    self.assertEqual(self.cached_paths(), [])
+                    self.assertEqual(self.cached_paths(eligible=False), before)
+                    parked.rename(unseen)
+                    with self.fresh_manager(), self.recording_reads(paths):
+                        self.assertEqual(self.count(task), 3)
+
+    def test_cancelled_count_keeps_only_committed_batches(self):
+        task = self.library(records=60, pending=3)
+        cancelled = Event()
+        upsert = DiskReviewFacts.upsert
+
+        def cancel_after_commit(cache, rows, publication):
+            self.assertTrue(upsert(cache, rows, publication))
+            cancelled.set()
+
+        with (patch.object(review_cache, 'BATCH_ROWS', 30),
+              patch.object(DiskReviewFacts, 'upsert', cancel_after_commit),
+              patch.object(DiskReviewFacts, 'prune') as prune,
+              self.recording_reads([record_path(n) for n in range(30)])):
+            with self.assertRaisesRegex(TaskError, 'cancelled'):
+                task_runner.handle(self.manager, self.place(), 'reviewCount', dict(taskId=task), cancelled=cancelled.is_set)
+            prune.assert_not_called()
+        self.assertEqual(self.cached_paths(), [record_path(n) for n in range(30)])
+        discard_in_place(self.record / record_path(0))
+        with self.fresh_manager(), self.recording_reads([record_path(0), *(record_path(n) for n in range(30, 60))]):
+            self.assertEqual(self.count(task), 2)
+
+    def test_unreadable_or_unvisited_scope_does_not_prove_absence(self):
+        task = self.library()
+        paths = [record_path(n) for n in range(3)]
+        self.assertEqual(self.count(task), 3)
+        (self.record / paths[2]).rename(self.base_path / 'parked')
+        error_file = self.record / paths[1]
+        error_file.write_bytes(error_file.read_bytes() + b'\n')
+        read = vault_record._read_file
+
+        def unreadable(parent, name, *args, **kwargs):
+            if name == error_file.name:
+                raise PermissionError('injected file read failure')
+            return read(parent, name, *args, **kwargs)
+
+        with patch.object(vault_record, '_read_file', unreadable):
+            self.assertIsNone(self.count(task))
+            self.assertEqual(self.cached_paths(), paths)
+            coverage = self.verb('coverage')
+            self.assertEqual(coverage['unreadable_records'], 1)
+            image = coverage['kinds']['image']
+            self.assertEqual((image['recorded'], image['waiting']), (1, 1))
+
+        scandir, inode = os.scandir, (self.record / ONE).stat().st_ino
+
+        def cannot_list(path):
+            if isinstance(path, int) and os.fstat(path).st_ino == inode:
+                raise PermissionError(13, 'injected directory listing failure')
+            return scandir(path)
+
+        with patch.object(os, 'scandir', cannot_list):
+            self.assertIsNone(self.count(task))
+            self.assertEqual(self.cached_paths(), paths)
+
+        cancelled = Event()
+        prune = DiskReviewFacts.prune
+
+        def cancel_before_prune(cache, *args):
+            cancelled.set()
+            return prune(cache, *args)
+
+        with patch.object(DiskReviewFacts, 'prune', cancel_before_prune):
+            with self.assertRaisesRegex(TaskError, 'cancelled'):
+                task_runner.handle(self.manager, self.place(), 'reviewCount', dict(taskId=task), cancelled=cancelled.is_set)
+        self.assertEqual(self.cached_paths(), paths)
+        self.assertEqual(self.count(task), 2)
+        self.assertEqual(self.cached_paths(), paths[:2])
+
+        # The sidecar's path must survive a clean walk while its kept-copy root
+        # is outside the grant. Central rows have a separate scope.
+        kept = f'{TWO}/Z-review-000000.png.md'
+        seed_records(self.base_path, self.two, TWO, records=1, pending=1, task=task)
+        (self.base_path / kept).rename(self.two / kept.rsplit('/', 1)[-1])
+        place = self.place()
+        with patch.object(self, 'place', return_value=replace(
+            place, folders=(place.folders[0], dict(place.folders[1], placement='beside'))
+        )):
+            self.assertEqual(self.count(task), 3)
+        with patch.object(self, 'place', return_value=replace(place, folders=(place.folders[0],))):
+            self.assertEqual(self.count(task), 2)
+            self.assertEqual(self.cached_paths(), paths[:2] + [kept])
+
+    def test_busy_sidecar_leaves_the_count_canonical_and_the_batch_unwritten(self):
+        task = self.library()
+        self.assertEqual(self.count(task), 3)
+        before = self.cached_paths(eligible=False)
+        with closing(sqlite3.connect(self.index_root / review_cache.CACHE_FILE)) as reserved:
+            reserved.execute('BEGIN IMMEDIATE')
+            discard_in_place(self.record / record_path(0))
+            with self.fresh_manager(), self.recording_reads([record_path(0)]):
+                self.assertEqual(self.count(task), 2)
+            self.assertEqual(self.cached_paths(eligible=False), before)
+        with self.fresh_manager(), self.recording_reads([record_path(0)]):
+            self.assertEqual(self.count(task), 2)
+        self.assertNotEqual(self.cached_paths(eligible=False), before)
