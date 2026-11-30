@@ -674,6 +674,11 @@ class Match:
 
 # ---------------------------------------------------------------- record
 
+# Update this digest when Record.review_facts or its inputs change. The disk
+# authority uses it so facts from a previous derivation are read afresh.
+REVIEW_FACTS_VERSION = '88d94568cae416c262aee4f9baa7ad9c3ec5c3bac8d76a6ec9180b7c11faca69'
+
+
 class ReviewFacts(NamedTuple):
     kind: str
     waiting: int
@@ -991,6 +996,7 @@ class Record:
             del self.meta['proposals']
 
     # -- index view
+    # Keep REVIEW_FACTS_VERSION in step with this derivation.
     def review_facts(self) -> ReviewFacts:
         """Counts for the index, Review and coverage, without loading any reading bodies."""
         entries = self.meta.get('machine', {}).get('entries', {})

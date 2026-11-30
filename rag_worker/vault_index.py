@@ -31,7 +31,8 @@ from urllib.parse import parse_qs
 from weakref import WeakValueDictionary
 
 from .desktop_config import DesktopError
-from .review_cache import CACHE_ERRORS, revoke_cache
+from .review_cache import (CACHE_ERRORS, clear_pending_revoke, remember_pending_revoke,
+                           revoke_cache, revoke_pending)
 from .review_counts import ReviewCounts
 from .vault_record import RecordError
 from .storage import database, initialise, scoped_index
@@ -166,6 +167,7 @@ class ReviewAccess:
     generation: int
     scan_lock: object
     counts: ReviewCounts
+    disk_allowed: bool
 
     def watch(self):
         with self.indexes._lock:
@@ -205,6 +207,7 @@ class VaultIndexes:
         self._name_walks = WeakValueDictionary()
         self._review_walks = WeakValueDictionary()
         self._review_generations = {}
+        self._review_revocations_pending = set()
         self._review_vault = None
         self._review_counts = None
 
@@ -276,10 +279,25 @@ class VaultIndexes:
     def revoke_review_counts(self, vault_id):
         with self._lock:
             self._fence_review(vault_id)
-            try:
-                revoke_cache(self._root(vault_id))
-            except CACHE_ERRORS:
-                raise VaultNotOpen("The vault's Review cache could not be invalidated. Try again.") from None
+            self._review_revocations_pending.add(vault_id)
+            if not self._retry_review_revocation(vault_id, timeout=1):
+                try:
+                    remember_pending_revoke(self._root(vault_id))
+                except CACHE_ERRORS:
+                    pass    # the in-engine fence still holds if the directory cannot be written
+
+    def _retry_review_revocation(self, vault_id, *, timeout=0):
+        # An access revocation still stops the worker if its disposable cache
+        # cannot be invalidated on disk. Keep using canonical records until
+        # the next Review scan can commit the marker, even across vault closes.
+        root = self._root(vault_id)
+        try:
+            revoke_cache(root, timeout=timeout)
+            clear_pending_revoke(root)
+        except CACHE_ERRORS:
+            return False
+        self._review_revocations_pending.discard(vault_id)
+        return True
 
     def rebuild_with_review_fence(self, vault_id, rebuild):
         with self._lock:
@@ -304,8 +322,11 @@ class VaultIndexes:
             gate = self._review_walks.get(vault_id)
             if gate is None:
                 gate = self._review_walks[vault_id] = threading.Lock()
-            return ReviewAccess(self, vault_id, self._open[vault_id],
-                                self._review_generations.get(vault_id, 0), gate, counts)
+            root = self._open[vault_id]
+            pending = vault_id in self._review_revocations_pending or revoke_pending(root)
+            disk_allowed = not pending or self._retry_review_revocation(vault_id)
+            return ReviewAccess(self, vault_id, root,
+                                self._review_generations.get(vault_id, 0), gate, counts, disk_allowed)
 
     def opened(self):
         with self._lock:

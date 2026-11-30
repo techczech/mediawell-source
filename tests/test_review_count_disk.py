@@ -1,7 +1,9 @@
 """Review count persistence through the task runner, using only invented files."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from hashlib import sha256
+import inspect
 import os
 import sqlite3
 from threading import Event
@@ -13,6 +15,7 @@ from PIL import Image
 from rag_worker import review_cache, task_records, task_run_control, task_runner, vault_record
 from rag_worker.recognition import READ_TEXT, recognition_result
 from rag_worker.review_cache import DiskReviewFacts
+from rag_worker.storage import CATALOGUE
 from rag_worker.task_store import TaskError
 from rag_worker.vault_index import VaultIndexes
 from rag_worker.vault_record import RecordStore
@@ -264,6 +267,86 @@ class DiskReviewCountTests(Base):
                     with self.fresh_manager(), self.recording_reads(paths):
                         self.assertEqual(self.count(task), 3)
 
+    def test_revoke_stops_worker_before_waiting_for_catalogue_write(self):
+        task = self.library()
+        self.assertEqual(self.count(task), 3)
+        marker_started = Event()
+        worker_was_busy = []
+        mark = review_cache.revoke_cache
+
+        def observe_marker(*args, **kwargs):
+            worker_was_busy.append(self.manager.busy())
+            marker_started.set()
+            return mark(*args, **kwargs)
+
+        self.manager.is_busy = True
+        self.place_epoch = 1
+        with (patch.object(self.manager, 'job', return_value={'task_vault_id': VAULT}),
+              patch('rag_worker.vault_index.revoke_cache', side_effect=observe_marker),
+              ThreadPoolExecutor(max_workers=1) as pool,
+              closing(sqlite3.connect(self.index_root / CATALOGUE)) as writer):
+            writer.execute('BEGIN IMMEDIATE')
+            revoke = pool.submit(task_runner.revoke, self.manager, VAULT, self.place_epoch)
+            self.assertTrue(marker_started.wait(5))
+            with self.assertRaises(TimeoutError):
+                revoke.result(timeout=.1)
+            writer.rollback()
+            revoke.result(timeout=5)
+        self.assertEqual(worker_was_busy, [False])
+        self.assertEqual(self.cached_paths(), [])
+
+    def test_failed_marker_fences_and_uses_canonical_facts_until_retry(self):
+        task = self.library()
+        paths = [record_path(n) for n in range(3)]
+        self.assertEqual(self.count(task), 3)
+        before = self.cached_paths(eligible=False)
+        old_place = self.place()
+        self.place_epoch = 1
+        self.manager.is_busy = True
+        with (patch.object(self.manager, 'job', return_value={'task_vault_id': VAULT}),
+              closing(sqlite3.connect(self.index_root / CATALOGUE)) as writer):
+            writer.execute('BEGIN IMMEDIATE')
+            task_runner.revoke(self.manager, VAULT, self.place_epoch)
+            self.assertFalse(self.manager.busy())
+            with self.assertRaisesRegex(TaskError, 'folders changed'):
+                task_runner.handle(self.manager, old_place, 'reviewCount', {'taskId': task})
+            with self.recording_reads(paths):
+                self.assertEqual(self.count(task), 3)
+            self.assertEqual(self.cached_paths(eligible=False), before)
+        with (self.fresh_manager(),
+              patch('rag_worker.vault_index.revoke_cache', side_effect=sqlite3.OperationalError('database or disk is full')),
+              self.recording_reads(paths)):
+            self.assertEqual(self.count(task), 3)
+        self.assertEqual(self.cached_paths(eligible=False), before)
+        with self.fresh_manager(), self.recording_reads(paths):
+            self.assertEqual(self.count(task), 3)
+        with self.fresh_manager(), self.recording_reads([]):
+            self.assertEqual(self.count(task), 3)
+        self.assertNotEqual(self.cached_paths(eligible=False), before)
+
+    def test_derivation_version_invalidates_all_warm_facts(self):
+        task = self.library()
+        paths = [record_path(n) for n in range(3)]
+        self.assertEqual(self.count(task), 3)
+        with self.recording_reads([]):
+            self.assertEqual(self.count(task), 3)
+        before = self.cached_paths(eligible=False)
+        with patch.object(vault_record, 'REVIEW_FACTS_VERSION', 'changed-derivation', create=True):
+            self.assertEqual(self.cached_paths(), [])
+            with self.recording_reads(paths):
+                self.assertEqual(self.count(task), 3)
+            self.assertNotEqual(self.cached_paths(eligible=False), before)
+            with self.fresh_manager(), self.recording_reads([]):
+                self.assertEqual(self.count(task), 3)
+
+    def test_derivation_version_tracks_record_code(self):
+        record = vault_record.Record
+        inputs = (record.review_facts, record.proposals.fget, record.pending_proposals,
+                  record._task_of, vault_record.is_reading_field)
+        digest = sha256(''.join(inspect.getsource(function) for function in inputs).encode()).hexdigest()
+        self.assertEqual(getattr(vault_record, 'REVIEW_FACTS_VERSION', None), digest,
+                         'Review facts derivation changed. Update REVIEW_FACTS_VERSION to invalidate old facts.')
+
     def test_cancelled_count_keeps_only_committed_batches(self):
         task = self.library(records=60, pending=3)
         cancelled = Event()
@@ -345,6 +428,68 @@ class DiskReviewCountTests(Base):
         with patch.object(self, 'place', return_value=replace(place, folders=(place.folders[0],))):
             self.assertEqual(self.count(task), 2)
             self.assertEqual(self.cached_paths(), paths[:2] + [kept])
+
+    def test_corrupt_cache_header_is_preserved_and_rebuilt(self):
+        self.check_corrupt_sidecar('header')
+
+    def test_corrupt_cache_facts_page_is_preserved_and_rebuilt(self):
+        self.check_corrupt_sidecar('facts')
+
+    def check_corrupt_sidecar(self, page):
+        task = self.library()
+        paths = [record_path(n) for n in range(3)]
+        cache = self.index_root / review_cache.CACHE_FILE
+        self.assertEqual(self.count(task), 3)
+        offset = 0
+        if page == 'facts':
+            with closing(sqlite3.connect(cache)) as db:
+                size, = db.execute('PRAGMA page_size').fetchone()
+                root_page, = db.execute("SELECT rootpage FROM sqlite_master WHERE name='facts'").fetchone()
+            offset = (root_page - 1) * size
+        corrupt = bytearray(cache.read_bytes())
+        corrupt[offset:offset + 8] = b'bad page'
+        cache.write_bytes(corrupt)
+        with self.fresh_manager(), self.recording_reads(paths):
+            self.assertEqual(self.count(task), 3)
+        backups = list(cache.parent.glob(cache.name + '.corrupt-*'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), corrupt)
+        with self.fresh_manager(), self.recording_reads(paths if page == 'facts' else []):
+            self.assertEqual(self.count(task), 3)
+        with self.fresh_manager(), self.recording_reads([]):
+            self.assertEqual(self.count(task), 3)
+        self.assertEqual(self.cached_paths(), paths)
+
+    def test_complete_count_prunes_rows_of_replaced_record_root(self):
+        task = self.library()
+        paths = [record_path(n) for n in range(3)]
+        self.assertEqual(self.count(task), 3)
+        self.assertEqual(self.cached_paths(), paths)
+        old_root = self.base_path / 'old-record'
+        self.record.rename(old_root)
+        (self.record / ONE).mkdir(parents=True)
+        updated = self.record / paths[0]
+        updated.write_bytes((old_root / paths[0]).read_bytes())
+        discard_in_place(updated)
+        image = self.verb('coverage')['kinds']['image']
+        self.assertEqual((image['recorded'], image['waiting']), (1, 0))
+        self.assertEqual(self.cached_paths(), paths[:1])
+        self.assertEqual(len(self.cached_paths(eligible=False)), 1)
+
+        # The central root changed again, this time with the old path now read
+        # beside the originals. Its old central row is still obsolete.
+        self.record.rename(self.base_path / 'replacement-record')
+        self.record.mkdir()
+        beside = self.one / updated.name
+        beside.write_bytes((self.base_path / 'replacement-record' / paths[0]).read_bytes())
+        place = self.place()
+        with patch.object(self, 'place', return_value=replace(
+            place, folders=(dict(place.folders[0], placement='beside'), place.folders[1])
+        )):
+            image = self.verb('coverage')['kinds']['image']
+            self.assertEqual((image['recorded'], image['waiting']), (1, 0))
+        self.assertEqual(self.cached_paths(), paths[:1])
+        self.assertEqual(len(self.cached_paths(eligible=False)), 1)
 
     def test_busy_sidecar_leaves_the_count_canonical_and_the_batch_unwritten(self):
         task = self.library()

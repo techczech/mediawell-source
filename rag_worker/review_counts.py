@@ -51,12 +51,13 @@ class ReviewCounts:
             verified_before = time_ns() - CHANGE_TIME_WINDOW_NS
             roots, reliable = _review_roots(store.review_roots())
             disk = None
-            if access and reliable:
+            if access and access.disk_allowed and reliable:
                 with access.publication(watch):
                     disk = DiskReviewFacts.open(access.root)
                 if disk is not None:
                     stack.callback(disk.close)
-            basis = (review_cache.CACHE_VERSION, disk.generation if disk else None)
+            basis = (review_cache.CACHE_VERSION, vault_record.REVIEW_FACTS_VERSION,
+                     disk.generation if disk else None)
             if basis != self._disk_basis:
                 self._entries.clear()
                 self.bytes = 0

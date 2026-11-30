@@ -8,16 +8,19 @@ import stat
 import sys
 from uuid import uuid4
 
+from . import vault_record
 from .embedding_space import PLACES_GENERATION
 from .storage import CATALOGUE
-from .vault_record import KIND_EXTENSIONS, ReviewFacts
+from .vault_record import KIND_EXTENSIONS, ReviewFacts, _fsync
 
 
 CACHE_FILE = 'review-facts.sqlite3'
 CACHE_VERSION = 1
 BATCH_ROWS = 5000
 REVOKE_KEY = 'review-facts-revocation'
+PENDING_REVOKE = 'review-facts.revoke-pending'
 CACHE_ERRORS = (sqlite3.Error, OSError, OverflowError, UnicodeError)
+SQLITE_COMPANIONS = ('-wal', '-shm', '-journal')
 
 
 if sys.platform == 'darwin':
@@ -46,10 +49,10 @@ def reliable_change_time(fd):
     return False
 
 
-def _connect(path, mode):
-    # No waiting on a cache reader or writer. In WAL, a held write reservation
-    # can still allow point lookups, and failure to publish costs only a future read.
-    return sqlite3.connect(f'{path.as_uri()}?mode={mode}', uri=True, timeout=0, isolation_level=None)
+def _connect(path, mode, *, timeout=0):
+    # Ordinary cache reads and writes do not wait. Revoke can briefly wait for
+    # a separate catalogue writer after the task worker has stopped.
+    return sqlite3.connect(f'{path.as_uri()}?mode={mode}', uri=True, timeout=timeout, isolation_level=None)
 
 
 def _authority(root):
@@ -58,10 +61,11 @@ def _authority(root):
     with closing(_connect(path, 'ro')) as db:
         markers = dict(db.execute('SELECT key,value FROM metadata WHERE key IN (?,?)',
                                   (PLACES_GENERATION, REVOKE_KEY)))
-    return json.dumps([st.st_dev, st.st_ino, markers.get(PLACES_GENERATION), markers.get(REVOKE_KEY)])
+    return json.dumps([st.st_dev, st.st_ino, markers.get(PLACES_GENERATION), markers.get(REVOKE_KEY),
+                       vault_record.REVIEW_FACTS_VERSION])
 
 
-def revoke_cache(root):
+def revoke_cache(root, *, timeout=0):
     """Invalidate earlier facts durably, even when the sidecar is busy or unreadable.
 
     Only an actual access reset writes this marker. Normal cache activity never
@@ -71,13 +75,54 @@ def revoke_cache(root):
         (root / CACHE_FILE).lstat()
     except FileNotFoundError:
         return
-    with closing(_connect(root / CATALOGUE, 'rw')) as db:
+    with closing(_connect(root / CATALOGUE, 'rw', timeout=timeout)) as db:
         db.execute('INSERT OR REPLACE INTO metadata VALUES(?,?)', (REVOKE_KEY, uuid4().hex))
+
+
+def revoke_pending(root):
+    try:
+        (root / PENDING_REVOKE).lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        # Without proof the pending marker is absent, do not reuse disk facts.
+        pass
+    return True
+
+
+def remember_pending_revoke(root):
+    """Record a refused catalogue write outside SQLite, for the next engine."""
+    folder = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            marker = os.open(PENDING_REVOKE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)
+        except FileExistsError:
+            pass
+        else:
+            try:
+                _fsync(marker)
+            finally:
+                os.close(marker)
+        _fsync(folder)
+    finally:
+        os.close(folder)
+
+
+def clear_pending_revoke(root):
+    path = root / PENDING_REVOKE
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size:
+        raise OSError('Unsafe Review cache revocation marker.')
+    # A crash undoing this removal causes another retry, never stale reuse.
+    path.unlink()
 
 
 def _cache_file(root):
     path = root / CACHE_FILE
-    for file in (path, path.with_suffix('.sqlite3-wal'), path.with_suffix('.sqlite3-shm')):
+    for file in (path, *(path.with_name(path.name + suffix) for suffix in SQLITE_COMPANIONS)):
         try:
             st = file.lstat()
         except FileNotFoundError:
@@ -85,6 +130,25 @@ def _cache_file(root):
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
             raise OSError('Unsafe Review facts cache file.')
     return path
+
+
+def _corruption(error):
+    # Extended SQLite error codes retain the primary result in the low byte.
+    code = getattr(error, 'sqlite_errorcode', 0) & 0xff
+    return code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
+def _quarantine(root):
+    path = _cache_file(root)
+    backup = path.with_name(f'{path.name}.corrupt-{uuid4().hex}')
+    # Move companions first so a replacement database cannot open an old WAL.
+    # This runs with the vault's scan gate held and the cache connection closed.
+    for suffix in SQLITE_COMPANIONS:
+        try:
+            path.with_name(path.name + suffix).rename(backup.with_name(backup.name + suffix))
+        except FileNotFoundError:
+            pass
+    path.rename(backup)
 
 
 def _facts(raw):
@@ -109,13 +173,26 @@ class DiskReviewFacts:
     def __init__(self, root, db, authority, generation):
         self.root, self.db, self.authority, self.generation = root, db, authority, generation
         self.version = CACHE_VERSION
+        self._corrupt = False
 
     @classmethod
     def open(cls, root):
-        db = None
         try:
             authority = _authority(root)
-            db = _connect(_cache_file(root), 'rwc')
+            try:
+                return cls._open_bound(root, authority)
+            except sqlite3.DatabaseError as error:
+                if not _corruption(error):
+                    raise
+                _quarantine(root)
+                return cls._open_bound(root, authority)
+        except CACHE_ERRORS:
+            return None
+
+    @classmethod
+    def _open_bound(cls, root, authority):
+        db = _connect(_cache_file(root), 'rwc')
+        try:
             try:
                 row = db.execute('SELECT version,authority,generation FROM basis WHERE id=1').fetchone()
             except sqlite3.OperationalError:
@@ -125,10 +202,10 @@ class DiskReviewFacts:
                 row = db.execute('SELECT version,authority,generation FROM basis WHERE id=1').fetchone()
             if row is not None and row[:2] == (CACHE_VERSION, authority) and isinstance(row[2], str):
                 return cls(root, db, authority, row[2])
-        except CACHE_ERRORS:
-            pass
-        if db is not None:
+        except BaseException:
             db.close()
+            raise
+        db.close()
         return None
 
     @staticmethod
@@ -153,6 +230,8 @@ class DiskReviewFacts:
                            (CACHE_VERSION, authority, uuid4().hex))
 
     def lookup(self, scope, path, root_id, stamp):
+        if self._corrupt:
+            return None
         size, ctime, inode, device = stamp
         try:
             row = self.db.execute(
@@ -160,14 +239,20 @@ class DiskReviewFacts:
                    AND size=? AND ctime=? AND inode=? AND device=?""",
                 (scope, path, root_id, self.generation, size, ctime, str(inode), str(device))).fetchone()
             return _facts(row[0]) if row is not None else None
-        except (*CACHE_ERRORS, TypeError, ValueError, RecursionError):
+        except (*CACHE_ERRORS, TypeError, ValueError, RecursionError) as error:
+            self._corrupt = _corruption(error)
             return None
 
     def _commit(self, publication, operation, *, current=lambda: True):
+        if self._corrupt:
+            return False
         with publication() as watch:
             try:
                 if self.version != CACHE_VERSION or _authority(self.root) != self.authority:
                     return False
+            except CACHE_ERRORS:
+                return False
+            try:
                 self.db.execute('BEGIN IMMEDIATE')
                 with self.db:
                     bound = self.db.execute('SELECT version,authority,generation FROM basis WHERE id=1').fetchone()
@@ -179,7 +264,8 @@ class DiskReviewFacts:
                         self.db.rollback()
                         return False
                 return True
-            except CACHE_ERRORS:
+            except CACHE_ERRORS as error:
+                self._corrupt = _corruption(error)
                 return False
 
     def upsert(self, rows, publication):
@@ -189,19 +275,23 @@ class DiskReviewFacts:
         return self._commit(publication, lambda: self.db.executemany('INSERT OR REPLACE INTO facts VALUES(?,?,?,?,?,?,?,?,?)', values()))
 
     def prune(self, seen, excluded, publication, current):
+        if self._corrupt:
+            return
         for scope, (root_id, paths) in seen.items():
             after = ''
             while True:
                 try:
                     rows = self.db.execute(
-                        'SELECT path FROM facts WHERE scope=? AND root_id=? AND path>? ORDER BY path LIMIT ?',
-                        (scope, root_id, after, BATCH_ROWS)).fetchall()
-                except CACHE_ERRORS:
+                        'SELECT path,root_id FROM facts WHERE scope=? AND path>? ORDER BY path LIMIT ?',
+                        (scope, after, BATCH_ROWS)).fetchall()
+                except CACHE_ERRORS as error:
+                    self._corrupt = _corruption(error)
                     return
                 if not rows:
                     break
-                gone = [(scope, path, root_id) for (path,) in rows if path not in paths
-                        and (scope or path.split('/', 1)[0] not in excluded)]
+                gone = [(scope, path, binding) for path, binding in rows
+                        if binding != root_id or
+                        (path not in paths and (scope or path.split('/', 1)[0] not in excluded))]
                 if gone and not self._commit(
                     publication, lambda: self.db.executemany(
                         'DELETE FROM facts WHERE scope=? AND path=? AND root_id=?', gone), current=current,
@@ -211,3 +301,8 @@ class DiskReviewFacts:
 
     def close(self):
         self.db.close()
+        if self._corrupt:
+            try:
+                _quarantine(self.root)
+            except OSError:
+                pass

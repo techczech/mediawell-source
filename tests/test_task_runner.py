@@ -1510,6 +1510,8 @@ class ThroughJobManager(unittest.TestCase):
 REVOKE_SCRIPT = '''
 import os, time
 from pathlib import Path
+from unittest.mock import patch
+import sqlite3
 from fastapi.testclient import TestClient
 from rag_worker.api import app
 from rag_worker.desktop_api import manager
@@ -1536,7 +1538,10 @@ with TestClient(app, base_url='http://127.0.0.1:8765') as client:
     assert client.post('/api/browse-control/index-open', json=dict(vaultId=vault), headers=host).status_code == 200
     run = running()
     assert manager.busy()
-    assert client.post('/api/browse-control/task-revoke', json=dict(vaultId=vault, epoch=2), headers=host).status_code == 200
+    # A failure to persist the disposable cache marker cannot mean the worker is still alive.
+    with patch('rag_worker.vault_index.revoke_cache', side_effect=sqlite3.OperationalError('database or disk is full')):
+        revoke = client.post('/api/browse-control/task-revoke', json=dict(vaultId=vault, epoch=2), headers=host)
+        assert revoke.status_code == 200 and revoke.json()['revoked'], revoke.text
     assert not manager.busy(), 'revoked with the worker still alive'
     assert task('status', runId=run).status_code == 409, 'a place from before the change'
     assert task('status', epoch=2, runId=run).json()['state'] == 'paused'
