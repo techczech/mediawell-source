@@ -20,7 +20,8 @@ async function play({ js, click, wait, shot, cli, start, runtime, vault, folder,
   await wait(`document.querySelectorAll('[data-anchor-state=available]').length === 4`, 'four checked originals');
   await shot('selection-available');
   await js(`document.querySelectorAll('.se-grip')[3].dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',bubbles:true}))`);
-  await wait(`document.querySelectorAll('.se-row .se-row-words b')[2]?.textContent.includes('00:05')`, 'recording moved up once');
+  await wait(`document.querySelectorAll('.se-row .se-row-words b')[2]?.textContent.includes('00:05') &&
+    document.querySelectorAll('.se-grip')[2]?.draggable`, 'first reorder saved');
   await js(`document.querySelectorAll('.se-grip')[2].dispatchEvent(new KeyboardEvent('keydown',{key:'ArrowUp',bubbles:true}))`);
   await wait(`document.querySelectorAll('.se-row .se-row-words b')[1]?.textContent.includes('00:05')`, 'recording moved ahead of other moment');
   const reordered = JSON.parse((await cli(vault.vaultId)).stdout).entries[0];

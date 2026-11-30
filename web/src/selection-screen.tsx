@@ -166,7 +166,8 @@ export function SelectionScreen({ session, browse, shell, id, status, onBack, on
                 className={`se-row${index === selected ? ' sel' : ''}${gone ? ' gone' : ''}`}
                 onDragOver={event => { if (drag !== null && !busy) event.preventDefault(); }}
                 onDrop={event => { event.preventDefault(); if (drag !== null) void reorder(drag, index); }}>
-                <button type="button" className="se-grip" aria-label={`Reorder item ${index + 1}`} title="Drag, or use the up and down arrow keys" draggable={!busy}
+                <button type="button" className="se-grip" aria-label={`Reorder item ${index + 1}`} aria-disabled={busy}
+                  title="Drag, or use the up and down arrow keys" draggable={!busy}
                   onDragStart={event => { event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', String(index)); setDrag(index); }}
                   onDragEnd={() => setDrag(null)}
                   onKeyDown={event => {
