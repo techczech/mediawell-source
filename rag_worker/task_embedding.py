@@ -72,15 +72,18 @@ TIME_BASIS = 'The shortest and longest whole items measured on this Mac, times h
 
 def still_reachable(store, hit, folders):
     """Whether a result about to be returned is still there to be reached, for the page of results alone. An item:
-    in a folder of the vault now, of a kind that may be read, and listed as it was when it was embedded. Its bytes
-    are not hashed here, so an edit that keeps both size and date is found by the next run and not by this. A
+    in a folder of the vault now, of a kind that may be read, and listed as it was when it was embedded. A speaker
+    note also requires the original's fingerprint, as the slide address can change even if size and date stay. A
     catalogue's source: inside one of those folders, or a file the app holds for this vault in this vault's own
     index, where migration puts My library's kept sources; and still what it was bound or recorded as. Runs
     with the vault's index in scope, so another vault's files are never this vault's own."""
     from .source_bindings import binding_for, bound_location, still_bound
     if hit['path'] is not None:
+        path = hit['path']
         try:
-            return hit['path'].split('/')[0] in store.folders and readable(hit['path']) and store.seen(hit['path']) == tuple(hit['_seen'])
+            if path.split('/')[0] not in store.folders or not readable(path) or store.seen(path) != tuple(hit['_seen']):
+                return False
+            return hit['place'].get('kind') != places.SPEAKER_NOTE or same_original(store, path, hit['_fingerprint'])
         except (OSError, RecordError):
             return False
     recording, path, size = hit['_source']
@@ -238,7 +241,7 @@ def _pptx_pieces(store, identity, keep):
                 for row in visible:
                     if not row['cut']:
                         slide, page = row['slide'], row['page']
-                        speaker.extend(_text_pieces(identity, row['notes'], f'slide-{slide}/speaker-note', slide=slide, page=page))
+                        speaker.extend(_text_pieces(identity, row['notes'], f'slide-{slide}/{places.SPEAKER_NOTE}', slide=slide, page=page))
             yield ordinary + speaker
     except _NoPdf:
         yield _text_pieces(identity, item_content(store, identity, keep, record=False).decode())
