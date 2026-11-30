@@ -1,5 +1,5 @@
 """Review count persistence through the task runner, using only invented files."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import closing, contextmanager
 from dataclasses import replace
 import os
@@ -13,6 +13,7 @@ from PIL import Image
 from rag_worker import review_cache, task_records, task_run_control, task_runner, vault_record
 from rag_worker.recognition import READ_TEXT, recognition_result
 from rag_worker.review_cache import DiskReviewFacts
+from rag_worker.storage import CATALOGUE
 from rag_worker.task_store import TaskError
 from rag_worker.vault_index import VaultIndexes
 from rag_worker.vault_record import RecordStore
@@ -263,6 +264,58 @@ class DiskReviewCountTests(Base):
                     parked.rename(unseen)
                     with self.fresh_manager(), self.recording_reads(paths):
                         self.assertEqual(self.count(task), 3)
+
+    def test_revoke_stops_worker_before_waiting_for_catalogue_write(self):
+        task = self.library()
+        self.assertEqual(self.count(task), 3)
+        marker_started = Event()
+        worker_was_busy = []
+        mark = review_cache.revoke_cache
+
+        def observe_marker(*args, **kwargs):
+            worker_was_busy.append(self.manager.busy())
+            marker_started.set()
+            return mark(*args, **kwargs)
+
+        self.manager.is_busy = True
+        self.place_epoch = 1
+        with (patch.object(self.manager, 'job', return_value={'task_vault_id': VAULT}),
+              patch('rag_worker.vault_index.revoke_cache', side_effect=observe_marker),
+              ThreadPoolExecutor(max_workers=1) as pool,
+              closing(sqlite3.connect(self.index_root / CATALOGUE)) as writer):
+            writer.execute('BEGIN IMMEDIATE')
+            revoke = pool.submit(task_runner.revoke, self.manager, VAULT, self.place_epoch)
+            self.assertTrue(marker_started.wait(5))
+            with self.assertRaises(TimeoutError):
+                revoke.result(timeout=.1)
+            writer.rollback()
+            revoke.result(timeout=5)
+        self.assertEqual(worker_was_busy, [False])
+        self.assertEqual(self.cached_paths(), [])
+
+    def test_failed_marker_fences_and_uses_canonical_facts_until_retry(self):
+        task = self.library()
+        paths = [record_path(n) for n in range(3)]
+        self.assertEqual(self.count(task), 3)
+        before = self.cached_paths(eligible=False)
+        old_place = self.place()
+        self.place_epoch = 1
+        self.manager.is_busy = True
+        with (patch.object(self.manager, 'job', return_value={'task_vault_id': VAULT}),
+              closing(sqlite3.connect(self.index_root / CATALOGUE)) as writer):
+            writer.execute('BEGIN IMMEDIATE')
+            task_runner.revoke(self.manager, VAULT, self.place_epoch)
+            self.assertFalse(self.manager.busy())
+            with self.assertRaisesRegex(TaskError, 'folders changed'):
+                task_runner.handle(self.manager, old_place, 'reviewCount', {'taskId': task})
+            with self.recording_reads(paths):
+                self.assertEqual(self.count(task), 3)
+            self.assertEqual(self.cached_paths(eligible=False), before)
+        with self.recording_reads(paths):
+            self.assertEqual(self.count(task), 3)
+        with self.fresh_manager(), self.recording_reads([]):
+            self.assertEqual(self.count(task), 3)
+        self.assertNotEqual(self.cached_paths(eligible=False), before)
 
     def test_cancelled_count_keeps_only_committed_batches(self):
         task = self.library(records=60, pending=3)

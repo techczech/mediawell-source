@@ -55,9 +55,9 @@ def revoke(manager, vault_id, epoch):
     before, and any running on it stops."""
     _fences[vault_id] = max(epoch, _fences.get(vault_id, 0))
     try:
-        indexes.revoke_review_counts(vault_id)
-    finally:
         stop_worker(manager, vault_id)
+    finally:
+        indexes.revoke_review_counts(vault_id)
 
 
 def _same(store, expected, folder=None):

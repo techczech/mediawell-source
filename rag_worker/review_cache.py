@@ -46,10 +46,10 @@ def reliable_change_time(fd):
     return False
 
 
-def _connect(path, mode):
-    # No waiting on a cache reader or writer. In WAL, a held write reservation
-    # can still allow point lookups, and failure to publish costs only a future read.
-    return sqlite3.connect(f'{path.as_uri()}?mode={mode}', uri=True, timeout=0, isolation_level=None)
+def _connect(path, mode, *, timeout=0):
+    # Ordinary cache reads and writes do not wait. Revoke can briefly wait for
+    # a separate catalogue writer after the task worker has stopped.
+    return sqlite3.connect(f'{path.as_uri()}?mode={mode}', uri=True, timeout=timeout, isolation_level=None)
 
 
 def _authority(root):
@@ -61,7 +61,7 @@ def _authority(root):
     return json.dumps([st.st_dev, st.st_ino, markers.get(PLACES_GENERATION), markers.get(REVOKE_KEY)])
 
 
-def revoke_cache(root):
+def revoke_cache(root, *, timeout=0):
     """Invalidate earlier facts durably, even when the sidecar is busy or unreadable.
 
     Only an actual access reset writes this marker. Normal cache activity never
@@ -71,7 +71,7 @@ def revoke_cache(root):
         (root / CACHE_FILE).lstat()
     except FileNotFoundError:
         return
-    with closing(_connect(root / CATALOGUE, 'rw')) as db:
+    with closing(_connect(root / CATALOGUE, 'rw', timeout=timeout)) as db:
         db.execute('INSERT OR REPLACE INTO metadata VALUES(?,?)', (REVOKE_KEY, uuid4().hex))
 
 

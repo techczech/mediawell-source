@@ -51,7 +51,7 @@ class ReviewCounts:
             verified_before = time_ns() - CHANGE_TIME_WINDOW_NS
             roots, reliable = _review_roots(store.review_roots())
             disk = None
-            if access and reliable:
+            if access and access.disk_allowed and reliable:
                 with access.publication(watch):
                     disk = DiskReviewFacts.open(access.root)
                 if disk is not None:

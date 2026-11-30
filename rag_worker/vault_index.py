@@ -166,6 +166,7 @@ class ReviewAccess:
     generation: int
     scan_lock: object
     counts: ReviewCounts
+    disk_allowed: bool
 
     def watch(self):
         with self.indexes._lock:
@@ -205,6 +206,7 @@ class VaultIndexes:
         self._name_walks = WeakValueDictionary()
         self._review_walks = WeakValueDictionary()
         self._review_generations = {}
+        self._review_revocations_pending = set()
         self._review_vault = None
         self._review_counts = None
 
@@ -276,10 +278,19 @@ class VaultIndexes:
     def revoke_review_counts(self, vault_id):
         with self._lock:
             self._fence_review(vault_id)
-            try:
-                revoke_cache(self._root(vault_id))
-            except CACHE_ERRORS:
-                raise VaultNotOpen("The vault's Review cache could not be invalidated. Try again.") from None
+            self._review_revocations_pending.add(vault_id)
+            self._retry_review_revocation(vault_id, timeout=1)
+
+    def _retry_review_revocation(self, vault_id, *, timeout=0):
+        # An access revocation still stops the worker if its disposable cache
+        # cannot be invalidated on disk. Keep using canonical records until
+        # the next Review scan can commit the marker, even across vault closes.
+        try:
+            revoke_cache(self._root(vault_id), timeout=timeout)
+        except CACHE_ERRORS:
+            return False
+        self._review_revocations_pending.discard(vault_id)
+        return True
 
     def rebuild_with_review_fence(self, vault_id, rebuild):
         with self._lock:
@@ -304,8 +315,10 @@ class VaultIndexes:
             gate = self._review_walks.get(vault_id)
             if gate is None:
                 gate = self._review_walks[vault_id] = threading.Lock()
+            disk_allowed = (vault_id not in self._review_revocations_pending
+                            or self._retry_review_revocation(vault_id))
             return ReviewAccess(self, vault_id, self._open[vault_id],
-                                self._review_generations.get(vault_id, 0), gate, counts)
+                                self._review_generations.get(vault_id, 0), gate, counts, disk_allowed)
 
     def opened(self):
         with self._lock:
