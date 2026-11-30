@@ -54,8 +54,10 @@ def revoke(manager, vault_id, epoch):
     """A folder or the record folder of this vault changed: no task starts from what main knew
     before, and any running on it stops."""
     _fences[vault_id] = max(epoch, _fences.get(vault_id, 0))
-    indexes.drop_review_counts(vault_id)
-    stop_worker(manager, vault_id)
+    try:
+        indexes.revoke_review_counts(vault_id)
+    finally:
+        stop_worker(manager, vault_id)
 
 
 def _same(store, expected, folder=None):
@@ -117,11 +119,11 @@ def record_store(place):
 
 
 @contextmanager
-def vault_store(place):
+def vault_store(place, *, review=None):
     """The vault's record store, proven to be the folders main checked, and its index in scope."""
     store = _checked_store(place)
     try:
-        with indexes.using(place.vault_id):
+        with indexes.using(place.vault_id, review=review):
             yield store
     finally:
         store.close()
@@ -202,10 +204,12 @@ def run_job(request, cancelled, update, revoked=lambda: False):
         work(store, request['run_id'], cancelled, update, revoked)
 
 
-def _watch(place):
+def _watch(place, review=None):
     """For a walk of the folders outside the control lock: it ends when access to them changes."""
-    if place.epoch < _fences.get(place.vault_id, 0) or place.vault_id not in indexes.opened():
+    if place.epoch < _fences.get(place.vault_id, 0) or (review is None and place.vault_id not in indexes.opened()):
         raise TaskError("This vault's folders changed. Try again.")
+    if review is not None:
+        review.watch()
 
 
 VERBS = {'archiveItems': ('offset', 'tag', 'kinds'), 'reviewItems': ('taskId', 'offset'), 'reviewCount': ('taskId',), 'decideProposal': ('taskId', 'path', 'proposalId', 'action', 'revision', 'text'), 'list': (), 'get': ('taskId',), 'create': ('spec',), 'edit': ('taskId', 'changes'), 'run': ('taskId', 'runId', 'sampleRunId'),
@@ -236,21 +240,22 @@ def handle(manager, place, verb, args, *, cancelled=lambda: False):
                                  any(folder.get('placement') != 'beside' for folder in place.folders)):
         raise TaskError('The record folder is not connected.')
     try:
-        with (record_store if record_read else vault_store)(place) as store:
+        review = indexes.review_access(place.vault_id) if verb in ('reviewCount', 'coverage') else None
+        with (record_store(place) if record_read else vault_store(place, review=review)) as store:
             def watch():
                 if cancelled():
                     raise TaskError('The count was cancelled.')
-                _watch(place)
+                _watch(place, review)
             if verb == 'previewTranscripts':
                 return transcript_import.preview(store, place, args.get('rows'), watch)
             if verb == 'acceptTranscript':
                 return transcript_import.accept(store, place, args.get('row'), args.get('approval'), watch)
             if record_read or verb in ('archiveItems', 'reviewItems', 'reviewCount', 'decideProposal', 'importPageXml'):
-                target = TaskRecordViews(place, store, TaskStore(store), watch)
+                target = TaskRecordViews(place, store, TaskStore(store), watch, review)
             elif verb in ('receipt', 'receipts'):
                 target = TaskReceipts(place, store, TaskStore(store), watch)
             else:
-                target = task_run_control.TaskRuns(place, store, manager, watch)
+                target = task_run_control.TaskRuns(place, store, manager, watch, review)
             return getattr(target, verb)(**args)
     except VaultNotOpen as error:
         raise TaskError(str(error)) from None

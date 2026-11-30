@@ -47,6 +47,7 @@ SCHEMA = (
     'CREATE INDEX IF NOT EXISTS index_place_view ON index_places(space, view, path)',
 )
 PLACE_FIELDS = ('page', 'slide', 'time', 'start', 'end', 'passage')
+SPEAKER_NOTE = 'speaker-note'
 
 
 def ensure(db):
@@ -156,7 +157,11 @@ def _top(rows, vector, limit):
 
 
 def _place_of(row):
-    return {name: row[name] for name in PLACE_FIELDS if row[name] is not None}
+    place = {name: row[name] for name in PLACE_FIELDS if row[name] is not None}
+    if (row['kind'] == 'document' and row['view'] == 'text' and 'page' in place and 'slide' in place
+            and row['place'].startswith(f"slide-{place['slide']}/{SPEAKER_NOTE}-")):
+        place['kind'] = SPEAKER_NOTE
+    return place
 
 
 def _folder_clause(folders, column):
@@ -173,10 +178,14 @@ def nearest_places(db, space, vector, view, kinds, limit, folders):
                           WHERE p.space=? AND p.view=? AND {_folder_clause(folders, 'p.path')}{wanted}''', (space, view, *folders, *(kinds or ())))
     hits = []
     for similarity, rowid in _top(rows, vector, limit):
-        row = db.execute('''SELECT p.*,i.size,i.mtime FROM index_places p JOIN index_items i ON i.space=p.space AND i.path=p.path
+        row = db.execute('''SELECT p.*,i.size,i.mtime,i.fingerprint AS item_fingerprint
+                            FROM index_places p JOIN index_items i ON i.space=p.space AND i.path=p.path AND i.signature=p.signature
                             WHERE p.rowid=?''', (rowid,)).fetchone()
+        if row is None:
+            continue
         hits.append({'id': f"{row['path']}#{row['place']}", 'path': row['path'], 'name': row['path'].rsplit('/', 1)[-1], 'kind': row['kind'],
-                     'view': view, 'place': _place_of(row), 'text': row['text'], 'similarity': similarity, '_seen': (row['size'], row['mtime'])})
+                     'view': view, 'place': _place_of(row), 'text': row['text'], 'similarity': similarity,
+                     '_seen': (row['size'], row['mtime']), '_fingerprint': row['item_fingerprint']})
     return hits
 
 
@@ -202,6 +211,10 @@ def _identity(hit):
     """What a person would call one result. A page or a slide is one place, in words and as a picture; a
     catalogue's passage is one row with two vectors. Anything else is its own place."""
     place = hit['place']
+    if place.get('kind') == SPEAKER_NOTE:
+        # Slide pictures and slide text use the PDF's numbering. Rank the note at the same
+        # destination, so the strongest text can represent the slide in Meaning.
+        return f"{hit['path']}#slide-{place['page']}"
     for name in ('page', 'slide'):
         if name in place:
             return f"{hit['path']}#{name}-{place[name]}"

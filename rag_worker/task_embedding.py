@@ -6,7 +6,8 @@ so there is no list to cap. An item becomes places, made a batch at a time:
 
 - text and documents: passages of their text, a document through its converted text
 - PDFs: the text of each page and, for a scanned page, its picture
-- presentations: each slide's text and picture, from the PDF ticket 36 keeps; passages if there is none
+- presentations: each slide's text and picture, from the PDF ticket 36 keeps; passages if there is none.
+  Checked PPTX speaker notes are separate text places for slides with a PDF page.
 - pictures: the picture
 - video: transcript passages where there is a transcript, and a frame at the task's stated interval
 - audio: transcript passages. No transcript is this item's failure, with its reason: nothing here transcribes
@@ -37,13 +38,16 @@ from typing import Callable
 
 from . import index_places as places, task_ledger as ledger
 from .browse_documents import document_format
+from .document_derived import MissingTool, indexed_slides_pdf, item_text
 from .embedding_space import SEARCH_MODEL, places_status, space_for
 from .ingestion import chunk_cues
 from .media_sources import MAX_IMAGE_BYTES, image_jpeg
 from .pdf_pages import blank
+from .source_handles import SourceRefused
 from .storage import current_vault, database, index_root
-from .task_input import (DEFAULT_FRAME_SECONDS, NOT_PLAYABLE, UNREADABLE, _bytes_of, _checked_head, frame_times, item_content, open_pdf, open_video, slide_pages)
-from .task_models import CONVERTED_PICTURES, ItemFailed, ModelRef, ModelRefused, model_info, picture_as_jpeg
+from .task_input import (DEFAULT_FRAME_SECONDS, NOT_PLAYABLE, UNREADABLE, _NoPdf, _bytes_of, _checked_head, _reading_pages,
+                         _reason_for, frame_times, item_content, open_pdf, open_video, slide_pages)
+from .task_models import CONVERTED_PICTURES, THIS_MAC, ItemFailed, ModelRef, ModelRefused, model_info, picture_as_jpeg
 from .task_scope import listed, readable, time_range
 from .vault_record import ItemIdentity, RecordError, RebuildProblem, digest_of
 
@@ -54,6 +58,7 @@ MAX_FRAMES = 4096           # the most frames ingestion keeps for one recording
 MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
 SAMPLE_PLACES = 32          # of one item in a sample
 VERSION = 'places-1'        # how items are cut into places: a new value re-embeds everything
+PPTX_NOTES_VERSION = 'pptx-notes-1'  # upgrade PPTX items on their next explicit run
 NO_TRANSCRIPT = 'This recording has no transcript yet, so there is nothing to search in it. Transcribe it first.'
 TOO_MANY_PLACES = 'This item is too long to search in one piece.'
 NOT_A_PICTURE = 'This picture could not be read.'
@@ -67,15 +72,18 @@ TIME_BASIS = 'The shortest and longest whole items measured on this Mac, times h
 
 def still_reachable(store, hit, folders):
     """Whether a result about to be returned is still there to be reached, for the page of results alone. An item:
-    in a folder of the vault now, of a kind that may be read, and listed as it was when it was embedded. Its bytes
-    are not hashed here, so an edit that keeps both size and date is found by the next run and not by this. A
+    in a folder of the vault now, of a kind that may be read, and listed as it was when it was embedded. A speaker
+    note also requires the original's fingerprint, as the slide address can change even if size and date stay. A
     catalogue's source: inside one of those folders, or a file the app holds for this vault in this vault's own
     index, where migration puts My library's kept sources; and still what it was bound or recorded as. Runs
     with the vault's index in scope, so another vault's files are never this vault's own."""
     from .source_bindings import binding_for, bound_location, still_bound
     if hit['path'] is not None:
+        path = hit['path']
         try:
-            return hit['path'].split('/')[0] in store.folders and readable(hit['path']) and store.seen(hit['path']) == tuple(hit['_seen'])
+            if path.split('/')[0] not in store.folders or not readable(path) or store.seen(path) != tuple(hit['_seen']):
+                return False
+            return hit['place'].get('kind') != places.SPEAKER_NOTE or same_original(store, path, hit['_fingerprint'])
         except (OSError, RecordError):
             return False
     recording, path, size = hit['_source']
@@ -206,6 +214,39 @@ def _page_pieces(identity, pages, name, always_picture):
     return pieces
 
 
+@contextmanager
+def _pptx_pieces(store, identity, keep):
+    if keep:
+        try:
+            item_text(store, identity, 'slides', keep=True, record=False)
+        except MissingTool as error:
+            raise ItemFailed(str(error)) from None
+        except SourceRefused as error:
+            if error.reason != 'document-unreadable':    # a PDF alone can still be indexed
+                raise ItemFailed(_reason_for(error)) from None
+    notes = []
+
+    def fill(descriptor):
+        checked = indexed_slides_pdf(store, identity, descriptor)
+        if checked is None:
+            raise _NoPdf
+        notes.extend(checked)
+
+    try:
+        with _reading_pages(fill) as pages:
+            ordinary = _page_pieces(identity, pages, 'slide', True)
+            visible = [row for row in notes if row['page'] is not None]
+            speaker = []
+            if len(visible) == pages.count:
+                for row in visible:
+                    if not row['cut']:
+                        slide, page = row['slide'], row['page']
+                        speaker.extend(_text_pieces(identity, row['notes'], f'slide-{slide}/{places.SPEAKER_NOTE}', slide=slide, page=page))
+            yield ordinary + speaker
+    except _NoPdf:
+        yield _text_pieces(identity, item_content(store, identity, keep, record=False).decode())
+
+
 def transcript_of(store, identity):
     """(digest, chunks of text with times, or words without). A timed transcript beats one without times."""
     with database() as db:
@@ -262,6 +303,9 @@ def pieces_of(store, identity, keep, frame_seconds, transcript):
     if kind == 'pdf':
         with open_pdf(store, identity) as pages:
             yield _page_pieces(identity, pages, 'page', False)
+    elif kind == 'document' and identity.path.lower().endswith('.pptx'):
+        with _pptx_pieces(store, identity, keep) as pieces:
+            yield pieces
     elif kind == 'document' and document_format(identity.path.rsplit('/', 1)[-1]) == 'slides':
         with slide_pages(store, identity, keep) as pages:
             yield (_page_pieces(identity, pages, 'slide', True) if pages is not None
@@ -312,6 +356,8 @@ class EmbedWork:
         info = model_info(ref)
         if info.space is None:
             raise ModelRefused('This model does not make search vectors.')
+        if info.runs != THIS_MAC:
+            raise ModelRefused('Vault search vectors must be made on this Mac.')
         return ref, space_for(ref.key)
 
     @staticmethod
@@ -322,6 +368,8 @@ class EmbedWork:
         identity = job.identity
         parts = [VERSION, identity.fingerprint, _title(identity), transcript[0] if transcript else None,
                  self._frame_seconds(job) if identity.kind == 'video' else None]
+        if identity.kind == 'document' and identity.path.lower().endswith('.pptx'):
+            parts.append(PPTX_NOTES_VERSION)
         return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
 
     def already_done(self, job):

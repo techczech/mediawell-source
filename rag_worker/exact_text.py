@@ -268,7 +268,7 @@ def window(text, terms, size=WINDOW):
 def search(db, terms, kinds, limit, folders):
     """Up to `limit` hits in this index, best first, each with its match. Rows are limited to the vault's folders as
     they are now; a catalogue's passage has no folder and is checked against its source before it is returned."""
-    from .index_places import _place_of
+    from .index_places import SPEAKER_NOTE, _place_of
     from .media_catalogue import SOURCE_FIELDS
     from .storage import public_passage
     wanted = '' if kinds is None else f" AND kind IN ({','.join('?' for _ in kinds)})"
@@ -283,8 +283,11 @@ def search(db, terms, kinds, limit, folders):
             place = db.execute('''SELECT p.*,i.size,i.mtime,i.fingerprint item_fingerprint FROM index_places p JOIN index_items i ON i.space=p.space AND i.path=p.path AND i.signature=p.signature
                                   WHERE p.path=? AND p.place=? AND p.view='text' LIMIT 1''', (row['path'], row['anchor'])).fetchone()
             if place is not None:
+                address = _place_of(place)
+                if address.get('kind') == SPEAKER_NOTE and place['text'] != row['text']:
+                    continue    # a stale FTS row cannot supply the previous note's text
                 hits.append(common | {'id': f"{row['path']}#{row['anchor']}", 'path': row['path'], 'name': row['path'].rsplit('/', 1)[-1], 'kind': row['kind'],
-                                      'place': _place_of(place), '_seen': (place['size'], place['mtime']),
+                                      'place': address, '_seen': (place['size'], place['mtime']),
                                       '_text': row['text'], '_fingerprint': place['item_fingerprint']})
         elif row['source'] == 'passage':
             passage = db.execute(f'''SELECT p.*,r.title,r.transcript_source,r.size_bytes,{SOURCE_FIELDS} FROM passages p

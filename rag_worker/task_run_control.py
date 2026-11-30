@@ -88,9 +88,10 @@ def _page_flag(run):
 class TaskRuns:
     """The verbs for one vault, for the length of one call. Nothing here runs a model."""
 
-    def __init__(self, place, store, manager, watch):
+    def __init__(self, place, store, manager, watch, review=None):
         self.place, self.store, self.manager, self.tasks = place, store, manager, TaskStore(store)
         self._watch = watch
+        self._review = review
 
     # -- the job
     def _holds(self, run_id):
@@ -780,7 +781,7 @@ class TaskRuns:
         return {**self._view(run), 'candidates': run['plan']['candidates'], 'items': items}
 
     def coverage(self):
-        return coverage(self.store, indexes.review_counts(self.place.vault_id), self._watch)
+        return coverage(self.store, self._review, self._watch)
 
     # -- making the vault searchable: the runner's own task, and what a person sees before starting it
     def searchPlan(self):
@@ -830,7 +831,10 @@ class TaskRuns:
         """The person's yes, carried by main: this vault's search vectors go, nothing else does, and the next run makes
         them again. Never beside a worker. The window has no way to this: it reaches main's question instead."""
         self._free()
-        if not isinstance(nonce, str) or not rebuild_places(self.place.vault_id, self._digest(nonce)):
+        vault = self.place.vault_id
+        if not isinstance(nonce, str) or not indexes.rebuild_with_review_fence(
+            vault, lambda: rebuild_places(vault, self._digest(nonce))
+        ):
             raise TaskError(REBUILD_CHANGED)
         return search_coverage(self.store)
 

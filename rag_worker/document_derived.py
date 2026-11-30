@@ -155,33 +155,34 @@ class Shelf:
             raise OSError(errno.EINVAL, 'not a conversion')
         return os.open(key, _DIR_OPEN, dir_fd=self.fd)
 
-    def _open_file(self, key, name):
+    def _open_file(self, key, name, *, entry=None):
         """A file of a conversion, by a fixed name: an absolute or `..` name would leave the descriptor's folder."""
         if not isinstance(name, str) or not _FILES.fullmatch(name):
             raise OSError(errno.EINVAL, 'not a file of a conversion')
-        folder = self._open_entry(key)
+        folder = self._open_entry(key) if entry is None else entry
         try:
             fd = os.open(name, _FILE_OPEN, dir_fd=folder)
         finally:
-            os.close(folder)
+            if entry is None:
+                os.close(folder)
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd)
             raise OSError(errno.EINVAL, 'not a file')
         return fd
 
-    def manifest(self, key, fingerprint):
+    def manifest(self, key, fingerprint, *, entry=None):
         """A finished conversion's manifest, or None. One that does not fit its schema is not one."""
         try:
-            with os.fdopen(self._open_file(key, 'manifest.json'), 'rb') as stream:
+            with os.fdopen(self._open_file(key, 'manifest.json', entry=entry), 'rb') as stream:
                 data = stream.read(_MANIFEST_MAX + 1)
             found = json.loads(data) if len(data) <= _MANIFEST_MAX else None
         except (OSError, ValueError):
             return None
         return found if valid_manifest(found, fingerprint) else None
 
-    def read(self, key, name, offset, length):
+    def read(self, key, name, offset, length, *, entry=None):
         """(bytes, size) of one file of a conversion."""
-        fd = self._open_file(key, name)
+        fd = self._open_file(key, name, entry=entry)
         try:
             return os.pread(fd, length, offset), os.fstat(fd).st_size
         finally:
@@ -194,12 +195,13 @@ class Shelf:
             raise OSError(errno.EFBIG, 'not a file of a conversion')
         return data.decode('utf-8', 'ignore')
 
-    def notes(self, key):
-        data, size = self.read(key, _NOTES_NAME, 0, NOTES_FILE_MAX + 1)
+    def notes(self, key, *, entry=None, parsed=False):
+        data, size = self.read(key, _NOTES_NAME, 0, NOTES_FILE_MAX + 1, entry=entry)
         if size == len(data) and size <= NOTES_FILE_MAX:
             try:
-                if valid_notes(json.loads(data, object_pairs_hook=_unique_object)):
-                    return data
+                rows = json.loads(data, object_pairs_hook=_unique_object)
+                if valid_notes(rows):
+                    return rows if parsed else data
             except (ValueError, RecursionError):
                 pass
         raise OSError(errno.EINVAL, 'not a notes file of a conversion')
@@ -359,29 +361,66 @@ def item_text(store, identity, fmt, keep=False, tools=None, lock=None, deadline=
 def slides_pdf(store, identity, target_fd, tools=None):
     """The PDF a finished conversion holds for these slides, copied into an open file. False if there is none
     on the shelf. Read as untrusted, as all of a shelf is: only ever parsed in the sandbox (pdf_pages)."""
+    return _copy_slides_pdf(store, identity, target_fd, tools) is not None
+
+
+def indexed_slides_pdf(store, identity, target_fd, tools=None):
+    """Copy the PDF and return checked PPTX note rows from the same conversion, or None if there is no PDF.
+
+    This is for the local indexer. The normal slide and converted-text readers keep their existing inputs.
+    """
+    return _copy_slides_pdf(store, identity, target_fd, tools, with_notes=True)
+
+
+def _copy_slides_pdf(store, identity, target_fd, tools, *, with_notes=False):
     tools, _versions = tool_versions(tools or find_tools())
     key = conversion_key(identity.fingerprint, tools, identity.path)
     try:
         shelf = Shelf(store.derived_folder())
     except FileNotFoundError:
-        return False
+        return None
     with shelf:
-        manifest = shelf.manifest(key, identity.fingerprint)
-        if manifest is None and key.endswith('+notes'):
-            # A read-only sample can rely on a prepared PDF from before notes were kept.
-            key = key.removesuffix('+notes')
-            manifest = shelf.manifest(key, identity.fingerprint)
-        if manifest is None or not manifest['pdf']:
-            return False
-        offset = 0
-        while True:
-            data, size = shelf.read(key, _PDF_NAME, offset, 1024 * 1024)
-            if size > PDF_MAX:
-                raise SourceRefused('too-large')
-            if not data:
-                return offset > 0
-            os.write(target_fd, data)
-            offset += len(data)
+        # A read-only sample can rely on a prepared PDF from before notes were kept.
+        keys = (key, key.removesuffix('+notes')) if key.endswith('+notes') else (key,)
+        for candidate in keys:
+            try:
+                entry = shelf._open_entry(candidate)
+            except OSError:
+                continue
+            try:
+                manifest = shelf.manifest(candidate, identity.fingerprint, entry=entry)
+                if manifest is None:
+                    continue
+                if not manifest['pdf']:
+                    return None
+                notes = []
+                if with_notes and candidate.endswith('+notes') and manifest.get('notes'):
+                    try:
+                        notes = shelf.notes(candidate, entry=entry, parsed=True)
+                    except OSError:
+                        pass    # a damaged sidecar cannot supply attribution
+                with os.fdopen(shelf._open_file(candidate, _PDF_NAME, entry=entry), 'rb') as pdf:
+                    size = os.fstat(pdf.fileno()).st_size
+                    if size > PDF_MAX:
+                        raise SourceRefused('too-large')
+                    if not size:
+                        return None
+                    remaining = size
+                    while remaining:
+                        data = pdf.read(min(remaining, 1024 * 1024))
+                        if not data:
+                            raise SourceRefused('document-unreadable')
+                        os.write(target_fd, data)
+                        remaining -= len(data)
+                if notes:
+                    stamp = store.file_key(identity.path)
+                    if (store.identify(identity.path).fingerprint != identity.fingerprint
+                            or store.file_key(identity.path) != stamp):
+                        raise SourceRefused('changed')
+                return notes
+            finally:
+                os.close(entry)
+    return None
 
 
 def _convert_item(store, identity, fmt, suffix, tools, versions, shelf, key, lock, deadline):

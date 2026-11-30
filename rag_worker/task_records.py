@@ -166,8 +166,9 @@ def _bounded_fingerprint(store, path, limit, deadline=None):
 class TaskRecordViews:
     """The record verbs over the store and access check already established by the runner."""
 
-    def __init__(self, place, store, tasks, watch):
+    def __init__(self, place, store, tasks, watch, review=None):
         self.place, self.store, self.tasks, self._watch = place, store, tasks, watch
+        self._review = review
 
     def archiveItems(self, offset=0, tag=None, kinds=None):
         """Bounded accepted-record previews. Canonical tags and records remain intact. `person` is the part of
@@ -226,7 +227,7 @@ class TaskRecordViews:
             if not current():
                 self._watch()
                 return {'waitingTotal': None}
-            facts, problems = indexes.review_counts(self.place.vault_id).read(self.store, self._watch)
+            facts, problems = self._review.read(self.store, self._watch, may_prune=current)
             total = None if problems else sum(number for row in facts for task, number in row.pending if task == taskId)
             self._watch()
             return {'waitingTotal': total if current() else None}
