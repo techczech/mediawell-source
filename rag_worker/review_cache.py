@@ -290,8 +290,8 @@ class DiskReviewFacts:
                 if not rows:
                     break
                 gone = [(scope, path, binding) for path, binding in rows
-                        if (binding != root_id or path not in paths)
-                        and (scope or path.split('/', 1)[0] not in excluded)]
+                        if binding != root_id or
+                        (path not in paths and (scope or path.split('/', 1)[0] not in excluded))]
                 if gone and not self._commit(
                     publication, lambda: self.db.executemany(
                         'DELETE FROM facts WHERE scope=? AND path=? AND root_id=?', gone), current=current,

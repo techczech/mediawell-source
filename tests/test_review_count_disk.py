@@ -476,6 +476,21 @@ class DiskReviewCountTests(Base):
         self.assertEqual(self.cached_paths(), paths[:1])
         self.assertEqual(len(self.cached_paths(eligible=False)), 1)
 
+        # The central root changed again, this time with the old path now read
+        # beside the originals. Its old central row is still obsolete.
+        self.record.rename(self.base_path / 'replacement-record')
+        self.record.mkdir()
+        beside = self.one / updated.name
+        beside.write_bytes((self.base_path / 'replacement-record' / paths[0]).read_bytes())
+        place = self.place()
+        with patch.object(self, 'place', return_value=replace(
+            place, folders=(dict(place.folders[0], placement='beside'), place.folders[1])
+        )):
+            image = self.verb('coverage')['kinds']['image']
+            self.assertEqual((image['recorded'], image['waiting']), (1, 0))
+        self.assertEqual(self.cached_paths(), paths[:1])
+        self.assertEqual(len(self.cached_paths(eligible=False)), 1)
+
     def test_busy_sidecar_leaves_the_count_canonical_and_the_batch_unwritten(self):
         task = self.library()
         self.assertEqual(self.count(task), 3)
