@@ -2,7 +2,7 @@
 // Hidden desktop journey with the real renderer, preload, vault/task authorities, content socket
 // and bundled engine. All support and sources are generated under an explicit scratch folder.
 const assert = require('node:assert/strict');
-const { execFile } = require('node:child_process');
+const { execFile, spawn } = require('node:child_process');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const { promisify } = require('node:util');
@@ -10,6 +10,7 @@ const electron = require('electron');
 const { app, BrowserWindow, ipcMain, session } = electron;
 const { ArchiveRuntime } = require('../archive-runtime.cjs');
 const { ENGINE_CSP, browseControlRoute, requestHeaders } = require('../archive-security.cjs');
+const { NETWORK_PROFILE } = require('../archive-smoke.cjs');
 const { figuresPdf } = require('./fixtures/pdf-fixtures.cjs');
 
 const root = path.resolve(__dirname, '../..');
@@ -44,7 +45,9 @@ async function run() {
   for (const [name, bytes] of Object.entries(files)) await fs.writeFile(path.join(folder, name), bytes);
   await fs.writeFile(path.join(otherFolder, 'Harbour.png'), PNG);
 
-  runtime = new ArchiveRuntime({ resources, support, version: 'selection-test' });
+  runtime = new ArchiveRuntime({ resources, support, version: 'selection-test',
+    spawnProcess: (executable, args, options) => spawn('/usr/bin/sandbox-exec', ['-p', NETWORK_PROFILE, executable, ...args], options),
+  });
   const isolated = session.fromPartition('selection-test');
   let holdInspect = false;
   let releaseInspect;
