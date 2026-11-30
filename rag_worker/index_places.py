@@ -43,6 +43,9 @@ SCHEMA = (
         view TEXT NOT NULL CHECK(view IN ('text','picture')), input TEXT NOT NULL,
         page INTEGER, slide INTEGER, time REAL, start REAL, end REAL, passage INTEGER, text TEXT NOT NULL,
         vector BLOB NOT NULL CHECK(length(vector)=3072), PRIMARY KEY (space, path, signature, place))''',
+    '''CREATE TABLE IF NOT EXISTS index_pptx_note_failures (
+        space TEXT NOT NULL, path TEXT NOT NULL, fingerprint TEXT NOT NULL, version TEXT NOT NULL,
+        PRIMARY KEY (space, path))''',
     'CREATE INDEX IF NOT EXISTS index_place_input ON index_places(space, input)',
     'CREATE INDEX IF NOT EXISTS index_place_view ON index_places(space, view, path)',
 )
@@ -59,6 +62,27 @@ def item(space, path):
     with database() as db:
         row = db.execute('SELECT * FROM index_items WHERE space=? AND path=?', (space, path)).fetchone()
     return None if row is None else dict(row)
+
+
+def pptx_notes_failed_in(space, identity, version):
+    with database() as db:
+        return db.execute(
+            'SELECT 1 FROM index_pptx_note_failures WHERE space=? AND path=? AND fingerprint=? AND version=?',
+            (space, identity.path, identity.fingerprint, version),
+        ).fetchone() is not None
+
+
+def pptx_notes_failed(space, identity, version, seen, last_check):
+    """Remember this upgrade attempt without replacing any searchable places."""
+    from .embedding_space import require_places
+    with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        require_places(db, write=True)
+        last_check()
+        db.execute('INSERT OR REPLACE INTO index_pptx_note_failures VALUES(?,?,?,?)',
+                   (space, identity.path, identity.fingerprint, version))
+        db.execute('UPDATE index_items SET size=?,mtime=? WHERE space=? AND path=? AND fingerprint=?',
+                   (*seen, space, identity.path, identity.fingerprint))
 
 
 def seen_again(space, path, seen):
@@ -115,9 +139,11 @@ def retire(space, keep, spared=()):
         db.executemany('INSERT OR IGNORE INTO kept_paths VALUES(?)', [(path,) for path in keep])
         paths = [row['path'] for row in db.execute(
             '''SELECT path FROM index_items WHERE space=? AND path NOT IN (SELECT path FROM kept_paths)
-               UNION SELECT path FROM index_places WHERE space=? AND path NOT IN (SELECT path FROM kept_paths)''', (space, space))]
+               UNION SELECT path FROM index_places WHERE space=? AND path NOT IN (SELECT path FROM kept_paths)
+               UNION SELECT path FROM index_pptx_note_failures WHERE space=? AND path NOT IN (SELECT path FROM kept_paths)''',
+            (space, space, space))]
         gone = [path for path in paths if not any(path == folder or path.startswith(folder + '/') for folder in spared)]
-        for table in ('index_items', 'index_places'):
+        for table in ('index_items', 'index_places', 'index_pptx_note_failures'):
             db.executemany(f'DELETE FROM {table} WHERE space=? AND path=?', [(space, path) for path in gone])
         db.execute('DROP TABLE kept_paths')
     return len(gone)
@@ -126,7 +152,11 @@ def retire(space, keep, spared=()):
 def embedded(space):
     """{path: its row}, for coverage."""
     with database() as db:
-        return {row['path']: dict(row) for row in db.execute('SELECT path,kind,signature,size,mtime,places FROM index_items WHERE space=?', (space,))}
+        rows = db.execute('''SELECT i.path,i.kind,i.signature,i.fingerprint,i.size,i.mtime,i.places,f.version AS notes_failed_in
+                            FROM index_items i LEFT JOIN index_pptx_note_failures f
+                            ON i.space=f.space AND i.path=f.path AND i.fingerprint=f.fingerprint
+                            WHERE i.space=?''', (space,))
+        return {row['path']: dict(row) for row in rows}
 
 
 def with_words(space):

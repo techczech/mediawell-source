@@ -364,15 +364,15 @@ def slides_pdf(store, identity, target_fd, tools=None):
     return _copy_slides_pdf(store, identity, target_fd, tools) is not None
 
 
-def indexed_slides_pdf(store, identity, target_fd, tools=None):
+def indexed_slides_pdf(store, identity, target_fd, tools=None, *, on_legacy=None):
     """Copy the PDF and return checked PPTX note rows from the same conversion, or None if there is no PDF.
 
-    This is for the local indexer. The normal slide and converted-text readers keep their existing inputs.
+    Call on_legacy when the PDF came from a conversion predating notes.
     """
-    return _copy_slides_pdf(store, identity, target_fd, tools, with_notes=True)
+    return _copy_slides_pdf(store, identity, target_fd, tools, with_notes=True, on_legacy=on_legacy)
 
 
-def _copy_slides_pdf(store, identity, target_fd, tools, *, with_notes=False):
+def _copy_slides_pdf(store, identity, target_fd, tools, *, with_notes=False, on_legacy=None):
     tools, _versions = tool_versions(tools or find_tools())
     key = conversion_key(identity.fingerprint, tools, identity.path)
     try:
@@ -417,6 +417,8 @@ def _copy_slides_pdf(store, identity, target_fd, tools, *, with_notes=False):
                     if (store.identify(identity.path).fingerprint != identity.fingerprint
                             or store.file_key(identity.path) != stamp):
                         raise SourceRefused('changed')
+                if on_legacy is not None and candidate != key:
+                    on_legacy()
                 return notes
             finally:
                 os.close(entry)

@@ -27,6 +27,7 @@ Everything here runs on this Mac: the model's source says so and the run's check
 is no send to confirm, and Settings that route embedding to another computer do not reach this work.
 Consent to that stays where it was, in Settings, for the catalogue's own processing.
 """
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
@@ -181,13 +182,28 @@ def passages_of(text, target=PASSAGE_CHARS):
     return [piece.strip() for piece in pieces if piece.strip()]
 
 
-def _title(identity):
-    return os.path.splitext(identity.path.rsplit('/', 1)[-1])[0]
+def _title(path):
+    return os.path.splitext(path.rsplit('/', 1)[-1])[0]
+
+
+def _pptx(item):
+    return item.kind == 'document' and item.path.lower().endswith('.pptx')
+
+
+def _signature(path, fingerprint, transcript_digest=None, frame_seconds=None, *, notes=False):
+    parts = [VERSION, fingerprint, _title(path), transcript_digest, frame_seconds]
+    if notes:
+        parts.append(PPTX_NOTES_VERSION)
+    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+
+
+def _notes_attempt_version():
+    return f"{PPTX_NOTES_VERSION}:{os.environ.get('SESSION_SEARCH_VERSION', '0.1.0')}"
 
 
 def _words(identity, text, place, **fields):
     """A text place, in the space's own text form (embedding_identity's text_representation)."""
-    sent = f'title: {_title(identity)} | text: {text}'
+    sent = f'title: {_title(identity.path)} | text: {text}'
     return Piece(place, 'text', digest_of(sent), lambda: sent, text, tuple(fields.items()))
 
 
@@ -215,8 +231,9 @@ def _page_pieces(identity, pages, name, always_picture):
 
 
 @contextmanager
-def _pptx_pieces(store, identity, keep):
-    if keep:
+def _pptx_pieces(store, identity, keep, *, try_conversion=True, on_legacy=None):
+    unreadable = None
+    if keep and try_conversion:
         try:
             item_text(store, identity, 'slides', keep=True, record=False)
         except MissingTool as error:
@@ -224,16 +241,24 @@ def _pptx_pieces(store, identity, keep):
         except SourceRefused as error:
             if error.reason != 'document-unreadable':    # a PDF alone can still be indexed
                 raise ItemFailed(_reason_for(error)) from None
+            unreadable = error
     notes = []
+    legacy = False
+
+    def old_pdf():
+        nonlocal legacy
+        legacy = True
 
     def fill(descriptor):
-        checked = indexed_slides_pdf(store, identity, descriptor)
+        checked = indexed_slides_pdf(store, identity, descriptor, on_legacy=old_pdf)
         if checked is None:
             raise _NoPdf
         notes.extend(checked)
 
     try:
         with _reading_pages(fill) as pages:
+            if legacy and on_legacy is not None:
+                on_legacy(unreadable)
             ordinary = _page_pieces(identity, pages, 'slide', True)
             visible = [row for row in notes if row['page'] is not None]
             speaker = []
@@ -244,6 +269,8 @@ def _pptx_pieces(store, identity, keep):
                         speaker.extend(_text_pieces(identity, row['notes'], f'slide-{slide}/{places.SPEAKER_NOTE}', slide=slide, page=page))
             yield ordinary + speaker
     except _NoPdf:
+        if unreadable is not None or not try_conversion:
+            raise ItemFailed(UNREADABLE) from None
         yield _text_pieces(identity, item_content(store, identity, keep, record=False).decode())
 
 
@@ -303,7 +330,7 @@ def pieces_of(store, identity, keep, frame_seconds, transcript):
     if kind == 'pdf':
         with open_pdf(store, identity) as pages:
             yield _page_pieces(identity, pages, 'page', False)
-    elif kind == 'document' and identity.path.lower().endswith('.pptx'):
+    elif _pptx(identity):
         with _pptx_pieces(store, identity, keep) as pieces:
             yield pieces
     elif kind == 'document' and document_format(identity.path.rsplit('/', 1)[-1]) == 'slides':
@@ -366,18 +393,21 @@ class EmbedWork:
 
     def _signature(self, job, transcript):
         identity = job.identity
-        parts = [VERSION, identity.fingerprint, _title(identity), transcript[0] if transcript else None,
-                 self._frame_seconds(job) if identity.kind == 'video' else None]
-        if identity.kind == 'document' and identity.path.lower().endswith('.pptx'):
-            parts.append(PPTX_NOTES_VERSION)
-        return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
+        return _signature(identity.path, identity.fingerprint, transcript[0] if transcript else None,
+                          self._frame_seconds(job) if identity.kind == 'video' else None, notes=_pptx(identity))
 
     def already_done(self, job):
         _ref, space = self._space(job)
-        row = places.item(space.id, job.identity.path)
-        if row is None or row['signature'] != self._signature(job, transcript_of(job.store, job.identity)):
+        identity = job.identity
+        row = places.item(space.id, identity.path)
+        if row is None:
             return False
-        places.seen_again(space.id, job.identity.path, job.seen)
+        transcript = None if _pptx(identity) else transcript_of(job.store, identity)
+        if row['signature'] != self._signature(job, transcript):
+            if not (_pptx(identity) and row['fingerprint'] == identity.fingerprint
+                    and places.pptx_notes_failed_in(space.id, identity, _notes_attempt_version())):
+                return False
+        places.seen_again(space.id, identity.path, job.seen)
         return True
 
     def accept(self, outcome):
@@ -392,11 +422,30 @@ class EmbedWork:
         if not places_status()['compatible']:
             raise ModelRefused(NEEDS_REBUILD)
         identity = job.identity
-        transcript = transcript_of(job.store, identity)
+        pptx = _pptx(identity)
+        transcript = None if pptx else transcript_of(job.store, identity)
         signature = self._signature(job, transcript)
         stored = tried = 0
         keep = not sample
-        with pieces_of(job.store, identity, keep, self._frame_seconds(job), transcript) as pieces:
+        attempt_version = _notes_attempt_version()
+
+        def old_pdf(error):
+            nonlocal signature
+            signature = _signature(identity.path, identity.fingerprint)
+            if error is not None:
+                places.pptx_notes_failed(space.id, identity, attempt_version, job.seen, job.last_check)
+                row = places.item(space.id, identity.path)
+                if row is not None and row['fingerprint'] == identity.fingerprint:
+                    # Its old places still describe these bytes. Keep them and
+                    # report the failed upgrade instead of publishing a new signature.
+                    raise ItemFailed(_reason_for(error)) from None
+
+        if pptx and keep:
+            tried_this_version = places.pptx_notes_failed_in(space.id, identity, attempt_version)
+            inputs = _pptx_pieces(job.store, identity, keep, try_conversion=not tried_this_version, on_legacy=old_pdf)
+        else:
+            inputs = pieces_of(job.store, identity, keep, self._frame_seconds(job), transcript)
+        with inputs as pieces:
             prepared = time.monotonic()
             if len(pieces) > MAX_PLACES:
                 raise ItemFailed(TOO_MANY_PLACES)
@@ -450,7 +499,7 @@ class EmbedWork:
         return space_for(f"{model['source']}/{model['id']}")
 
 
-def coverage(store, watch=None, entries=None):
+def coverage(store, watch=None, entries=None, *, upgrades=None):
     """How much of the vault its index can find, by kind, from what the folders list now and what the index
     holds: nothing is opened. `changed` looks different from what was embedded; `waiting` was never done.
     Only a run can say an item that looks changed truly is: it compares the bytes."""
@@ -459,6 +508,7 @@ def coverage(store, watch=None, entries=None):
     worded = places.with_words(space.id)
     kinds = {}
     found = set()
+    attempt_version = _notes_attempt_version()
 
     def line(kind):
         return kinds.setdefault(kind, {'items': 0, 'embedded': 0, 'changed': 0, 'waiting': 0, 'places': 0, 'words': 0})
@@ -475,6 +525,9 @@ def coverage(store, watch=None, entries=None):
             counts['embedded'] += 1
             counts['places'] += row['places']
             counts['words'] += entry.path in worded
+            if (upgrades is not None and _pptx(entry) and row['notes_failed_in'] != attempt_version
+                    and row['signature'] != _signature(entry.path, row['fingerprint'], notes=True)):
+                upgrades[entry.kind] += 1
     totals = {name: sum(line_[name] for line_ in kinds.values()) for name in ('items', 'embedded', 'changed', 'waiting', 'places', 'words')}
     return {'kinds': kinds, 'total': totals, 'removed': len(set(held) - found), 'compatible': places_status()['compatible']}
 
@@ -484,9 +537,11 @@ def plan(store, *, busy=False, watch=None):
     item or writes anything. `blocked` is why Start cannot go, in plain words, or None."""
     from .desktop_models import model_state
     entries = listed(store, watch)
-    covered = coverage(store, entries=entries)
+    upgrades = Counter()
+    covered = coverage(store, entries=entries, upgrades=upgrades)
     state = model_state('embedding')
-    outstanding = {kind: line['changed'] + line['waiting'] for kind, line in covered['kinds'].items() if line['changed'] + line['waiting']}
+    outstanding = {kind: count for kind, line in covered['kinds'].items()
+                   if (count := line['changed'] + line['waiting'] + upgrades[kind])}
     on_mac = state.get('status') == 'ready'
     measures = ledger.measures(ModelRef(**SEARCH_MODEL).key)
     with database() as db:
