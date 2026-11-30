@@ -163,6 +163,7 @@ def rebuild_places(vault_id, nonce):
         generation = places_status(db)['generation'] + 1
         db.execute('DELETE FROM index_places')
         db.execute('DELETE FROM index_items')
+        db.execute('DELETE FROM index_pptx_note_failures')
         db.execute('DELETE FROM metadata WHERE key=?', (REBUILD_ASK,))
         _put(db, PLACES_GENERATION, generation)
         _put(db, PLACES_KEY, embedding_identity())
