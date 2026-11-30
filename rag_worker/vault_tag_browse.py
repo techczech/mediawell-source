@@ -7,8 +7,8 @@ import json
 import os
 from pathlib import Path
 import re
-import unicodedata
 from typing import Callable, Iterable
+from unicodedata import normalize
 
 from .vault_record import KIND_EXTENSIONS, RebuildProblem, RecordError, RecordStore
 
@@ -114,7 +114,7 @@ def page_tags(membership: TagMembership, *, tag: str | None = None, kinds: Itera
 
 
 def _tag_identity(tag):
-    return unicodedata.normalize('NFC', tag.strip())
+    return normalize('NFC', tag.strip())
 
 
 def _check_page(tag, offset, limit):
