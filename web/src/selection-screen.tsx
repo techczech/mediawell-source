@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AudioLines, ExternalLink, FileText, GripVertical, Image as ImageIcon, Play, TriangleAlert } from 'lucide-react';
 import { AppWindow } from './app-window';
 import type { BrowseController } from './mediawell-browse-controller';
@@ -33,12 +33,11 @@ type Props = {
   browse: BrowseController;
   shell: PhotoShell;
   id: string;
-  status?: ReactNode;
   onBack: () => void;
   onOpen: (item: CollectionItem, anchor: OrganisationItem) => void;
 };
 
-export function SelectionScreen({ session, browse, shell, id, status, onBack, onOpen }: Props) {
+export function SelectionScreen({ session, browse, shell, id, onBack, onOpen }: Props) {
   const view = session.current!.view;
   const organised = useOrganisations(view.vaultId);
   const entry = organised.saved?.entries.find(entry => entry.type === 'selection' && entry.id === id);
@@ -146,7 +145,7 @@ export function SelectionScreen({ session, browse, shell, id, status, onBack, on
   const current = items[selected];
   const source = original(selected);
   return <AppWindow {...shell} back={{ label: `Back to ${view.name}`, onBack }}
-    location={entry ? <span data-part="name"><b>{entry.name}</b><span className="se-count">, {plural(items.length, 'item')}</span></span> : 'Selection'} status={status}>
+    location={entry ? <span data-part="name"><b>{entry.name}</b><span className="se-count">, {plural(items.length, 'item')}</span></span> : 'Selection'}>
     <div className="se">
       <div className="se-tools">
         <button type="button" className="se-btn pri" data-part="play" disabled={!entry || next(-1) < 0} onClick={() => advance(-1)}>

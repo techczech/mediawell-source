@@ -329,7 +329,7 @@ export default function MediaWellApp() {
       {place==='shelf'&&<ShelfScreen shell={here} focusId={shelfFocus} onBack={() => setPlace('models')} onProcessing={processing} />}
       {place==='selection' && selection && selection.vault === openedId && !session.current.view.localOnlyLocked && !session.opening &&
         <SelectionScreen key={`${selection.vault}:${selection.id}`} session={session} browse={app.browse}
-          shell={here} id={selection.id} status={vaultStatus} onBack={() => setPlace('files')}
+          shell={here} id={selection.id} onBack={() => setPlace('files')}
           onOpen={(item, anchor) => showItem(item, anchorHit(selection.vault, anchor, item))} />}
       {place==='find'&&<FindScreen
         session={session}
