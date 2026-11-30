@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import unicodedata
 from typing import Callable, Iterable
 
 from .vault_record import KIND_EXTENSIONS, RebuildProblem, RecordError, RecordStore
@@ -60,7 +61,8 @@ def read_tag_membership(store: RecordStore, members: Iterable[str], *, missing_s
                     continue
                 folder, separator, _ = row.path.partition('/')
                 if separator and folder in readable_ids and row.tags:
-                    items.append(TaggedItem(row.path, row.kind, row.work_id, tuple(dict.fromkeys(row.tags))))
+                    tags = tuple(dict.fromkeys(_tag_identity(tag) for tag in row.tags))
+                    items.append(TaggedItem(row.path, row.kind, row.work_id, tags))
     except (OSError, RecordError):
         raise TagBrowseUnavailable('The canonical record store is unavailable.') from None
     return TagMembership(tuple(sorted(items, key=lambda item: item.path)), unreadable,
@@ -75,6 +77,7 @@ def page_tags(membership: TagMembership, *, tag: str | None = None, kinds: Itera
     not checked and there were no readable matching records to count there.
     """
     _check_page(tag, offset, limit)
+    tag = _tag_identity(tag) if tag is not None else None
     selected_kinds = _selected_kinds(kinds)
 
     unavailable = frozenset(membership.unavailable_folders)
@@ -108,6 +111,10 @@ def page_tags(membership: TagMembership, *, tag: str | None = None, kinds: Itera
         'items': [{'path': item.path, 'kind': item.kind, 'workId': item.work_id} for item in matches[offset:end]],
         'nextOffset': end if end < len(matches) else None,
     }
+
+
+def _tag_identity(tag):
+    return unicodedata.normalize('NFC', tag.strip())
 
 
 def _check_page(tag, offset, limit):
@@ -169,6 +176,7 @@ def query_vault_tags(current_scope: Callable[[], VaultTagScope | None], *, tag: 
     if record is None:
         raise TagBrowseUnavailable('The canonical record store is unavailable.')
 
+    tag = _tag_identity(tag) if isinstance(tag, str) else tag
     selected = _selected_kinds(kinds)
     ordered_kinds = tuple(sorted(selected))
     _check_page(tag, 0, limit)
