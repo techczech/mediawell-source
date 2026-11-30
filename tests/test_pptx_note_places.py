@@ -142,6 +142,13 @@ class NotePlaces(SearchBase):
             self.assertTrue(find_words([self.place()], 'Lighthouse')['hits'])
             self.assertFalse(find_words([self.place()], 'tide tables')['hits'])
 
+            # Rebuilding vectors does not reset this app version's conversion attempt.
+            self.rebuild()
+            self.assertEqual(explicit_pass()['done'], 1)
+            self.assertEqual(attempt.call_count, 1)
+            self.assertTrue(find_words([self.place()], 'Lighthouse')['hits'])
+            self.assertEqual(self.verb('searchPlan')['toDo'], {})
+
         with (mock.patch.dict(os.environ, {'SESSION_SEARCH_VERSION': 'fixture-b'}),
               mock.patch.object(document_derived, 'make', wraps=document_derived.make) as attempt):
             self.assertEqual(self.verb('searchPlan')['toDo'], {'document': 1})
