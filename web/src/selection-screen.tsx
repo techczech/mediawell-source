@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { AudioLines, ExternalLink, FileText, GripVertical, Image as ImageIcon, Play, TriangleAlert } from 'lucide-react';
+import { AudioLines, Columns2, ExternalLink, FileText, GripVertical, Image as ImageIcon, Play, TriangleAlert } from 'lucide-react';
 import { AppWindow } from './app-window';
 import type { BrowseController } from './mediawell-browse-controller';
 import { PreviewQueue } from './mediawell-browse-previews';
@@ -62,6 +62,7 @@ export function SelectionScreen({ session, browse, shell, id, onBack, onOpen }: 
   }, [items, view.folders, collections]);
   const find = (path: string) => sources.get(path) ?? null;
   const [selected, setSelected] = useState(0);
+  const [compare, setCompare] = useState<{ rows: [number, number]; active: 0 | 1 } | null>(null);
   const [run, setRun] = useState<number | null>(null);
   const [drag, setDrag] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
@@ -103,7 +104,16 @@ export function SelectionScreen({ session, browse, shell, id, onBack, onOpen }: 
     const replacement = [...items];
     const [moved] = replacement.splice(from, 1);
     replacement.splice(to, 0, moved);
-    if (await update(replacement)) setSelected(to);
+    if (await update(replacement)) {
+      setSelected(to);
+      setCompare(held => {
+        if (!held) return null;
+        const movedIndex = (at: number) => at === from ? to
+          : from < to && at > from && at <= to ? at - 1
+          : to < from && at >= to && at < from ? at + 1 : at;
+        return { ...held, rows: [movedIndex(held.rows[0]), movedIndex(held.rows[1])] };
+      });
+    }
   }
 
   function unavailable(at: number) {
@@ -143,14 +153,55 @@ export function SelectionScreen({ session, browse, shell, id, onBack, onOpen }: 
     if (await update(replacement)) { setRepair(null); setQuery(''); }
   }
 
+  function choose(at: number) {
+    stop.current?.abort();
+    setRun(null);
+    setSelected(at);
+    setCompare(held => {
+      if (!held) return null;
+      if (held.rows[0] === at) return { ...held, active: 0 };
+      if (held.rows[1] === at) return { ...held, active: 1 };
+      const rows: [number, number] = [...held.rows];
+      rows[held.active] = at;
+      return { ...held, rows };
+    });
+  }
+
+  function toggleCompare() {
+    stop.current?.abort();
+    setRun(null);
+    if (compare) { setCompare(null); return; }
+    const other = items.findIndex((_anchor, at) => available(at) && at !== selected);
+    if (other < 0) return;
+    setCompare({ rows: [selected, other], active: 1 });
+    setSelected(other);
+  }
+
+  function media(at: number, playing = false) {
+    const item = original(at);
+    const anchor = items[at];
+    if (anchor && item && available(at)) return <SelectionMedia
+      key={`${at}:${sourceKey(anchor)}:${item.revision}:${playing ? 'play' : 'preview'}`}
+      item={item} anchor={anchor} queue={queue} playing={playing}
+      onFinished={() => advance(at)} onLost={() => unavailable(at)} />;
+    const state = anchor && stateAt(at);
+    return <div className="se-media se-message" role="status">
+      {!anchor ? 'No items in this selection.' : state === undefined ? 'Checking the original…'
+        : state === 'available' ? 'Waiting for the original to be listed…' : stateWords(state)}
+    </div>;
+  }
+
   const current = items[selected];
-  const source = original(selected);
   return <AppWindow {...shell} back={{ label: `Back to ${view.name}`, onBack }}
     location={entry ? <span data-part="name"><b>{entry.name}</b><span className="se-count">, {plural(items.length, 'item')}</span></span> : 'Selection'}>
     <div className="se">
       <div className="se-tools">
-        <button type="button" className="se-btn pri" data-part="play" disabled={!entry || next(-1) < 0} onClick={() => advance(-1)}>
+        <button type="button" className="se-btn pri" data-part="play" disabled={!entry || next(-1) < 0} onClick={() => { setCompare(null); advance(-1); }}>
           <Play size={16} aria-hidden="true" />Play all
+        </button>
+        <button type="button" className="se-btn" data-part="compare" aria-pressed={!!compare}
+          disabled={!compare && (!available(selected) || items.filter((_item, at) => available(at)).length < 2)} onClick={toggleCompare}>
+          <Columns2 size={16} aria-hidden="true" />Compare
         </button>
         <span className="se-spacer" />
         <div data-part="actions">
@@ -182,7 +233,7 @@ export function SelectionScreen({ session, browse, shell, id, onBack, onOpen }: 
                     void reorder(index, index + (event.key === 'ArrowUp' ? -1 : 1));
                   }}><GripVertical size={17} aria-hidden="true" /></button>
                 <span className="se-number">{index + 1}</span>
-                <button type="button" className="se-pick" aria-pressed={index === selected} onClick={() => { setRun(null); setSelected(index); }}>
+                <button type="button" className="se-pick" aria-pressed={index === selected} onClick={() => choose(index)}>
                   <RowPreview item={gone ? null : item} stamp={anchor.source_stamp} kind={kind} queue={queue} />
                   <span className="se-row-words"><b title={anchorWords(anchor, find)}>{anchorWords(anchor, find)}</b>
                     <span className={gone ? 'se-gone' : 'se-kind'}>{gone && <TriangleAlert size={13} aria-hidden="true" />}{gone ? stateWords(state) : kind}</span>
@@ -194,13 +245,24 @@ export function SelectionScreen({ session, browse, shell, id, onBack, onOpen }: 
           </div>
         </section>
         <section className="se-stage" aria-label="Selection preview">
-          {current && source && available(selected) ? <SelectionMedia
-            key={`${selected}:${sourceKey(current)}:${source.revision}:${run ?? 'preview'}`} item={source} anchor={current}
-            queue={queue} playing={run !== null} onFinished={() => advance(selected)} onLost={() => unavailable(selected)} />
-            : <div className="se-media se-message" role="status">{!current ? 'No items in this selection.' : stateAt(selected) === undefined ? 'Checking the original…' : stateAt(selected) === 'available' ? 'Waiting for the original to be listed…' : stateWords(stateAt(selected))}</div>}
-          {current && <div className="se-caption"><b>{selected + 1} of {items.length}</b><span>{anchorWords(current, find)}</span></div>}
-          <div className="se-segments" aria-hidden="true">{items.map((anchor, index) =>
-            <i key={index} className={selected === index ? 'current' : ''} style={{ flex: anchor.place && 'start' in anchor.place ? Math.max(anchor.place.end - anchor.place.start, 8) : 8 }} />)}</div>
+          {compare ? <div className="se-compare">
+            {(['A', 'B'] as const).map((side, index) => {
+              const pane = index === 0 ? 0 : 1;
+              const at = compare.rows[pane];
+              return <section className="se-pane" key={side} aria-label={`Comparison ${side}`}>
+                {media(at)}
+                <button type="button" className="se-caption se-side" aria-label={`Choose source for ${side}`}
+                  aria-pressed={compare.active === pane} onClick={() => { setCompare({ ...compare, active: pane }); setSelected(at); }}>
+                  <b>{side}</b><span>{items[at] && anchorWords(items[at], find)}</span>
+                </button>
+              </section>;
+            })}
+          </div> : <>
+            {media(selected, run !== null)}
+            {current && <div className="se-caption"><b>{selected + 1} of {items.length}</b><span>{anchorWords(current, find)}</span></div>}
+            <div className="se-segments" aria-hidden="true">{items.map((anchor, index) =>
+              <i key={index} className={selected === index ? 'current' : ''} style={{ flex: anchor.place && 'start' in anchor.place ? Math.max(anchor.place.end - anchor.place.start, 8) : 8 }} />)}</div>
+          </>}
         </section>
       </div>}
       {repair !== null && items[repair] && <div className="vf-modal">
