@@ -92,7 +92,7 @@ async function run() {
   const vault = await make('Harbour research', folder, record);
   const second = await make('Another vault', otherFolder, otherRecord);
 
-  const js = source => window.webContents.executeJavaScript(source);
+  const js = source => window.webContents.executeJavaScript(source, true);
   const wait = async (source, label) => {
     for (let until = Date.now() + 15_000; Date.now() < until;) {
       const value = await js(source);
@@ -134,6 +134,11 @@ async function run() {
     await wait(`[...document.querySelectorAll('.mw-tile')].length === 3`, 'three invented sources');
   };
   await start();
+  if (process.env.MW_SELECTION_TEST_JOB === 'play') {
+    const { play } = require('./fixtures/selections-play.cjs');
+    await play({ js, click, wait, shot, cli, start, runtime, vault, folder, files });
+    return;
+  }
   await assert.rejects(cli(second.vaultId), /vault|access|open/i);
   await click('.mw-tile', 'Harbour.png');
   await add('.ph-acts button', 'Add to a selection', 'Harbour study', 'add-photo');

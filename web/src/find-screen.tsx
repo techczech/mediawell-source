@@ -69,7 +69,7 @@ function ArchiveOrganisation({vault,browse,view,onOpen}: {vault:string; browse:B
   </section>;
 }
 
-export function FindScreen({ session, browse, shell, initial, initialMethod = 'meaning', start = null, itemsLine = null, onVaults, onNew, onSwitch, onFiles, onModels, onOpenHere, onOpenElsewhere, onMakeSearchable, onReviewCategories, status }: {
+export function FindScreen({ session, browse, shell, initial, initialMethod = 'meaning', start = null, itemsLine = null, onVaults, onNew, onSwitch, onFiles, onModels, onOpenHere, onOpenElsewhere, onOpenSelection, onMakeSearchable, onReviewCategories, status }: {
   session: VaultSession; browse: BrowseController; shell: FolderShell; initial: string;
   /** The method Explore opens with: Make searchable's Explore exact words opens it on Exact words. */
   initialMethod?: SearchMethod;
@@ -82,6 +82,7 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
   onOpenHere: (item: CollectionItem, hit: FindHit | null, searched?: { query: string; method: SearchMethod }) => void;
   /** Opens a result of another vault: that vault is opened first. */
   onOpenElsewhere: (vaultId: string, hit: FindHit) => void;
+  onOpenSelection?: (entry: Organisation) => void;
   /** Process missing coverage: the Make searchable view of the open vault. */
   onMakeSearchable: () => void;
   /** Review suggested categories, from Organise: triage of the task that suggests them. */
@@ -258,7 +259,7 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
                     {browse.state.selectedIds.includes(item.id) ? <><Check size={13} aria-hidden="true" />Added</> : <><Plus size={13} aria-hidden="true" />Add to selection</>}</button>}
                   {item && hit.path && organised.available && !current.localOnlyLocked && <AddToSelection
                     key={`${current.vaultId}:${item.id}:${item.revision}`} organised={organised} item={item} path={hit.path}
-                    place={placeOfHit(hit.place)} look={{ className: 'vs-btn sm' }} inactive={!!session.opening || busy} />}
+                    place={placeOfHit(hit.place)} look={{ className: 'vs-btn sm' }} inactive={!!session.opening || busy} onSaved={onOpenSelection} />}
                   {/* The result's own start–end, page or slide goes into a playlist; the engine takes the fingerprint from its record. */}
                   {item && hit.path && organised.available && <AddToPlaylist organised={organised} anchor={{ path: hit.path, ...(placeOfHit(hit.place) ? { place: placeOfHit(hit.place) } : {}) }} find={path => locate(browse, current as never, path)} look={{ className: 'vs-btn sm' }} />}
                 </div>

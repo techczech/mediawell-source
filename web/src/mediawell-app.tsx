@@ -19,8 +19,9 @@ import { ModelsScreen } from './models-screen';
 import { VaultStatus, WORKLIST, type ProcessView } from './process-worklist';
 import { WorkLine } from './process-work-line';
 import { ShelfScreen } from './model-shelf';
+import { SelectionScreen } from './selection-screen';
 import { FindScreen, locate, type FindStart, type SearchMethod } from './find-screen';
-import { PlaylistStatus, openSaved, type Anchor } from './playlists';
+import { anchorHit, PlaylistStatus, openSaved, type Anchor } from './playlists';
 import { useModelWork } from './models-session';
 import { vaultItemsLine } from './vault-frame';
 import { isReadableDocument } from './document-screen';
@@ -77,7 +78,7 @@ async function engineAnswers() {
   }
 }
 
-type Place='files'|'models'|'shelf'|'find';
+type Place='files'|'models'|'shelf'|'find'|'selection';
 export default function MediaWellApp() {
   const app=useMediaWell();
   const teaching=useTeaching(app);
@@ -102,6 +103,7 @@ export default function MediaWellApp() {
   const [creating,setCreating]=useState(false);
   // Inside a vault: Files (the folder screen), Models, the Model shelf, or Find. Leaving or changing vault returns to Files.
   const [place,setPlace]=useState<Place>('files');
+  const [selection, setSelection] = useState<{ vault: string; id: string } | null>(null);
   const [shelfFocus,setShelfFocus]=useState<string|null>(null);
   const [findQuery,setFindQuery]=useState('');
   /** The method Explore opens with: Exact words from Make searchable, otherwise by meaning. */
@@ -154,6 +156,12 @@ export default function MediaWellApp() {
   useEffect(() => { if(app.browse.mode==='gallery') setCameFrom(null); },[app.browse.mode]);
   useEffect(() => setCameFrom(null),[openedId]);
   const [readingAnchor, setReadingAnchor] = useState<SourceRoutes['readingAnchor']>(null);
+  const openSelection = (entry: { id: string }) => {
+    if (!openedId || session.current?.view.localOnlyLocked || session.opening) return;
+    setSelection({ vault: openedId, id: entry.id });
+    app.browse.setMode('gallery');
+    setPlace('selection');
+  };
   const waitingTasks=(vaultWork.view?.lines??[]).filter(line => line.task.review&&line.waitingCount>0);
   const sourceRoutes: SourceRoutes={
     readingAnchor: cameFrom === 'find' ? readingAnchor : null,
@@ -162,7 +170,7 @@ export default function MediaWellApp() {
     returnTo: !cameFrom? null:{ label: cameFrom==='find'? 'Back to Explore':'Back to Process and triage',go: () => { app.browse.setMode('gallery'); setPlace(cameFrom); } },
     // A link's other end opens at its place, keeping the way back the item in view had.
     onOpenAnchor: (anchor: Anchor) => { if(openedId) void openSaved(openedId,anchor,findHere,(item,hit) => showItem(item,hit,cameFrom)); },
-    onOpenOrganisation: entry => { setFindQuery(''); setFindMethod('meaning'); setFindStart(entry.type==='gallery'? { gallery: entry }:{ playlist: entry.id }); app.browse.setMode('gallery'); setPlace('find'); },
+    onOpenOrganisation: entry => { if (entry.type === 'selection') { openSelection(entry); return; } setFindQuery(''); setFindMethod('meaning'); setFindStart(entry.type==='gallery'? { gallery: entry }:{ playlist: entry.id }); app.browse.setMode('gallery'); setPlace('find'); },
     onPageXmlCommands: setPageXmlCommands,
   };
   useEffect(() => { if(place!=='find') setFindStart(null); },[place]);
@@ -177,7 +185,7 @@ export default function MediaWellApp() {
     else if(kind==='image')
       app.browse.openPicture(item.id);
     else if(isReadableDocument(item))
-      app.browse.openDocument(item.id,page??hit?.place.page??hit?.place.slide);
+      app.browse.openDocument(item.id,page??hit?.place.page??hit?.place.slide, typeof hit?.place.figure === 'number' ? hit.place.figure : undefined);
     else
       app.browse.select(item.id,true);
   };
@@ -319,6 +327,10 @@ export default function MediaWellApp() {
         original={path => { const item=locate(app.browse,session.current!.view as never,path);
           return item? { name: item.name,previewUrl: item.previewUrl,item,open: page => showItem(item,null,'models',page) }:null; }} />}
       {place==='shelf'&&<ShelfScreen shell={here} focusId={shelfFocus} onBack={() => setPlace('models')} onProcessing={processing} />}
+      {place==='selection' && selection && selection.vault === openedId && !session.current.view.localOnlyLocked && !session.opening &&
+        <SelectionScreen key={`${selection.vault}:${selection.id}`} session={session} browse={app.browse}
+          shell={here} id={selection.id} status={vaultStatus} onBack={() => setPlace('files')}
+          onOpen={(item, anchor) => showItem(item, anchorHit(selection.vault, anchor, item))} />}
       {place==='find'&&<FindScreen
         session={session}
         browse={app.browse}
@@ -337,6 +349,7 @@ export default function MediaWellApp() {
         onOpenElsewhere={(id,hit) => { pendingHit.current={ vaultId: id,hit,until: Date.now()+30000 };
           void session.enter(id).then(done => { if(!done)
             pendingHit.current=null; }); }}
+        onOpenSelection={openSelection}
         onMakeSearchable={() => openProcess({ at: 'searchable' })}
         onReviewCategories={taskId => openProcess({ at: 'triage',taskId })} />}
       {overlays}

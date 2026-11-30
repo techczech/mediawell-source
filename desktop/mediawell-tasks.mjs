@@ -401,8 +401,8 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
 
   const lockedSelections = () => new BrowseRefused('Selections are unavailable while this vault is locked.');
   const selectionLocked = id => vaults.selectionLocked?.(id) ?? false;
-  const withoutSelections = result => Array.isArray(result.entries)
-    ? { ...result, entries: result.entries.filter(entry => entry.type !== 'selection') } : result;
+  const withoutSelections = ({ selection_states, entries, ...result }) => Array.isArray(entries)
+    ? { ...result, entries: entries.filter(entry => entry.type !== 'selection') } : result;
 
   async function organisations(id) {
     const locked = await selectionLocked(id);

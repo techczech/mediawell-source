@@ -11,6 +11,7 @@
 // a document whose folder is disconnected is not opened, the page area says so, and the page asked for is kept for when it is back.
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent, type ReactNode, type RefObject } from 'react';
 import { ChevronLeft, ChevronRight, Eye, EyeOff, FileWarning, Images, ListPlus, Lock, TriangleAlert } from 'lucide-react';
+import type { SourcePlace } from './tasks-api';
 import type { BrowseController } from './mediawell-browse-controller';
 import { BrowseRequestError, isDisconnected } from './mediawell-browse-api';
 import type { CollectionItem } from './mediawell-browse-state';
@@ -317,30 +318,42 @@ export function DocumentScreen({ browse, shell, documents, active, title, notice
   </AppWindow>;
 }
 
-function Reading({ item, browse, notices, onBack, evidence }: { item: CollectionItem; browse: BrowseController; notices?: ReactNode; onBack: () => void; evidence?: SourceEvidence | null }) {
+export function SelectionDocument({ item, place, onLost }: {
+  item: CollectionItem; place?: SourcePlace; onLost: () => void;
+}) {
+  const page = place && ('page' in place ? place.page : 'slide' in place ? place.slide : undefined);
+  const figure = place && 'page' in place ? place.figure : undefined;
+  return <Reading item={item} asked={page ? { id: item.id, page, token: 0, figure } : null}
+    onLost={onLost} embedded />;
+}
+
+function Reading({ item, browse, notices, onBack, evidence, asked: initial, onLost, embedded = false }: {
+  item: CollectionItem; browse?: BrowseController; notices?: ReactNode; onBack?: () => void; evidence?: SourceEvidence | null;
+  asked?: { id: string; page: number; token: number; figure?: number } | null; onLost?: () => void; embedded?: boolean;
+}) {
   const actions = evidence?.actions;
-  const { reading, unlock, failed } = useReading(item, browse.recheck);
+  const { reading, unlock, failed } = useReading(item, onLost ?? (() => browse?.recheck()));
   const view = useRef<HTMLDivElement>(null);
-  const asked = browse.leaf?.id === item.id ? browse.leaf : null;
+  const asked = initial ?? (browse?.leaf?.id === item.id ? browse.leaf : null);
   const citation = evidence?.readingAnchor;
   const [page, setPage] = useState(asked?.page ?? 1);
-  const [showFigures, setShowFigures] = useState(false);
+  const [showFigures, setShowFigures] = useState(!!asked?.figure && !embedded);
   const [figureFocus, setFigureFocus] = useState<FigureFocus | null>(null);
   const pages = reading.state === 'open' ? reading.reader.pages : 0;
   const shown = pages ? Math.min(Math.max(page, 1), pages) : page;
   const turnPage = (to: number) => { setPage(to); setFigureFocus(null); };
   const go = (to: number) => { if (to >= 1 && to <= pages) turnPage(to); };
   // Asked again while here (the same result chosen again): turn to it.
-  useEffect(() => { if (asked) turnPage(asked.page); }, [asked?.token]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (asked) { turnPage(asked.page); if (asked.figure && !embedded) setShowFigures(true); } }, [asked?.token]); // eslint-disable-line react-hooks/exhaustive-deps
   // Focus lands on the screen so the arrow keys act at once.
-  useEffect(() => { if (!view.current?.contains(document.activeElement)) view.current?.focus({ preventScroll: true }); }, []);
+  useEffect(() => { if (!embedded && !view.current?.contains(document.activeElement)) view.current?.focus({ preventScroll: true }); }, [embedded]);
 
   function key(event: React.KeyboardEvent) {
     const typing = (event.target as HTMLElement).closest('input,textarea,select,[role=dialog]');
     if (typing || event.metaKey || event.ctrlKey || event.altKey) return;
     if (event.key === 'ArrowLeft' || event.key === 'PageUp') { event.preventDefault(); go(shown - 1); }
     else if (event.key === 'ArrowRight' || event.key === 'PageDown') { event.preventDefault(); go(shown + 1); }
-    else if (event.key === 'Escape') { event.preventDefault(); onBack(); }
+    else if (event.key === 'Escape' && onBack) { event.preventDefault(); onBack(); }
   }
 
   const caption = pages ? `${item.name}, page ${count(shown)} of ${count(pages)}` : item.name;
@@ -352,8 +365,28 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
   const pdf = documentFormat(item.name) === 'pdf';
   const figuresReader = pdf && open && showFigures ? open.reader : null;
   useEffect(() => () => figuresReader?.figurePreviews.close(), [figuresReader]);
-  const focus = figuresReader && figureFocus?.figure.page === shown ? figureFocus : null;
-  return <div ref={view} className="do" tabIndex={-1} onKeyDown={key} role="group" aria-label="Document">
+  const requested = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    requested.current = asked?.figure;
+  }, [asked?.token, asked?.figure]);
+  const focusRequested = useCallback((figures: PdfFigure[]) => {
+    const wanted = requested.current;
+    const chosen = figures.find(item => item.number === wanted);
+    if (chosen) { requested.current = undefined; setFigureFocus({ figure: chosen }); }
+  }, []);
+  const figureReader = embedded && pdf && open && asked?.figure ? open.reader : null;
+  useEffect(() => {
+    const figure = requested.current;
+    if (!figureReader || !figure || !asked || shown !== asked.page) return;
+    const stop = new AbortController();
+    void figureReader.figurePreviews.read(shown, stop.signal).then(result => {
+      if (stop.signal.aborted || requested.current !== figure) return;
+      focusRequested(result.figures);
+    }, () => {});
+    return () => stop.abort();
+  }, [figureReader, asked?.token, shown, focusRequested]);
+  const focus = (figuresReader || embedded) && figureFocus?.figure.page === shown ? figureFocus : null;
+  return <div ref={view} className={`do${embedded ? ' do-embedded' : ''}`} tabIndex={-1} onKeyDown={key} role="group" aria-label="Document">
     {notices}
     <div className="do-tool">
       {!textual && <>
@@ -362,7 +395,7 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
       </>}
       <span className="do-cap" title={item.name} data-part="page" aria-live="polite">{caption}</span>
       <span className="do-sp" />
-      <div className={`do-acts${live ? '' : ' dim'}`} data-part="actions">
+      {!embedded && <div className={`do-acts${live ? '' : ' dim'}`} data-part="actions">
         {/* Inside a vault: Add to playlist… and Link to… at the page or slide in view; a text-like document is kept whole. */}
         {live && evidence?.addSelection?.(open ? isSlides(item.name) ? { slide: shown } : { page: shown } : undefined, { className: 'do-btn' })}
         {actions ? actions(open ? isSlides(item.name) ? { slide: shown } : { page: shown } : undefined, { className: 'do-btn' })
@@ -371,7 +404,7 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
           setShowFigures(current => !current);
           setFigureFocus(null);
         }}><Images size={15} aria-hidden="true" /><span>Show figures</span></button>
-      </div>
+      </div>}
     </div>
     {open?.scanned && <div className="do-scan" data-state="scan" role="status">
       <TriangleAlert size={15} aria-hidden="true" /><span>{evidence ? 'This PDF appears to be scanned. Accepted recognised text is available in Exact words.' : 'This is a scan, so its words cannot be searched yet.'}</span>
@@ -382,7 +415,7 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
     {reading.state === 'text' && <TextNotes reader={reading.reader} cut={cut} note={reading.note} />}
     <div className="do-body">
       {reading.state === 'text' ? <TextSheet reader={reading.reader} onCut={markCut} onFailed={failed} /> : open ? <>
-        <Pages reader={open.reader} pages={pages} page={shown} onPick={turnPage} />
+        {!embedded && <Pages reader={open.reader} pages={pages} page={shown} onPick={turnPage} />}
         <Sheet reader={open.reader} page={shown} focus={focus} onFailed={failed} />
       </> : <>
         {!textual && <aside className="do-pages" data-part="pages" aria-label="Pages">
@@ -397,7 +430,7 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
         </section>
       </>}
       {(figuresReader || evidence) && <div className="do-side">
-        {figuresReader && <FigurePanel key={shown} reader={figuresReader} page={shown} name={item.name} selected={focus?.figure.number}
+        {figuresReader && <FigurePanel key={shown} onRead={shown === asked?.page ? focusRequested : undefined} reader={figuresReader} page={shown} name={item.name} selected={focus?.figure.number}
           onPick={figure => { go(figure.page); setFigureFocus({ figure }); }}
           addSelection={evidence?.addSelection && (figure => evidence.addSelection?.({ page: figure.page, figure: figure.number }, { className: 'do-btn', inline: true }))} />}
         {evidence && <SourceRecord item={item} evidence={evidence} page={pdf ? shown : undefined} />}

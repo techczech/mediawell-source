@@ -311,7 +311,7 @@ export function useBrowse(recordings: Recording[]) {
   /** Where a search result or a transcript line asked the Recording screen to start: seconds, and a counter so asking again re-seeks. */
   const [moment, setMoment] = useState<{ id: string; at: number; token: number } | null>(null);
   /** Where a search result asked the Document screen to open, with a counter so asking again turns to it again. */
-  const [leaf, setLeaf] = useState<{ id: string; page: number; token: number } | null>(null);
+  const [leaf, setLeaf] = useState<{ id: string; page: number; token: number; figure?: number } | null>(null);
 
   return {
     task, registration, workspaces, state, dispatch, active, visible, order, selected, selection, view: viewState(active, visible.length), canOpen: !!bridge, opening, openError,
@@ -338,8 +338,8 @@ export function useBrowse(recordings: Recording[]) {
     },
     moment,
     /** A PDF, optionally at a page: the Document screen, reading through the checked read-only path. */
-    openDocument: (id: string, page?: number) => {
-      setLeaf(page === undefined ? null : current => ({ id, page, token: (current?.token ?? 0) + 1 }));
+    openDocument: (id: string, page?: number, figure?: number) => {
+      setLeaf(page === undefined ? null : current => ({ id, page, figure, token: (current?.token ?? 0) + 1 }));
       dispatch({ type: 'open', id, mode: 'document', position: state.mode === 'gallery' ? position() : undefined });
     },
     leaf,

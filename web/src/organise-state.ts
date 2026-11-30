@@ -33,7 +33,7 @@ export function useOrganisations(vault: string) {
     if (here.current !== asked) return;                          // another vault is shown now: not its answer
     if (turn.current !== mine) { void reload(); return; }        // read or changed since: read the file again
     turn.current++;
-    setSaved({ entries: answer.entries, revision: answer.revision }); setError('');
+    setSaved({ entries: answer.entries, revision: answer.revision, selection_states: answer.selection_states }); setError('');
   }, [reload]);
   /** Save an entry; the saved entry, or the person's sentence for why not. */
   const save = useCallback(async (entry: OrganisationDraft): Promise<Organisation | string> => {
