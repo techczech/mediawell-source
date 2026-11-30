@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import task_execution, task_run_control
+from . import task_execution, task_run_control, transcript_import
 from .desktop_config import DesktopError
 from .exact_text import record_says
 from .recognition import READ_TEXT, reading_citation
@@ -21,7 +21,7 @@ from .vault_record import ConflictError, CorruptRecord, FutureSchema, RecordErro
 # changed, while one of the vault's folders is away (organisation_store.py).
 ORGANISE_VERBS = frozenset({'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories'})
 ITEM_RECORD_VERBS = frozenset({'itemRecord', 'recordStates'})
-RECORD_VERBS = ITEM_RECORD_VERBS | ORGANISE_VERBS | {'decidePageXml'}
+RECORD_VERBS = ITEM_RECORD_VERBS | ORGANISE_VERBS | {'decidePageXml', 'previewTranscripts', 'acceptTranscript'}
 
 
 @dataclass(frozen=True)
@@ -221,9 +221,10 @@ VERBS = {'archiveItems': ('offset', 'tag', 'kinds'), 'reviewItems': ('taskId', '
          'searchPlan': (), 'searchReadiness': (), 'searchCoverage': (), 'makeSearchable': (), 'askRebuild': (), 'rebuildIndex': ('nonce',),
          'itemRecord': ('path', 'page'), 'recordStates': ('paths',),
          'organisations': (), 'saveOrganisation': ('entry', 'revision'), 'removeOrganisation': ('id', 'revision'), 'setCategories': ('path', 'tags', 'revision')}
+VERBS.update(previewTranscripts=('rows',), acceptTranscript=('row', 'approval'))
 VERBS.update(importPageXml=('path', 'xml'), decidePageXml=('path', 'proposalId', 'action', 'revision'))
 # These reads do not admit work. Folder walks and readiness hold no control lock (browse_api).
-READ_ONLY_VERBS = frozenset({'reviewCount', 'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt', 'receipts'})
+READ_ONLY_VERBS = frozenset({'previewTranscripts', 'reviewCount', 'searchPlan', 'searchReadiness', 'searchCoverage', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt', 'receipts'})
 
 
 def handle(manager, place, verb, args, *, cancelled=lambda: False):
@@ -245,6 +246,10 @@ def handle(manager, place, verb, args, *, cancelled=lambda: False):
                 if cancelled():
                     raise TaskError('The count was cancelled.')
                 _watch(place, review)
+            if verb == 'previewTranscripts':
+                return transcript_import.preview(store, place, args.get('rows'), watch)
+            if verb == 'acceptTranscript':
+                return transcript_import.accept(store, place, args.get('row'), args.get('approval'), watch)
             if record_read or verb in ('archiveItems', 'reviewItems', 'reviewCount', 'decideProposal', 'importPageXml'):
                 target = TaskRecordViews(place, store, TaskStore(store), watch, review)
             elif verb in ('receipt', 'receipts'):

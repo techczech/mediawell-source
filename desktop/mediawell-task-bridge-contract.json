@@ -1,4 +1,5 @@
 {
+  "acceptTranscript": {"surface": "engine", "lockFree": false, "grantRecheck": true, "recordPlace": true},
   "archiveItems": {"surface": "shared", "lockFree": false, "grantRecheck": true},
   "askRebuild": {"surface": "engine", "lockFree": false, "grantRecheck": false},
   "askRetry": {"surface": "engine", "lockFree": false, "grantRecheck": false},
@@ -29,6 +30,7 @@
   "outstandingReasons": {"surface": "shared", "lockFree": true, "grantRecheck": true},
   "pause": {"surface": "shared", "lockFree": false, "grantRecheck": false},
   "pauseBlocking": {"surface": "bridge", "lockFree": false, "grantRecheck": false, "note": "Main reads searchReadiness and calls pause for the vault holding the worker."},
+  "previewTranscripts": {"surface": "engine", "lockFree": true, "grantRecheck": true, "recordPlace": true},
   "reask": {"surface": "shared", "lockFree": false, "grantRecheck": false},
   "rebuildIndex": {"surface": "shared", "lockFree": false, "grantRecheck": false},
   "receipt": {"surface": "shared", "lockFree": true, "grantRecheck": true},
