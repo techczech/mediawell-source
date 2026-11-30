@@ -26,8 +26,7 @@ async function play({ js, click, wait, shot, cli, start, runtime, vault, folder,
   assert.equal(reordered.id, saved.entry.id);
   assert.deepEqual(reordered.items.map(item => item.place), [undefined, { start: 5, end: 5.8 }, { start: 1, end: 1.8 }, { page: 1, figure: 2 }]);
 
-  await runtime.stopEngine();
-  await runtime.start();
+  await runtime.switchProject(runtime.project);
   await start();
   await open();
   assert.deepEqual(JSON.parse((await cli(vault.vaultId)).stdout).entries[0], reordered);

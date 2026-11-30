@@ -40,6 +40,7 @@
 .se-transport{display:flex;align-items:center;gap:10px;padding:6px 10px;font-size:12px}
 .se-transport input{flex:1;min-width:0}
 .se-document .do{width:100%}
+.se-document .do-embedded .do-tool{order:1}
 .se-document .do-sheet{min-width:0}
 .se-error,.se-wait{padding:6px 14px}
 .se-error{color:var(--danger,#a23333);background:var(--surface)}
