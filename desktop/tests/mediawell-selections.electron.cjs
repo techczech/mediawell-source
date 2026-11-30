@@ -123,7 +123,8 @@ async function run() {
       await input('[aria-label="New selection name"]', name);
       await click('[data-part="add-to-selection"] button', 'Create and add');
     } else await click('[data-part="add-to-selection"] .pl-choice', 'Harbour study');
-    await wait(`[...document.querySelectorAll('[role=status]')].some(e=>e.textContent.includes('Added to Harbour study.'))`, 'saved reference');
+    await wait(`!document.querySelector('[data-part="add-to-selection"]') &&
+      [...document.querySelectorAll('[role=status]')].some(e=>e.textContent.includes('Added to Harbour study.'))`, 'saved reference');
   };
   const cli = id => promisify(execFile)(process.env.MW_SELECTION_TEST_NODE || 'node',
     [path.join(root, 'desktop/mediawell-library-cli.mjs'), 'selections', id, '--support', support]);

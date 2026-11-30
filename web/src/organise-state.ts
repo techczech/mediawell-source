@@ -1,6 +1,6 @@
 // A vault's saved organisation in the window (organise-view.tsx): what is saved, its revision, and the verbs that
 // change it. Kept apart so it runs with plain fakes (desktop/tests/mediawell-organise-state.test.cjs).
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { taskBridge, type Organisation, type OrganisationDraft, type Organisations } from './tasks-api';
 import { vaultRefusal } from './vault-api';
 
@@ -24,8 +24,10 @@ export function useOrganisations(vault: string) {
     try { const found = await bridge.organisations(vault); if (mine === turn.current && here.current === vault) { savedFor.current = vault; setSaved(found); setError(''); } }
     catch (failure) { if (mine === turn.current && here.current === vault) { setSaved(null); setError(vaultRefusal(failure, "MultiWell could not read this vault's saved organisation. Nothing was changed.")); } }
   }, [bridge, vault]);
-  useLayoutEffect(() => () => { turn.current++; savedFor.current = null; }, [vault]);
-  useEffect(() => { setSaved(null); setError(''); void reload(); }, [reload]);
+  useEffect(() => {
+    setSaved(null); setError(''); void reload();
+    return () => { turn.current++; savedFor.current = null; };
+  }, [reload]);
   /** A change's answer, for the vault and generation it was asked under. */
   const settle = useCallback((asked: string, mine: number, answer: Organisations) => {
     if (here.current !== asked) return;                          // another vault is shown now: not its answer
