@@ -1,18 +1,22 @@
 """Read and page the person-made tag membership of a vault's canonical records."""
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+from threading import Lock
+from time import monotonic
 from typing import Callable, Iterable
 
 from .vault_record import KIND_EXTENSIONS, RebuildProblem, RecordError, RecordStore
 
 
 PAGE_SIZE = 40
+TAG_QUERY_TIMEOUT_SECONDS = 60
+_MAX_CACHED_BYTES = 64 * 1024 * 1024
 _CURSOR = re.compile(r'[1-9][0-9]{0,17}:[a-f0-9]{64}:[a-f0-9]{64}')
 
 
@@ -26,6 +30,10 @@ class TagBrowseStale(TagBrowseRefused):
 
 class TagBrowseUnavailable(TagBrowseRefused):
     """The canonical record store could not be read."""
+
+
+class TagBrowseInterrupted(TagBrowseRefused):
+    """No result was published because the query was cancelled or ran out of time."""
 
 
 @dataclass(frozen=True)
@@ -52,8 +60,11 @@ def read_tag_membership(store: RecordStore, members: Iterable[str], *, missing_s
     unreadable = 0
     try:
         with closing(store.rebuild()) as rows:
-            for row in rows:
+            while True:
                 check()
+                row = next(rows, None)
+                if row is None:
+                    break
                 if isinstance(row, RebuildProblem):
                     if row.record == '.' or row.record.split('/', 1)[0] in readable_ids:
                         unreadable += 1
@@ -63,12 +74,14 @@ def read_tag_membership(store: RecordStore, members: Iterable[str], *, missing_s
                     items.append(TaggedItem(row.path, row.kind, row.work_id, tuple(dict.fromkeys(row.tags))))
     except (OSError, RecordError):
         raise TagBrowseUnavailable('The canonical record store is unavailable.') from None
-    return TagMembership(tuple(sorted(items, key=lambda item: item.path)), unreadable,
-                         tuple(sorted(member_ids.difference(store.folders))))
+    membership = TagMembership(tuple(sorted(items, key=lambda item: item.path)), unreadable,
+                               tuple(sorted(member_ids.difference(store.folders))))
+    check()
+    return membership
 
 
 def page_tags(membership: TagMembership, *, tag: str | None = None, kinds: Iterable[str] | None = None,
-              offset: int = 0, limit: int = PAGE_SIZE) -> dict:
+              offset: int = 0, limit: int = PAGE_SIZE, check: Callable[[], None] = lambda: None) -> dict:
     """Page one tag from the same read as its counts.
 
     Totals cover readable records. A null per-folder count means the source was
@@ -82,6 +95,7 @@ def page_tags(membership: TagMembership, *, tag: str | None = None, kinds: Itera
     by_kind = dict.fromkeys(KIND_EXTENSIONS, 0)
     matches = []
     for item in membership.items:
+        check()
         folder = item.path.split('/', 1)[0]
         totals.update(item.tags)
         here = folder not in unavailable
@@ -139,8 +153,9 @@ class CheckedDirectory:
 @dataclass(frozen=True)
 class TagFolder:
     id: str
-    source: CheckedDirectory | None = None  # None when absent, cloud-only or no longer granted
+    source: CheckedDirectory | None = None  # a presently granted and available source
     beside: bool = False                     # the canonical record lives alongside the original
+    granted_away: bool = False               # the grant still holds while the source is away
 
 
 @dataclass(frozen=True)
@@ -153,26 +168,85 @@ class VaultTagScope:
     locked: bool = False
 
 
+class _TagRecordStore(RecordStore):
+    readable_members: frozenset[str]
+    check_scan: Callable[[], None]
+
+    def _scan(self, fd, prefix, *args, **kwargs):
+        self.check_scan()
+        if not prefix or prefix[0] in self.readable_members:
+            yield from super()._scan(fd, prefix, *args, **kwargs)
+
+
+    @contextmanager
+    def tag_receipt(self, earlier=None):
+        # Replay the canonical walk's receipt against freshly checked descriptors on every query.
+        with self.watch_receipt_files() as unchanged:
+            if earlier is not None:
+                self._receipt_stamps.update(earlier)
+            yield self._receipt_stamps, unchanged
+
+
+@dataclass(frozen=True)
+class _VerifiedTags:
+    vault_key: str
+    content_key: str
+    membership: TagMembership
+    receipt: dict
+
+
+class _TagCache:
+    """Keep one verified membership and its file receipt, with no open directories."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._entry = None
+
+    def get(self, vault_key):
+        with self._lock:
+            if self._entry is not None and self._entry.vault_key != vault_key:
+                self._entry = None
+            return self._entry
+
+    def discard(self, entry):
+        with self._lock:
+            if self._entry is entry:
+                self._entry = None
+
+    def remember(self, entry):
+        with self._lock:
+            self._entry = entry
+
+
+_TAG_CACHE = _TagCache()
+
+
 def query_vault_tags(current_scope: Callable[[], VaultTagScope | None], *, tag: str | None = None,
                      kinds: Iterable[str] | None = None, cursor: str | None = None,
-                     limit: int = PAGE_SIZE) -> dict:
-    """Read the current vault's person-made tags from disk, without an index or a network client.
+                     limit: int = PAGE_SIZE, cancelled: Callable[[], bool] = lambda: False,
+                     clock: Callable[[], float] = monotonic) -> dict:
+    """Read the current vault's person-made tags, reusing verified membership in memory.
 
-    The authority supplies a cheap, live scope lookup and marks ungranted folders unavailable.
+    The authority supplies a cheap, live scope lookup. Only current grants contribute tags.
     Only the selection and paging arguments may come from a caller outside that authority.
-    A continuation is valid only for the same scope, filters and canonical membership.
+    A continuation is valid only for the same scope, filters and canonical record receipt.
+    Cancellation and the time limit are checked cooperatively between records and during verification.
     """
+    deadline = clock() + TAG_QUERY_TIMEOUT_SECONDS
     scope = current_scope()
     if scope is None or scope.locked:
+        _TAG_CACHE.get(None)
         raise TagBrowseRefused('The current vault is not open for tag reads.')
     record = scope.record
     if record is None:
+        _TAG_CACHE.get(None)
         raise TagBrowseUnavailable('The canonical record store is unavailable.')
 
     selected = _selected_kinds(kinds)
     ordered_kinds = tuple(sorted(selected))
     _check_page(tag, 0, limit)
-    scope_key = _digest((asdict(scope), tag, ordered_kinds, limit))
+    vault_key = _digest(asdict(scope))
+    scope_key = _digest((vault_key, tag, ordered_kinds, limit))
     offset = 0
     previous = None
     if cursor is not None:
@@ -186,46 +260,101 @@ def query_vault_tags(current_scope: Callable[[], VaultTagScope | None], *, tag: 
     def check_current():
         if current_scope() != scope:
             raise TagBrowseStale('The vault or its access changed. Read the tags again.')
+        if cancelled():
+            raise TagBrowseInterrupted('The tag query was cancelled.')
+        if clock() >= deadline:
+            raise TagBrowseInterrupted('The tag query reached its time limit.')
 
-    available = {folder.id: folder.source for folder in scope.folders if folder.source is not None}
-    beside = {folder.id for folder in scope.folders if folder.beside}
-    paths = {name: source.path for name, source in available.items()}
-    try:
-        store = (RecordStore.for_vault(record.path, paths, beside_folders=beside.intersection(paths))
-                 if paths else RecordStore(Path(record.path).resolve(strict=True), None, False, {}))
-    except (OSError, RecordError):
-        raise TagBrowseUnavailable('A checked vault directory is unavailable.') from None
+    def page(membership):
+        return page_tags(membership, tag=tag, kinds=selected, offset=offset, limit=limit, check=check_current)
 
-    with closing(store):
-        directories = {None: record, **available}
-        if any(store.identity_of(name) != directory.identity for name, directory in directories.items()):
-            raise TagBrowseStale('A checked vault directory changed. Read the tags again.')
-        check_current()
-        with store.watch_receipt_files() as unchanged:
-            membership = read_tag_membership(store, (folder.id for folder in scope.folders),
-                                             missing_sidecars=beside.difference(available), check=check_current)
-            if not unchanged(check_current):
-                raise TagBrowseStale('The records changed. Read the tags again.')
-
-        revision = hashlib.sha256(_json_bytes((membership.unreadable, membership.unavailable_folders)))
-        for item in membership.items:
-            revision.update(_json_bytes((item.path, item.kind, item.work_id, item.tags)))
-        content_key = revision.hexdigest()
-        if previous is not None and previous != content_key:
-            raise TagBrowseStale('The tags changed. Read them again.')
-
-        result = page_tags(membership, tag=tag, kinds=selected, offset=offset, limit=limit)
-        next_offset = result.pop('nextOffset')
-        result['nextCursor'] = f'{next_offset}:{scope_key}:{content_key}' if next_offset is not None else None
+    def finish(result, content_key, directories):
         try:
             for directory in directories.values():
+                check_current()
                 current = os.stat(directory.path)
                 if (current.st_dev, current.st_ino) != directory.identity:
                     raise TagBrowseStale('A checked vault directory changed. Read the tags again.')
         except OSError:
             raise TagBrowseStale('A checked vault directory is no longer available.') from None
+        next_offset = result.pop('nextOffset')
+        result['nextCursor'] = f'{next_offset}:{scope_key}:{content_key}' if next_offset is not None else None
         check_current()
         return result
+
+    available = {folder.id: folder.source for folder in scope.folders if folder.source is not None}
+    beside = {folder.id for folder in scope.folders if folder.beside}
+    members = frozenset(folder.id for folder in scope.folders if folder.source is not None or folder.granted_away)
+    missing_sidecars = beside.difference(available)
+    paths = {name: source.path for name, source in available.items()}
+    check_current()
+    cached = _TAG_CACHE.get(vault_key)
+    try:
+        store = (_TagRecordStore.for_vault(record.path, paths, beside_folders=beside.intersection(paths))
+                 if paths else _TagRecordStore(Path(record.path).resolve(strict=True), None, False, {}))
+        store.readable_members = members.difference(missing_sidecars)
+        store.check_scan = check_current
+    except (OSError, RecordError):
+        _TAG_CACHE.discard(cached)
+        raise TagBrowseUnavailable('A checked vault directory is unavailable.') from None
+    verified = None
+    try:
+        with closing(store):
+            directories = {None: record, **available}
+            if any(store.identity_of(name) != directory.identity for name, directory in directories.items()):
+                raise TagBrowseStale('A checked vault directory changed. Read the tags again.')
+            check_current()
+
+            if cached is not None:
+                with store.tag_receipt(cached.receipt) as (_, unchanged):
+                    result = page(cached.membership)
+                    if unchanged(check_current):
+                        verified = cached
+                if verified is None:
+                    _TAG_CACHE.discard(cached)
+                    if previous == cached.content_key:
+                        raise TagBrowseStale('The records changed. Read the tags again.')
+
+            if verified is None:
+                with store.tag_receipt() as (receipt, unchanged):
+                    membership = read_tag_membership(store, members, missing_sidecars=missing_sidecars, check=check_current)
+                    content_key, size = _describe_read(membership, receipt, check_current)
+                    result = page(membership)
+                    if not unchanged(check_current):
+                        raise TagBrowseStale('The records changed. Read the tags again.')
+                verified = _VerifiedTags(vault_key, content_key, membership, receipt)
+            result = finish(result, verified.content_key, directories)
+    except TagBrowseStale:
+        _TAG_CACHE.discard(cached)
+        raise
+
+    if previous is not None and previous != verified.content_key:
+        raise TagBrowseStale('The records changed. Read the tags again.')
+    if verified is not cached and size <= _MAX_CACHED_BYTES and not verified.membership.unreadable:
+        _TAG_CACHE.remember(verified)
+    return result
+
+
+def _describe_read(membership, receipt, check):
+    revision = hashlib.sha256()
+    size = 0
+
+    def add(value):
+        nonlocal size
+        check()
+        encoded = _json_bytes(value)
+        revision.update(encoded)
+        # Charge for Python containers, pointers and text as well as the serialised fields.
+        size += 512 + 4 * len(encoded)
+
+    add((membership.unreadable, membership.unavailable_folders))
+    for item in membership.items:
+        add((item.path, item.kind, item.work_id, item.tags))
+    for directory, (stamp, records) in receipt.items():
+        add((directory, stamp, len(records)))
+        for name, before in records.items():
+            add((name, before))
+    return revision.hexdigest(), size
 
 
 def _json_bytes(value) -> bytes:
