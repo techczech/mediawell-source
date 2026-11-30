@@ -139,8 +139,9 @@ class CheckedDirectory:
 @dataclass(frozen=True)
 class TagFolder:
     id: str
-    source: CheckedDirectory | None = None  # None when absent, cloud-only or no longer granted
+    source: CheckedDirectory | None = None  # a presently granted and available source
     beside: bool = False                     # the canonical record lives alongside the original
+    granted_away: bool = False               # the grant still holds while the source is away
 
 
 @dataclass(frozen=True)
@@ -153,12 +154,20 @@ class VaultTagScope:
     locked: bool = False
 
 
+class _TagRecordStore(RecordStore):
+    readable_members: frozenset[str]
+
+    def _scan(self, fd, prefix, *args, **kwargs):
+        if not prefix or prefix[0] in self.readable_members:
+            yield from super()._scan(fd, prefix, *args, **kwargs)
+
+
 def query_vault_tags(current_scope: Callable[[], VaultTagScope | None], *, tag: str | None = None,
                      kinds: Iterable[str] | None = None, cursor: str | None = None,
                      limit: int = PAGE_SIZE) -> dict:
     """Read the current vault's person-made tags from disk, without an index or a network client.
 
-    The authority supplies a cheap, live scope lookup and marks ungranted folders unavailable.
+    The authority supplies a cheap, live scope lookup. Only current grants contribute tags.
     Only the selection and paging arguments may come from a caller outside that authority.
     A continuation is valid only for the same scope, filters and canonical membership.
     """
@@ -189,10 +198,13 @@ def query_vault_tags(current_scope: Callable[[], VaultTagScope | None], *, tag: 
 
     available = {folder.id: folder.source for folder in scope.folders if folder.source is not None}
     beside = {folder.id for folder in scope.folders if folder.beside}
+    members = frozenset(folder.id for folder in scope.folders if folder.source is not None or folder.granted_away)
+    missing_sidecars = beside.difference(available)
     paths = {name: source.path for name, source in available.items()}
     try:
-        store = (RecordStore.for_vault(record.path, paths, beside_folders=beside.intersection(paths))
-                 if paths else RecordStore(Path(record.path).resolve(strict=True), None, False, {}))
+        store = (_TagRecordStore.for_vault(record.path, paths, beside_folders=beside.intersection(paths))
+                 if paths else _TagRecordStore(Path(record.path).resolve(strict=True), None, False, {}))
+        store.readable_members = members.difference(missing_sidecars)
     except (OSError, RecordError):
         raise TagBrowseUnavailable('A checked vault directory is unavailable.') from None
 
@@ -202,8 +214,7 @@ def query_vault_tags(current_scope: Callable[[], VaultTagScope | None], *, tag: 
             raise TagBrowseStale('A checked vault directory changed. Read the tags again.')
         check_current()
         with store.watch_receipt_files() as unchanged:
-            membership = read_tag_membership(store, (folder.id for folder in scope.folders),
-                                             missing_sidecars=beside.difference(available), check=check_current)
+            membership = read_tag_membership(store, members, missing_sidecars=missing_sidecars, check=check_current)
             if not unchanged(check_current):
                 raise TagBrowseStale('The records changed. Read the tags again.')
 

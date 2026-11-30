@@ -51,6 +51,11 @@ def file_state(root):
     }
 
 
+def location(path):
+    observed = path.stat()
+    return CheckedDirectory(str(path), observed.st_dev, observed.st_ino)
+
+
 class VaultTagBrowseTests(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory(prefix='vt-')
@@ -170,6 +175,44 @@ class VaultTagBrowseTests(unittest.TestCase):
         with self.assertRaises(TagBrowseUnavailable):
             read_tag_membership(store, (PICTURES,))
 
+    def test_released_central_folder_loses_exclusive_and_shared_tags(self):
+        central, here, away = (self.folder(name) for name in ('record', 'here', 'away'))
+        writer = self.store(central, {PICTURES: here, OTHER: away})
+        first = save_item(writer, PICTURES, here, 'a.txt', ['Shared'])
+        second = save_item(writer, PICTURES, here, 'b.txt', ['Shared'])
+        save_item(writer, OTHER, away, 'gone.txt', ['Shared', 'Away only'])
+        away.rename(self.root / 'disconnected')
+        scope = VaultTagScope('a' * 32, 1, location(central),
+                              (TagFolder(PICTURES, location(here)), TagFolder(OTHER, granted_away=True)))
+        current = lambda: scope
+        page = query_vault_tags(current, tag='Shared', limit=1)
+        self.assertEqual(page['items'][0]['path'], first)
+        self.assertEqual(page['notChecked'], {OTHER: 1})
+        self.assertEqual(page['tags'], [{'tag': 'Away only', 'total': 1, 'notChecked': 1},
+                                        {'tag': 'Shared', 'total': 3, 'notChecked': 1}])
+        cursor = page['nextCursor']
+        self.assertIsNotNone(cursor)
+
+        scope = replace(scope, generation=2, folders=(scope.folders[0], TagFolder(OTHER)))
+        with self.assertRaises(TagBrowseStale):
+            query_vault_tags(current, tag='Shared', limit=1, cursor=cursor)
+        parse_item = RecordStore._parse_item
+
+        parsed_folders = []
+
+        def parse_granted(store, parts, raw):
+            parsed_folders.append(parts[0])
+            return parse_item(store, parts, raw)
+
+        with mock.patch.object(RecordStore, '_parse_item', parse_granted):
+            page = query_vault_tags(current, tag='Shared', limit=1)
+        self.assertEqual(parsed_folders, [PICTURES, PICTURES])
+        self.assertEqual((page['status'], page['unavailableFolders'], page['notChecked']), ('complete', [], {}))
+        self.assertEqual(page['tags'], [{'tag': 'Shared', 'total': 2, 'notChecked': 0}])
+        self.assertEqual(query_vault_tags(current, tag='Away only')['matches'], 0)
+        self.assertEqual(query_vault_tags(current, tag='Shared', limit=1,
+                                         cursor=page['nextCursor'])['items'][0]['path'], second)
+
     def test_engine_query_refreshes_records_and_refuses_stale_vault_or_record_pages(self):
         central, pictures, remote = (self.folder(name) for name in ('record', 'pictures', 'remote'))
         writer = self.store(central, {PICTURES: pictures, OTHER: remote})
@@ -178,13 +221,9 @@ class VaultTagBrowseTests(unittest.TestCase):
         second = save_item(writer, PICTURES, pictures, 'b.png', [tag])
         distant = save_item(writer, OTHER, remote, 'a.wav', [tag])
 
-        def location(path):
-            observed = path.stat()
-            return CheckedDirectory(str(path), observed.st_dev, observed.st_ino)
-
         def here(generation, record=central):
             return VaultTagScope('a' * 32, generation, location(record),
-                                 (TagFolder(PICTURES, location(pictures)), TagFolder(OTHER)))
+                                 (TagFolder(PICTURES, location(pictures)), TagFolder(OTHER, granted_away=True)))
 
         remote.rename(self.root / 'disconnected')
         scope = here(1)
@@ -247,10 +286,6 @@ class VaultTagBrowseTests(unittest.TestCase):
         item.set_tags(['Kept tag'])
         writer.save(item)
 
-        def location(path):
-            observed = path.stat()
-            return CheckedDirectory(str(path), observed.st_dev, observed.st_ino)
-
         scope = VaultTagScope('a' * 32, 1, location(central), (TagFolder(OTHER, location(kept), beside=True),))
         current = lambda: scope
         self.assertEqual([row['path'] for row in query_vault_tags(current, tag='Kept tag')['items']], [path])
@@ -258,8 +293,11 @@ class VaultTagBrowseTests(unittest.TestCase):
         scope = replace(scope, generation=2, folders=(TagFolder(OTHER, beside=True),))
         unchecked = query_vault_tags(current)
         self.assertEqual((unchecked['status'], unchecked['unavailableFolders'], unchecked['tags']),
-                         ('incomplete', [OTHER], []))
-        self.assertEqual(unchecked['notChecked'], {OTHER: None})
+                         ('complete', [], []))
+        self.assertEqual(unchecked['notChecked'], {})
+        scope = replace(scope, folders=(TagFolder(OTHER, beside=True, granted_away=True),))
+        away = query_vault_tags(current)
+        self.assertEqual((away['status'], away['tags'], away['notChecked']), ('incomplete', [], {OTHER: None}))
 
         scope = replace(scope, generation=3, locked=True)
         with mock.patch.object(RecordStore, 'rebuild', side_effect=AssertionError('locked read')):
