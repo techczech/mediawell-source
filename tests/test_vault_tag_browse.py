@@ -1,20 +1,23 @@
 """Vault tag browsing through generated originals and canonical records."""
-import base64
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest import mock
 import wave
 
+from PIL import Image
+
 from rag_worker.vault_record import RecordStore
-from rag_worker.vault_tag_browse import TagBrowseUnavailable, page_tags, read_tag_membership
+from rag_worker.vault_tag_browse import (
+    CheckedDirectory, TagBrowseRefused, TagBrowseStale, TagBrowseUnavailable,
+    TagFolder, VaultTagScope, page_tags, query_vault_tags, read_tag_membership,
+)
 
 
 PICTURES = '1' * 32
 OTHER = '2' * 32
 EXACT = ('To quote', 'to quote', 'Žluťoučký kůň', '資料')
-PNG = base64.b64decode(
-    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN7sAAAAASUVORK5CYII='
-)
 
 
 def write_original(path):
@@ -23,7 +26,7 @@ def write_original(path):
             recording.setparams((1, 2, 8000, 0, 'NONE', 'not compressed'))
             recording.writeframes(b'\x00\x00' * 80)
     elif path.suffix == '.png':
-        path.write_bytes(PNG)
+        Image.new('RGB', (1, 1), 'blue').save(path)
     else:
         path.write_text('A generated document.\n', encoding='utf-8')
 
@@ -166,3 +169,127 @@ class VaultTagBrowseTests(unittest.TestCase):
         store.close()
         with self.assertRaises(TagBrowseUnavailable):
             read_tag_membership(store, (PICTURES,))
+
+    def test_engine_query_refreshes_records_and_refuses_stale_vault_or_record_pages(self):
+        central, pictures, remote = (self.folder(name) for name in ('record', 'pictures', 'remote'))
+        writer = self.store(central, {PICTURES: pictures, OTHER: remote})
+        tag = EXACT[0]
+        first = save_item(writer, PICTURES, pictures, 'a.png', EXACT)
+        second = save_item(writer, PICTURES, pictures, 'b.png', [tag])
+        distant = save_item(writer, OTHER, remote, 'a.wav', [tag])
+
+        def location(path):
+            observed = path.stat()
+            return CheckedDirectory(str(path), observed.st_dev, observed.st_ino)
+
+        def here(generation, record=central):
+            return VaultTagScope('a' * 32, generation, location(record),
+                                 (TagFolder(PICTURES, location(pictures)), TagFolder(OTHER)))
+
+        remote.rename(self.root / 'disconnected')
+        scope = here(1)
+        current = lambda: scope
+        original_state = file_state(self.root)
+        page = query_vault_tags(current, tag=tag, limit=1)
+        cursor = page['nextCursor']
+        self.assertEqual(page['notChecked'], {OTHER: 1})
+        self.assertEqual(page['items'][0]['path'], first)
+        self.assertEqual(query_vault_tags(current, tag=tag, limit=1, cursor=cursor)['items'][0]['path'], second)
+        # The query reopens the store and rebuilds without any durable index or write.
+        self.assertEqual(query_vault_tags(current, tag=tag, limit=1), page)
+        self.assertEqual(file_state(self.root), original_state)
+        self.assertFalse(list(self.root.rglob('*.db')))
+
+        other_root = self.folder('other-record')
+        other = self.store(other_root, {PICTURES: pictures})
+        item = other.create(other.identify(first))
+        item.set_tags(['Other vault only'])
+        other.save(item)
+        scope = VaultTagScope('b' * 32, 2, location(other_root), (TagFolder(PICTURES, location(pictures)),))
+        with self.assertRaises(TagBrowseStale):
+            query_vault_tags(current, tag=tag, limit=1, cursor=cursor)
+        self.assertEqual([item['tag'] for item in query_vault_tags(current)['tags']], ['Other vault only'])
+
+        scope = here(3)
+        current_page = query_vault_tags(current, tag=tag, limit=1)
+        self.assertEqual(current_page['items'], page['items'])
+        self.assertNotEqual(current_page['nextCursor'], cursor)
+        scope = here(4, other_root)
+        with self.assertRaises(TagBrowseStale):
+            query_vault_tags(current, tag=tag, limit=1, cursor=current_page['nextCursor'])
+        self.assertEqual(query_vault_tags(current, tag=tag)['items'], [])
+
+        scope = here(5)
+        current_page = query_vault_tags(current, tag=tag, limit=1)
+        item = writer.load(first)
+        item.set_tags(['Added later'])
+        writer.save(item)
+        fresh = query_vault_tags(current, tag='Added later')
+        self.assertEqual([row['path'] for row in fresh['items']], [first])
+        self.assertEqual(query_vault_tags(current, tag=tag)['matches'], 1)
+        self.assertNotIn(EXACT[2], {entry['tag'] for entry in fresh['tags']})
+        with self.assertRaises(TagBrowseStale):
+            query_vault_tags(current, tag=tag, limit=1, cursor=current_page['nextCursor'])
+
+        (self.root / 'disconnected').rename(remote)
+        scope = VaultTagScope('a' * 32, 6, location(central),
+                              (TagFolder(PICTURES, location(pictures)), TagFolder(OTHER, location(remote))))
+        reconnected = query_vault_tags(current, tag=tag)
+        self.assertEqual((reconnected['status'], reconnected['notChecked']), ('complete', {}))
+        self.assertEqual([row['path'] for row in reconnected['items']], [second, distant])
+
+    def test_engine_query_refuses_lock_and_access_changes_and_keeps_unreadable_sidecars_unknown(self):
+        central, kept = (self.folder(name) for name in ('record', 'kept'))
+        former = self.store(central, {OTHER: kept})
+        path = save_item(former, OTHER, kept, 'one.txt', ['Old mirror'])
+        writer = self.store(central, {OTHER: kept}, beside=[OTHER])
+        item = writer.create(writer.identify(path))
+        item.set_tags(['Kept tag'])
+        writer.save(item)
+
+        def location(path):
+            observed = path.stat()
+            return CheckedDirectory(str(path), observed.st_dev, observed.st_ino)
+
+        scope = VaultTagScope('a' * 32, 1, location(central), (TagFolder(OTHER, location(kept), beside=True),))
+        current = lambda: scope
+        self.assertEqual([row['path'] for row in query_vault_tags(current, tag='Kept tag')['items']], [path])
+        # The grant is released even though the folder still exists. The old mirrored record is not canonical.
+        scope = replace(scope, generation=2, folders=(TagFolder(OTHER, beside=True),))
+        unchecked = query_vault_tags(current)
+        self.assertEqual((unchecked['status'], unchecked['unavailableFolders'], unchecked['tags']),
+                         ('incomplete', [OTHER], []))
+        self.assertEqual(unchecked['notChecked'], {OTHER: None})
+
+        scope = replace(scope, generation=3, locked=True)
+        with mock.patch.object(RecordStore, 'rebuild', side_effect=AssertionError('locked read')):
+            with self.assertRaises(TagBrowseRefused):
+                query_vault_tags(current)
+        scope = replace(scope, generation=4, locked=False, record=None)
+        with self.assertRaises(TagBrowseUnavailable):
+            query_vault_tags(current)
+
+        scope = VaultTagScope('a' * 32, 5, location(central), (TagFolder(OTHER, location(kept), beside=True),))
+        rebuild = RecordStore.rebuild
+
+        def revoke_during_read(store):
+            nonlocal scope
+            for row in rebuild(store):
+                scope = replace(scope, generation=6, locked=True)
+                yield row
+
+        with mock.patch.object(RecordStore, 'rebuild', revoke_during_read):
+            with self.assertRaises(TagBrowseStale):
+                query_vault_tags(current)
+
+        # The trusted snapshot can lag a physical replacement at the same path.
+        scope = VaultTagScope('a' * 32, 7, location(central), (TagFolder(OTHER, location(kept), beside=True),))
+
+        def replace_record_root(store):
+            yield from rebuild(store)
+            central.rename(self.root / 'previous-record')
+            central.mkdir()
+
+        with mock.patch.object(RecordStore, 'rebuild', replace_record_root):
+            with self.assertRaises(TagBrowseStale):
+                query_vault_tags(current)
