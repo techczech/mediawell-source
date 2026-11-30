@@ -31,7 +31,8 @@ from urllib.parse import parse_qs
 from weakref import WeakValueDictionary
 
 from .desktop_config import DesktopError
-from .review_cache import CACHE_ERRORS, revoke_cache
+from .review_cache import (CACHE_ERRORS, clear_pending_revoke, remember_pending_revoke,
+                           revoke_cache, revoke_pending)
 from .review_counts import ReviewCounts
 from .vault_record import RecordError
 from .storage import database, initialise, scoped_index
@@ -279,14 +280,20 @@ class VaultIndexes:
         with self._lock:
             self._fence_review(vault_id)
             self._review_revocations_pending.add(vault_id)
-            self._retry_review_revocation(vault_id, timeout=1)
+            if not self._retry_review_revocation(vault_id, timeout=1):
+                try:
+                    remember_pending_revoke(self._root(vault_id))
+                except CACHE_ERRORS:
+                    pass    # the in-engine fence still holds if the directory cannot be written
 
     def _retry_review_revocation(self, vault_id, *, timeout=0):
         # An access revocation still stops the worker if its disposable cache
         # cannot be invalidated on disk. Keep using canonical records until
         # the next Review scan can commit the marker, even across vault closes.
+        root = self._root(vault_id)
         try:
-            revoke_cache(self._root(vault_id), timeout=timeout)
+            revoke_cache(root, timeout=timeout)
+            clear_pending_revoke(root)
         except CACHE_ERRORS:
             return False
         self._review_revocations_pending.discard(vault_id)
@@ -315,9 +322,10 @@ class VaultIndexes:
             gate = self._review_walks.get(vault_id)
             if gate is None:
                 gate = self._review_walks[vault_id] = threading.Lock()
-            disk_allowed = (vault_id not in self._review_revocations_pending
-                            or self._retry_review_revocation(vault_id))
-            return ReviewAccess(self, vault_id, self._open[vault_id],
+            root = self._open[vault_id]
+            pending = vault_id in self._review_revocations_pending or revoke_pending(root)
+            disk_allowed = not pending or self._retry_review_revocation(vault_id)
+            return ReviewAccess(self, vault_id, root,
                                 self._review_generations.get(vault_id, 0), gate, counts, disk_allowed)
 
     def opened(self):

@@ -313,7 +313,12 @@ class DiskReviewCountTests(Base):
             with self.recording_reads(paths):
                 self.assertEqual(self.count(task), 3)
             self.assertEqual(self.cached_paths(eligible=False), before)
-        with self.recording_reads(paths):
+        with (self.fresh_manager(),
+              patch('rag_worker.vault_index.revoke_cache', side_effect=sqlite3.OperationalError('database or disk is full')),
+              self.recording_reads(paths)):
+            self.assertEqual(self.count(task), 3)
+        self.assertEqual(self.cached_paths(eligible=False), before)
+        with self.fresh_manager(), self.recording_reads(paths):
             self.assertEqual(self.count(task), 3)
         with self.fresh_manager(), self.recording_reads([]):
             self.assertEqual(self.count(task), 3)
