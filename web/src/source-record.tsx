@@ -41,6 +41,7 @@ export type SourceEvidence = SourceRoutes & {
   organisation?: ReactNode;
   /** Add to playlist… and Link to… for the place in view: a moment, a page or slide, or none for a whole item. A viewer outside a vault has none. */
   actions?: (place: SourcePlace | undefined, look: { className: string; up?: boolean; start?: boolean }) => ReactNode;
+  addSelection?: (place: SourcePlace | undefined, look: { className: string; up?: boolean; start?: boolean }, moment?: boolean) => ReactNode;
   pageXml?: PageXmlTarget;
   readingReview?: ReactNode;
 };

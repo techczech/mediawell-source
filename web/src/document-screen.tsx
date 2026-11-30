@@ -364,8 +364,9 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
       <span className="do-sp" />
       <div className={`do-acts${live ? '' : ' dim'}`} data-part="actions">
         {/* Inside a vault: Add to playlist… and Link to… at the page or slide in view; a text-like document is kept whole. */}
+        {live && evidence?.addSelection?.(open ? isSlides(item.name) ? { slide: shown } : { page: shown } : undefined, { className: 'do-btn' })}
         {actions ? actions(open ? isSlides(item.name) ? { slide: shown } : { page: shown } : undefined, { className: 'do-btn' })
-          : <button type="button" className="do-btn" disabled title="Selections arrive with the Selection screen."><ListPlus size={15} aria-hidden="true" /><span>Add to a selection</span></button>}
+          : !evidence?.addSelection && <button type="button" className="do-btn" disabled title="Selections require an open vault."><ListPlus size={15} aria-hidden="true" /><span>Add to a selection</span></button>}
         <button type="button" className="do-btn do-show-figures" disabled={!pdf || !open} aria-pressed={!!figuresReader} onClick={() => {
           setShowFigures(current => !current);
           setFigureFocus(null);
@@ -397,7 +398,8 @@ function Reading({ item, browse, notices, onBack, evidence }: { item: Collection
       </>}
       {(figuresReader || evidence) && <div className="do-side">
         {figuresReader && <FigurePanel key={shown} reader={figuresReader} page={shown} name={item.name} selected={focus?.figure.number}
-          onPick={figure => { go(figure.page); setFigureFocus({ figure }); }} />}
+          onPick={figure => { go(figure.page); setFigureFocus({ figure }); }}
+          addSelection={evidence?.addSelection && (figure => evidence.addSelection?.({ page: figure.page, figure: figure.number }, { className: 'do-btn' }))} />}
         {evidence && <SourceRecord item={item} evidence={evidence} page={pdf ? shown : undefined} />}
       </div>}
     </div>

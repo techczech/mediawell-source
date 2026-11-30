@@ -1,6 +1,6 @@
 // A vault's saved organisation in the window (organise-view.tsx): what is saved, its revision, and the verbs that
 // change it. Kept apart so it runs with plain fakes (desktop/tests/mediawell-organise-state.test.cjs).
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { taskBridge, type Organisation, type OrganisationDraft, type Organisations } from './tasks-api';
 import { vaultRefusal } from './vault-api';
 
@@ -14,15 +14,17 @@ export function useOrganisations(vault: string) {
   const bridge = taskBridge();
   const [saved, setSaved] = useState<Organisations | null>(null);
   const [error, setError] = useState('');
+  const savedFor = useRef<string | null>(null);
   const turn = useRef(0);
   const here = useRef(vault); here.current = vault;
   const available = !!bridge?.organisations && !!bridge.saveOrganisation;
   const reload = useCallback(async () => {
     const mine = ++turn.current;
     if (!bridge?.organisations) return;
-    try { const found = await bridge.organisations(vault); if (mine === turn.current && here.current === vault) { setSaved(found); setError(''); } }
+    try { const found = await bridge.organisations(vault); if (mine === turn.current && here.current === vault) { savedFor.current = vault; setSaved(found); setError(''); } }
     catch (failure) { if (mine === turn.current && here.current === vault) { setSaved(null); setError(vaultRefusal(failure, "MultiWell could not read this vault's saved organisation. Nothing was changed.")); } }
   }, [bridge, vault]);
+  useLayoutEffect(() => () => { turn.current++; savedFor.current = null; }, [vault]);
   useEffect(() => { setSaved(null); setError(''); void reload(); }, [reload]);
   /** A change's answer, for the vault and generation it was asked under. */
   const settle = useCallback((asked: string, mine: number, answer: Organisations) => {
@@ -33,7 +35,7 @@ export function useOrganisations(vault: string) {
   }, [reload]);
   /** Save an entry; the saved entry, or the person's sentence for why not. */
   const save = useCallback(async (entry: OrganisationDraft): Promise<Organisation | string> => {
-    if (!bridge?.saveOrganisation || !saved) return OLD_ENGINE;
+    if (!bridge?.saveOrganisation || !saved || here.current !== vault || savedFor.current !== vault) return OLD_ENGINE;
     const asked = vault, mine = ++turn.current;
     try { const answer = await bridge.saveOrganisation(asked, entry, saved.revision); settle(asked, mine, answer); return answer.entry; }
     catch (failure) { return vaultRefusal(failure, 'MultiWell could not save this. Nothing was changed.'); }
@@ -44,5 +46,5 @@ export function useOrganisations(vault: string) {
     try { const answer = await bridge.removeOrganisation(asked, id, saved.revision); settle(asked, mine, answer); return null; }
     catch (failure) { return vaultRefusal(failure, 'MultiWell could not remove this. Nothing was changed.'); }
   }, [bridge, vault, saved, settle]);
-  return { saved, error, available, reload, save, remove, galleries: (saved?.entries ?? []).filter(entry => entry.type === 'gallery') };
+  return { saved: savedFor.current === vault ? saved : null, error, available, reload, save, remove, galleries: (saved?.entries ?? []).filter(entry => entry.type === 'gallery') };
 }

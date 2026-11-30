@@ -27,9 +27,10 @@ const RESEARCH=['search','ask','summarise-source','summarise-selected','results'
 const DESKTOP=['library','coverage','source','passages','import-analyse','import-preview','import-confirm','import-cancel','process','processing-state','model-download','model-cancel','teaching-state','teaching'];
 // Processing setup: the same typed operations as the window (mediawell-runtime-setup.mjs).
 const SETUP=['runtime-setup'];
+const SELECTIONS='selection-list';
 // Folder browsing (mediawell-browse.mjs): `browse-open` is the CLI's one explicit folder
 // grant; every other browse operation takes issued references only.
-export const CONTENT_ACTIONS=[...RESEARCH,...DESKTOP,...SETUP,...BROWSE_ACTIONS];
+export const CONTENT_ACTIONS=[...RESEARCH,...DESKTOP,...SETUP,SELECTIONS,...BROWSE_ACTIONS];
 const MEDIA_KINDS=['audio','video','image'], MODES=['text','frame','combined'], PROCESS=['start','pause','resume','reindex'], MODELS=['embedding','transcription','generation'];
 const MEDIA_EXTENSIONS=['mp4','mov','mkv','webm','m4v','avi','mp3','wav','m4a','flac','ogg','aac','jpg','jpeg','png','webp','gif','bmp','tif','tiff','heic','heif'];
 export const IMPORT_EXTENSIONS=[...MEDIA_EXTENSIONS,'zip'];
@@ -85,10 +86,16 @@ async function ownerOnlyFolder(folder) {
   if(stat.uid!==process.getuid()||(stat.mode&0o777)!==0o700)refuse('MultiWell content access folder is not owner-only. Remove it to let MultiWell recreate it.');
   return stat;
 }
-export async function contentDispatch(runtime,support,input,teaching=null,setup=null,browse=null) {
+export async function contentDispatch(runtime,support,input,teaching=null,setup=null,browse=null,tasks=null) {
   if(!input || typeof input!=='object'||Array.isArray(input)||Object.keys(input).some(k=>!['action','input','id','evidence_id','agent'].includes(k)))throw new Error('Invalid content request.');
   const {action,id,evidence_id}=input;
   if(typeof action!=='string'||!CONTENT_ACTIONS.includes(action))throw new Error('Unknown content operation.');
+  if (action === SELECTIONS) {
+    if (typeof id !== 'string' || !/^[0-9a-f]{32}$/.test(id) || evidence_id !== undefined || input.input !== undefined || !agentName(input.agent))
+      throw new Error('Invalid content request.');
+    if (!tasks) throw new Error('Selections are unavailable.');
+    return leased(setup?.lease ?? teaching, () => tasks.listSelections(id));
+  }
   if(action==='runtime-setup') {
     // Not under the content lease: an activation takes the exclusive boundary itself.
     if(id!==undefined||evidence_id!==undefined||!agentName(input.agent))throw new Error('Invalid content request.');
@@ -179,7 +186,7 @@ async function desktopDispatch(runtime,request,teaching,setup=null) {
     throw new Error('Unknown content operation.');
   });
 }
-export async function startContentBroker({support,runtime,teaching=null,setup=null,browse=null}) {
+export async function startContentBroker({support,runtime,teaching=null,setup=null,browse=null,tasks=null}) {
   try { await privateSupport(support); } catch { refuse('MultiWell application support is not a private real folder.'); }
   const folder=contentFolder(support), socketPath=path.join(folder,SOCKET);
   if(Buffer.byteLength(socketPath)>103)refuse('The application support path is too long for private content access.');
@@ -199,7 +206,7 @@ export async function startContentBroker({support,runtime,teaching=null,setup=nu
     let bytes=0,parts=[];
     try {
       for await(const part of req){bytes+=part.length;if(bytes>MAX_REQUEST_BYTES)throw new Error();parts.push(part);}
-      const result=await contentDispatch(runtime,support,JSON.parse(Buffer.concat(parts).toString('utf8')),teaching,setup,browse);
+      const result=await contentDispatch(runtime,support,JSON.parse(Buffer.concat(parts).toString('utf8')),teaching,setup,browse,tasks);
       const body=JSON.stringify(result);if(Buffer.byteLength(body)>MAX_BYTES)throw new Error();
       res.end(body);
     } catch(error) {

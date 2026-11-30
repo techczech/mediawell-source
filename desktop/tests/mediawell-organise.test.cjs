@@ -100,3 +100,30 @@ test('the preload exposes the four verbs, and the tick is still not one of the w
   for (const verb of ['organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories']) assert.ok(channels.includes(`mediawell:task-${verb}`), verb);
   assert.ok(!channels.includes('mediawell:task-tick'));
 });
+
+test('selection reads withhold locked vaults and the CLI shares the grant check', async () => {
+  const module = await tasks();
+  const { vaults } = fixture();
+  const saved = { id: '1'.repeat(16), type: 'selection', items: [{ path: ITEM }] };
+  let locked = false, held = true, writes = 0;
+  vaults.selectionLocked = async () => locked;
+  vaults.stillHeld = () => held;
+  const authority = module.createTaskAuthority({
+    vaults,
+    runtime: { async browseControl(_operation, { verb }) {
+      if (verb !== 'organisations') writes++;
+      return Response.json({ entries: [ENTRY, saved], revision: 'r'.repeat(64) });
+    } },
+  });
+  assert.deepEqual((await authority.listSelections('a')).entries, [saved]);
+  locked = true;
+  assert.deepEqual((await authority.organisations('a')).entries, [ENTRY]);
+  await assert.rejects(authority.listSelections('a'), /locked/);
+  await assert.rejects(authority.saveOrganisation('a', saved, null), /locked/);
+  await assert.rejects(authority.removeOrganisation('a', saved.id, null), /locked/);
+  locked = false;
+  held = false;
+  await assert.rejects(authority.listSelections('a'), /vault/i);
+  await assert.rejects(authority.saveOrganisation('a', saved, null), /vault/i);
+  assert.equal(writes, 0);
+});
