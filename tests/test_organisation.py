@@ -58,6 +58,19 @@ class OrganisationTests(fixtures.Base):
         self.assertEqual(self.tree(), before)
         self.assertIn('page 3, Figure 2', self.file.read_text())
 
+        other_id = '3' * 32
+        indexes.open(other_id)
+        self.addCleanup(indexes.close, other_id)
+        here = self.place()
+        other = Place(other_id, here.record, here.folders, here.epoch, (ONE, TWO))
+        self.assertEqual(handle(self.manager, other, 'organisations', {})['entries'], [])
+        with self.assertRaisesRegex(TaskError, 'no longer exists'):
+            handle(self.manager, other, 'removeOrganisation', {'id': entry['id'], 'revision': saved['revision']})
+        with self.assertRaisesRegex(TaskError, 'no longer exists'):
+            handle(self.manager, other, 'saveOrganisation', {
+                'entry': draft | {'id': entry['id']}, 'revision': saved['revision']})
+
+
         (self.two / 'Notes.pdf').rename(self.two / 'Moved Notes.pdf')
         self.assertEqual(self.verb('organisations')['entries'][0]['items'], entry['items'])
         write(self.two, 'Notes.pdf', 'a replacement at the same path')
