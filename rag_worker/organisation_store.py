@@ -93,8 +93,10 @@ def _name(value):
     return clean
 
 
-def _category(value):
+def _category(value, *, canonical=False):
     clean = value.strip() if isinstance(value, str) else ''
+    if canonical:
+        clean = unicodedata.normalize('NFC', clean)
     if not clean or len(clean) > MAX_TAG_CHARS or any(unicodedata.category(c) == 'Cc' for c in clean):
         raise _Malformed(f'A category is 1 to {MAX_TAG_CHARS} characters, on one line.')
     return clean
@@ -395,7 +397,7 @@ class Organisation:
             item_path(path, self.members)
             if not isinstance(tags, list) or len(tags) > MAX_CATEGORIES:
                 raise _Malformed(f'An item has at most {MAX_CATEGORIES} categories.')
-            clean = list(dict.fromkeys(_category(tag) for tag in tags))
+            clean = list(dict.fromkeys(_category(tag, canonical=True) for tag in tags))
         except _Malformed as error:
             raise TaskError(str(error)) from None
         try:
