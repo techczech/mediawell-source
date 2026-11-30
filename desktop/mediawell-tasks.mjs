@@ -82,11 +82,13 @@ const VERBS = {
 const RECORD_READS = ['itemRecord', 'recordStates'];
 // Saved organisation lives in the record folder (rag_worker/organisation_store.py), so these go where a record read
 // goes: a gallery stays readable, and changeable, while one of the vault's folders is away.
-export const RECORD_PLACE = [...RECORD_READS, 'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories', 'decidePageXml'];
+export const RECORD_PLACE = [...RECORD_READS, 'organisations', 'saveOrganisation', 'removeOrganisation', 'setCategories', 'decidePageXml',
+  'previewTranscripts'];
 // Replies tied to the captured grant are checked again after decoding.
 export const STILL_HELD = ['archiveItems', 'reviewCount', 'reviewItems', 'searchReadiness', 'itemRecord', 'recordStates', 'runItems', 'runSummary', 'organisations',
   'failures', 'failureReasons', 'outstandingFailures', 'outstandingReasons', 'receipt', 'receipts', 'status',
-  'run', 'sample', 'retryItems', 'sampleResults', 'importPageXml', 'decidePageXml'];
+  'run', 'sample', 'retryItems', 'sampleResults', 'importPageXml', 'decidePageXml',
+  'previewTranscripts'];
 const MAX_RETRY = 512;
 const MAX_PATH = 4096;
 
