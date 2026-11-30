@@ -11,13 +11,14 @@ from uuid import uuid4
 from . import vault_record
 from .embedding_space import PLACES_GENERATION
 from .storage import CATALOGUE
-from .vault_record import KIND_EXTENSIONS, ReviewFacts
+from .vault_record import KIND_EXTENSIONS, ReviewFacts, _fsync
 
 
 CACHE_FILE = 'review-facts.sqlite3'
 CACHE_VERSION = 1
 BATCH_ROWS = 5000
 REVOKE_KEY = 'review-facts-revocation'
+PENDING_REVOKE = 'review-facts.revoke-pending'
 CACHE_ERRORS = (sqlite3.Error, OSError, OverflowError, UnicodeError)
 SQLITE_COMPANIONS = ('-wal', '-shm', '-journal')
 
@@ -76,6 +77,47 @@ def revoke_cache(root, *, timeout=0):
         return
     with closing(_connect(root / CATALOGUE, 'rw', timeout=timeout)) as db:
         db.execute('INSERT OR REPLACE INTO metadata VALUES(?,?)', (REVOKE_KEY, uuid4().hex))
+
+
+def revoke_pending(root):
+    try:
+        (root / PENDING_REVOKE).lstat()
+    except FileNotFoundError:
+        return False
+    except OSError:
+        # Without proof the pending marker is absent, do not reuse disk facts.
+        pass
+    return True
+
+
+def remember_pending_revoke(root):
+    """Record a refused catalogue write outside SQLite, for the next engine."""
+    folder = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        try:
+            marker = os.open(PENDING_REVOKE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=folder)
+        except FileExistsError:
+            pass
+        else:
+            try:
+                _fsync(marker)
+            finally:
+                os.close(marker)
+        _fsync(folder)
+    finally:
+        os.close(folder)
+
+
+def clear_pending_revoke(root):
+    path = root / PENDING_REVOKE
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1 or info.st_size:
+        raise OSError('Unsafe Review cache revocation marker.')
+    # A crash undoing this removal causes another retry, never stale reuse.
+    path.unlink()
 
 
 def _cache_file(root):
