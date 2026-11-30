@@ -109,7 +109,13 @@ export function SelectionScreen({ session, browse, shell, id, status, onBack, on
   function unavailable(at: number) {
     const anchor = items[at];
     if (!anchor) return;
-    setLost(old => new Set(old).add(sourceKey(anchor)));
+    setLost(old => {
+      const unavailable = new Set(old);
+      for (const item of items) {
+        if (item.path === anchor.path && item.fingerprint === anchor.fingerprint) unavailable.add(sourceKey(item));
+      }
+      return unavailable;
+    });
     if (run === at) advance(at);
     void organised.reload();
     browse.recheck();
