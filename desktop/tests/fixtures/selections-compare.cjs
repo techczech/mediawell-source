@@ -35,6 +35,7 @@ async function compare({ js, click, wait, shot, start, vault, folder, input, pau
   await fs.rename(path.join(folder, 'Report.pdf'), path.join(folder, 'Moved Report.pdf'));
   released()();
   await wait(`document.querySelector('[aria-label="Comparison A"] [role=status]')?.textContent.includes('This file has moved.')`, 'A says the file moved');
+  await wait(`document.querySelectorAll('.se-row.gone').length === 2`, 'both references to the missing PDF stay in the list');
   assert.equal(await js(`Number(document.querySelector('${position}')?.value)`), 6);
   await input(position, '9');
   await wait(`Number(document.querySelector('${position}')?.value) === 9`, 'B can still seek');
