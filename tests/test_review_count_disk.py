@@ -2,6 +2,8 @@
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from contextlib import closing, contextmanager
 from dataclasses import replace
+from hashlib import sha256
+import inspect
 import os
 import sqlite3
 from threading import Event
@@ -316,6 +318,29 @@ class DiskReviewCountTests(Base):
         with self.fresh_manager(), self.recording_reads([]):
             self.assertEqual(self.count(task), 3)
         self.assertNotEqual(self.cached_paths(eligible=False), before)
+
+    def test_derivation_version_invalidates_all_warm_facts(self):
+        task = self.library()
+        paths = [record_path(n) for n in range(3)]
+        self.assertEqual(self.count(task), 3)
+        with self.recording_reads([]):
+            self.assertEqual(self.count(task), 3)
+        before = self.cached_paths(eligible=False)
+        with patch.object(vault_record, 'REVIEW_FACTS_VERSION', 'changed-derivation', create=True):
+            self.assertEqual(self.cached_paths(), [])
+            with self.recording_reads(paths):
+                self.assertEqual(self.count(task), 3)
+            self.assertNotEqual(self.cached_paths(eligible=False), before)
+            with self.fresh_manager(), self.recording_reads([]):
+                self.assertEqual(self.count(task), 3)
+
+    def test_derivation_version_tracks_record_code(self):
+        record = vault_record.Record
+        inputs = (record.review_facts, record.proposals.fget, record.pending_proposals,
+                  record._task_of, vault_record.is_reading_field)
+        digest = sha256(''.join(inspect.getsource(function) for function in inputs).encode()).hexdigest()
+        self.assertEqual(getattr(vault_record, 'REVIEW_FACTS_VERSION', None), digest,
+                         'Review facts derivation changed. Update REVIEW_FACTS_VERSION to invalidate old facts.')
 
     def test_cancelled_count_keeps_only_committed_batches(self):
         task = self.library(records=60, pending=3)

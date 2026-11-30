@@ -56,7 +56,8 @@ class ReviewCounts:
                     disk = DiskReviewFacts.open(access.root)
                 if disk is not None:
                     stack.callback(disk.close)
-            basis = (review_cache.CACHE_VERSION, disk.generation if disk else None)
+            basis = (review_cache.CACHE_VERSION, vault_record.REVIEW_FACTS_VERSION,
+                     disk.generation if disk else None)
             if basis != self._disk_basis:
                 self._entries.clear()
                 self.bytes = 0

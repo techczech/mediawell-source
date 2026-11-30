@@ -8,6 +8,7 @@ import stat
 import sys
 from uuid import uuid4
 
+from . import vault_record
 from .embedding_space import PLACES_GENERATION
 from .storage import CATALOGUE
 from .vault_record import KIND_EXTENSIONS, ReviewFacts
@@ -58,7 +59,8 @@ def _authority(root):
     with closing(_connect(path, 'ro')) as db:
         markers = dict(db.execute('SELECT key,value FROM metadata WHERE key IN (?,?)',
                                   (PLACES_GENERATION, REVOKE_KEY)))
-    return json.dumps([st.st_dev, st.st_ino, markers.get(PLACES_GENERATION), markers.get(REVOKE_KEY)])
+    return json.dumps([st.st_dev, st.st_ino, markers.get(PLACES_GENERATION), markers.get(REVOKE_KEY),
+                       vault_record.REVIEW_FACTS_VERSION])
 
 
 def revoke_cache(root, *, timeout=0):
