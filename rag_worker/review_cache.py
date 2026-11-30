@@ -19,6 +19,7 @@ CACHE_VERSION = 1
 BATCH_ROWS = 5000
 REVOKE_KEY = 'review-facts-revocation'
 CACHE_ERRORS = (sqlite3.Error, OSError, OverflowError, UnicodeError)
+SQLITE_COMPANIONS = ('-wal', '-shm', '-journal')
 
 
 if sys.platform == 'darwin':
@@ -79,7 +80,7 @@ def revoke_cache(root, *, timeout=0):
 
 def _cache_file(root):
     path = root / CACHE_FILE
-    for file in (path, path.with_suffix('.sqlite3-wal'), path.with_suffix('.sqlite3-shm')):
+    for file in (path, *(path.with_name(path.name + suffix) for suffix in SQLITE_COMPANIONS)):
         try:
             st = file.lstat()
         except FileNotFoundError:
@@ -87,6 +88,25 @@ def _cache_file(root):
         if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
             raise OSError('Unsafe Review facts cache file.')
     return path
+
+
+def _corruption(error):
+    # Extended SQLite error codes retain the primary result in the low byte.
+    code = getattr(error, 'sqlite_errorcode', 0) & 0xff
+    return code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
+
+
+def _quarantine(root):
+    path = _cache_file(root)
+    backup = path.with_name(f'{path.name}.corrupt-{uuid4().hex}')
+    # Move companions first so a replacement database cannot open an old WAL.
+    # This runs with the vault's scan gate held and the cache connection closed.
+    for suffix in SQLITE_COMPANIONS:
+        try:
+            path.with_name(path.name + suffix).rename(backup.with_name(backup.name + suffix))
+        except FileNotFoundError:
+            pass
+    path.rename(backup)
 
 
 def _facts(raw):
@@ -111,13 +131,26 @@ class DiskReviewFacts:
     def __init__(self, root, db, authority, generation):
         self.root, self.db, self.authority, self.generation = root, db, authority, generation
         self.version = CACHE_VERSION
+        self._corrupt = False
 
     @classmethod
     def open(cls, root):
-        db = None
         try:
             authority = _authority(root)
-            db = _connect(_cache_file(root), 'rwc')
+            try:
+                return cls._open_bound(root, authority)
+            except sqlite3.DatabaseError as error:
+                if not _corruption(error):
+                    raise
+                _quarantine(root)
+                return cls._open_bound(root, authority)
+        except CACHE_ERRORS:
+            return None
+
+    @classmethod
+    def _open_bound(cls, root, authority):
+        db = _connect(_cache_file(root), 'rwc')
+        try:
             try:
                 row = db.execute('SELECT version,authority,generation FROM basis WHERE id=1').fetchone()
             except sqlite3.OperationalError:
@@ -127,10 +160,10 @@ class DiskReviewFacts:
                 row = db.execute('SELECT version,authority,generation FROM basis WHERE id=1').fetchone()
             if row is not None and row[:2] == (CACHE_VERSION, authority) and isinstance(row[2], str):
                 return cls(root, db, authority, row[2])
-        except CACHE_ERRORS:
-            pass
-        if db is not None:
+        except BaseException:
             db.close()
+            raise
+        db.close()
         return None
 
     @staticmethod
@@ -155,6 +188,8 @@ class DiskReviewFacts:
                            (CACHE_VERSION, authority, uuid4().hex))
 
     def lookup(self, scope, path, root_id, stamp):
+        if self._corrupt:
+            return None
         size, ctime, inode, device = stamp
         try:
             row = self.db.execute(
@@ -162,14 +197,20 @@ class DiskReviewFacts:
                    AND size=? AND ctime=? AND inode=? AND device=?""",
                 (scope, path, root_id, self.generation, size, ctime, str(inode), str(device))).fetchone()
             return _facts(row[0]) if row is not None else None
-        except (*CACHE_ERRORS, TypeError, ValueError, RecursionError):
+        except (*CACHE_ERRORS, TypeError, ValueError, RecursionError) as error:
+            self._corrupt = _corruption(error)
             return None
 
     def _commit(self, publication, operation, *, current=lambda: True):
+        if self._corrupt:
+            return False
         with publication() as watch:
             try:
                 if self.version != CACHE_VERSION or _authority(self.root) != self.authority:
                     return False
+            except CACHE_ERRORS:
+                return False
+            try:
                 self.db.execute('BEGIN IMMEDIATE')
                 with self.db:
                     bound = self.db.execute('SELECT version,authority,generation FROM basis WHERE id=1').fetchone()
@@ -181,7 +222,8 @@ class DiskReviewFacts:
                         self.db.rollback()
                         return False
                 return True
-            except CACHE_ERRORS:
+            except CACHE_ERRORS as error:
+                self._corrupt = _corruption(error)
                 return False
 
     def upsert(self, rows, publication):
@@ -191,18 +233,22 @@ class DiskReviewFacts:
         return self._commit(publication, lambda: self.db.executemany('INSERT OR REPLACE INTO facts VALUES(?,?,?,?,?,?,?,?,?)', values()))
 
     def prune(self, seen, excluded, publication, current):
+        if self._corrupt:
+            return
         for scope, (root_id, paths) in seen.items():
             after = ''
             while True:
                 try:
                     rows = self.db.execute(
-                        'SELECT path FROM facts WHERE scope=? AND root_id=? AND path>? ORDER BY path LIMIT ?',
-                        (scope, root_id, after, BATCH_ROWS)).fetchall()
-                except CACHE_ERRORS:
+                        'SELECT path,root_id FROM facts WHERE scope=? AND path>? ORDER BY path LIMIT ?',
+                        (scope, after, BATCH_ROWS)).fetchall()
+                except CACHE_ERRORS as error:
+                    self._corrupt = _corruption(error)
                     return
                 if not rows:
                     break
-                gone = [(scope, path, root_id) for (path,) in rows if path not in paths
+                gone = [(scope, path, binding) for path, binding in rows
+                        if (binding != root_id or path not in paths)
                         and (scope or path.split('/', 1)[0] not in excluded)]
                 if gone and not self._commit(
                     publication, lambda: self.db.executemany(
@@ -213,3 +259,8 @@ class DiskReviewFacts:
 
     def close(self):
         self.db.close()
+        if self._corrupt:
+            try:
+                _quarantine(self.root)
+            except OSError:
+                pass

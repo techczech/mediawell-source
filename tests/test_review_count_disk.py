@@ -424,6 +424,53 @@ class DiskReviewCountTests(Base):
             self.assertEqual(self.count(task), 2)
             self.assertEqual(self.cached_paths(), paths[:2] + [kept])
 
+    def test_corrupt_cache_header_is_preserved_and_rebuilt(self):
+        self.check_corrupt_sidecar('header')
+
+    def test_corrupt_cache_facts_page_is_preserved_and_rebuilt(self):
+        self.check_corrupt_sidecar('facts')
+
+    def check_corrupt_sidecar(self, page):
+        task = self.library()
+        paths = [record_path(n) for n in range(3)]
+        cache = self.index_root / review_cache.CACHE_FILE
+        self.assertEqual(self.count(task), 3)
+        offset = 0
+        if page == 'facts':
+            with closing(sqlite3.connect(cache)) as db:
+                size, = db.execute('PRAGMA page_size').fetchone()
+                root_page, = db.execute("SELECT rootpage FROM sqlite_master WHERE name='facts'").fetchone()
+            offset = (root_page - 1) * size
+        corrupt = bytearray(cache.read_bytes())
+        corrupt[offset:offset + 8] = b'bad page'
+        cache.write_bytes(corrupt)
+        with self.fresh_manager(), self.recording_reads(paths):
+            self.assertEqual(self.count(task), 3)
+        backups = list(cache.parent.glob(cache.name + '.corrupt-*'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_bytes(), corrupt)
+        with self.fresh_manager(), self.recording_reads(paths if page == 'facts' else []):
+            self.assertEqual(self.count(task), 3)
+        with self.fresh_manager(), self.recording_reads([]):
+            self.assertEqual(self.count(task), 3)
+        self.assertEqual(self.cached_paths(), paths)
+
+    def test_complete_count_prunes_rows_of_replaced_record_root(self):
+        task = self.library()
+        paths = [record_path(n) for n in range(3)]
+        self.assertEqual(self.count(task), 3)
+        self.assertEqual(self.cached_paths(), paths)
+        old_root = self.base_path / 'old-record'
+        self.record.rename(old_root)
+        (self.record / ONE).mkdir(parents=True)
+        updated = self.record / paths[0]
+        updated.write_bytes((old_root / paths[0]).read_bytes())
+        discard_in_place(updated)
+        image = self.verb('coverage')['kinds']['image']
+        self.assertEqual((image['recorded'], image['waiting']), (1, 0))
+        self.assertEqual(self.cached_paths(), paths[:1])
+        self.assertEqual(len(self.cached_paths(eligible=False)), 1)
+
     def test_busy_sidecar_leaves_the_count_canonical_and_the_batch_unwritten(self):
         task = self.library()
         self.assertEqual(self.count(task), 3)
