@@ -39,6 +39,57 @@ class OrganisationTests(fixtures.Base):
         store.save(record)
         return path
 
+    def test_selection_reopens_mixed_originals_without_writing_item_records(self):
+        paths = [f'{ONE}/Canal.jpg', f'{ONE}/Interview.wav', f'{TWO}/Notes.pdf']
+        for folder, name in ((self.one, 'Canal.jpg'), (self.one, 'Interview.wav'), (self.two, 'Notes.pdf')):
+            write(folder, name, f'synthetic {name}')
+        items = [{'path': paths[0]}, {'path': paths[1], 'place': {'start': 2.5, 'end': 5}},
+                 {'path': paths[2], 'place': {'page': 3}}, {'path': paths[2], 'place': {'page': 3, 'figure': 2}}]
+        draft = {'type': 'selection', 'name': 'The canal', 'items': items}
+        before = self.tree()
+        saved = self.verb('saveOrganisation', entry=draft, revision=None)
+        entry = saved['entry']
+        self.assertEqual(self.verb('organisations')['entries'], [entry])
+        self.assertEqual([item['path'] for item in entry['items']], [*paths, paths[2]])
+        self.assertEqual([item.get('place') for item in entry['items']], [item.get('place') for item in items])
+        self.assertEqual([item['fingerprint'] for item in entry['items']],
+                         [self.store().identify(item['path']).fingerprint for item in items])
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.tree(), before)
+        self.assertIn('page 3, Figure 2', self.file.read_text())
+
+        other_id = '3' * 32
+        indexes.open(other_id)
+        self.addCleanup(indexes.close, other_id)
+        here = self.place()
+        other = Place(other_id, here.record, here.folders, here.epoch, (ONE, TWO))
+        self.assertEqual(handle(self.manager, other, 'organisations', {})['entries'], [])
+        with self.assertRaisesRegex(TaskError, 'no longer exists'):
+            handle(self.manager, other, 'removeOrganisation', {'id': entry['id'], 'revision': saved['revision']})
+        with self.assertRaisesRegex(TaskError, 'no longer exists'):
+            handle(self.manager, other, 'saveOrganisation', {
+                'entry': draft | {'id': entry['id']}, 'revision': saved['revision']})
+
+
+        (self.two / 'Notes.pdf').rename(self.two / 'Moved Notes.pdf')
+        self.assertEqual(self.verb('organisations')['entries'][0]['items'], entry['items'])
+        write(self.two, 'Notes.pdf', 'a replacement at the same path')
+        draft = {'id': entry['id'], 'type': 'selection', 'name': 'Canal survey', 'items': entry['items'][::-1]}
+        with self.assertRaisesRegex(TaskError, 'changed since it was shown'):
+            self.verb('saveOrganisation', entry=draft, revision=None)
+        with self.assertRaisesRegex(TaskError, 'not in this vault'):
+            self.verb('saveOrganisation', entry=draft | {'items': [{'path': f'{"3" * 32}/Canal.jpg'}]},
+                      revision=saved['revision'])
+        with self.assertRaisesRegex(TaskError, 'changed'):
+            self.verb('saveOrganisation', entry={'type': 'selection', 'name': 'Another', 'items': [entry['items'][2]]},
+                      revision=saved['revision'])
+        moved = self.verb('saveOrganisation', entry=draft, revision=saved['revision'])
+        self.assertEqual(self.verb('organisations')['entries'][0]['items'], entry['items'][::-1])
+        self.verb('removeOrganisation', id=entry['id'], revision=moved['revision'])
+        self.assertEqual(self.records(), [])
+        self.assertEqual((self.two / 'Moved Notes.pdf').read_text(), 'synthetic Notes.pdf')
+        self.assertEqual((self.two / 'Notes.pdf').read_text(), 'a replacement at the same path')
+
     def test_a_saved_gallery_reads_back_with_its_category_kind_and_layout(self):
         self.assertEqual(self.verb('organisations'), {'entries': [], 'revision': None})
         saved = self.verb('saveOrganisation', entry=gallery(), revision=None)
@@ -55,6 +106,26 @@ class OrganisationTests(fixtures.Base):
         removed = self.verb('removeOrganisation', id=entry['id'], revision=renamed['revision'])
         self.assertEqual(removed['entries'], [])
         self.assertEqual(self.verb('organisations')['entries'], [])
+
+    def test_selection_survives_a_legacy_organisation_write(self):
+        saved = self.verb('saveOrganisation', entry=gallery(), revision=None)
+        picture = self.recorded()
+        selection = self.verb('saveOrganisation', revision=saved['revision'],
+                              entry={'type': 'selection', 'name': 'Canal', 'items': [{'path': picture}]})['entry']
+        store = self.store()
+        legacy = store.load_vault_file('selections')
+        self.assertEqual(legacy.meta['entries'], [saved['entry']])
+        # The old organisation writer updates entries and regenerates the body, preserving other metadata.
+        legacy.meta['entries'][0]['name'] = 'Cropped views'
+        legacy.body = '# Saved organisation\n\n## Galleries\n\n- Cropped views\n'
+        store.save(legacy)
+
+        result = self.verb('organisations')
+        self.assertEqual(result['entries'], [saved['entry'] | {'name': 'Cropped views'}, selection])
+        reordered = self.verb('saveOrganisation', entry=selection | {'name': 'Canal study'},
+                              revision=result['revision'])
+        self.assertEqual(reordered['entry']['items'], selection['items'])
+        self.assertIn('Canal study', self.file.read_text())
 
     def test_playlists_and_links_keep_order_anchors_and_fingerprints(self):
         path = self.recorded()

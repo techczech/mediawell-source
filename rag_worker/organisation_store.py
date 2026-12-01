@@ -1,6 +1,6 @@
-"""Saved organisation: a vault's named galleries, playlists and links, and a person's categories on an item.
+"""Saved organisation: a vault's named galleries, playlists, links and Selections, and a person's categories on an item.
 
-Galleries, playlists and links live in the vault file `_multiwell/selections.md` in the record folder (the
+Galleries, playlists, links and Selections live in the vault file `_multiwell/selections.md` in the record folder (the
 reserved `selections` vault file of vault_record.py), never in the index: the index can be rebuilt and a
 person's way into the archive cannot. Categories are the person's own tags in each item's record.
 
@@ -9,18 +9,19 @@ Format (schema_version 1, the record's own)::
     ---
     schema_version: 1
     vault_file: selections
-    entries:
+    entries: [...]                                      # existing galleries, playlists and links
+    saved_selections:
     - id: <16 hex, made here>
-      type: gallery | playlist | link
+      type: selection
       name: <1 to 120 characters>
+      vault_id: <owning vault>
       created_at: <UTC>
       updated_at: <UTC>
-      filter: {category: <a tag>, kinds: [image, ...]}       # optional, either key optional
-      layout: gallery | list                                  # optional
-      items:                                                  # optional; at most 500; a link has exactly two
+      items:                                            # at most 500
       - path: <folder id>/<path inside the folder>
         fingerprint: <sha256 of the original when it was added>
-        place: {start: <s>, end: <s>} | {page: <n>} | {slide: <n>}   # optional
+        place: {start: <s>, end: <s>} | {page: <n>} | {slide: <n>} | {page: <n>, figure: <n>}
+        source_stamp: <digest of the observed file identity, for Selections>
     ---
     <a readable list of the entries, made again from the front matter on every save>
 
@@ -29,20 +30,22 @@ file that changed on disk since it was read. On top of that each write names the
 file's bytes) the window was shown, as `decideProposal` does, and a different one is a conflict, said in words.
 Every field is checked here before a save, and every entry when the file is read: a file with one malformed
 entry is reported and left as it is, never silently dropped or overwritten (as `_multiwell/tasks.md` is). Item
-paths are vault paths whose first segment is one of the vault's stored folders (main sends their ids); nothing
-here opens an original except to fingerprint the one item whose categories are set before it has a record.
+paths are vault paths whose first segment is one of the vault's stored folders (main sends their ids). This store
+opens originals only to fingerprint new Selection references or an item that needs a record for its categories.
+Older organisation writers read and change `entries` and carry `saved_selections` through their writes.
 """
+import hashlib
 import json
-import math
 import re
 import secrets
 import unicodedata
 
+from .storage import current_vault
 from .task_store import TaskError
 from .vault_record import (KIND_EXTENSIONS, MAX_TAG_CHARS, ConflictError, ContainmentError, CorruptRecord, FutureSchema,
                            RecordError, TooLarge, check_rel, kind_for, _dump, _now)
 
-TYPES = ('gallery', 'playlist', 'link')
+TYPES = ('gallery', 'playlist', 'link', 'selection')
 LAYOUTS = ('gallery', 'list')
 MAX_NAME = 120
 MAX_ITEMS = 500
@@ -53,10 +56,11 @@ MAX_PLACE = 10_000_000        # seconds, pages or slides
 MAX_FILE_BYTES = 3 * 1024 * 1024   # the file, read or written, and what a verb answers, measured as escaped JSON:
                                    # under the bridge's 4 MiB ceiling with room for the rest of the reply
 _DATE = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$')
+_VAULT_ID = re.compile(r'^[0-9a-f]{32}$')
 _ID = re.compile(r'^[0-9a-f]{16}$')
 _HEX64 = re.compile(r'^[0-9a-f]{64}$')
 ENTRY_KEYS = {'id', 'type', 'name', 'created_at', 'updated_at', 'filter', 'layout', 'items'}
-WORDS = {'gallery': ('gallery', 'galleries'), 'playlist': ('playlist', 'playlists'), 'link': ('link', 'links')}
+WORDS = {'gallery': ('gallery', 'galleries'), 'playlist': ('playlist', 'playlists'), 'link': ('link', 'links'), 'selection': ('selection', 'selections')}
 KIND_WORDS = {'image': 'pictures', 'pdf': 'PDFs', 'document': 'documents', 'text': 'text files', 'audio': 'audio', 'video': 'video'}
 
 CHANGED = 'Your saved organisation changed since it was shown, so nothing was saved. Reload it and try again.'
@@ -68,6 +72,8 @@ NO_DISK = 'The record folder could not be used. Check that its disk is connected
 TOO_BIG_TO_OPEN = ("This vault's saved organisation is larger than MultiWell can open, so it has not been read or changed. "
                    'It is the file _multiwell/selections.md in the record folder.')
 OUTSIDE = "An item is not in this vault's folders, so nothing was saved."
+SOURCE_CHANGED = 'This original changed before it could be saved to the selection. Open it again and retry.'
+SOURCE_MISSING = 'This original could not be read, so it was not added to the selection.'
 GONE = 'This saved organisation no longer exists. Reload and try again.'
 NAME = 'Give it a name of up to 120 characters.'
 RECORD_CHANGED = "This item's record changed since it was shown, so its categories were not saved. Reload it and try again."
@@ -103,12 +109,12 @@ def _category(value, *, canonical=False):
 
 
 def _number(value, whole):
-    if isinstance(value, bool) or not isinstance(value, int if whole else (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, int if whole else (int, float)):
         return None
     return value if (1 if whole else 0) <= value <= MAX_PLACE else None
 
 
-def _place(value):
+def _place(value, selection=False):
     """A source anchor: a moment {start, end} in seconds, a {page} or a {slide}."""
     if not isinstance(value, dict):
         raise _Malformed('A place in a source is a moment, a page or a slide.')
@@ -117,6 +123,10 @@ def _place(value):
         if start is None or end is None or end < start:
             raise _Malformed('A moment runs from its start to an end no earlier than it.')
         return {'start': start, 'end': end}
+    if selection and set(value) == {'page', 'figure'}:
+        if _number(value['page'], True) is None or _number(value['figure'], True) is None:
+            raise _Malformed('A page and figure are numbers from 1.')
+        return {'page': value['page'], 'figure': value['figure']}
     if len(value) == 1 and next(iter(value)) in ('page', 'slide'):
         key = next(iter(value))
         if _number(value[key], True) is None:
@@ -139,16 +149,31 @@ def item_path(path, members):
     return path
 
 
-def _item(value, members):
-    if not isinstance(value, dict) or not {'path'} <= set(value) <= {'path', 'fingerprint', 'place'}:
+def _item(value, members, selection=False):
+    keys = {'path', 'fingerprint', 'place'}
+    if selection:
+        keys.add('source_stamp')
+    if not isinstance(value, dict) or not {'path'} <= set(value) <= keys:
         raise _Malformed('Each item names its file.')
     item = {'path': item_path(value['path'], members)}
     if 'fingerprint' in value:
         if not isinstance(value['fingerprint'], str) or not _HEX64.match(value['fingerprint']):
             raise _Malformed('An item names its original by its fingerprint.')
         item['fingerprint'] = value['fingerprint']
+    if 'source_stamp' in value:
+        if not isinstance(value['source_stamp'], str) or not _HEX64.fullmatch(value['source_stamp']):
+            raise _Malformed(SOURCE_CHANGED)
+        item['source_stamp'] = value['source_stamp']
     if 'place' in value:
-        item['place'] = _place(value['place'])
+        place = _place(value['place'], selection)
+        if selection:
+            kind = kind_for(item['path'])
+            if (('start' in place and kind not in ('audio', 'video'))
+                    or ('figure' in place and kind != 'pdf')
+                    or ('slide' in place and kind != 'document')
+                    or ('page' in place and kind not in ('pdf', 'document'))):
+                raise _Malformed('Choose a place in this kind of file.')
+        item['place'] = place
     return item
 
 
@@ -169,7 +194,8 @@ def _filter(value):
 def clean_entry(value, members=None, *, stored=False):
     """One entry, every field checked. `stored` entries (read from the file) must already carry their id, dates
     and fingerprints; an entry from the window may leave those to this module. Returns a new dict."""
-    if not isinstance(value, dict) or not set(value) <= ENTRY_KEYS:
+    keys = ENTRY_KEYS | {'vault_id'} if stored else ENTRY_KEYS
+    if not isinstance(value, dict) or not set(value) <= keys:
         raise _Malformed('This cannot be saved as a gallery, playlist or link.')
     if value.get('type') not in TYPES:
         raise _Malformed('Choose a gallery, playlist or link.')
@@ -185,6 +211,16 @@ def clean_entry(value, members=None, *, stored=False):
             if not isinstance(value.get(key), str) or not _DATE.match(value[key]):
                 raise _Malformed('A saved entry has lost its dates.')
             entry[key] = value[key]
+    selection = entry['type'] == 'selection'
+    if stored and selection:
+        owner = value.get('vault_id')
+        if not isinstance(owner, str) or not _VAULT_ID.fullmatch(owner):
+            raise _Malformed('A selection needs its owning vault.')
+        entry['vault_id'] = owner
+    elif 'vault_id' in value:
+        raise _Malformed('Only a selection names its owning vault.')
+    if selection and {'filter', 'layout'} & set(value):
+        raise _Malformed('A selection keeps an ordered list of places.')
     if 'filter' in value:
         entry['filter'] = _filter(value['filter'])
     if 'layout' in value:
@@ -196,10 +232,14 @@ def clean_entry(value, members=None, *, stored=False):
         if not isinstance(items, list):
             raise _Malformed('Each item names its file.')
         if len(items) > MAX_ITEMS:
-            raise _Malformed(f'A gallery or playlist holds at most {MAX_ITEMS} items.')
-        entry['items'] = [_item(item, members) for item in items]
+            raise _Malformed(f'A {WORDS[entry["type"]][0]} holds at most {MAX_ITEMS} items.')
+        entry['items'] = [_item(item, None if selection else members, selection) for item in items]
         if stored and any('fingerprint' not in item for item in entry['items']):
             raise _Malformed('An item names its original by its fingerprint.')
+    if selection:
+        entry.setdefault('items', [])
+        if stored and any('source_stamp' not in item for item in entry['items']):
+            raise _Malformed('A selection item needs the identity of its original.')
     if entry['type'] == 'link' and len(entry.get('items', ())) != 2:
         raise _Malformed('A link joins two places in the sources.')
     return entry
@@ -231,7 +271,8 @@ def _anchor(item):
     if 'start' in place:
         return f"{_md(item['path'])} from {_clock(place['start'])} to {_clock(place['end'])}"
     if 'page' in place:
-        return f"{_md(item['path'])}, page {place['page']}"
+        figure = f", Figure {place['figure']}" if 'figure' in place else ''
+        return f"{_md(item['path'])}, page {place['page']}{figure}"
     if 'slide' in place:
         return f"{_md(item['path'])}, slide {place['slide']}"
     return _md(item['path'])
@@ -264,7 +305,7 @@ def render_body(entries):
         for entry in mine:
             summary = _summary(entry)
             lines.append(f"- **{_md(entry['name'])}**" + (f': {summary}' if summary else ''))
-            lines += [f'  {n}. {_anchor(item)}' if kind == 'playlist' else f'  - {_anchor(item)}' for n, item in enumerate(entry.get('items', ()), 1)]
+            lines += [f'  {n}. {_anchor(item)}' if kind in ('playlist', 'selection') else f'  - {_anchor(item)}' for n, item in enumerate(entry.get('items', ()), 1)]
         lines.append('')
     return '\n'.join(lines)
 
@@ -277,6 +318,8 @@ class Organisation:
     def __init__(self, store, members, refresh=None):
         self.store = store
         self.members = tuple(members)
+        # The existing record-operation scope already names which vault main granted.
+        self.vault = current_vault()
         self._refresh = refresh or (lambda path: None)   # after a person's categories are saved: the index row
 
     def _file(self):
@@ -290,25 +333,51 @@ class Organisation:
             raise TaskError(NO_DISK) from None
         if file.read_only:
             raise TaskError(NEWER)
-        entries = file.meta.get('entries', [])
+        selections = file.meta.get('saved_selections', [])
+        if not isinstance(selections, list):
+            raise TaskError(UNREADABLE)
         try:
             # A stored entry is checked as fully as a new one; any one that does not fit and the file is not used.
-            file.meta['entries'] = [clean_entry(entry, None, stored=True) for entry in entries]
+            legacy_entries = [clean_entry(entry, stored=True) for entry in file.meta.get('entries', [])]
+            selections = [clean_entry(entry, stored=True) for entry in selections]
         except _Malformed:
             raise TaskError(UNREADABLE) from None
-        if len({entry['id'] for entry in file.meta['entries']}) != len(file.meta['entries']):
+        if any(entry['type'] != 'selection' for entry in selections):
             raise TaskError(UNREADABLE)
-        if _answer_bytes(file.meta['entries']) > MAX_FILE_BYTES:   # escaped, it would not fit the bridge
+        entries = legacy_entries + selections
+        if len({entry['id'] for entry in entries}) != len(entries):
+            raise TaskError(UNREADABLE)
+        if _answer_bytes(entries) > MAX_FILE_BYTES:   # escaped, it would not fit the bridge
             raise TaskError(TOO_BIG_TO_OPEN)
+        self._set_entries(file, entries)
         return file
+
+    @staticmethod
+    def _entries(file):
+        return file.meta['entries'] + file.meta.get('saved_selections', [])
+
+    @staticmethod
+    def _set_entries(file, entries):
+        file.meta['entries'] = [entry for entry in entries if entry['type'] != 'selection']
+        selections = [entry for entry in entries if entry['type'] == 'selection']
+        if selections or 'saved_selections' in file.meta:
+            file.meta['saved_selections'] = selections
 
     @staticmethod
     def _revision(file, revision):
         if revision != file._base:
             raise TaskError(CHANGED)
 
-    def _save(self, file):
-        entries = file.meta['entries']
+    def _visible(self, entry):
+        return entry['type'] != 'selection' or entry['vault_id'] == self.vault
+
+    def _answer(self, file):
+        entries = [{key: value for key, value in entry.items() if key != 'vault_id'}
+                   for entry in self._entries(file) if self._visible(entry)]
+        return {'entries': entries, 'revision': file._base}
+
+    def _save(self, file, entries):
+        self._set_entries(file, entries)
         file.body = render_body(entries)
         if len(_dump(file.meta, file.body)) > MAX_FILE_BYTES or _answer_bytes(entries, 2) > MAX_FILE_BYTES:
             raise TaskError(TOO_BIG)
@@ -322,12 +391,12 @@ class Organisation:
             raise TaskError(TOO_BIG if 'too large' in str(error) else NO_DISK) from None
         except OSError:
             raise TaskError(NO_DISK) from None
-        return {'entries': entries, 'revision': file._base}
+        return self._answer(file)
 
     def list(self):
         """What is saved, and the revision a change must name. An absent file is no organisation, revision None."""
         file = self._file()
-        return {'entries': file.meta['entries'], 'revision': file._base}
+        return self._answer(file)
 
     def save(self, entry, revision):
         """Add an entry (no id) or replace the one with this id. Its id and dates are made here."""
@@ -337,20 +406,26 @@ class Organisation:
             clean = clean_entry(entry, self.members)
         except _Malformed as error:
             raise TaskError(str(error)) from None
-        entries = file.meta['entries']
+        entries = self._entries(file)
         at = None
         if 'id' in clean:
-            at = next((n for n, old in enumerate(entries) if old['id'] == clean['id']), None)
+            at = next((n for n, old in enumerate(entries) if old['id'] == clean['id'] and self._visible(old)), None)
             if at is None:
                 raise TaskError(GONE)
-        if any(n != at and old['type'] == clean['type'] and old['name'].casefold() == clean['name'].casefold() for n, old in enumerate(entries)):
+        if any(self._visible(old) and n != at and old['type'] == clean['type'] and old['name'].casefold() == clean['name'].casefold() for n, old in enumerate(entries)):
             raise TaskError(f'A {WORDS[clean["type"]][0]} called “{clean["name"]}” is already saved. Choose another name.')
+        if at is not None and entries[at]['type'] != clean['type']:
+            raise TaskError('A saved entry keeps its type. Save a new one instead.')
         try:
-            clean['items'] = [self._fingerprinted(item) for item in clean.get('items', ())] if 'items' in clean else None
+            if clean['type'] == 'selection':
+                if not isinstance(self.vault, str) or not _VAULT_ID.fullmatch(self.vault):
+                    raise _Malformed('Open a vault before saving a selection.')
+                previous = entries[at]['items'] if at is not None else ()
+                clean['items'] = [self._selection_item(item, previous) for item in clean['items']]
+            elif 'items' in clean:
+                clean['items'] = [self._fingerprinted(item) for item in clean['items']]
         except _Malformed as error:
             raise TaskError(str(error)) from None
-        if clean['items'] is None:
-            del clean['items']
         now = _now()
         if at is None:
             if len(entries) >= MAX_ENTRIES:
@@ -360,13 +435,33 @@ class Organisation:
             entries.append(made)
         else:
             old = entries[at]
-            if old['type'] != clean['type']:
-                raise TaskError('A saved gallery, playlist or link keeps its type. Save a new one instead.')
             entries[at] = {'id': old['id'], 'type': old['type'], 'name': clean['name'], 'created_at': old['created_at'], 'updated_at': now} | \
                 {key: clean[key] for key in ('filter', 'layout', 'items') if key in clean}
             made = entries[at]
-        saved = self._save(file)
-        return {**saved, 'entry': made}
+        if made['type'] == 'selection':
+            made['vault_id'] = self.vault
+        saved = self._save(file, entries)
+        return {**saved, 'entry': {key: value for key, value in made.items() if key != 'vault_id'}}
+
+    def selection_stamp(self, path):
+        return hashlib.sha256(repr(self.store.file_key(path)).encode('ascii')).hexdigest()
+
+    def _selection_item(self, item, previous):
+        # Existing references survive a move, disconnection or replacement. A new reference must
+        # name a readable original in the vault, even if the caller supplies a fingerprint.
+        if item in previous:
+            return item
+        path = item_path(item['path'], self.members)
+        try:
+            stamp = self.selection_stamp(path)
+            fingerprint = self.store.identify(path).fingerprint
+            if self.selection_stamp(path) != stamp:
+                raise _Malformed(SOURCE_CHANGED)
+        except (OSError, RecordError):
+            raise _Malformed(SOURCE_MISSING) from None
+        if item.get('fingerprint', fingerprint) != fingerprint or item.get('source_stamp', stamp) != stamp:
+            raise _Malformed(SOURCE_CHANGED)
+        return item | {'fingerprint': fingerprint, 'source_stamp': stamp}
 
     def _fingerprinted(self, item):
         """An item keeps the fingerprint it came with; one without takes it from its record, which must exist."""
@@ -383,12 +478,11 @@ class Organisation:
     def remove(self, entry_id, revision):
         file = self._file()
         self._revision(file, revision)
-        entries = file.meta['entries']
-        kept = [entry for entry in entries if entry['id'] != entry_id] if isinstance(entry_id, str) else entries
+        entries = self._entries(file)
+        kept = [entry for entry in entries if entry['id'] != entry_id or not self._visible(entry)] if isinstance(entry_id, str) else entries
         if len(kept) == len(entries):
             raise TaskError(GONE)
-        file.meta['entries'] = kept
-        return self._save(file)
+        return self._save(file, kept)
 
     def set_categories(self, path, tags, revision):
         """The person's own categories on one item: its record's person tags, and nothing else in the record.
