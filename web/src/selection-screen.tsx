@@ -8,13 +8,13 @@ import { usePreview } from './mediawell-source-grid';
 import { useOrganisations } from './organise-state';
 import type { PhotoShell } from './photo-screen';
 import { anchorWords, nameOf } from './playlists';
-import { SelectionMedia, checkSelectionSource, isRecordingItem } from './selection-media';
+import { SelectionMedia, checkSelectionSource, isRecordingItem, useCheckedSelectionSource } from './selection-media';
 import { kindOfPath, type OrganisationItem, type SelectionState } from './tasks-api';
 import { pathIn, plural } from './vault-api';
 import type { VaultSession } from './vault-session';
 import './selection-screen.css';
 
-const sourceKey = (anchor: OrganisationItem) => JSON.stringify([anchor.path, anchor.place, anchor.fingerprint]);
+const sourceKey = (anchor: OrganisationItem) => JSON.stringify([anchor.path, anchor.place, anchor.fingerprint, anchor.source_stamp]);
 const NO_ITEMS: OrganisationItem[] = [];
 function kindOf(anchor: OrganisationItem, item: CollectionItem | null) {
   const kind = item?.kind ?? kindOfPath(anchor.path);
@@ -22,10 +22,11 @@ function kindOf(anchor: OrganisationItem, item: CollectionItem | null) {
 }
 const stateWords = (state: SelectionState | undefined) => state === 'changed' ? 'This file has changed.' : 'This file has moved.';
 
-function RowPreview({ item, kind, queue }: { item: CollectionItem | null; kind: string; queue: PreviewQueue }) {
-  const preview = usePreview(queue, item?.id ?? '', item?.kind === 'image' ? item.previewUrl : null);
+function RowPreview({ item, stamp, kind, queue }: { item: CollectionItem | null; stamp?: string; kind: string; queue: PreviewQueue }) {
+  const checked = useCheckedSelectionSource(item?.kind === 'image' ? item : null, stamp);
+  const preview = usePreview(queue, item?.id ?? '', checked ? item?.previewUrl ?? null : null);
   const Icon = kind === 'Recording' ? AudioLines : kind === 'Picture' ? ImageIcon : FileText;
-  return <span className="se-thumb" aria-hidden="true">{preview?.state === 'ready' ? <img src={preview.url} alt="" /> : <Icon size={23} />}</span>;
+  return <span className="se-thumb" aria-hidden="true">{checked && preview?.state === 'ready' ? <img src={preview.url} alt="" /> : <Icon size={23} />}</span>;
 }
 
 type Props = {
@@ -126,7 +127,7 @@ export function SelectionScreen({ session, browse, shell, id, onBack, onOpen }: 
     stop.current?.abort();
     const request = new AbortController();
     stop.current = request;
-    if (await checkSelectionSource(item, request.signal)) {
+    if (await checkSelectionSource(item, items[selected].source_stamp, request.signal)) {
       if (!request.signal.aborted) onOpen(item, items[selected]);
     } else if (!request.signal.aborted) unavailable(selected);
   }
@@ -182,7 +183,7 @@ export function SelectionScreen({ session, browse, shell, id, onBack, onOpen }: 
                   }}><GripVertical size={17} aria-hidden="true" /></button>
                 <span className="se-number">{index + 1}</span>
                 <button type="button" className="se-pick" aria-pressed={index === selected} onClick={() => { setRun(null); setSelected(index); }}>
-                  <RowPreview item={gone ? null : item} kind={kind} queue={queue} />
+                  <RowPreview item={gone ? null : item} stamp={anchor.source_stamp} kind={kind} queue={queue} />
                   <span className="se-row-words"><b title={anchorWords(anchor, find)}>{anchorWords(anchor, find)}</b>
                     <span className={gone ? 'se-gone' : 'se-kind'}>{gone && <TriangleAlert size={13} aria-hidden="true" />}{gone ? stateWords(state) : kind}</span>
                   </span>

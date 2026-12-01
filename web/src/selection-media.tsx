@@ -12,11 +12,34 @@ import type { OrganisationItem } from './tasks-api';
 
 export const isRecordingItem = (item: CollectionItem) => item.kind === 'audio' || item.kind === 'video';
 
-export async function checkSelectionSource(item: CollectionItem, signal?: AbortSignal) {
+export async function checkSelectionSource(item: CollectionItem, stamp: string | undefined, signal?: AbortSignal) {
   const ref = refOf(item);
-  if (!ref || item.availability !== 'available') return false;
-  try { return (await browseApi.inspect(ref, signal)).availability === 'available'; }
+  if (!ref || !stamp || item.availability !== 'available') return false;
+  try {
+    const checked = await browseApi.inspect(ref, signal);
+    return checked.availability === 'available' && checked.sourceStamp === stamp;
+  }
   catch { return false; }
+}
+
+export function useCheckedSelectionSource(item: CollectionItem | null, stamp: string | undefined, onLost?: () => void) {
+  const [checked, setChecked] = useState<string | null>(null);
+  const lost = useRef(onLost);
+  lost.current = onLost;
+  const key = item?.availability === 'available' && stamp ? JSON.stringify([item.locationId, item.id, item.revision, stamp]) : null;
+  useEffect(() => {
+    setChecked(null);
+    if (!item || !key) return;
+    const stop = new AbortController();
+    void checkSelectionSource(item, stamp, stop.signal).then(ok => {
+      if (!stop.signal.aborted) {
+        if (ok) setChecked(key);
+        else lost.current?.();
+      }
+    });
+    return () => stop.abort();
+  }, [key]);
+  return key !== null && checked === key;
 }
 
 function RecordingMoment({ item, anchor, playing, onFinished, onLost }: {
@@ -84,19 +107,7 @@ export function SelectionMedia({ item, anchor, queue, playing = false, onFinishe
   item: CollectionItem; anchor: OrganisationItem; queue: PreviewQueue;
   playing?: boolean; onFinished: () => void; onLost: () => void;
 }) {
-  const [checked, setChecked] = useState(false);
-  const lost = useRef(onLost);
-  lost.current = onLost;
-  useEffect(() => {
-    const stop = new AbortController();
-    void checkSelectionSource(item, stop.signal).then(ok => {
-      if (!stop.signal.aborted) {
-        if (ok) setChecked(true);
-        else lost.current();
-      }
-    });
-    return () => stop.abort();
-  }, [item.id, item.revision]);
+  const checked = useCheckedSelectionSource(item, anchor.source_stamp, onLost);
   if (!checked) return <div className="se-media se-message" role="status">Opening…</div>;
   if (item.kind === 'image') return <div className="se-media se-picture"><Picture item={item} queue={queue} rootUnavailable={false} /></div>;
   if (isRecordingItem(item)) return <RecordingMoment item={item} anchor={anchor} playing={playing} onFinished={onFinished} onLost={onLost} />;
