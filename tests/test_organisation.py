@@ -54,6 +54,7 @@ class OrganisationTests(fixtures.Base):
         saved = self.verb('saveOrganisation', entry=draft, revision=None)
         entry = saved['entry']
         self.assertEqual(self.verb('organisations')['entries'], [entry])
+        self.assertEqual(self.verb('organisations')['selection_states'][entry['id']], ['available'] * 4)
         self.assertEqual([item['path'] for item in entry['items']], [*paths, paths[2]])
         self.assertEqual([item.get('place') for item in entry['items']], [item.get('place') for item in items])
         self.assertEqual([item['fingerprint'] for item in entry['items']],
@@ -76,7 +77,9 @@ class OrganisationTests(fixtures.Base):
 
 
         (self.two / 'Notes.pdf').rename(self.two / 'Moved Notes.pdf')
-        self.assertEqual(self.verb('organisations')['entries'][0]['items'], entry['items'])
+        found = self.verb('organisations')
+        self.assertEqual(found['entries'][0]['items'], entry['items'])
+        self.assertEqual(found['selection_states'][entry['id']], ['available', 'available', 'missing', 'missing'])
         write(self.two, 'Notes.pdf', 'a replacement at the same path')
         draft = {'id': entry['id'], 'type': 'selection', 'name': 'Canal survey', 'items': entry['items'][::-1]}
         with self.assertRaisesRegex(TaskError, 'changed since it was shown'):
@@ -88,7 +91,9 @@ class OrganisationTests(fixtures.Base):
             self.verb('saveOrganisation', entry={'type': 'selection', 'name': 'Another', 'items': [entry['items'][2]]},
                       revision=saved['revision'])
         moved = self.verb('saveOrganisation', entry=draft, revision=saved['revision'])
-        self.assertEqual(self.verb('organisations')['entries'][0]['items'], entry['items'][::-1])
+        found = self.verb('organisations')
+        self.assertEqual(found['entries'][0]['items'], entry['items'][::-1])
+        self.assertEqual(found['selection_states'][entry['id']], ['changed', 'changed', 'available', 'available'])
         self.verb('removeOrganisation', id=entry['id'], revision=moved['revision'])
         self.assertEqual(self.records(), [])
         self.assertEqual((self.two / 'Moved Notes.pdf').read_text(), 'synthetic Notes.pdf')

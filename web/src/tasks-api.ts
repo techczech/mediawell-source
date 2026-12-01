@@ -140,7 +140,8 @@ export type Organisation = {
   filter?: { category?: string; kinds?: Kind[] }; layout?: 'gallery' | 'list'; items?: OrganisationItem[];
 };
 export type OrganisationDraft = Omit<Organisation, 'id' | 'created_at' | 'updated_at'> & { id?: string };
-export type Organisations = { entries: Organisation[]; revision: string | null };
+export type SelectionState = 'missing' | 'available' | 'changed';
+export type Organisations = { entries: Organisation[]; revision: string | null; selection_states?: Record<string, SelectionState[]> };
 export type ShelfBridge = {
   list(): Promise<Shelf>;
   addKey(service: string, key: string): Promise<{ ok: true } | { ok: false; error: string }>;

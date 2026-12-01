@@ -396,7 +396,25 @@ class Organisation:
     def list(self):
         """What is saved, and the revision a change must name. An absent file is no organisation, revision None."""
         file = self._file()
-        return self._answer(file)
+        answer = self._answer(file)
+        selections = [entry for entry in answer['entries'] if entry['type'] == 'selection']
+        if not selections:
+            return answer
+        stamps = {}
+        for entry in selections:
+            for item in entry['items']:
+                path = item['path']
+                if path in stamps:
+                    continue
+                try:
+                    stamps[path] = self.selection_stamp(path) if path.split('/', 1)[0] in self.store.folders else None
+                except (OSError, RecordError):
+                    stamps[path] = None
+        states = {entry['id']: [
+            'missing' if stamps[item['path']] is None else
+            'available' if stamps[item['path']] == item['source_stamp'] else 'changed'
+            for item in entry['items']] for entry in selections}
+        return {**answer, 'selection_states': states}
 
     def save(self, entry, revision):
         """Add an entry (no id) or replace the one with this id. Its id and dates are made here."""

@@ -106,8 +106,8 @@ export function vaultItemsLine(browse: BrowseController): string | null {
   return all && (all.counts.media > 0 || all.phase === 'done') ? plural(all.counts.media, 'item') + (all.phase === 'looking' ? ' so far' : '') : null;
 }
 
-function VaultMenu({ session, onRename, onRemove, copies, onKeepCopy }: { session: VaultSession; onRename: () => void; onRemove: () => void;
-  copies: VaultFolder[]; onKeepCopy?: (folder: VaultFolder) => void }) {
+function VaultMenu({ session, onRename, onRemove, copies, onKeepCopy, selections }: { session: VaultSession; onRename: () => void; onRemove: () => void;
+  copies: VaultFolder[]; onKeepCopy?: (folder: VaultFolder) => void; selections?: ReactNode }) {
   const [open, setOpen] = useState(false);
   const wrap = useDismiss(open, () => setOpen(false));
   const run = (action: () => void) => () => { setOpen(false); action(); };
@@ -117,6 +117,7 @@ function VaultMenu({ session, onRename, onRemove, copies, onKeepCopy }: { sessio
       <button type="button" role="menuitem" disabled={!!session.opening} onClick={run(() => void session.addFolder())}><span>Add a folder…</span></button>
       {onKeepCopy && copies.map(folder => <button key={folder.folderId} type="button" role="menuitem" onClick={run(() => onKeepCopy(folder))}>
         <span>{folder.keptAt ? `Kept copy of ${folder.name}…` : copies.length === 1 ? 'Keep a copy…' : `Keep a copy of ${folder.name}…`}</span></button>)}
+      {selections && <div className="fo-group" role="group" aria-label="Selections" onClick={() => setOpen(false)}><span className="fo-grouplabel">Selections</span>{selections}</div>}
       <button type="button" role="menuitem" onClick={run(onRename)}><span>Rename vault…</span></button>
       <button type="button" role="menuitem" onClick={run(onRemove)}><span>Remove vault…</span></button>
     </div>}
@@ -245,7 +246,7 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
     ...(itemPath && organised.available ? {
       addSelection: (place, look, moment) => open.view.localOnlyLocked ? null
         : <AddToSelection key={`${open.view.vaultId}:${item.id}:${item.revision}`} organised={organised} item={item} path={itemPath}
-            place={place} look={look} moment={moment} inactive={!!session.opening} />,
+            place={place} look={look} moment={moment} inactive={!!session.opening} onSaved={routes?.onOpenOrganisation} />,
       actions: (place, look) => <SourceActions vault={open.view.vaultId} organised={organised} anchor={{ path: itemPath, ...(place ? { place } : {}) }} find={find} look={look} />,
       organisation: <RecordOrganisation organised={organised} path={itemPath} record={read.state === 'ready' ? read.record : null} find={find} onOpenAnchor={routes?.onOpenAnchor} onOpenEntry={routes?.onOpenOrganisation} />,
     } : {}),
@@ -254,6 +255,7 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
       pageXml: { vault: open.view.vaultId, path: itemPath, refresh: () => setReadingChange(count => count + 1) },
     } : {}),
   } : null;
+  const selections = !open.view.localOnlyLocked && routes?.onOpenOrganisation ? organised.saved?.entries.filter(entry => entry.type === 'selection') ?? [] : [];
   return {
     inspect, source, caption: captions.caption, onShown: captions.want,
     emptyGallery: !away.length || away.length < open.view.folders.length ? <FilesEmpty busy={!!session.opening} onChoose={() => void session.addFolder()} /> : undefined,
@@ -266,6 +268,8 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
     </>,
     tools: <VaultMenu session={session} onRename={() => dialogs.set('rename')} onRemove={() => dialogs.set('remove')}
       onKeepCopy={vaultBridge()?.keepCopyPlan ? onKeepCopy : undefined}
+      selections={selections.length > 0 ? selections.map(entry => <button type="button" role="menuitem" key={entry.id}
+        onClick={() => routes?.onOpenOrganisation?.(entry)}><span>{entry.name}</span></button>) : undefined}
       copies={(focused ? [focused] : open.view.folders).filter(folder => folder.state === 'available' || folder.keptAt)} />,
     findLabel: 'Find in this vault',
     onFind,

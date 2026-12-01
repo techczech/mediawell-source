@@ -68,7 +68,7 @@ export function placeOfHit(place: FindHit['place']): SourcePlace | undefined {
 export function anchorHit(vault: string, anchor: Anchor, item: CollectionItem): FindHit {
   const place = anchor.place;
   return { id: `saved:${anchor.path}`, vault_id: vault, path: anchor.path, name: item.name, kind: item.kind as Kind, text: null, score: 0,
-    place: !place ? {} : 'start' in place ? { start: place.start, end: place.end } : 'page' in place ? { page: place.page } : { slide: place.slide } };
+    place: !place ? {} : 'start' in place ? { start: place.start, end: place.end } : 'page' in place ? { page: place.page, ...(place.figure ? { figure: place.figure } : {}) } : { slide: place.slide } };
 }
 
 /** A saved entry as a change sends it: its id, type, name and parts, never its dates. */

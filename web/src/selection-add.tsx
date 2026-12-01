@@ -19,10 +19,11 @@ type Props = {
   look: SelectionChooserLook;
   moment?: boolean;
   inactive?: boolean;
+  onSaved?: (entry: Organisation) => void;
 };
 
 /** The checked place is captured when the chooser opens, even while a recording is advancing. */
-export function AddToSelection({ organised, item, path, place, look, moment, inactive }: Props) {
+export function AddToSelection({ organised, item, path, place, look, moment, inactive, onSaved }: Props) {
   const [held, setHeld] = useState<OrganisationItem | null>(null);
   const [name, setName] = useState('');
   const [busy, setBusy] = useState(false);
@@ -70,6 +71,7 @@ export function AddToSelection({ organised, item, path, place, look, moment, ina
         setHeld(null);
         setName('');
         setMessage({ text: `Added to ${answer.name}.`, failed: false });
+        onSaved?.(answer);
       }
     } catch {
       if (!stop.signal.aborted) setMessage({ text: 'The original is unavailable. Open it again and retry.', failed: true });
