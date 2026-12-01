@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 
-async function compare({ js, click, wait, shot, start, vault, folder, input, pause, hold }) {
+async function compare({ js, click, wait, shot, start, vault, folder, files, input, pause, hold }) {
   const anchor = (name, place) => ({ path: `${vault.folders[0].folderId}/${name}`, place });
   const draft = { type: 'selection', name: 'Harbour comparison', items: [
     anchor('Report.pdf', { page: 1, figure: 2 }), anchor('Interview.wav', { start: 5, end: 12 }),
@@ -41,6 +41,10 @@ async function compare({ js, click, wait, shot, start, vault, folder, input, pau
   await input(position, '9');
   await wait(`document.querySelector('${clock}')?.textContent.startsWith('00:09 /')`, 'B can still seek');
   await shot('compare-missing-source');
+  for (const [name, bytes] of Object.entries(files)) {
+    const current = name === 'Report.pdf' ? 'Moved Report.pdf' : name;
+    assert.deepEqual(await fs.readFile(path.join(folder, current)), bytes);
+  }
   console.log('SELECTIONS_COMPARE_OK', JSON.stringify({ panes: 2, screenshots: 2, retainedSeconds: 6, seekAfterLoss: 9 }));
 }
 

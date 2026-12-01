@@ -164,7 +164,7 @@ async function run() {
   await start();
   if (process.env.MW_SELECTION_TEST_JOB === 'compare') {
     const { compare } = require('./fixtures/selections-compare.cjs');
-    await compare({ js, click, wait, shot, start, vault, folder, input, pause, hold: () => {
+    await compare({ js, click, wait, shot, start, vault, folder, files, input, pause, hold: () => {
       holdRead = true;
       return () => releaseRead;
     } });
