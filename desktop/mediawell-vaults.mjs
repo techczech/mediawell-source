@@ -1101,6 +1101,9 @@ export function createVaultAuthority({ runtime, support, dialog = null, window =
       try { return vaultIn(await file.read(), vaultId(id)).localOnly !== false; } catch { return true; }
     },
 
+    // A permanent Local only lock also withholds saved Selections.
+    selectionLocked: async id => vaultIn(await file.read(), vaultId(id)).localOnlyLocked === true,
+
     // The stored record-folder location, re-checked, for main-process consumers (tickets 22 and
     // 23); never sent to the window. Null while it is away.
     recordLocation: id => serial(async () => {

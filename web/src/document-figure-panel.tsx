@@ -1,10 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import type { Reader } from './document-reader';
 import type { PdfFigure } from './document-figures';
 
 type Result = { figures: PdfFigure[]; limited: boolean } | 'unavailable' | null;
 
-export function FigurePanel({ reader, page, name, selected, onPick }: {
+export function FigurePanel({ reader, page, name, selected, onPick, addSelection }: {
+  addSelection?: (figure: PdfFigure) => ReactNode;
   reader: Reader; page: number; name: string; selected?: number; onPick: (figure: PdfFigure) => void;
 }) {
   const [result, setResult] = useState<Result>(null);
@@ -31,6 +32,7 @@ export function FigurePanel({ reader, page, name, selected, onPick }: {
                   <span className="do-figure-context">{figure.context || 'No surrounding text is available in this PDF.'}</span>
                   <span className="do-figure-source">{name}, page {figure.page.toLocaleString('en-GB')}</span>
                 </button>
+                {addSelection?.(figure)}
               </li>)}</ul>
               {result.limited && <p role="status">Only the first {result.figures.length} figures are shown.</p>}
             </>}

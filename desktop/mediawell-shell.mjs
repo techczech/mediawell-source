@@ -86,7 +86,7 @@ export async function installMediaWellShell({ electron, mainWindow, runtime, sup
   broker.serveTranskribus(transkribus.broker);
   let contentBroker = null;
   try {
-    contentBroker = await startContentBroker({ support, runtime, teaching, setup: runtimeSetup, browse });
+    contentBroker = await startContentBroker({ support, runtime, teaching, setup: runtimeSetup, browse, tasks });
     contentAccess = { available: true };
   } catch (error) {
     // Settings, credential and data guards above remain fatal. Only the optional

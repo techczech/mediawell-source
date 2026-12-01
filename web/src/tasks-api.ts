@@ -132,11 +132,11 @@ export type TaskBridge = {
 export type ArchiveRow = { path: string; kind: string; tags: string[]; person?: string[]; tagsLimited?: boolean; description: string };
 export type ArchivePage = { items: ArchiveRow[]; categories: string[]; categoriesLimited?: boolean; nextOffset: number | null; unreadable: number };
 /** A place in a source: a moment, a page or a slide. */
-export type SourcePlace = { start: number; end: number } | { page: number } | { slide: number };
-export type OrganisationItem = { path: string; fingerprint?: string; place?: SourcePlace };
+export type SourcePlace = { start: number; end: number } | { page: number; figure?: number } | { slide: number };
+export type OrganisationItem = { path: string; fingerprint?: string; source_stamp?: string; place?: SourcePlace };
 /** One saved way into the archive, schema v1: a gallery (category, kinds, layout), a playlist (ordered moments) or a link (two places). */
 export type Organisation = {
-  id: string; type: 'gallery' | 'playlist' | 'link'; name: string; created_at: string; updated_at: string;
+  id: string; type: 'gallery' | 'playlist' | 'link' | 'selection'; name: string; created_at: string; updated_at: string;
   filter?: { category?: string; kinds?: Kind[] }; layout?: 'gallery' | 'list'; items?: OrganisationItem[];
 };
 export type OrganisationDraft = Omit<Organisation, 'id' | 'created_at' | 'updated_at'> & { id?: string };

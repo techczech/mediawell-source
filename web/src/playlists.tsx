@@ -50,7 +50,7 @@ const clock = (seconds: number) => stamp(seconds) || '00:00';
 export function placeWords(place?: SourcePlace): string {
   if (!place) return '';
   if ('start' in place) return place.end > place.start ? `${clock(place.start)}–${clock(place.end)}` : `at ${clock(place.start)}`;
-  return 'page' in place ? `page ${place.page}` : `slide ${place.slide}`;
+  return 'page' in place ? `page ${place.page}${place.figure ? `, Figure ${place.figure}` : ''}` : `slide ${place.slide}`;
 }
 export const nameOf = (path: string, find: Locate) => find(path)?.name ?? path.split('/').pop() ?? path;
 /** An anchor in a list: the item's name and its place, "Interview-01.wav · 12:40–13:25". */
@@ -194,7 +194,7 @@ export function PlaylistStatus({ vault, find, show }: { vault: string | undefine
 // ---- in the viewers and in Explore: Add to playlist… and Link to… ----
 
 /** Closes a popover on a click outside it or Escape. */
-function useDismiss(open: boolean, close: () => void) {
+export function useDismiss(open: boolean, close: () => void) {
   const wrap = useRef<HTMLSpanElement>(null);
   const shut = useRef(close); shut.current = close;
   useEffect(() => {

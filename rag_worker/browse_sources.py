@@ -25,7 +25,7 @@ from .browse_content import media_type
 from .browse_documents import CONVERT_FORMATS, CONVERT_INPUT_MAX, HEAD_BYTES, READ_FORMATS, check_head, convert, document_format, is_sql_dump
 from .browse_locations import BrowseError, refusal
 from .media_sources import IMAGE_FORMATS, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS
-from .source_handles import SourceRefused, probe_media
+from .source_handles import SourceRefused, probe_media, source_stamp
 from .task_models import CONVERTED_PICTURES, picture_as_jpeg
 
 PREVIEW_EDGE = 1024
@@ -91,11 +91,11 @@ class BrowseSources:
         """Known metadata and live availability; reads no content."""
         location, item = self.registry.resolve(location_id, item_id, revision)
         try:
-            with location.root.open_item(item.names, item.revision, item.ancestors):
-                availability = 'available'
+            with location.root.open_item(item.names, item.revision, item.ancestors) as handle:
+                return self.registry.public(location, item) | {'sourceStamp': source_stamp(handle.stat)}
         except SourceRefused as error:
             availability = {'missing': 'missing', 'changed': 'changed', 'unavailable': 'missing'}.get(error.reason, 'unreadable')
-        return self.registry.public(location, item, availability)
+            return self.registry.public(location, item, availability)
 
     def preview(self, location_id, item_id, revision):
         location, item = self.registry.resolve(location_id, item_id, revision)

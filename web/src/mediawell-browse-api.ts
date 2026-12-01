@@ -46,7 +46,8 @@ export const browseApi = {
   stop: (location: string, signal?: AbortSignal) => call<BrowseLocationState>(`locations/${location}/stop`, true, signal),
   resume: (location: string, signal?: AbortSignal) => call<BrowseLocationState>(`locations/${location}/resume`, true, signal),
   /** Checks the issued source revision without reading its contents. */
-  inspect: (ref: BrowseItemRef, signal?: AbortSignal) => call<BrowseItem>(`${item(ref)}?revision=${ref.revision}`, false, signal),
+  inspect: (ref: BrowseItemRef, signal?: AbortSignal) =>
+    call<BrowseItem & { sourceStamp?: string }>(`${item(ref)}?revision=${ref.revision}`, false, signal),
   /** A text item's own content: strict UTF-8, at most 512 KiB, shown as plain text. */
   text: (ref: BrowseItemRef, signal?: AbortSignal) => call<BrowseText>(`${item(ref)}/text?revision=${ref.revision}`, false, signal),
   /** One byte range of a source through the checked reader, at most 1 MiB. */

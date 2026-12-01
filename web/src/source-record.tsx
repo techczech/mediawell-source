@@ -14,6 +14,7 @@ import { originalWords } from './files-record';
 import { RecognitionProvenance, readingWords } from './recognition-provenance';
 import type { Command } from './session-types';
 import type { PageXmlTarget } from './page-xml-review';
+import type { SelectionChooserLook } from './selection-add';
 import './source-record.css';
 
 /** Where the record panel leads, given by the app: triage for a waiting result, and back to where the item was opened from. */
@@ -41,6 +42,7 @@ export type SourceEvidence = SourceRoutes & {
   organisation?: ReactNode;
   /** Add to playlist… and Link to… for the place in view: a moment, a page or slide, or none for a whole item. A viewer outside a vault has none. */
   actions?: (place: SourcePlace | undefined, look: { className: string; up?: boolean; start?: boolean }) => ReactNode;
+  addSelection?: (place: SourcePlace | undefined, look: SelectionChooserLook, moment?: boolean) => ReactNode;
   pageXml?: PageXmlTarget;
   readingReview?: ReactNode;
 };

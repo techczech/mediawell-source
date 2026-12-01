@@ -122,8 +122,9 @@ export function RecordingScreen({ browse, shell, player, recordings, active, tit
           </div>
           <div className="rc-acts" data-part="actions">
             {/* Inside a vault: Add to playlist… and Link to… at the position now, in whole seconds (playlists.tsx). */}
+            {!moved && evidence?.addSelection?.({ start: position, end: position }, { className: 'rc-btn pri', up: true, start: true }, true)}
             {evidence?.actions ? evidence.actions({ start: Math.floor(position), end: Math.floor(position) }, { className: 'rc-btn', up: true, start: true })
-              : <button type="button" className="rc-btn pri" disabled title="Selections arrive with the Selection screen."><ListPlus size={15} aria-hidden="true" /><span>Add this moment to a selection</span></button>}
+              : !evidence?.addSelection && <button type="button" className="rc-btn pri" disabled title="Selections require an open vault."><ListPlus size={15} aria-hidden="true" /><span>Add this moment to a selection</span></button>}
             <button type="button" className="rc-btn" disabled title="Answers arrive with the Answer screen."><Sparkles size={15} aria-hidden="true" /><span>Summarise this recording</span></button>
           </div>
         </section>

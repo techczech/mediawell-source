@@ -211,9 +211,9 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     // original whose folder is away stays readable. Every other verb needs the folders that are here.
     const place = await (RECORD_PLACE.includes(verb) ? vaults.recordPlace(id, RECORD_READS.includes(verb)) : vaults.workPlace(id));
     if (!place) throw new BrowseRefused(AWAY);
-    before?.();
-    signal?.throwIfAborted();
     const epoch = place.epoch;
+    before?.(epoch);
+    signal?.throwIfAborted();
     const result = await engineJson(await runtime.browseControl('task', { vaultId: id, verb, args, ...place }, { signal }));
     signal?.throwIfAborted();
     // Read results must still belong to this grant after the reply is decoded.
@@ -399,6 +399,45 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
     return call(id, verb, args);
   }]));
 
+  const lockedSelections = () => new BrowseRefused('Selections are unavailable while this vault is locked.');
+  const selectionLocked = id => vaults.selectionLocked?.(id) ?? false;
+  const withoutSelections = result => Array.isArray(result.entries)
+    ? { ...result, entries: result.entries.filter(entry => entry.type !== 'selection') } : result;
+
+  async function organisations(id) {
+    const locked = await selectionLocked(id);
+    const result = await verbs.organisations(id);
+    return locked ? withoutSelections(result) : result;
+  }
+
+  async function saveOrganisation(id, entry, revision) {
+    const locked = await selectionLocked(id);
+    if (entry?.type === 'selection') {
+      if (locked) throw lockedSelections();
+      const { result, epoch } = await send(id, 'saveOrganisation', { entry, revision }, epoch => stillAsking(id, epoch));
+      stillAsking(id, epoch);
+      return result;
+    }
+    const result = await verbs.saveOrganisation(id, entry, revision);
+    return locked ? withoutSelections(result) : result;
+  }
+
+  async function removeOrganisation(id, entryId, revision) {
+    const locked = await selectionLocked(id);
+    if (locked) {
+      const found = await verbs.organisations(id);
+      if (found.entries?.some(entry => entry.id === entryId && entry.type === 'selection')) throw lockedSelections();
+    }
+    const result = await verbs.removeOrganisation(id, entryId, revision);
+    return locked ? withoutSelections(result) : result;
+  }
+
+  async function listSelections(id) {
+    if (await selectionLocked(id)) throw lockedSelections();
+    const { entries, revision } = await verbs.organisations(id);
+    return { revision, entries: entries.filter(entry => entry.type === 'selection') };
+  }
+
   async function importPageXml(id, path) {
     if (typeof path !== 'string' || !path.length || path.length > MAX_PATH) throw new TypeError('Invalid task request.');
     if (!dialog?.showOpenDialog) throw new BrowseRefused('The PAGE XML file picker is unavailable.');
@@ -503,6 +542,7 @@ export function createTaskAuthority({ runtime, vaults, dialog = null, window = n
 
   return {
     ...verbs,
+    organisations, saveOrganisation, removeOrganisation, listSelections,
     reviewCount,
     cancelReviewCount,
     importPageXml: (id, path) => leased(() => importPageXml(id, path)),

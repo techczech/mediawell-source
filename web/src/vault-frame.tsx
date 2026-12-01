@@ -9,6 +9,7 @@ import { folderSummary, groupCollection, type CollectionItem } from './mediawell
 import { FilesEmpty, FilesInspector, type FilesWork } from './files-record';
 import { useItemRecord, useRecordCaptions } from './files-record-reads';
 import type { SourceEvidence, SourceRoutes } from './source-record';
+import { AddToSelection } from './selection-add';
 import { useOrganisations } from './organise-state';
 import { RecordOrganisation, SourceActions, locate } from './playlists';
 import type { VaultSession } from './vault-session';
@@ -242,6 +243,9 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
     away: disconnected && home ? { folderName: home.name, onReconnect: () => void session.relocate(home.folderId), reconnecting: !!session.opening } : null,
     ...(itemPath ? { recordTarget: { vaultId: open.view.vaultId, path: itemPath, refresh } } : {}),
     ...(itemPath && organised.available ? {
+      addSelection: (place, look, moment) => open.view.localOnlyLocked ? null
+        : <AddToSelection key={`${open.view.vaultId}:${item.id}:${item.revision}`} organised={organised} item={item} path={itemPath}
+            place={place} look={look} moment={moment} inactive={!!session.opening} />,
       actions: (place, look) => <SourceActions vault={open.view.vaultId} organised={organised} anchor={{ path: itemPath, ...(place ? { place } : {}) }} find={find} look={look} />,
       organisation: <RecordOrganisation organised={organised} path={itemPath} record={read.state === 'ready' ? read.record : null} find={find} onOpenAnchor={routes?.onOpenAnchor} onOpenEntry={routes?.onOpenOrganisation} />,
     } : {}),

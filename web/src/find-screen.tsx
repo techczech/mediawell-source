@@ -21,6 +21,7 @@ import { taskBridge, type EmbedCover, type FindAnswer, type FindHit } from './ta
 import { FILTERS, METHODS, anchorLabel, coverLine, fieldWords, filterOf, placeWords, type Filter, type SearchMethod } from './search-coverage';
 import { OrganiseView, SavedGallery, SavedViews, filterFor, useOrganisations } from './organise-view';
 import type { Organisation } from './tasks-api';
+import { AddToSelection } from './selection-add';
 import { AddToPlaylist, locate, placeOfHit } from './playlists';
 import './folder-screen.css';
 import './vault-screens.css';
@@ -255,6 +256,9 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
                   <button type="button" className="vs-btn sm" data-anchor onClick={() => open(hit, item)}>{anchorLabel(hit.kind, hit.place)}</button>
                   {item && <button type="button" className="vs-btn sm" aria-pressed={browse.state.selectedIds.includes(item.id)} onClick={() => select(item)}>
                     {browse.state.selectedIds.includes(item.id) ? <><Check size={13} aria-hidden="true" />Added</> : <><Plus size={13} aria-hidden="true" />Add to selection</>}</button>}
+                  {item && hit.path && organised.available && !current.localOnlyLocked && <AddToSelection
+                    key={`${current.vaultId}:${item.id}:${item.revision}`} organised={organised} item={item} path={hit.path}
+                    place={placeOfHit(hit.place)} look={{ className: 'vs-btn sm' }} inactive={!!session.opening || busy} />}
                   {/* The result's own start–end, page or slide goes into a playlist; the engine takes the fingerprint from its record. */}
                   {item && hit.path && organised.available && <AddToPlaylist organised={organised} anchor={{ path: hit.path, ...(placeOfHit(hit.place) ? { place: placeOfHit(hit.place) } : {}) }} find={path => locate(browse, current as never, path)} look={{ className: 'vs-btn sm' }} />}
                 </div>
