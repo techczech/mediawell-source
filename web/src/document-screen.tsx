@@ -416,7 +416,9 @@ function Reading({ item, browse, notices, onBack, evidence, asked: initial, onLo
     <div className="do-body">
       {reading.state === 'text' ? <TextSheet reader={reading.reader} onCut={markCut} onFailed={failed} /> : open ? <>
         {!embedded && <Pages reader={open.reader} pages={pages} page={shown} onPick={turnPage} />}
-        <Sheet reader={open.reader} page={shown} focus={focus} onFailed={failed} />
+        {embedded && focus ? <figure className="do-embedded-figure" data-part="selection-figure">
+          <img src={focus.figure.image} alt={`Figure ${focus.figure.number}, page ${shown}`} />
+        </figure> : <Sheet reader={open.reader} page={shown} focus={focus} onFailed={failed} />}
       </> : <>
         {!textual && <aside className="do-pages" data-part="pages" aria-label="Pages">
           <div className="do-secbar"><span>Pages</span></div>

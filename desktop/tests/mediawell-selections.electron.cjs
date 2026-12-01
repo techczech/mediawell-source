@@ -42,6 +42,7 @@ async function run() {
   const otherFolder = path.join(scratch, 'other-media');
   const otherRecord = path.join(scratch, 'other-record');
   const files = { 'Harbour.png': PNG, 'Interview.wav': wav(), 'Report.pdf': figuresPdf() };
+  if (process.env.MW_SELECTION_TEST_JOB === 'compare') files['Radio.wav'] = wav();
   for (const dir of [support, folder, record, otherFolder, otherRecord]) await fs.mkdir(dir, { recursive: true, mode: 0o700 });
   for (const [name, bytes] of Object.entries(files)) await fs.writeFile(path.join(folder, name), bytes);
   await fs.writeFile(path.join(otherFolder, 'Harbour.png'), PNG);
@@ -52,10 +53,17 @@ async function run() {
   const isolated = session.fromPartition('selection-test');
   let holdInspect = false;
   let releaseInspect;
+  let holdRead = false;
+  let releaseRead;
   isolated.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
     if (holdInspect && /\/api\/browse\/items\/[^/]+\/[^/?]+\?revision=/.test(details.url)) {
       holdInspect = false;
       releaseInspect = () => callback({ cancel: false });
+      return;
+    }
+    if (holdRead && /\/api\/browse\/items\/[^/]+\/[^/]+\/read\?/.test(details.url)) {
+      holdRead = false;
+      releaseRead = () => callback({ cancel: false });
       return;
     }
     callback({ cancel: !runtime.origin || !details.url.startsWith(runtime.origin + '/') || browseControlRoute(details.url) });
@@ -148,12 +156,20 @@ async function run() {
   };
   const cli = id => promisify(execFile)(process.env.MW_SELECTION_TEST_NODE || 'node',
     [path.join(root, 'desktop/mediawell-library-cli.mjs'), 'selections', id, '--support', support]);
-  const start = async (count = 3) => {
+  const start = async (count = Object.keys(files).length) => {
     await window.loadURL(runtime.origin);
     await click('button', 'Harbour research');
     await wait(`document.querySelectorAll('.mw-tile').length === ${count}`, 'invented sources');
   };
   await start();
+  if (process.env.MW_SELECTION_TEST_JOB === 'compare') {
+    const { compare } = require('./fixtures/selections-compare.cjs');
+    await compare({ js, click, wait, shot, start, vault, folder, files, input, pause, hold: () => {
+      holdRead = true;
+      return () => releaseRead;
+    } });
+    return;
+  }
   if (process.env.MW_SELECTION_TEST_JOB === 'play') {
     const { play } = require('./fixtures/selections-play.cjs');
     await play({ js, click, wait, shot, cli, start, restartWindowAndEngine, runtime, vault, folder, files, input });
