@@ -9,16 +9,15 @@ Format (schema_version 1, the record's own)::
     ---
     schema_version: 1
     vault_file: selections
-    entries:
+    entries: [...]                                      # existing galleries, playlists and links
+    saved_selections:
     - id: <16 hex, made here>
-      type: gallery | playlist | link | selection
+      type: selection
       name: <1 to 120 characters>
-      vault_id: <owning vault, for Selections>
+      vault_id: <owning vault>
       created_at: <UTC>
       updated_at: <UTC>
-      filter: {category: <a tag>, kinds: [image, ...]}       # optional, either key optional
-      layout: gallery | list                                  # optional
-      items:                                                  # optional; at most 500; a link has exactly two
+      items:                                            # at most 500
       - path: <folder id>/<path inside the folder>
         fingerprint: <sha256 of the original when it was added>
         place: {start: <s>, end: <s>} | {page: <n>} | {slide: <n>} | {page: <n>, figure: <n>}
@@ -33,6 +32,7 @@ Every field is checked here before a save, and every entry when the file is read
 entry is reported and left as it is, never silently dropped or overwritten (as `_multiwell/tasks.md` is). Item
 paths are vault paths whose first segment is one of the vault's stored folders (main sends their ids). This store
 opens originals only to fingerprint new Selection references or an item that needs a record for its categories.
+Older organisation writers read and change `entries` and carry `saved_selections` through their writes.
 """
 import hashlib
 import json
@@ -333,17 +333,35 @@ class Organisation:
             raise TaskError(NO_DISK) from None
         if file.read_only:
             raise TaskError(NEWER)
-        entries = file.meta.get('entries', [])
+        selections = file.meta.get('saved_selections', [])
+        if not isinstance(selections, list):
+            raise TaskError(UNREADABLE)
         try:
             # A stored entry is checked as fully as a new one; any one that does not fit and the file is not used.
-            file.meta['entries'] = [clean_entry(entry, None, stored=True) for entry in entries]
+            legacy_entries = [clean_entry(entry, stored=True) for entry in file.meta.get('entries', [])]
+            selections = [clean_entry(entry, stored=True) for entry in selections]
         except _Malformed:
             raise TaskError(UNREADABLE) from None
-        if len({entry['id'] for entry in file.meta['entries']}) != len(file.meta['entries']):
+        if any(entry['type'] != 'selection' for entry in selections):
             raise TaskError(UNREADABLE)
-        if _answer_bytes(file.meta['entries']) > MAX_FILE_BYTES:   # escaped, it would not fit the bridge
+        entries = legacy_entries + selections
+        if len({entry['id'] for entry in entries}) != len(entries):
+            raise TaskError(UNREADABLE)
+        if _answer_bytes(entries) > MAX_FILE_BYTES:   # escaped, it would not fit the bridge
             raise TaskError(TOO_BIG_TO_OPEN)
+        self._set_entries(file, entries)
         return file
+
+    @staticmethod
+    def _entries(file):
+        return file.meta['entries'] + file.meta.get('saved_selections', [])
+
+    @staticmethod
+    def _set_entries(file, entries):
+        file.meta['entries'] = [entry for entry in entries if entry['type'] != 'selection']
+        selections = [entry for entry in entries if entry['type'] == 'selection']
+        if selections or 'saved_selections' in file.meta:
+            file.meta['saved_selections'] = selections
 
     @staticmethod
     def _revision(file, revision):
@@ -355,11 +373,11 @@ class Organisation:
 
     def _answer(self, file):
         entries = [{key: value for key, value in entry.items() if key != 'vault_id'}
-                   for entry in file.meta['entries'] if self._visible(entry)]
+                   for entry in self._entries(file) if self._visible(entry)]
         return {'entries': entries, 'revision': file._base}
 
-    def _save(self, file):
-        entries = file.meta['entries']
+    def _save(self, file, entries):
+        self._set_entries(file, entries)
         file.body = render_body(entries)
         if len(_dump(file.meta, file.body)) > MAX_FILE_BYTES or _answer_bytes(entries, 2) > MAX_FILE_BYTES:
             raise TaskError(TOO_BIG)
@@ -388,7 +406,7 @@ class Organisation:
             clean = clean_entry(entry, self.members)
         except _Malformed as error:
             raise TaskError(str(error)) from None
-        entries = file.meta['entries']
+        entries = self._entries(file)
         at = None
         if 'id' in clean:
             at = next((n for n, old in enumerate(entries) if old['id'] == clean['id'] and self._visible(old)), None)
@@ -422,7 +440,7 @@ class Organisation:
             made = entries[at]
         if made['type'] == 'selection':
             made['vault_id'] = self.vault
-        saved = self._save(file)
+        saved = self._save(file, entries)
         return {**saved, 'entry': {key: value for key, value in made.items() if key != 'vault_id'}}
 
     def selection_stamp(self, path):
@@ -460,12 +478,11 @@ class Organisation:
     def remove(self, entry_id, revision):
         file = self._file()
         self._revision(file, revision)
-        entries = file.meta['entries']
+        entries = self._entries(file)
         kept = [entry for entry in entries if entry['id'] != entry_id or not self._visible(entry)] if isinstance(entry_id, str) else entries
         if len(kept) == len(entries):
             raise TaskError(GONE)
-        file.meta['entries'] = kept
-        return self._save(file)
+        return self._save(file, kept)
 
     def set_categories(self, path, tags, revision):
         """The person's own categories on one item: its record's person tags, and nothing else in the record.

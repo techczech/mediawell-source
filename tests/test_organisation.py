@@ -107,6 +107,26 @@ class OrganisationTests(fixtures.Base):
         self.assertEqual(removed['entries'], [])
         self.assertEqual(self.verb('organisations')['entries'], [])
 
+    def test_selection_survives_a_legacy_organisation_write(self):
+        saved = self.verb('saveOrganisation', entry=gallery(), revision=None)
+        picture = self.recorded()
+        selection = self.verb('saveOrganisation', revision=saved['revision'],
+                              entry={'type': 'selection', 'name': 'Canal', 'items': [{'path': picture}]})['entry']
+        store = self.store()
+        legacy = store.load_vault_file('selections')
+        self.assertEqual(legacy.meta['entries'], [saved['entry']])
+        # The old organisation writer updates entries and regenerates the body, preserving other metadata.
+        legacy.meta['entries'][0]['name'] = 'Cropped views'
+        legacy.body = '# Saved organisation\n\n## Galleries\n\n- Cropped views\n'
+        store.save(legacy)
+
+        result = self.verb('organisations')
+        self.assertEqual(result['entries'], [saved['entry'] | {'name': 'Cropped views'}, selection])
+        reordered = self.verb('saveOrganisation', entry=selection | {'name': 'Canal study'},
+                              revision=result['revision'])
+        self.assertEqual(reordered['entry']['items'], selection['items'])
+        self.assertIn('Canal study', self.file.read_text())
+
     def test_playlists_and_links_keep_order_anchors_and_fingerprints(self):
         path = self.recorded()
         fingerprint = self.store().load(path).meta['fingerprint']
