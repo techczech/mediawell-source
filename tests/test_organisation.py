@@ -1,9 +1,13 @@
 """Saved organisation (organisation_store.py): galleries, playlists and links in `_multiwell/selections.md`, and a
 person's categories in an item's record. Synthetic folders only; no model is called."""
+import time
+
 import yaml
 
 from tests import test_task_runner as fixtures
 from tests.test_task_runner import ONE, TWO, write
+from rag_worker.browse_locations import LocationRegistry
+from rag_worker.browse_sources import BrowseSources
 from rag_worker.organisation_store import CHANGED, MAX_ITEMS, TOO_BIG_TO_OPEN, UNREADABLE
 from rag_worker.task_runner import Place, handle
 from rag_worker.task_store import TaskError
@@ -126,6 +130,29 @@ class OrganisationTests(fixtures.Base):
                               revision=result['revision'])
         self.assertEqual(reordered['entry']['items'], selection['items'])
         self.assertIn('Canal study', self.file.read_text())
+
+    def test_selection_refuses_a_replacement_after_the_viewer_checked_the_original(self):
+        name = 'Canal.jpg'
+        write(self.one, name, 'original picture')
+        registry = LocationRegistry()
+        self.addCleanup(registry.close)
+        info = self.one.stat()
+        location = registry.grant(str(self.one), str(info.st_dev), str(info.st_ino))['locationId']
+        deadline = time.monotonic() + 5
+        while registry.state(location)['discovery'] == 'running' and time.monotonic() < deadline:
+            time.sleep(0.01)
+        row, = registry.page(location)['items']
+        checked = BrowseSources(registry).inspect(location, row['itemId'], row['revision'])
+        draft = {'type': 'selection', 'name': 'Canal', 'items': [
+            {'path': f'{ONE}/{name}', 'source_stamp': checked['sourceStamp']}]}
+        first = self.verb('saveOrganisation', entry=draft, revision=None)
+        before = self.file.read_bytes()
+
+        (self.one / name).rename(self.one / 'Old Canal.jpg')
+        write(self.one, name, 'replacement at the old path')
+        with self.assertRaisesRegex(TaskError, 'changed before it could be saved'):
+            self.verb('saveOrganisation', entry=draft | {'name': 'Another'}, revision=first['revision'])
+        self.assertEqual(self.file.read_bytes(), before)
 
     def test_playlists_and_links_keep_order_anchors_and_fingerprints(self):
         path = self.recorded()

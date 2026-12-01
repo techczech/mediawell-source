@@ -109,6 +109,12 @@ def revision_of(key, st):
     return hmac.new(key, message, 'sha256').hexdigest()
 
 
+def source_stamp(st):
+    """The stable file identity used to match a checked browse source to a saved Selection."""
+    identity = (st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev, st.st_ctime_ns)
+    return hashlib.sha256(repr(identity).encode('ascii')).hexdigest()
+
+
 def _refusal(error):
     if isinstance(error, SourceRefused):
         return error

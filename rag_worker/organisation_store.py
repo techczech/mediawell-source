@@ -34,12 +34,12 @@ paths are vault paths whose first segment is one of the vault's stored folders (
 opens originals only to fingerprint new Selection references or an item that needs a record for its categories.
 Older organisation writers read and change `entries` and carry `saved_selections` through their writes.
 """
-import hashlib
 import json
 import re
 import secrets
 import unicodedata
 
+from .source_handles import source_stamp
 from .storage import current_vault
 from .task_store import TaskError
 from .vault_record import (KIND_EXTENSIONS, MAX_TAG_CHARS, ConflictError, ContainmentError, CorruptRecord, FutureSchema,
@@ -444,7 +444,8 @@ class Organisation:
         return {**saved, 'entry': {key: value for key, value in made.items() if key != 'vault_id'}}
 
     def selection_stamp(self, path):
-        return hashlib.sha256(repr(self.store.file_key(path)).encode('ascii')).hexdigest()
+        with self.store.opened(path) as (_fd, info):
+            return source_stamp(info)
 
     def _selection_item(self, item, previous):
         # Existing references survive a move, disconnection or replacement. A new reference must
@@ -454,12 +455,14 @@ class Organisation:
         path = item_path(item['path'], self.members)
         try:
             stamp = self.selection_stamp(path)
+            if item.get('source_stamp', stamp) != stamp:
+                raise _Malformed(SOURCE_CHANGED)
             fingerprint = self.store.identify(path).fingerprint
             if self.selection_stamp(path) != stamp:
                 raise _Malformed(SOURCE_CHANGED)
         except (OSError, RecordError):
             raise _Malformed(SOURCE_MISSING) from None
-        if item.get('fingerprint', fingerprint) != fingerprint or item.get('source_stamp', stamp) != stamp:
+        if item.get('fingerprint', fingerprint) != fingerprint:
             raise _Malformed(SOURCE_CHANGED)
         return item | {'fingerprint': fingerprint, 'source_stamp': stamp}
 

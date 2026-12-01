@@ -61,8 +61,9 @@ export function AddToSelection({ organised, item, path, place, look, moment, ina
     try {
       const checked = await browseApi.inspect(ref, stop.signal);
       if (stop.signal.aborted) return;
-      if (checked.availability !== 'available') throw new Error('The original is unavailable. Open it again and retry.');
-      const answer = await organised.save({ type: 'selection', name: entry?.name ?? name.trim(), ...(entry ? { id: entry.id } : {}), items: [...items, held] });
+      if (checked.availability !== 'available' || !checked.sourceStamp) throw new Error('The original is unavailable. Open it again and retry.');
+      const anchor = { ...held, source_stamp: checked.sourceStamp };
+      const answer = await organised.save({ type: 'selection', name: entry?.name ?? name.trim(), ...(entry ? { id: entry.id } : {}), items: [...items, anchor] });
       if (stop.signal.aborted) return;
       if (typeof answer === 'string') setMessage({ text: answer, failed: true });
       else {
