@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 
-async function play({ js, click, wait, shot, cli, start, runtime, vault, folder, files, input }) {
+async function play({ js, click, wait, shot, cli, start, restartWindowAndEngine, runtime, vault, folder, files, input }) {
   const anchor = (name, place) => ({ path: `${vault.folders[0].folderId}/${name}`, ...(place ? { place } : {}) });
   const draft = { type: 'selection', name: 'Harbour study', items: [
     anchor('Harbour.png'), anchor('Interview.wav', { start: 1, end: 1.8 }),
@@ -28,7 +28,7 @@ async function play({ js, click, wait, shot, cli, start, runtime, vault, folder,
   assert.equal(reordered.id, saved.entry.id);
   assert.deepEqual(reordered.items.map(item => item.place), [undefined, { start: 5, end: 5.8 }, { start: 1, end: 1.8 }, { page: 1, figure: 2 }]);
 
-  await runtime.switchProject(runtime.project);
+  await restartWindowAndEngine();
   await start();
   await open();
   assert.deepEqual(JSON.parse((await cli(vault.vaultId)).stdout).entries[0], reordered);
@@ -66,7 +66,7 @@ async function play({ js, click, wait, shot, cli, start, runtime, vault, folder,
     const current = name === 'Harbour.png' ? 'Moved Harbour.png' : name;
     assert.deepEqual(await fs.readFile(path.join(folder, current)), bytes);
   }
-  console.log('SELECTIONS_PLAY_OK', JSON.stringify({ anchors: reordered.items.length, screenshots: 5, order: [5, 1], restart: true }));
+  console.log('SELECTIONS_PLAY_OK', JSON.stringify({ anchors: reordered.items.length, screenshots: 5, order: [5, 1], windowRestart: true, engineRestart: true }));
 }
 
 module.exports = { play };

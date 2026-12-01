@@ -20,6 +20,7 @@ if (!scratch || !path.isAbsolute(scratch) || !resources || !path.isAbsolute(reso
 app.setPath('userData', path.join(scratch, 'profile'));
 app.setPath('sessionData', path.join(scratch, 'profile'));
 app.enableSandbox();
+app.on('window-all-closed', () => {});
 
 const PNG = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360f8cfc0f01f0005000201e2219bc70000000049454e44ae426082', 'hex');
 function wav() {
@@ -60,25 +61,44 @@ async function run() {
     callback({ cancel: !runtime.origin || !details.url.startsWith(runtime.origin + '/') || browseControlRoute(details.url) });
   });
   isolated.webRequest.onBeforeSendHeaders({ urls: ['<all_urls>'] }, (details, callback) =>
-    callback({ requestHeaders: requestHeaders(details, runtime.origin, runtime.token, new Set([window.webContents.id])) }));
+    callback({ requestHeaders: requestHeaders(details, runtime.origin, runtime.token, new Set(window && !window.isDestroyed() ? [window.webContents.id] : [])) }));
   isolated.webRequest.onHeadersReceived((details, callback) =>
     callback({ responseHeaders: { ...details.responseHeaders, 'Content-Security-Policy': [ENGINE_CSP] } }));
-  window = new BrowserWindow({ width: 1440, height: 960, show: false, webPreferences: {
-    preload: path.join(root, 'desktop/archive-preload.cjs'), session: isolated, sandbox: true,
-    contextIsolation: true, nodeIntegration: false, backgroundThrottling: false,
-  } });
-  window.webContents.setAudioMuted(true);
-  window.webContents.on('console-message', details => { if (details.level === 'error') process.stderr.write(details.message + '\n'); });
   ipcMain.handle('archive:runtime-status', () => runtime.status());
   let chosen;
   const safeStorage = { isEncryptionAvailable: () => false };
-  shell = await (await import('../mediawell-shell.mjs')).installMediaWellShell({
-    electron: { ...electron, safeStorage, dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: [chosen] }) } },
-    mainWindow: window, runtime, support, hidden: true,
-    validateMain: event => {
-      if (event.sender !== window.webContents || !event.senderFrame?.url.startsWith(runtime.origin + '/')) throw new Error('Untrusted fixture sender.');
-    },
-  });
+  const { installMediaWellShell } = await import('../mediawell-shell.mjs');
+  const openWindow = async () => {
+    const mainWindow = new BrowserWindow({ width: 1440, height: 960, show: false, webPreferences: {
+      preload: path.join(root, 'desktop/archive-preload.cjs'), session: isolated, sandbox: true,
+      contextIsolation: true, nodeIntegration: false, backgroundThrottling: false,
+    } });
+    window = mainWindow;
+    mainWindow.webContents.setAudioMuted(true);
+    mainWindow.webContents.on('console-message', details => { if (details.level === 'error') process.stderr.write(details.message + '\n'); });
+    shell = await installMediaWellShell({
+      electron: { ...electron, safeStorage, dialog: { showOpenDialog: async () => ({ canceled: false, filePaths: [chosen] }) } },
+      mainWindow, runtime, support, hidden: true,
+      validateMain: event => {
+        if (event.sender !== mainWindow.webContents || !event.senderFrame?.url.startsWith(runtime.origin + '/')) throw new Error('Untrusted fixture sender.');
+      },
+    });
+  };
+  const restartWindowAndEngine = async () => {
+    const previousWindow = window;
+    const previousWindowId = previousWindow.id;
+    const previousEnginePid = runtime.engine.pid;
+    await shell.close();
+    shell = undefined;
+    previousWindow.destroy();
+    assert.equal(previousWindow.isDestroyed(), true);
+    await openWindow();
+    assert.notEqual(window.id, previousWindowId);
+    await runtime.switchProject(runtime.project);
+    assert.equal(runtime.state.status, 'ready');
+    assert.notEqual(runtime.engine.pid, previousEnginePid);
+  };
+  await openWindow();
   await runtime.initialise();
   await runtime.start();
   assert.equal(runtime.state.status, 'ready', JSON.stringify(runtime.state));
@@ -136,7 +156,7 @@ async function run() {
   await start();
   if (process.env.MW_SELECTION_TEST_JOB === 'play') {
     const { play } = require('./fixtures/selections-play.cjs');
-    await play({ js, click, wait, shot, cli, start, runtime, vault, folder, files, input });
+    await play({ js, click, wait, shot, cli, start, restartWindowAndEngine, runtime, vault, folder, files, input });
     return;
   }
   await assert.rejects(cli(second.vaultId), /vault|access|open/i);
