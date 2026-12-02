@@ -43,24 +43,33 @@ def discover():
     return 0 if result.wasSuccessful() else 1
 
 
-def run(*, staged=False):
+def run(*, staged=False, media_tools=None):
     for name in ('uv', 'node', 'npm'):
         if not shutil.which(name):
             raise SystemExit(f'Missing {name}. Install it and run {COMMAND}.')
     if os.path.lexists(ROOT / '.data'):
         raise SystemExit(f'Use a worktree without .data and run {COMMAND}.')
-    source = media_source()
+    if media_tools is not None:
+        tools = media_tools.resolve()
+        for name in MEDIA_TOOLS:
+            if not shutil.which(str(tools / name)):
+                raise SystemExit(f'Missing required media tool {tools / name}.')
+    else:
+        source = media_source()
     build = ROOT / '.build'
     if build.is_symlink():
         raise SystemExit(f'Use a checkout with a local .build directory and run {COMMAND}.')
     build.mkdir(exist_ok=True)
     with ExitStack() as cleanup:
         scratch = Path(cleanup.enter_context(tempfile.TemporaryDirectory(prefix='e-', dir=build)))
-        tools = scratch / 'bin'
-        tools.mkdir()
-        for name in MEDIA_TOOLS:
-            shutil.copy2(source / name, tools / name)
-        print(f'Engine test media tools staged from {source}', flush=True)
+        if media_tools is None:
+            tools = scratch / 'bin'
+            tools.mkdir()
+            for name in MEDIA_TOOLS:
+                shutil.copy2(source / name, tools / name)
+            print(f'Engine test media tools staged from {source}', flush=True)
+        else:
+            print(f'Engine test media tools supplied from {tools}', flush=True)
 
         venv = ROOT / '.venv' if staged else scratch / 'venv'
         env = {key: value for key, value in os.environ.items()
@@ -84,6 +93,8 @@ def run(*, staged=False):
 
         env[TEST_BIN_ENV] = str(tools)
         env['SESSION_SEARCH_FFMPEG'] = str(tools / 'ffmpeg')
+        if media_tools is not None:
+            env['SESSION_SEARCH_FFPROBE'] = str(tools / 'ffprobe')
         env['PATH'] = os.pathsep.join((str(tools), env.get('PATH', os.defpath)))
         return subprocess.run([venv / 'bin/python', '-c',
                                'from scripts.run_engine_tests import discover; raise SystemExit(discover())'],
@@ -97,10 +108,12 @@ def terminate(signum, _frame):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--staged', action='store_true', help='Use the existing project test venv and Node modules.')
+    parser.add_argument('--media-tools', type=Path, metavar='BIN_DIR',
+                        help='Use ffmpeg and ffprobe from this directory without searching other worktrees.')
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, terminate)
     try:
-        raise SystemExit(run(staged=args.staged))
+        raise SystemExit(run(staged=args.staged, media_tools=args.media_tools))
     except subprocess.CalledProcessError as error:
         print(f'Engine test setup failed while running {error.cmd[0]} (exit {error.returncode}).', file=sys.stderr)
         raise SystemExit(error.returncode)
