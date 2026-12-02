@@ -16,7 +16,6 @@ const exclusions = new Map([
   ['mediawell-runtime-engine.test.cjs', 'real staged base engine and wheel cache'],
   ['mediawell-workspace-live.test.cjs', 'real staged base engine'],
   ['mediawell-bundled-native.test.cjs', 'staged native runtime and ad-hoc signing'],
-  ['mediawell-native-identity.test.cjs', 'staged native runtime and ad-hoc signing'],
   ['package-integrity.test.cjs', 'staged native media tools and ad-hoc signing'],
 ]);
 
