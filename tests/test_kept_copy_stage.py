@@ -35,3 +35,21 @@ class KeptCopyStageTests(unittest.TestCase):
         kept_copy_files.replace_json(self.fd, self.receipt.name, {'new': 1})
         self.assertEqual(json.loads(self.receipt.read_bytes()), {'new': 1})
         self.assertEqual(existing.read_bytes(), contents)
+
+    def test_failed_stage_flush_keeps_previous_receipt_and_clears_only_owned_stage(self):
+        from errno import ENOSPC
+
+        existing = self.root / ('.save-' + 'b' * 32)
+        contents = b'invented earlier staged record'
+        existing.write_bytes(contents)
+        failure = OSError(ENOSPC, 'fixture refuses receipt stage fsync')
+        with patch.object(kept_copy_files, '_fsync', side_effect=failure):
+            with self.assertRaisesRegex(OSError, 'fixture refuses'):
+                kept_copy_files.replace_json(self.fd, self.receipt.name, {'new': True})
+        self.assertEqual(self.receipt.read_bytes(), self.earlier)
+        self.assertEqual(existing.read_bytes(), contents)
+        self.assertEqual({path.name for path in self.root.iterdir()}, {existing.name, self.receipt.name})
+
+        kept_copy_files.replace_json(self.fd, self.receipt.name, {'new': True})
+        self.assertEqual(json.loads(self.receipt.read_bytes()), {'new': True})
+        self.assertEqual(os.stat(self.receipt).st_mode & 0o777, 0o600)
