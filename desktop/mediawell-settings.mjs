@@ -8,7 +8,7 @@ import { schema, commandAdapter, legacyChord, settingsWriteRule, values, inferen
 import { ArchivePreferences } from './archive-preferences.cjs';
 import { libraryData } from './mediawell-support.cjs';
 import { randomBytes } from 'node:crypto';
-import { inferenceState } from './mediawell-teaching-files.mjs';
+import { inferenceState, parseOperationRecord } from './mediawell-teaching-files.mjs';
 import { teachingDataRoots } from './mediawell-teaching.mjs';
 
 export async function readPrivateJSON(filename, max = 256 * 1024) {
@@ -21,13 +21,13 @@ export async function readPrivateJSON(filename, max = 256 * 1024) {
   } catch (error) { if (error.code === 'ENOENT') return null; throw new Error('Saved settings could not be read safely.'); }
   finally { await file?.close(); }
 }
-function readGuard(filename) {
+function readGuard(filename, field) {
   let fd;
   try {
     fd = openSync(filename, constants.O_RDONLY | constants.O_NOFOLLOW);
     const stat = fstatSync(fd);
     if (!stat.isFile() || stat.size > 16384) throw new Error();
-    return JSON.parse(readFileSync(fd, 'utf8'));
+    return parseOperationRecord(readFileSync(fd, 'utf8'), field);
   } catch (error) { if (error.code === 'ENOENT') return null; throw new Error('The current engine operation could not be checked.'); }
   finally { if (fd !== undefined) closeSync(fd); }
 }
@@ -36,8 +36,8 @@ export function inferenceChangeProblem(support) {
     // The engine records its operations in the active app-owned data root: the
     // library, or the teaching example while it is open (both during a switch).
     for (const data of teachingDataRoots(support)) {
-      if (['processing', 'importing', 'pausing'].includes(readGuard(path.join(data, 'desktop-job.json'))?.state)) return 'Wait for the current job or pause it before changing inference settings.';
-      for (const id of ['embedding', 'transcription', 'generation']) if (readGuard(path.join(data, `desktop-model-${id}.json`))?.status === 'downloading') return 'Wait for model downloads before changing inference settings.';
+      if (['processing', 'importing', 'pausing'].includes(readGuard(path.join(data, 'desktop-job.json'), 'state')?.state)) return 'Wait for the current job or pause it before changing inference settings.';
+      for (const id of ['embedding', 'transcription', 'generation']) if (readGuard(path.join(data, `desktop-model-${id}.json`), 'status')?.status === 'downloading') return 'Wait for model downloads before changing inference settings.';
       const activity = inferenceState(data);
       if (activity === 'unreadable') throw new Error('The current engine operation could not be checked.');
       if (activity === 'active') return 'Wait for the current search or answer before changing inference settings.';

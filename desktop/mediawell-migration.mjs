@@ -17,7 +17,7 @@ import { loadState } from '@app-patterns/settings';
 import { randomUUID } from 'node:crypto';
 import { schema, commandAdapter } from '../shared/mediawell-shell.mjs';
 import { inventory, unchanged, copyTree, removeCreated, replacePrivate, writePrivate, syncFolder, syncFile, Unsafe } from './mediawell-migration-files.mjs';
-import { readBounded, inferenceActive, verifyRoot, OWNED, ID } from './mediawell-teaching-files.mjs';
+import { readBounded, inferenceActive, verifyRoot, OWNED, ID, parseOperationRecord } from './mediawell-teaching-files.mjs';
 import { parseTeachingRecord } from './mediawell-teaching.mjs';
 import { readPrivateJSON, seededSettings } from './mediawell-settings.mjs';
 import { createRequire } from 'node:module';
@@ -213,15 +213,15 @@ export async function appActive({ profile, content, dataRoots, tools }) {
 // recovers them itself on its next start, so Archive Search is asked to do that first.
 // An unreadable record would block MediaWell's own guards, so it refuses as well.
 export function interruptedWork(dataRoots) {
-  const record = filename => {
+  const record = (filename, field) => {
     let raw;
     try { raw = readBounded(filename, 16 * 1024); } catch { defer('settings'); }
     if (raw === null) return null;
-    try { return JSON.parse(raw); } catch { defer('settings'); }
+    try { return parseOperationRecord(raw, field); } catch { defer('settings'); }
   };
   for (const data of dataRoots) {
-    if (['importing', 'processing', 'pausing'].includes(record(path.join(data, 'desktop-job.json'))?.state)) return true;
-    for (const id of ['embedding', 'transcription', 'generation']) if (record(path.join(data, `desktop-model-${id}.json`))?.status === 'downloading') return true;
+    if (['importing', 'processing', 'pausing'].includes(record(path.join(data, 'desktop-job.json'), 'state')?.state)) return true;
+    for (const id of ['embedding', 'transcription', 'generation']) if (record(path.join(data, `desktop-model-${id}.json`), 'status')?.status === 'downloading') return true;
   }
   return false;
 }

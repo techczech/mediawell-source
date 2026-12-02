@@ -30,6 +30,15 @@ export function readBounded(filename, max) {
   finally { if (fd !== undefined) closeSync(fd); }
 }
 
+// Older work records may be empty. A recorded state or status, when present,
+// must be text so a malformed record cannot stand in for idle work.
+export function parseOperationRecord(raw, field) {
+  const record = JSON.parse(raw);
+  if (!record || typeof record !== 'object' || Array.isArray(record) ||
+      (Object.hasOwn(record, field) && typeof record[field] !== 'string')) throw new Error('Invalid operation record.');
+  return record;
+}
+
 // The engine's search/answer marker. Only an absent marker, an explicit zero
 // count or a stale recorded PID establishes that it is idle.
 export function inferenceState(data) {
