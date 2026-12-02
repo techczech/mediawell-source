@@ -142,7 +142,7 @@ test('engine settings broker authenticates separately and withholds credentials 
     assert.equal(matching.remote_token, 'synthetic-secret');
     const { promisify } = require('node:util');
     const { execFile } = require('node:child_process');
-    const python = await promisify(execFile)(path.join(root, '.build/engine-tests/bin/python'), ['-c', "from rag_worker.desktop_config import config,public_settings; import json; assert config()['remote_token']=='synthetic-secret'; assert 'synthetic-secret' not in json.dumps(public_settings())"], {
+    const python = await promisify(execFile)(path.join(root, '.venv/bin/python'), ['-c', "from rag_worker.desktop_config import config,public_settings; import json; assert config()['remote_token']=='synthetic-secret'; assert 'synthetic-secret' not in json.dumps(public_settings())"], {
       cwd: root, env: { PATH: process.env.PATH, PYTHONPATH: root, SESSION_SEARCH_DESKTOP: '1', SESSION_SEARCH_DATA: path.join(dir, 'data'), SESSION_SEARCH_SETTINGS_ORIGIN: broker.origin, SESSION_SEARCH_SETTINGS_TOKEN: broker.token },
     });
     assert.equal(python.stdout, '');
@@ -308,7 +308,7 @@ test('JavaScript and Python agree on worker address identity without contacting 
     ['', ''],
   ];
   for (const [input, expected] of cases) assert.equal(normaliseWorkerAddress(input), expected);
-  const result = spawnSync(path.join(root, '.build/engine-tests/bin/python'), ['-c', 'import json,sys; from rag_worker.desktop_config import normalise_worker_address; print(json.dumps([normalise_worker_address(value) for value in json.load(sys.stdin)]))'], {
+  const result = spawnSync(path.join(root, '.venv/bin/python'), ['-c', 'import json,sys; from rag_worker.desktop_config import normalise_worker_address; print(json.dumps([normalise_worker_address(value) for value in json.load(sys.stdin)]))'], {
     cwd: root, input: JSON.stringify(cases.map(([input]) => input)), encoding: 'utf8',
   });
   assert.equal(result.status, 0, result.stderr);

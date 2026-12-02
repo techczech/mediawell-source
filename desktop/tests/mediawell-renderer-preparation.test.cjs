@@ -20,7 +20,7 @@ async function journey(mutation){
  async function boot(){
    engineOrigin=undefined;
    let startup='';
-   engine=spawn(path.join(root,'.build/engine-tests/bin/python'),['-B',path.join(__dirname,'fixtures/preparation-engine.py')],
+   engine=spawn(path.join(root,'.venv/bin/python'),['-B',path.join(__dirname,'fixtures/preparation-engine.py')],
      {cwd:root,env:{...env,SESSION_SEARCH_TOKEN:runtime.token},detached:true,stdio:['ignore','pipe','pipe']});
    engine.stdout.on('data',chunk=>{startup+=chunk;output+=chunk;});
    engine.stderr.on('data',chunk=>output+=chunk);

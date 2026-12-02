@@ -7,6 +7,7 @@
   "author": "techczech",
   "main": "desktop/archive-main.cjs",
   "scripts": {
+    "pretest": "node desktop/tools/check-desktop-test-setup.cjs",
     "test": "node --test desktop/tests/*.test.cjs",
     "test:renderer": "node desktop/tools/test-renderer.mjs",
     "desktop:electron": "node desktop/tools/install-archive-electron.cjs",

@@ -1,11 +1,12 @@
 'use strict';
 // Trusted browse access, main-process side: the per-engine control capability, native
 // folder choice, enumerated bridge/content operations and their bounds. Synthetic folders
-// only, under the repository's owned .build folder; the end-to-end case starts the real
+// only; the end-to-end case starts the real
 // engine with the bundled base runtime and never touches application support or models.
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
@@ -304,10 +305,10 @@ test('end to end: the real engine admits grants only from the runtime that start
   for (const secret of [runtime.origin, runtime.token]) assert.ok(!text.includes(secret));
 }));
 
-test('the content socket carries worst-case browse responses and refuses oversized browse envelopes', async () => {
-  await fs.mkdir(scratch, { recursive: true, mode: 0o700 });
-  // Short support path: macOS limits the socket path (support/cli/socket) to 103 bytes.
-  const support = await fs.mkdtemp(path.join(scratch, 'n'));
+test('the content socket carries worst-case browse responses and refuses oversized browse envelopes', async t => {
+  // The broker budgets 103 bytes for support/cli/socket, independent of checkout depth.
+  const support = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'mw-b-')));
+  t.after(() => fs.rm(support, { recursive: true, force: true }));
   const { startContentBroker, requestContent } = await import('../mediawell-content.mjs');
   const { createBrowseAuthority } = await browse();
   const raw = Buffer.alloc(1024 * 1024, 0xab), text = '\u0001'.repeat(512 * 1024);
@@ -333,5 +334,5 @@ test('the content socket carries worst-case browse responses and refuses oversiz
     const before = requests;
     await assert.rejects(requestContent(support, { action: 'browse-open', agent: 'cli', input: { path: '/' + 'a'.repeat(130 * 1024) } }), /size limit/);
     assert.equal(requests, before);
-  } finally { await broker.close(); await fs.rm(support, { recursive: true, force: true }); }
+  } finally { await broker.close(); }
 });

@@ -6,10 +6,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const fss = require('node:fs');
 const net = require('node:net');
+const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const root = path.resolve(__dirname, '../..');
-const fixture = async fn => { const dir = await fs.mkdtemp(path.join(root, '.build/c-')); try { await fn(dir); } finally { await fs.rm(dir, { recursive: true, force: true }); } };
+const fixture = async fn => { const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'mw-c-'))); try { await fn(dir); } finally { await fs.rm(dir, { recursive: true, force: true }); } };
 const recorder = () => { const seen=[]; return { seen, runtime:{ state:{status:'ready'}, request:async(route,options)=>{ seen.push({route,options}); return new Response(JSON.stringify({id:'research-one',state:'queued'})); } } }; };
 
 test('content socket is only ever bound inside an owner-only folder', async () => fixture(async dir => {
