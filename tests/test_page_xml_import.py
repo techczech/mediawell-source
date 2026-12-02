@@ -131,6 +131,76 @@ class PageXmlImportTests(Base):
         with self.assertRaisesRegex(TaskError, 'This imported reading is unavailable'):
             self.decide('accept')
 
+    def test_refused_page_xml_preserves_reading_and_search_until_reimport(self):
+        raw = document()
+        self.import_xml(raw.replace(b'Amber lighthouse', b'Bronze observatory'))
+        self.assertEqual(self.decide('accept'), {'saved': True, 'indexPending': False})
+        store = self.store()
+        previous = store.load(self.path).machine_entry('read_text')['active']
+        prior_hits = find_words([self.place()], 'observatory')['hits']
+        self.assertEqual([hit['path'] for hit in prior_hits], [self.path])
+
+        self.import_xml(raw)
+        record = store.load(self.path)
+        proposal, = record.pending_proposals()
+        tampered = raw.replace(b'Amber lighthouse', b'Amber windmill')
+        proposal['page_xml']['bytes_base64'] = b64encode(tampered).decode('ascii')
+        store.save(record)
+        record_path = self.record / (self.path + '.md')
+        before = record_path.read_bytes()
+        staged = self.view()
+
+        with self.assertRaisesRegex(TaskError, 'Discard it and import the XML again'):
+            self.decide('accept', staged)
+        self.assertEqual(record_path.read_bytes(), before)
+        self.assertEqual(store.load(self.path).pending_proposals(), [proposal])
+        self.assertEqual(store.load(self.path).machine_entry('read_text')['active'], previous)
+        self.assertEqual(find_words([self.place()], 'observatory')['hits'], prior_hits)
+        self.assertEqual(find_words([self.place()], 'lighthouse')['hits'], [])
+
+        self.assertEqual(self.decide('discard', staged), {'saved': True})
+        self.assertEqual(find_words([self.place()], 'observatory')['hits'], prior_hits)
+        self.assertEqual(self.import_xml(raw), {'saved': True})
+        self.assertEqual(self.decide('accept'), {'saved': True, 'indexPending': False})
+        accepted = store.load(self.path)
+        active = accepted.machine_entry('read_text')['active']
+        self.assertEqual(active['text'], READING)
+        self.assertEqual(b64decode(active['page_xml']['bytes_base64'], validate=True), raw)
+        self.assertEqual(active['page_xml']['sha256'], sha256(raw).hexdigest())
+        self.assertEqual(accepted.earlier_readings('read_text'), [previous])
+        self.assertEqual(find_words([self.place()], 'observatory')['hits'], [])
+        self.assertEqual([hit['path'] for hit in find_words([self.place()], 'lighthouse')['hits']], [self.path])
+
+    def test_malformed_page_xml_evidence_can_still_be_discarded(self):
+        raw = document()
+        encoded = b64encode(raw).decode('ascii')
+        digest = sha256(raw).hexdigest()
+        cases = {
+            'non-object evidence': [],
+            'non-string base64': {'bytes_base64': 123, 'sha256': digest},
+            'non-ASCII base64': {'bytes_base64': 'é', 'sha256': digest},
+            'invalid base64 with otherwise matching bytes': {'bytes_base64': '!' + encoded, 'sha256': digest},
+            'missing digest': {'bytes_base64': encoded},
+        }
+        store = self.store()
+        record_path = self.record / (self.path + '.md')
+        for case, evidence in cases.items():
+            with self.subTest(case=case):
+                self.import_xml(raw)
+                record = store.load(self.path)
+                proposal, = record.pending_proposals()
+                proposal['page_xml'] = evidence
+                store.save(record)
+                before = record_path.read_bytes()
+                staged = self.view()
+                self.assertEqual(staged['pageXmlProposal']['id'], proposal['id'])
+
+                with self.assertRaisesRegex(TaskError, 'This imported reading is unavailable'):
+                    self.decide('accept', staged)
+                self.assertEqual(record_path.read_bytes(), before)
+                self.assertEqual(self.decide('discard', staged), {'saved': True})
+                self.assertNotIn('pageXmlProposal', self.view())
+
     def test_seven_large_imports_keep_earlier_readings_and_bound_the_record(self):
         store = self.store()
         record_path = self.record / (self.path + '.md')
