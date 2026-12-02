@@ -4,7 +4,7 @@ Each row supplies the legacy catalogue's relative recording path and the origina
 text. A cache file's name is not an association: legacy caches contain source_sha256,
 engine and cues, but do not contain a path.
 """
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 import hashlib
 import json
@@ -12,6 +12,7 @@ import math
 import os
 from pathlib import Path
 import re
+from threading import Lock
 import time
 
 from .checked_media import bundled_ffmpeg
@@ -26,9 +27,17 @@ from .vault_record import (
 MAX_ROWS = 16
 MAX_JSON_BYTES = 1024 * 1024
 PREVIEW_SECONDS = 60
+MAX_PENDING_BATCHES = 4
+MAX_PENDING_SCANS = 128
 FINGERPRINT = re.compile(r'[0-9a-f]{64}')
 IMPORT_VERSION = 'legacy-transcript-json-v1'
 CHANGED = {'status': 'changed', 'reason': 'The approved match or item record changed. Preview this row again.'}
+RETRYABLE = {'status': 'retryable', 'reason': 'The preview ran out of time. Submit the same batch again.'}
+
+# Retain only file proofs for incomplete previews. A retry must reopen the
+# candidate under its current grant and compare the descriptor identity.
+_pending_scans = OrderedDict()
+_pending_lock = Lock()
 
 
 class TargetChanged(Exception):
@@ -91,6 +100,21 @@ def _scan_candidate(store, path, before, fingerprint, check, max_bytes):
         if not duration:
             raise SourceRefused('unsupported')
         return math.ceil(duration * 1000)
+
+
+def _preview_key(store, place, rows):
+    # Keep raw JSON out of the retry cache. Invalid rows of any shape still go
+    # through validation and can never contribute a cached file proof.
+    inputs = []
+    for row in rows:
+        if isinstance(row, dict) and set(row) == {'relativePath', 'json'}:
+            path, raw = row['relativePath'], row['json']
+            if isinstance(path, str) and len(path) <= 1023 and isinstance(raw, str) and len(raw) <= MAX_JSON_BYTES:
+                inputs.append((path, digest_of(raw.encode('utf-8', errors='surrogatepass'))))
+                continue
+        inputs.append(None)
+    roots = tuple((folder, store.identity_of(folder)) for folder in store.folders)
+    return place.vault_id, place.epoch, store.identity_of(), place.members, roots, tuple(inputs)
 
 
 @dataclass(frozen=True)
@@ -165,7 +189,7 @@ def _exact_path(store, path, check):
         os.close(directory)
 
 
-def _match(store, place, row, watch, deadline, *, max_bytes=None):
+def _match(store, place, row, watch, deadline, *, max_bytes=None, scans=None):
     try:
         relative_path, kind, fingerprint, engine, cues, json_sha = _legacy(row)
         text, latest_end_ms = legacy_vtt(cues)
@@ -185,7 +209,13 @@ def _match(store, place, row, watch, deadline, *, max_bytes=None):
             candidates[path] = before
             if before is None:
                 continue
-            duration_ms = _scan_candidate(store, path, before, fingerprint, check, max_bytes)
+            proof_key = path, before, fingerprint
+            if scans is not None and proof_key in scans:
+                duration_ms = scans[proof_key]
+            else:
+                duration_ms = _scan_candidate(store, path, before, fingerprint, check, max_bytes)
+                if scans is not None and len(scans) < MAX_PENDING_SCANS:
+                    scans[proof_key] = duration_ms
             if store.file_key(path) != before:
                 raise TargetChanged
             if duration_ms is not None and not _exact_path(store, path, check):
@@ -263,21 +293,38 @@ def preview(store, place, rows, watch):
     if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_ROWS:
         raise TaskError(f'Provide 1 to {MAX_ROWS} legacy transcript rows.')
     deadline = time.monotonic() + PREVIEW_SECONDS
+    watch()
+    key = _preview_key(store, place, rows)
+    with _pending_lock:
+        scans = _pending_scans.pop(key, {})
     matches = []
     for row in rows:
         try:
-            matches.append(_match(store, place, row, watch, deadline))
+            _check_deadline(watch, deadline)
+            matches.append(_match(store, place, row, watch, deadline, scans=scans))
         except ScanDeadline:
-            matches.append({'status': 'unreadable', 'reason': 'A vault candidate could not be checked in time.'})
+            break
+    complete = len(matches) == len(rows)
     counts = Counter(item.identity.path for item in matches if isinstance(item, Match))
     results = []
     for index, item in enumerate(matches):
         watch()
         if isinstance(item, Match):
-            item = (_review(store, place, item) if counts[item.identity.path] == 1 else
-                    {'status': 'ambiguous', 'reason': 'Multiple legacy transcripts match this vault item.'})
+            if counts[item.identity.path] > 1:
+                item = {'status': 'ambiguous', 'reason': 'Multiple legacy transcripts match this vault item.'}
+            elif complete:
+                item = _review(store, place, item)
+            else:
+                item = item.preview() | {'reason': 'Finish previewing the whole batch before approving a match.'}
         results.append({'row': index, **item})
     watch()
+    if not complete:
+        results.extend({'row': index, **RETRYABLE} for index in range(len(matches), len(rows)))
+        if scans:
+            with _pending_lock:
+                _pending_scans[key] = scans
+                while len(_pending_scans) > MAX_PENDING_BATCHES:
+                    _pending_scans.popitem(last=False)
     return {'rows': results}
 
 

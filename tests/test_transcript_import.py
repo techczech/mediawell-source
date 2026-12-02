@@ -122,10 +122,103 @@ class LegacyTranscriptPreview(TranscriptVault):
                         self.assertTrue(revoked)
                     else:
                         result = preview()
-                        self.assertEqual(result['status'], 'unreadable')
+                        self.assertEqual(result['status'], 'retryable' if interruption == 'deadline' else 'unreadable')
                         self.assertNotIn('approval', result)
                 self.assertEqual(reads, [0])
                 self.assertEqual(self.records(), [])
+
+    def test_retry_of_the_same_batch_continues_under_the_same_budget(self):
+        first = recording(self.one, 'first.wav')
+        unreadable = self.one / 'unreadable.wav'
+        unreadable.write_bytes(b'Not a WAV container')
+        last = recording(self.one, 'last.wav', sample=8)
+        rows = [row(source.name, legacy(source)) for source in (first, unreadable, last)]
+        inodes = {first.stat().st_ino: 'first', last.stat().st_ino: 'last'}
+        reads = []
+        pread = os.pread
+        now = 0
+
+        def timed_read(fd, length, offset):
+            nonlocal now
+            data = pread(fd, length, offset)
+            name = inodes.get(os.fstat(fd).st_ino)
+            if name is not None:
+                reads.append(name)
+                now += 40
+            return data
+
+        with (mock.patch.object(os, 'pread', side_effect=timed_read),
+              mock.patch.object(transcript_import.time, 'monotonic', side_effect=lambda: now)):
+            partial = self.verb('previewTranscripts', rows=rows)['rows']
+            self.assertEqual([item['status'] for item in partial], ['matched', 'unreadable', 'retryable'])
+            self.assertEqual(partial[0]['fingerprint'], legacy(first)['source_sha256'])
+            self.assertFalse(any('approval' in item for item in partial))
+            now = 0
+            finished = self.verb('previewTranscripts', rows=rows)['rows']
+        self.assertEqual([item['status'] for item in finished], ['matched', 'unreadable', 'matched'])
+        self.assertIn('approval', finished[0])
+        self.assertIn('approval', finished[2])
+        self.assertEqual(reads, ['first', 'last', 'last'])
+        self.assertEqual(self.records(), [])
+
+    def test_retry_checks_duplicate_targets_from_the_whole_batch_before_issuing_approvals(self):
+        source = recording(self.one, 'duplicate.wav')
+        gate = recording(self.one, 'slow.wav', sample=4)
+        rows = [row(source.name, legacy(source)), row(gate.name, legacy(gate)),
+                row(source.name, legacy(source, engine='Another producer'))]
+        pread = os.pread
+        now = 0
+        slow = True
+        gate_inode = gate.stat().st_ino
+
+        def timed_read(fd, length, offset):
+            nonlocal now
+            data = pread(fd, length, offset)
+            if slow and os.fstat(fd).st_ino == gate_inode:
+                now += transcript_import.PREVIEW_SECONDS
+            return data
+
+        with (mock.patch.object(os, 'pread', side_effect=timed_read),
+              mock.patch.object(transcript_import.time, 'monotonic', side_effect=lambda: now)):
+            partial = self.verb('previewTranscripts', rows=rows)['rows']
+            self.assertEqual([item['status'] for item in partial], ['matched', 'retryable', 'retryable'])
+            self.assertFalse(any('approval' in item for item in partial))
+            now, slow = 0, False
+            finished = self.verb('previewTranscripts', rows=rows)['rows']
+        self.assertEqual([item['status'] for item in finished], ['ambiguous', 'matched', 'ambiguous'])
+        self.assertTrue(all('approval' not in finished[index] for index in (0, 2)))
+        self.assertIn('approval', finished[1])
+        self.assertEqual(self.records(), [])
+
+    def test_retry_rechecks_a_completed_candidate_if_its_file_key_changed(self):
+        first = recording(self.one, 'first.wav')
+        last = recording(self.one, 'last.wav')
+        rows = [row(source.name, legacy(source)) for source in (first, last)]
+        original_stat = first.stat()
+        pread = os.pread
+        now = 0
+        slow = True
+        last_inode = last.stat().st_ino
+
+        def timed_read(fd, length, offset):
+            nonlocal now
+            data = pread(fd, length, offset)
+            if slow and os.fstat(fd).st_ino == last_inode:
+                now += transcript_import.PREVIEW_SECONDS
+            return data
+
+        with (mock.patch.object(os, 'pread', side_effect=timed_read),
+              mock.patch.object(transcript_import.time, 'monotonic', side_effect=lambda: now)):
+            partial = self.verb('previewTranscripts', rows=rows)['rows']
+            self.assertEqual([item['status'] for item in partial], ['matched', 'retryable'])
+            replacement = recording(self.base_path, 'replacement.wav', sample=4)
+            os.utime(replacement, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+            replacement.replace(first)
+            now, slow = 0, False
+            finished = self.verb('previewTranscripts', rows=rows)['rows']
+        self.assertEqual([item['status'] for item in finished], ['missing', 'matched'])
+        self.assertIn('approval', finished[1])
+        self.assertEqual(self.records(), [])
 
     def test_preview_matches_path_and_bytes_and_reports_each_refusal_without_writing(self):
         original = recording(self.one, 'talks/interview.wav')
