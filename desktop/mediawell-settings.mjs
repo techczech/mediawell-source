@@ -8,6 +8,7 @@ import { schema, commandAdapter, legacyChord, settingsWriteRule, values, inferen
 import { ArchivePreferences } from './archive-preferences.cjs';
 import { libraryData } from './mediawell-support.cjs';
 import { randomBytes } from 'node:crypto';
+import { inferenceState } from './mediawell-teaching-files.mjs';
 import { teachingDataRoots } from './mediawell-teaching.mjs';
 
 export async function readPrivateJSON(filename, max = 256 * 1024) {
@@ -37,11 +38,9 @@ export function inferenceChangeProblem(support) {
     for (const data of teachingDataRoots(support)) {
       if (['processing', 'importing', 'pausing'].includes(readGuard(path.join(data, 'desktop-job.json'))?.state)) return 'Wait for the current job or pause it before changing inference settings.';
       for (const id of ['embedding', 'transcription', 'generation']) if (readGuard(path.join(data, `desktop-model-${id}.json`))?.status === 'downloading') return 'Wait for model downloads before changing inference settings.';
-      const active = readGuard(path.join(data, 'desktop-inference-active.json'));
-      if (active?.count > 0 && Number.isSafeInteger(active.pid) && active.pid > 0) {
-        try { process.kill(active.pid, 0); return 'Wait for the current search or answer before changing inference settings.'; }
-        catch (error) { if (error.code !== 'ESRCH') throw error; }
-      }
+      const activity = inferenceState(data);
+      if (activity === 'unreadable') throw new Error('The current engine operation could not be checked.');
+      if (activity === 'active') return 'Wait for the current search or answer before changing inference settings.';
     }
   } catch { return 'The current engine operation could not be checked. Reopen MultiWell.'; }
   return null;

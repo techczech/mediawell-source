@@ -30,19 +30,27 @@ export function readBounded(filename, max) {
   finally { if (fd !== undefined) closeSync(fd); }
 }
 
-// The engine's search/answer marker, with the Settings guard's rule: a live process
-// with a positive count is active; an unreadable marker counts as active.
-export function inferenceActive(data) {
-  let fd, active;
+// The engine's search/answer marker. Only an absent marker, an explicit zero
+// count or a stale recorded PID establishes that it is idle.
+export function inferenceState(data) {
+  let fd, record;
   try {
     fd = openSync(path.join(data, 'desktop-inference-active.json'), constants.O_RDONLY | constants.O_NOFOLLOW);
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.size > 16384) return true;
-    active = JSON.parse(readFileSync(fd, 'utf8'));
-  } catch (error) { return error.code !== 'ENOENT'; }
+    if (!stat.isFile() || stat.size > 16384) return 'unreadable';
+    record = JSON.parse(readFileSync(fd, 'utf8'));
+  } catch (error) { return error.code === 'ENOENT' ? 'idle' : 'unreadable'; }
   finally { if (fd !== undefined) closeSync(fd); }
-  if (!(active?.count > 0 && Number.isSafeInteger(active.pid) && active.pid > 0)) return false;
-  try { process.kill(active.pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
+  if (!record || typeof record !== 'object' || Array.isArray(record) ||
+      !Number.isSafeInteger(record.pid) || record.pid <= 0 ||
+      !Number.isSafeInteger(record.count) || record.count < 0) return 'unreadable';
+  if (record.count === 0) return 'idle';
+  try { process.kill(record.pid, 0); return 'active'; }
+  catch (error) { return error.code === 'ESRCH' ? 'idle' : 'unreadable'; }
+}
+
+export function inferenceActive(data) {
+  return inferenceState(data) !== 'idle';
 }
 
 export async function writeExclusive(filename, data) {
