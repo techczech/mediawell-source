@@ -56,3 +56,31 @@ test('the teaching record is preserved if quarantine itself fails', async t => {
   assert.equal(await fs.readFile(path.join(folder, saved), 'utf8'), damaged);
   assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')).tried, ['research']);
 });
+
+test('an exclusive teaching state write never cleans a different writer\'s stage', async t => {
+  const support = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'mw-teaching-stage-')));
+  t.after(() => fs.rm(support, { recursive: true, force: true }));
+  const file = path.join(support, 'teaching/state.json');
+  const active = await start(support, fakeEngine().runtime, settings());
+  await active.change({ action: 'tried', chapter: 'import' });
+  const previous = await fs.readFile(file);
+  const original = fs.open;
+  const filled = 'generated owner bytes';
+  let occupied;
+  const seam = t.mock.method(fs, 'open', async (filename, flags, mode) => {
+    if (flags === 'wx' && path.basename(filename).startsWith('.state-')) {
+      occupied = filename;
+      await fs.writeFile(filename, filled, { flag: 'wx', mode: 0o600 });
+    }
+    return original(filename, flags, mode);
+  });
+  try {
+    await assert.rejects(active.change({ action: 'tried', chapter: 'research' }), { code: 'EEXIST' });
+  } finally { seam.mock.restore(); }
+  assert.ok(occupied);
+  assert.deepEqual(await fs.readFile(file), previous);
+  assert.equal(await fs.readFile(occupied, 'utf8'), filled);
+  await active.change({ action: 'tried', chapter: 'research' });
+  assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')).tried, ['import', 'research']);
+  assert.equal(await fs.readFile(occupied, 'utf8'), filled);
+});
