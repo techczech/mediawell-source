@@ -2,14 +2,17 @@
 from base64 import b64decode, b64encode
 from dataclasses import replace
 from hashlib import sha256
+import sys
+from unittest import skipUnless
 from unittest.mock import patch
 from xml.sax.saxutils import escape
 
 from PIL import Image
 
-from rag_worker.recognition import READ_TEXT, reading_citation, recognition_result
+from rag_worker.recognition import READ_TEXT, reading_citation, reading_field, recognition_result
 from rag_worker.storage import database
 from rag_worker.task_runner import find_words, handle
+from rag_worker.task_store import TaskError
 from rag_worker.vault_index import indexes
 from tests.test_page_xml_import import document
 from tests.test_task_runner import Base, ONE, TWO, VAULT, spec
@@ -42,7 +45,7 @@ class ReadingDecisionTests(Base):
         self.assertEqual(self.verb('importPageXml', path=self.import_path, xml=b64encode(xml).decode()), {'saved': True})
         return xml
 
-    def queue_run(self, text, *, path=None, page=None):
+    def queue_run(self, text, *, path=None, page=None, version='fixture-1'):
         path = path or self.run_path
         scope = {'type': 'item', 'path': path}
         if page is not None:
@@ -55,10 +58,11 @@ class ReadingDecisionTests(Base):
             self.assertEqual(request.page.page_number, page)
             return recognition_result(
                 request, text, engine='Synthetic engine', model_id=ref.id, model_name='Fixture reader',
-                model_version='fixture-1', method='engine', instruction_revision='fixture-1',
+                model_version=version, method='engine', instruction_revision='fixture-1',
             )
 
-        with patch.object(self.model, 'call', side_effect=read) as model:
+        info = replace(self.model.info(None), recognition_version=version)
+        with patch.object(self.model, 'info', return_value=info), patch.object(self.model, 'call', side_effect=read) as model:
             run_id = self.verb('run', taskId=task['id'])['runId']
             status = self.work(run_id)
         self.assertEqual((status['state'], status['done'], status['failed']), ('finished', 1, 0))
@@ -140,3 +144,99 @@ class ReadingDecisionTests(Base):
         self.assertEqual(hits[self.import_path][3], hits[self.run_path][3])
         self.assertEqual((self.one / 'page.png').read_bytes(), self.original)
         self.assertEqual((self.two / 'page.png').read_bytes(), self.original)
+
+    def test_both_decisions_refuse_a_displaced_revision_and_a_changed_original(self):
+        self.queue_xml(READING)
+        first_task, _ = self.queue_run(READING)
+        self.decide_xml()
+        self.decide_run(first_task)
+        accepted_hits = self.hits('lighthouse')
+        accepted = {path: self.committed(path)[1] for path in (self.import_path, self.run_path)}
+
+        self.queue_xml('Candidate sailboat')
+        next_task, _ = self.queue_run('Candidate sailboat', version='fixture-2')
+        for path, photo, review, decide, previous, changed in (
+            (self.import_path, self.one / 'page.png', lambda: self.item(self.import_path),
+             lambda shown: self.decide_xml(shown=shown), 'imported reading changed', 'picture changed'),
+            (self.run_path, self.two / 'page.png', lambda: self.review(next_task),
+             lambda shown: self.decide_run(next_task, shown=shown), 'record changed', 'original changed'),
+        ):
+            with self.subTest(path=path):
+                opened = review()
+                store = self.store()
+                record = store.load(path)
+                record.set_notes('Fixture note saved while Review was open')
+                store.save(record)
+                raw_before = (self.record / (path + '.md')).read_bytes()
+                with self.assertRaisesRegex(TaskError, previous):
+                    decide(opened)
+                self.assertEqual(self.committed(path), (raw_before, accepted[path]))
+
+                Image.new('RGB', (160, 100), 'black').save(photo)
+                try:
+                    with self.assertRaisesRegex(TaskError, changed):
+                        decide(review())
+                    self.assertEqual(self.committed(path), (raw_before, accepted[path]))
+                    # Search withholds the old citation while its original has different bytes.
+                    self.assertNotIn(path, self.hits('lighthouse'))
+                finally:
+                    photo.write_bytes(self.original)
+                self.assertEqual(self.hits('lighthouse'), accepted_hits)
+                self.assertEqual(self.hits('sailboat'), {})
+
+    @skipUnless(sys.platform == 'darwin', 'PDF reading bodies use the macOS PDFKit fixture')
+    def test_run_decision_refuses_a_corrupt_pending_body_and_preserves_previous_reading(self):
+        photo = self.one / 'scan.pdf'
+        Image.new('RGB', (80, 100), 'white').save(photo)
+        path = f'{ONE}/{photo.name}'
+        first_task, _ = self.queue_run('Cobalt orchid', path=path, page=1)
+        self.decide_run(first_task)
+        accepted_hits = self.hits('orchid')
+        next_task, _ = self.queue_run('Violet nasturtium', path=path, page=1, version='fixture-2')
+        shown = self.review(next_task)
+        record = self.store().load(path)
+        record_file = self.record / (path + '.md')
+        raw = record_file.read_bytes()
+        active = record.machine_entry(reading_field(1))['active']
+        pending, = record.pending_proposals()
+        shelf = self.record / '_multiwell' / 'readings' / record.meta['reading_store_id'] / 'bodies'
+        last_accepted = shelf / (active['reading_body'] + '.json')
+        accepted_bytes = last_accepted.read_bytes()
+        damaged = shelf / (pending['reading_body'] + '.json')
+        self.assertNotEqual(damaged, last_accepted)
+        invalid_bytes = b'{"text": "Unverified buttercup"}'
+        damaged.write_bytes(invalid_bytes)
+
+        with self.assertRaisesRegex(TaskError, 'reading is unavailable'):
+            self.decide_run(next_task, shown=shown)
+        self.assertEqual(record_file.read_bytes(), raw)
+        self.assertEqual(last_accepted.read_bytes(), accepted_bytes)
+        self.assertEqual(damaged.read_bytes(), invalid_bytes)
+        self.assertEqual(self.item(path, page=1)['accepted'][0]['text'], 'Cobalt orchid')
+        self.assertEqual(self.hits('orchid'), accepted_hits)
+        self.assertEqual(self.hits('nasturtium'), {})
+        self.assertEqual(self.hits('buttercup'), {})
+
+    def test_page_xml_currently_accepts_tampered_evidence_after_import(self):
+        # Characterise the difference from a digest-checked run body. PAGE XML checks its
+        # original and proposal IDs at decision time, but copies the stored XML evidence.
+        self.queue_xml(READING)
+        self.decide_xml()
+        _, previous = self.committed(self.import_path)
+        self.queue_xml('Lemon sailboat')
+        store = self.store()
+        record = store.load(self.import_path)
+        candidate, = record.pending_proposals()
+        candidate['page_xml']['bytes_base64'] = b64encode(b'broken PAGE evidence').decode()
+        old_digest = candidate['page_xml']['sha256']
+        store.save(record)
+
+        self.assertEqual(self.decide_xml(), {'saved': True, 'indexPending': False})
+        _, accepted = self.committed(self.import_path)
+        evidence = b64decode(accepted['page_xml']['bytes_base64'], validate=True)
+        self.assertEqual(evidence, b'broken PAGE evidence')
+        self.assertEqual(accepted['page_xml']['sha256'], old_digest)
+        self.assertNotEqual(sha256(evidence).hexdigest(), old_digest)
+        earlier, = self.store().load(self.import_path).earlier_readings(READ_TEXT)
+        self.assertEqual(earlier, previous)
+        self.assertEqual(set(self.hits('sailboat')), {self.import_path})
