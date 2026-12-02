@@ -338,7 +338,29 @@ const silentWav = () => {
 };
 // The player asks the engine's content route; here that address plays the silent recording instead.
 const mediaSrc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src')!;
-Object.defineProperty(HTMLMediaElement.prototype, 'src', { configurable: true, get() { return mediaSrc.get!.call(this); }, set(value: string) { mediaSrc.set!.call(this, /\/api\/browse\/items\/.+\/content/.test(value) ? silentWav() : value); } });
+let fixtureRecording: HTMLMediaElement | undefined;
+let recordingSeekedAt: number | null = null;
+let holdPlaylistRecording = false;
+let releasePlaylistRecording: (() => void) | undefined;
+const recordSeek = (event: Event) => {
+  recordingSeekedAt = (event.currentTarget as HTMLMediaElement).currentTime;
+};
+Object.defineProperty(HTMLMediaElement.prototype, 'src', {
+  configurable: true,
+  get() { return mediaSrc.get!.call(this); },
+  set(this: HTMLMediaElement, value: string) {
+    if (!/\/api\/browse\/items\/.+\/content/.test(value)) {
+      mediaSrc.set!.call(this, value);
+      return;
+    }
+    fixtureRecording = this;
+    recordingSeekedAt = null;
+    this.addEventListener('seeked', recordSeek);
+    const load = () => mediaSrc.set!.call(this, silentWav());
+    if (holdPlaylistRecording && !releasePlaylistRecording) releasePlaylistRecording = load;
+    else load();
+  },
+});
 const picsItem = (url: string) => { const m = url.match(/^\/api\/browse\/items\/([0-9a-f]{32})\/([0-9a-f]{32})\//); const held = m && locations.get(m[1]); return held ? { locationId: m![1], itemId: m![2], revision: hex(Number(BigInt('0x' + m![2]) - BigInt(held.serial * 1000)) + 1, 64), name: held.names?.[Number(BigInt('0x' + m![2]) - BigInt(held.serial * 1000))] } : null; };
 let linkInterviewTranscript = true;
 const TRANSCRIPT = '[12:20] Interviewer: Where was the footbridge?\n[12:40] Speaker: Near the second lock, I think, but I am not sure.\n[13:05] Interviewer: And the boats?';
@@ -458,6 +480,8 @@ const fixtureState = () => JSON.stringify({
   textLayers: all('.textLayer').length,
   visibleCovers: all('.mw-tile img[src^="blob:"]').length,
   coverReads: [...coverReads],
+  recordingActions: all('.rc-acts button').map(button => ({ label: button.textContent?.trim(), disabled: button.matches(':disabled') })),
+  recordingSeekedAt,
   pdfWorkers: (window as Window & { __vaultPdfWorkerTrace?: () => unknown }).__vaultPdfWorkerTrace?.(),
   previousSection: result.dataset.lastFinishedSection,
   vaultCalls: calls.slice(-6),
@@ -1155,7 +1179,23 @@ async function checks() {
   // ---- Playlists of source moments and links across media (ticket 15) ----
   await sourceSection('playlists: add a moment, a page and a picture; link two places', async () => {
     await intoPics();
-    await openHit('Interview-01.wav');
+    // The opt-in replay keeps the generated WAV at the same source boundary the
+    // ordinary fixture uses. The independent record can render before the audio.
+    holdPlaylistRecording = new URLSearchParams(location.search).has('hold-playlist-recording');
+    try {
+      await openHit('Interview-01.wav');
+      if (holdPlaylistRecording) {
+        const release = await until(() => text('.sr').includes('canal walk') && releasePlaylistRecording, 'the record beside the held recording source');
+        if (fixtureRecording?.readyState !== HTMLMediaElement.HAVE_NOTHING) throw new Error('The recording was already loaded before the held source was released.');
+        result.dataset.recordingControl = `held at media readyState ${fixtureRecording?.readyState}`;
+        release();
+        await until(() => recordingSeekedAt === MOMENT, 'the released recording seeks to its moment', 20_000);
+        result.dataset.recordingControl += `; released and seeked to ${recordingSeekedAt}`;
+      }
+    } finally {
+      holdPlaylistRecording = false;
+      releasePlaylistRecording = undefined;
+    }
     await until(() => text('.rc-time').startsWith('12:40') && text('.sr').includes('canal walk'), 'the recording at its moment', 20000);
     check(!byText('.rc-acts button', 'Add this moment to a selection'), 'in a vault the recording offers Add to playlist… instead of the disabled selection');
     await click('.rc-acts button', 'Add to playlist…');
