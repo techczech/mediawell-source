@@ -307,3 +307,17 @@ test('S6: both teaching recovery file names migrate with their precise bytes', a
   }
   assert.deepEqual(await treeDigest(legacy), before);
 });
+
+test('S6: a recovery-shaped directory cannot qualify as a saved teaching record', async t => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'teaching-recovery-migration-')));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const legacy = path.join(base, 'Archive Search'), support = path.join(base, 'MediaWell');
+  const saved = path.join(legacy, 'teaching', 'state.damaged-1780000000000-00112233445566778899aabb.json');
+  await fs.mkdir(saved, { recursive: true, mode: 0o700 });
+  await fs.writeFile(path.join(saved, 'generated.txt'), 'not a saved record', { mode: 0o600 });
+  const before = await treeDigest(legacy);
+  const { migrateLegacySupport } = await load();
+  await deferred(migrateLegacySupport({ legacy, support, version: VERSION }), 'teaching-unknown');
+  await nothingCommitted(support);
+  assert.deepEqual(await treeDigest(legacy), before);
+});
