@@ -36,3 +36,25 @@ class TranscriptCacheRecoveryTests(unittest.TestCase):
             assert result['cues'] == cues
             assert json.loads(cache.read_bytes()) == result
         """)
+
+    def test_readiness_does_not_treat_an_unusable_cache_as_ready(self):
+        self.run_engine("""
+            import json
+            from unittest.mock import patch
+            from rag_worker.desktop_jobs import required_processing_roles
+            from rag_worker.ingestion import transcribe
+
+            cache = DATA / 'transcripts' / 'recording.json'
+            cache.parent.mkdir()
+            recording = {'id': 'recording', 'sha256': 'generated-source', 'has_audio': True}
+            with database() as db:
+                db.execute("INSERT INTO recordings(id,title,path,sha256,duration,has_video,has_audio,source_name) VALUES(?,?,?,?,1,0,1,?)",
+                           ('recording', 'Invented audio', str(DATA / 'invented.wav'), 'generated-source', 'invented.wav'))
+                cache.write_text(json.dumps({'source_sha256': 'generated-source', 'engine': 'fixture', 'cues': None}))
+                assert required_processing_roles(db) == ['embedding', 'transcription']
+                valid = {'source_sha256': 'generated-source', 'engine': 'fixture', 'cues': []}
+                cache.write_text(json.dumps(valid))
+                assert required_processing_roles(db) == ['embedding']
+            with patch('rag_worker.desktop_inference.transcribe', side_effect=AssertionError('unexpected provider call')):
+                assert transcribe(recording, []) == valid
+        """)
