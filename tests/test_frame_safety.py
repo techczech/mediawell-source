@@ -127,8 +127,3 @@ class FrameSafetyTests(base.CheckedMediaTests):
                     try:
                         with self.assertRaises(Exception):cm.extract_frame({'id':'video'},1,frame)
                     finally:frame.unlink()
-
-
-class HostedEngineFailureProbe(unittest.TestCase):
-    def test_hosted_engine_reports_an_intentional_assertion_failure(self):
-        self.fail('Intentional hosted engine gate qualification failure')

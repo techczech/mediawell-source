@@ -307,8 +307,3 @@ test('the checked folder answer is its own state: unavailable has its own view a
     assert.equal((await browserPreviewDeps.fetchImage('/api/browse/items/synthetic/preview',new AbortController().signal)).size,4);
   } finally { global.fetch = saved; }
 });
-
-
-test('hosted desktop reports an intentional assertion failure', () => {
-  assert.fail('Intentional hosted desktop gate qualification failure');
-});
