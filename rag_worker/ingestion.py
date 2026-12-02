@@ -110,12 +110,22 @@ def transcribe(recording, asr, cancelled=None):
     return result
 
 
+def read_cached_transcript(path, sha256):
+    try:
+        cached = json.loads(path.read_bytes())
+    except (FileNotFoundError, ValueError):
+        return None
+    if (isinstance(cached, dict) and cached.get("source_sha256") == sha256 and
+            isinstance(cached.get("engine"), str) and isinstance(cached.get("cues"), list)):
+        return cached
+    return None
+
+
 def _transcribe(recording, asr, bound, cancelled):
     path = DATA / "transcripts" / f"{recording['id']}.json"
-    if path.exists():
-        cached = json.loads(path.read_text())
-        if cached["source_sha256"] == recording["sha256"]:
-            return cached
+    cached = read_cached_transcript(path, recording["sha256"])
+    if cached is not None:
+        return cached
     if not recording["has_audio"]:
         cues = []
         engine = "No audio track — visual index only"

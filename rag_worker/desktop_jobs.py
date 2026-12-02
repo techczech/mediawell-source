@@ -20,10 +20,14 @@ IDLE = {"state": "idle", "phase": "", "completed": 0, "queued": 0}
 
 
 def required_processing_roles(db):
+    from .ingestion import read_cached_transcript
     rows = db.execute(f"SELECT id,sha256 FROM recordings WHERE has_audio=1 AND ({PENDING_PREDICATE})").fetchall()
     for row in rows:
-        cached = read_json(DATA / 'transcripts' / (row['id'] + '.json'), {})
-        if not isinstance(cached, dict) or cached.get('source_sha256') != row['sha256']:
+        try:
+            cached = read_cached_transcript(DATA / 'transcripts' / (row['id'] + '.json'), row['sha256'])
+        except OSError:
+            cached = None
+        if cached is None:
             return ['embedding', 'transcription']
     return ['embedding']
 
