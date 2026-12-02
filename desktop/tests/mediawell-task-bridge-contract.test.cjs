@@ -64,7 +64,7 @@ test('task bridge surfaces and their policies match the contract', async () => {
   const grantRecheck = entries.filter(([, entry]) => entry.grantRecheck).map(([verb]) => verb);
   const recordPlace = entries.filter(([, entry]) => entry.recordPlace).map(([verb]) => verb);
 
-  const engine = JSON.parse(execFileSync(path.join(root, '.build/engine-tests/bin/python'), ['-B', '-c', [
+  const engine = JSON.parse(execFileSync(path.join(root, '.venv/bin/python'), ['-B', '-c', [
     'import json',
     'from rag_worker.task_runner import VERBS, READ_ONLY_VERBS, RECORD_VERBS',
     'print(json.dumps({"verbs": sorted(VERBS), "lockFree": sorted(READ_ONLY_VERBS), "recordPlace": sorted(RECORD_VERBS)}))',

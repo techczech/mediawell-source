@@ -2,10 +2,11 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const root = path.resolve(__dirname, '../..');
-const fixture = async fn => { const dir = await fs.mkdtemp(path.join(root, '.build/r-')); try { await fn(dir); } finally { await fs.rm(dir, { recursive: true, force: true }); } };
+const fixture = async fn => { const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'mw-r-'))); try { await fn(dir); } finally { await fs.rm(dir, { recursive: true, force: true }); } };
 const cli = (support, args) => new Promise((resolve, reject) => {
   const child = spawn(process.execPath, ['desktop/mediawell-cli.mjs', 'content', ...args], { cwd: root, env: { ...process.env, MEDIAWELL_SUPPORT: support } });
   let stdout='', stderr=''; child.stdout.on('data', c=>stdout+=c); child.stderr.on('data', c=>stderr+=c);

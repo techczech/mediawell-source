@@ -16,7 +16,7 @@ test('task-bound real planner and installer retain downloads, activate explicitl
    return spawn(exe,args,safe);
  };
  async function stop(){if(engine&&engine.exitCode===null){engine.kill('SIGTERM');await once(engine,'exit');assert.equal(engine.exitCode,0,output);}engine=null;}
- async function boot(){engine=spawn(path.join(root,'.build/engine-tests/bin/python'),['-B',path.join(__dirname,'fixtures/preparation-engine.py')],{cwd:root,env:{...env,SESSION_SEARCH_TOKEN:runtime.token},detached:true,stdio:['ignore','pipe','pipe']});engine.stdout.on('data',x=>output+=x);engine.stderr.on('data',x=>output+=x);await wait(async()=>{if(engine.exitCode!==null)throw Error(output);try{return(await runtime.request('/api/recordings')).ok;}catch{return false;}});}
+ async function boot(){engine=spawn(path.join(root,'.venv/bin/python'),['-B',path.join(__dirname,'fixtures/preparation-engine.py')],{cwd:root,env:{...env,SESSION_SEARCH_TOKEN:runtime.token},detached:true,stdio:['ignore','pipe','pipe']});engine.stdout.on('data',x=>output+=x);engine.stderr.on('data',x=>output+=x);await wait(async()=>{if(engine.exitCode!==null)throw Error(output);try{return(await runtime.request('/api/recordings')).ok;}catch{return false;}});}
  runtime.request=(route,options={})=>fetch('http://127.0.0.1:19891'+route,{method:options.method,headers:{Authorization:'Bearer '+runtime.token,Origin:'http://127.0.0.1:19891','Content-Type':'application/json'},...(options.body?{body:JSON.stringify(options.body)}:{})});
  runtime.environmentState=()=>({...runtime.selection,identity:runtime.selection.identity||'fixture-base'});
  runtime.stopEngine=stop;runtime.update=(status)=>{runtime.state={status};runtimeEvents.emit('state');};

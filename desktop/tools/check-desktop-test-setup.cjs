@@ -1,0 +1,51 @@
+'use strict';
+const fs = require('node:fs');
+const path = require('node:path');
+const root = path.resolve(__dirname, '../..');
+
+function accessible(file, mode = fs.constants.R_OK) {
+  try {
+    fs.accessSync(path.resolve(root, file), mode);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const missing = [];
+if (!accessible('node_modules/@app-patterns/commands/package.json')) {
+  missing.push('Desktop npm dependencies. Run npm ci --ignore-scripts.');
+}
+try {
+  const electron = require(path.join(root, 'node_modules/electron'));
+  if (!accessible(electron, fs.constants.X_OK)) throw new Error('Missing executable');
+} catch {
+  missing.push('Pinned Electron executable. Run npm run desktop:electron.');
+}
+if (!['typescript', 'esbuild'].every(name => accessible(`web/node_modules/${name}/package.json`))) {
+  missing.push('Web npm dependencies. Run npm --prefix web ci --ignore-scripts.');
+}
+if (!accessible('.venv/bin/python', fs.constants.X_OK)) {
+  missing.push('Python test environment. Run uv sync --frozen.');
+}
+
+const runtime = 'desktop/resources/runtime';
+const tools = ['python/bin/python3', 'bin/uv', 'bin/ffmpeg', 'bin/ffprobe'];
+if (!tools.every(tool => accessible(`${runtime}/${tool}`, fs.constants.X_OK)) ||
+    !['manifest-runtime.json', 'base-engine/manifest-base-engine.json'].every(file => accessible(`${runtime}/${file}`))) {
+  missing.push('Bundled runtime. Stage a matching runtime or run python3 scripts/build_desktop_runtime.py --runtime-only.');
+}
+if (!accessible('desktop/resources/engine/requirements-desktop.txt')) {
+  missing.push('Staged engine export. Run npm --prefix web run build, then python3 scripts/build_desktop_runtime.py --engine-only.');
+}
+const settings = ['settings.html', 'mediawell-settings-preload.cjs', 'mediawell-settings-window.js', 'mediawell-settings-window.css'];
+if (!settings.every(file => accessible(`desktop/dist/${file}`))) {
+  missing.push('Built desktop Settings bundle. Run npm run desktop:build-shell.');
+}
+if (missing.length) {
+  console.error('Desktop tests need these checkout inputs:');
+  for (const item of missing) console.error(`- ${item}`);
+  process.exitCode = 1;
+} else {
+  fs.mkdirSync(path.join(root, '.build'), { recursive: true });
+}
