@@ -285,3 +285,21 @@ test('N4: a tracked example and an untracked one MediaWell adopts both migrate a
     await usable(support, 'e'.repeat(32));
   }, { prepare: legacy => fs.rm(path.join(legacy, 'teaching/state.json')) });
 });
+
+test('S6: both teaching recovery file names migrate with their precise bytes', async () => {
+  const recoveries = {
+    'state.damaged-1780000000000.json': '{"legacy recovery":',
+    'state.damaged-1780000000000-00112233445566778899aabb.json': '{"current recovery":',
+  };
+  await fixture(async ({ support, migrate, unchangedLegacy }) => {
+    assert.equal((await migrate()).outcome, 'migrated');
+    for (const [name, bytes] of Object.entries(recoveries)) {
+      assert.equal(await fs.readFile(path.join(support, 'teaching', name), 'utf8'), bytes);
+    }
+    await unchangedLegacy();
+  }, { prepare: async legacy => {
+    for (const [name, bytes] of Object.entries(recoveries)) {
+      await fs.writeFile(path.join(legacy, 'teaching', name), bytes, { mode: 0o600 });
+    }
+  } });
+});
