@@ -17,7 +17,8 @@ if (!accessible('node_modules/@app-patterns/commands/package.json')) {
   missing.push('Desktop npm dependencies. Run npm ci --ignore-scripts.');
 }
 try {
-  if (!accessible(require('electron'), fs.constants.X_OK)) throw new Error('Missing executable');
+  const electron = require(path.join(root, 'node_modules/electron'));
+  if (!accessible(electron, fs.constants.X_OK)) throw new Error('Missing executable');
 } catch {
   missing.push('Pinned Electron executable. Run npm run desktop:electron.');
 }
