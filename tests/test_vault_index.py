@@ -381,8 +381,11 @@ class CatalogueCopy(unittest.TestCase):
 
         catalogue_copy.backup(self.source, self.target)
         prior = Path(self.target).read_bytes()
-        with sqlite3.connect(self.source) as original:
+        original = sqlite3.connect(self.source, isolation_level=None)
+        try:
             original.execute("UPDATE future_table SET value=x'70'")
+        finally:
+            original.close()
         before = Path(self.source).read_bytes()
 
         with patch.object(catalogue_copy, '_sync', side_effect=OSError(ENOSPC, 'fixture refuses to sync the new catalogue')):
@@ -396,6 +399,32 @@ class CatalogueCopy(unittest.TestCase):
         db = sqlite3.connect(self.target)
         try:
             self.assertEqual(db.execute('SELECT value FROM future_table').fetchone()[0], b'p')
+        finally:
+            db.close()
+        self.assertEqual(sorted(p.name for p in self.new.iterdir()), ['frames', 'session-search.sqlite3'])
+
+    def test_repeat_backup_leaves_a_previous_write_ahead_log_with_its_catalogue(self):
+        catalogue_copy.backup(self.source, self.target)
+        previous = sqlite3.connect(self.target, isolation_level=None)
+        wal = Path(self.target + '-wal')
+        try:
+            previous.execute('PRAGMA journal_mode=WAL')
+            previous.execute('PRAGMA wal_autocheckpoint=0')
+            previous.execute("UPDATE future_table SET value=x'80'")
+            before = [Path(self.target).read_bytes(), wal.read_bytes()]
+            self.assertGreater(len(before[1]), 0)
+
+            with self.assertRaisesRegex(Refused, 'database-busy'):
+                catalogue_copy.backup(self.source, self.target)
+            self.assertEqual([Path(self.target).read_bytes(), wal.read_bytes()], before)
+            self.assertEqual(previous.execute('SELECT value FROM future_table').fetchone()[0], b'\x80')
+        finally:
+            previous.close()
+
+        catalogue_copy.backup(self.source, self.target)
+        db = sqlite3.connect(self.target)
+        try:
+            self.assertEqual(db.execute('SELECT value FROM future_table').fetchone()[0], b'\0')
         finally:
             db.close()
         self.assertEqual(sorted(p.name for p in self.new.iterdir()), ['frames', 'session-search.sqlite3'])
