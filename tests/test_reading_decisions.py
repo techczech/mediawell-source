@@ -52,7 +52,7 @@ class ReadingDecisionTests(Base):
 
         def read(ref, request):
             self.assertEqual(request.page.source_revision, expected_original)
-            self.assertEqual(request.page.page, page)
+            self.assertEqual(request.page.page_number, page)
             return recognition_result(
                 request, text, engine='Synthetic engine', model_id=ref.id, model_name='Fixture reader',
                 model_version='fixture-1', method='engine', instruction_revision='fixture-1',
