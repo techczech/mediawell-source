@@ -18,12 +18,8 @@ class DesktopJobRecordShapeTests(unittest.TestCase):
             model.write_bytes(b'null')
             manager = JobManager()
             try:
-                try:
-                    manager.claim()
-                except TypeError as error:
-                    assert 'unsupported operand type' in str(error), error
-                else:
-                    raise AssertionError('the malformed job did not stop recovery')
+                manager.claim()
+                assert manager.job()['state'] == 'idle'
                 assert job.read_bytes() == b'[]'
                 assert model.read_bytes() == b'null'
             finally:
