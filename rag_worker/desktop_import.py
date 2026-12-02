@@ -32,6 +32,8 @@ def cleanup_extractions():
             continue
         marker = directory / EXTRACTION_MANIFEST
         manifest = read_json(marker, {})
+        if not isinstance(manifest, dict):
+            continue
         names = manifest.get("files", [])
         if manifest.get("format") != "archive-search-extraction/1" or not isinstance(names, list) or len(names) > MAX_FILES:
             continue

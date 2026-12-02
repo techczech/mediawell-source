@@ -7,10 +7,10 @@ import test_desktop_engine as engine_tests
 class ImportRecoveryTests(unittest.TestCase):
     run_engine = engine_tests.DesktopEngineTests.run_engine
 
-    def test_startup_refuses_a_non_object_extraction_manifest_on_main(self):
+    def test_unrecognised_manifest_does_not_block_a_new_import(self):
         self.run_engine("""
             from PIL import Image
-            from rag_worker.desktop_import import EXTRACTION_MANIFEST
+            from rag_worker.desktop_import import EXTRACTION_MANIFEST, import_sources
             from rag_worker.desktop_jobs import JobManager
 
             directory = DATA / 'imports' / '.extract-interrupted'
@@ -25,14 +25,14 @@ class ImportRecoveryTests(unittest.TestCase):
 
             manager = JobManager()
             try:
-                try:
-                    manager.claim()
-                except AttributeError as error:
-                    assert "'list' object has no attribute 'get'" in str(error), error
-                else:
-                    raise AssertionError('Recovery unexpectedly accepted the saved extraction state')
+                manager.claim()
+                preview = import_sources([str(picture)], preview=True)
+                assert preview['imported'] == 1, preview
+                result = import_sources([str(picture)], expected=preview)
+                assert result['imported'] == 1, result
                 with database() as db:
-                    assert db.execute('SELECT count(*) FROM recordings').fetchone()[0] == 0
+                    rows = db.execute('SELECT path, status FROM recordings').fetchall()
+                    assert [tuple(row) for row in rows] == [(str(picture.resolve()), 'pending')]
             finally:
                 manager.close()
             assert marker.read_bytes() == b'[]'
