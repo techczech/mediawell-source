@@ -507,7 +507,8 @@ async function main() {
 }
 // The Files-to-PDF journey waits on a real PDF.js worker too. Chrome's virtual clock can
 // exhaust the renderer's page deadlines before that worker has had time on the CPU.
-async function checkVault(pageUrl, profile) {
+async function checkVault(pageUrl, profile, { trace = false } = {}) {
+  const { installVaultPdfWorkerTrace } = require('./fixtures/vault-pdf-worker-trace.cjs');
   const chrome = await browser(profile, ['--allow-file-access-from-files']);
   const diagnostics = () => {
     const messages = chrome.events.flatMap(({ method, params }) => {
@@ -523,7 +524,12 @@ async function checkVault(pageUrl, profile) {
     });
     return messages.slice(-8).map(message => `Browser: ${message.slice(0, 500)}`).join('\n');
   };
+  const progress = () => chrome.evaluate(`JSON.stringify({
+    ...document.getElementById('result')?.dataset,
+    pdfWorkers: window.__vaultPdfWorkerTrace?.(),
+  })`).catch(() => '');
   try {
+    await chrome.page('Page.addScriptToEvaluateOnNewDocument', { source: `(${installVaultPdfWorkerTrace})()` });
     await chrome.page('Page.navigate', { url: pageUrl });
     const result = await chrome.until(`(() => {
       const node = document.getElementById('result');
@@ -531,8 +537,9 @@ async function checkVault(pageUrl, profile) {
     })()`, 'Vault renderer fixture', 120_000);
     const detail = /^PASS(?: \d+)?$/.test(result) ? '' : diagnostics();
     process.stdout.write([result, detail].filter(Boolean).join('\n') + '\n');
+    if (trace) process.stderr.write(`Vault trace: ${await progress()}\n`);
   } catch (error) {
-    const active = await chrome.evaluate(`JSON.stringify(document.getElementById('result')?.dataset)`).catch(() => '');
+    const active = await progress();
     throw new Error([error.message, active && `Fixture progress: ${active}`, diagnostics()].filter(Boolean).join('\n'), { cause: error });
   } finally {
     chrome.stop();
@@ -540,7 +547,7 @@ async function checkVault(pageUrl, profile) {
 }
 
 const entry = process.argv[2] === '--check-vault'
-  ? checkVault(process.argv[3], process.argv[4])
+  ? checkVault(process.argv[3], process.argv[4], { trace: process.argv[5] === '--trace-vault' })
   : main();
 entry.then(() => electron?.app.exit(0), error => {
   process.stderr.write(error.stack + '\n');

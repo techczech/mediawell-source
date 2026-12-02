@@ -456,6 +456,10 @@ const fixtureState = () => JSON.stringify({
   pdfCaption: text('.do-cap'),
   pdfError: text('.do-broken').slice(0, 180),
   textLayers: all('.textLayer').length,
+  visibleCovers: all('.mw-tile img[src^="blob:"]').length,
+  coverReads: [...coverReads],
+  pdfWorkers: (window as Window & { __vaultPdfWorkerTrace?: () => unknown }).__vaultPdfWorkerTrace?.(),
+  previousSection: result.dataset.lastFinishedSection,
   vaultCalls: calls.slice(-6),
   fileCalls: files.calls.slice(-6),
 });
@@ -550,9 +554,13 @@ const scenes: Record<string, () => Promise<void>> = {
 // ---- Assertions ----
 const failures: string[] = [];
 let passed = 0;
+const fail = (section: string, detail: string) => {
+  result.dataset.firstFailedSection ??= section;
+  failures.push(`${section}: ${detail}`);
+};
 const check = (ok: unknown, what: string) => {
   if (ok) passed++;
-  else failures.push(`${result.dataset.section ?? 'pure checks'}: ${what}\n${fixtureState()}`);
+  else fail(result.dataset.section ?? 'pure checks', `${what}\n${fixtureState()}`);
 };
 const same = (got: unknown, want: unknown, what: string) => check(JSON.stringify(got) === JSON.stringify(want), `${what}: got ${JSON.stringify(got)}, wanted ${JSON.stringify(want)}`);
 const toHome = async () => { if (q('.vf-modal')) document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })); const back = q('.aw-back'); if (back && !q('.vs-name')) { back.click(); await delay(50); } };
@@ -569,8 +577,9 @@ const section = async (name: string, run: () => Promise<void>) => {
     Object.assign(faults, { busyGrant: false, refuseCreate: '', openFails: false, listFails: false, relocateTo: '' });
     await run();
   } catch (error) {
-    failures.push(`${name}: ${error instanceof Error ? error.stack ?? error.message : error}`);
+    fail(name, error instanceof Error ? error.stack ?? error.message : String(error));
   } finally {
+    result.dataset.lastFinishedSection = name;
     delete result.dataset.section;
   }
 };
