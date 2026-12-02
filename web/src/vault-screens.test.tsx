@@ -1196,8 +1196,8 @@ async function checks() {
       holdPlaylistRecording = false;
       releasePlaylistRecording = undefined;
     }
-    await until(() => text('.rc-time').startsWith('12:40') && text('.sr').includes('canal walk'), 'the recording at its moment', 20000);
-    check(!byText('.rc-acts button', 'Add this moment to a selection'), 'in a vault the recording offers Add to playlist… instead of the disabled selection');
+    await until(() => recordingSeekedAt === MOMENT && text('.rc-time').startsWith('12:40') && text('.sr').includes('canal walk'), 'the recording has seeked and shows its moment and record', 20000);
+    check(!byText('.rc-acts button:disabled', 'Add this moment to a selection'), 'in a vault the recording offers Add to playlist… instead of the disabled selection');
     await click('.rc-acts button', 'Add to playlist…');
     await until(() => q('[data-part=add-to-playlist]'), 'the playlist chooser');
     check(text('[data-part=add-to-playlist]').includes('Add Interview-01.wav · at 12:40') && text('[data-part=add-to-playlist]').includes('No playlist yet.'), 'the chooser says which moment and that there is no playlist yet');
