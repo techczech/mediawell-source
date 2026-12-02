@@ -36,6 +36,14 @@ let runtime, shell, window;
 
 async function run() {
   app.dock?.hide();
+  const engine = path.join(await fs.realpath(resources), 'engine');
+  const index = path.join(engine, 'web/dist/index.html');
+  const freshRenderer = await fs.readFile(index).catch(error => {
+    throw new Error(`Fresh Selection renderer build is missing or unreadable: ${index}`, { cause: error });
+  });
+  for (const file of [index, path.join(engine, 'rag_worker/storage.py')]) {
+    assert.equal(await fs.realpath(file), file, 'Stage the fresh renderer and its engine together without symlinks.');
+  }
   const support = path.join(scratch, 'support');
   const folder = path.join(scratch, 'media');
   const record = path.join(scratch, 'record');
@@ -110,6 +118,12 @@ async function run() {
   await runtime.initialise();
   await runtime.start();
   assert.equal(runtime.state.status, 'ready', JSON.stringify(runtime.state));
+  const served = await fetch(runtime.origin + '/', {
+    headers: { Authorization: `Bearer ${runtime.token}`, Origin: runtime.origin },
+    redirect: 'error', signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(served.status, 200, 'The journey engine must serve the fresh renderer.');
+  assert.deepEqual(Buffer.from(await served.arrayBuffer()), freshRenderer, 'The served renderer differs from the fresh build.');
   const make = async (name, source, records) => {
     chosen = source;
     const { picks } = await shell.vaults.chooseFolders();
@@ -151,8 +165,9 @@ async function run() {
       await input('[aria-label="New selection name"]', name);
       await click('[data-part="add-to-selection"] button', 'Create and add');
     } else await click('[data-part="add-to-selection"] .pl-choice', 'Harbour study');
-    await wait(`!document.querySelector('[data-part="add-to-selection"]') &&
-      [...document.querySelectorAll('[role=status]')].some(e=>e.textContent.includes('Added to Harbour study.'))`, 'saved reference');
+    await wait(`document.querySelector('[data-part="name"] b')?.textContent === 'Harbour study'`, 'saved reference opens the Selection');
+    await click('button', 'Back to Harbour research');
+    await wait(`document.querySelectorAll('.mw-tile').length === ${Object.keys(files).length}`, 'back at the folder');
   };
   const cli = id => promisify(execFile)(process.env.MW_SELECTION_TEST_NODE || 'node',
     [path.join(root, 'desktop/mediawell-library-cli.mjs'), 'selections', id, '--support', support]);
@@ -178,22 +193,25 @@ async function run() {
   await assert.rejects(cli(second.vaultId), /vault|access|open/i);
   await click('.mw-tile', 'Harbour.png');
   await add('.ph-acts button', 'Add to a selection', 'Harbour study', 'add-photo');
-  await click('button', 'Back to Harbour research');
   await click('.mw-tile', 'Report.pdf');
   await wait(`document.querySelector('.do-cap')?.textContent.includes('page 1 of 3')`, 'PDF page one');
   await add('.do-acts button', 'Add to a selection', null, 'add-page');
+  await click('.mw-tile', 'Report.pdf');
+  await wait(`document.querySelector('.do-cap')?.textContent.includes('page 1 of 3')`, 'PDF page one again');
   await click('.do-acts button', 'Show figures');
   await wait(`document.querySelectorAll('.do-figure').length >= 2`, 'checked PDF figures');
   await add('.do-figures li:nth-child(2) button', 'Add to a selection', null, 'add-figure');
-  await click('button', 'Back to Harbour research');
   await click('.mw-tile', 'Interview.wav');
   await add('.rc-acts button', 'Add this moment to a selection', null, 'add-moment');
-  await click('button', 'Back to Harbour research');
-  await click('.vf-places button', 'Explore');
-  await click('button', 'File names');
-  await input('input[aria-label=Find]', 'Report');
-  await click('.mx-ex-find button', 'Search');
+  const findReport = async () => {
+    await click('.vf-places button', 'Explore');
+    await click('button', 'File names');
+    await input('input[aria-label=Find]', 'Report');
+    await click('.mx-ex-find button', 'Search');
+  };
+  await findReport();
   await add('.mx-hit button', 'Add to a selection', null, 'add-find');
+  await findReport();
 
   // Hold the live source check until the renderer switched. It cannot subsequently save.
   await click('.mx-hit button', 'Add to a selection');
