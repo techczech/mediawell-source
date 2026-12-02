@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from contextvars import ContextVar
 
@@ -111,9 +112,15 @@ def initialise():
 
 def write_json(path: Path, value):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(path.suffix + ".tmp")
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2))
-    temp.replace(path)
+    payload = json.dumps(value, ensure_ascii=False, indent=2)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=path.parent)
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(payload)
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def progress(**fields):
