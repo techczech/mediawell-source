@@ -76,3 +76,44 @@ class ImportRecoveryTests(unittest.TestCase):
             assert (unknown / 'keep.png').read_bytes() == original
             assert picture.read_bytes() == original
         """)
+
+    def test_a_refused_marker_removal_does_not_abort_other_recovery_or_import(self):
+        self.run_engine("""
+            from PIL import Image
+            from unittest.mock import patch
+            from rag_worker.desktop_import import EXTRACTION_MANIFEST, import_sources
+            from rag_worker.desktop_jobs import JobManager
+
+            root = DATA / 'imports'
+            blocked = root / '.extract-keep-marker'
+            orphaned = root / '.extract-remove-orphan'
+            for folder in (blocked, orphaned):
+                folder.mkdir(parents=True)
+            marker = blocked / EXTRACTION_MANIFEST
+            raw = b'{"format":"archive-search-extraction/1","files":[]}'
+            marker.write_bytes(raw)
+            other_marker = orphaned / EXTRACTION_MANIFEST
+            other_marker.write_bytes(b'{"format":"archive-search-extraction/1","files":["orphan.png"]}')
+            orphan = orphaned / 'orphan.png'
+            orphan.write_bytes(b'generated unreferenced import bytes')
+            source = DATA / 'generated.png'
+            Image.new('RGB', (2, 2), 'blue').save(source)
+            before = source.read_bytes()
+            unlink = Path.unlink
+
+            def refuse_one_marker(path, *args, **kwargs):
+                if path == marker:
+                    raise PermissionError('fixture refuses marker removal')
+                return unlink(path, *args, **kwargs)
+
+            manager = JobManager()
+            try:
+                with patch.object(Path, 'unlink', refuse_one_marker):
+                    manager.claim()
+                    assert import_sources([str(source)])['imported'] == 1
+            finally:
+                manager.close()
+            assert marker.read_bytes() == raw
+            assert not orphan.exists() and not other_marker.exists()
+            assert source.read_bytes() == before
+        """)
