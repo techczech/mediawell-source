@@ -29,14 +29,51 @@ def load(operation_id):
     return dict(row)
 
 
+_PLAN_CHANGED = "Task plan changed. Review the selection and destination again."
+
+
 def _receipt_object(raw):
     try:
         value = json.loads(raw)
     except (TypeError, ValueError, RecursionError):
         value = None
     if not isinstance(value, dict):
-        raise DesktopError('Task plan changed. Review the selection and destination again.')
+        raise DesktopError(_PLAN_CHANGED)
     return value
+
+
+def _receipt_snapshot(raw):
+    from .desktop_models import CATALOGUE, PACKAGE_GROUPS
+
+    snapshot = _receipt_object(raw)
+    sources = snapshot.get('sources')
+    roles = snapshot.get('roles')
+    destinations = snapshot.get('destinations')
+    models = snapshot.get('models', {})
+    if (not isinstance(sources, list) or any(
+            not isinstance(source, dict) or not isinstance(source.get('id'), str)
+            for source in sources)
+            or not isinstance(roles, list) or any(
+                not isinstance(role, str) or role not in CATALOGUE or role not in PACKAGE_GROUPS
+                for role in roles)
+            or not isinstance(destinations, dict)
+            or not isinstance(models, dict)):
+        raise DesktopError(_PLAN_CHANGED)
+    for role in roles:
+        destination = destinations.get(role)
+        if (not isinstance(destination, dict) or not isinstance(destination.get('provider'), str)
+                or (role in models and not isinstance(models[role], dict))):
+            raise DesktopError(_PLAN_CHANGED)
+    return snapshot
+
+
+def _receipt_outcome(raw):
+    outcome = _receipt_object(raw)
+    for field in ('completedIds', 'failedIds'):
+        ids = outcome.get(field, [])
+        if not isinstance(ids, list) or any(not isinstance(ident, str) for ident in ids):
+            raise DesktopError(_PLAN_CHANGED)
+    return outcome
 
 
 def capture(ids):
@@ -85,10 +122,10 @@ def plan(ids):
 
 def validate(operation_id):
     row = load(operation_id)
-    snapshot = _receipt_object(row['snapshot'])
-    _receipt_object(row['outcome'])
+    snapshot = _receipt_snapshot(row['snapshot'])
+    _receipt_outcome(row['outcome'])
     if capture([s['id'] for s in snapshot['sources']]) != snapshot:
-        raise DesktopError('Task plan changed. Review the selection and destination again.')
+        raise DesktopError(_PLAN_CHANGED)
     return snapshot
 
 
@@ -112,7 +149,7 @@ def reconcile(operation_id, *, publish_state=None, expected=None, failed_ids=Non
         db.execute('BEGIN IMMEDIATE')
         row = dict(db.execute('SELECT * FROM selected_task_operations WHERE operation_id=?', (operation_id,)).fetchone())
         require_compatible(db, snapshot=snapshot['index'])
-        previous = _receipt_object(row['outcome'])
+        previous = _receipt_outcome(row['outcome'])
         completed = []
         for source in snapshot['sources']:
             found = db.execute(f"SELECT id FROM recordings WHERE id=? AND sha256=? AND NOT ({PENDING_PREDICATE}) AND EXISTS (SELECT 1 FROM passages WHERE recording_id=recordings.id AND (text_vector IS NOT NULL OR frame_vector IS NOT NULL))", (source['id'], source['sha256'])).fetchone()
@@ -143,15 +180,15 @@ def requirements(snapshot):
 
 def status(operation_id):
     row=load(operation_id)
-    snapshot = _receipt_object(row['snapshot'])
-    outcome = _receipt_object(row['outcome'])
+    snapshot = _receipt_snapshot(row['snapshot'])
+    outcome = _receipt_outcome(row['outcome'])
     current_runtime = snapshot.get('runtime') == runtime_binding()
     if current_runtime and row['state'] == 'reviewed':
         validate(operation_id)
     if current_runtime and row['state'] in {'complete','paused','failed','cancelled'}:
         reconcile(operation_id, publish_state=row['state'], expected=row)
         row = load(operation_id)
-        outcome = _receipt_object(row['outcome'])
+        outcome = _receipt_outcome(row['outcome'])
     return dict(operationId=operation_id,state=(row['state'] if current_runtime or row['state'] in {'complete','cancelled'} else 'paused'),catalogueIds=[s['id'] for s in snapshot['sources']],
                 attempts=row['attempts'],requirements=requirements(snapshot),destinations=snapshot['destinations'],outcome=outcome,
                 unavailable=['ocr','documents'],estimatedBytes=None)
@@ -162,8 +199,8 @@ def action(manager, operation_id, action):
     with manager.lock:
         manager.require_open()
         row=load(operation_id)
-        snapshot = _receipt_object(row['snapshot'])
-        outcome = _receipt_object(row['outcome'])
+        snapshot = _receipt_snapshot(row['snapshot'])
+        outcome = _receipt_outcome(row['outcome'])
         if action=='status':
             manager.reap()
             if snapshot.get('runtime') == runtime_binding() and row['state']=='running' and not (manager.busy() and manager.job().get('task_operation_id')==operation_id):
@@ -173,7 +210,7 @@ def action(manager, operation_id, action):
         if action in {'pause','cancel'}:
             if active:
                 manager.stop() if action=='cancel' else manager.pause()
-            if action=='cancel': transition(operation_id,'cancelled',**_receipt_object(load(operation_id)['outcome']))
+            if action=='cancel': transition(operation_id,'cancelled',**_receipt_outcome(load(operation_id)['outcome']))
             elif not active and row['state']=='running': transition(operation_id,'paused',**outcome)
             return status(operation_id)
         if action not in {'start','resume'}:
