@@ -157,9 +157,10 @@ class VaultFile {
     await fs.mkdir(this.directory, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw new BrowseRefused(UNSAVED); });
     await this.#directory();
     const temporary = path.join(this.directory, `.vaults-${randomBytes(12).toString('hex')}.tmp`);
-    let file, folder, durable = true;
+    let file, folder, durable = true, ownedStage = false;
     try {
       file = await fs.open(temporary, 'wx', 0o600);
+      ownedStage = true;
       await file.writeFile(bytes);
       await file.sync();
       await file.close();
@@ -167,7 +168,7 @@ class VaultFile {
       await fs.rename(temporary, this.filename);
     } catch {
       await file?.close().catch(() => {});
-      await fs.rm(temporary, { force: true }).catch(() => {});
+      if (ownedStage) await fs.rm(temporary, { force: true }).catch(() => {});
       throw new BrowseRefused(UNSAVED);
     }
     try {
