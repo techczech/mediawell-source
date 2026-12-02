@@ -23,9 +23,9 @@ test('a nested migration receipt write gets its own temporary file', async t => 
     return rename(from, to);
   });
   try {
-    await assert.rejects(replacePrivate(receipt, '{"state":"outer"}'), { code: 'EEXIST' });
-    assert.deepEqual(seen, [receipt + '.' + process.pid + '.tmp']);
-    assert.equal(await fs.readFile(receipt, 'utf8'), '{"state":"original"}');
+    await replacePrivate(receipt, '{"state":"outer"}');
+    assert.notEqual(seen[0], seen[1]);
+    assert.equal(await fs.readFile(receipt, 'utf8'), '{"state":"outer"}');
     assert.deepEqual(await fs.readdir(directory), ['migration.json']);
   } finally {
     swap.mock.restore();
