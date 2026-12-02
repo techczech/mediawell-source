@@ -39,18 +39,26 @@ def digest_at(parent, name, watch=lambda: None):
         return digest.hexdigest()
 
 
-def write_json(envelope, name, entries):
-    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=envelope)
+def _open_json(envelope, name):
+    return os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=envelope)
+
+
+def _write_json(fd, entries):
     with os.fdopen(fd, 'w') as output:
         json.dump(entries, output, ensure_ascii=False)
         output.flush()
         _fsync(output.fileno())
 
 
+def write_json(envelope, name, entries):
+    _write_json(_open_json(envelope, name), entries)
+
+
 def replace_json(envelope, name, entries):
     temporary = '.save-' + token_hex(16)
+    fd = _open_json(envelope, temporary)
     try:
-        write_json(envelope, temporary, entries)
+        _write_json(fd, entries)
         os.replace(temporary, name, src_dir_fd=envelope, dst_dir_fd=envelope)
         _fsync(envelope)
     finally:
