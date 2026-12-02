@@ -15,12 +15,16 @@ test('a repeated recovery timestamp preserves both damaged teaching records', as
   const time = t.mock.method(Date, 'now', () => clock);
   const prior = path.join(folder, 'state.damaged-' + clock + '.json');
   await fs.writeFile(prior, 'earlier saved recovery');
-  await fs.writeFile(path.join(folder, 'state.json'), '{"damaged current":');
+  const originals = ['{"damaged current":', '{"second damaged":'];
   try {
-    const teaching = await start(support, fakeEngine().runtime, settings());
-    assert.equal((await teaching.state()).project, 'library');
-    assert.equal(await fs.readFile(prior, 'utf8'), '{"damaged current":');
+    for (const bytes of originals) {
+      await fs.writeFile(path.join(folder, 'state.json'), bytes);
+      const teaching = await start(support, fakeEngine().runtime, settings());
+      assert.equal((await teaching.state()).project, 'library');
+    }
+    assert.equal(await fs.readFile(prior, 'utf8'), 'earlier saved recovery');
     const saved = (await fs.readdir(folder)).filter(name => name.startsWith('state.damaged-'));
-    assert.deepEqual(saved, [path.basename(prior)]);
+    const contents = await Promise.all(saved.map(name => fs.readFile(path.join(folder, name), 'utf8')));
+    assert.deepEqual(contents.sort(), ['earlier saved recovery', ...originals].sort());
   } finally { time.mock.restore(); }
 });

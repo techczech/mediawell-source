@@ -171,7 +171,8 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
     try { const value = JSON.parse(raw); if (validState(value)) return { visibility: null, ...value }; } catch {}
     // Keep the damaged record for inspection; never overwrite it in place. Startup
     // recovery then adopts any example folder through its ownership record.
-    await fs.rename(stateFile(support), path.join(folder, `state.damaged-${Date.now()}.json`)).catch(() => {});
+    const recovery = `state.damaged-${Date.now()}-${randomBytes(12).toString('hex')}.json`;
+    await fs.rename(stateFile(support), path.join(folder, recovery)).catch(() => {});
     notice = NOTICES.damaged;
     return blank();
   }
