@@ -68,8 +68,11 @@ class ReadingDecisionTests(Base):
     def decide_xml(self, action='accept', shown=None):
         if shown is None:
             shown = self.item(self.import_path)
-        return self.verb('decidePageXml', path=self.import_path, proposalId=shown['pageXmlProposal']['id'],
-                         action=action, revision=shown['revision'])
+        place = replace(self.place(), members=(ONE, TWO))
+        return handle(self.manager, place, 'decidePageXml', {
+            'path': self.import_path, 'proposalId': shown['pageXmlProposal']['id'],
+            'action': action, 'revision': shown['revision'],
+        })
 
     def review(self, task):
         item, = self.verb('reviewItems', taskId=task)['items']
