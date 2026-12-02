@@ -44,13 +44,15 @@ test('the teaching record is preserved if quarantine itself fails', async t => {
     return rename(from, to);
   });
   try {
-    const teaching = await start(support, fakeEngine().runtime, settings());
+    await assert.rejects(start(support, fakeEngine().runtime, settings()), refused);
     assert.equal(await fs.readFile(file, 'utf8'), damaged);
-    await teaching.change({ action: 'tried', chapter: 'research' });
-    const replaced = JSON.parse(await fs.readFile(file, 'utf8'));
-    assert.deepEqual(replaced.tried, ['research']);
-    assert.deepEqual(await fs.readdir(folder), ['state.json']);
   } finally {
     gate.mock.restore();
   }
+  const ready = await start(support, fakeEngine().runtime, settings());
+  assert.equal((await ready.state()).project, 'library');
+  await ready.change({ action: 'tried', chapter: 'research' });
+  const saved = (await fs.readdir(folder)).find(name => name.startsWith('state.damaged-'));
+  assert.equal(await fs.readFile(path.join(folder, saved), 'utf8'), damaged);
+  assert.deepEqual(JSON.parse(await fs.readFile(file, 'utf8')).tried, ['research']);
 });
