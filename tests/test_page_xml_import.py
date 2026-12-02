@@ -119,6 +119,18 @@ class PageXmlImportTests(Base):
         hits = find_words([self.place()], 'lighthouse')['hits']
         self.assertEqual([(hit['path'], hit['match']['source']) for hit in hits], [(self.path, 'record:read_text')])
 
+    def test_accept_refuses_page_xml_with_a_mismatched_digest(self):
+        self.import_xml(document())
+        store = self.store()
+        record = store.load(self.path)
+        proposal, = record.pending_proposals()
+        tampered = document().replace(b'Amber lighthouse', b'Amber windmill')
+        proposal['page_xml']['bytes_base64'] = b64encode(tampered).decode('ascii')
+        store.save(record)
+
+        with self.assertRaisesRegex(TaskError, 'This imported reading is unavailable'):
+            self.decide('accept')
+
     def test_seven_large_imports_keep_earlier_readings_and_bound_the_record(self):
         store = self.store()
         record_path = self.record / (self.path + '.md')
