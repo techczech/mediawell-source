@@ -21,11 +21,21 @@ METHOD = 'page_xml_import'
 CHANGED = 'The picture changed. Open it again and choose PAGE XML for that version of the image.'
 MISSING = 'Open a readable picture in this vault before importing PAGE XML.'
 NO_MATCH = 'The PAGE XML names a different image. Open the matching picture or export XML with its exact filename.'
+UNAVAILABLE = 'This imported reading is unavailable. Discard it and import the XML again.'
 
 
 def proposal_of(record):
-    return next((p for p in record.pending_proposals() if p.get('field') == READ_TEXT
-                 and isinstance(p.get('page_xml'), dict)), None) if record else None
+    if record is None:
+        return None
+    for proposal in record.pending_proposals():
+        if proposal.get('field') != READ_TEXT:
+            continue
+        recognition = proposal.get('recognition')
+        # Keep a damaged import visible so it can still be discarded.
+        if (isinstance(proposal.get('page_xml'), dict)
+                or (isinstance(recognition, dict) and recognition.get('method') == METHOD)):
+            return proposal
+    return None
 
 
 def _active(record):
@@ -151,6 +161,16 @@ def decide_page_xml(store, vault_id, path, pid, action, revision, watch):
     _check_current(store, path, source_revision, watch)
     if proposal['expected_active'] != _active(record):
         raise TaskError('The accepted reading changed. Discard this proposal and import the XML again to review it.')
+    page_xml = proposal.get('page_xml')
+    encoded = page_xml.get('bytes_base64') if isinstance(page_xml, dict) else None
+    if not isinstance(encoded, str):
+        raise TaskError(UNAVAILABLE)
+    try:
+        raw = b64decode(encoded, validate=True)
+    except (Base64Error, ValueError):
+        raise TaskError(UNAVAILABLE) from None
+    if sha256(raw).hexdigest() != page_xml.get('sha256'):
+        raise TaskError(UNAVAILABLE)
     extra = {key: proposal[key] for key in ('recognition', 'page_xml')} | {'from_proposal': pid}
     ident = record._make_revision(READ_TEXT, proposal['text'], proposal['model'], None, proposal['instruction_version'],
                                   source_revision, proposal['generated_at'])['id']
