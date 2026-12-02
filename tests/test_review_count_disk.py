@@ -432,6 +432,26 @@ class DiskReviewCountTests(Base):
     def test_corrupt_cache_header_is_preserved_and_rebuilt(self):
         self.check_corrupt_sidecar('header')
 
+    def test_repeated_corruption_through_review_count(self):
+        task = self.library()
+        paths = [record_path(n) for n in range(3)]
+        cache = self.index_root / review_cache.CACHE_FILE
+        self.assertEqual(self.count(task), 3)
+        authority = [self.record / path for path in paths] + [self.index_root / CATALOGUE]
+        before = [path.read_bytes() for path in authority]
+        recoveries = []
+
+        for header in (b'bad one!', b'bad two!'):
+            with self.subTest(header=header):
+                corrupt = header + cache.read_bytes()[len(header):]
+                cache.write_bytes(corrupt)
+                recoveries.append(corrupt)
+                with self.fresh_manager(), self.recording_reads(paths):
+                    self.assertEqual(self.count(task), 3)
+                backups = cache.parent.glob(cache.name + '.corrupt-*')
+                self.assertCountEqual([backup.read_bytes() for backup in backups], recoveries)
+                self.assertEqual([path.read_bytes() for path in authority], before)
+
     def test_corrupt_cache_facts_page_is_preserved_and_rebuilt(self):
         self.check_corrupt_sidecar('facts')
 
