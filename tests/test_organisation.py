@@ -180,6 +180,52 @@ class OrganisationTests(fixtures.Base):
                 different_case = handle(self.manager, self.place(), 'archiveItems', query | {'tag': tag.lower()})
                 self.assertEqual(different_case['items'], [])
 
+    def test_saved_gallery_pages_legacy_and_new_tags_after_vault_reopen(self):
+        composed, decomposed, other_accent = 'Café', 'Cafe\u0301', 'Cafè'
+        saved = self.verb('saveOrganisation', entry=gallery(filter={'category': decomposed, 'kinds': ['image']}),
+                          revision=None)['entry']
+        store = self.store()
+
+        def source(name):
+            write(self.one, name)
+            return f'{ONE}/{name}'
+
+        paths = []
+        for number in range(42):
+            path = source(f'{number:03}-study.jpg')
+            paths.append(path)
+            if number % 2 == 0:
+                record = store.create(store.identify(path))
+                record.set_tags([decomposed])
+                store.save(record)
+            else:
+                self.verb('setCategories', path=path, tags=[decomposed], revision=None)
+            self.assertEqual(store.load(path).tags, [composed if number % 2 else decomposed])
+
+        different = source('040-study-other-accent.jpg')
+        self.verb('setCategories', path=different, tags=[other_accent], revision=None)
+        files = [self.file, *(self.record / store.record_file(path) for path in [*paths, different])]
+        before = {file: file.read_bytes() for file in files}
+        store.close()
+
+        for after_reopen in (False, True):
+            with self.subTest(after_reopen=after_reopen):
+                if after_reopen:
+                    indexes.close(fixtures.VAULT)
+                    indexes.open(fixtures.VAULT)
+                entry, = self.verb('organisations')['entries']
+                self.assertEqual(entry, saved)
+                query = {'tag': entry['filter']['category'], 'kinds': entry['filter']['kinds']}
+                first = handle(self.manager, self.place(), 'archiveItems', query)
+                self.assertEqual([item['path'] for item in first['items']], paths[:40])
+                self.assertEqual(first['nextOffset'], 40)
+                second = handle(self.manager, self.place(), 'archiveItems', query | {'offset': first['nextOffset']})
+                self.assertEqual([item['path'] for item in second['items']], paths[40:])
+                self.assertIsNone(second['nextOffset'])
+                alternate = handle(self.manager, self.place(), 'archiveItems', query | {'tag': other_accent})
+                self.assertEqual([item['path'] for item in alternate['items']], [different])
+                self.assertEqual({file: file.read_bytes() for file in files}, before)
+
     def test_selection_survives_a_legacy_organisation_write(self):
         saved = self.verb('saveOrganisation', entry=gallery(), revision=None)
         picture = self.recorded()
