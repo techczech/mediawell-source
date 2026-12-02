@@ -24,11 +24,8 @@ class TranscriptExportIdentityTests(unittest.TestCase):
                     db.execute("INSERT INTO recordings(id,title,path,sha256,duration,has_video,has_audio,source_name) VALUES(?,?,?,?,1,0,1,?)",
                                (key, key, str(DATA / (key + '.wav')), key + '-source', key + '.wav'))
 
-            try:
-                export()
-            except TypeError as error:
-                assert 'list indices must be integers' in str(error), error
-            else:
-                raise AssertionError('main no longer crashes reading the array body')
+            outcome = export()
+            assert {r['id'] for r in outcome['recordings']} == set(payloads)
+            assert outcome['transcripts'] == [{'recording_id': 'good', 'cues': good['cues'], 'engine': 'fixture'}]
             assert {key: (transcripts / (key + '.json')).read_text() for key in payloads} == payloads
         """)
