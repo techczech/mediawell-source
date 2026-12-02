@@ -28,3 +28,29 @@ test('a repeated recovery timestamp preserves both damaged teaching records', as
     assert.deepEqual(contents.sort(), ['earlier saved recovery', ...originals].sort());
   } finally { time.mock.restore(); }
 });
+
+test('the teaching record is preserved if quarantine itself fails', async t => {
+  const support = await fs.realpath(await fs.mkdtemp(path.join(tmpdir(), 'mw-teaching-quarantine-')));
+  t.after(() => fs.rm(support, { recursive: true, force: true }));
+  const folder = path.join(support, 'teaching');
+  const file = path.join(folder, 'state.json');
+  const damaged = '{"cannot archive":';
+  await fs.mkdir(folder, { mode: 0o700 });
+  await fs.writeFile(file, damaged);
+  const rename = fs.rename;
+  const refused = Object.assign(new Error('injected quarantine failure'), { code: 'EACCES' });
+  const gate = t.mock.method(fs, 'rename', async (from, to) => {
+    if (from === file && path.basename(to).startsWith('state.damaged-')) throw refused;
+    return rename(from, to);
+  });
+  try {
+    const teaching = await start(support, fakeEngine().runtime, settings());
+    assert.equal(await fs.readFile(file, 'utf8'), damaged);
+    await teaching.change({ action: 'tried', chapter: 'research' });
+    const replaced = JSON.parse(await fs.readFile(file, 'utf8'));
+    assert.deepEqual(replaced.tried, ['research']);
+    assert.deepEqual(await fs.readdir(folder), ['state.json']);
+  } finally {
+    gate.mock.restore();
+  }
+});
