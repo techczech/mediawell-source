@@ -98,3 +98,45 @@ class SelectedTaskReceiptShapeTests(unittest.TestCase):
                         raise AssertionError('unreadable outcome appeared usable')
             assert tasks.load(key) == {**earlier, 'outcome': '[]'}
         """)
+
+    def test_nested_corruption_refuses_control_without_changing_saved_state(self):
+        self.run_engine("""
+            import json
+            from threading import RLock
+            from unittest.mock import Mock
+            from rag_worker import desktop_task_plans as tasks
+            from rag_worker.desktop_config import DesktopError
+
+            valid = {'runtime': 'earlier-run', 'sources': [{'id': 'generated'}],
+                     'roles': ['embedding'], 'destinations': {'embedding': {'provider': 'worker'}}}
+            invalid = [
+                ({**valid, 'sources': [{'id': []}]}, {}),
+                ({**valid, 'roles': {'embedding': True}}, {}),
+                ({**valid, 'destinations': {'embedding': None}}, {}),
+                (valid, {'failedIds': 'incompatible saved list'}),
+            ]
+            cases = [(str(i) * 32, json.dumps(snapshot), json.dumps(outcome))
+                     for i, (snapshot, outcome) in enumerate(invalid, 1)]
+            with database() as db:
+                db.executemany("INSERT INTO selected_task_operations VALUES(?,?,'running',1,?)", cases)
+            manager = Mock(lock=RLock())
+            manager.busy.return_value = True
+            errors = []
+            for ident, _, _ in cases:
+                manager.job.return_value = {'task_operation_id': ident}
+                for action in ['status', 'cancel']:
+                    try:
+                        tasks.action(manager, ident, action)
+                    except DesktopError as error:
+                        assert str(error) == 'Task plan changed. Review the selection and destination again.'
+                    except Exception as error:
+                        errors.append((ident[0], action, type(error).__name__))
+                    else:
+                        errors.append((ident[0], action, 'accepted'))
+            assert not errors, errors
+            manager.stop.assert_not_called()
+            manager.reap.assert_not_called()
+            with database() as db:
+                saved = db.execute("SELECT operation_id,snapshot,outcome FROM selected_task_operations WHERE state='running'")
+                assert {tuple(row) for row in saved} == set(cases)
+        """)
