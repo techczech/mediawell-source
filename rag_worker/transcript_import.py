@@ -17,7 +17,7 @@ import time
 
 from .checked_media import bundled_ffmpeg
 from .source_handles import SourceHandle, SourceRefused, probe_media, valid_name
-from .task_records import FINGERPRINT_LIMIT, HASH_CHUNK
+from .task_records import HASH_CHUNK
 from .task_store import TaskError
 from .timed_transcript import legacy_vtt
 from .vault_record import (
@@ -59,10 +59,10 @@ def _stat_key(seen):
     return seen.st_size, seen.st_mtime_ns, seen.st_ino, seen.st_dev, seen.st_ctime_ns
 
 
-def _scan_candidate(store, path, before, fingerprint, check, max_bytes):
+def _scan_candidate(store, path, before, fingerprint, check):
     """Hash and probe the same opened original, with bounded reads and scope checks."""
     with store.opened(path) as (fd, seen):
-        if _stat_key(seen) != before or (max_bytes is not None and seen.st_size > max_bytes):
+        if _stat_key(seen) != before:
             raise TargetChanged
 
         def unchanged():
@@ -189,7 +189,7 @@ def _exact_path(store, path, check):
         os.close(directory)
 
 
-def _match(store, place, row, watch, deadline, *, max_bytes=None, scans=None):
+def _match(store, place, row, watch, deadline, *, scans=None):
     try:
         relative_path, kind, fingerprint, engine, cues, json_sha = _legacy(row)
         text, latest_end_ms = legacy_vtt(cues)
@@ -213,7 +213,7 @@ def _match(store, place, row, watch, deadline, *, max_bytes=None, scans=None):
             if scans is not None and proof_key in scans:
                 duration_ms = scans[proof_key]
             else:
-                duration_ms = _scan_candidate(store, path, before, fingerprint, check, max_bytes)
+                duration_ms = _scan_candidate(store, path, before, fingerprint, check)
                 if scans is not None and len(scans) < MAX_PENDING_SCANS:
                     scans[proof_key] = duration_ms
             if store.file_key(path) != before:
@@ -340,7 +340,8 @@ def accept(store, place, row, approval, watch):
         raise TaskError('Preview this transcript before accepting it.')
     deadline = time.monotonic() + PREVIEW_SECONDS
     try:
-        match = _match(store, place, row, watch, deadline, max_bytes=FINGERPRINT_LIMIT)
+        # Acceptance never reuses the file proofs retained by preview retries.
+        match = _match(store, place, row, watch, deadline)
     except ScanDeadline:
         return CHANGED
     if not isinstance(match, Match) or _match_key(store, place, match) != approval['match']:
@@ -351,16 +352,20 @@ def accept(store, place, row, approval, watch):
         def check():
             _check_deadline(watch, deadline)
 
-        check()
         try:
-            if (any(_file_key(store, candidate) != file_key for candidate, file_key in match.candidates.items())
-                    or not _exact_path(store, path, check)):
+            if not _exact_path(store, path, check):
                 raise TargetChanged
+            for candidate, file_key in match.candidates.items():
+                check()
+                if _file_key(store, candidate) != file_key:
+                    raise TargetChanged
+            check()
         except (OSError, RecordError):
             raise TargetChanged from None
 
     try:
         record = _record(store, match)
+        still_current()
         active = _active(record)
         if active and _already_imported(active, match):
             return {'status': 'alreadyImported', 'path': path}

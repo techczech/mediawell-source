@@ -291,6 +291,91 @@ class LegacyTranscriptAcceptance(TranscriptVault):
         return fixture.handle(self.manager, place or self.place(), 'acceptTranscript',
                               {'row': item, 'approval': preview.get('approval')})
 
+    def test_accept_rehashes_the_whole_large_recording_and_replay_changes_nothing(self):
+        original = large_recording(self.one)
+        item = row(original.name, legacy(original))
+        preview, = self.preview(item)
+        target = original.stat()
+        full_hash_bytes = 0
+        pread = os.pread
+
+        def track(fd, length, offset):
+            nonlocal full_hash_bytes
+            data = pread(fd, length, offset)
+            if os.fstat(fd).st_ino == target.st_ino:
+                full_hash_bytes += len(data)
+            return data
+
+        with mock.patch.object(os, 'pread', side_effect=track):
+            self.assertEqual(self.accept(item, preview)['status'], 'imported')
+        self.assertEqual(full_hash_bytes, target.st_size)
+        canonical = self.record / (preview['path'] + '.md')
+        before = canonical.read_bytes(), set(canonical.parent.iterdir())
+        self.assertEqual(self.accept(item, preview)['status'], 'alreadyImported')
+        self.assertEqual((canonical.read_bytes(), set(canonical.parent.iterdir())), before)
+        accepted = self.store().load(preview['path']).machine_entry('transcript')
+        self.assertEqual(accepted['active']['input_digest'], preview['fingerprint'])
+        self.assertEqual(accepted['earlier'], [])
+
+    def test_large_accept_checks_scope_spelling_and_record_revision_under_the_existing_save(self):
+        source = recording(self.one, 'talks/long.wav')
+        same_bytes = recording(self.one, 'different.wav')
+        item = row('talks/long.wav', legacy(source))
+        path = f'{fixture.ONE}/talks/long.wav'
+        store = self.store()
+        original = store.create(store.identify(path))
+        original.set_notes('Original note')
+        store.save(original)
+        canonical = self.record / (path + '.md')
+        before = canonical.read_bytes()
+        self.assertGreater(source.stat().st_size, 4096)
+
+        def before_swap(effect):
+            return mock.patch.object(vault_record, '_step', side_effect=lambda step: effect() if step == 'before_swap' else None)
+
+        def lose_attempt():
+            raise KeyboardInterrupt
+
+        with mock.patch.object(transcript_import, 'FINGERPRINT_LIMIT', 4096, create=True):
+            preview, = self.preview(item)
+            self.assertEqual(preview['approval']['revision'], original._base)
+            self.assertEqual(self.accept(row(same_bytes.name, legacy(same_bytes)), preview)['status'], 'changed')
+
+            # A case-only directory rename can keep the same original inode
+            # accessible through the old path on case-insensitive vault disks.
+            middle, renamed = self.one / 'intermediate', self.one / 'Talks'
+
+            def change_spelling():
+                source.parent.rename(middle)
+                middle.rename(renamed)
+
+            with before_swap(change_spelling):
+                self.assertEqual(self.accept(item, preview)['status'], 'changed')
+            renamed.rename(middle)
+            middle.rename(source.parent)
+            self.assertEqual(canonical.read_bytes(), before)
+
+            with mock.patch.dict(fixture.runner._fences):
+                with before_swap(lambda: fixture.runner.revoke(self.manager, fixture.VAULT, self.place().epoch + 1)):
+                    with self.assertRaisesRegex(fixture.TaskError, 'folders changed'):
+                        self.accept(item, preview)
+            self.assertEqual(canonical.read_bytes(), before)
+
+            with before_swap(lose_attempt):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.accept(item, preview)
+            self.assertEqual(canonical.read_bytes(), before)
+
+            other = store.load(path)
+            other.set_notes('Other writer’s note')
+            store.save(other)
+            self.assertEqual(self.accept(item, preview)['status'], 'changed')
+            self.assertIsNone(store.load(path).machine_entry('transcript'))
+            self.assertEqual(store.load(path).notes, 'Other writer’s note')
+            preview, = self.preview(item)
+            self.assertEqual(self.accept(item, preview)['status'], 'imported')
+            self.assertEqual(store.load(path).notes, 'Other writer’s note')
+
     def test_accept_uses_the_record_and_normal_recording_read_after_legacy_json_goes_away(self):
         source = recording(self.one, 'talks/interview.wav')
         recording(self.two, 'talks/interview.wav', sample=2)
