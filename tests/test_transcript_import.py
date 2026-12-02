@@ -294,18 +294,33 @@ class LegacyTranscriptAcceptance(TranscriptVault):
     def test_accept_rehashes_the_whole_large_recording_and_replay_changes_nothing(self):
         original = large_recording(self.one)
         item = row(original.name, legacy(original))
-        preview, = self.preview(item)
+        second = recording(self.one, 'second.wav')
+        second_item = row(second.name, legacy(second))
         target = original.stat()
+        second_inode = second.stat().st_ino
         full_hash_bytes = 0
         pread = os.pread
+        now = 0
+        slow = True
 
         def track(fd, length, offset):
-            nonlocal full_hash_bytes
+            nonlocal full_hash_bytes, now
             data = pread(fd, length, offset)
-            if os.fstat(fd).st_ino == target.st_ino:
+            inode = os.fstat(fd).st_ino
+            if inode == target.st_ino:
                 full_hash_bytes += len(data)
+            elif slow and inode == second_inode:
+                now += transcript_import.PREVIEW_SECONDS
             return data
 
+        with (mock.patch.object(os, 'pread', side_effect=track),
+              mock.patch.object(transcript_import.time, 'monotonic', side_effect=lambda: now)):
+            partial = self.preview(item, second_item)
+            self.assertEqual([result['status'] for result in partial], ['matched', 'retryable'])
+            self.assertNotIn('approval', partial[0])
+            now, slow, full_hash_bytes = 0, False, 0
+            preview, _ = self.preview(item, second_item)
+            self.assertEqual(full_hash_bytes, 0)
         with mock.patch.object(os, 'pread', side_effect=track):
             self.assertEqual(self.accept(item, preview)['status'], 'imported')
         self.assertEqual(full_hash_bytes, target.st_size)
