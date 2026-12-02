@@ -18,13 +18,21 @@ class TranscriptCacheRecoveryTests(unittest.TestCase):
             cache.write_bytes(damaged)
             recording = {'id': 'recording', 'sha256': 'generated-source', 'has_audio': True}
             path = 'rag_worker.desktop_inference.transcribe'
-            with patch(path) as provider:
+            def fail(_):
+                assert cache.read_bytes() == damaged
+                raise OSError('injected transcription failure')
+            with patch(path, side_effect=fail):
                 try:
                     transcribe(recording, [])
-                except json.JSONDecodeError:
-                    pass
+                except OSError as error:
+                    assert str(error) == 'injected transcription failure'
                 else:
-                    raise AssertionError('main unexpectedly read the damaged record')
-                provider.assert_not_called()
+                    raise AssertionError('failed transcription was treated as complete')
             assert cache.read_bytes() == damaged
+            cues = [{'start': 0, 'end': 1, 'text': 'invented words'}]
+            with patch(path, return_value=cues) as provider:
+                result = transcribe(recording, [])
+                provider.assert_called_once_with(recording)
+            assert result['cues'] == cues
+            assert json.loads(cache.read_bytes()) == result
         """)
