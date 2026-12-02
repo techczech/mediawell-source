@@ -375,6 +375,31 @@ class CatalogueCopy(unittest.TestCase):
         self.assertEqual(os.stat(self.target).st_mode & 0o777, 0o600)
         self.assertEqual(sorted(p.name for p in self.new.iterdir()), ['frames', 'session-search.sqlite3'])
 
+    def test_failed_repeat_backup_preserves_an_existing_catalogue_until_retry(self):
+        from errno import ENOSPC
+        from unittest.mock import patch
+
+        catalogue_copy.backup(self.source, self.target)
+        prior = Path(self.target).read_bytes()
+        with sqlite3.connect(self.source) as original:
+            original.execute("UPDATE future_table SET value=x'70'")
+        before = Path(self.source).read_bytes()
+
+        with patch.object(catalogue_copy, '_sync', side_effect=OSError(ENOSPC, 'fixture refuses to sync the new catalogue')):
+            with self.assertRaisesRegex(OSError, 'fixture refuses'):
+                catalogue_copy.backup(self.source, self.target)
+        self.assertTrue(Path(self.target).is_file(), 'A published previous backup is still available.')
+        self.assertEqual(Path(self.target).read_bytes(), prior)
+        self.assertEqual(Path(self.source).read_bytes(), before)
+
+        catalogue_copy.backup(self.source, self.target)
+        db = sqlite3.connect(self.target)
+        try:
+            self.assertEqual(db.execute('SELECT value FROM future_table').fetchone()[0], b'p')
+        finally:
+            db.close()
+        self.assertEqual(sorted(p.name for p in self.new.iterdir()), ['frames', 'session-search.sqlite3'])
+
     def test_a_good_copy_compares_same_and_moved_paths_are_mapped(self):
         self.staged()
         report = self.compare()
