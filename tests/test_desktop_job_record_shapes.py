@@ -25,3 +25,34 @@ class DesktopJobRecordShapeTests(unittest.TestCase):
             finally:
                 manager.close()
         """)
+
+    def test_startup_recovers_valid_states_and_keeps_other_bad_records(self):
+        self.run_engine("""
+            from rag_worker.desktop_config import private_json, read_json
+            from rag_worker.desktop_jobs import JobManager, JOB
+
+            job = DATA / JOB
+            status = DATA / 'desktop-model-generation.json'
+            other = DATA / 'desktop-model-transcription.json'
+            history = DATA / 'desktop-settings-history.json'
+            private_json(job, {'state': 'processing', 'completed': 2, 'queued': 4})
+            private_json(status, {'status': 'downloading'})
+            other.write_bytes(b'"unrecognised"')
+            history.write_bytes(b'{"unexpected": "mapping"}')
+
+            manager = JobManager()
+            try:
+                manager.claim()
+                paused = manager.job()
+                assert (paused['state'], paused['completed'], paused['queued']) == ('paused', 2, 4)
+                assert read_json(status, {})['status'] == 'error'
+            finally:
+                manager.close()
+
+            assert other.read_bytes() == b'"unrecognised"'
+            assert read_json(history, []) == []
+            assert read_json(history, None) == {'unexpected': 'mapping'}
+            assert history.read_bytes() == b'{"unexpected": "mapping"}'
+            private_json(history, [{'action': 'generated example'}])
+            assert read_json(history, []) == [{'action': 'generated example'}]
+        """)
