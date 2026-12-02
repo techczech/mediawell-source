@@ -2,10 +2,12 @@
 from dataclasses import replace
 import hashlib
 import json
+import os
+import struct
 import wave
 from unittest import mock
 
-from rag_worker import timed_transcript, vault_record
+from rag_worker import timed_transcript, transcript_import, vault_record
 from tests import test_task_runner as fixture
 
 
@@ -19,11 +21,26 @@ def recording(root, relative_path, sample=0):
 
 
 def legacy(path, **changes):
+    with path.open('rb') as audio:
+        fingerprint = hashlib.file_digest(audio, 'sha256').hexdigest()
     return {
-        'source_sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+        'source_sha256': fingerprint,
         'engine': 'Invented legacy transcriber',
         'cues': [{'start': 0.125, 'end': 1.25, 'text': 'The green boat.'}],
     } | changes
+
+
+def large_recording(root):
+    path = root / 'long.wav'
+    data_size = 512 * 1024 * 1024 + 2
+    # A sparse but valid PCM WAV. Its last sample distinguishes the full hash
+    # from a prefix hash and avoids allocating a large fixture in memory.
+    with path.open('wb') as audio:
+        audio.write(struct.pack('<4sI4s4sIHHIIHH4sI', b'RIFF', data_size + 36, b'WAVE',
+                                b'fmt ', 16, 1, 1, 8000, 16000, 2, 16, b'data', data_size))
+        audio.seek(44 + data_size - 2)
+        audio.write(b'\x01\x00')
+    return path
 
 
 def row(relative_path, payload):
@@ -36,6 +53,80 @@ class TranscriptVault(fixture.Base):
 
 
 class LegacyTranscriptPreview(TranscriptVault):
+    def test_preview_hashes_a_recording_above_512_mib_in_chunks(self):
+        original = large_recording(self.one)
+        payload = legacy(original)
+        seen = original.stat()
+        pread = os.pread
+        reads = []
+
+        def track(fd, length, offset):
+            data = pread(fd, length, offset)
+            stat = os.fstat(fd)
+            if (stat.st_dev, stat.st_ino) == (seen.st_dev, seen.st_ino):
+                reads.append((length, offset, len(data)))
+            return data
+
+        with mock.patch.object(os, 'pread', side_effect=track):
+            matched, = self.verb('previewTranscripts', rows=[row(original.name, payload)])['rows']
+        self.assertEqual(matched['status'], 'matched')
+        self.assertEqual(matched['path'], f'{fixture.ONE}/{original.name}')
+        self.assertEqual(matched['fingerprint'], payload['source_sha256'])
+        self.assertGreater(len(reads), 1)
+        self.assertLessEqual(max(length for length, _, _ in reads), 1024 * 1024)
+        self.assertEqual(sum(size for _, _, size in reads), seen.st_size)
+        self.assertEqual(reads[-1][1] + reads[-1][2], seen.st_size)
+        self.assertEqual(self.records(), [])
+
+    def test_preview_stops_between_chunks_on_mutation_deadline_or_revocation(self):
+        for interruption in ('mutation', 'deadline', 'revocation'):
+            with self.subTest(interruption=interruption):
+                original = recording(self.one, f'{interruption}.wav')
+                item = row(original.name, legacy(original))
+                seen = original.stat()
+                pread = os.pread
+                reads = []
+                now = 0
+                revoked = False
+
+                def interrupt(fd, length, offset):
+                    nonlocal now, revoked
+                    data = pread(fd, length, offset)
+                    stat = os.fstat(fd)
+                    if (stat.st_dev, stat.st_ino) != (seen.st_dev, seen.st_ino):
+                        return data
+                    reads.append(offset)
+                    if len(reads) == 1:
+                        if interruption == 'mutation':
+                            with original.open('r+b') as audio:
+                                audio.seek(-2, os.SEEK_END)
+                                audio.write(b'\x02\x00')
+                            os.utime(original, ns=(seen.st_atime_ns, seen.st_mtime_ns))
+                        elif interruption == 'deadline':
+                            now = transcript_import.PREVIEW_SECONDS + 1
+                        else:
+                            revoked = True
+                            fixture.runner.revoke(self.manager, fixture.VAULT, self.place().epoch + 1)
+                    return data
+
+                def preview():
+                    return self.verb('previewTranscripts', rows=[item])['rows'][0]
+
+                with (mock.patch.object(os, 'pread', side_effect=interrupt),
+                      mock.patch.object(transcript_import, 'HASH_CHUNK', 4096, create=True),
+                      mock.patch.object(transcript_import.time, 'monotonic', side_effect=lambda: now),
+                      mock.patch.dict(fixture.runner._fences)):
+                    if interruption == 'revocation':
+                        with self.assertRaisesRegex(fixture.TaskError, 'folders changed'):
+                            preview()
+                        self.assertTrue(revoked)
+                    else:
+                        result = preview()
+                        self.assertEqual(result['status'], 'unreadable')
+                        self.assertNotIn('approval', result)
+                self.assertEqual(reads, [0])
+                self.assertEqual(self.records(), [])
+
     def test_preview_matches_path_and_bytes_and_reports_each_refusal_without_writing(self):
         original = recording(self.one, 'talks/interview.wav')
         sibling = recording(self.two, 'talks/interview.wav', sample=2)
