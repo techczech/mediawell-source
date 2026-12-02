@@ -29,6 +29,16 @@ def load(operation_id):
     return dict(row)
 
 
+def _receipt_object(raw):
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        value = None
+    if not isinstance(value, dict):
+        raise DesktopError('Task plan changed. Review the selection and destination again.')
+    return value
+
+
 def capture(ids):
     from .media_sources import source_matches
     from .source_bindings import binding_for
@@ -75,7 +85,8 @@ def plan(ids):
 
 def validate(operation_id):
     row = load(operation_id)
-    snapshot = json.loads(row['snapshot'])
+    snapshot = _receipt_object(row['snapshot'])
+    _receipt_object(row['outcome'])
     if capture([s['id'] for s in snapshot['sources']]) != snapshot:
         raise DesktopError('Task plan changed. Review the selection and destination again.')
     return snapshot
@@ -101,7 +112,7 @@ def reconcile(operation_id, *, publish_state=None, expected=None, failed_ids=Non
         db.execute('BEGIN IMMEDIATE')
         row = dict(db.execute('SELECT * FROM selected_task_operations WHERE operation_id=?', (operation_id,)).fetchone())
         require_compatible(db, snapshot=snapshot['index'])
-        previous = json.loads(row['outcome'])
+        previous = _receipt_object(row['outcome'])
         completed = []
         for source in snapshot['sources']:
             found = db.execute(f"SELECT id FROM recordings WHERE id=? AND sha256=? AND NOT ({PENDING_PREDICATE}) AND EXISTS (SELECT 1 FROM passages WHERE recording_id=recordings.id AND (text_vector IS NOT NULL OR frame_vector IS NOT NULL))", (source['id'], source['sha256'])).fetchone()
@@ -132,15 +143,17 @@ def requirements(snapshot):
 
 def status(operation_id):
     row=load(operation_id)
-    snapshot=json.loads(row['snapshot'])
+    snapshot = _receipt_object(row['snapshot'])
+    outcome = _receipt_object(row['outcome'])
     current_runtime = snapshot.get('runtime') == runtime_binding()
     if current_runtime and row['state'] == 'reviewed':
         validate(operation_id)
     if current_runtime and row['state'] in {'complete','paused','failed','cancelled'}:
         reconcile(operation_id, publish_state=row['state'], expected=row)
         row = load(operation_id)
+        outcome = _receipt_object(row['outcome'])
     return dict(operationId=operation_id,state=(row['state'] if current_runtime or row['state'] in {'complete','cancelled'} else 'paused'),catalogueIds=[s['id'] for s in snapshot['sources']],
-                attempts=row['attempts'],requirements=requirements(snapshot),destinations=snapshot['destinations'],outcome=json.loads(row['outcome']),
+                attempts=row['attempts'],requirements=requirements(snapshot),destinations=snapshot['destinations'],outcome=outcome,
                 unavailable=['ocr','documents'],estimatedBytes=None)
 
 
@@ -149,26 +162,28 @@ def action(manager, operation_id, action):
     with manager.lock:
         manager.require_open()
         row=load(operation_id)
+        snapshot = _receipt_object(row['snapshot'])
+        outcome = _receipt_object(row['outcome'])
         if action=='status':
             manager.reap()
-            if json.loads(row['snapshot']).get('runtime') == runtime_binding() and row['state']=='running' and not (manager.busy() and manager.job().get('task_operation_id')==operation_id):
-                transition(operation_id,'paused',**json.loads(row['outcome']))
+            if snapshot.get('runtime') == runtime_binding() and row['state']=='running' and not (manager.busy() and manager.job().get('task_operation_id')==operation_id):
+                transition(operation_id,'paused',**outcome)
             return status(operation_id)
         active = manager.busy() and manager.job().get('task_operation_id') == operation_id
         if action in {'pause','cancel'}:
             if active:
                 manager.stop() if action=='cancel' else manager.pause()
-            if action=='cancel': transition(operation_id,'cancelled',**json.loads(load(operation_id)['outcome']))
-            elif not active and row['state']=='running': transition(operation_id,'paused',**json.loads(row['outcome']))
+            if action=='cancel': transition(operation_id,'cancelled',**_receipt_object(load(operation_id)['outcome']))
+            elif not active and row['state']=='running': transition(operation_id,'paused',**outcome)
             return status(operation_id)
         if action not in {'start','resume'}:
             raise DesktopError('Choose a recognised task action.')
-        if json.loads(row['snapshot']).get('runtime') != runtime_binding():
+        if snapshot.get('runtime') != runtime_binding():
             raise DesktopError('The engine restarted. Review the same sources and destination again.')
         if row['state'] in {'complete','cancelled'} or (row['state']=='running' and active):
             return status(operation_id)
         if row['state']=='running':
-            transition(operation_id,'paused',**json.loads(row['outcome']))
+            transition(operation_id,'paused',**outcome)
             return status(operation_id)  # interrupted admission needs explicit resume
         if action=='start' and row['attempts']:
             return status(operation_id)  # lost start reply cannot launch another worker
