@@ -167,6 +167,11 @@ def is_sidecar(name: str) -> bool:
     return name.lower().endswith('.md') and kind_for(name[:-3]) is not None
 
 
+def person_tag_identity(tag: str) -> str:
+    """Compare canonically equivalent Unicode spellings of a person's tag."""
+    return unicodedata.normalize('NFC', tag)
+
+
 def parse_tags(text: str) -> tuple[list[str], int]:
     """A model's tags, from the text it returned, separated by commas or lines and without repeats,
     and how many were dropped for being too long or past the most one entry keeps."""

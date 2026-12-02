@@ -12,7 +12,8 @@ from .task_execution import NOT_READ
 from .recognition import MAX_TEXT as MAX_RECOGNITION_TEXT, READ_TEXT, is_reading_field, page_of_field, reading_field
 from .task_store import TaskError
 from .vault_index import indexes
-from .vault_record import KIND_EXTENSIONS, MAX_TAG_CHARS, ContainmentError, IndexRow, RecordError, check_rel, kind_for
+from .vault_record import (KIND_EXTENSIONS, MAX_TAG_CHARS, ContainmentError, IndexRow, RecordError, check_rel, kind_for,
+                           person_tag_identity)
 
 # Conservative JSON-byte budgets (ASCII escaping is larger than the UTF-8 wire).
 # Leave headroom beneath the bridge's 4 MiB hard ceiling, including page metadata.
@@ -171,12 +172,16 @@ class TaskRecordViews:
         self._review = review
 
     def archiveItems(self, offset=0, tag=None, kinds=None):
-        """Bounded accepted-record previews. Canonical tags and records remain intact. `person` is the part of
-        `tags` that is the person's own; `kinds` keeps only items of those kinds, as a saved gallery names them."""
+        """Bounded accepted-record previews, filtered by category and kinds as a saved gallery names them.
+
+        Person tags also match canonically equivalent spellings. The reply keeps the stored spelling and marks
+        the person's own tags in `person`.
+        """
         if type(offset) is not int or offset < 0 or tag is not None and (not isinstance(tag, str) or len(tag) > 200):
             raise TaskError('Choose a page and category.')
         if kinds is not None and (not isinstance(kinds, list) or not kinds or any(kind not in KIND_EXTENSIONS for kind in kinds)):
             raise TaskError('Choose a kind of file.')
+        person_tag = person_tag_identity(tag) if tag else None
         items, categories, unreadable, used = [], set(), 0, 16384 + 128 * 1204
         limited = False
         next_offset = None
@@ -205,7 +210,11 @@ class TaskRecordViews:
                     tags.append(value)
                 else:
                     tags_limited = True
-            if tag and tag not in all_tags or kinds and row.kind not in kinds:
+            if kinds and row.kind not in kinds:
+                continue
+            if person_tag is not None and tag not in all_tags and not any(
+                person_tag_identity(value) == person_tag for value in row.tags
+            ):
                 continue
             item = {'path': row.path, 'kind': row.kind, 'tags': tags, 'tagsLimited': tags_limited,
                     'person': [value for value in tags if value in row.tags],

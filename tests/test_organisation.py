@@ -137,11 +137,48 @@ class OrganisationTests(fixtures.Base):
         self.assertEqual(gallery_paths(saved), [path])
         self.verb('setCategories', path=path, tags=[decomposed], revision=record._base)
         self.assertEqual(store.load(path).tags, [composed])
+        record_file = self.record / store.record_file(path)
+        record_bytes = record_file.read_bytes()
         reopened, = self.verb('organisations')['entries']
         self.assertEqual(reopened['filter'], {'category': decomposed, 'kinds': ['image']})
+        self.assertEqual(gallery_paths(reopened), [path])
+        self.assertEqual(gallery_paths(reopened | {'filter': reopened['filter'] | {'category': composed}}), [path])
         self.assertEqual(self.file.read_bytes(), gallery_bytes)
-        # The archive currently drops the item once the category save composes its tag.
-        self.assertEqual(gallery_paths(reopened), [])
+        self.assertEqual(record_file.read_bytes(), record_bytes)
+
+    def test_archive_matches_person_spelling_but_keeps_model_tags_exact(self):
+        composed, decomposed = 'Café', 'Cafe\u0301'
+        store = self.store()
+
+        def record_with_tag(name, tag, *, model=False):
+            write(self.one, name)
+            path = f'{ONE}/{name}'
+            record = store.create(store.identify(path))
+            if model:
+                record.add_machine_revision('tags', tag, model='fake-reader', instruction_version='tags.1',
+                                            input_digest=record.meta['fingerprint'])
+            else:
+                record.set_tags([tag])
+            store.save(record)
+            return path
+
+        person = record_with_tag('a-person.jpg', decomposed)
+        audio = record_with_tag('b-person.wav', composed)
+        model_composed = record_with_tag('c-model.jpg', composed, model=True)
+        model_decomposed = record_with_tag('d-model.jpg', decomposed, model=True)
+
+        for tag, model_path in ((composed, model_composed), (decomposed, model_decomposed)):
+            with self.subTest(tag=tag):
+                query = {'tag': tag, 'kinds': ['image']}
+                page = handle(self.manager, self.place(), 'archiveItems', query)
+                self.assertEqual([(item['path'], item['tags'], item['person']) for item in page['items']],
+                                 [(person, [decomposed], [decomposed]), (model_path, [tag], [])])
+                self.assertCountEqual(page['categories'], [composed, decomposed])
+                self.assertIsNone(page['nextOffset'])
+                both_kinds = handle(self.manager, self.place(), 'archiveItems', {'tag': tag})
+                self.assertEqual([item['path'] for item in both_kinds['items']], [person, audio, model_path])
+                different_case = handle(self.manager, self.place(), 'archiveItems', query | {'tag': tag.lower()})
+                self.assertEqual(different_case['items'], [])
 
     def test_selection_survives_a_legacy_organisation_write(self):
         saved = self.verb('saveOrganisation', entry=gallery(), revision=None)
