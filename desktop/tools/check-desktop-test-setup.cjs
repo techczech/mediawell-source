@@ -38,6 +38,10 @@ if (!tools.every(tool => accessible(`${runtime}/${tool}`, fs.constants.X_OK)) ||
 if (!accessible('desktop/resources/engine/requirements-desktop.txt')) {
   missing.push('Staged engine export. Run npm --prefix web run build, then python3 scripts/build_desktop_runtime.py --engine-only.');
 }
+const settings = ['settings.html', 'mediawell-settings-preload.cjs', 'mediawell-settings-window.js', 'mediawell-settings-window.css'];
+if (!settings.every(file => accessible(`desktop/dist/${file}`))) {
+  missing.push('Built desktop Settings bundle. Run npm run desktop:build-shell.');
+}
 if (missing.length) {
   console.error('Desktop tests need these checkout inputs:');
   for (const item of missing) console.error(`- ${item}`);
