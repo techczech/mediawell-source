@@ -47,9 +47,20 @@ export function inferenceActive(data) {
   try { process.kill(active.pid, 0); return true; } catch (error) { return error.code !== 'ESRCH'; }
 }
 
-export async function writeExclusive(filename, data) {
-  const file = await fs.open(filename, 'wx', 0o600);
+async function writeOpenedFile(file, data) {
   try { await file.writeFile(data); await file.sync(); } finally { await file.close(); }
+}
+
+export async function writeExclusive(filename, data) {
+  return writeOpenedFile(await fs.open(filename, 'wx', 0o600), data);
+}
+
+export async function withStagedPrivateFile(filename, data, publish) {
+  const file = await fs.open(filename, 'wx', 0o600);
+  try {
+    await writeOpenedFile(file, data);
+    return await publish(filename);
+  } finally { await fs.rm(filename, { force: true }); }
 }
 export async function syncFolder(folder) { const handle = await fs.open(folder, 'r'); try { await handle.sync(); } finally { await handle.close(); } }
 
