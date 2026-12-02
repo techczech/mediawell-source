@@ -55,8 +55,8 @@ def cleanup_extractions():
                 except OSError:
                     pass
         if not any(str(path) in referenced or path.exists() or path.is_symlink() for path in copies):
-            marker.unlink(missing_ok=True)
             try:
+                marker.unlink(missing_ok=True)
                 directory.rmdir()
             except OSError:
                 pass
