@@ -88,13 +88,16 @@ class ReadingDecisionTests(Base):
     def hits(self, query):
         answer = find_words([self.place()], query)
         self.assertTrue(answer['vaults'][0]['searched'], answer['vaults'])
+        hits = answer['hits']
+        self.assertEqual(len(hits), len({hit['path'] for hit in hits}), 'one picture reading hit per original')
         return {hit['path']: (hit['text'], hit['match']['source'], hit['match']['readingRevision'], hit['match']['offsets'])
-                for hit in answer['hits']}
+                for hit in hits}
 
     def indexed_readings(self):
         with indexes.using(VAULT), database() as db:
-            return {row['path']: (row['text'], reading_citation(row['anchor']))
-                    for row in db.execute('SELECT path, text, anchor FROM exact_text WHERE source=?', (SOURCE,))}
+            rows = db.execute('SELECT path, text, anchor FROM exact_text WHERE source=?', (SOURCE,)).fetchall()
+        self.assertEqual(len(rows), len({row['path'] for row in rows}), 'one indexed reading row per fixture item')
+        return {row['path']: (row['text'], reading_citation(row['anchor'])) for row in rows}
 
     def committed(self, path):
         record = self.store().load(path)
@@ -133,10 +136,7 @@ class ReadingDecisionTests(Base):
         self.assertEqual(model['recognition_run'], run_id)
         self.assertNotIn('page_xml', model)
 
-        self.assertEqual(self.indexed_readings(), {
-            self.import_path: (READING, (None, imported['id'], self.fingerprint)),
-            self.run_path: (READING, (None, model['id'], self.fingerprint)),
-        })
+        self.assert_indexed({self.import_path: imported, self.run_path: model}, READING)
         hits = self.hits('lighthouse')
         self.assertEqual(set(hits), {self.import_path, self.run_path})
         for path, active in ((self.import_path, imported), (self.run_path, model)):
@@ -240,3 +240,83 @@ class ReadingDecisionTests(Base):
         earlier, = self.store().load(self.import_path).earlier_readings(READ_TEXT)
         self.assertEqual(earlier, previous)
         self.assertEqual(set(self.hits('sailboat')), {self.import_path})
+
+    def assert_indexed(self, active, text):
+        expected = {path: (text, (None, revision['id'], self.fingerprint)) for path, revision in active.items()}
+        self.assertEqual(self.indexed_readings(), expected, 'decisions did not replace the exact-words rows')
+
+    def test_supersession_discard_and_reopen_keep_one_current_reading_on_each_route(self):
+        self.queue_xml(READING)
+        task, _ = self.queue_run(READING)
+        self.decide_xml()
+        self.decide_run(task)
+        old_hits = self.hits('lighthouse')
+        paths = (self.import_path, self.run_path)
+        first = {path: self.committed(path)[1] for path in paths}
+        self.assertEqual(set(old_hits), set(paths))
+
+        second = 'Silver sailboat'
+        self.queue_xml(second)
+        task, _ = self.queue_run(second, version='fixture-2')
+        self.assertEqual(self.hits('lighthouse'), old_hits)
+        self.assertEqual(self.hits('sailboat'), {})
+        self.assertEqual(self.decide_xml(), {'saved': True, 'indexPending': False})
+        self.assertEqual(self.decide_run(task), {'saved': True, 'indexPending': False})
+        current = {path: self.committed(path)[1] for path in paths}
+        # Read the index before Find can bring the saved record and its index back into agreement.
+        self.assert_indexed(current, second)
+        self.assertEqual(self.hits('lighthouse'), {})
+        new_hits = self.hits('sailboat')
+        self.assertEqual(set(new_hits), set(paths))
+
+        self.queue_xml('Discarded dandelion')
+        waiting, _ = self.queue_run('Discarded dandelion', version='fixture-3')
+        self.assertEqual(self.hits('dandelion'), {})
+        self.assertEqual(self.decide_xml(action='discard'), {'saved': True})
+        self.assertEqual(self.decide_run(waiting, action='reject'), {'saved': True})
+        self.assert_indexed(current, second)
+
+        indexes.close(VAULT)
+        indexes.open(VAULT)
+        self.assertEqual(self.hits('sailboat'), new_hits)
+        self.assertEqual(self.hits('dandelion'), {})
+        self.assertEqual(self.hits('lighthouse'), {})
+        for path in paths:
+            with self.subTest(path=path):
+                view = self.item(path)
+                self.assertEqual(view['pending'], 0)
+                active, = view['accepted']
+                self.assertEqual(active['text'], second)
+                self.assertEqual(active['recognition']['record_entry'], current[path]['id'])
+                self.assertEqual(current[path]['replaces'], first[path]['id'])
+                self.assertEqual(new_hits[path][:3], (second, SOURCE, current[path]['id']))
+                self.assertEqual(self.committed(path)[1], current[path])
+                earlier, = self.store().load(path).earlier_readings(READ_TEXT)
+                self.assertEqual(earlier, first[path])
+                self.assertEqual([old['text'] for old in active['earlier']], [READING])
+
+    def test_immediate_index_assertion_detects_a_skipped_decision_refresh(self):
+        self.queue_xml(READING)
+        task, _ = self.queue_run(READING)
+        self.decide_xml()
+        self.decide_run(task)
+        self.assertEqual(set(self.hits('lighthouse')), {self.import_path, self.run_path})
+        before = self.indexed_readings()
+
+        second = 'Silver sailboat'
+        self.queue_xml(second)
+        task, _ = self.queue_run(second, version='fixture-2')
+        with patch.object(indexes, 'refresh_record_item', return_value=True) as skipped:
+            self.decide_xml()
+            self.decide_run(task)
+        self.assertEqual(skipped.call_count, 2)
+        self.assertEqual(self.indexed_readings(), before)
+        paths = (self.import_path, self.run_path)
+        current = {path: self.committed(path)[1] for path in paths}
+        self.assertTrue(all(entry['text'] == second for entry in current.values()))
+        with self.assertRaisesRegex(AssertionError, 'decisions did not replace the exact-words rows'):
+            self.assert_indexed(current, second)
+
+        # Find's normal reconciliation repairs the skipped refresh later.
+        self.assertEqual(set(self.hits('sailboat')), set(paths))
+        self.assert_indexed(current, second)
