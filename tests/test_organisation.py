@@ -116,6 +116,33 @@ class OrganisationTests(fixtures.Base):
         self.assertEqual(removed['entries'], [])
         self.assertEqual(self.verb('organisations')['entries'], [])
 
+    def test_saved_gallery_filter_after_category_save(self):
+        composed, decomposed = 'Café', 'Cafe\u0301'
+        saved = self.verb('saveOrganisation', entry=gallery(filter={'category': decomposed, 'kinds': ['image']}),
+                          revision=None)['entry']
+        gallery_bytes = self.file.read_bytes()
+
+        path = self.recorded()
+        store = self.store()
+        record = store.load(path)
+        record.set_tags([decomposed])  # An item saved before category writes composed Unicode.
+        store.save(record)
+
+        def gallery_paths(entry):
+            tag_filter = entry['filter']
+            page = handle(self.manager, self.place(), 'archiveItems',
+                          {'tag': tag_filter['category'], 'kinds': tag_filter['kinds']})
+            return [item['path'] for item in page['items']]
+
+        self.assertEqual(gallery_paths(saved), [path])
+        self.verb('setCategories', path=path, tags=[decomposed], revision=record._base)
+        self.assertEqual(store.load(path).tags, [composed])
+        reopened, = self.verb('organisations')['entries']
+        self.assertEqual(reopened['filter'], {'category': decomposed, 'kinds': ['image']})
+        self.assertEqual(self.file.read_bytes(), gallery_bytes)
+        # The archive currently drops the item once the category save composes its tag.
+        self.assertEqual(gallery_paths(reopened), [])
+
     def test_selection_survives_a_legacy_organisation_write(self):
         saved = self.verb('saveOrganisation', entry=gallery(), revision=None)
         picture = self.recorded()
