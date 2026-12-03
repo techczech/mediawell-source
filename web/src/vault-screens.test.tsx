@@ -972,6 +972,7 @@ async function checks() {
     (q('[data-scope-confirm]') as HTMLButtonElement).click();
     await until(() => q('.mw-selected-task'), 'the existing task panel');
     check(text('.mw-selected-task').includes('explicitly confirm registration'), 'the panel keeps its registration gate');
+    await click('.mw-selected-task button', 'Close task');
   });
 
   await filesSection('files: empty vault', async () => {
