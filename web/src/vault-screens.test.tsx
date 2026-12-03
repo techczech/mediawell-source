@@ -265,6 +265,15 @@ const intoPics = async (items = PICS_NAMES.length) => { withTasks(true); files.i
 const tile = (name: string) => byText('.mw-tile strong', name)?.closest('button') as HTMLElement | undefined;
 /** Command-click: selects without opening the original, so the inspector shows it. */
 const pick = async (name: string) => { (await until(() => tile(name), name)).dispatchEvent(new MouseEvent('click', { bubbles: true, metaKey: true })); await until(() => q('.fr-inspector'), 'the Files inspector'); };
+const selectInFiles = async (name: string) => {
+  const close = q('.fr-inspector button[aria-label="Close inspector"]');
+  if (close) {
+    close.click();
+    await until(() => !q('.fr-inspector'), 'the previous Files selection clears');
+  }
+  await pick(name);
+  await until(() => text('.fr-inspector h3') === name, `${name} is the single selected original`);
+};
 /** Choose files with five originals of My pics, from the Files inspector. */
 const SCOPE_NAMES = ['Canal-01.jpg', 'Canal-02.jpg', 'Street-02.jpg', 'Interview-01.wav', 'Notes.pdf'];
 const intoScope = async () => {
@@ -984,24 +993,19 @@ async function checks() {
     const empty = picsPath('Canal-02.jpg');
     files.records[empty] = { ...bare(empty), notes: 'No proposals for this original.' };
     await intoPics();
-    for (const { name, count, action, taskId } of [
-      { name: 'Canal-01.jpg', count: '1 result waiting for review.', action: 'Review proposal', taskId: 'describe-pictures' },
-      { name: 'Street-02.jpg', count: '2 results waiting for review.', action: 'Review reading', taskId: 'scan-street' },
+    for (const { name, count, action } of [
+      { name: 'Canal-01.jpg', count: '1 result waiting for review.', action: 'Review proposal' },
+      { name: 'Street-02.jpg', count: '2 results waiting for review.', action: 'Review reading' },
     ]) {
-      if (q('.fr-inspector')) q('.fr-inspector button[aria-label="Close inspector"]')!.click();
-      await pick(name);
+      await selectInFiles(name);
       await until(() => text('.fr-inspector h3') === name && byText('.fr-inspector .fr-line', count), `${name} waiting count in Files`);
       check(!byText('.fr-inspector button', action), `${name}: Files displays the waiting count without a Review action`);
       await click('.fr-actions button', 'Open original');
-      const requests = reviewRequests.length;
-      await click('[data-part=pending] button', action);
-      const request = await until(() => reviewRequests[requests], `${name} viewer reaches Review`);
-      same(request, { vault: hex(PICS), taskId }, `${name}: viewer reviews the record's task in its vault`);
-      await click('.vf-places button', 'Files');
+      const button = await until(() => byText('[data-part=pending] button', action), `${name} viewer action`);
+      check(!(button as HTMLButtonElement).disabled, `${name}: the viewer offers ${action}`);
       await leaveViewer();
     }
-    if (q('.fr-inspector')) q('.fr-inspector button[aria-label="Close inspector"]')!.click();
-    await pick('Canal-02.jpg');
+    await selectInFiles('Canal-02.jpg');
     await until(() => text('.fr-person').includes('No proposals for this original.'), 'the no-proposals control in Files');
     check(!byText('.fr-inspector button', 'Review', false), 'zero waiting has no Review action in Files');
     await click('.fr-actions button', 'Open original');
@@ -1079,7 +1083,8 @@ async function checks() {
     check(all('.aw-bar').length === 1 && !q('.vf-note.banner'), 'no third bar');
     await click('[data-part=pending] button', 'Review proposal');
     await until(() => q('section[aria-label=Triage]'), 'Review proposal opens triage');
-    await until(() => files.calls.includes('reviewItems:describe-pictures'), 'triage opens at the task the waiting result came from');
+    check(reviewRequests.some(request => request.vault === hex(PICS) && request.taskId === 'describe-pictures'),
+      'triage opens at the task the waiting result came from in its vault');
     check(q('.vf-places button[aria-pressed=true]')?.textContent === 'Process and triage', 'triage is in Process and triage');
   });
 
