@@ -508,7 +508,7 @@ class TaskRecordViews:
         imported = page_xml_import.proposal_of(record)
         import_view = None
         if imported:
-            info = imported.get('recognition') or {}
+            info = page_xml_import.saved_recognition(imported) or {}
             import_view = {
                 'id': imported['id'], 'text': capped(imported.get('text'), MAX_RECOGNITION_TEXT),
                 'recognition': {key: info.get(key) for key in ('engine', 'model_id', 'engine_version', 'model_version',
