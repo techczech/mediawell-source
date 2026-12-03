@@ -240,12 +240,23 @@ test('a search names what main can reach, and a vault released while it ran give
   assert.equal(body.method, 'words', 'the method goes on, for the engine to check');
 });
 
-test('while a worker prepares the window has its answer, and the question comes up when it knows', async () => {
+function keepPreparationPollAlive(t) {
+  // The background poll is intentionally unreferenced. The test owns a
+  // referenced handle until its mocked native question has been answered.
+  const keepAlive = setInterval(() => {}, 60_000);
+  t.after(() => clearInterval(keepAlive));
+}
+
+test('while a worker prepares the window has its answer, and the question comes up when it knows', { timeout: 15_000 }, async t => {
+  keepPreparationPollAlive(t);
   const { createTaskAuthority } = await tasks();
   const calls = [];
   let looks = 0;
+  let granted;
+  const grant = new Promise(resolve => { granted = resolve; });
   const reply = { askRun: { preparing: true, runId: 'run', view: { runId: 'run', state: 'preparing' } },
-    askStatus: () => (++looks < 3 ? { preparing: true, runId: 'run', view: {} } : ASKED), grantSend: { runId: 'run', state: 'starting' } };
+    askStatus: () => (++looks < 3 ? { preparing: true, runId: 'run', view: {} } : ASKED),
+    grantSend: () => { granted(); return { runId: 'run', state: 'starting' }; } };
   const runtime = { state: { status: 'ready' }, async browseControl(_operation, body) {
     calls.push(body.verb);
     const value = reply[body.verb];
@@ -258,11 +269,12 @@ test('while a worker prepares the window has its answer, and the question comes 
   assert.deepEqual(await authority.run(VAULT, 'task'), { runId: 'run', state: 'preparing', preparing: true });
   assert.deepEqual(calls, ['askRun']);
   assert.equal((await asked).message, 'Send 450 documents to OpenAI?');
-  await new Promise(resolve => setTimeout(resolve, 10));
+  await grant;
   assert.deepEqual(calls, ['askRun', 'askStatus', 'askStatus', 'askStatus', 'grantSend']);
 });
 
-test('a prepared sample page stays in the comparison until the native answer', async () => {
+test('a prepared sample page stays in the comparison until the native answer', { timeout: 15_000 }, async t => {
+  keepPreparationPollAlive(t);
   const { createTaskAuthority } = await tasks();
   const calls = [];
   const reply = {

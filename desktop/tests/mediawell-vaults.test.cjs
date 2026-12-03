@@ -1237,7 +1237,10 @@ test('a failure after the rename is committed: nothing is undone and durability 
   assert.equal((await authority.rename(second.vaultId, 'Again')).durabilityUnconfirmed, undefined);
 });
 
-test('the stored UUID is compared on every open, and only a failed lookup falls back', async t => {
+test('the stored UUID is compared on every open, and only a failed lookup falls back', { timeout: 15_000 }, async t => {
+  // The no-answer case must let the real unreferenced lookup deadline fire.
+  const keepAlive = setInterval(() => {}, 60_000);
+  t.after(() => clearInterval(keepAlive));
   const { make, folder, newVault, runtime, stored, storeFile } = await fixture(t);
   const created = await newVault('Mine', [await folder('One')]);
   // Same device, same inode, another volume (a reformatted or cloned disk).
