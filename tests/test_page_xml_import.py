@@ -131,6 +131,36 @@ class PageXmlImportTests(Base):
         with self.assertRaisesRegex(TaskError, 'This imported reading is unavailable'):
             self.decide('accept')
 
+    def test_accept_without_saved_recognition_preserves_record_and_search(self):
+        raw = document()
+        self.import_xml(raw.replace(b'Amber lighthouse', b'Bronze observatory'))
+        self.assertEqual(self.decide('accept'), {'saved': True, 'indexPending': False})
+        store = self.store()
+        previous = store.load(self.path).machine_entry('read_text')['active']
+        prior_hits = find_words([self.place()], 'observatory')['hits']
+        self.assertEqual([(hit['path'], hit['match']['source']) for hit in prior_hits],
+                         [(self.path, 'record:read_text')])
+
+        self.assertEqual(self.import_xml(raw), {'saved': True})
+        record = store.load(self.path)
+        proposal, = record.pending_proposals()
+        self.assertEqual(b64decode(proposal['page_xml']['bytes_base64'], validate=True), raw)
+        proposal.pop('recognition')
+        store.save(record)
+        record_path = self.record / (self.path + '.md')
+        before = record_path.read_bytes()
+        staged = self.view()
+        self.assertEqual(staged['pageXmlProposal']['id'], proposal['id'])
+
+        with self.assertRaises(KeyError) as refused:
+            self.decide('accept', staged)
+        self.assertEqual(refused.exception.args, ('recognition',))
+        self.assertEqual(record_path.read_bytes(), before)
+        self.assertEqual(store.load(self.path).pending_proposals(), [proposal])
+        self.assertEqual(store.load(self.path).machine_entry('read_text')['active'], previous)
+        self.assertEqual(find_words([self.place()], 'observatory')['hits'], prior_hits)
+        self.assertEqual(find_words([self.place()], 'lighthouse')['hits'], [])
+
     def test_refused_page_xml_preserves_reading_and_search_until_reimport(self):
         raw = document()
         self.import_xml(raw.replace(b'Amber lighthouse', b'Bronze observatory'))
