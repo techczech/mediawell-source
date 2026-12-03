@@ -179,6 +179,7 @@ window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
 const PICS = 4, PICS_FOLDER = hex(PICS * 1000), PICS_KEY = hex(PICS * 10 + 500);
 const PICS_NAMES = ['Canal-01.jpg', 'Street-02.jpg', 'Interview-01.wav', 'Notes.pdf', 'Canal-02.jpg', 'Workshop.pptx'];
 const picsPath = (name: string) => `${PICS_FOLDER}/${name}`;
+const reviewRequests: { vault: string; taskId: string }[] = [];
 const files = { away: new Set<string>(), running: false, failed: false, items: PICS_NAMES.length, records: {} as Record<string, ItemRecord>, calls: [] as string[] };
 const bare = (path: string): ItemRecord => ({ path, kind: 'image', original: 'available', accepted: [], pending: 0, tags: { person: [], machine: [] }, notes: '', revision: null });
 const described = (path: string): ItemRecord => ({ ...bare(path), revision: 'f'.repeat(64), fingerprint: 'a'.repeat(64), pending: 1, pendingTasks: [{ taskId: 'describe-pictures', count: 1 }],
@@ -213,7 +214,7 @@ const tasksFake = {
     const found = { ...record, accepted: record.accepted.filter(entry => !entry.recognition?.page || entry.recognition.page === page) };
     return files.away.size ? { ...found, original: 'away', checked: false } : { ...found, checked: true }; },
   // Triage asks for the queue of one task: the fake answers an empty page and remembers which task it was.
-  reviewItems: async (_vault: string, taskId: string) => { files.calls.push(`reviewItems:${taskId}`); return { items: [], nextOffset: null, unreadable: 0 }; },
+  reviewItems: async (vault: string, taskId: string) => { reviewRequests.push({ vault, taskId }); files.calls.push(`reviewItems:${taskId}`); return { items: [], nextOffset: null, unreadable: 0 }; },
   find: async (vaults: string[], request: { query?: string; method?: string; searchId?: string }) => {
     files.calls.push(`find:${request.query}:${request.method ?? 'meaning'}`);
     if (request.method === 'names' && namesWalk.holding) {
@@ -976,6 +977,37 @@ async function checks() {
   /** Back out of a viewer, Explore or Process to Your vaults, whatever the section left open. */
   const outToHome = async () => { for (let step = 0; step < 4 && !q('.vs-name'); step++) { if (!q('.vf-places') && !q('.aw-back')) break; if (q('.vf-places button[aria-pressed=true]')?.textContent !== 'Files' && q('.vf-places')) byText('.vf-places button', 'Files')?.click(); else q('.aw-back')?.click(); await delay(80); } };
   const sourceSection = (name: string, run: () => Promise<void>) => filesSection(name, async () => { plantSources(); try { await run(); } finally { await outToHome(); } });
+
+  await sourceSection('waiting results in Files and the original viewer', async () => {
+    const street = picsPath('Street-02.jpg');
+    files.records[street] = { ...bare(street), pending: 2, pendingTasks: [{ taskId: 'scan-street', count: 2, reading: true }] };
+    const empty = picsPath('Canal-02.jpg');
+    files.records[empty] = { ...bare(empty), notes: 'No proposals for this original.' };
+    await intoPics();
+    for (const { name, count, action, taskId } of [
+      { name: 'Canal-01.jpg', count: '1 result waiting for review.', action: 'Review proposal', taskId: 'describe-pictures' },
+      { name: 'Street-02.jpg', count: '2 results waiting for review.', action: 'Review reading', taskId: 'scan-street' },
+    ]) {
+      if (q('.fr-inspector')) q('.fr-inspector button[aria-label="Close inspector"]')!.click();
+      await pick(name);
+      await until(() => text('.fr-inspector h3') === name && byText('.fr-inspector .fr-line', count), `${name} waiting count in Files`);
+      check(!byText('.fr-inspector button', action), `${name}: Files displays the waiting count without a Review action`);
+      await click('.fr-actions button', 'Open original');
+      const requests = reviewRequests.length;
+      await click('[data-part=pending] button', action);
+      const request = await until(() => reviewRequests[requests], `${name} viewer reaches Review`);
+      same(request, { vault: hex(PICS), taskId }, `${name}: viewer reviews the record's task in its vault`);
+      await click('.vf-places button', 'Files');
+      await leaveViewer();
+    }
+    if (q('.fr-inspector')) q('.fr-inspector button[aria-label="Close inspector"]')!.click();
+    await pick('Canal-02.jpg');
+    await until(() => text('.fr-person').includes('No proposals for this original.'), 'the no-proposals control in Files');
+    check(!byText('.fr-inspector button', 'Review', false), 'zero waiting has no Review action in Files');
+    await click('.fr-actions button', 'Open original');
+    await until(() => text('[data-part=note]').includes('No proposals for this original.'), 'the no-proposals control in the viewer');
+    check(!q('[data-part=pending]'), 'zero waiting has no Review action in the viewer');
+  });
 
   await sourceSection('Folder PDF covers follow the visible, checked source', async () => {
     const names = ['Broken.pdf', 'Missing.pdf', 'Red.pdf', ...Array.from({ length: 120 }, (_, i) => `Fixture ${i}.jpg`), 'Blue.pdf'];
