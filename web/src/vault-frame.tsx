@@ -231,7 +231,7 @@ export function useVaultFrame({ session, browse, onVaults, onNew, onSwitch, onMo
   const disconnected = !!single && (home?.state === 'away' || (single.locationId ? browse.state.collections[single.locationId]?.root === 'unavailable' : false) || single.availability === 'offline');
   const silent = open.view.folders.filter(entry => entry.state === 'available' && entry.location && browse.state.collections[entry.location.locationId]?.root === 'unavailable');
   const inspect: VaultFrame['inspect'] = ({ queue, canOpen, open: openOriginal }) => <FilesInspector items={browse.selection} item={single} queue={queue} read={read}
-    away={disconnected && home ? { folderId: home.folderId, folderName: home.name } : null} work={files ?? null}
+    away={disconnected && home ? { folderId: home.folderId, folderName: home.name } : null} work={files ?? null} onReview={routes?.onReview}
     canOpen={!!single && canOpen(single.id)} onOpen={() => single && openOriginal(single.id)} onReconnect={id => void session.relocate(id)} reconnecting={!!session.opening}
     onClose={browse.clearSelection} />;
   // The viewers show the same read: in a viewer the one item in view is the selection. Inside a vault each also offers

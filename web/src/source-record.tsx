@@ -5,12 +5,12 @@
 // person's note and categories are drawn apart from the models'. When the original's folder is away, the evidence area
 // says so and offers Reconnect, with no stand-in preview, and the record stays readable. Nothing here writes.
 import type { ReactNode } from 'react';
-import { ArrowLeft, ListChecks, PlugZap } from 'lucide-react';
+import { ArrowLeft, PlugZap } from 'lucide-react';
 import type { CollectionItem } from './mediawell-browse-state';
 import type { AcceptedEntry, ItemRecord, Organisation, SourcePlace } from './tasks-api';
 import type { Anchor } from './playlists';
-import { fieldWords, useItemRecord, waitingWords, type RecordRead } from './files-record-reads';
-import { originalWords } from './files-record';
+import { fieldWords, useItemRecord, waitingTaskReview, waitingWords, type RecordRead } from './files-record-reads';
+import { originalWords, ReviewRecordButton } from './files-record';
 import { RecognitionProvenance, readingWords } from './recognition-provenance';
 import type { Command } from './session-types';
 import type { PageXmlTarget } from './page-xml-review';
@@ -88,7 +88,7 @@ function Waiting({ pending, taskId, reading, onReview }: { pending: number; task
   if (!pending) return null;
   return <section className="sr-part sr-waiting" data-part="pending" aria-label="Waiting for review">
     <p><b>{reading ? pending === 1 ? '1 reading waits for review' : `${pending} readings wait for review` : waitingWords(pending)}.</b> {pending === 1 ? reading ? 'It is not in the record until you accept it.' : 'It is not part of the record until you accept it.' : 'They are not part of the record until you accept them.'}</p>
-    {onReview && <button type="button" className="sr-btn" onClick={() => onReview(taskId)}><ListChecks size={14} aria-hidden="true" />{reading ? 'Review reading' : 'Review proposal'}</button>}
+    {onReview && <ReviewRecordButton taskId={taskId} reading={reading} onReview={onReview} />}
   </section>;
 }
 
@@ -130,7 +130,7 @@ export function SourceRecord({ item, evidence, page }: { item: CollectionItem; e
         {staleCitation && <p className="sr-none" role="status">The cited reading is no longer current. Search again for the current reading.</p>}
         <Machine record={record} />
         {evidence.readingReview}
-        <Waiting pending={record.pending - (record.pageXmlProposal ? 1 : 0)} taskId={record.pendingTasks?.[0]?.taskId} reading={record.pendingTasks?.[0]?.reading} onReview={onReview} />
+        <Waiting {...waitingTaskReview(record)} onReview={onReview} />
         <Person record={record} />
         <Categories record={record} />
         {organisation}

@@ -15,6 +15,12 @@ export const fieldWords = (field: string) => field === 'read_text' ? 'recognised
 const joined = (values: string[]) => values.length > 1 ? `${values.slice(0, -1).join(', ')} and ${values.at(-1)}` : values[0] ?? '';
 export const waitingWords = (count: number) => `${plural(count, 'result')} waiting for review`;
 
+/** Task Review excludes the staged PAGE XML reading, which is reviewed in its own viewer panel. */
+export function waitingTaskReview(record: ItemRecord) {
+  const task = record.pendingTasks?.[0];
+  return { pending: record.pending - (record.pageXmlProposal ? 1 : 0), taskId: task?.taskId, reading: task?.reading };
+}
+
 /** A tile's caption from its record: what was accepted, and what waits. */
 export function captionWords(state: RecordState): string {
   const accepted = state.fields.length ? `${joined(state.fields.map(fieldWords))} accepted` : 'no accepted description';
