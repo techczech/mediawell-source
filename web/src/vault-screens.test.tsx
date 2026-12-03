@@ -179,6 +179,7 @@ window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
 const PICS = 4, PICS_FOLDER = hex(PICS * 1000), PICS_KEY = hex(PICS * 10 + 500);
 const PICS_NAMES = ['Canal-01.jpg', 'Street-02.jpg', 'Interview-01.wav', 'Notes.pdf', 'Canal-02.jpg', 'Workshop.pptx'];
 const picsPath = (name: string) => `${PICS_FOLDER}/${name}`;
+const recordHolds = new Map<string, Promise<void>>();
 const recordRequests: { vault: string; path: string }[] = [];
 const reviewRequests: { vault: string; taskId: string }[] = [];
 const files = { away: new Set<string>(), running: false, failed: false, legacyWaiting: false, items: PICS_NAMES.length, records: {} as Record<string, ItemRecord>, calls: [] as string[] };
@@ -214,6 +215,8 @@ const tasksFake = {
     files.calls.push(`itemRecord:${path.split('/').pop()}${page == null ? '' : '#' + page}`);
     const record = files.records[path] ?? bare(path);
     const found = { ...record, accepted: record.accepted.filter(entry => !entry.recognition?.page || entry.recognition.page === page) };
+    const held = recordHolds.get(path);
+    if (held) await held;
     return files.away.size ? { ...found, original: 'away', checked: false } : { ...found, checked: true }; },
   // Triage asks for the queue of one task: the fake answers an empty page and remembers which task it was.
   reviewItems: async (vault: string, taskId: string) => { reviewRequests.push({ vault, taskId }); files.calls.push(`reviewItems:${taskId}`); return { items: [], nextOffset: null, unreadable: 0 }; },
@@ -1069,6 +1072,52 @@ async function checks() {
     await click('.fr-inspector button', 'Review proposal');
     same(await until(() => reviewRequests[requests], 'only the task proposal is routed to Review'),
       { vault: hex(PICS), taskId: 'describe-pictures' }, 'a staged reading beside a task proposal leaves the task Review destination intact');
+  });
+
+  await sourceSection('Files Review follows the selection after a late record read', async () => {
+    const first = 'Canal-01.jpg';
+    const firstPath = picsPath(first);
+    const zero = 'Workshop.pptx';
+    files.records[picsPath(zero)] = { ...bare(picsPath(zero)), notes: 'A control with zero waiting.' };
+    await intoPics();
+    const firstTile = await until(() => tile(first), 'the first original');
+    const second = firstTile.nextElementSibling?.querySelector('strong')?.textContent;
+    if (!second || second === zero) throw new Error('The first original needs a different next tile for this test.');
+    const secondPath = picsPath(second);
+    const secondTask = 'read-second-original';
+    files.records[secondPath] = { ...bare(secondPath), pending: 2, pendingTasks: [{ taskId: secondTask, count: 2, reading: true }] };
+
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    recordHolds.set(firstPath, pending);
+    try {
+      await selectInFiles(first);
+      await until(() => recordRequests.some(request => request.vault === hex(PICS) && request.path === firstPath) &&
+        text('.fr-inspector [role=status]').includes('Reading its record'), 'the first record stays in flight');
+      check(!byText('.fr-inspector button', 'Review', false), 'a record in flight supplies no Review action');
+      firstTile.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      await until(() => text('.fr-inspector h3') === second &&
+        byText('.fr-inspector .fr-line', '2 results waiting for review.'), 'the next original has its own waiting count');
+      release();
+      await pending;
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      check(!byText('.fr-inspector button', 'Review proposal'), 'the late first record does not show its action on the next original');
+      const requests = reviewRequests.length;
+      await click('.fr-inspector button', 'Review reading');
+      const request = await until(() => reviewRequests[requests], 'Review reads the queue after changing selection');
+      same(request, { vault: hex(PICS), taskId: secondTask }, 'after a late read, Files Review opens the current original’s task');
+
+      await click('.pt-actions button', 'Back to worklist');
+      await until(() => q('.pt-list') && !q('.tq'), 'Review returns to the existing worklist');
+      await click('.vf-places button', 'Files');
+      await until(() => text('.fr-inspector h3') === second, 'Files returns with the same original selected');
+      await selectInFiles(zero);
+      await until(() => text('.fr-person').includes('A control with zero waiting.'), 'the zero-waiting record has arrived');
+      check(!byText('.fr-inspector button', 'Review', false), 'the newly selected zero-waiting original has no Review action');
+    } finally {
+      release();
+      recordHolds.delete(firstPath);
+    }
   });
 
   await sourceSection('Folder PDF covers follow the visible, checked source', async () => {
