@@ -1083,7 +1083,7 @@ async function checks() {
     check(all('.aw-bar').length === 1 && !q('.vf-note.banner'), 'no third bar');
     await click('[data-part=pending] button', 'Review proposal');
     await until(() => q('section[aria-label=Triage]'), 'Review proposal opens triage');
-    check(reviewRequests.some(request => request.vault === hex(PICS) && request.taskId === 'describe-pictures'),
+    await until(() => reviewRequests.some(request => request.vault === hex(PICS) && request.taskId === 'describe-pictures'),
       'triage opens at the task the waiting result came from in its vault');
     check(q('.vf-places button[aria-pressed=true]')?.textContent === 'Process and triage', 'triage is in Process and triage');
   });
