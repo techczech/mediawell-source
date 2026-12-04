@@ -3,13 +3,13 @@
 // refused once access to the vault changes, and readable while the original's folder is away. Accepted model entries, waiting
 // results, the person's tags and notes and the models' tags are kept apart here as they are in the record.
 // This file owns the words; the folder screen only places the inspector and the captions.
-import { ExternalLink, X } from 'lucide-react';
+import { ExternalLink, ListChecks, X } from 'lucide-react';
 import type { CollectionItem } from './mediawell-browse-state';
 import type { PreviewQueue } from './mediawell-browse-previews';
 import { previewNote, usePreview } from './mediawell-source-grid';
 import type { ItemRecord } from './tasks-api';
 import { plural } from './vault-api';
-import { fieldWords, waitingWords as waiting, type RecordRead } from './files-record-reads';
+import { fieldWords, waitingTaskReview, waitingWords, type RecordRead } from './files-record-reads';
 import { RecognitionProvenance, readingWords } from './recognition-provenance';
 import './files-record.css';
 
@@ -44,14 +44,31 @@ export function provenanceWords(entry: ItemRecord['accepted'][number]): string {
 // ---- the inspector ----
 export type FilesAway = { folderId: string; folderName: string } | null;
 
-function Accepted({ record }: { record: ItemRecord }) {
+type ReviewItem = (taskId?: string) => void;
+
+export function ReviewRecordButton({ taskId, reading, onReview }: { taskId?: string; reading?: boolean; onReview: ReviewItem }) {
+  return <button type="button" className="sr-btn" onClick={() => onReview(taskId)}>
+    <ListChecks size={14} aria-hidden="true" />{reading ? 'Review reading' : 'Review proposal'}
+  </button>;
+}
+
+function Waiting({ record, onReview }: { record: ItemRecord; onReview?: ReviewItem }) {
+  if (record.pending <= 0) return null;
+  const taskReview = waitingTaskReview(record);
+  return <div className="fr-waiting">
+    <p className="fr-line">{waitingWords(record.pending)}.</p>
+    {onReview && taskReview.pending > 0 && <ReviewRecordButton taskId={taskReview.taskId} reading={taskReview.reading} onReview={onReview} />}
+  </div>;
+}
+
+function Accepted({ record, onReview }: { record: ItemRecord; onReview?: ReviewItem }) {
   const { person, machine } = record.tags;
   return <>
     {record.accepted.length === 0
       ? <section className="fr-accepted" aria-label="In the record">
         <h4>In the record</h4>
         <p className="fr-line">Nothing has been accepted for this {record.kind === 'image' ? 'picture' : 'file'} yet.</p>
-        {record.pending > 0 && <p className="fr-line">{waiting(record.pending)}.</p>}
+        <Waiting record={record} onReview={onReview} />
       </section>
       : <section className="fr-accepted" aria-label={record.accepted.some(entry => !entry.pageXml && entry.recognition?.method !== 'page_xml_import') ? 'Accepted from models' : 'Accepted results'}>
         {record.accepted.map(entry => <div key={entry.field} className="fr-entry">
@@ -61,7 +78,7 @@ function Accepted({ record }: { record: ItemRecord }) {
           {entry.recognition && (entry.recognition.stale ?? (record.original === 'changed')) && <p>Original changed since this reading.</p>}
           {entry.recognition ? <RecognitionProvenance value={entry.recognition} hasPositions={Boolean(entry.pageXml?.layout?.lines.some(line => line.polygon_px?.length || line.baseline_px?.length))} acceptedAt={entry.acceptedAt} earlier={entry.earlier} earlierMore={entry.earlierMore} /> : <small>{provenanceWords(entry)}</small>}
         </div>)}
-        {record.pending > 0 && <p className="fr-line">{waiting(record.pending)}.</p>}
+        <Waiting record={record} onReview={onReview} />
       </section>}
     {machine.length > 0 && <p className="fr-tags"><b>Model tags</b> {machine.join(', ')}</p>}
     {(person.length > 0 || record.notes) && <section className="fr-person" aria-label="Your tags and notes">
@@ -72,8 +89,8 @@ function Accepted({ record }: { record: ItemRecord }) {
   </>;
 }
 
-function RecordPart({ read }: { read: RecordRead }) {
-  if (read.state === 'ready') return <Accepted record={read.record} />;
+function RecordPart({ read, onReview }: { read: RecordRead; onReview?: ReviewItem }) {
+  if (read.state === 'ready') return <Accepted record={read.record} onReview={onReview} />;
   if (read.state === 'loading') return <p className="fr-note" role="status">Reading its record…</p>;
   if (read.state === 'refused') return <p className="fr-note" role="alert">{read.message}</p>;
   return null;
@@ -87,8 +104,8 @@ function Preview({ item, queue, away }: { item: CollectionItem; queue: PreviewQu
 }
 
 /** The inspector of a selection in Files: the original, what its record holds, and the way into work. */
-export function FilesInspector({ items, item, queue, read, away, work, canOpen, onOpen, onReconnect, reconnecting, onClose }: {
-  items: CollectionItem[]; item: CollectionItem | null; queue: PreviewQueue; read: RecordRead; away: FilesAway; work: FilesWork | null;
+export function FilesInspector({ items, item, queue, read, away, work, onReview, canOpen, onOpen, onReconnect, reconnecting, onClose }: {
+  items: CollectionItem[]; item: CollectionItem | null; queue: PreviewQueue; read: RecordRead; away: FilesAway; work: FilesWork | null; onReview?: ReviewItem;
   canOpen: boolean; onOpen: () => void; onReconnect: (folderId: string) => void; reconnecting: boolean; onClose: () => void;
 }) {
   const one = items.length === 1 && item ? item : null;
@@ -100,7 +117,7 @@ export function FilesInspector({ items, item, queue, read, away, work, canOpen, 
         <Preview item={one} queue={queue} away={!!away} />
         <h3 className="mw-name" title={one.name}>{one.name}</h3>
         <p className="fr-kind">{originalWords(one.kind, record, !!away)}</p>
-        <RecordPart read={read} />
+        <RecordPart read={read} onReview={onReview} />
       </> : <><h3>{plural(items.length, 'original')} selected</h3><ul className="mw-aggregate-list" aria-label="Selected originals">
         {items.slice(0, 12).map(entry => <li key={entry.id} title={entry.name}>{entry.name}</li>)}
         {items.length > 12 && <li className="mw-aggregate-more">and {plural(items.length - 12, 'more original')}</li>}

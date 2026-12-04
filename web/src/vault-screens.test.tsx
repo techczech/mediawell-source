@@ -179,7 +179,10 @@ window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
 const PICS = 4, PICS_FOLDER = hex(PICS * 1000), PICS_KEY = hex(PICS * 10 + 500);
 const PICS_NAMES = ['Canal-01.jpg', 'Street-02.jpg', 'Interview-01.wav', 'Notes.pdf', 'Canal-02.jpg', 'Workshop.pptx'];
 const picsPath = (name: string) => `${PICS_FOLDER}/${name}`;
-const files = { away: new Set<string>(), running: false, failed: false, items: PICS_NAMES.length, records: {} as Record<string, ItemRecord>, calls: [] as string[] };
+const recordHolds = new Map<string, Promise<void>>();
+const recordRequests: { vault: string; path: string }[] = [];
+const reviewRequests: { vault: string; taskId: string }[] = [];
+const files = { away: new Set<string>(), running: false, failed: false, legacyWaiting: false, items: PICS_NAMES.length, records: {} as Record<string, ItemRecord>, calls: [] as string[] };
 const bare = (path: string): ItemRecord => ({ path, kind: 'image', original: 'available', accepted: [], pending: 0, tags: { person: [], machine: [] }, notes: '', revision: null });
 const described = (path: string): ItemRecord => ({ ...bare(path), revision: 'f'.repeat(64), fingerprint: 'a'.repeat(64), pending: 1, pendingTasks: [{ taskId: 'describe-pictures', count: 1 }],
   accepted: [{ field: 'description', text: 'A footbridge crosses a canal. Writing is too small to read.', model: 'Qwen2.5-VL 3B', provider: null, instructionVersion: 'describe-pictures.1', generatedAt: '2026-11-10T09:00:00Z' },
@@ -195,25 +198,28 @@ const FAILED = [{ path: picsPath('Canal-01.jpg'), kind: 'image', reason: 'The mo
 const noSearch = () => ({ kinds: {}, total: { items: files.items, embedded: 0, changed: 0, waiting: files.items, places: 0, words: 0 }, removed: 0, compatible: true });
 const namesWalk = { holding: false, started: false, request: undefined as string | undefined, cancelled: [] as string[], finish: () => {} };
 const tasksFake = {
-  list: async () => files.running ? [runningTask] : files.failed ? [failedTask] : [],
+  list: async () => files.running ? [runningTask] : files.failed ? [failedTask] : files.legacyWaiting ? [{ ...runningTask, lastRun: null }] : [],
   failures: async (_vault: string, _run: string, offset = 0, reason?: string | null | (string | null)[]) => ({ failures: offset ? [] : FAILED.filter(row => reason === undefined || (Array.isArray(reason) ? reason : [reason]).includes(row.reason)) }),
   failureReasons: async () => [{ reason: 'The model could not read this one.', count: 1 }, { reason: null, count: 1 }],
   outstandingFailures: async (_vault: string, _task: string, offset = 0) => { files.calls.push('outstandingFailures'); return { failures: offset ? [] : FAILED }; },
   outstandingReasons: async () => [{ reason: 'The model could not read this one.', count: 1 }, { reason: null, count: 1 }],
   retryItems: async (_vault: string, task: string, run: string, paths: string[]) => { files.calls.push(`retryItems:${task}:${run}:${paths.map(path => path.split('/').pop()).join('+')}`); return { ...failedTask.lastRun, runId: 'run-retry', state: 'starting', total: paths.length, failed: 0 }; },
-  coverage: async () => ({ kinds: { image: { items: 2, recorded: 0, fields: {}, waiting: 0 } }, unreadable_records: 0 }),
+  coverage: async () => ({ kinds: { image: { items: 2, recorded: 0, fields: {}, waiting: Number(files.legacyWaiting), waitingBy: files.legacyWaiting ? { 'describe-pictures': 1 } : {} } }, unreadable_records: 0 }),
   models: async () => ({ models: [], states: {} }),
   searchCoverage: async () => noSearch(),
   searchPlan: async () => ({ blocked: null, model: { name: 'Recording search', status: 'ready', sizeBytes: 0, downloadBytes: 0 }, items: 6, toDo: {}, coverage: noSearch(), time: { measured: false, items: 6 }, runs: 'this-mac', leaves: false, rebuild: { needed: false, vectors: 0, cost: '' } }),
   searchReadiness: async () => ({ blocked: null, model: { name: 'Recording search', status: 'ready', sizeBytes: 0, downloadBytes: 0 } }),
   // As the engine answers once main sends the stored folders: an away folder's record is read, its original is not reached.
-  itemRecord: async (_vault: string, path: string, page?: number) => {
+  itemRecord: async (vault: string, path: string, page?: number) => {
+    recordRequests.push({ vault, path });
     files.calls.push(`itemRecord:${path.split('/').pop()}${page == null ? '' : '#' + page}`);
     const record = files.records[path] ?? bare(path);
     const found = { ...record, accepted: record.accepted.filter(entry => !entry.recognition?.page || entry.recognition.page === page) };
+    const held = recordHolds.get(path);
+    if (held) await held;
     return files.away.size ? { ...found, original: 'away', checked: false } : { ...found, checked: true }; },
   // Triage asks for the queue of one task: the fake answers an empty page and remembers which task it was.
-  reviewItems: async (_vault: string, taskId: string) => { files.calls.push(`reviewItems:${taskId}`); return { items: [], nextOffset: null, unreadable: 0 }; },
+  reviewItems: async (vault: string, taskId: string) => { reviewRequests.push({ vault, taskId }); files.calls.push(`reviewItems:${taskId}`); return { items: [], nextOffset: null, unreadable: 0 }; },
   find: async (vaults: string[], request: { query?: string; method?: string; searchId?: string }) => {
     files.calls.push(`find:${request.query}:${request.method ?? 'meaning'}`);
     if (request.method === 'names' && namesWalk.holding) {
@@ -229,7 +235,7 @@ const tasksFake = {
   },
 } as unknown as TaskBridge;
 const withTasks = (on: boolean) => { const desk = window.archiveDesktop as unknown as { tasks?: TaskBridge }; if (on) desk.tasks = tasksFake; else delete desk.tasks; };
-const resetFiles = () => { files.away.clear(); files.running = false; files.failed = false; files.items = PICS_NAMES.length; files.records = {}; files.calls.length = 0; Object.assign(org, { entries: [], revision: null, n: 0 }); org.saves.length = 0; forgetShared(); };
+const resetFiles = () => { files.away.clear(); files.running = false; files.failed = false; files.legacyWaiting = false; recordRequests.length = 0; reviewRequests.length = 0; files.items = PICS_NAMES.length; files.records = {}; files.calls.length = 0; Object.assign(org, { entries: [], revision: null, n: 0 }); org.saves.length = 0; forgetShared(); };
 
 // ---- Playlists and links (ticket 15): the vault's saved organisation, answered as the engine answers it ----
 const org = { entries: [] as Organisation[], revision: null as string | null, n: 0, saves: [] as { entry: OrganisationDraft; revision: string | null }[] };
@@ -264,6 +270,15 @@ const intoPics = async (items = PICS_NAMES.length) => { withTasks(true); files.i
 const tile = (name: string) => byText('.mw-tile strong', name)?.closest('button') as HTMLElement | undefined;
 /** Command-click: selects without opening the original, so the inspector shows it. */
 const pick = async (name: string) => { (await until(() => tile(name), name)).dispatchEvent(new MouseEvent('click', { bubbles: true, metaKey: true })); await until(() => q('.fr-inspector'), 'the Files inspector'); };
+const selectInFiles = async (name: string) => {
+  const close = q('.fr-inspector button[aria-label="Close inspector"]');
+  if (close) {
+    close.click();
+    await until(() => !q('.fr-inspector'), 'the previous Files selection clears');
+  }
+  await pick(name);
+  await until(() => text('.fr-inspector h3') === name, `${name} is the single selected original`);
+};
 /** Choose files with five originals of My pics, from the Files inspector. */
 const SCOPE_NAMES = ['Canal-01.jpg', 'Canal-02.jpg', 'Street-02.jpg', 'Interview-01.wav', 'Notes.pdf'];
 const intoScope = async () => {
@@ -962,6 +977,7 @@ async function checks() {
     (q('[data-scope-confirm]') as HTMLButtonElement).click();
     await until(() => q('.mw-selected-task'), 'the existing task panel');
     check(text('.mw-selected-task').includes('explicitly confirm registration'), 'the panel keeps its registration gate');
+    await click('.mw-selected-task button', 'Close task');
   });
 
   await filesSection('files: empty vault', async () => {
@@ -976,6 +992,133 @@ async function checks() {
   /** Back out of a viewer, Explore or Process to Your vaults, whatever the section left open. */
   const outToHome = async () => { for (let step = 0; step < 4 && !q('.vs-name'); step++) { if (!q('.vf-places') && !q('.aw-back')) break; if (q('.vf-places button[aria-pressed=true]')?.textContent !== 'Files' && q('.vf-places')) byText('.vf-places button', 'Files')?.click(); else q('.aw-back')?.click(); await delay(80); } };
   const sourceSection = (name: string, run: () => Promise<void>) => filesSection(name, async () => { plantSources(); try { await run(); } finally { await outToHome(); } });
+
+  await sourceSection('waiting results in Files and the original viewer', async () => {
+    const street = picsPath('Street-02.jpg');
+    files.records[street] = { ...bare(street), pending: 2, pendingTasks: [{ taskId: 'scan-street', count: 2, reading: true }] };
+    const empty = picsPath('Canal-02.jpg');
+    files.records[empty] = { ...bare(empty), notes: 'No proposals for this original.' };
+    await intoPics();
+    for (const { name, count, action, taskId } of [
+      { name: 'Canal-01.jpg', count: '1 result waiting for review.', action: 'Review proposal', taskId: 'describe-pictures' },
+      { name: 'Street-02.jpg', count: '2 results waiting for review.', action: 'Review reading', taskId: 'scan-street' },
+    ]) {
+      await selectInFiles(name);
+      await until(() => text('.fr-inspector h3') === name && byText('.fr-inspector .fr-line', count), `${name} waiting count in Files`);
+      check(recordRequests.some(request => request.vault === hex(PICS) && request.path === picsPath(name)), `${name}: Files reads the selected path in its vault`);
+      const inFiles = byText('.fr-inspector button', action);
+      check(inFiles, `${name}: Files offers ${action} beside the waiting count`);
+      if (inFiles) {
+        const requests = reviewRequests.length;
+        inFiles.click();
+        const request = await until(() => reviewRequests[requests], `${name} Files reaches Review`);
+        same(request, { vault: hex(PICS), taskId }, `${name}: Files reviews the selected record's task in its vault`);
+        await click('.vf-places button', 'Files');
+      }
+      await click('.fr-actions button', 'Open original');
+      const requests = reviewRequests.length;
+      await click('[data-part=pending] button', action);
+      const request = await until(() => reviewRequests[requests], `${name} viewer reaches Review`);
+      same(request, { vault: hex(PICS), taskId }, `${name}: viewer reviews the record's task in its vault`);
+      await click('.vf-places button', 'Files');
+      await leaveViewer();
+    }
+    await selectInFiles('Canal-02.jpg');
+    await until(() => text('.fr-person').includes('No proposals for this original.'), 'the no-proposals control in Files');
+    check(!byText('.fr-inspector button', 'Review', false), 'zero waiting has no Review action in Files');
+    await click('.fr-actions button', 'Open original');
+    await until(() => text('[data-part=note]').includes('No proposals for this original.'), 'the no-proposals control in the viewer');
+    check(!q('[data-part=pending]'), 'zero waiting has no Review action in the viewer');
+  });
+
+  await sourceSection('legacy waiting results use the viewer fallback', async () => {
+    files.legacyWaiting = true;
+    const path = picsPath('Street-02.jpg');
+    files.records[path] = { ...bare(path), pending: 1 };
+    await intoPics();
+    await selectInFiles('Street-02.jpg');
+    await until(() => byText('.fr-inspector .fr-line', '1 result waiting for review.'), 'the legacy waiting count');
+    for (const action of ['.fr-inspector button', '[data-part=pending] button']) {
+      const requests = reviewRequests.length;
+      await click(action, 'Review proposal');
+      same(await until(() => reviewRequests[requests], 'the only task waiting in this vault'),
+        { vault: hex(PICS), taskId: 'describe-pictures' }, 'a legacy record falls back to the only task waiting in this vault');
+      await click('.vf-places button', 'Files');
+      if (action.startsWith('.fr-inspector')) await click('.fr-actions button', 'Open original');
+    }
+  });
+
+  await sourceSection('a staged PAGE XML reading keeps its viewer review', async () => {
+    const path = picsPath('Street-02.jpg');
+    const staged: NonNullable<ItemRecord['pageXmlProposal']> = {
+      id: 'imported-reading', text: 'Invented imported text.', details: null, activeChanged: false,
+      recognition: { model_name: 'Fixture import', model_id: 'page-xml', model_version: null, engine: 'PAGE XML',
+        instruction_revision: '1', completed_at: '2026-11-10T09:00:00Z', destination: 'record', method: 'page_xml_import' },
+    };
+    files.records[path] = { ...bare(path), pending: 1, pageXmlProposal: staged };
+    const mixed = picsPath('Canal-01.jpg');
+    files.records[mixed] = { ...described(mixed), pending: 2, pageXmlProposal: staged };
+    await intoPics();
+    await selectInFiles('Street-02.jpg');
+    await until(() => byText('.fr-inspector .fr-line', '1 result waiting for review.'), 'the staged reading is counted');
+    check(!byText('.fr-inspector button', 'Review', false), 'a staged reading alone offers no task Review');
+    await click('.fr-actions button', 'Open original');
+    await until(() => text('.px-review').includes('Invented imported text.'), 'the staged reading remains in the viewer');
+    check(!q('[data-part=pending]'), 'the viewer keeps a staged reading out of task Review');
+    await leaveViewer();
+    await selectInFiles('Canal-01.jpg');
+    await until(() => byText('.fr-inspector .fr-line', '2 results waiting for review.'), 'Files counts the staged reading and task proposal');
+    const requests = reviewRequests.length;
+    await click('.fr-inspector button', 'Review proposal');
+    same(await until(() => reviewRequests[requests], 'only the task proposal is routed to Review'),
+      { vault: hex(PICS), taskId: 'describe-pictures' }, 'a staged reading beside a task proposal leaves the task Review destination intact');
+  });
+
+  await sourceSection('Files Review follows the selection after a late record read', async () => {
+    const first = 'Canal-01.jpg';
+    const firstPath = picsPath(first);
+    const zero = 'Workshop.pptx';
+    files.records[picsPath(zero)] = { ...bare(picsPath(zero)), notes: 'A control with zero waiting.' };
+    await intoPics();
+    const firstTile = await until(() => tile(first), 'the first original');
+    const second = firstTile.nextElementSibling?.querySelector('strong')?.textContent;
+    if (!second || second === zero) throw new Error('The first original needs a different next tile for this test.');
+    const secondPath = picsPath(second);
+    const secondTask = 'read-second-original';
+    files.records[secondPath] = { ...bare(secondPath), pending: 2, pendingTasks: [{ taskId: secondTask, count: 2, reading: true }] };
+
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    recordHolds.set(firstPath, pending);
+    try {
+      await selectInFiles(first);
+      await until(() => recordRequests.some(request => request.vault === hex(PICS) && request.path === firstPath) &&
+        text('.fr-inspector [role=status]').includes('Reading its record'), 'the first record stays in flight');
+      check(!byText('.fr-inspector button', 'Review', false), 'a record in flight supplies no Review action');
+      firstTile.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+      await until(() => text('.fr-inspector h3') === second &&
+        byText('.fr-inspector .fr-line', '2 results waiting for review.'), 'the next original has its own waiting count');
+      release();
+      await pending;
+      await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+      check(!byText('.fr-inspector button', 'Review proposal'), 'the late first record does not show its action on the next original');
+      const requests = reviewRequests.length;
+      await click('.fr-inspector button', 'Review reading');
+      const request = await until(() => reviewRequests[requests], 'Review reads the queue after changing selection');
+      same(request, { vault: hex(PICS), taskId: secondTask }, 'after a late read, Files Review opens the current original’s task');
+
+      await click('.pt-actions button', 'Back to worklist');
+      await until(() => q('.pt-list') && !q('.tq'), 'Review returns to the existing worklist');
+      await click('.vf-places button', 'Files');
+      await until(() => text('.fr-inspector h3') === second, 'Files returns with the same original selected');
+      await selectInFiles(zero);
+      await until(() => text('.fr-person').includes('A control with zero waiting.'), 'the zero-waiting record has arrived');
+      check(!byText('.fr-inspector button', 'Review', false), 'the newly selected zero-waiting original has no Review action');
+    } finally {
+      release();
+      recordHolds.delete(firstPath);
+    }
+  });
 
   await sourceSection('Folder PDF covers follow the visible, checked source', async () => {
     const names = ['Broken.pdf', 'Missing.pdf', 'Red.pdf', ...Array.from({ length: 120 }, (_, i) => `Fixture ${i}.jpg`), 'Blue.pdf'];
@@ -1047,7 +1190,8 @@ async function checks() {
     check(all('.aw-bar').length === 1 && !q('.vf-note.banner'), 'no third bar');
     await click('[data-part=pending] button', 'Review proposal');
     await until(() => q('section[aria-label=Triage]'), 'Review proposal opens triage');
-    await until(() => files.calls.includes('reviewItems:describe-pictures'), 'triage opens at the task the waiting result came from');
+    await until(() => reviewRequests.some(request => request.vault === hex(PICS) && request.taskId === 'describe-pictures'),
+      'triage opens at the task the waiting result came from in its vault');
     check(q('.vf-places button[aria-pressed=true]')?.textContent === 'Process and triage', 'triage is in Process and triage');
   });
 
