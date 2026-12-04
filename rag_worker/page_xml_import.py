@@ -38,6 +38,20 @@ def proposal_of(record):
     return None
 
 
+def saved_recognition(proposal):
+    """Read the provenance of a staged import, independently of whether it can be discarded."""
+    value = proposal.get('recognition')
+    if not isinstance(value, dict) or value.get('method') != METHOD:
+        return None
+    required = ('engine', 'model_id', 'model_name', 'connection_label', 'completed_at', 'source_revision')
+    optional = ('engine_version', 'model_version', 'instruction_revision', 'raster_revision', 'destination')
+    if any(not isinstance(value.get(key), str) or not value[key] for key in required):
+        return None
+    if any(value.get(key) is not None and not isinstance(value[key], str) for key in optional):
+        return None
+    return value
+
+
 def _active(record):
     return ((record.machine_entry(READ_TEXT) or {}).get('active') or {}).get('id')
 
@@ -171,7 +185,10 @@ def decide_page_xml(store, vault_id, path, pid, action, revision, watch):
         raise TaskError(UNAVAILABLE) from None
     if sha256(raw).hexdigest() != page_xml.get('sha256'):
         raise TaskError(UNAVAILABLE)
-    extra = {key: proposal[key] for key in ('recognition', 'page_xml')} | {'from_proposal': pid}
+    recognition = saved_recognition(proposal)
+    if recognition is None:
+        raise TaskError(UNAVAILABLE)
+    extra = {'recognition': recognition, 'page_xml': page_xml, 'from_proposal': pid}
     ident = record._make_revision(READ_TEXT, proposal['text'], proposal['model'], None, proposal['instruction_version'],
                                   source_revision, proposal['generated_at'])['id']
     extra.update(acceptance_fields(record, READ_TEXT, ident))

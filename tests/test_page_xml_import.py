@@ -131,6 +131,91 @@ class PageXmlImportTests(Base):
         with self.assertRaisesRegex(TaskError, 'This imported reading is unavailable'):
             self.decide('accept')
 
+    def test_accept_without_saved_recognition_preserves_record_until_reimport(self):
+        raw = document()
+        self.import_xml(raw.replace(b'Amber lighthouse', b'Bronze observatory'))
+        self.assertEqual(self.decide('accept'), {'saved': True, 'indexPending': False})
+        store = self.store()
+        previous = store.load(self.path).machine_entry('read_text')['active']
+        prior_hits = find_words([self.place()], 'observatory')['hits']
+        self.assertEqual([(hit['path'], hit['match']['source']) for hit in prior_hits],
+                         [(self.path, 'record:read_text')])
+
+        self.assertEqual(self.import_xml(raw), {'saved': True})
+        record = store.load(self.path)
+        proposal, = record.pending_proposals()
+        self.assertEqual(b64decode(proposal['page_xml']['bytes_base64'], validate=True), raw)
+        proposal.pop('recognition')
+        store.save(record)
+        record_path = self.record / (self.path + '.md')
+        before = record_path.read_bytes()
+        staged = self.view()
+        self.assertEqual(staged['pageXmlProposal']['id'], proposal['id'])
+
+        with self.assertRaises(TaskError) as refused:
+            self.decide('accept', staged)
+        self.assertEqual(str(refused.exception),
+                         'This imported reading is unavailable. Discard it and import the XML again.')
+        self.assertEqual(record_path.read_bytes(), before)
+        self.assertEqual(store.load(self.path).pending_proposals(), [proposal])
+        self.assertEqual(store.load(self.path).machine_entry('read_text')['active'], previous)
+        self.assertEqual(find_words([self.place()], 'observatory')['hits'], prior_hits)
+        self.assertEqual(find_words([self.place()], 'lighthouse')['hits'], [])
+
+        self.assertEqual(self.decide('discard', staged), {'saved': True})
+        self.assertNotIn('pageXmlProposal', self.view())
+        self.assertEqual(find_words([self.place()], 'observatory')['hits'], prior_hits)
+
+        self.assertEqual(self.import_xml(raw), {'saved': True})
+        fresh = self.view()
+        fresh_id = fresh['pageXmlProposal']['id']
+        self.assertNotEqual(fresh_id, proposal['id'])
+        self.assertEqual(self.decide('accept', fresh), {'saved': True, 'indexPending': False})
+
+        accepted = store.load(self.path)
+        self.assertEqual(accepted.pending_proposals(), [])
+        active = accepted.machine_entry('read_text')['active']
+        self.assertEqual((active['text'], active['from_proposal'], active['replaces']),
+                         (READING, fresh_id, previous['id']))
+        self.assertEqual(accepted.earlier_readings('read_text'), [previous])
+        self.assertEqual(self.photo.read_bytes(), self.original)
+        reading, = self.view()['accepted']
+        self.assertEqual((reading['field'], reading['text']), ('read_text', READING))
+        earlier, = reading['earlier']
+        self.assertEqual(earlier['text'], previous['text'])
+        self.assertEqual(find_words([self.place()], 'observatory')['hits'], [])
+        hit, = find_words([self.place()], 'lighthouse')['hits']
+        self.assertEqual((hit['path'], hit['match']['source'], hit['match']['readingRevision']),
+                         (self.path, 'record:read_text', active['id']))
+
+    def test_unreadable_saved_recognition_can_still_be_discarded(self):
+        cases = {
+            'non-object': ['PAGE XML'],
+            'empty object': {},
+            'method only': {'method': 'page_xml_import'},
+            'unreadable engine version': {'engine_version': ['Fixture version']},
+        }
+        store = self.store()
+        record_path = self.record / (self.path + '.md')
+        for case, recognition in cases.items():
+            with self.subTest(case=case):
+                self.assertEqual(self.import_xml(document()), {'saved': True})
+                record = store.load(self.path)
+                proposal, = record.pending_proposals()
+                if case == 'unreadable engine version':
+                    recognition = proposal['recognition'] | recognition
+                proposal['recognition'] = recognition
+                store.save(record)
+                before = record_path.read_bytes()
+                staged = self.view()
+                self.assertEqual(staged['pageXmlProposal']['id'], proposal['id'])
+
+                with self.assertRaisesRegex(TaskError, 'This imported reading is unavailable'):
+                    self.decide('accept', staged)
+                self.assertEqual(record_path.read_bytes(), before)
+                self.assertEqual(self.decide('discard', staged), {'saved': True})
+                self.assertNotIn('pageXmlProposal', self.view())
+
     def test_refused_page_xml_preserves_reading_and_search_until_reimport(self):
         raw = document()
         self.import_xml(raw.replace(b'Amber lighthouse', b'Bronze observatory'))
