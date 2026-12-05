@@ -18,6 +18,7 @@ import json
 import os
 import secrets
 import sqlite3
+import stat
 from urllib.parse import quote
 
 from .catalogue_identity import scope_fingerprint
@@ -94,6 +95,43 @@ def _separate_folder(source, target):
     return folder
 
 
+def _wal_has_data(name, folder):
+    try:
+        return os.stat(name + '-wal', dir_fd=folder, follow_symlinks=False).st_size > 0
+    except FileNotFoundError:
+        return False
+
+
+def _recover_staged_wal(target, name, folder):
+    try:
+        if not _same(os.stat(os.path.dirname(target), follow_symlinks=False), os.fstat(folder)):
+            raise Refused('database-busy')
+        for suffix in ('', '-wal', '-shm'):
+            try:
+                entry = os.stat(name + suffix, dir_fd=folder, follow_symlinks=False)
+            except FileNotFoundError:
+                if not suffix:
+                    raise
+                continue
+            if not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1:
+                raise Refused('database-busy')
+
+        db = sqlite3.connect('file:' + quote(target) + '?mode=rw', uri=True, timeout=0, isolation_level=None)
+        try:
+            # A failed check must leave the log in place. After a successful check
+            # let SQLite checkpoint on last close, which requires an exclusive lock.
+            db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
+            if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
+                raise Refused('database-busy')
+            db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
+        finally:
+            db.close()
+        if _wal_has_data(name, folder):
+            raise Refused('database-busy')
+    except (OSError, sqlite3.Error):
+        raise Refused('database-busy') from None
+
+
 def backup(source, target):
     """Copy the source and fold the copy's log in before replacing the private staged catalogue."""
     folder = _separate_folder(source, target)
@@ -116,14 +154,16 @@ def backup(source, target):
             origin.close()
         os.chmod(partial, 0o600)
         _sync(partial)
-        # A prior staged copy may still have committed data in its log. Keep its
-        # database and log together until the writer has closed and checkpointed.
-        try:
-            log = os.stat(name + '-wal', dir_fd=folder, follow_symlinks=False)
-        except FileNotFoundError:
-            log = None
-        if log is not None and log.st_size:
-            raise Refused('database-busy')
+        if _wal_has_data(name, folder):
+            try:
+                _recover_staged_wal(target, name, folder)
+            except Refused:
+                # The migration lock serialises attempts in this staging folder.
+                try:
+                    _unlink_quietly(name + '.partial', folder)
+                except OSError:
+                    pass
+                raise
         for suffix in ('-wal', '-shm'):
             _unlink_quietly(name + suffix, folder)
         os.rename(name + '.partial', name, src_dir_fd=folder, dst_dir_fd=folder)

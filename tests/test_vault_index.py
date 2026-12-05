@@ -488,7 +488,7 @@ class CatalogueCopy(unittest.TestCase):
         self.assertEqual(self.compare()['oldPathsLeft'], {'future_table.value': 1})
 
     def test_a_link_in_place_of_the_target_folder_cannot_delete_the_original(self):
-        self.hot_wal()
+        self.hot_wal(self.source)
         keep = {suffix: Path(self.source + suffix).read_bytes() for suffix in ('', '-wal')}
         link = self.tmp / 'staging-link'
         link.symlink_to(self.old)
