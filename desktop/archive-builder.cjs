@@ -27,7 +27,7 @@ module.exports = {
     'desktop/archive-polyscriptor.cjs', 'desktop/mediawell-transkribus.mjs',
     'desktop/dist/settings.html', 'desktop/dist/mediawell-settings-preload.cjs',
     'desktop/dist/mediawell-settings-window.js', 'desktop/dist/mediawell-settings-window.css',
-    'desktop/archive-main.cjs', 'desktop/archive-preload.cjs',
+    'desktop/archive-main.cjs', 'desktop/archive-preload.cjs', 'desktop/archive-atomic-file.cjs',
     'desktop/archive-runtime.cjs', 'desktop/archive-security.cjs', 'desktop/archive-smoke.cjs',
     'desktop/mediawell-task-bridge-contract.json',
     'desktop/archive-preferences.cjs', 'desktop/archive-renderer.cjs', 'desktop/archive-media.cjs',

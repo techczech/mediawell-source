@@ -7,7 +7,7 @@ import { valueOf } from '@app-patterns/settings';
 import { schema, commandAdapter, legacyChord, settingsWriteRule, values, inferenceKeys } from '../shared/mediawell-shell.mjs';
 import { ArchivePreferences } from './archive-preferences.cjs';
 import { libraryData } from './mediawell-support.cjs';
-import { randomBytes } from 'node:crypto';
+import { writeAtomicFile } from './archive-atomic-file.cjs';
 import { teachingDataRoots } from './mediawell-teaching.mjs';
 
 export async function readPrivateJSON(filename, max = 256 * 1024) {
@@ -140,12 +140,13 @@ export async function openMediaWellSettings({ support, version, watch = true, on
     if (error.code !== 'ENOENT') throw error;
     const seeded = await seededSettings({ support, version });
     if (seeded) {
-      const temporary = path.join(opts.dir, `.mediawell-migration-${randomBytes(12).toString('hex')}.tmp`);
-      try {
-        const file = await fs.open(temporary, 'wx', 0o600);
-        try { await file.writeFile(JSON.stringify(seeded)); await file.sync(); } finally { await file.close(); }
-        try { await fs.link(temporary, filename); } catch (error) { if (error.code !== 'EEXIST') throw error; }
-      } finally { await fs.rm(temporary, { force: true }); }
+      await writeAtomicFile(filename, JSON.stringify(seeded), {
+        prefix: '.mediawell-migration-',
+        sync: true,
+        async publishByLink(stage, destination) {
+          try { await fs.link(stage, destination); } catch (error) { if (error.code !== 'EEXIST') throw error; }
+        },
+      });
     }
   }
   const store = new SettingsStore({ ...opts, watch, onChange });

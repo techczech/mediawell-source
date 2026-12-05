@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { randomBytes } from 'node:crypto';
+import { writeAtomicFile } from './archive-atomic-file.cjs';
 import { readPrivateJSON } from './mediawell-settings.mjs';
 import { normaliseWorkerAddress } from '../shared/mediawell-shell.mjs';
 import { libraryData } from './mediawell-support.cjs';
@@ -46,10 +46,6 @@ export async function migrateEngineCredentials(support, slots, beforePurge, fres
     await beforePurge();
   }
   const clean = Object.fromEntries(['inference_mode', 'remote_url', 'remote_consent'].filter(k => Object.hasOwn(old, k)).map(k => [k, old[k]]));
-  const temporary = path.join(path.dirname(filename), `.credential-migration-${randomBytes(12).toString('hex')}.tmp`);
-  try {
-    await fs.writeFile(temporary, JSON.stringify(clean), { mode: 0o600, flag: 'wx' });
-    await fs.rename(temporary, filename);
-  } finally { await fs.rm(temporary, { force: true }); }
+  await writeAtomicFile(filename, JSON.stringify(clean), { prefix: '.credential-migration-' });
   return !!old.remote_token;
 }

@@ -1,7 +1,8 @@
 'use strict';
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { createHash, randomBytes } = require('node:crypto');
+const { createHash } = require('node:crypto');
+const { writeAtomicFile } = require('./archive-atomic-file.cjs');
 const identifier = value => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,99}$/.test(value);
 const MAX_BYTES = 64 * 1024 * 1024;
 async function boundedJson(response) {
@@ -19,17 +20,17 @@ async function checkedDirectory(directory) {
 async function writeMarkdown(filename, markdown) {
   if(typeof markdown!=='string'||Buffer.byteLength(markdown)>MAX_BYTES||!path.isAbsolute(filename)||path.extname(filename).toLowerCase()!=='.md'||filename.includes('\0'))throw new Error('Choose a new Markdown filename.');
   const directory=path.dirname(filename), before=await checkedDirectory(directory);
-  let temporary;
-  try {
-    temporary=path.join(directory,'.mediawell-research-'+randomBytes(12).toString('hex')+'.tmp');
-    const file=await fs.open(temporary,'wx',0o600);
-    try { await file.writeFile(markdown); await file.sync(); } finally { await file.close(); }
-    const after=await checkedDirectory(directory);
-    if(before.dev!==after.dev||before.ino!==after.ino)throw new Error('The destination folder changed.');
-    // link is an atomic create-if-absent: no existing file, symlink, hardlink or
-    // source can be overwritten, including a destination created during generation.
-    await fs.link(temporary,filename);
-  } finally { if(temporary)await fs.rm(temporary,{force:true}); }
+  await writeAtomicFile(filename, markdown, {
+    prefix: '.mediawell-research-',
+    sync: true,
+    async publishByLink(stage, destination) {
+      const after = await checkedDirectory(directory);
+      if (before.dev !== after.dev || before.ino !== after.ino) throw new Error('The destination folder changed.');
+      // link is an atomic create-if-absent: no existing file, symlink, hardlink or
+      // source can be overwritten, including a destination created during generation.
+      await fs.link(stage, destination);
+    },
+  });
 }
 async function writeResearchExport(filename, resultId, data) {
   if(!identifier(resultId) || !Array.isArray(data.assets||[]))throw new Error('Invalid research export.');

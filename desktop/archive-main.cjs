@@ -2,9 +2,9 @@
 
 const electron = require('electron');
 const { app, BrowserWindow, dialog, ipcMain, session, Menu, shell } = electron;
-const { randomBytes } = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
+const { writeAtomicFile } = require('./archive-atomic-file.cjs');
 const { ArchiveRuntime, runtimeActions } = require('./archive-runtime.cjs');
 const { restoreArchiveRenderer } = require('./archive-renderer.cjs');
 const { mediaTarget, ArchiveMediaWindows } = require('./archive-media.cjs');
@@ -317,7 +317,6 @@ async function saveExport() {
   const selection = await dialog.showSaveDialog(window, { title: 'Export library catalogue and transcripts', defaultPath: 'mediawell-export.json', filters: [{ name: 'JSON export', extensions: ['json'] }] });
   if (selection.canceled || !selection.filePath) return { saved: false };
   if (path.extname(selection.filePath).toLowerCase() !== '.json') throw new Error('Choose a JSON destination so that a recording cannot be overwritten.');
-  let temporary;
   try {
     try {
       const existing = await fs.lstat(selection.filePath);
@@ -340,15 +339,10 @@ async function saveExport() {
     } finally { await reader.cancel(); }
     const data = Buffer.concat(chunks);
     JSON.parse(data.toString('utf8'));
-    temporary = path.join(path.dirname(selection.filePath), `.archive-search-export-${randomBytes(12).toString('hex')}.tmp`);
-    await fs.writeFile(temporary, data, { mode: 0o600, flag: 'wx' });
-    await fs.rename(temporary, selection.filePath);
-    temporary = null;
+    await writeAtomicFile(selection.filePath, data, { prefix: '.archive-search-export-' });
     return { saved: true };
   } catch {
     throw new Error('The export could not be saved. Check the destination and try again.');
-  } finally {
-    if (temporary) await fs.rm(temporary, { force: true });
   }
 }
 

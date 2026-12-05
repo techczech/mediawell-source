@@ -3,7 +3,7 @@
 const fs = require('node:fs/promises');
 const { constants } = require('node:fs');
 const path = require('node:path');
-const { randomBytes } = require('node:crypto');
+const { writeAtomicFile } = require('./archive-atomic-file.cjs');
 
 const MAX_BYTES = 256 * 1024;
 const KEYS = ['dark', 'dimensions', 'includeFrames', 'bindings'];
@@ -86,12 +86,9 @@ class ArchivePreferences {
     const operation = this.pending.then(async () => {
       await fs.mkdir(this.directory, { recursive: true, mode: 0o700 });
       await fs.chmod(this.directory, 0o700);
-      const temporary = path.join(this.directory, `.preferences-${randomBytes(12).toString('hex')}.tmp`);
       try {
-        await fs.writeFile(temporary, JSON.stringify(verified), { mode: 0o600, flag: 'wx' });
-        await fs.rename(temporary, this.filename);
+        await writeAtomicFile(this.filename, JSON.stringify(verified), { prefix: '.preferences-' });
       } catch { throw new Error('Preferences could not be saved. Check available disk space.'); }
-      finally { await fs.rm(temporary, { force: true }); }
     });
     this.pending = operation.catch(() => {});
     return operation;
