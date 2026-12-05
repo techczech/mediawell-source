@@ -137,9 +137,11 @@ export function SelectionScreen({ session, browse, shell, id, onBack, onOpen }: 
     stop.current?.abort();
     const request = new AbortController();
     stop.current = request;
-    if (await checkSelectionSource(item, items[selected].source_stamp, request.signal)) {
-      if (!request.signal.aborted) onOpen(item, items[selected]);
-    } else if (!request.signal.aborted) unavailable(selected);
+    const checked = await checkSelectionSource(item, items[selected].source_stamp, request.signal);
+    if (stop.current === request) stop.current = null;
+    if (request.signal.aborted) return;
+    if (checked) onOpen(item, items[selected]);
+    else unavailable(selected);
   }
 
   const candidates = repair === null || !query.trim() ? [] : view.folders.flatMap(folder =>
@@ -252,7 +254,9 @@ export function SelectionScreen({ session, browse, shell, id, onBack, onOpen }: 
               return <section className="se-pane" key={side} aria-label={`Comparison ${side}`}>
                 {media(at)}
                 <button type="button" className="se-caption se-side" aria-label={`Choose source for ${side}`}
-                  aria-pressed={compare.active === pane} onClick={() => { setCompare({ ...compare, active: pane }); setSelected(at); }}>
+                  aria-pressed={compare.active === pane} onClick={() => {
+                    if (compare.active !== pane || selected !== at) choose(at);
+                  }}>
                   <b>{side}</b><span>{items[at] && anchorWords(items[at], find)}</span>
                 </button>
               </section>;
