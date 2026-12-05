@@ -66,20 +66,29 @@ def append_judgement(result, judgement):
 
 
 def load_result(result_id):
+    unavailable = 'Research result is unavailable. Choose a saved research result.'
     with database() as db:
         migrate_research(db)
         db.execute('BEGIN')
         row = db.execute('SELECT result,snapshot FROM research_operations WHERE id=?', (result_id,)).fetchone()
         if not row:
-            raise DesktopError('Research result is unavailable. Choose a saved research result.')
-        result, snapshot = json.loads(row['result']), json.loads(row['snapshot'])
-        if 'judgements' not in result:
-            result['judgements'] = [json.loads(v[0]) for v in db.execute(
-                'SELECT value FROM research_judgements WHERE result_id=? ORDER BY seq', (result_id,))]
-    if 'evidence' not in result:
-        result['evidence'] = [chunk['public'] for chunk in snapshot.get('chunks', [])]
+            raise DesktopError(unavailable)
+        try:
+            result, snapshot = json.loads(row['result']), json.loads(row['snapshot'])
+            if not isinstance(result, dict) or result.get('id') != result_id or not isinstance(snapshot, dict):
+                raise DesktopError(unavailable)
+            if 'judgements' not in result:
+                result['judgements'] = [json.loads(v[0]) for v in db.execute(
+                    'SELECT value FROM research_judgements WHERE result_id=? ORDER BY seq', (result_id,))]
+            if 'evidence' not in result:
+                result['evidence'] = [chunk['public'] for chunk in snapshot.get('chunks', [])]
+        except (ValueError, TypeError, KeyError) as error:
+            raise DesktopError(unavailable) from error
+        for key in STORED_APART:
+            items = result[key]
+            if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+                raise DesktopError(unavailable)
     return result, snapshot
-
 
 def inspect_result(result_id):
     result, _ = load_result(result_id)
