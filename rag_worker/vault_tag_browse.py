@@ -10,9 +10,8 @@ import re
 from threading import Lock
 from time import monotonic
 from typing import Callable, Iterable
-from unicodedata import normalize
 
-from .vault_record import KIND_EXTENSIONS, RebuildProblem, RecordError, RecordStore
+from .vault_record import KIND_EXTENSIONS, RebuildProblem, RecordError, RecordStore, person_tag_identity
 
 
 PAGE_SIZE = 40
@@ -128,7 +127,7 @@ def page_tags(membership: TagMembership, *, tag: str | None = None, kinds: Itera
 
 
 def _tag_identity(tag):
-    return normalize('NFC', tag.strip())
+    return person_tag_identity(tag.strip())
 
 
 def _check_page(tag, offset, limit):
