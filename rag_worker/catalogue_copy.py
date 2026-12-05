@@ -95,34 +95,42 @@ def _separate_folder(source, target):
 
 
 def backup(source, target):
-    """Copy `source` to `target` (published whole, by rename) and fold the copy's log in.
-    A leftover from an interrupted attempt in private staging is replaced, but only once the
-    target is proven apart from the source."""
+    """Copy the source and fold the copy's log in before replacing the private staged catalogue."""
     folder = _separate_folder(source, target)
     try:
         name = os.path.basename(target)
-        for leftover in (name, name + '-wal', name + '-shm', name + '.partial', name + '.partial-wal', name + '.partial-shm'):
-            _unlink_quietly(leftover, folder)
+        partial = target + '.partial'
+        for suffix in ('.partial', '.partial-wal', '.partial-shm'):
+            _unlink_quietly(name + suffix, folder)
+        origin = _read_only(source)
+        try:
+            copy = sqlite3.connect(partial, isolation_level=None)
+            try:
+                origin.backup(copy)
+                copy.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                if [tuple(row) for row in copy.execute('PRAGMA integrity_check').fetchall()] != [('ok',)]:
+                    raise ValueError('The copied catalogue failed its integrity check.')
+            finally:
+                copy.close()
+        finally:
+            origin.close()
+        os.chmod(partial, 0o600)
+        _sync(partial)
+        # A prior staged copy may still have committed data in its log. Keep its
+        # database and log together until the writer has closed and checkpointed.
+        try:
+            log = os.stat(name + '-wal', dir_fd=folder, follow_symlinks=False)
+        except FileNotFoundError:
+            log = None
+        if log is not None and log.st_size:
+            raise Refused('database-busy')
+        for suffix in ('-wal', '-shm'):
+            _unlink_quietly(name + suffix, folder)
+        os.rename(name + '.partial', name, src_dir_fd=folder, dst_dir_fd=folder)
+        os.fsync(folder)
+        return {'bytes': os.stat(name, dir_fd=folder).st_size}
     finally:
         os.close(folder)
-    partial = target + '.partial'
-    origin = _read_only(source)
-    try:
-        copy = sqlite3.connect(partial, isolation_level=None)
-        try:
-            origin.backup(copy)
-            copy.execute('PRAGMA wal_checkpoint(TRUNCATE)')
-            if [tuple(row) for row in copy.execute('PRAGMA integrity_check').fetchall()] != [('ok',)]:
-                raise ValueError('The copied catalogue failed its integrity check.')
-        finally:
-            copy.close()
-    finally:
-        origin.close()
-    os.chmod(partial, 0o600)
-    _sync(partial)
-    os.rename(partial, target)
-    _sync(os.path.dirname(target))
-    return {'bytes': os.path.getsize(target)}
 
 
 def clone_probe(source, target):
