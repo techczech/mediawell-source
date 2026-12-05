@@ -86,6 +86,12 @@ def inspect_result(result_id):
     return copy.deepcopy(result)
 
 
+# SQLite CASE short-circuits: never apply JSON paths to an unreadable header.
+_PROJECTABLE = """CASE WHEN json_valid(result)
+    THEN json_type(result) = 'object' AND json_extract(result, '$.id') = id
+    ELSE 0 END"""
+
+
 def _projection(keys):
     # JSON1 extracts only the public projection; history/progress never allocate
     # every source span and reading record for each stored operation.
@@ -96,14 +102,16 @@ def list_results():
     with database() as db:
         migrate_research(db)
         query = _projection(('id', 'state', 'request', 'created', 'updated', 'coverage'))
-        rows = db.execute('SELECT ' + query + ' FROM research_operations ORDER BY updated DESC LIMIT 100').fetchall()
+        rows = db.execute(f'SELECT {query} FROM research_operations WHERE {_PROJECTABLE} '
+                          'ORDER BY updated DESC LIMIT 100').fetchall()
     return [json.loads(row[0]) for row in rows]
 
 
 def inspect_progress(result_id):
     with database() as db:
         query = _projection(('id', 'state', 'coverage', 'message', 'updated'))
-        row = db.execute('SELECT ' + query + ' FROM research_operations WHERE id=?', (result_id,)).fetchone()
+        row = db.execute(f'SELECT {query} FROM research_operations WHERE id=? AND {_PROJECTABLE}',
+                         (result_id,)).fetchone()
     if not row:
         raise DesktopError('Research result is unavailable.')
     return json.loads(row[0])
