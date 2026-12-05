@@ -2,7 +2,7 @@
 
 Made-up catalogues in temporary folders only. No model runs: `encode` is replaced.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -345,17 +345,17 @@ class CatalogueCopy(unittest.TestCase):
         db.execute("INSERT INTO future_table VALUES('k',x'00')")
         db.close()
 
-    def hot_wal(self):
+    def hot_wal(self, path):
         """One more committed row that only the write-ahead log holds, as after a crash."""
         code = textwrap.dedent(f"""
             import os, sqlite3
-            db = sqlite3.connect({self.source!r}, isolation_level=None)
+            db = sqlite3.connect({path!r}, isolation_level=None)
             db.execute('PRAGMA wal_autocheckpoint=0')
             db.execute("INSERT INTO recordings VALUES('only-in-wal','/made-up/external.wav','b')")
             os._exit(0)
             """)
-        subprocess.run([sys.executable, '-I', '-B', '-c', code], check=True)
-        self.assertGreater(os.path.getsize(self.source + '-wal'), 0)
+        subprocess.run([sys.executable, '-I', '-B', '-c', code], check=True, timeout=60)
+        self.assertGreater(os.path.getsize(path + '-wal'), 0)
 
     def compare(self):
         return catalogue_copy.compare(self.source, self.target, [str(self.old)], str(self.new), str(self.new))
@@ -365,7 +365,7 @@ class CatalogueCopy(unittest.TestCase):
         relocate(self.target, [str(self.old)], str(self.new))
 
     def test_backup_takes_the_write_ahead_log_and_leaves_the_old_bytes_alone(self):
-        self.hot_wal()
+        self.hot_wal(self.source)
         before = [Path(self.source + suffix).read_bytes() for suffix in ('', '-wal')]
         catalogue_copy.backup(self.source, self.target)
         db = sqlite3.connect(self.target)
@@ -427,6 +427,21 @@ class CatalogueCopy(unittest.TestCase):
             self.assertEqual(db.execute('SELECT value FROM future_table').fetchone()[0], b'\0')
         finally:
             db.close()
+        self.assertEqual(sorted(p.name for p in self.new.iterdir()), ['frames', 'session-search.sqlite3'])
+
+    def test_repeat_backup_recovers_a_crashed_staged_catalogue_writer(self):
+        catalogue_copy.backup(self.source, self.target)
+        self.hot_wal(self.target)
+        with closing(sqlite3.connect(self.source, isolation_level=None)) as source:
+            source.execute("UPDATE future_table SET value=x'70'")
+
+        try:
+            catalogue_copy.backup(self.source, self.target)
+        except Refused as error:
+            self.fail(f'A crashed writer must not defer replacement indefinitely: {error}')
+
+        with closing(sqlite3.connect(self.target)) as staged:
+            self.assertEqual(staged.execute('SELECT value FROM future_table').fetchone()[0], b'p')
         self.assertEqual(sorted(p.name for p in self.new.iterdir()), ['frames', 'session-search.sqlite3'])
 
     def test_a_good_copy_compares_same_and_moved_paths_are_mapped(self):
