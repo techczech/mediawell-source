@@ -1518,7 +1518,18 @@ async function checks() {
 }
 
 async function selectionChecks() {
-  await section('selection: switching comparison captions cancels Open original', async () => {
+  const captionA = '[aria-label="Choose source for A"]';
+  const captionB = '[aria-label="Choose source for B"]';
+  const activeA = () => q(`${captionA}[aria-pressed=true]`) && text('.se-pick[aria-pressed=true]').startsWith('Notes.pdf');
+  const openOriginal = () => click('[data-part=actions] button:enabled', 'Open original');
+  const openComparison = async () => {
+    await click('[aria-label="Folder menu"]', '', false);
+    await click('[aria-label=Selections] button', 'Canal notes and interview');
+    await click('[data-part=compare]:enabled', 'Compare');
+    await until(() => q('[aria-label="Comparison A"] .se-document') &&
+      q('[aria-label="Comparison B"] .se-transport input:enabled'), 'both checked comparison previews');
+  };
+  const selectionSection = (name: string, run: () => Promise<void>) => section(name, async () => {
     resetFiles();
     pdfjsBeside();
     org.entries = [{ id: hex(1, 16), type: 'selection', name: 'Canal notes and interview', ...savedAt, items: [
@@ -1527,37 +1538,78 @@ async function selectionChecks() {
     ] }];
     try {
       await intoPics();
-      await click('[aria-label="Folder menu"]', '', false);
-      await click('[aria-label=Selections] button', 'Canal notes and interview');
-      await click('[data-part=compare]:enabled', 'Compare');
-      const captionA = '[aria-label="Choose source for A"]';
-      await until(() => q('[aria-label="Comparison A"] .se-document') &&
-        q('[aria-label="Comparison B"] .se-transport input:enabled'), 'both checked comparison previews');
-      let inspection: { name: string; signal: AbortSignal } | undefined;
-      let release!: () => void;
-      const promise = new Promise<void>(resolve => { release = resolve; });
-      holdSelectionInspection = (name, signal) => {
-        inspection = { name, signal };
-        return promise;
-      };
-      try {
-        await click('[data-part=actions] button:enabled', 'Open original');
-        const pending = await until(() => inspection, 'the pending Open original source check');
-        same(pending.name, 'Interview-01.wav', 'the check is for the previous pane');
-        await click(captionA, 'A', false);
-        await until(() => q(`${captionA}[aria-pressed=true]`) && text('.se-pick[aria-pressed=true]').startsWith('Notes.pdf'),
-          'the Notes.pdf row is selected via its pane caption');
-        release();
-        await until(() => pending.signal.aborted || q('.rc-time'), 'the check is aborted or the stale original opens');
-        check(!q('.rc-time') && q(`${captionA}[aria-pressed=true]`), 'the original from the previous pane does not open');
-      } finally {
-        holdSelectionInspection = null;
-        release();
-      }
+      await openComparison();
+      await run();
     } finally {
       if (q('.aw-back') && !q('.vf-places')) await leaveViewer();
       await toHome();
       withTasks(false);
+    }
+  });
+
+  function holdInspection() {
+    let inspection: { name: string; signal: AbortSignal } | undefined;
+    let respond!: () => void;
+    const promise = new Promise<void>(resolve => { respond = resolve; });
+    holdSelectionInspection = (name, signal) => {
+      inspection = { name, signal };
+      return promise;
+    };
+    return {
+      pending: () => until(() => inspection, 'the pending Open original source check'),
+      release() { holdSelectionInspection = null; respond(); },
+    };
+  }
+
+  async function checkSwitch(activate: () => Promise<void>) {
+    const held = holdInspection();
+    try {
+      await openOriginal();
+      const pending = await held.pending();
+      same(pending.name, 'Interview-01.wav', 'the check is for the previous pane');
+      await activate();
+      await until(activeA, 'the Notes.pdf row is selected via its pane caption');
+      held.release();
+      await until(() => pending.signal.aborted || q('.rc-time'), 'the check is aborted or the stale original opens');
+      check(pending.signal.aborted && !q('.rc-time') && activeA(), 'the original from the previous pane does not open');
+    } finally {
+      held.release();
+    }
+  }
+
+  await selectionSection('selection: switching comparison captions cancels Open original',
+    () => checkSwitch(() => click(captionA, 'A', false)));
+
+  await selectionSection('selection: Enter on the other caption cancels Open original', () => checkSwitch(async () => {
+    q(captionA)!.focus();
+    result.dataset.comparisonEnter = 'waiting';
+    try {
+      await until(activeA, 'Enter activates the focused comparison caption');
+    } finally {
+      delete result.dataset.comparisonEnter;
+    }
+  }));
+
+  await selectionSection('selection: a completed check opens the saved place', async () => {
+    const held = holdInspection();
+    try {
+      await openOriginal();
+      const completed = await held.pending();
+      // Re-selecting the active pane leaves the pending check in place.
+      await click(captionB, 'B', false);
+      check(!completed.signal.aborted, 'the active caption keeps its pending check');
+      held.release();
+      await until(() => text('.rc-time').startsWith('12:40'), 'the recording opens at its saved moment');
+      await leaveViewer();
+      await openComparison();
+      await click(captionA, 'A', false);
+      await until(activeA, 'the PDF pane is now active');
+      check(!completed.signal.aborted, 'changing panes leaves the already dispatched check completed');
+      await openOriginal();
+      await until(() => text('.do-cap') === `Notes.pdf, page ${PAGE} of 5`, 'the PDF opens at its saved page');
+      check(!q('.rc-time'), 'the PDF remains open after the recording was viewed');
+    } finally {
+      held.release();
     }
   });
 }

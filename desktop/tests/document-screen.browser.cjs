@@ -525,10 +525,19 @@ async function checkVault(pageUrl, profile) {
   };
   try {
     await chrome.page('Page.navigate', { url: pageUrl });
-    const result = await chrome.until(`(() => {
+    const fixtureResult = `(() => {
       const node = document.getElementById('result');
       return node?.dataset.state === 'done' ? node.textContent.trim() : null;
-    })()`, 'Vault renderer fixture', 120_000);
+    })()`;
+    let result = await chrome.until(`${fixtureResult} ||
+      (document.getElementById('result')?.dataset.comparisonEnter === 'waiting' && 'comparison-enter')`,
+      'Vault renderer fixture', 120_000);
+    if (result === 'comparison-enter') {
+      const enter = { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 };
+      await chrome.page('Input.dispatchKeyEvent', { type: 'keyDown', text: '\r', ...enter });
+      await chrome.page('Input.dispatchKeyEvent', { type: 'keyUp', ...enter });
+      result = await chrome.until(fixtureResult, 'Vault renderer fixture after caption activation', 120_000);
+    }
     const detail = /^PASS(?: \d+)?$/.test(result) ? '' : diagnostics();
     process.stdout.write([result, detail].filter(Boolean).join('\n') + '\n');
   } catch (error) {
