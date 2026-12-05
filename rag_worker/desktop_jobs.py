@@ -68,7 +68,12 @@ class JobManager:
                 self.file_lock.close()
                 self.file_lock = None
                 raise DesktopError("Another Archive Search engine owns this data folder.") from None
-            self.recover()
+            try:
+                self.recover()
+            except BaseException:
+                failed_lock, self.file_lock = self.file_lock, None
+                failed_lock.close()
+                raise
 
     def recover(self):
         from .desktop_import import cleanup_extractions
