@@ -1,6 +1,7 @@
 // Deterministic synthetic renderer fixture for Your vaults, New vault, the vault screen and the switcher, with a fake
 // `archiveDesktop.vaults`. Never imported by the application entry. Open it with a hash:
 //   #check            runs every assertion below and writes PASS or the failures into #result
+//   #check-selection  runs only the Selection comparison checks
 //   #<scene>          drives the real app to one drawn state and stops, for a screenshot
 // Run from the repo root with `~/.local/bin/agent-run -- npm run test:renderer`.
 // Scenes: first, normal, missing, newvault-empty, newvault-ready, newvault-changed, newvault-inside, newvault-taken,
@@ -161,12 +162,11 @@ window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
   if (m) return locations.has(m[1]) ? respond(stateOf(m[1])) : respond({ detail: 'Unknown folder.' }, 404);
   const cover = coverFetch(url);
   if (cover) return cover;
-  const evidence = await sourceFetch(url);
+  const evidence = await sourceFetch(url, options?.signal);
   if (evidence) return evidence;
   if (/^\/api\/browse\/items\/.+\/preview/.test(url)) return new Response(decodeURIComponent(art('preview', '#cfdfdf').replace('data:image/svg+xml,', '')), { headers: { 'Content-Type': 'image/svg+xml' } });
   if (/^\/api\/browse\/workspaces/.test(url)) return respond({ workspaces: [], nextOffset: null });
   const path = url.replace(/^\/api\//, '');
-  void options;
   if (path === 'recordings') return respond([]);
   if (path === 'status' || path.startsWith('status?')) return respond({ recordings: 0, indexed: 0, coverage: { total: 0, searchable: 0, omitted: 0, pending: 0, failed: 0, ineligible: 0, media_kind: null, mode: 'combined' }, errors: 0, duration: 0, indexed_duration: 0, passages: 0, visual_passages: 0, silent_recordings: 0, progress: { state: 'idle' } });
   if (path === 'desktop/state') return respond({ version: 'synthetic-engine', models: [], settings: { inference_mode: 'local', remote_url: '', remote_consent: false, remote_token_set: false }, processing_ready: false, pending_recordings: 0, job: { state: 'idle', queued: 0, completed: 0 }, role_destinations: {}, history: [] });
@@ -178,6 +178,12 @@ window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
 // The vault My pics, with one folder, Pictures; paths are the folder's id and the name, as the engine names them.
 const PICS = 4, PICS_FOLDER = hex(PICS * 1000), PICS_KEY = hex(PICS * 10 + 500);
 const PICS_NAMES = ['Canal-01.jpg', 'Street-02.jpg', 'Interview-01.wav', 'Notes.pdf', 'Canal-02.jpg', 'Workshop.pptx'];
+const PICS_MIME: Record<string, string> = {
+  jpg: 'image/jpeg',
+  wav: 'audio/wav',
+  pdf: 'application/pdf',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+};
 const picsPath = (name: string) => `${PICS_FOLDER}/${name}`;
 const recordHolds = new Map<string, Promise<void>>();
 const recordRequests: { vault: string; path: string }[] = [];
@@ -242,7 +248,12 @@ const org = { entries: [] as Organisation[], revision: null as string | null, n:
 const STALE_ORG = 'Your saved organisation changed since it was shown, so nothing was saved. Reload it and try again.';
 const orgRefused = (verb: string, why: string) => new Error(`Error invoking remote method 'mediawell:task-${verb}': BrowseRefused: ${why}`);
 Object.assign(tasksFake, {
-  organisations: async () => { files.calls.push('organisations'); return { entries: structuredClone(org.entries), revision: org.revision }; },
+  organisations: async () => {
+    files.calls.push('organisations');
+    const selection_states = Object.fromEntries(org.entries.filter(entry => entry.type === 'selection')
+      .map(entry => [entry.id, entry.items?.map(() => 'available')]));
+    return { entries: structuredClone(org.entries), revision: org.revision, selection_states };
+  },
   saveOrganisation: async (_vault: string, entry: OrganisationDraft, revision: string | null) => {
     org.saves.push({ entry: structuredClone(entry), revision }); await delay(20);
     if (revision !== org.revision) throw orgRefused('saveOrganisation', STALE_ORG);
@@ -354,7 +365,13 @@ const silentWav = () => {
 // The player asks the engine's content route; here that address plays the silent recording instead.
 const mediaSrc = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src')!;
 Object.defineProperty(HTMLMediaElement.prototype, 'src', { configurable: true, get() { return mediaSrc.get!.call(this); }, set(value: string) { mediaSrc.set!.call(this, /\/api\/browse\/items\/.+\/content/.test(value) ? silentWav() : value); } });
-const picsItem = (url: string) => { const m = url.match(/^\/api\/browse\/items\/([0-9a-f]{32})\/([0-9a-f]{32})\//); const held = m && locations.get(m[1]); return held ? { locationId: m![1], itemId: m![2], revision: hex(Number(BigInt('0x' + m![2]) - BigInt(held.serial * 1000)) + 1, 64), name: held.names?.[Number(BigInt('0x' + m![2]) - BigInt(held.serial * 1000))] } : null; };
+const picsItem = (url: string) => {
+  const match = url.match(/^\/api\/browse\/items\/([0-9a-f]{32})\/([0-9a-f]{32})[/?]/);
+  const location = locations.get(PICS_KEY);
+  if (match?.[1] !== PICS_KEY || !location) return null;
+  const index = Number(BigInt('0x' + match[2]) - BigInt(location.serial * 1000));
+  return index >= 0 && index < location.items ? itemOf(PICS_KEY, location.serial, index) : null;
+};
 let linkInterviewTranscript = true;
 const TRANSCRIPT = '[12:20] Interviewer: Where was the footbridge?\n[12:40] Speaker: Near the second lock, I think, but I am not sure.\n[13:05] Interviewer: And the boats?';
 /** A made-up picture of a canal and a footbridge, as the JPEG the engine's preview route sends. */
@@ -370,11 +387,21 @@ const canalJpeg = () => canal ??= new Promise<Blob>(resolve => {
   board.toBlob(blob => resolve(blob!), 'image/jpeg', 0.85);
 });
 let pdfReads = 0;
-async function sourceFetch(url: string): Promise<Response | null> {
-  const item = /^\/api\/browse\/items\//.test(url) ? picsItem(url) : null;
-  if (!item || item.locationId !== PICS_KEY) return null;
-  if (/\/preview/.test(url) && /\.jpg$/.test(item.name ?? '')) return new Response(await canalJpeg(), { headers: { 'Content-Type': 'image/jpeg' } });
+let holdSelectionInspection: ((name: string, signal: AbortSignal) => Promise<void>) | null = null;
+async function sourceFetch(url: string, signal?: AbortSignal | null): Promise<Response | null> {
+  const item = picsItem(url);
+  if (!item) return null;
+  if (/\/preview/.test(url) && /\.jpg$/.test(item.name)) return new Response(await canalJpeg(), { headers: { 'Content-Type': 'image/jpeg' } });
   const ref = { locationId: item.locationId, itemId: item.itemId, revision: item.revision };
+  if (/^\/api\/browse\/items\/[^/]+\/[^/?]+\?revision=/.test(url)) {
+    const sourceStamp = FP[picsPath(item.name)];
+    if (holdSelectionInspection && signal) {
+      const hold = holdSelectionInspection;
+      holdSelectionInspection = null;
+      await hold(item.name, signal);
+    }
+    return respond({ ...item, mime: PICS_MIME[item.name.split('.').pop()!], sourceStamp });
+  }
   if (/\/read\?/.test(url) && item.name === 'Notes.pdf') {
     pdfReads++;
     const query = new URLSearchParams(url.split('?')[1]), offset = Number(query.get('offset')), part = madePdf.slice(offset, offset + Number(query.get('length')));
@@ -591,6 +618,9 @@ const section = async (name: string, run: () => Promise<void>) => {
 };
 
 async function checks() {
+  // A successful source inspection can start a PDF cover before any document opens.
+  pdfjsBeside();
+
   // pure words
   check(usedWords(ago(0)) === 'Used today' && usedWords(ago(1)) === 'Used yesterday' && usedWords(ago(3)) === 'Used 3 days ago' && usedWords(ago(14)) === 'Used 2 weeks ago' && usedWords(null) === 'Not opened yet', 'usedWords');
   same(newVaultHint({ name: '', folders: 0, taken: false, record: false, inside: false }).hint, 'Give it a name and add a folder.', 'empty hint');
@@ -1389,6 +1419,8 @@ async function checks() {
     check(!q('[data-part=playlist-status]'), 'Stop ends playing in order');
   });
 
+  await selectionChecks();
+
   await sourceSection('source: original unavailable', async () => {
     await intoPics();
     await openTile('Canal-01.jpg');
@@ -1485,6 +1517,51 @@ async function checks() {
 
 }
 
+async function selectionChecks() {
+  await section('selection: switching comparison captions cancels Open original', async () => {
+    resetFiles();
+    pdfjsBeside();
+    org.entries = [{ id: hex(1, 16), type: 'selection', name: 'Canal notes and interview', ...savedAt, items: [
+      { path: NOTES, source_stamp: FP[NOTES], place: { page: PAGE } },
+      { path: INTERVIEW, source_stamp: FP[INTERVIEW], place: { start: MOMENT, end: MOMENT + 45 } },
+    ] }];
+    try {
+      await intoPics();
+      await click('[aria-label="Folder menu"]', '', false);
+      await click('[aria-label=Selections] button', 'Canal notes and interview');
+      await click('[data-part=compare]:enabled', 'Compare');
+      const captionA = '[aria-label="Choose source for A"]';
+      await until(() => q('[aria-label="Comparison A"] .se-document') &&
+        q('[aria-label="Comparison B"] .se-transport input:enabled'), 'both checked comparison previews');
+      let inspection: { name: string; signal: AbortSignal } | undefined;
+      let release!: () => void;
+      const promise = new Promise<void>(resolve => { release = resolve; });
+      holdSelectionInspection = (name, signal) => {
+        inspection = { name, signal };
+        return promise;
+      };
+      try {
+        await click('[data-part=actions] button:enabled', 'Open original');
+        const pending = await until(() => inspection, 'the pending Open original source check');
+        same(pending.name, 'Interview-01.wav', 'the check is for the previous pane');
+        await click(captionA, 'A', false);
+        await until(() => q(`${captionA}[aria-pressed=true]`) && text('.se-pick[aria-pressed=true]').startsWith('Notes.pdf'),
+          'the Notes.pdf row is selected via its pane caption');
+        release();
+        await until(() => pending.signal.aborted || q('.rc-time'), 'the check is aborted or the stale original opens');
+        check(!q('.rc-time') && q(`${captionA}[aria-pressed=true]`), 'the original from the previous pane does not open');
+      } finally {
+        holdSelectionInspection = null;
+        release();
+      }
+    } finally {
+      if (q('.aw-back') && !q('.vf-places')) await leaveViewer();
+      await toHome();
+      withTasks(false);
+    }
+  });
+}
+
 const route = location.hash.slice(1);
 const result = document.getElementById('result')!;
 createRoot(document.getElementById('root')!).render(<App />);
@@ -1492,8 +1569,10 @@ reset();
 (async () => {
   result.dataset.state = 'running';
   try {
-    if (route === 'check') { await checks(); result.textContent = failures.length ? `FAIL ${failures.length} (passed ${passed})\n${failures.join('\n')}` : `PASS ${passed}`; }
-    else if (scenes[route]) { await scenes[route](); result.textContent = `SCENE ${route}`; }
+    if (route === 'check' || route === 'check-selection') {
+      await (route === 'check' ? checks() : selectionChecks());
+      result.textContent = failures.length ? `FAIL ${failures.length} (passed ${passed})\n${failures.join('\n')}` : `PASS ${passed}`;
+    } else if (scenes[route]) { await scenes[route](); result.textContent = `SCENE ${route}`; }
   } catch (error) { result.textContent = `ERROR ${error instanceof Error ? error.stack ?? error.message : error}\n${failures.join('\n')}`; }
   result.dataset.state = 'done';
 })();
