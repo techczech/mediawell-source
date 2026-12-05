@@ -444,6 +444,59 @@ class CatalogueCopy(unittest.TestCase):
             self.assertEqual(staged.execute('SELECT value FROM future_table').fetchone()[0], b'p')
         self.assertEqual(sorted(p.name for p in self.new.iterdir()), ['frames', 'session-search.sqlite3'])
 
+    def test_failed_publication_keeps_the_checkpointed_staged_rows(self):
+        catalogue_copy.backup(self.source, self.target)
+        self.hot_wal(self.target)
+
+        with mock.patch.object(catalogue_copy.os, 'rename', side_effect=OSError('fixture refuses publication')):
+            with self.assertRaisesRegex(OSError, 'fixture refuses publication'):
+                catalogue_copy.backup(self.source, self.target)
+
+        self.assertFalse(Path(self.target + '-wal').exists())
+        with closing(sqlite3.connect(self.target)) as staged:
+            self.assertEqual(staged.execute("SELECT sha256 FROM recordings WHERE id='only-in-wal'").fetchone(), ('b',))
+        catalogue_copy.backup(self.source, self.target)
+        with closing(sqlite3.connect(self.target)) as staged:
+            self.assertIsNone(staged.execute("SELECT sha256 FROM recordings WHERE id='only-in-wal'").fetchone())
+
+    def test_repeat_backup_refuses_when_sqlite_cannot_checkpoint_on_close(self):
+        catalogue_copy.backup(self.source, self.target)
+        self.hot_wal(self.target)
+        pair = [Path(self.target + suffix) for suffix in ('', '-wal')]
+        before = [path.read_bytes() for path in pair]
+        connect = sqlite3.connect
+
+        def connect_without_checkpoint(path, **options):
+            # A genuine read-only SQLite handle can check the catalogue but cannot checkpoint it.
+            return connect(path.replace('?mode=rw', '?mode=ro'), **options)
+
+        with mock.patch.object(catalogue_copy.sqlite3, 'connect', side_effect=connect_without_checkpoint) as opened:
+            with self.assertRaisesRegex(Refused, 'database-busy'):
+                catalogue_copy.backup(self.source, self.target)
+        self.assertTrue(any(path.endswith('?mode=rw') for (path,), _ in opened.call_args_list))
+        self.assertEqual([path.read_bytes() for path in pair], before)
+        self.assertFalse(Path(self.target + '.partial').exists())
+        catalogue_copy.backup(self.source, self.target)
+
+    def test_repeat_backup_keeps_a_corrupt_staged_catalogue_and_its_log(self):
+        catalogue_copy.backup(self.source, self.target)
+        with closing(sqlite3.connect(self.target)) as staged:
+            (page_size,) = staged.execute('PRAGMA page_size').fetchone()
+            (page,) = staged.execute("SELECT rootpage FROM sqlite_schema WHERE name='future_table'").fetchone()
+        self.hot_wal(self.target)
+        db, wal = (Path(self.target + suffix) for suffix in ('', '-wal'))
+        # Damage the header of a table page that the writer did not update.
+        with db.open('r+b') as file:
+            file.seek((page - 1) * page_size)
+            file.write(b'\x00')
+        before = db.read_bytes(), wal.read_bytes()
+
+        for _ in range(2):
+            with self.assertRaisesRegex(Refused, 'database-busy'):
+                catalogue_copy.backup(self.source, self.target)
+            self.assertEqual((db.read_bytes(), wal.read_bytes()), before)
+            self.assertFalse(Path(self.target + '.partial').exists())
+
     def test_a_good_copy_compares_same_and_moved_paths_are_mapped(self):
         self.staged()
         report = self.compare()
