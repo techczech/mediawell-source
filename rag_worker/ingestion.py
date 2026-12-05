@@ -110,13 +110,24 @@ def transcribe(recording, asr, cancelled=None):
     return result
 
 
+def _readable_cue(cue):
+    if not isinstance(cue, dict) or not isinstance(cue.get("text"), str):
+        return False
+    try:
+        start, end = float(cue["start"]), float(cue["end"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+    return math.isfinite(start) and math.isfinite(end)
+
+
 def read_cached_transcript(path, sha256):
     try:
         cached = json.loads(path.read_bytes())
     except (FileNotFoundError, ValueError):
         return None
     if (isinstance(cached, dict) and cached.get("source_sha256") == sha256 and
-            isinstance(cached.get("engine"), str) and isinstance(cached.get("cues"), list)):
+            isinstance(cached.get("engine"), str) and isinstance(cached.get("cues"), list) and
+            all(_readable_cue(cue) for cue in cached["cues"])):
         return cached
     return None
 
