@@ -2,6 +2,7 @@
 // `archiveDesktop.vaults`. Never imported by the application entry. Open it with a hash:
 //   #check            runs every assertion below and writes PASS or the failures into #result
 //   #check-selection  runs only the Selection comparison checks
+//   #check-explore    runs only the Explore replacement search checks
 //   #<scene>          drives the real app to one drawn state and stops, for a screenshot
 // Run from the repo root with `~/.local/bin/agent-run -- npm run test:renderer`.
 // Scenes: first, normal, missing, newvault-empty, newvault-ready, newvault-changed, newvault-inside, newvault-taken,
@@ -11,12 +12,16 @@
 //         scope-selected, scope-changed (Choose files: five captured originals; one changed since they were chosen)
 //         scope-retry (Choose files for a retry of two failed pictures, from Failed items)
 //         playlist-add, organise-playlist, playlist-playing, playlist-changed, source-links (playlists and links; ticket 15)
+import { useEffect, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './session-app';
 import type { SettingsState } from '@app-patterns/settings';
 import type { VaultBridge, VaultView, VaultFolder, VaultOpened, Pick, AwayReason } from './vault-api';
 import { usedWords, vaultAwayLine, awayWords, vaultPath } from './vault-api';
-import type { ItemRecord, Organisation, OrganisationDraft, TaskBridge } from './tasks-api';
+import type { EmbedCover, FindAnswer, FindRequest, ItemRecord, Organisation, OrganisationDraft, TaskBridge } from './tasks-api';
+import { FindScreen } from './find-screen';
+import { useBrowse } from './mediawell-browse-controller';
+import { useVaultSession } from './vault-session';
 import { forgetShared } from './playlists';
 import { newVaultHint } from './new-vault-screen';
 import { retryWords, scopeEntries } from './files-scope-review';
@@ -617,6 +622,176 @@ const section = async (name: string, run: () => Promise<void>) => {
   }
 };
 
+function defer<T>() {
+  let resolve!: (value: T) => void, reject!: (error: Error) => void;
+  const promise = new Promise<T>((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+
+function exploreFixture(method: 'words' | 'meaning', bridge: { find: TaskBridge['find']; searchCoverage?: TaskBridge['searchCoverage'] }) {
+  specs.push(picsSpec());
+  const requests: FindRequest[] = [], viewerOpens: unknown[] = [];
+  const desk = window.archiveDesktop!;
+  const previousTasks = desk.tasks;
+  desk.tasks = {
+    ...tasksFake,
+    ...bridge,
+    find: (vaults, request) => { requests.push(request); return bridge.find(vaults, request); },
+  };
+  const noop = () => {};
+  function ExploreFixture() {
+    const browse = useBrowse([]);
+    const session = useVaultSession(browse);
+    const heading = useRef<HTMLHeadingElement>(null);
+    const findInput = useRef<HTMLInputElement>(null);
+    useEffect(() => { void session.enter(hex(PICS)); }, []);
+    if (!session.current || !browse.state.collections[PICS_KEY]?.items.length) return null;
+    return <FindScreen session={session} browse={browse} shell={{ heading, findInput, bindings: {}, onPalette: noop, onCheat: noop, onSettings: noop }}
+      initial="canal lock" initialMethod={method} onVaults={noop} onNew={noop} onSwitch={noop} onFiles={noop} onModels={noop} onMakeSearchable={noop}
+      onOpenHere={(item, hit, searched) => viewerOpens.push({ item: item.name, place: hit?.place, searched })}
+      onOpenElsewhere={(vault, hit) => viewerOpens.push({ vault, hit })} />;
+  }
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  root.render(<ExploreFixture />);
+  const actions = () => [...host.querySelectorAll<HTMLButtonElement>('.mx-hit button[data-anchor]:enabled')];
+  return {
+    requests, viewerOpens, actions,
+    busy: () => q('.mx-res[aria-busy=true]'),
+    visible: () => ({
+      scope: text('[data-part=searchscope]'),
+      coverage: text('[data-part=summary]'),
+      rows: all('.mx-hit').map(row => row.querySelector('b')?.getAttribute('title')),
+      actions: actions().map(button => button.textContent),
+      viewerOpens: [...viewerOpens],
+    }),
+    submit: async (query: string) => {
+      const input = await until(() => host.querySelector<HTMLInputElement>('input[aria-label=Find]'), 'the Explore Find input');
+      await typeInto(input, query);
+      input.form!.requestSubmit();
+    },
+    dispose: () => { root.unmount(); host.remove(); desk.tasks = previousTasks; },
+  };
+}
+
+async function exploreSearchChecks() {
+  await section('Explore Exact words keeps pending replacements separate from completed results', async () => {
+    const held = defer<FindAnswer>();
+    const refusal = defer<FindAnswer>();
+    const first = sourceHits([hex(PICS)], 'words') as FindAnswer;
+    const next: FindAnswer = { ...first, terms: ['lighthouse'],
+      vaults: [{ vault_id: hex(PICS), searched: true, words: { records: 1, fields: { note: 1 }, places: 0, passages: 0 } }],
+      hits: [{ ...first.hits[0], id: 'lighthouse-page', place: { page: 4 }, text: 'A lighthouse keeper.',
+        match: { source: 'note', offsets: [[2, 12]] } }] };
+    const fixture = exploreFixture('words', { find: async (_vaults, request) => {
+      switch (request.query) {
+        case 'canal lock': return first;
+        case 'lighthouse': return held.promise;
+        case 'unreadable': return refusal.promise;
+        case 'unmatched': return { ...next, terms: ['unmatched'], hits: [] };
+        default: throw Error(`Unexpected Explore request: ${request.query}`);
+      }
+    } });
+    const { requests, viewerOpens, actions, visible, busy, submit } = fixture;
+    const empty = { scope: 'Exact words · My pics · all media', coverage: '', rows: [], actions: [], viewerOpens: [] };
+    try {
+      await until(() => actions().length === first.hits.length, 'the first answer and its open actions');
+      check(text('[data-part=summary]').includes('descriptions of 3 records'), 'the first answer shows its coverage');
+      actions()[0].click();
+      const firstOpen = { item: 'Notes.pdf', place: { page: PAGE }, searched: { query: 'canal lock', method: 'words' } };
+      same(viewerOpens.splice(0), [firstOpen], 'the original answer opens at its own page and term');
+
+      await submit('lighthouse');
+      await until(() => requests.some(request => request.method === 'words' && request.query === 'lighthouse') && busy(), 'the replacement is pending');
+      actions()[0]?.click();
+      same(visible(), empty, 'the pending term has no previous coverage, rows, or viewer opens');
+      viewerOpens.length = 0;
+
+      held.resolve(next);
+      const nextAction = await until(() => actions().find(button => button.textContent === 'Open page 4'), 'the replacement at its fixture page');
+      check(text('[data-part=summary]').includes('notes of 1 record') && text('.mx-hit mark') === 'lighthouse', 'the replacement shows its own coverage and highlighted match');
+      nextAction.click();
+      same(viewerOpens.splice(0), [{ item: 'Notes.pdf', place: { page: 4 }, searched: { query: 'lighthouse', method: 'words' } }],
+        'the replacement opens at its own page with its own term and method');
+
+      await submit('unreadable');
+      await until(() => requests.some(request => request.query === 'unreadable') && busy(), 'the search that will be refused is pending');
+      refusal.reject(refuse('The fixture record could not be read.'));
+      await until(() => text('.mx-ex-main [role=alert]').includes('The fixture record could not be read.') && !busy(), 'the current refusal is visible');
+      same(visible(), empty, 'a refused search leaves no actionable old matches or coverage');
+      check(!q('[data-part=none]'), 'a refusal is not an empty answer');
+
+      await submit('unmatched');
+      await until(() => q('[data-part=none]'), 'the completed empty answer');
+      check(text('[data-part=none]').includes('No exact match in notes of 1 record.') && !actions().length,
+        'a completed empty answer explains its actual coverage');
+    } finally {
+      fixture.dispose();
+      held.resolve(next);
+      refusal.resolve(next);
+    }
+  });
+
+  await section('Explore By meaning keeps coverage with the media search that produced it', async () => {
+    const late = defer<EmbedCover>(), filtered = defer<EmbedCover>();
+    const kind = (items: number) => ({ items, embedded: items, changed: 0, waiting: 0, places: items, words: items });
+    const cover = (pictures: number, documents: number): EmbedCover => ({
+      kinds: { image: kind(pictures), pdf: kind(documents) }, total: kind(pictures + documents), removed: 0, compatible: true,
+    });
+    const first = sourceHits([hex(PICS)]) as FindAnswer;
+    const picture: FindAnswer = {
+      ...first, hits: [{ id: 'lighthouse-picture', vault_id: hex(PICS), name: 'Canal-02.jpg', path: picsPath('Canal-02.jpg'),
+        kind: 'image', text: 'View of a lighthouse.', place: {}, score: 0.9 }],
+    };
+    let coverageReads = 0;
+    const fixture = exploreFixture('meaning', {
+      find: async (_vaults, request) => request.kinds?.includes('image') ? picture : first,
+      searchCoverage: async () => {
+        coverageReads++;
+        if (coverageReads === 1) return cover(2, 1);
+        return coverageReads === 2 ? late.promise : filtered.promise;
+      },
+    });
+    const { requests, viewerOpens, actions, visible, busy, submit } = fixture;
+    const scope = 'By meaning · My pics · pictures';
+    try {
+      await until(() => actions().length === first.hits.length, 'the first Meaning answer');
+      check(text('[data-part=summary]') === 'Searched 3 items of 3 in My pics.', 'all-media coverage is visible for the completed answer');
+
+      await submit('lighthouse');
+      await until(() => coverageReads === 2 && busy(), 'the replacement coverage read is in flight');
+      const media = document.querySelector<HTMLSelectElement>('select[aria-label=Media]')!;
+      media.value = 'picture';
+      media.dispatchEvent(new Event('change', { bubbles: true }));
+      await until(() => coverageReads === 3 && busy(), 'the new Pictures coverage read is in flight');
+      same(requests.map(({ query, kinds }) => [query, kinds]), [['canal lock', undefined], ['lighthouse', undefined], ['lighthouse', ['image']]],
+        'changing Media starts a Pictures search for the pending term');
+      same(visible(), { scope, coverage: '', rows: [], actions: [], viewerOpens: [] },
+        'the pending Pictures search shows no old all-media coverage or actions');
+
+      filtered.resolve(cover(2, 1));
+      await until(() => !busy() && actions().some(button => button.textContent === 'Open picture'), 'the current Pictures answer is published');
+      const pictureView = { scope, coverage: 'Searched 2 pictures of 2 in My pics.', rows: ['Canal-02.jpg'], actions: ['Open picture'], viewerOpens: [] };
+      same(visible(), pictureView, 'the current Pictures coverage and row are published together');
+      check(text('.mx-hit mark') === 'lighthouse', 'Meaning highlighting uses the completed query');
+
+      late.resolve(cover(21, 1));
+      await late.promise;
+      // Give the already returned bridge promise and any resulting React render a frame to commit.
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      same(visible(), pictureView, 'late all-media coverage cannot overwrite the current Pictures answer');
+      actions()[0].click();
+      same(viewerOpens, [{ item: 'Canal-02.jpg', place: {}, searched: { query: 'lighthouse', method: 'meaning' } }],
+        'the Meaning result opens its own item with the completed term and method');
+    } finally {
+      fixture.dispose();
+      late.resolve(cover(21, 1));
+      filtered.resolve(cover(2, 1));
+    }
+  });
+}
+
 async function checks() {
   // A successful source inspection can start a PDF cover before any document opens.
   pdfjsBeside();
@@ -1203,6 +1378,8 @@ async function checks() {
     }
   });
 
+  await exploreSearchChecks();
+
   await sourceSection('source: picture', async () => {
     await intoPics();
     await openTile('Canal-01.jpg');
@@ -1621,8 +1798,8 @@ reset();
 (async () => {
   result.dataset.state = 'running';
   try {
-    if (route === 'check' || route === 'check-selection') {
-      await (route === 'check' ? checks() : selectionChecks());
+    if (route === 'check' || route === 'check-selection' || route === 'check-explore') {
+      await (route === 'check' ? checks() : route === 'check-selection' ? selectionChecks() : exploreSearchChecks());
       result.textContent = failures.length ? `FAIL ${failures.length} (passed ${passed})\n${failures.join('\n')}` : `PASS ${passed}`;
     } else if (scenes[route]) { await scenes[route](); result.textContent = `SCENE ${route}`; }
   } catch (error) { result.textContent = `ERROR ${error instanceof Error ? error.stack ?? error.message : error}\n${failures.join('\n')}`; }

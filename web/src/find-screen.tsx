@@ -36,6 +36,14 @@ export { locate };
 /** What Explore opens with when it is reached from a record panel: a playlist in Organise, or a gallery by its name. */
 export type FindStart = { playlist: string } | { gallery: Organisation };
 
+type CompletedSearch = {
+  searched: { query: string; method: SearchMethod };
+  vaults: string[];
+  filter: Filter;
+  answer: FindAnswer;
+  covers: Record<string, EmbedCover | null>;
+};
+
 /** The matches the engine marked, by their offsets: never by matching the words again here. */
 function Offsets({ text, offsets }: { text: string; offsets: [number, number][] }) {
   const parts: ReactNode[] = [];
@@ -97,10 +105,7 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
   const [asked, setAsked] = useState('');
   const [scope, setScope] = useState<string[]>([current.vaultId]);
   const [filter, setFilter] = useState<Filter>('all');
-  const [answer, setAnswer] = useState<FindAnswer | null>(null);
-  /** What each searched vault has made searchable, read after the search, and the method and filter the answer ran under. */
-  const [covers, setCovers] = useState<Record<string, EmbedCover | null>>({});
-  const [ran, setRan] = useState<{ method: SearchMethod; filter: Filter }>({ method: initialMethod, filter: 'all' });
+  const [completed, setCompleted] = useState<CompletedSearch | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const turn = useRef(0);
@@ -117,19 +122,22 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
   const reopen = (entry: Organisation) => {
     setOrganising(null); setGallery(entry);
     const which = filterFor(entry.filter?.kinds);
-    if (which && which !== filter) { media(which); if (!asked) setRan(held => ({ ...held, filter: which })); }
+    if (which && which !== filter) media(which);
   };
   const savedViews = organised.available ? <SavedViews organised={organised} onOpen={reopen} onOrganise={() => setOrganising({ start: null })} /> : null;
   const nameOf = (id: string) => all.find(vault => vault.vaultId === id)?.name ?? 'Another vault';
-  const several = scope.length > 1;
-  const mode = scope.length === 1 && scope[0] === current.vaultId ? 'this' : scope.length === all.length ? 'all' : 'chosen';
-  const where = mode === 'this' ? current.name : mode === 'all' ? `all ${plural(all.length, 'vault')}` : scope.length <= 3 ? scope.map(nameOf).join(' + ') : `${plural(scope.length, 'chosen vault')}`;
+  const scopeMode = (vaults: string[]) => vaults.length === 1 && vaults[0] === current.vaultId ? 'this' : vaults.length === all.length ? 'all' : 'chosen';
+  const mode = scopeMode(scope);
+  const shownVaults = completed?.vaults ?? scope;
+  const shownMode = scopeMode(shownVaults);
+  const where = shownMode === 'this' ? current.name : shownMode === 'all' ? `all ${plural(shownVaults.length, 'vault')}`
+    : shownVaults.length <= 3 ? shownVaults.map(nameOf).join(' + ') : plural(shownVaults.length, 'chosen vault');
 
   const search = async (text: string, vaults: string[], which: Filter, how: SearchMethod = method) => {
     const words = text.trim();
     if (!words) return;
     const mine = ++turn.current;
-    if (how === 'names') setAnswer(null);
+    setCompleted(null);
     if (!bridge) return;
     const searchId = how === 'names' ? crypto.randomUUID() : null;
     if (searchId) pendingNameSearch.current = searchId;
@@ -140,8 +148,10 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
         ...(how !== 'meaning' ? { method: how } : {}), ...(searchId ? { searchId } : {}) });
       // Exact words bring their own coverage, counted under the filter; meaning reads what each vault has made searchable.
       const held = how !== 'meaning' ? [] : await Promise.all(found.vaults.filter(line => line.searched).map(async line => [line.vault_id, await bridge.searchCoverage(line.vault_id).catch(() => null)] as const));
-      if (mine === turn.current) { setCovers(Object.fromEntries(held)); setRan({ method: how, filter: which }); setAnswer(found); }
-    } catch (failure) { if (mine === turn.current) { setAnswer(null); setError(vaultRefusal(failure, 'MultiWell could not search. Nothing was changed.')); } }
+      if (mine === turn.current) {
+        setCompleted({ searched: { query: words, method: how }, vaults, filter: which, answer: found, covers: Object.fromEntries(held) });
+      }
+    } catch (failure) { if (mine === turn.current) setError(vaultRefusal(failure, 'MultiWell could not search. Nothing was changed.')); }
     finally {
       if (pendingNameSearch.current === searchId) pendingNameSearch.current = null;
       if (mine === turn.current) setBusy(false);
@@ -161,19 +171,17 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
   /** A method keeps the query: the same words are searched again its way. */
   const pick = (how: SearchMethod) => {
     if (how === method) return;
-    ++turn.current; setBusy(false); setMethod(how); setAnswer(null); setCovers({});
+    ++turn.current; setBusy(false); setMethod(how); setCompleted(null);
     rerun(scope, filter, how);
   };
   const media = (which: Filter) => { setFilter(which); rerun(scope, which); };
 
-  const terms = useMemo(() => [...new Set(asked.toLowerCase().split(/\s+/).filter(term => term.length > 1))], [asked]);
-  const showing = !!answer && ran.method === method;
-  const line = coverLine({ method, filter: ran.filter, answer: showing ? answer : null, covers, nameOf, where });
-  const hits = showing ? answer?.hits ?? [] : [];
-  const results = hits.length;
-  const moreNames = answer?.vaults.reduce((sum, vault) => sum + (vault.names?.matched ?? 0), 0) ?? 0;
-  const firstPage = results === 30 && (method !== 'names' || moreNames > results);
-  const nothing = showing && !busy && results === 0;
+  const resultQuery = completed?.searched.query ?? '';
+  const terms = useMemo(() => [...new Set(resultQuery.toLowerCase().split(/\s+/).filter(term => term.length > 1))], [resultQuery]);
+  const line = coverLine({ method: completed?.searched.method ?? method, filter: completed?.filter ?? filter,
+    answer: completed?.answer ?? null, covers: completed?.covers ?? {}, nameOf, where });
+  const results = completed?.answer.hits.length ?? 0;
+  const nothing = !!completed && !busy && results === 0;
   const broader = filter !== 'all' || scope.length < all.length;
   const broaden = () => {
     const vaults = all.map(vault => vault.vaultId);
@@ -181,8 +189,6 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
   };
   const here = scope.includes(current.vaultId);
   const select = (item: CollectionItem) => browse.toggle(item.id);
-  const searched = { query: asked, method: ran.method };
-  const open = (hit: FindHit, item: CollectionItem | null) => item ? onOpenHere(item, hit, searched) : onOpenElsewhere(hit.vault_id, hit);
 
   return <AppWindow
     back={{ label: 'Your vaults', onBack: onVaults }}
@@ -220,7 +226,7 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
             {line.summary && <p className="mx-sum" data-part="summary">{line.summary}{line.dropped && ` ${line.dropped}`}</p>}
             {line.partial.map(entry => <p className="mx-sum warn" key={entry.vaultId} data-part="partial">{entry.text}</p>)}
             {line.notSearched.map(entry => <p className="mx-sum warn" key={entry.vaultId || 'unlisted'} data-part="notsearched">{entry.text}</p>)}
-            {!showing && !busy && <p className="mx-sum">{asked ? error ? 'Nothing was searched.' : 'Searching…' : 'Coverage is shown here once you search.'}</p>}
+            {!completed && !busy && <p className="mx-sum">{asked ? error ? 'Nothing was searched.' : 'Searching…' : 'Coverage is shown here once you search.'}</p>}
           </div>
           {here && !nothing && <button type="button" className="vs-btn" onClick={onMakeSearchable}>Process missing coverage</button>}
         </section>
@@ -241,7 +247,7 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
             {!broader && <small className="mx-mut">This already searches every vault and all media.</small>}
           </div>}
           <div className="mx-res" role="list" aria-label="Results" aria-busy={busy}>
-            {hits.map(hit => {
+            {completed?.answer.hits.map(hit => {
               const item = hit.vault_id === current.vaultId ? locate(browse, current as never, hit.path) : null;
               const source = hit.match?.source;
               const readingPage = source === 'record:read_text' && hit.place.page != null;
@@ -251,10 +257,10 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
                 <div className="mx-hit-body">
                   <b className="mw-name" title={hit.name}>{hit.name}{at && <span className="mx-mut"> {at}</span>}</b>
                   {hit.text && <span>{hit.match ? <Offsets text={hit.text} offsets={hit.match.offsets} /> : <Marked text={hit.text.length > 240 ? `${hit.text.slice(0, 240)}…` : hit.text} terms={terms} />}</span>}
-                  {(several || hit.vault_id !== current.vaultId) && <span className="mx-tag" data-part="vaulttag">{nameOf(hit.vault_id)}</span>}
+                  {(shownVaults.length > 1 || hit.vault_id !== current.vaultId) && <span className="mx-tag" data-part="vaulttag">{nameOf(hit.vault_id)}</span>}
                 </div>
                 <div className="mx-hit-acts">
-                  <button type="button" className="vs-btn sm" data-anchor onClick={() => open(hit, item)}>{anchorLabel(hit.kind, hit.place)}</button>
+                  <button type="button" className="vs-btn sm" data-anchor onClick={() => item ? onOpenHere(item, hit, completed.searched) : onOpenElsewhere(hit.vault_id, hit)}>{anchorLabel(hit.kind, hit.place)}</button>
                   {item && <button type="button" className="vs-btn sm" aria-pressed={browse.state.selectedIds.includes(item.id)} onClick={() => select(item)}>
                     {browse.state.selectedIds.includes(item.id) ? <><Check size={13} aria-hidden="true" />Added</> : <><Plus size={13} aria-hidden="true" />Add to selection</>}</button>}
                   {item && hit.path && organised.available && !current.localOnlyLocked && <AddToSelection
@@ -266,7 +272,7 @@ export function FindScreen({ session, browse, shell, initial, initialMethod = 'm
               </div>;
             })}
           </div>
-          {showing && results > 0 && <p className="mx-mut" data-part="count">{plural(results, 'result')}{results === 30 ? ', the first 30' : ''}.</p>}</>}
+          {results > 0 && <p className="mx-mut" data-part="count">{plural(results, 'result')}{results === 30 ? ', the first 30' : ''}.</p>}</>}
           {!gallery && asked && savedViews}
         </section>
       </div>}
