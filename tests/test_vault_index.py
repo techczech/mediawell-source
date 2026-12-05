@@ -2,7 +2,7 @@
 
 Made-up catalogues in temporary folders only. No model runs: `encode` is replaced.
 """
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -345,17 +345,17 @@ class CatalogueCopy(unittest.TestCase):
         db.execute("INSERT INTO future_table VALUES('k',x'00')")
         db.close()
 
-    def hot_wal(self):
+    def hot_wal(self, path):
         """One more committed row that only the write-ahead log holds, as after a crash."""
         code = textwrap.dedent(f"""
             import os, sqlite3
-            db = sqlite3.connect({self.source!r}, isolation_level=None)
+            db = sqlite3.connect({path!r}, isolation_level=None)
             db.execute('PRAGMA wal_autocheckpoint=0')
             db.execute("INSERT INTO recordings VALUES('only-in-wal','/made-up/external.wav','b')")
             os._exit(0)
             """)
-        subprocess.run([sys.executable, '-I', '-B', '-c', code], check=True)
-        self.assertGreater(os.path.getsize(self.source + '-wal'), 0)
+        subprocess.run([sys.executable, '-I', '-B', '-c', code], check=True, timeout=60)
+        self.assertGreater(os.path.getsize(path + '-wal'), 0)
 
     def compare(self):
         return catalogue_copy.compare(self.source, self.target, [str(self.old)], str(self.new), str(self.new))
@@ -365,7 +365,7 @@ class CatalogueCopy(unittest.TestCase):
         relocate(self.target, [str(self.old)], str(self.new))
 
     def test_backup_takes_the_write_ahead_log_and_leaves_the_old_bytes_alone(self):
-        self.hot_wal()
+        self.hot_wal(self.source)
         before = [Path(self.source + suffix).read_bytes() for suffix in ('', '-wal')]
         catalogue_copy.backup(self.source, self.target)
         db = sqlite3.connect(self.target)
@@ -429,6 +429,74 @@ class CatalogueCopy(unittest.TestCase):
             db.close()
         self.assertEqual(sorted(p.name for p in self.new.iterdir()), ['frames', 'session-search.sqlite3'])
 
+    def test_repeat_backup_recovers_a_crashed_staged_catalogue_writer(self):
+        catalogue_copy.backup(self.source, self.target)
+        self.hot_wal(self.target)
+        with closing(sqlite3.connect(self.source, isolation_level=None)) as source:
+            source.execute("UPDATE future_table SET value=x'70'")
+
+        try:
+            catalogue_copy.backup(self.source, self.target)
+        except Refused as error:
+            self.fail(f'A crashed writer must not defer replacement indefinitely: {error}')
+
+        with closing(sqlite3.connect(self.target)) as staged:
+            self.assertEqual(staged.execute('SELECT value FROM future_table').fetchone()[0], b'p')
+        self.assertEqual(sorted(p.name for p in self.new.iterdir()), ['frames', 'session-search.sqlite3'])
+
+    def test_failed_publication_keeps_the_checkpointed_staged_rows(self):
+        catalogue_copy.backup(self.source, self.target)
+        self.hot_wal(self.target)
+
+        with mock.patch.object(catalogue_copy.os, 'rename', side_effect=OSError('fixture refuses publication')):
+            with self.assertRaisesRegex(OSError, 'fixture refuses publication'):
+                catalogue_copy.backup(self.source, self.target)
+
+        self.assertFalse(Path(self.target + '-wal').exists())
+        with closing(sqlite3.connect(self.target)) as staged:
+            self.assertEqual(staged.execute("SELECT sha256 FROM recordings WHERE id='only-in-wal'").fetchone(), ('b',))
+        catalogue_copy.backup(self.source, self.target)
+        with closing(sqlite3.connect(self.target)) as staged:
+            self.assertIsNone(staged.execute("SELECT sha256 FROM recordings WHERE id='only-in-wal'").fetchone())
+
+    def test_repeat_backup_refuses_when_sqlite_cannot_checkpoint_on_close(self):
+        catalogue_copy.backup(self.source, self.target)
+        self.hot_wal(self.target)
+        pair = [Path(self.target + suffix) for suffix in ('', '-wal')]
+        before = [path.read_bytes() for path in pair]
+        connect = sqlite3.connect
+
+        def connect_without_checkpoint(path, **options):
+            # A genuine read-only SQLite handle can check the catalogue but cannot checkpoint it.
+            return connect(path.replace('?mode=rw', '?mode=ro'), **options)
+
+        with mock.patch.object(catalogue_copy.sqlite3, 'connect', side_effect=connect_without_checkpoint) as opened:
+            with self.assertRaisesRegex(Refused, 'database-busy'):
+                catalogue_copy.backup(self.source, self.target)
+        self.assertTrue(any(path.endswith('?mode=rw') for (path,), _ in opened.call_args_list))
+        self.assertEqual([path.read_bytes() for path in pair], before)
+        self.assertFalse(Path(self.target + '.partial').exists())
+        catalogue_copy.backup(self.source, self.target)
+
+    def test_repeat_backup_keeps_a_corrupt_staged_catalogue_and_its_log(self):
+        catalogue_copy.backup(self.source, self.target)
+        with closing(sqlite3.connect(self.target)) as staged:
+            (page_size,) = staged.execute('PRAGMA page_size').fetchone()
+            (page,) = staged.execute("SELECT rootpage FROM sqlite_schema WHERE name='future_table'").fetchone()
+        self.hot_wal(self.target)
+        db, wal = (Path(self.target + suffix) for suffix in ('', '-wal'))
+        # Damage the header of a table page that the writer did not update.
+        with db.open('r+b') as file:
+            file.seek((page - 1) * page_size)
+            file.write(b'\x00')
+        before = db.read_bytes(), wal.read_bytes()
+
+        for _ in range(2):
+            with self.assertRaisesRegex(Refused, 'database-busy'):
+                catalogue_copy.backup(self.source, self.target)
+            self.assertEqual((db.read_bytes(), wal.read_bytes()), before)
+            self.assertFalse(Path(self.target + '.partial').exists())
+
     def test_a_good_copy_compares_same_and_moved_paths_are_mapped(self):
         self.staged()
         report = self.compare()
@@ -473,7 +541,7 @@ class CatalogueCopy(unittest.TestCase):
         self.assertEqual(self.compare()['oldPathsLeft'], {'future_table.value': 1})
 
     def test_a_link_in_place_of_the_target_folder_cannot_delete_the_original(self):
-        self.hot_wal()
+        self.hot_wal(self.source)
         keep = {suffix: Path(self.source + suffix).read_bytes() for suffix in ('', '-wal')}
         link = self.tmp / 'staging-link'
         link.symlink_to(self.old)
