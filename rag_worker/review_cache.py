@@ -1,5 +1,5 @@
 """Disposable Review facts in the private vault index, separate from the task ledger."""
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, suppress
 import ctypes
 import json
 import os
@@ -179,11 +179,19 @@ def _read_receipt(folder, name, slot):
 
 
 def _write_receipt(folder, name, slot, files):
+    temporary = f'.{name}.{uuid4().hex}.tmp'
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
-    with os.fdopen(os.open(name, flags, 0o600, dir_fd=folder), 'w') as receipt:
-        json.dump([slot, files], receipt)
-        receipt.flush()
-        _fsync(receipt.fileno())
+    fd = os.open(temporary, flags, 0o600, dir_fd=folder)
+    try:
+        with os.fdopen(fd, 'w') as receipt:
+            json.dump([slot, files], receipt)
+            receipt.flush()
+            _fsync(receipt.fileno())
+        os.replace(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)
+    except OSError:
+        with suppress(OSError):
+            os.unlink(temporary, dir_fd=folder)
+        raise
     _fsync(folder)
 
 
@@ -204,6 +212,14 @@ def _recovery_moves(live, archive, retained, incoming):
     return moves
 
 
+def _quarantine_once(live):
+    """Use the original UUID backup when the retained slot cannot be trusted."""
+    files = [name for name in RECOVERY_FILES if _file_identity(live, name) is not None]
+    backup = f'{CACHE_FILE}.corrupt-{uuid4().hex}'
+    for name in files:
+        os.rename(name, backup + name[len(CACHE_FILE):], src_dir_fd=live, dst_dir_fd=live)
+
+
 def _quarantine(root, *, corrupt=True):
     # The scan gate is held and the SQLite connection is closed. The receipt
     # binds each of the four reserved filenames to its original file identity.
@@ -211,42 +227,54 @@ def _quarantine(root, *, corrupt=True):
     with ExitStack() as stack:
         live = os.open(root, flags)
         stack.callback(os.close, live)
-        created = False
-        if corrupt:
-            try:
-                os.mkdir(RECOVERY_DIR, 0o700, dir_fd=live)
-                created = True
-            except FileExistsError:
-                pass
+        incoming = None
         try:
-            archive = os.open(RECOVERY_DIR, flags, dir_fd=live)
-        except FileNotFoundError:
             if corrupt:
-                raise
-            return
-        stack.callback(os.close, archive)
-        st = os.fstat(archive)
-        if st.st_uid != os.getuid() or st.st_mode & 0o077:
-            raise OSError('Unsafe Review facts recovery directory.')
-        slot = ['MultiWell Review recovery v1', st.st_dev, st.st_ino]
-        if created:
-            _write_receipt(archive, RETAINED_RECEIPT, slot, {})
-            _fsync(live)
+                with suppress(FileExistsError):
+                    os.mkdir(RECOVERY_DIR, 0o700, dir_fd=live)
+            try:
+                archive = os.open(RECOVERY_DIR, flags, dir_fd=live)
+            except FileNotFoundError:
+                if corrupt:
+                    raise
+                return
+            stack.callback(os.close, archive)
+            st = os.fstat(archive)
+            if st.st_uid != os.getuid() or st.st_mode & 0o077:
+                raise OSError('Unsafe Review facts recovery directory.')
+            slot = ['MultiWell Review recovery v1', st.st_dev, st.st_ino]
 
-        try:
-            incoming = _read_receipt(archive, INCOMING_RECEIPT, slot)
-        except FileNotFoundError:
-            incoming = None
-        if incoming is None and not corrupt:
+            with suppress(FileNotFoundError):
+                incoming = _read_receipt(archive, INCOMING_RECEIPT, slot)
+            if incoming is None and not corrupt:
+                return
+            try:
+                retained = _read_receipt(archive, RETAINED_RECEIPT, slot)
+            except FileNotFoundError:
+                # A kill before publication can leave the folder and a draft
+                # receipt. Only initialise it if no cache file has been archived.
+                if incoming is not None or any(_file_identity(archive, name) is not None for name in RECOVERY_FILES):
+                    raise
+                retained = {}
+                _write_receipt(archive, RETAINED_RECEIPT, slot, retained)
+                _fsync(live)
+            publishing = incoming is None
+            if publishing:
+                incoming = {name: identity for name in RECOVERY_FILES
+                            if (identity := _file_identity(live, name)) is not None}
+            moves = _recovery_moves(live, archive, retained, incoming)
+            if publishing:
+                _write_receipt(archive, INCOMING_RECEIPT, slot, incoming)
+        except OSError:
+            if corrupt:
+                _quarantine_once(live)
+            else:
+                # A stale receipt must allow an unrelated live database to open.
+                # Keep SQLite away from an interrupted set or orphaned companions.
+                main = _file_identity(live, CACHE_FILE)
+                if main is None or (incoming is not None and main == incoming.get(CACHE_FILE)):
+                    _quarantine_once(live)
             return
-        retained = _read_receipt(archive, RETAINED_RECEIPT, slot)
-        if incoming is None:
-            incoming = {name: identity for name in RECOVERY_FILES
-                        if (identity := _file_identity(live, name)) is not None}
-            moves = _recovery_moves(live, archive, retained, incoming)
-            _write_receipt(archive, INCOMING_RECEIPT, slot, incoming)
-        else:
-            moves = _recovery_moves(live, archive, retained, incoming)
 
         # The existing receipt makes a partial move recognisable on the next
         # count. The main file moves last so SQLite never opens over an old WAL.

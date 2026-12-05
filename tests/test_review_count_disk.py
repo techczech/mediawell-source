@@ -5,6 +5,7 @@ from dataclasses import replace
 from hashlib import sha256
 import inspect
 import os
+import shutil
 import sqlite3
 from threading import Event
 import time
@@ -463,21 +464,20 @@ class DiskReviewCountTests(Base):
                 self.assertEqual([path.read_bytes() for path in authority], before)
 
     def test_interrupted_quarantine_resumes_without_reusing_old_companions(self):
-        task = self.library(records=4, pending=4)
-        paths = [record_path(n) for n in range(4)]
+        task = self.library(records=1, pending=1)
+        paths = [record_path(0)]
         cache = self.index_root / review_cache.CACHE_FILE
         recovery = cache.with_name(review_cache.RECOVERY_DIR) / cache.name
-        self.assertEqual(self.count(task), 4)
+        self.assertEqual(self.count(task), 1)
         quarantine = review_cache._quarantine
-        replace_file = os.replace
+        replace_file, unlink_file = os.replace, os.unlink
+        open_bound = DiskReviewFacts._open_bound
+        suffixes = review_cache.SQLITE_COMPANIONS
+        old = {suffix: f'old:{suffix}'.encode() for suffix in suffixes}
+        new = {suffix: f'new:{suffix}'.encode() for suffix in suffixes}
 
-        interruptions = (('-shm', review_cache.SQLITE_COMPANIONS), ('', ('-wal',)), ('receipt', ('-journal',)))
-        for index, (boundary, suffixes) in enumerate(interruptions):
-            with self.subTest(boundary=boundary):
-                corrupt = b'bad page' + cache.read_bytes()[8:]
-                cache.write_bytes(corrupt)
-                companions = {suffix: f'{boundary}:{suffix}'.encode() for suffix in suffixes}
-
+        def count_corruption(companions):
+            with self.fresh_manager() as manager:
                 def with_companions(root, *, corrupt=True):
                     # Place the invented companion bytes after SQLite has closed the bad file.
                     if corrupt:
@@ -486,39 +486,215 @@ class DiskReviewCountTests(Base):
                             cache.with_name(cache.name + suffix).write_bytes(raw)
                     quarantine(root, corrupt=corrupt)
 
-                moves, blocked = [], []
+                with patch.object(review_cache, '_quarantine', side_effect=with_companions), self.recording_reads(paths):
+                    self.assertEqual(self.count(task), 1)
 
-                def refuse_move(source, target, **kwargs):
-                    stop_at = review_cache.INCOMING_RECEIPT if boundary == 'receipt' else cache.name + boundary
-                    if source == stop_at:
-                        blocked.append(source)
+        boundaries = [
+            *(('replace', name, new) for name in (*review_cache.RECOVERY_FILES, review_cache.INCOMING_RECEIPT)),
+            *(('unlink', cache.name + suffix, {}) for suffix in suffixes),
+        ]
+        for operation, stop_at, companions in boundaries:
+            with self.subTest(operation=operation, boundary=stop_at):
+                self.corrupt_sidecar(cache, 'header')
+                count_corruption(old)
+                corrupt = self.corrupt_sidecar(cache, 'header')
+                blocked = []
+
+                def interrupt(call, name, *args, **kwargs):
+                    directory = 'src_dir_fd' if operation == 'replace' else 'dir_fd'
+                    if name == stop_at and kwargs.get(directory) is not None:
+                        blocked.append(name)
                         raise OSError('injected recovery interruption')
-                    moves.append(source)
-                    return replace_file(source, target, **kwargs)
+                    return call(name, *args, **kwargs)
 
-                with (self.fresh_manager() as manager,
-                      patch.object(review_cache, '_quarantine', side_effect=with_companions),
-                      patch.object(review_cache.os, 'replace', side_effect=refuse_move),
-                      self.recording_reads(paths)):
-                    self.assertEqual(self.count(task), 4 - index)
-                self.assertIn(cache.name + suffixes[0], moves)
-                self.assertEqual(len(blocked), 1)
-                self.assertEqual(cache.read_bytes() if cache.exists() else None,
-                                 None if boundary == 'receipt' else corrupt)
-                discard_in_place(self.record / paths[index])
-                with self.fresh_manager(), self.recording_reads(paths):
-                    self.assertEqual(self.count(task), 3 - index)
-                self.assertEqual(recovery.read_bytes(), corrupt)
-                for suffix in review_cache.SQLITE_COMPANIONS:
-                    name = cache.name + suffix
-                    self.assertFalse(cache.with_name(name).exists())
-                    archived = recovery.with_name(name)
-                    if suffix in companions:
-                        self.assertEqual(archived.read_bytes(), companions[suffix])
-                    else:
-                        self.assertFalse(archived.exists())
+                call = replace_file if operation == 'replace' else unlink_file
+                with patch.object(os, operation, side_effect=lambda *args, **kwargs: interrupt(call, *args, **kwargs)):
+                    count_corruption(companions)
+                self.assertEqual(blocked, [stop_at])
+                self.assertTrue((recovery.parent / review_cache.INCOMING_RECEIPT).exists())
+
+                def open_after_replay(root, authority):
+                    self.assertFalse((recovery.parent / review_cache.INCOMING_RECEIPT).exists())
+                    self.assertFalse(cache.exists())
+                    self.assertEqual(recovery.read_bytes(), corrupt)
+                    for suffix in suffixes:
+                        name = cache.name + suffix
+                        self.assertFalse(cache.with_name(name).exists())
+                        archived = recovery.with_name(name)
+                        if suffix in companions:
+                            self.assertEqual(archived.read_bytes(), companions[suffix])
+                        else:
+                            self.assertFalse(archived.exists())
+                    return open_bound(root, authority)
+
+                with (self.fresh_manager(), self.recording_reads(paths),
+                      patch.object(DiskReviewFacts, '_open_bound', side_effect=open_after_replay)):
+                    self.assertEqual(self.count(task), 1)
                 with self.fresh_manager(), self.recording_reads([]):
-                    self.assertEqual(self.count(task), 3 - index)
+                    self.assertEqual(self.count(task), 1)
+
+    def test_empty_recovery_directory_is_initialised_on_next_count(self):
+        task = self.library(records=1, pending=1)
+        self.assertEqual(self.count(task), 1)
+        cache = self.index_root / review_cache.CACHE_FILE
+        recovery = cache.with_name(review_cache.RECOVERY_DIR)
+        recovery.mkdir(mode=0o700)
+        corrupt = self.corrupt_sidecar(cache, 'header')
+        with self.fresh_manager(), self.recording_reads([record_path(0)]):
+            self.assertEqual(self.count(task), 1)
+        self.assertTrue((recovery / cache.name).is_file())
+        self.assertEqual((recovery / cache.name).read_bytes(), corrupt)
+        self.assertEqual(list(cache.parent.glob(cache.name + '.corrupt-*')), [recovery])
+        with self.fresh_manager(), self.recording_reads([]):
+            self.assertEqual(self.count(task), 1)
+
+    def test_missing_receipt_does_not_claim_reserved_files(self):
+        task = self.library(records=1, pending=1)
+        self.assertEqual(self.count(task), 1)
+        cache = self.index_root / review_cache.CACHE_FILE
+        recovery = cache.with_name(review_cache.RECOVERY_DIR)
+        recovery.mkdir(mode=0o700)
+        foreign = recovery / (cache.name + '-journal')
+        foreign.write_bytes(b'unowned journal')
+        corrupt = self.corrupt_sidecar(cache, 'header')
+        with self.fresh_manager(), self.recording_reads([record_path(0)]):
+            self.assertEqual(self.count(task), 1)
+        self.assertEqual({p.name: p.read_bytes() for p in recovery.iterdir()}, {foreign.name: b'unowned journal'})
+        backup, = set(cache.parent.glob(cache.name + '.corrupt-*')) - {recovery}
+        self.assertEqual(backup.read_bytes(), corrupt)
+        with self.fresh_manager(), self.recording_reads([]):
+            self.assertEqual(self.count(task), 1)
+
+    def test_interrupted_retained_receipt_write_is_atomic(self):
+        self.check_interrupted_receipt_write(review_cache.RETAINED_RECEIPT)
+
+    def test_interrupted_incoming_receipt_write_is_atomic(self):
+        self.check_interrupted_receipt_write(review_cache.INCOMING_RECEIPT)
+
+    def check_interrupted_receipt_write(self, name):
+        class Interrupted(BaseException):
+            pass
+
+        def partial_write(_value, receipt):
+            receipt.write('[')
+            receipt.flush()
+            raise Interrupted
+
+        task = self.library(records=1, pending=1)
+        cache = self.index_root / review_cache.CACHE_FILE
+        recovery = cache.with_name(review_cache.RECOVERY_DIR)
+        self.assertEqual(self.count(task), 1)
+        if name == review_cache.INCOMING_RECEIPT:
+            self.corrupt_sidecar(cache, 'header')
+            with self.fresh_manager():
+                self.assertEqual(self.count(task), 1)
+            self.assertTrue((recovery / review_cache.RETAINED_RECEIPT).exists())
+        corrupt = self.corrupt_sidecar(cache, 'header')
+        with self.fresh_manager(), patch.object(review_cache.json, 'dump', side_effect=partial_write):
+            with self.assertRaises(Interrupted):
+                self.count(task)
+        self.assertFalse((recovery / name).exists())
+        self.assertEqual(cache.read_bytes(), corrupt)
+
+        fsync, replace_file = review_cache._fsync, os.replace
+        flushed, published = set(), set()
+
+        def sync(fd):
+            fsync(fd)
+            st = os.fstat(fd)
+            flushed.add((st.st_dev, st.st_ino))
+
+        def publish(source, target, **kwargs):
+            if target == name:
+                st = os.stat(source, dir_fd=kwargs['src_dir_fd'], follow_symlinks=False)
+                self.assertIn((st.st_dev, st.st_ino), flushed)
+                published.add(target)
+            return replace_file(source, target, **kwargs)
+
+        with (self.fresh_manager(), self.recording_reads([record_path(0)]),
+              patch.object(review_cache, '_fsync', side_effect=sync), patch.object(os, 'replace', side_effect=publish)):
+            self.assertEqual(self.count(task), 1)
+        self.assertIn(name, published)
+        self.assertEqual((recovery / cache.name).read_bytes(), corrupt)
+        with self.fresh_manager(), self.recording_reads([]):
+            self.assertEqual(self.count(task), 1)
+
+    def test_unusable_recovery_receipt_falls_back_after_copy_or_partial_write(self):
+        task = self.library(records=1, pending=1)
+        path = record_path(0)
+        cache = self.index_root / review_cache.CACHE_FILE
+        recovery = cache.with_name(review_cache.RECOVERY_DIR)
+        self.assertEqual(self.count(task), 1)
+        first = self.corrupt_sidecar(cache, 'header')
+        with self.fresh_manager():
+            self.assertEqual(self.count(task), 1)
+        self.assertEqual((recovery / cache.name).read_bytes(), first)
+
+        # A legacy empty incoming receipt cannot prevent opening a healthy cache.
+        incoming = recovery / review_cache.INCOMING_RECEIPT
+        incoming.touch()
+        for state in ('partial receipt', 'copied index'):
+            with self.subTest(state=state):
+                if state == 'copied index':
+                    incoming.rename(self.base_path / 'legacy-partial-receipt')
+                    old_root = self.base_path / 'original-index'
+                    self.index_root.rename(old_root)
+                    shutil.copytree(old_root, self.index_root)
+                else:
+                    with self.fresh_manager(), self.recording_reads([]):
+                        self.assertEqual(self.count(task), 1)
+                before_slot = {p.name: p.read_bytes() for p in recovery.iterdir()}
+                before_backups = set(cache.parent.glob(cache.name + '.corrupt-*'))
+                corrupt = self.corrupt_sidecar(cache, 'header')
+                with self.fresh_manager(), self.recording_reads([path]):
+                    self.assertEqual(self.count(task), 1)
+                backup, = set(cache.parent.glob(cache.name + '.corrupt-*')) - before_backups
+                self.assertEqual(backup.read_bytes(), corrupt)
+                self.assertEqual({p.name: p.read_bytes() for p in recovery.iterdir()}, before_slot)
+                with self.fresh_manager(), self.recording_reads([]):
+                    self.assertEqual(self.count(task), 1)
+
+    def test_resume_refuses_substituted_live_companion(self):
+        task = self.library(records=1, pending=1)
+        cache = self.index_root / review_cache.CACHE_FILE
+        recovery = cache.with_name(review_cache.RECOVERY_DIR)
+        wal = cache.with_name(cache.name + '-wal')
+        self.assertEqual(self.count(task), 1)
+        corrupt = self.corrupt_sidecar(cache, 'header')
+        quarantine, replace_file = review_cache._quarantine, os.replace
+
+        def with_wal(root, *, corrupt=True):
+            if corrupt:
+                wal.write_bytes(b'expected companion')
+            quarantine(root, corrupt=corrupt)
+
+        def interrupt(source, target, **kwargs):
+            if source == wal.name:
+                raise OSError('interrupted before moving WAL')
+            return replace_file(source, target, **kwargs)
+
+        with (self.fresh_manager(), patch.object(review_cache, '_quarantine', side_effect=with_wal),
+              patch.object(os, 'replace', side_effect=interrupt)):
+            self.assertEqual(self.count(task), 1)
+        incoming = recovery / review_cache.INCOMING_RECEIPT
+        self.assertTrue(incoming.exists())
+        wal.rename(self.base_path / 'original-wal')
+        wal.write_bytes(b'foreign companion!')
+        original = (self.base_path / 'original-wal').stat()
+        os.utime(wal, ns=(original.st_atime_ns, original.st_mtime_ns))
+        before = {p.name: p.read_bytes() for p in recovery.iterdir()}
+
+        with self.fresh_manager(), self.recording_reads([record_path(0)]):
+            self.assertEqual(self.count(task), 1)
+        self.assertEqual({p.name: p.read_bytes() for p in recovery.iterdir()}, before)
+        backups = set(cache.parent.glob(cache.name + '.corrupt-*')) - {recovery}
+        self.assertEqual(len(backups), 2)
+        backup, = (p for p in backups if not p.name.endswith('-wal'))
+        self.assertEqual(backup.read_bytes(), corrupt)
+        self.assertEqual(backups - {backup}, {backup.with_name(backup.name + '-wal')})
+        self.assertEqual(backup.with_name(backup.name + '-wal').read_bytes(), b'foreign companion!')
+        with self.fresh_manager(), self.recording_reads([]):
+            self.assertEqual(self.count(task), 1)
 
     def test_quarantine_leaves_foreign_files_and_declines_ambiguous_recovery(self):
         task = self.library(records=1, pending=1)
@@ -542,8 +718,11 @@ class DiskReviewCountTests(Base):
             self.assertEqual(self.count(task), 1)
         self.assertEqual(companion.readlink(), sentinel)
         self.assertEqual(sentinel.read_bytes(), b'foreign target')
-        self.assertEqual(cache.read_bytes(), next_corrupt)
+        first_backup, = set(cache.parent.glob(cache.name + '.corrupt-*')) - {recovery.parent}
+        self.assertEqual(first_backup.read_bytes(), next_corrupt)
         self.assertEqual(recovery.read_bytes(), corrupt)
+        with self.fresh_manager(), self.recording_reads([]):
+            self.assertEqual(self.count(task), 1)
         companion.rename(self.base_path / 'parked-link')
 
         # Replace a claimed main with a foreign regular file. Merely matching
@@ -554,10 +733,15 @@ class DiskReviewCountTests(Base):
         old = parked.stat()
         os.utime(recovery, ns=(old.st_atime_ns, old.st_mtime_ns))
         before = {p.name: (p.stat().st_ino, p.read_bytes()) for p in recovery.parent.iterdir()}
+        next_corrupt = b'bad two!' + cache.read_bytes()[8:]
+        cache.write_bytes(next_corrupt)
         with self.fresh_manager(), self.recording_reads([path]):
             self.assertEqual(self.count(task), 1)
-        self.assertEqual(cache.read_bytes(), next_corrupt)
+        second_backup, = set(cache.parent.glob(cache.name + '.corrupt-*')) - {recovery.parent, first_backup}
+        self.assertEqual(second_backup.read_bytes(), next_corrupt)
         self.assertEqual({p.name: (p.stat().st_ino, p.read_bytes()) for p in recovery.parent.iterdir()}, before)
+        with self.fresh_manager(), self.recording_reads([]):
+            self.assertEqual(self.count(task), 1)
 
     def test_corrupt_cache_facts_page_is_preserved_and_rebuilt(self):
         self.check_corrupt_sidecar('facts')
@@ -567,15 +751,7 @@ class DiskReviewCountTests(Base):
         paths = [record_path(n) for n in range(3)]
         cache = self.index_root / review_cache.CACHE_FILE
         self.assertEqual(self.count(task), 3)
-        offset = 0
-        if page == 'facts':
-            with closing(sqlite3.connect(cache)) as db:
-                size, = db.execute('PRAGMA page_size').fetchone()
-                root_page, = db.execute("SELECT rootpage FROM sqlite_master WHERE name='facts'").fetchone()
-            offset = (root_page - 1) * size
-        corrupt = bytearray(cache.read_bytes())
-        corrupt[offset:offset + 8] = b'bad page'
-        cache.write_bytes(corrupt)
+        corrupt = self.corrupt_sidecar(cache, page)
         with self.fresh_manager(), self.recording_reads(paths):
             self.assertEqual(self.count(task), 3)
         backup = cache.with_name(review_cache.RECOVERY_DIR) / cache.name
@@ -585,6 +761,19 @@ class DiskReviewCountTests(Base):
         with self.fresh_manager(), self.recording_reads([]):
             self.assertEqual(self.count(task), 3)
         self.assertEqual(self.cached_paths(), paths)
+
+    @staticmethod
+    def corrupt_sidecar(cache, page):
+        offset = 0
+        if page == 'facts':
+            with closing(sqlite3.connect(cache)) as db:
+                size, = db.execute('PRAGMA page_size').fetchone()
+                root_page, = db.execute("SELECT rootpage FROM sqlite_master WHERE name='facts'").fetchone()
+            offset = (root_page - 1) * size
+        corrupt = bytearray(cache.read_bytes())
+        corrupt[offset:offset + 8] = b'bad page'
+        cache.write_bytes(corrupt)
+        return bytes(corrupt)
 
     def test_complete_count_prunes_rows_of_replaced_record_root(self):
         task = self.library()
