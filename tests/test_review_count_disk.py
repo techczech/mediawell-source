@@ -746,6 +746,78 @@ class DiskReviewCountTests(Base):
     def test_corrupt_cache_facts_page_is_preserved_and_rebuilt(self):
         self.check_corrupt_sidecar('facts')
 
+    def test_rebuilt_facts_invalidate_independently_in_two_vaults(self):
+        primary = self.place()
+        primary_task = self.library(records=3, pending=3)
+        other_source = self.base_path / 'other-source'
+        other_records = self.base_path / 'other-records'
+        other_source.mkdir()
+        other_records.mkdir()
+        other = task_runner.Place(OTHER_VAULT, identified(other_records), (identified(other_source, id=ONE),))
+        with self.fresh_manager() as manager, patch.object(self, 'place', return_value=other):
+            manager.open(OTHER_VAULT)
+            other_task = self.verb('create', spec=spec(output={'kind': READ_TEXT}))['id']
+            seed_records(other_records, other_source, ONE, records=2, pending=2, task=other_task)
+
+        primary_paths = [record_path(n) for n in range(3)]
+        other_paths = primary_paths[:2]
+        other_index = self.index_root.with_name(OTHER_VAULT)
+        primary_cache = self.index_root / review_cache.CACHE_FILE
+        other_cache = other_index / review_cache.CACHE_FILE
+        primary_backup = self.index_root / review_cache.RECOVERY_DIR / primary_cache.name
+        other_backup = other_index / review_cache.RECOVERY_DIR / other_cache.name
+
+        def count_after_reopen(place, task, expected, reads):
+            with self.fresh_manager() as manager, self.recording_reads(reads):
+                manager.open(OTHER_VAULT)
+                manager.open(place.vault_id)
+                self.assertEqual(manager.opened(), [VAULT, OTHER_VAULT])
+                result = task_runner.handle(self.manager, place, 'reviewCount', {'taskId': task})
+                self.assertEqual(result['waitingTotal'], expected)
+
+        count_after_reopen(primary, primary_task, 3, primary_paths)
+        count_after_reopen(other, other_task, 2, other_paths)
+        count_after_reopen(primary, primary_task, 3, [])
+        count_after_reopen(other, other_task, 2, [])
+        discard_in_place(self.record / primary_paths[0])
+        discard_in_place(other_records / other_paths[0])
+        authority = [*(self.record / path for path in primary_paths),
+                     *(other_records / path for path in other_paths),
+                     self.index_root / CATALOGUE, other_index / CATALOGUE]
+        before = [path.read_bytes() for path in authority]
+
+        header = self.corrupt_sidecar(primary_cache, 'header')
+        count_after_reopen(primary, primary_task, 2, primary_paths)
+        self.assertEqual(primary_backup.read_bytes(), header)
+        self.assertFalse(other_backup.exists())
+        facts = self.corrupt_sidecar(other_cache, 'facts')
+        count_after_reopen(other, other_task, 1, other_paths)
+        self.assertEqual(other_backup.read_bytes(), facts)
+        count_after_reopen(other, other_task, 1, other_paths)
+        count_after_reopen(primary, primary_task, 2, [])
+        count_after_reopen(other, other_task, 1, [])
+        self.assertEqual([path.read_bytes() for path in authority], before)
+
+        with self.fresh_manager():
+            task_runner.revoke(self.manager, VAULT, 1)
+        primary = replace(primary, epoch=1)
+        self.assertEqual(self.cached_paths(), [])
+        count_after_reopen(other, other_task, 1, [])
+        count_after_reopen(primary, primary_task, 2, primary_paths)
+        count_after_reopen(primary, primary_task, 2, [])
+
+        with self.fresh_manager() as manager, patch.object(self, 'place', return_value=other):
+            manager.open(OTHER_VAULT)
+            nonce = self.verb('askRebuild')['nonce']
+            self.verb('rebuildIndex', nonce=nonce)
+        self.assertEqual(self.cached_paths(OTHER_VAULT), [])
+        count_after_reopen(primary, primary_task, 2, [])
+        count_after_reopen(other, other_task, 1, other_paths)
+        count_after_reopen(other, other_task, 1, [])
+        self.assertEqual(primary_backup.read_bytes(), header)
+        self.assertEqual(other_backup.read_bytes(), facts)
+        self.assertEqual([path.read_bytes() for path in authority[:-2]], before[:-2])
+
     def check_corrupt_sidecar(self, page):
         task = self.library()
         paths = [record_path(n) for n in range(3)]
