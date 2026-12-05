@@ -1,5 +1,5 @@
 """Disposable Review facts in the private vault index, separate from the task ledger."""
-from contextlib import closing
+from contextlib import ExitStack, closing, suppress
 import ctypes
 import json
 import os
@@ -21,6 +21,12 @@ REVOKE_KEY = 'review-facts-revocation'
 PENDING_REVOKE = 'review-facts.revoke-pending'
 CACHE_ERRORS = (sqlite3.Error, OSError, OverflowError, UnicodeError)
 SQLITE_COMPANIONS = ('-wal', '-shm', '-journal')
+RECOVERY_DIR = f'{CACHE_FILE}.corrupt-current'
+RECOVERY_FILES = (*(CACHE_FILE + suffix for suffix in SQLITE_COMPANIONS), CACHE_FILE)
+RETAINED_RECEIPT = 'retained.json'
+INCOMING_RECEIPT = 'incoming.json'
+RECEIPT_LIMIT = 4096
+FILE_IDENTITY_FIELDS = ('st_dev', 'st_ino', 'st_birthtime_ns', 'st_size', 'st_mtime_ns')
 
 
 if sys.platform == 'darwin':
@@ -127,9 +133,13 @@ def _cache_file(root):
             st = file.lstat()
         except FileNotFoundError:
             continue
-        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
-            raise OSError('Unsafe Review facts cache file.')
+        _check_cache_file(st)
     return path
+
+
+def _check_cache_file(st):
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid() or st.st_nlink != 1:
+        raise OSError('Unsafe Review facts cache file.')
 
 
 def _corruption(error):
@@ -138,17 +148,145 @@ def _corruption(error):
     return code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB)
 
 
-def _quarantine(root):
-    path = _cache_file(root)
-    backup = path.with_name(f'{path.name}.corrupt-{uuid4().hex}')
-    # Move companions first so a replacement database cannot open an old WAL.
-    # This runs with the vault's scan gate held and the cache connection closed.
-    for suffix in SQLITE_COMPANIONS:
+def _file_identity(folder, name):
+    try:
+        st = os.stat(name, dir_fd=folder, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    _check_cache_file(st)
+    # These values survive a rename and distinguish a substituted file.
+    return [getattr(st, field, 0) for field in FILE_IDENTITY_FIELDS]
+
+
+def _read_receipt(folder, name, slot):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    receipt = os.open(name, flags, dir_fd=folder)
+    try:
+        _check_cache_file(os.fstat(receipt))
+        raw = os.read(receipt, RECEIPT_LIMIT + 1)
+    finally:
+        os.close(receipt)
+    try:
+        owner, files = json.loads(raw) if len(raw) <= RECEIPT_LIMIT else (None, None)
+        if owner == slot and isinstance(files, dict) and all(
+            key in RECOVERY_FILES and isinstance(value, list) and len(value) == len(FILE_IDENTITY_FIELDS)
+            and all(type(part) is int for part in value) for key, value in files.items()
+        ):
+            return files
+    except (ValueError, RecursionError):
+        pass
+    raise OSError('Unrecognised Review facts recovery receipt.')
+
+
+def _write_receipt(folder, name, slot, files):
+    temporary = f'.{name}.{uuid4().hex}.tmp'
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    fd = os.open(temporary, flags, 0o600, dir_fd=folder)
+    try:
+        with os.fdopen(fd, 'w') as receipt:
+            json.dump([slot, files], receipt)
+            receipt.flush()
+            _fsync(receipt.fileno())
+        os.replace(temporary, name, src_dir_fd=folder, dst_dir_fd=folder)
+    except OSError:
+        with suppress(OSError):
+            os.unlink(temporary, dir_fd=folder)
+        raise
+    _fsync(folder)
+
+
+def _recovery_moves(live, archive, retained, incoming):
+    """Check every reserved name before touching any member of either set."""
+    if CACHE_FILE not in incoming:
+        raise OSError('Missing main file in Review facts recovery.')
+    moves = []
+    for name in RECOVERY_FILES:
+        source = _file_identity(live, name)
+        target = _file_identity(archive, name)
+        expected = incoming.get(name)
+        if source is None and target == expected:
+            continue  # Already moved, already retired, or absent in both sets.
+        if source != expected or target not in (None, retained.get(name)):
+            raise OSError('Unexpected file in Review facts recovery.')
+        moves.append((name, source is not None))
+    return moves
+
+
+def _quarantine_once(live):
+    """Use the original UUID backup when the retained slot cannot be trusted."""
+    files = [name for name in RECOVERY_FILES if _file_identity(live, name) is not None]
+    backup = f'{CACHE_FILE}.corrupt-{uuid4().hex}'
+    for name in files:
+        os.rename(name, backup + name[len(CACHE_FILE):], src_dir_fd=live, dst_dir_fd=live)
+
+
+def _quarantine(root, *, corrupt=True):
+    # The scan gate is held and the SQLite connection is closed. The receipt
+    # binds each of the four reserved filenames to its original file identity.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        live = os.open(root, flags)
+        stack.callback(os.close, live)
+        incoming = None
         try:
-            path.with_name(path.name + suffix).rename(backup.with_name(backup.name + suffix))
-        except FileNotFoundError:
-            pass
-    path.rename(backup)
+            if corrupt:
+                with suppress(FileExistsError):
+                    os.mkdir(RECOVERY_DIR, 0o700, dir_fd=live)
+            try:
+                archive = os.open(RECOVERY_DIR, flags, dir_fd=live)
+            except FileNotFoundError:
+                if corrupt:
+                    raise
+                return
+            stack.callback(os.close, archive)
+            st = os.fstat(archive)
+            if st.st_uid != os.getuid() or st.st_mode & 0o077:
+                raise OSError('Unsafe Review facts recovery directory.')
+            slot = ['MultiWell Review recovery v1', st.st_dev, st.st_ino]
+
+            with suppress(FileNotFoundError):
+                incoming = _read_receipt(archive, INCOMING_RECEIPT, slot)
+            if incoming is None and not corrupt:
+                return
+            try:
+                retained = _read_receipt(archive, RETAINED_RECEIPT, slot)
+            except FileNotFoundError:
+                # A kill before publication can leave the folder and a draft
+                # receipt. Only initialise it if no cache file has been archived.
+                if incoming is not None or any(_file_identity(archive, name) is not None for name in RECOVERY_FILES):
+                    raise
+                retained = {}
+                _write_receipt(archive, RETAINED_RECEIPT, slot, retained)
+                _fsync(live)
+            publishing = incoming is None
+            if publishing:
+                incoming = {name: identity for name in RECOVERY_FILES
+                            if (identity := _file_identity(live, name)) is not None}
+            moves = _recovery_moves(live, archive, retained, incoming)
+            if publishing:
+                _write_receipt(archive, INCOMING_RECEIPT, slot, incoming)
+        except OSError:
+            if corrupt:
+                _quarantine_once(live)
+            else:
+                # A stale receipt must allow an unrelated live database to open.
+                # Keep SQLite away from an interrupted set or orphaned companions.
+                main = _file_identity(live, CACHE_FILE)
+                if main is None or (incoming is not None and main == incoming.get(CACHE_FILE)):
+                    _quarantine_once(live)
+            return
+
+        # The existing receipt makes a partial move recognisable on the next
+        # count. The main file moves last so SQLite never opens over an old WAL.
+        for name, move_source in moves:
+            if move_source:
+                os.replace(name, name, src_dir_fd=live, dst_dir_fd=archive)
+            else:
+                os.unlink(name, dir_fd=archive)
+        _fsync(live)
+        _fsync(archive)
+        os.replace(INCOMING_RECEIPT, RETAINED_RECEIPT, src_dir_fd=archive, dst_dir_fd=archive)
+        _fsync(archive)
 
 
 def _facts(raw):
@@ -179,6 +317,7 @@ class DiskReviewFacts:
     def open(cls, root):
         try:
             authority = _authority(root)
+            _quarantine(root, corrupt=False)
             try:
                 return cls._open_bound(root, authority)
             except sqlite3.DatabaseError as error:
