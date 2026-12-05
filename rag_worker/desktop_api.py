@@ -333,13 +333,18 @@ def test_connection(request: SettingsRequest):
 
 @router.get("/export")
 def export():
+    from .ingestion import read_cached_transcript
+
     with database() as db:
         recordings = [dict(row) for row in db.execute("SELECT id,title,sha256,duration,has_video,has_audio,status,transcript_source,media_kind,width,height,mime_type,size_bytes FROM recordings ORDER BY id")]
         passages = [dict(row) for row in db.execute("SELECT id,recording_id,start,end,text FROM passages ORDER BY recording_id,start")]
     transcripts = []
     for row in recordings:
-        transcript = read_json(index_root() / "transcripts" / f"{row['id']}.json", None)
-        if transcript:
+        try:
+            transcript = read_cached_transcript(index_root() / "transcripts" / f"{row['id']}.json", row['sha256'])
+        except OSError:
+            continue
+        if transcript is not None:
             transcripts.append({"recording_id": row["id"], "cues": transcript["cues"], "engine": transcript["engine"]})
     return {"format": "archive-search-export/1", "recordings": recordings, "passages": passages, "transcripts": transcripts}
 
