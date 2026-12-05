@@ -175,8 +175,8 @@ class Shelf:
         try:
             with os.fdopen(self._open_file(key, 'manifest.json', entry=entry), 'rb') as stream:
                 data = stream.read(_MANIFEST_MAX + 1)
-            found = json.loads(data) if len(data) <= _MANIFEST_MAX else None
-        except (OSError, ValueError):
+            found = json.loads(data, object_pairs_hook=_unique_object) if len(data) <= _MANIFEST_MAX else None
+        except (OSError, ValueError, RecursionError):
             return None
         return found if valid_manifest(found, fingerprint) else None
 
