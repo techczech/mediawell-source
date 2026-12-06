@@ -21,6 +21,12 @@ let mediaWindows;
 let sharedShell;
 let closing = false;
 let canQuit = false;
+
+class StartupModuleUnavailable extends Error {}
+async function loadStartupModule(load) {
+  try { return await load(); }
+  catch { throw new StartupModuleUnavailable(); }
+}
 const SMOKE_CIPHER = { isEncryptionAvailable: () => false, encryptString() { throw new Error('Unavailable in hidden tests.'); }, decryptString() { throw new Error('Unavailable in hidden tests.'); } };
 
 // Application support: MediaWell's own folder with its Chromium profile inside, and the
@@ -119,8 +125,10 @@ else {
   app.whenReady().then(launch).catch(async error => {
     if (smoke) finishSmoke({ ok: false, error: 'MultiWell could not start.' });
     else {
-      const { credentialMigrationRecoveryDetail } = await import('./mediawell-credentials.mjs').catch(() => ({}));
-      const detail = credentialMigrationRecoveryDetail?.(error) ?? 'Open MultiWell again. If it still will not open, contact support.';
+      const recovery = error instanceof StartupModuleUnavailable ? null : await import('./mediawell-credentials.mjs').catch(() => null);
+      const detail = typeof recovery?.credentialMigrationRecoveryDetail === 'function'
+        ? recovery.credentialMigrationRecoveryDetail(error) ?? 'Open MultiWell again. If it still will not open, contact support.'
+        : 'MultiWell could not load part of the app. Reinstall MultiWell, then open it again.';
       await dialog.showMessageBox({ type: 'error', title: 'MultiWell', message: 'MultiWell could not start.', detail });
       app.quit();
     }
@@ -140,7 +148,7 @@ function noArguments(args) { if (args.length) throw new TypeError('This action t
 // Brings an Archive Search library over before anything opens MediaWell's folder. A
 // deferral starts nothing: MediaWell offers Try Again or Quit, and a hidden test reports it.
 async function supportReady(resources) {
-  const { migrateLegacySupport, MigrationDeferred, REASONS } = await import('./mediawell-migration.mjs');
+  const { migrateLegacySupport, MigrationDeferred, REASONS } = await loadStartupModule(() => import('./mediawell-migration.mjs'));
   for (;;) {
     try {
       return await migrateLegacySupport({ legacy: locations.legacy, support: locations.support, version: app.getVersion(),
@@ -234,7 +242,8 @@ async function launch() {
   });
   // Closing the library still quits the managed app when Settings is open.
   window.on('close', event => { if (!closing) { event.preventDefault(); app.quit(); } });
-  sharedShell = await (await import('./mediawell-shell.mjs')).installMediaWellShell({
+  const { installMediaWellShell } = await loadStartupModule(() => import('./mediawell-shell.mjs'));
+  sharedShell = await installMediaWellShell({
     // Hidden tests never reach the macOS Keychain: saved keys report storage as unavailable.
     electron: smoke ? { ...electron, safeStorage: SMOKE_CIPHER } : electron, mainWindow: window, runtime, support, hidden: smoke,
     validateMain: event => validateSender(event, window?.webContents, bootstrap, runtime.origin),

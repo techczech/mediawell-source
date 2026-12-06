@@ -65,6 +65,7 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
   const [pageAttempt, setPageAttempt] = useState(0);
   const [page, setPage] = useState<FailedItem[] | null>(null), [error, setError] = useState('');
   const [checked, setChecked] = useState<Set<string>>(new Set());
+  const [retryNotice, setRetryNotice] = useState('');
   const currentPageRead = useRef<symbol | null>(null);
   useEffect(() => {
     const bridge = taskBridge();
@@ -88,6 +89,7 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
     setPage(null);
     setError('');
     setChecked(new Set());
+    setRetryNotice('');
   };
   const selectPage = (nextGroup: ReasonGroup | null, nextOffset: number) => {
     if (nextGroup === group && nextOffset === offset) return;
@@ -100,8 +102,12 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
     const nextGroup = group ? nextGroups.find(entry => entry.key === group.key) : undefined;
     const filterChanged = group && (!nextGroup || nextGroup.reasons.length !== group.reasons.length
       || !group.reasons.every(reason => nextGroup.reasons.includes(reason)));
-    if (filterChanged || (offset > 0 && offset >= (nextGroup?.count ?? totalOf(nextGroups)))) {
+    let cause;
+    if (filterChanged) cause = nextGroup ? 'the selected failure reason changed' : 'the selected failure reason is no longer listed';
+    else if (offset > 0 && offset >= (nextGroup?.count ?? totalOf(nextGroups))) cause = 'the previous page is no longer available';
+    if (cause) {
       selectPage(nextGroup ?? null, 0);
+      if (checked.size) setRetryNotice(`Retry checks were cleared because ${cause}. Check the items you want to retry, then review them.`);
     }
     setReasons({ groups: nextGroups, status: 'ready' });
   });
@@ -117,6 +123,7 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
   }, [vault, runId, view.taskId, reasonAttempt]);
   const reloadPage = () => { clearPage(); setPageAttempt(attempt => attempt + 1); };
   const reloadReasons = () => {
+    setRetryNotice('');
     setReasons(was => ({ ...was, status: 'loading' }));
     setReasonAttempt(attempt => attempt + 1);
   };
@@ -180,6 +187,7 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
         <h3>Recover this selection</h3>
         {last && <p>{last.done ? `${noun(last.done, 'result')} ${last.done === 1 ? 'was' : 'were'} produced in this run; a retry keeps ${last.done === 1 ? 'it' : 'them'}.` : 'No results were produced in this run.'}</p>}
         <p className="pt-big" data-retry-count role="status">{retryCount(selected.length)}</p>
+        <div role="status">{retryNotice && <p>{retryNotice}</p>}</div>
         <button type="button" className="vs-btn pri" data-retry-confirm disabled={!canRetry || !selected.length || !!work.busy} onClick={review}>Review selected retry</button>
         {going ? <p>{task!.name} is running or waiting to run. Retry when it has finished.</p>
           : <p>Retry runs this task again on the checked items only, after you review them. It does not rerun the whole scope.</p>}

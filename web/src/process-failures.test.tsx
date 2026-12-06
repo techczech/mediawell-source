@@ -3,7 +3,7 @@
 import { createRoot } from 'react-dom/client';
 import { useEffect } from 'react';
 import type { ModelWork } from './models-session';
-import { FailuresView } from './process-failures';
+import { FailuresView, type RetryAsk } from './process-failures';
 import type { ProcessView } from './process-worklist';
 import { GENERIC_REASON, UNKNOWN_REASON } from './tasks-api';
 import type { FailedItem, FailureReason, ReasonFilter, TaskBridge, TaskRow } from './tasks-api';
@@ -53,6 +53,8 @@ async function waitFor(condition: () => boolean, message: string) {
 const rows = () => [...document.querySelectorAll('[data-failure-row]')];
 const firstRowIs = (name: string) => rows()[0]?.querySelector('.mw-name')?.textContent === name;
 const alerts = () => [...document.querySelectorAll('[data-failures] [role="alert"]')].map(alert => alert.textContent ?? '');
+const retryNotice = () => [...document.querySelectorAll('[data-failures] [role="status"]')]
+  .map(status => status.textContent ?? '').find(text => text.startsWith('Retry checks were cleared'));
 const readChecks = () => document.querySelectorAll('[data-retry-item]:checked').length;
 const review = () => document.querySelector<HTMLButtonElement>('[data-retry-confirm]')!;
 const button = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[data-failures] button')]
@@ -77,6 +79,7 @@ function mount(key: string, fixture: Fixture, failedCount = 202, view = taskView
   const lists: ReasonsRead[] = [];
   const taskRetries: unknown[][] = [];
   const taskRuns: unknown[][] = [];
+  const reviewRequests: RetryAsk[] = [];
   const readPage = async (...read: Read) => {
     pages.push(read);
     return { failures: await fixture.page(read) };
@@ -100,7 +103,7 @@ function mount(key: string, fixture: Fixture, failedCount = 202, view = taskView
   const draw = (onCommit?: () => void) => root.render(
     <main className="mw-app pt-body">
       <FailuresView key={key} vault={currentVault} work={work} view={currentView}
-        back={() => {}} onRetry={ask => void tasks.retryItems(currentVault, ask.taskId, ask.runId, ask.paths)} />
+        back={() => {}} onRetry={ask => { reviewRequests.push(ask); }} />
       {onCommit && <CommitReceipt done={onCommit} />}
     </main>);
   const show = (nextVault: string, nextView: ProcessView) => {
@@ -111,7 +114,7 @@ function mount(key: string, fixture: Fixture, failedCount = 202, view = taskView
   // Request a commit in the next browser task, after the reply's promise callbacks have run.
   const afterReply = () => new Promise<void>(resolve => setTimeout(() => draw(resolve), 0));
   draw();
-  return { pages, lists, taskRetries, taskRuns, show, afterReply };
+  return { pages, lists, taskRetries, taskRuns, reviewRequests, show, afterReply };
 }
 
 const scopeOf = (view: ProcessView, from = vault): ReasonsRead => view.runId ? ['run', from, view.runId] : ['task', from, view.taskId!];
@@ -157,7 +160,7 @@ async function rowRefused(assert: boolean, view = taskView) {
     await waitFor(() => firstRowIs('Estuary-201.jpg'), 'Next did not return to the recovered page');
     check(same(calls.pages.slice(before + 1), [filteredFirst, filteredSecond]), 'Healthy paging after retry must retain the reason and route');
   }
-  check(calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'Retrying a row read must make zero task-retry and task-run calls');
+  check(calls.reviewRequests.length === 0 && calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'Retrying a row read must make zero task-retry and task-run calls');
 }
 
 async function reasonsRefused(assert: boolean, view = taskView) {
@@ -186,7 +189,7 @@ async function reasonsRefused(assert: boolean, view = taskView) {
     check(same(calls.pages, [[...scope, 0, undefined]]) && readChecks() === 1 && !review().disabled, 'Reason-list retry must keep available rows and their checks usable');
     check(alerts().length === 0, 'Recovering the reason list must clear its alert');
   }
-  check(calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'Retrying a reason read must make zero task-retry and task-run calls');
+  check(calls.reviewRequests.length === 0 && calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'Retrying a reason read must make zero task-retry and task-run calls');
 }
 
 async function refreshSelectedReason() {
@@ -208,6 +211,8 @@ async function refreshSelectedReason() {
   await waitFor(() => firstRowIs('Estuary-1.jpg') && !!button('Next'), 'Task reason did not return to the first page');
   check(same(calls.lists, [scope]), 'Selecting a reason and paging must not request fresh reasons');
 
+  rows()[0].querySelector('input')!.click();
+  await waitFor(() => readChecks() === 1, 'Task row could not be checked');
   reportedCount = 200;
   const refresh = button('Refresh failure reasons');
   check(refresh, 'A selected reason needs an explicit Refresh failure reasons control');
@@ -218,6 +223,9 @@ async function refreshSelectedReason() {
   check(same(calls.lists, [scope, scope]), 'Refresh must read the same reason list exactly once');
   check(button('Original changed 200')?.getAttribute('aria-pressed') === 'true', 'Refresh must retain the selected reason');
   check(!button('Next'), 'The refreshed count of 200 must hide Next without reselecting the reason');
+  check(readChecks() === 1 && !review().disabled && !retryNotice(), 'A count-only task refresh on a valid page must keep its checks without a notice');
+  check(same(calls.pages, [[...scope, 0, undefined], [...scope, 0, reason], [...scope, 200, reason], [...scope, 0, reason]]),
+    'A count-only task refresh must leave the current rows in place');
 }
 
 async function empty(assert: boolean) {
@@ -225,7 +233,7 @@ async function empty(assert: boolean) {
   await waitFor(() => document.body.textContent?.includes('No failed items that have not been done since.') === true, 'Genuine empty page did not show the empty status');
   if (!assert) return;
   check(alerts().length === 0 && !button('Reload failed items') && !button('Reload failure reasons'), 'A successful empty page must not show a read error or a retry button');
-  check(calls.pages.length === 1 && calls.lists.length === 1 && calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'A genuine empty result must use only the two read calls');
+  check(calls.pages.length === 1 && calls.lists.length === 1 && calls.reviewRequests.length === 0 && calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'A genuine empty result must use only the two read calls');
 }
 
 function deferred<T>() {
@@ -268,7 +276,7 @@ async function lateRowReplies() {
   oldFilter.reject(new Error('old filter refused'));
   await calls.afterReply();
   check(alerts().length === 0, 'A late filter refusal must not add an alert to the current run page');
-  check(calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'Superseded reads must make zero task-retry and task-run calls');
+  check(calls.reviewRequests.length === 0 && calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'Superseded reads must make zero task-retry and task-run calls');
 }
 
 async function switchScopeDuringReads(nextVault: string, nextView: ProcessView) {
@@ -304,7 +312,7 @@ async function switchScopeDuringReads(nextVault: string, nextView: ProcessView) 
   await calls.afterReply();
   check(firstRowIs('Summit.jpg') && !!button('Original unavailable 1') && !button('Original changed 201') && alerts().length === 0,
     'Late task replies must leave the new scope’s rows, chips and alerts alone');
-  check(calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'Changing scope must make zero task-retry and task-run calls');
+  check(calls.reviewRequests.length === 0 && calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'Changing scope must make zero task-retry and task-run calls');
 }
 
 async function refreshRunBoundary() {
@@ -341,6 +349,7 @@ async function refreshRunBoundary() {
   await waitFor(() => !!button('Original changed 201'), 'Retried run reasons did not report the larger count');
   check(alerts().length === 0 && button('Original changed 201')?.getAttribute('aria-pressed') === 'true' && !!button('Next'),
     'The refreshed count of 201 must offer Next without reselecting the reason');
+  check(readChecks() === 1 && !review().disabled && !retryNotice(), 'A count-only run refresh on a valid page must keep its checks without a notice');
   if (!button('Next')) return;
   button('Next')!.click();
   await waitFor(() => firstRowIs('Estuary-201.jpg'), 'Next did not open the new page');
@@ -355,14 +364,15 @@ async function refreshRunBoundary() {
     && button('Original changed 200')?.getAttribute('aria-pressed') === 'true',
     'An invalid offset must return to the first page of the same run reason');
   check(readChecks() === 0 && review().disabled, 'Recovering an invalid offset must clear the old page checks');
+  check(retryNotice()?.includes('page is no longer available'), 'The notice must explain why refresh cleared checks from the vanished page');
   check(same(calls.lists, [scope, scope, scope, scope]), 'Every reason read must name the same run');
-  check(calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'Run reason refresh and recovery must issue zero task retries or runs');
+  check(calls.reviewRequests.length === 0 && calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'Run reason refresh and recovery must issue zero task retries or runs');
 }
 
-async function refreshGroupedReason() {
+async function refreshGroupedReason(view: ProcessView) {
   const updatedPage = deferred<FailedItem[]>();
   const recoveredPage = deferred<FailedItem[]>();
-  const scope = scopeOf(taskView);
+  const scope = scopeOf(view);
   const previousMembers = [null, GENERIC_REASON];
   const currentMembers = [null, UNKNOWN_REASON];
   const unreported = (members: (string | null)[]): FailureReason[] => members.map(reason => ({ reason, count: 1 }));
@@ -371,15 +381,16 @@ async function refreshGroupedReason() {
   const remaining = { path: 'invented/Summit.jpg', kind: 'image', reason: other } satisfies FailedItem;
   let reported = [...unreported(previousMembers), { reason: other, count: 1 }];
   let vanished = false;
-  const calls = mount('refresh-grouped-reason', {
+  const calls = mount(`refresh-grouped-reason-${scope[0]}`, {
     page: async ([, , , , filter]) => {
       if (same(filter, previousMembers)) return [near];
       if (same(filter, currentMembers)) return updatedPage.promise;
+      if (filter === other) return [remaining];
       if (filter === undefined) return vanished ? recoveredPage.promise : [remaining, near];
       throw new Error('fixture received an unexpected grouped filter');
     },
     reasons: async () => reported,
-  });
+  }, 202, view);
   await waitFor(() => firstRowIs('Summit.jpg') && !!button('Cause not reported 2'), 'Grouped reasons did not load');
   button('Cause not reported 2')!.click();
   await waitFor(() => firstRowIs('Ridge.jpg'), 'Original reason group did not open');
@@ -391,6 +402,7 @@ async function refreshGroupedReason() {
   await waitFor(() => same(calls.pages.at(-1), [...scope, 0, currentMembers]), 'Changed group members did not request the new filter');
   check(button('Cause not reported 2')?.getAttribute('aria-pressed') === 'true', 'Changed membership must keep the same group selected');
   check(rows().length === 0 && readChecks() === 0 && review().disabled, 'Old rows and checks must be cleared before the new filter reply');
+  check(retryNotice()?.includes('selected failure reason changed'), 'The notice must explain that the selected reason changed');
   updatedPage.resolve([far]);
   await waitFor(() => firstRowIs('Valley.jpg'), 'Updated group did not show its row');
   rows()[0].querySelector('input')!.click();
@@ -404,12 +416,28 @@ async function refreshGroupedReason() {
   check(!button('Cause not reported 2') && button('All failures 1')?.getAttribute('aria-pressed') === 'true',
     'A vanished group must leave All failures selected');
   check(rows().length === 0 && readChecks() === 0 && review().disabled, 'A vanished group must clear its retry selection immediately');
+  check(retryNotice()?.includes('selected failure reason is no longer listed'), 'The notice must explain that the selected reason disappeared');
   recoveredPage.resolve([remaining]);
   await waitFor(() => firstRowIs('Summit.jpg'), 'The remaining failure did not appear');
   check(document.querySelector('ol')?.start === 1 && readChecks() === 0 && review().disabled,
     'The unfiltered page must start at the first row with nothing checked');
-  check(same(calls.lists, [scope, scope, scope]), 'Grouped refreshes must read only the original task scope');
-  check(calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'Grouped reason refreshes must issue zero task retries or runs');
+  check(retryNotice()?.includes('selected failure reason is no longer listed'), 'The explanation must remain visible once the replacement rows arrive');
+  rows()[0].querySelector('input')!.click();
+  await waitFor(() => !review().disabled, 'Checking the current row did not enable review');
+  review().click();
+  check(same(calls.reviewRequests, [{ taskId, runId: view.runId ?? null, paths: [remaining.path] }]),
+    'Review must receive only the newly checked item in the current scope');
+
+  button('Original unavailable 1')!.click();
+  await waitFor(() => readChecks() === 0 && same(calls.pages.at(-1), [...scope, 0, other]) && firstRowIs('Summit.jpg'),
+    'Selecting another reason did not clear the current checks');
+  check(!retryNotice(), 'Selecting another reason must dismiss the previous refresh notice');
+  reported = [];
+  button('Refresh failure reasons')!.click();
+  await waitFor(() => !button('Original unavailable 1') && firstRowIs('Summit.jpg'), 'An unchecked reason did not disappear');
+  check(!retryNotice(), 'Losing a reason with nothing checked must leave the notice empty');
+  check(same(calls.lists, [scope, scope, scope, scope]), 'Grouped refreshes must read only the original scope');
+  check(calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'Refresh and review must issue zero task retries or runs');
 }
 
 async function refreshAcrossScopes(from: ProcessView, to: ProcessView, refuse: boolean) {
@@ -429,6 +457,8 @@ async function refreshAcrossScopes(from: ProcessView, to: ProcessView, refuse: b
   await waitFor(() => firstRowIs('Delta.jpg') && !!button('Original changed 1'), 'Prior scope did not open');
   button('Original changed 1')!.click();
   await waitFor(() => same(calls.pages.at(-1), [...prior, 0, reason]) && firstRowIs('Delta.jpg'), 'Prior scope could not select its reason');
+  rows()[0].querySelector('input')!.click();
+  await waitFor(() => readChecks() === 1, 'Prior scope row could not be checked');
   button('Refresh failure reasons')!.click();
   await waitFor(() => same(calls.lists, [prior, prior]) && !!button('Refresh failure reasons')?.disabled, 'Prior scope refresh was not pending');
 
@@ -438,15 +468,15 @@ async function refreshAcrossScopes(from: ProcessView, to: ProcessView, refuse: b
   await waitFor(() => same(calls.pages.at(-1), [...current, 0, other]) && firstRowIs('Dune.jpg'), 'New scope could not select its own reason');
 
   if (refuse) oldReasons.reject(new Error('old scope refresh refused'));
-  else oldReasons.resolve([{ reason, count: 201 }]);
+  else oldReasons.resolve([]);
   await calls.afterReply();
   check(firstRowIs('Dune.jpg') && button('Original unavailable 1')?.getAttribute('aria-pressed') === 'true'
-    && !button('Original changed 201') && !button('Next') && alerts().length === 0,
-    'The prior refresh must not change the current scope’s chips, selection, paging or alerts');
+    && !button('Original changed 1') && !button('Next') && alerts().length === 0 && !retryNotice(),
+    'The prior refresh must not change the current scope’s chips, selection, paging or notices');
   check(same(calls.lists, [prior, prior, current]), 'Each reason request must use its own scope');
   check(same(calls.pages, [[...prior, 0, undefined], [...prior, 0, reason], [...current, 0, undefined], [...current, 0, other]]),
     'A prior reason reply must not request any replacement rows');
-  check(calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'Scope changes and prior replies must issue zero task retries or runs');
+  check(calls.reviewRequests.length === 0 && calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'Scope changes and prior replies must issue zero task retries or runs');
 }
 
 async function checkAll() {
@@ -457,7 +487,8 @@ async function checkAll() {
     ['run reason list', () => reasonsRefused(true, runView)],
     ['refresh selected reason', refreshSelectedReason],
     ['refresh run boundary', refreshRunBoundary],
-    ['refresh grouped reason', refreshGroupedReason],
+    ['refresh grouped task reason', () => refreshGroupedReason(taskView)],
+    ['refresh grouped run reason', () => refreshGroupedReason(runView)],
     ['late task refresh in run scope', () => refreshAcrossScopes(taskView, runView, false)],
     ['late run refusal in task scope', () => refreshAcrossScopes(runView, taskView, true)],
     ['genuine empty result', () => empty(true)],
