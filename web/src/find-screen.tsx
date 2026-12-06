@@ -17,7 +17,7 @@ import type { BrowseController } from './mediawell-browse-controller';
 import type { CollectionItem } from './mediawell-browse-state';
 import type { VaultSession } from './vault-session';
 import { plural, vaultRefusal, type VaultView } from './vault-api';
-import { taskBridge, type EmbedCover, type FindAnswer, type FindHit } from './tasks-api';
+import { taskBridge, type ArchivePage, type EmbedCover, type FindAnswer, type FindHit } from './tasks-api';
 import { FILTERS, METHODS, anchorLabel, coverLine, fieldWords, filterOf, placeWords, type Filter, type SearchMethod } from './search-coverage';
 import { OrganiseView, SavedGallery, SavedViews, filterFor, useOrganisations } from './organise-view';
 import type { Organisation } from './tasks-api';
@@ -62,18 +62,59 @@ function Marked({ text, terms }: { text: string; terms: string[] }) {
 const KindIcon = ({ kind }: { kind: string }) => kind === 'image' ? <ImageIcon size={16} aria-hidden="true" /> : kind === 'audio' || kind === 'video' ? <Film size={16} aria-hidden="true" /> : <FileText size={16} aria-hidden="true" />;
 
 function ArchiveOrganisation({vault,browse,view,onOpen}: {vault:string; browse:BrowseController; view:VaultView; onOpen:(item:CollectionItem,hit:FindHit|null)=>void}) {
-  const bridge=taskBridge();
-  const [page,setPage]=useState<{items:{path:string;kind:string;tags:string[];tagsLimited?:boolean;description:string}[];categories:string[];categoriesLimited?:boolean;nextOffset:number|null;unreadable:number}|null>(null);
-  const [tag,setTag]=useState(''),[offset,setOffset]=useState(0),[layout,setLayout]=useState('gallery'),[error,setError]=useState('');
-  const [previous,setPrevious]=useState<number[]>([]);
-  useEffect(()=>{let alive=true;setPage(null);setError('');if(bridge?.archiveItems) void bridge.archiveItems(vault,offset,tag || undefined).then(value=>{if(alive)setPage(value);}).catch(e=>{if(alive)setError(String(e));});return()=>{alive=false;};},[vault,tag,offset]);
-  return <section className="pt-archive" aria-label="Explore accepted records"><div className="pt-actions"><h2>Explore processed data</h2><label>Category <select value={tag} onChange={e=>{setTag(e.target.value);setOffset(0);setPrevious([]);}}><option value="">All categories</option>{[...new Set([...(tag?[tag]:[]),...(page?.categories ?? [])])].map(t=><option key={t}>{t}</option>)}</select></label><label>View <select value={layout} onChange={e=>setLayout(e.target.value)}><option value="gallery">Gallery</option><option value="list">Archive list</option></select></label></div>
+  const bridge = taskBridge();
+  const [page, setPage] = useState<ArchivePage | null>(null);
+  const [lastCategories, setLastCategories] = useState<{ vault: string; names: string[] } | null>(null);
+  const [tag, setTag] = useState('');
+  const [offset, setOffset] = useState(0);
+  const [layout, setLayout] = useState('gallery');
+  const [error, setError] = useState('');
+  const [previous, setPrevious] = useState<number[]>([]);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let alive = true;
+    setPage(null);
+    setError('');
+    if (bridge?.archiveItems) {
+      void bridge.archiveItems(vault, offset, tag || undefined)
+        .then(value => {
+          if (!alive) return;
+          setPage(value);
+          // Keep the category picker usable while another batch is loading or refused.
+          setLastCategories({ vault, names: value.categories });
+        })
+        .catch(failure => { if (alive) setError(vaultRefusal(failure, 'This batch of accepted records could not be read.')); });
+    }
+    return () => { alive = false; };
+  }, [bridge, vault, tag, offset, attempt]);
+  const names = lastCategories?.vault === vault ? lastCategories.names : [];
+  const categories = [...new Set([...(tag ? [tag] : []), ...names])];
+  return <section className="pt-archive" aria-label="Explore accepted records">
+    <div className="pt-actions">
+      <h2>Explore processed data</h2>
+      <label>Category <select value={tag} onChange={event => {
+        setTag(event.target.value);
+        setOffset(0);
+        setPrevious([]);
+      }}>
+        <option value="">All categories</option>
+        {categories.map(name => <option key={name}>{name}</option>)}
+      </select></label>
+      <label>View <select value={layout} onChange={event => setLayout(event.target.value)}>
+        <option value="gallery">Gallery</option>
+        <option value="list">Archive list</option>
+      </select></label>
+    </div>
     <p>Accepted descriptions and category tags from this vault's records. Open an item to see its original. To keep a category, media and layout as a named gallery, use Organise.</p>
     {!bridge?.archiveItems && <p>Archive records cannot be read by this version of the engine.</p>}{error && <p role="alert">{error}</p>}{page?.unreadable ? <p role="alert">{page.unreadable} unreadable records were left out.</p>:null}
     {page && <p>Categories shown come from this page of records.{page.categoriesLimited ? ' Some category names are omitted from this page.' : ''}</p>}
     {page && !page.items.length && <p>{page.nextOffset != null ? 'No matching accepted records in this batch. Continue to the next records.' : 'No matching accepted records in this batch.'}</p>}
     <div className={layout==='gallery'?'pt-archive-grid':'pt-archive-list'}>{page?.items.map(row=>{const item=locate(browse,view as never,row.path);return <article key={row.path}>{item?.previewUrl && <img src={item.previewUrl} alt=""/>}<b className="mw-name" title={item?.name ?? row.path}>{item?.name ?? row.path}</b><small>{row.kind} · {row.tags.join(', ') || (row.tagsLimited ? 'Categories omitted' : 'No categories')}{row.tagsLimited ? ' · additional categories omitted' : ''}</small><p>{row.description || 'No accepted description.'}</p>{item ? <button className="vs-btn" onClick={()=>onOpen(item,null)}>Open original</button> : <span>Original not listed or unavailable</span>}</article>;})}</div>
-    <div className="pt-actions">{previous.length>0 && <button onClick={()=>{setOffset(previous[previous.length-1]);setPrevious(previous.slice(0,-1));}}>Previous records</button>}{page?.nextOffset != null && <button onClick={()=>{setPrevious([...previous,offset]);setOffset(page.nextOffset!);}}>Next records</button>}</div>
+    <div className="pt-actions">
+      {previous.length>0 && <button onClick={()=>{setOffset(previous[previous.length-1]);setPrevious(previous.slice(0,-1));}}>Previous records</button>}
+      {error && <button type="button" className="vs-btn" onClick={() => setAttempt(n => n + 1)}>Retry this batch</button>}
+      {page?.nextOffset != null && <button onClick={()=>{setPrevious([...previous,offset]);setOffset(page.nextOffset!);}}>Next records</button>}
+    </div>
   </section>;
 }
 

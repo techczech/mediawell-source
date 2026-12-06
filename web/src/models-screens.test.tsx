@@ -35,6 +35,7 @@ import { VaultStatus, WORKLIST, type ProcessView } from './process-worklist';
 import type { VaultSession } from './vault-session';
 import type { BrowseController } from './mediawell-browse-controller';
 import type { Command } from './session-types';
+import type { ArchivePage } from './tasks-api';
 import type { JobProgress, PlanView, SetupState } from '../../desktop/mediawell-runtime-setup.mjs';
 import { GENERIC_REASON, UNKNOWN_REASON, type FailedItem, type ReasonFilter, type ArchiveRow, type Organisation, type OrganisationDraft, type TaskBridge, type AcceptedEntry, type ReviewItem, type Coverage, type DesktopModelRow, type EmbedCover, type FindAnswer, type FindHit, type FindRequest, type OfferedModel, type EarlierReading, type WithheldModel, type SearchPlan, type Service, type TaskRow, type RunAnswer, type TaskSpec } from './tasks-api';
 import './session-styles.css';
@@ -301,6 +302,7 @@ let removeFails = false;
 // ---- Organise (ticket 14): saved organisation and a person's categories, as the engine answers them ----
 type Org = { entries: Organisation[]; revision: string | null; rows: ArchiveRow[]; records: Record<string, string>; n: number };
 let ORG: Org | null = null;
+let processedRead: TaskBridge['archiveItems'];
 const refusedBy = (verb: string, why: string) => new Error(`Error invoking remote method 'mediawell:task-${verb}': BrowseRefused: ${why}`);
 const STALE_ORG = 'Your saved organisation changed since it was shown, so nothing was saved. Reload it and try again.';
 const STALE_RECORD = "This item's record changed since it was shown, so its categories were not saved. Reload it and try again.";
@@ -479,7 +481,9 @@ window.archiveDesktop = {
         W.cover.kinds.image!.waitingBy![id]--;
       }
       return {saved:true}; },
-    archiveItems: async (_vault: string, offset?: number, tag?: string, kinds?: string[]) => ORG ? orgArchive(tag, kinds) : ({items:[],categories:[],nextOffset:null,unreadable:0}),
+    archiveItems: async (vault: string, offset?: number, tag?: string, kinds?: string[]) => processedRead
+      ? processedRead(vault, offset, tag)
+      : ORG ? orgArchive(tag, kinds) : { items: [], categories: [], nextOffset: null, unreadable: 0 },
     ...organiseFake,
     run: async (_vault: string, id: string, target?: string | {sampleRunId: string}) => {
       if (typeof target === 'string') calls.push(`resume:${id}:${target}`);
@@ -661,7 +665,7 @@ function draw(scene: string) {
   else if (scene.startsWith('searchable-')) wrap(<ModelsHarness start={{ at: 'searchable' }} onShelf={() => {}} onProcessing={() => {}} />);
   else if (ORG) wrap(<ExploreHarness browse={exploreBrowse()} shell={shellOf()} initial="" onOpenHere={it => { calls.push(`openHere:${it.name}`); }} onOpenElsewhere={() => {}}
     onMakeSearchable={() => { calls.push('makeSearchable?'); }} onReviewCategories={id => { calls.push(`triage:${id}`); }} />);
-  else if (scene.startsWith('explore-')) wrap(<ExploreHarness browse={exploreBrowse()} shell={shellOf()} initial={scene === 'explore-names' ? 'canal' : scene === 'explore-none' ? 'zeppelin' : 'bridge'}
+  else if (scene.startsWith('explore-')) wrap(<ExploreHarness browse={exploreBrowse()} shell={shellOf()} initial={scene === 'explore-processed' ? '' : scene === 'explore-names' ? 'canal' : scene === 'explore-none' ? 'zeppelin' : 'bridge'}
     initialMethod={scene === 'explore-words' ? 'words' : scene === 'explore-names' ? 'names' : 'meaning'} onOpenHere={(it, h) => { calls.push(`openHere:${it.name}`); }} onOpenElsewhere={(id, h) => { calls.push(`openElsewhere:${h.name}`); }} onMakeSearchable={() => { calls.push('makeSearchable?'); }} />);
   else if (scene.startsWith('work-') || scene.startsWith('process-') || scene.startsWith('blocker-') || scene.startsWith('task-') || scene.startsWith('compare-')) wrap(<ModelsHarness start={scene.startsWith('blocker-') ? { at: 'blocker' } : ['task-read-text-withheld', 'task-read-text-removed'].includes(scene) ? { at: 'task', taskId: 'read-the-notices' } : scene === 'task-waiting' ? { at: 'task', taskId: 'describe-pictures' } : ['task-read-text', 'task-read-text-retry', 'task-read-text-one-model'].includes(scene) ? { at: 'task' } : scene.startsWith('task-') ? { at: 'task', starter: 'describe' } : scene.startsWith('compare-') ? { at: 'compare', taskId: 'describe-pictures', runId: 'sample-one' } : undefined} onShelf={id => { calls.push(`shelf:${id ?? ''}`); }} onProcessing={() => { calls.push('processing'); }} />);
   else if (scene.startsWith('shelf-')) wrap(<ShelfScreen shell={shellOf()} focusId={null} onBack={() => { calls.push('back'); }} onProcessing={() => { calls.push('processing'); }} />);
@@ -1683,6 +1687,8 @@ async function checks() {
   check(/Canal-01\.jpg in description/.test(text()) && /Interview 12\.mp3 at 12:30/.test(text()), 'find words: each result names its field or moment');
   await searchChecks(scene);
   await organiseChecks(scene);
+  await processedDataChecks(scene);
+  await processedCategoryChangeCheck(scene);
   document.getElementById('result')!.textContent = failures.length ? `FAIL\n${failures.join('\n')}` : 'PASS';
 }
 
@@ -1973,6 +1979,153 @@ async function organiseChecks(scene: (name: string, ready: string) => Promise<vo
   check(calls.includes('archive:Waterways:image'), 'explore gallery: asks the engine for its category and kind');
   await within(document.querySelector('.og-saved article'), 'Open original');
   check(calls.includes('openHere:Canal-01.jpg'), 'explore gallery: an item opens its original');
+}
+
+const PROCESSED_TAG = 'Clockwork orchards';
+const FIRST_RECORD = 'An invented orchard record.';
+const RECOVERED_RECORD = 'A second orchard record.';
+const LATER_RECORD = 'A later orchard record.';
+const PROCESSED_REFUSAL = 'The next batch of accepted records could not be read.';
+const FIRST_REFUSAL = 'The first batch of accepted records could not be read.';
+const processedPanel = () => document.querySelector<HTMLElement>('section[aria-label="Explore accepted records"]');
+const processedCategory = () => processedPanel()?.querySelector('select');
+const processedAlert = () => processedPanel()?.querySelector('[role="alert"]')?.textContent ?? '';
+const processedButtons = (label: string) => buttons(label).filter(button => processedPanel()?.contains(button));
+
+function chooseProcessedCategory(tag: string) {
+  const select = processedCategory();
+  if (!select) throw new Error('The processed-data category picker did not render.');
+  select.value = tag;
+  select.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+async function processedDataChecks(scene: (name: string, ready: string) => Promise<void>) {
+  let refusedNext = false;
+  let refuseFirst = false;
+  const request = (offset: number, tag = PROCESSED_TAG) => `processed:${hex(1)}:${offset}:${tag}`;
+  const reads = () => calls.filter(call => call.startsWith('processed:'));
+  processedRead = async (vault, offset, tag) => {
+    calls.push(`processed:${vault}:${offset}:${tag ?? ''}`);
+    if (offset === 0 && !tag && refuseFirst) {
+      refuseFirst = false;
+      throw refusedBy('archiveItems', FIRST_REFUSAL);
+    }
+    if (offset === 25 && tag === PROCESSED_TAG && !refusedNext) {
+      refusedNext = true;
+      throw refusedBy('archiveItems', PROCESSED_REFUSAL);
+    }
+    const description = offset === 25 ? RECOVERED_RECORD : offset === 103 ? LATER_RECORD : FIRST_RECORD;
+    return {
+      items: offset === 71 ? [] : [orgRow(`Invented-orchard-${offset}.jpg`, 'image', [PROCESSED_TAG], [], description)],
+      categories: [PROCESSED_TAG], nextOffset: offset === 0 ? 25 : offset === 25 ? 71 : offset === 71 ? 103 : null, unreadable: 0,
+    };
+  };
+  try {
+    await scene('explore-processed', FIRST_RECORD);
+    chooseProcessedCategory(PROCESSED_TAG);
+    check(await until(() => calls.includes(request(0)) && processedButtons('Next records').length === 1),
+      'processed data: the selected category starts at offset 0 and offers Next records');
+    await click('Next records');
+    check(await until(() => processedAlert().includes(PROCESSED_REFUSAL)),
+      'processed data: refusal is visible after selecting Next records');
+    check(calls.includes(request(25)) && processedCategory()?.value === PROCESSED_TAG
+      && processedButtons('Previous records').length === 1,
+    'processed data: the bridge refused offset 25 in Clockwork orchards and Previous records remains');
+    check(processedButtons('Retry this batch').length === 1,
+      `processed data: refused offset 25 needs Retry this batch (alert: "${processedAlert()}" | Next records: ${processedButtons('Next records').length} | Retry this batch: ${processedButtons('Retry this batch').length})`);
+    check(!text().includes('No matching accepted records in this batch.'),
+      'processed data: a refused read does not claim the batch is empty');
+
+    if (processedButtons('Retry this batch').length) {
+      await click('Retry this batch');
+      check(await until(() => text().includes(RECOVERED_RECORD) && processedButtons('Next records').length === 1),
+        'processed data: retry shows the recovered row and offers its next cursor');
+      check(reads().join('|') === [request(0, ''), request(0), request(25), request(25)].join('|')
+        && processedCategory()?.value === PROCESSED_TAG && !processedAlert() && processedButtons('Retry this batch').length === 0
+        && processedButtons('Previous records').length === 1,
+      'processed data: retry asks for the same vault, category and offset and clears the refusal on success');
+      await click('Next records');
+      check(await until(() => reads().at(-1) === request(71)
+        && text().includes('No matching accepted records in this batch. Continue to the next records.')),
+      'processed data: Next records follows the recovered cursor to an empty batch with another page');
+      check(!processedAlert() && processedButtons('Retry this batch').length === 0 && processedButtons('Next records').length === 1,
+        'processed data: an empty batch with a cursor offers Next records, with no refusal or Retry this batch');
+      await click('Next records');
+      check(await until(() => reads().at(-1) === request(103) && text().includes(LATER_RECORD)),
+        'processed data: the empty batch still leads to the next rows');
+      await click('Previous records');
+      check(await until(() => reads().at(-1) === request(71) && text().includes('No matching accepted records in this batch.')),
+        'processed data: Previous records returns to the empty batch');
+      await click('Previous records');
+      check(await until(() => reads().at(-1) === request(25) && text().includes(RECOVERED_RECORD)),
+        'processed data: Previous records returns to the recovered batch');
+      await click('Previous records');
+      check(await until(() => reads().at(-1) === request(0) && text().includes(FIRST_RECORD))
+        && processedButtons('Previous records').length === 0,
+      'processed data: retry leaves exactly one history entry for each forward step');
+    }
+
+    refuseFirst = true;
+    await scene('explore-processed', FIRST_REFUSAL);
+    check(processedAlert().includes(FIRST_REFUSAL) && processedButtons('Previous records').length === 0
+      && processedButtons('Retry this batch').length === 1, 'processed data: a refused first batch offers Retry this batch');
+    if (processedButtons('Retry this batch').length) {
+      await click('Retry this batch');
+      check(await until(() => text().includes(FIRST_RECORD) && processedButtons('Next records').length === 1)
+        && reads().join('|') === [request(0, ''), request(0, '')].join('|') && processedButtons('Previous records').length === 0,
+      'processed data: first-batch retry reads offset 0 again and leaves Previous records unavailable');
+    }
+  } finally {
+    processedRead = undefined;
+  }
+}
+
+async function processedCategoryChangeCheck(scene: (name: string, ready: string) => Promise<void>) {
+  const otherTag = 'Tin gardens';
+  const otherRecord = 'An invented garden record.';
+  const categories = [PROCESSED_TAG, otherTag];
+  let held = false;
+  const pending: { release?: () => void } = {};
+  processedRead = async (vault, offset, tag) => {
+    calls.push(`processed:${vault}:${offset}:${tag ?? ''}`);
+    const first = { items: [orgRow('Orchard.jpg', 'image', [PROCESSED_TAG], [], FIRST_RECORD)], categories, nextOffset: 25, unreadable: 0 };
+    if (tag === otherTag) {
+      return { items: [orgRow('Garden.jpg', 'image', [otherTag], [], otherRecord)], categories: [otherTag], nextOffset: null, unreadable: 0 };
+    }
+    if (offset !== 25) return first;
+    if (!held) {
+      held = true;
+      throw refusedBy('archiveItems', PROCESSED_REFUSAL);
+    }
+    return new Promise<ArchivePage>(resolve => {
+      pending.release = () => resolve({ ...first, items: [orgRow('Late-orchard.jpg', 'image', [PROCESSED_TAG], [], RECOVERED_RECORD)], nextOffset: 71 });
+    });
+  };
+  try {
+    await scene('explore-processed', FIRST_RECORD);
+    chooseProcessedCategory(PROCESSED_TAG);
+    check(await until(() => calls.includes(`processed:${hex(1)}:0:${PROCESSED_TAG}`) && processedButtons('Next records').length === 1),
+      'processed data category switch: the first category offers Next records');
+    await click('Next records');
+    check(await until(() => processedAlert().includes(PROCESSED_REFUSAL)) && processedButtons('Retry this batch').length === 1,
+      'processed data category switch: the refused batch can be retried');
+    if (!processedButtons('Retry this batch').length) return;
+    await click('Retry this batch');
+    check(await until(() => !!pending.release), 'processed data category switch: retry is still awaiting a bridge reply');
+    check([...processedCategory()?.options ?? []].some(option => option.value === otherTag),
+      'processed data category switch: a different category remains selectable while the retry is pending');
+    chooseProcessedCategory(otherTag);
+    check(await until(() => calls.includes(`processed:${hex(1)}:0:${otherTag}`) && text().includes(otherRecord)),
+      'processed data category switch: the new category starts at offset 0');
+    pending.release?.();
+    await delay(60);
+    check(processedCategory()?.value === otherTag && text().includes(otherRecord) && !text().includes(RECOVERED_RECORD)
+      && !processedAlert() && processedButtons('Previous records').length === 0 && processedButtons('Next records').length === 0,
+    'processed data category switch: the late retry cannot replace the new category rows, cursor or history');
+  } finally {
+    pending.release?.();
+    processedRead = undefined;
+  }
 }
 
 const scene = location.hash.slice(1);
