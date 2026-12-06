@@ -1,5 +1,5 @@
-import fs from 'node:fs/promises';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { writeAtomicFile } from './archive-atomic-file.cjs';
 import { readPrivateJSON } from './mediawell-settings.mjs';
 import { normaliseWorkerAddress } from '../shared/mediawell-shell.mjs';
@@ -20,12 +20,13 @@ export function privateSlots(slots, changed = () => {}, endpoint = () => '', cha
   };
 }
 export async function migrateEngineCredentials(support, slots, beforePurge, freshSlots) {
-  const filename = path.join(libraryData(support), 'private-desktop-config.json');
+  const data = libraryData(support);
+  const filename = path.join(data, 'private-desktop-config.json');
   const old = await readPrivateJSON(filename);
   if (!old || !Object.hasOwn(old, 'remote_token')) return false;
+  const failure = 'The encrypted worker credential could not be verified. Original settings were preserved.';
   if (old.remote_token) {
     if (typeof old.remote_token !== 'string' || old.remote_token.length > 4096 || /[\r\n\0]/.test(old.remote_token)) throw new Error('The saved worker credential could not be migrated.');
-    const failure = 'The encrypted worker credential could not be verified. Original settings were preserved.';
     if (typeof freshSlots !== 'function' || typeof beforePurge !== 'function') throw new Error(failure);
     const intended = { url: normaliseWorkerAddress(old.remote_url || ''), token: old.remote_token };
     const matches = saved => {
@@ -46,6 +47,15 @@ export async function migrateEngineCredentials(support, slots, beforePurge, fres
     await beforePurge();
   }
   const clean = Object.fromEntries(['inference_mode', 'remote_url', 'remote_consent'].filter(k => Object.hasOwn(old, k)).map(k => [k, old[k]]));
-  await writeAtomicFile(filename, JSON.stringify(clean), { prefix: '.credential-migration-' });
+  await writeAtomicFile(filename, JSON.stringify(clean), {
+    prefix: '.credential-migration-',
+    sync: true,
+    async beforePublish() {
+      // The history write may have yielded to another settings writer. Purge only
+      // the settings that supplied the credential we just verified.
+      const current = await readPrivateJSON(filename).catch(() => null);
+      if (!isDeepStrictEqual(current, old) || libraryData(support) !== data) throw new Error(failure);
+    },
+  });
   return !!old.remote_token;
 }

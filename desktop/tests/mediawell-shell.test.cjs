@@ -452,3 +452,59 @@ test('bootstrap ignores keys without a command chord while Settings still opens'
   assert.equal(stopped, 1);
   assert.equal(refreshCalls.length, 1);
 });
+
+test('credential migration preserves newer engine settings saved during its history write', async () => fixture(async dir => {
+  const { migrateEngineCredentials } = await import('../mediawell-credentials.mjs');
+  const data = path.join(dir, 'data');
+  const filename = path.join(data, 'private-desktop-config.json');
+  await fs.mkdir(data);
+  const earlier = { inference_mode: 'remote', remote_url: 'https://worker.invalid', remote_token: 'generated', remote_consent: false };
+  const later = JSON.stringify({ ...earlier, remote_consent: true }, null, 2);
+  await fs.writeFile(filename, JSON.stringify(earlier), { mode: 0o600 });
+  let saved;
+  const slots = { set: (_id, value) => { saved = value; return { ok: true }; } };
+  const fresh = () => ({
+    list: () => [{ id: 'remote_token', status: saved ? 'connected' : 'missing' }],
+    get: () => saved,
+  });
+  const writeNewer = async () => fs.writeFile(filename, later, { mode: 0o600 });
+  await assert.rejects(migrateEngineCredentials(dir, slots, writeNewer, fresh), /Original settings were preserved/);
+  assert.equal((await fs.readFile(filename, 'utf8')) === later, true);
+  assert.equal(JSON.parse(fresh().get()).url === earlier.remote_url, true);
+}));
+
+test('credential migration leaves an occupied stage and current settings untouched', async () => fixture(async dir => {
+  const { migrateEngineCredentials } = await import('../mediawell-credentials.mjs');
+  const data = path.join(dir, 'data');
+  const filename = path.join(data, 'private-desktop-config.json');
+  const legacy = JSON.stringify({ inference_mode: 'remote', remote_url: 'https://worker.invalid', remote_token: '' });
+  await fs.mkdir(data);
+  await fs.writeFile(filename, legacy, { mode: 0o600 });
+  const originalOpen = fs.open;
+  const originalWrite = fs.writeFile;
+  let occupied;
+  async function occupy(target, flags) {
+    if (flags === 'wx' && path.basename(target).startsWith('.credential-migration-') && !occupied) {
+      occupied = target;
+      await originalWrite(target, 'Earlier generated stage', { mode: 0o600, flag: 'wx' });
+    }
+  }
+  fs.open = async (target, flags, mode) => {
+    await occupy(target, flags);
+    return originalOpen(target, flags, mode);
+  };
+  fs.writeFile = async (target, bytes, options) => {
+    await occupy(target, options?.flag);
+    return originalWrite(target, bytes, options);
+  };
+  try { await assert.rejects(migrateEngineCredentials(dir), { code: 'EEXIST' }); }
+  finally { fs.open = originalOpen; fs.writeFile = originalWrite; }
+  assert.ok(occupied);
+  assert.equal(await fs.readFile(filename, 'utf8'), legacy);
+  assert.equal(await fs.readFile(occupied, 'utf8'), 'Earlier generated stage');
+  await migrateEngineCredentials(dir);
+  assert.deepEqual(JSON.parse(await fs.readFile(filename, 'utf8')), {
+    inference_mode: 'remote', remote_url: 'https://worker.invalid',
+  });
+  assert.equal(await fs.readFile(occupied, 'utf8'), 'Earlier generated stage');
+}));
