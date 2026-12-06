@@ -112,6 +112,7 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
   const rootUnavailable = folder?.root === 'unavailable';
   const title = !folder ? 'MultiWell' : opened ? folder.title : 'Kept in MultiWell';
   const filtered = state.kind !== 'media' || !!state.query.trim();
+  const partialInventory = !vault && opened && (summary?.phase === 'looking' || summary?.phase === 'stopped');
 
   const phrase = !summary ? '' : summary.phase === 'looking' ? `${items(summary.counts.media)} so far, still looking`
     : summary.phase === 'stopped' ? `${items(summary.counts.media)} so far, stopped looking` : items(summary.counts.media);
@@ -217,8 +218,10 @@ export function FolderScreen({ browse, shell, banners, aside, status, onOpenSour
                 {!vault && browse.canOpen && <button type="button" className="fo-primary" onClick={() => void browse.openFolder()} disabled={browse.opening}><FolderOpen size={15} aria-hidden="true" />Choose another folder</button>}
               </div>
             : nothingHere === 'filtered' ? <div className="fo-empty" role="status">
-                <b>Nothing here matches.</b>
-                <span className="fo-mut">{state.query.trim() ? 'No file name matches what you typed in this group.' : 'This folder has none of these.'}</span>
+                {partialInventory ? <b>No matches so far.</b> : <>
+                  <b>Nothing here matches.</b>
+                  <span className="fo-mut">{state.query.trim() ? 'No file name matches what you typed in this group.' : 'This folder has none of these.'}</span>
+                </>}
                 {filtered && <button type="button" className="fo-btn" onClick={() => { browse.setQuery(''); browse.setKind('media'); }}>Show everything</button>}
               </div>
             : <Empty browse={browse} view={emptyView} />}

@@ -42,6 +42,14 @@ function make({ target = 12, interval = 20, name = 'Synthetic folder', previewRe
   sim.locations.set(location.id, location);
   return location;
 }
+function makePartialFolder(withDocument) {
+  const serial = sim.next++;
+  const location = { id: hex(serial, 32), serial, epoch: 'epoch-1', name: 'Partial discovery', discovery: 'running', heldPage: true };
+  location.items = Array.from({ length: 9 }, (_, index) => item(location, index));
+  location.laterItem = withDocument ? item(location, 9) : null;
+  sim.locations.set(location.id, location);
+  return location;
+}
 const stateOf = location => ({ locationId: location.id, engineEpoch: location.epoch, name: location.name, displayPath: '/synthetic/' + location.name, discovery: location.discovery,
   inventoryComplete: location.discovery === 'complete', foundCount: location.items.length, foundBytes: location.items.reduce((sum, row) => sum + row.sizeBytes, 0), skipped: location.skipped || 0, limitReached: false });
 const cursorFor = (start, location) => hex(start, 8) + hex(location.serial, 32);
@@ -60,6 +68,9 @@ async function route(req, res) {
     if (sim.scenario === 'refuse') return send(409, { detail: 'Close a browsed folder before opening another.' });
     if (sim.scenario === 'native') {
       try { return send(200, await authority.openFolder()); } catch (error) { return send(409, { detail: error.message }); }
+    }
+    if (sim.scenario === 'partial-folder' || sim.scenario === 'pictures-only') {
+      return send(200, { opened: true, location: stateOf(makePartialFolder(sim.scenario === 'partial-folder')) });
     }
     const mixed = { 'mixed-slow': { target: 30, interval: 700, mix: true, name: 'Exhibition research' }, 'mixed-big': { target: 600, interval: 10, mix: true, name: 'Exhibition research' }, 'empty-skipped': { target: 0, interval: 20, mix: true, skipped: 14, name: 'Nothing usable' } }[sim.scenario];
     if (mixed) return send(200, { opened: true, location: stateOf(make(mixed)) });
@@ -91,10 +102,25 @@ async function route(req, res) {
     if (!location || location.down) return send(404, { detail: 'This folder or item is not open in MediaWell. Open the folder again.' });
     if (!m[2]) return send(200, stateOf(location));
     if (m[2] === 'availability') { sim.availCalls++; return send(200, { locationId: location.id, engineEpoch: location.epoch, root: location.rootGone ? 'unavailable' : 'available' }); }
+    if (location.heldPage && m[2] === 'stop') {
+      location.discovery = 'stopped';
+      location.releasePage?.();
+      return send(200, stateOf(location));
+    }
+    if (location.heldPage && m[2] === 'resume') {
+      if (location.laterItem) location.items.push(location.laterItem);
+      location.heldPage = false;
+      location.discovery = 'complete';
+      return send(200, stateOf(location));
+    }
     if (m[2] === 'stop' || m[2] === 'resume') return send(200, stateOf(location));
     const limit = Number(url.searchParams.get('limit') || 100);
     const cursor = url.searchParams.get('cursor');
     const from = cursor ? parseInt(cursor.slice(0, 8), 16) : 0;
+    if (location.heldPage && from > 0 && location.discovery === 'running') {
+      await new Promise(resolve => { location.releasePage = resolve; });
+      location.releasePage = null;
+    }
     const items = location.items.slice(from, from + limit);
     const end = from + items.length, complete = location.discovery === 'complete';
     sim.listLog.push({ id: location.id, complete, t: Date.now() });
@@ -159,15 +185,21 @@ app.whenReady().then(async () => {
   const dialogTitle = () => q('.modal .modal-heading', 'textContent');
   const dialogRows = () => js(`[...document.querySelectorAll('.modal .command-row')].map(r => ({ label: r.querySelector('button').textContent, disabled: r.querySelector('button').disabled }))`);
   const closeDialog = async () => { await js(`document.querySelector('.modal [aria-label="Close dialog"]')?.click()`); await waitFor(() => js(`!document.querySelector('.modal')`), 'dialog closed'); };
+  const testMatch = process.env.MEDIAWELL_BROWSE_TEST_MATCH;
   const section = async (name, body) => {
+    if (testMatch && !name.includes(testMatch)) return;
     try { await body(); results.push({ name, ok: true }); console.log('PASS', name); }
     catch (error) { results.push({ name, ok: false }); console.log('FAIL', name, '::', String(error.message).split('\n').slice(0, 3).join(' | ')); }
   };
   const nav = label => clickText('nav[aria-label="Workspace views"] button', label);
   const calls = () => js(`window.mediaWellRepairFixture.calls.slice()`);
 
-  await fresh();
   assert.equal(window.isVisible(), false);
+  if (testMatch) {
+    await window.loadURL(base + '#folder');
+  } else {
+    await fresh();
+  }
   assert.equal(await js('typeof require'), 'undefined');
 
   await section('SPEC-1 (renderer, simulated engine) a completed folder sends no list request after it completes', async () => {
@@ -388,6 +420,98 @@ app.whenReady().then(async () => {
   });
 
   // ---- The Folder screen: the opening window, driven by the same browse controller ----
+  const filteredFolder = () => js(`({
+    empty: document.querySelector('.fo-empty b')?.textContent ?? null,
+    detail: document.querySelector('.fo-empty .fo-mut')?.textContent ?? null,
+    filter: document.querySelector('.fo-seg [aria-pressed="true"] span')?.textContent ?? null,
+    count: document.querySelector('.fo-seg [aria-pressed="true"] small')?.textContent ?? null,
+    query: document.querySelector('.aw-find input')?.value ?? null,
+    heading: document.querySelector('.aw-loc')?.textContent ?? null,
+    loading: !!document.querySelector('[aria-label="Still looking"]'),
+    rows: [...document.querySelectorAll('.mw-tile')].map(tile => tile.title),
+  })`);
+  const openPartialDocuments = async scenario => {
+    await folderWindow(scenario);
+    await js(`window.mediaWellRepairFixture.command('browse-open')`);
+    await waitFor(async () => [...sim.locations.values()].some(location => location.releasePage) && await tiles() === 9, 'first nine pictures and a held later page');
+    await clickText('.fo-seg button', 'Documents');
+    await waitFor(() => filteredFolder().then(state => state.filter === 'Documents' && !!state.empty), 'empty Documents while looking');
+  };
+  const stopPartialFolder = async () => {
+    await clickText('.aw-bar button', 'Stop looking');
+    await waitFor(() => filteredFolder().then(state => state.heading?.includes('stopped looking')), 'stopped folder');
+  };
+  await section('FOLDER partial inventory qualifies empty Documents while looking and after stopping', async () => {
+    await openPartialDocuments('partial-folder');
+    const looking = await filteredFolder();
+    await stopPartialFolder();
+    const stopped = await filteredFolder();
+    console.log('Partial Folder states:', JSON.stringify({ looking, stopped }));
+    assert.equal(looking.heading, 'Partial discovery, 9 items so far, still looking');
+    assert.equal(stopped.heading, 'Partial discovery, 9 items so far, stopped looking');
+    assert.deepEqual([looking.loading, stopped.loading], [true, false]);
+    for (const state of [looking, stopped]) {
+      assert.equal(state.filter, 'Documents');
+      assert.equal(state.count, '0');
+      assert.deepEqual(state.rows, []);
+    }
+    assert.deepEqual([looking.empty, stopped.empty], ['No matches so far.', 'No matches so far.'], 'both incomplete inventories qualify the empty result');
+    assert.ok([looking, stopped].every(state => !state.detail?.includes('This folder has none of these.')));
+  });
+
+  const setFolderNameFilter = value => js(`(() => {
+    const input = document.querySelector('.aw-find input');
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, ${JSON.stringify(value)});
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+
+  await section('FOLDER partial inventory resumes to the held document with both filters intact', async () => {
+    await openPartialDocuments('partial-folder');
+    await setFolderNameFilter('00009');
+    const looking = await filteredFolder();
+    assert.equal(looking.query, '00009');
+    assert.equal(looking.empty, 'No matches so far.');
+    await stopPartialFolder();
+    const stopped = await filteredFolder();
+    assert.equal(stopped.query, '00009');
+    assert.equal(stopped.filter, 'Documents');
+    assert.equal(stopped.empty, 'No matches so far.');
+
+    await clickText('.mw-banner button', 'Resume looking');
+    await waitFor(() => filteredFolder().then(state => state.rows.includes('synthetic-00009.pdf')), 'held document after resume');
+    const resumed = await filteredFolder();
+    assert.deepEqual(resumed.rows, ['synthetic-00009.pdf']);
+    assert.equal(resumed.query, '00009');
+    assert.equal(resumed.filter, 'Documents');
+    assert.equal(resumed.count, '1');
+    assert.equal(resumed.empty, null);
+    assert.equal(resumed.heading, 'Partial discovery, 10 items');
+  });
+
+  await section('FOLDER partial inventory can finish with an empty Documents filter', async () => {
+    await openPartialDocuments('pictures-only');
+    await stopPartialFolder();
+    await clickText('.mw-banner button', 'Resume looking');
+    await waitFor(() => q('.fo-found').then(message => message === 'Everything found.'), 'completed pictures-only inventory');
+    const complete = await filteredFolder();
+    assert.equal(complete.heading, 'Partial discovery, 9 items');
+    assert.equal(complete.filter, 'Documents');
+    assert.equal(complete.count, '0');
+    assert.deepEqual(complete.rows, []);
+    assert.equal(complete.empty, 'Nothing here matches.');
+    assert.equal(complete.detail, 'This folder has none of these.');
+    assert.equal(complete.loading, false);
+
+    await setFolderNameFilter('missing-name');
+    await waitFor(() => filteredFolder().then(state => state.detail === 'No file name matches what you typed in this group.'), 'empty name filter');
+    await clickText('.fo-empty button', 'Show everything');
+    await waitFor(() => tiles().then(total => total === 9), 'all nine pictures after clearing both filters');
+    const cleared = await filteredFolder();
+    assert.equal(cleared.query, '');
+    assert.equal(cleared.filter, 'All');
+    assert.equal(cleared.empty, null);
+  });
+
   await section('FOLDER looking and done states, filter counts that match the found items, a picture opening while looking, and no old page names', async () => {
     const command = id => js(`window.mediaWellRepairFixture.command(${JSON.stringify(id)})`);
     // One read of everything the screen says about counts, so the checks cannot straddle an update.
@@ -690,6 +814,7 @@ app.whenReady().then(async () => {
   });
 
   const failed = results.filter(r => !r.ok);
+  if (!results.length) throw new Error(`No sections matched ${testMatch}`);
   console.log(`MEDIAWELL_REPAIRS ${results.length - failed.length}/${results.length} passed`);
   server.close(); window.destroy();
   app.exit(failed.length ? 1 : 0);
