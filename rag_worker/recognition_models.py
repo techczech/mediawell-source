@@ -122,8 +122,14 @@ def register(row):
         if len(rows) >= MODEL_LIMIT:
             raise DesktopError('Remove a saved Read text model before adding another.')
         history = _updated_history('recognition-model-added', row)
-        private_json(_ledger(), rows | {row['id']: row})
-        private_json(DATA / SETTINGS_HISTORY, history)
+        ledger = _ledger()
+        private_json(ledger, rows | {row['id']: row})
+        try:
+            private_json(DATA / SETTINGS_HISTORY, history)
+        except OSError:
+            # Leave the add retryable if its audit row could not be published.
+            private_json(ledger, rows)
+            raise
     return row['id']
 
 

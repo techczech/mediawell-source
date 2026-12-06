@@ -12,6 +12,13 @@ async function fixture(fn) {
   try { return await fn(dir); } finally { await fs.rm(dir, { recursive: true, force: true }); }
 }
 
+test('the separate managed settings reader keeps its existing refusal', () => fixture(async dir => {
+  const { readPrivateJSON } = await import('../mediawell-settings.mjs');
+  const filename = path.join(dir, 'settings.json');
+  await fs.writeFile(filename, '{');
+  await assert.rejects(readPrivateJSON(filename), { message: 'Saved settings could not be read safely.' });
+}));
+
 test('one registry resolves effective dispatch, menu and sheet, preserving text keys', async () => {
   const { registry, menus } = await shell();
   const { dispatchKey, buildMenuTemplate, validateMenuCoverage } = await import('@app-patterns/commands');

@@ -245,7 +245,10 @@ def settings_history(path, *, for_write=False):
         if not for_write or len(usable) == len(entries):
             return usable
     if for_write:
-        raise DesktopError('Saved settings could not be read safely.')
+        raise DesktopError(
+            f'MultiWell could not read the settings history ({SETTINGS_HISTORY}). '
+            'Restore this file from a backup, then try again.'
+        )
     return []
 
 

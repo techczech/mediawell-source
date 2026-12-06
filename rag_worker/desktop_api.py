@@ -311,6 +311,10 @@ def settings(request: SettingsRequest):
             raise DesktopError("Wait for the current job or pause it before changing inference settings.")
         value = candidate_settings(request.model_dump(exclude_unset=True))
         if value["inference_mode"] == "remote":
+            # Refuse unusable audit history before reaching out. The save checks
+            # it again after the probe, immediately before writing.
+            if not os.environ.get("SESSION_SEARCH_SETTINGS_ORIGIN"):
+                settings_history(DATA / SETTINGS_HISTORY, for_write=True)
             from .desktop_inference import test_connection
             result = test_connection(value)
             if not result["ok"]:

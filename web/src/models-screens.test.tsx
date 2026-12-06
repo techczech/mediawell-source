@@ -27,6 +27,7 @@ import { EarlierReadings, RecognitionProvenance } from './recognition-provenance
 import { flushSync } from 'react-dom';
 import { whatRunDoes } from './recognition-sample';
 import { ModelsSettingsPage } from './models-settings-page';
+import { DesktopPanel, useArchiveDesktop } from './archive-desktop';
 import { RecognitionSample } from './recognition-sample';
 import { ShelfScreen } from './model-shelf';
 import { FindScreen, locate } from './find-screen';
@@ -79,6 +80,8 @@ const OCR_REVISION = '7'.repeat(40);
 const OCR_MODEL = { id: OCR.id, repo: 'mlx-community/PaddleOCR-VL-4bit', name: 'PaddleOCR-VL', revision: OCR_REVISION,
   licence: 'Apache-2.0', size_bytes: 715_000_000, licence_url: 'https://huggingface.co/mlx-community/PaddleOCR-VL-4bit' };
 let recognitionModels: (typeof OCR_MODEL & { status: 'ready'; packages_ready: boolean; downloaded_bytes: number })[] = [];
+const HISTORY_REFUSAL = 'MultiWell could not read the settings history (desktop-settings-history.json). Restore this file from a backup, then try again.';
+let refuseRecognitionChange = false;
 const GEN = { source: 'multiwell', id: 'generation' };
 const LONG_READING_NAME = 'HarbourNotice'.repeat(16) + '.pdf';
 
@@ -534,7 +537,8 @@ window.mediawellModels = { action: async (action: string, id?: string) => { if (
 
 window.fetch = (async (input: RequestInfo | URL, options?: RequestInit) => {
   const path = String(input).replace(/^\/api\//, '');
-  if (path === 'desktop/state') return respond({ version: 's', models: W.models, settings: {}, job: { state: 'idle', queued: 0, completed: 0 } });
+  if (path === 'desktop/state') return respond({ version: 's', models: W.models, settings: { inference_mode: 'local' }, job: { state: 'idle', queued: 0, completed: 0 } });
+  if (path === 'desktop/settings') return respond({ detail: HISTORY_REFUSAL }, 409);
   const asked = path.match(/^desktop\/models\/(download|cancel|remove)$/);
   if (asked && asked[1] === 'remove' && removeFails) return respond({ detail: 'A job is running.' }, 409);
   if (asked) { const id = JSON.parse(String(options?.body)).id; calls.push(`${asked[1]}:${id}`); if (asked[1] === 'remove') W.models = W.models.map(m => m.id === id ? { ...m, status: 'absent' } : m); if (asked[1] === 'download') W.models = W.models.map(m => m.id === id ? { ...m, status: 'downloading', downloaded_bytes: 0 } : m); return respond({ version: 's', models: W.models }); }
@@ -600,6 +604,12 @@ function ExploreHarness(props: Omit<Parameters<typeof FindScreen>[0], 'session' 
   return <FindScreen {...props} session={session} status={<VaultStatus session={session} work={work} onWork={() => {}} />} itemsLine={`${W.emb.total.items.toLocaleString('en-GB')} items`}
     onVaults={() => { calls.push('vaults'); }} onNew={() => {}} onSwitch={() => {}} onFiles={() => { calls.push('files'); }} onModels={() => { calls.push('models'); }} />;
 }
+function InferenceSettingsHarness() {
+  const [panel, setPanel] = useState<string | null>('inference');
+  const desktop = useArchiveDesktop(setPanel, async () => {});
+  return <DesktopPanel desktop={desktop} panel={panel} setPanel={setPanel} recordings={[]} />;
+}
+
 let root: ReturnType<typeof createRoot> | null = null;
 function draw(scene: string) {
   W = world(scene);
@@ -609,6 +619,9 @@ function draw(scene: string) {
   window.mediawellModels.recognition = scene === 'models-read-text' ? (async (action: string, input?: {repo?: string; revision?: string; id?: string}) => {
     if (action !== 'list') calls.push(`recognition:${action}:${JSON.stringify(input)}`);
     if (action === 'inspect') return OCR_MODEL;
+    if (refuseRecognitionChange && (action === 'download' || action === 'remove')) {
+      throw new Error(HISTORY_REFUSAL);
+    }
     if (action === 'download') recognitionModels = [{ ...OCR_MODEL, status: 'ready', packages_ready: true, downloaded_bytes: OCR_MODEL.size_bytes }];
     if (action === 'remove') recognitionModels = [];
     return { suggestions: [OCR_MODEL], models: structuredClone(recognitionModels) };
@@ -661,6 +674,7 @@ function draw(scene: string) {
   }
   else if (scene.startsWith('triage-')) wrap(<ModelsHarness start={{ at: 'triage', taskId: scene.startsWith('triage-reading-') ? 'read-pictures' : 'describe-pictures' }} onShelf={() => {}} onProcessing={() => {}} />);
   else if (scene.startsWith('failures-')) wrap(<ModelsHarness start={{ at: 'failures', taskId: 'describe-pictures', ...(scene === 'failures-run' ? { runId: 'run1' } : {}) }} onShelf={() => {}} onProcessing={() => {}} />);
+  else if (scene === 'inference-history-refusal') root.render(<InferenceSettingsHarness />);
   else if (scene.startsWith('models-')) root.render(<><style>{settingsStyles}</style><ModelsSettingsPage /></>);
   else if (scene.startsWith('searchable-')) wrap(<ModelsHarness start={{ at: 'searchable' }} onShelf={() => {}} onProcessing={() => {}} />);
   else if (ORG) wrap(<ExploreHarness browse={exploreBrowse()} shell={shellOf()} initial="" onOpenHere={it => { calls.push(`openHere:${it.name}`); }} onOpenElsewhere={() => {}}
@@ -826,16 +840,30 @@ async function checks() {
   check(document.querySelector('[aria-labelledby="sample-candidate-A"] .small')?.textContent === 'Fixture desk',
     'Reading A leaves an unreported place unspecified');
 
+  await scene('inference-history-refusal', 'Save inference settings');
+  await click('Save inference settings');
+  check(document.querySelector('[role="alert"]')?.textContent?.includes(HISTORY_REFUSAL) === true,
+    'Inference Settings shows the full history refusal and recovery text');
+
   await scene('models-read-text', 'Add local Read text model');
   await click('Add local Read text model…');
   await click('Check size and licence');
   check(text().includes('715,000,000 bytes') && text().includes('Apache-2.0') && text().includes(OCR_REVISION), 'Read text Settings shows size, licence and pinned revision before download');
   check(!calls.some(c => c.startsWith('recognition:download')), 'Reading public model metadata did not start a download');
+  refuseRecognitionChange = true;
+  await click('Download model');
+  const recognitionSection = document.querySelector('[data-purpose="read-text"]')!;
+  const recognitionAlert = () => recognitionSection.querySelector('[role="alert"]')?.textContent;
+  check(recognitionAlert() === HISTORY_REFUSAL, 'Read text add shows the full history refusal and recovery text');
+  refuseRecognitionChange = false;
   await click('Download model');
   check(calls.includes(`recognition:download:${JSON.stringify({ repo: OCR_MODEL.repo, revision: OCR_REVISION })}`), 'Read text Settings sends the reviewed pin on download');
-  const recognitionSection = document.querySelector('[data-purpose="read-text"]')!;
   (recognitionSection.querySelector('article button') as HTMLButtonElement).click();
   await delay(60);
+  refuseRecognitionChange = true;
+  await click('Remove model');
+  check(recognitionAlert() === HISTORY_REFUSAL, 'Read text remove shows the full history refusal and recovery text');
+  refuseRecognitionChange = false;
   await click('Remove model');
   check(calls.includes(`recognition:remove:${JSON.stringify({ id: OCR.id })}`), 'Read text Settings removes the selected local model on confirmation');
 
