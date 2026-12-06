@@ -5,6 +5,7 @@ from contextvars import ContextVar
 import threading
 import ipaddress
 import json
+import math
 import os
 import re
 import socket
@@ -223,14 +224,40 @@ def candidate_settings(payload, probe=False):
     return value
 
 
+SETTINGS_HISTORY = 'desktop-settings-history.json'
+
+
+def settings_history(path, *, for_write=False):
+    try:
+        entries = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, RecursionError):
+        entries = None
+    if isinstance(entries, list):
+        def readable(entry):
+            if not isinstance(entry, dict):
+                return False
+            moment = entry.get('time', 0)
+            return type(moment) is int or (type(moment) is float and math.isfinite(moment))
+
+        usable = [entry for entry in entries if readable(entry)]
+        if not for_write or len(usable) == len(entries):
+            return usable
+    if for_write:
+        raise DesktopError('Saved settings could not be read safely.')
+    return []
+
+
 def save_settings(value):
     if os.environ.get("SESSION_SEARCH_SETTINGS_ORIGIN"):
         raise DesktopError("Change inference in MultiWell Settings. Credentials are kept in secure storage.")
     value = value | {"remote_url": normalise_worker_address(value["remote_url"])}
-    private_json(DATA / "private-desktop-config.json", validate_role_settings(value))
-    history = read_json(DATA / "desktop-settings-history.json", [])
+    verified = validate_role_settings(value)
+    history = settings_history(DATA / SETTINGS_HISTORY, for_write=True)
     history.append({"time": time.time(), "action": "inference-settings", **public_settings(value)})
-    private_json(DATA / "desktop-settings-history.json", history[-100:])
+    private_json(DATA / "private-desktop-config.json", verified)
+    private_json(DATA / SETTINGS_HISTORY, history[-100:])
     return public_settings(value)
 
 

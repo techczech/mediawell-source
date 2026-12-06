@@ -7,7 +7,7 @@ import shutil
 from time import time
 from urllib.parse import quote
 
-from .desktop_config import DesktopError, private_json, read_json
+from .desktop_config import DesktopError, private_json, read_json, settings_history, SETTINGS_HISTORY
 from .desktop_models import download_files, require_packages, snapshot_path
 from .storage import DATA, DESKTOP
 
@@ -110,11 +110,10 @@ def lookup(key):
     return row
 
 
-def _history(action, row):
-    history = DATA / 'desktop-settings-history.json'
-    entries = read_json(history, [])
-    private_json(history, [*entries, {'time': time(), 'action': action, 'repo': row['repo'],
-                                    'revision': row['revision']}][-100:])
+def _updated_history(action, row):
+    entries = settings_history(DATA / SETTINGS_HISTORY, for_write=True)
+    return [*entries, {'time': time(), 'action': action, 'repo': row['repo'],
+                       'revision': row['revision']}][-100:]
 
 
 def register(row):
@@ -122,8 +121,9 @@ def register(row):
     if row['id'] not in rows:
         if len(rows) >= MODEL_LIMIT:
             raise DesktopError('Remove a saved Read text model before adding another.')
+        history = _updated_history('recognition-model-added', row)
         private_json(_ledger(), rows | {row['id']: row})
-        _history('recognition-model-added', row)
+        private_json(DATA / SETTINGS_HISTORY, history)
     return row['id']
 
 
@@ -169,6 +169,7 @@ def download(key):
 
 def remove(key):
     row = lookup(key)
+    history = _updated_history('recognition-model-removed', row)
     cache = _cache(key)
     if not shutil.rmtree.avoids_symlink_attacks:
         raise DesktopError('MultiWell could not remove this model safely.')
@@ -186,4 +187,4 @@ def remove(key):
     rows.pop(key)
     private_json(_ledger(), rows)
     _status(key).unlink(missing_ok=True)
-    _history('recognition-model-removed', row)
+    private_json(DATA / SETTINGS_HISTORY, history)
