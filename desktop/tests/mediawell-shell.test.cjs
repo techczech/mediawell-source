@@ -122,7 +122,7 @@ test('credential migration encrypts before purging and projects only status to r
   assert.deepEqual(projection.map(s => Object.keys(s).sort()), [['id', 'label', 'status']]);
   await fs.writeFile(filename, JSON.stringify({ remote_token: 'kept-on-failure' }));
   const unavailable = new SafeStorageSlots({ ...options, dir: path.join(dir, 'unavailable-keys'), cipher: { isEncryptionAvailable: () => false } });
-  await assert.rejects(migrateEngineCredentials(dir, unavailable, () => recordCredentialMigration(dir, 'test'), () => new SafeStorageSlots({ ...options, dir: path.join(dir, 'unavailable-keys') })), /Secure storage is unavailable/);
+  await assert.rejects(migrateEngineCredentials(dir, unavailable, () => recordCredentialMigration(dir, 'test'), () => new SafeStorageSlots({ ...options, dir: path.join(dir, 'unavailable-keys') })), { name: 'CredentialMigrationRefused', reason: 'secure-storage' });
   assert((await fs.readFile(filename, 'utf8')).includes('kept-on-failure'));
 }));
 
@@ -261,8 +261,7 @@ test('credential migration reads persisted ciphertext despite the writer plainte
   assert.equal((await fs.readFile(filename, 'utf8')) === legacy, true, 'Original settings must survive verification failure');
   assert.equal(JSON.parse(slots.get('remote_token')).token === 'synthetic-legacy', true, 'Writer cache alone is insufficient');
   assert.equal(new SafeStorageSlots(options).get('remote_token') === null, true);
-  assert.equal(refusal.message === 'The encrypted worker credential could not be verified. Original settings were preserved.', true,
-    'A decryption failure must report failed credential verification');
+  assert.equal(refusal.reason, 'verification-failed', 'A decryption failure must report failed credential verification');
   assert.deepEqual((await fs.readdir(path.join(dir, 'data'))), ['private-desktop-config.json']);
 }));
 
@@ -483,8 +482,7 @@ test('credential migration preserves newer engine settings saved during its hist
   assert.equal((await fs.readFile(filename, 'utf8')) === later, true, 'The newer settings bytes must survive refusal');
   const stored = JSON.parse(fresh().get('remote_token'));
   assert.equal(stored?.url === earlier.remote_url && stored?.token === earlier.remote_token, true, 'Keep the verified credential for retry');
-  assert.equal(refusal.message === 'Credential migration paused because your settings changed. MultiWell kept your current settings.', true,
-    'The refusal must say that migration paused and kept the current settings');
+  assert.equal(refusal.reason, 'settings-changed', 'The refusal must identify the change to the settings');
 
   const verifiedCredential = await fs.readFile(credentialFile);
   assert.equal((await fs.stat(filename)).mode & 0o777, 0o600);
@@ -517,7 +515,7 @@ test('credential migration names an unreadable reread and a changed library loca
   const writeUnreadable = () => fs.writeFile(filename, '{', { mode: 0o600 });
   await assert.rejects(migrateEngineCredentials(dir, slots, writeUnreadable, fresh), recordRefusal);
   assert.equal((await fs.readFile(filename, 'utf8')) === '{', true, 'Keep the file that could not be reread');
-  assert.equal(refusal.message === 'Credential migration paused because MultiWell could not reread your settings. Any settings still on disk were kept.', true);
+  assert.equal(refusal.reason, 'settings-unreadable');
 
   await fs.writeFile(filename, legacy, { mode: 0o600 });
   const vaultId = '1'.repeat(32);
@@ -529,7 +527,7 @@ test('credential migration names an unreadable reread and a changed library loca
   await assert.rejects(migrateEngineCredentials(dir, slots, moveLibrary, fresh), recordRefusal);
   assert.equal((await fs.readFile(filename, 'utf8')) === legacy, true, 'Keep the original location’s settings');
   assert.equal((await fs.readFile(moved, 'utf8')) === movedSettings, true, 'Keep the new location’s settings');
-  assert.equal(refusal.message === 'Credential migration paused because your library location changed. MultiWell kept the settings at their existing location.', true);
+  assert.equal(refusal.reason, 'library-moved');
 }));
 
 test('credential migration leaves an occupied stage and current settings untouched', async () => fixture(async dir => {

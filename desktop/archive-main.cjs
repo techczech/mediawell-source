@@ -119,10 +119,8 @@ else {
   app.whenReady().then(launch).catch(async error => {
     if (smoke) finishSmoke({ ok: false, error: 'MultiWell could not start.' });
     else {
-      const { CredentialMigrationRefused } = await import('./mediawell-credentials.mjs').catch(() => ({}));
-      const detail = CredentialMigrationRefused && error instanceof CredentialMigrationRefused
-        ? error.message
-        : 'Re-download the application and try again.';
+      const { credentialMigrationRecoveryDetail } = await import('./mediawell-credentials.mjs').catch(() => ({}));
+      const detail = credentialMigrationRecoveryDetail?.(error) ?? 'Open MultiWell again. If it still will not open, contact support.';
       await dialog.showMessageBox({ type: 'error', title: 'MultiWell', message: 'MultiWell could not start.', detail });
       app.quit();
     }

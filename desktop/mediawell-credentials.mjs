@@ -5,7 +5,27 @@ import { readPrivateJSON } from './mediawell-settings.mjs';
 import { normaliseWorkerAddress } from '../shared/mediawell-shell.mjs';
 import { libraryData } from './mediawell-support.cjs';
 
-export class CredentialMigrationRefused extends Error {}
+const RECOVERY_DETAIL = Object.freeze({
+  'settings-changed': 'MultiWell paused while moving your saved worker key because your settings changed. It kept your current settings. Open MultiWell again to try to finish moving the key.',
+  'settings-unreadable': 'MultiWell paused while moving your saved worker key because it could not read your settings again. It kept any settings that were still on this Mac. Check that your settings are available, then open MultiWell again to try to finish moving the key.',
+  'library-moved': 'MultiWell paused while moving your saved worker key because your library location changed. It kept the settings where they were. Open MultiWell again. It will try to finish moving the key if the current library still needs it.',
+  'secure-storage': 'MultiWell could not save your worker key in secure storage. It kept your original settings. Check that your Mac’s login keychain is unlocked, then open MultiWell again.',
+  'verification-failed': 'MultiWell could not check the worker key in secure storage. It kept your original settings. Open MultiWell again to try to finish moving the key. If this keeps happening, contact support.',
+});
+
+export class CredentialMigrationRefused extends Error {
+  /** @param {keyof typeof RECOVERY_DETAIL} reason */
+  constructor(reason) {
+    super('The saved worker key could not be moved.');
+    this.name = 'CredentialMigrationRefused';
+    this.reason = reason;
+  }
+}
+
+export function credentialMigrationRecoveryDetail(error) {
+  if (!(error instanceof CredentialMigrationRefused) || typeof error.reason !== 'string' || !Object.hasOwn(RECOVERY_DETAIL, error.reason)) return null;
+  return RECOVERY_DETAIL[error.reason];
+}
 
 export function privateSlots(slots, changed = () => {}, endpoint = () => '', changeProblem = () => null) {
   return {
@@ -26,10 +46,9 @@ export async function migrateEngineCredentials(support, slots, beforePurge, fres
   const filename = path.join(data, 'private-desktop-config.json');
   const old = await readPrivateJSON(filename);
   if (!old || !Object.hasOwn(old, 'remote_token')) return false;
-  const verificationFailure = 'The encrypted worker credential could not be verified. Original settings were preserved.';
   if (old.remote_token) {
     if (typeof old.remote_token !== 'string' || old.remote_token.length > 4096 || /[\r\n\0]/.test(old.remote_token)) throw new Error('The saved worker credential could not be migrated.');
-    if (typeof freshSlots !== 'function' || typeof beforePurge !== 'function') throw new CredentialMigrationRefused(verificationFailure);
+    if (typeof freshSlots !== 'function' || typeof beforePurge !== 'function') throw new CredentialMigrationRefused('verification-failed');
     const intended = { url: normaliseWorkerAddress(old.remote_url || ''), token: old.remote_token };
     const matches = saved => {
       try { const value = JSON.parse(saved); return normaliseWorkerAddress(value?.url) === intended.url && value?.token === intended.token; }
@@ -40,12 +59,12 @@ export async function migrateEngineCredentials(support, slots, beforePurge, fres
     const reader = freshSlots();
     const status = (await reader.list()).find(slot => slot.id === 'remote_token')?.status;
     if (status === 'connected') {
-      if (!matches(await reader.get('remote_token'))) throw new CredentialMigrationRefused(verificationFailure);
+      if (!matches(await reader.get('remote_token'))) throw new CredentialMigrationRefused('verification-failed');
     } else if (status === 'missing') {
       const result = await slots.set('remote_token', JSON.stringify(intended));
-      if (!result.ok) throw new Error('Secure storage is unavailable. The original worker settings have been preserved.');
-    } else throw new CredentialMigrationRefused(verificationFailure);
-    if (!matches(await freshSlots().get('remote_token'))) throw new CredentialMigrationRefused(verificationFailure);
+      if (!result.ok) throw new CredentialMigrationRefused('secure-storage');
+    } else throw new CredentialMigrationRefused('verification-failed');
+    if (!matches(await freshSlots().get('remote_token'))) throw new CredentialMigrationRefused('verification-failed');
     await beforePurge();
   }
   const clean = Object.fromEntries(['inference_mode', 'remote_url', 'remote_consent'].filter(k => Object.hasOwn(old, k)).map(k => [k, old[k]]));
@@ -57,13 +76,13 @@ export async function migrateEngineCredentials(support, slots, beforePurge, fres
       // the settings that supplied the credential we just verified.
       const current = await readPrivateJSON(filename).catch(() => null);
       if (current === null) {
-        throw new CredentialMigrationRefused('Credential migration paused because MultiWell could not reread your settings. Any settings still on disk were kept.');
+        throw new CredentialMigrationRefused('settings-unreadable');
       }
       if (!isDeepStrictEqual(current, old)) {
-        throw new CredentialMigrationRefused('Credential migration paused because your settings changed. MultiWell kept your current settings.');
+        throw new CredentialMigrationRefused('settings-changed');
       }
       if (libraryData(support) !== data) {
-        throw new CredentialMigrationRefused('Credential migration paused because your library location changed. MultiWell kept the settings at their existing location.');
+        throw new CredentialMigrationRefused('library-moved');
       }
     },
   });
