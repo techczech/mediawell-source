@@ -251,12 +251,18 @@ test('credential migration reads persisted ciphertext despite the writer plainte
   const legacy = JSON.stringify({ remote_url: 'https://worker.example', remote_token: 'synthetic-legacy' });
   await fs.writeFile(filename, legacy);
   let history = 0;
-  await assert.rejects(migrateEngineCredentials(dir, slots, async () => { history++; }, () => new SafeStorageSlots(options)));
+  let refusal;
+  await assert.rejects(migrateEngineCredentials(dir, slots, async () => { history++; }, () => new SafeStorageSlots(options)), error => {
+    refusal = error;
+    return true;
+  });
   assert(decryptions > 0, 'Migration must decrypt the persisted bytes');
   assert.equal(history, 0);
-  assert.equal(await fs.readFile(filename, 'utf8'), legacy);
-  assert.equal(JSON.parse(slots.get('remote_token')).token, 'synthetic-legacy', 'Writer cache alone is insufficient');
-  assert.equal(new SafeStorageSlots(options).get('remote_token'), null);
+  assert.equal((await fs.readFile(filename, 'utf8')) === legacy, true, 'Original settings must survive verification failure');
+  assert.equal(JSON.parse(slots.get('remote_token')).token === 'synthetic-legacy', true, 'Writer cache alone is insufficient');
+  assert.equal(new SafeStorageSlots(options).get('remote_token') === null, true);
+  assert.equal(refusal.message === 'The encrypted worker credential could not be verified. Original settings were preserved.', true,
+    'A decryption failure must report failed credential verification');
   assert.deepEqual((await fs.readdir(path.join(dir, 'data'))), ['private-desktop-config.json']);
 }));
 
@@ -455,22 +461,75 @@ test('bootstrap ignores keys without a command chord while Settings still opens'
 
 test('credential migration preserves newer engine settings saved during its history write', async () => fixture(async dir => {
   const { migrateEngineCredentials } = await import('../mediawell-credentials.mjs');
+  const { recordCredentialMigration } = await import('../mediawell-settings.mjs');
+  const { SafeStorageSlots } = await import('@app-patterns/settings-electron');
   const data = path.join(dir, 'data');
   const filename = path.join(data, 'private-desktop-config.json');
   await fs.mkdir(data);
   const earlier = { inference_mode: 'remote', remote_url: 'https://worker.invalid', remote_token: 'generated', remote_consent: false };
   const later = JSON.stringify({ ...earlier, remote_consent: true }, null, 2);
   await fs.writeFile(filename, JSON.stringify(earlier), { mode: 0o600 });
+  const cipher = { isEncryptionAvailable: () => true, encryptString: text => Buffer.from(text).map(b => b ^ 91), decryptString: bytes => Buffer.from(bytes).map(b => b ^ 91).toString() };
+  const options = { dir: path.join(dir, 'keys'), root: dir, slots: [{ id: 'remote_token', label: 'Worker credential' }], cipher };
+  const fresh = () => new SafeStorageSlots(options);
+  const slots = fresh();
+  const credentialFile = path.join(dir, 'keys/remote_token.key');
+  const writeNewer = async () => fs.writeFile(filename, later, { mode: 0o600 });
+  let refusal;
+  await assert.rejects(migrateEngineCredentials(dir, slots, writeNewer, fresh), error => {
+    refusal = error;
+    return true;
+  });
+  assert.equal((await fs.readFile(filename, 'utf8')) === later, true, 'The newer settings bytes must survive refusal');
+  const stored = JSON.parse(fresh().get('remote_token'));
+  assert.equal(stored?.url === earlier.remote_url && stored?.token === earlier.remote_token, true, 'Keep the verified credential for retry');
+  assert.equal(refusal.message === 'Credential migration paused because your settings changed. MultiWell kept your current settings.', true,
+    'The refusal must say that migration paused and kept the current settings');
+
+  const verifiedCredential = await fs.readFile(credentialFile);
+  assert.equal((await fs.stat(filename)).mode & 0o777, 0o600);
+  assert.equal(await migrateEngineCredentials(dir, fresh(), () => recordCredentialMigration(dir, 'test'), fresh), true);
+  const cleaned = JSON.stringify({ inference_mode: 'remote', remote_url: earlier.remote_url, remote_consent: true });
+  assert.equal((await fs.readFile(filename, 'utf8')) === cleaned, true, 'Retry must retain the newer consent and purge the legacy field');
+  assert.equal((await fs.stat(filename)).mode & 0o777, 0o600);
+  assert.equal((await fs.readFile(credentialFile)).equals(verifiedCredential), true, 'Retry must reuse the verified credential');
+}));
+
+test('credential migration names an unreadable reread and a changed library location', async () => fixture(async dir => {
+  const { migrateEngineCredentials } = await import('../mediawell-credentials.mjs');
+  const { libraryStateFile, vaultIndexFolder, LIBRARY_FORMAT } = require('../mediawell-support.cjs');
+  const filename = path.join(dir, 'data', 'private-desktop-config.json');
+  const legacy = JSON.stringify({ remote_url: 'https://worker.invalid', remote_token: 'generated' });
+  await fs.mkdir(path.dirname(filename));
+  await fs.writeFile(filename, legacy, { mode: 0o600 });
   let saved;
   const slots = { set: (_id, value) => { saved = value; return { ok: true }; } };
   const fresh = () => ({
     list: () => [{ id: 'remote_token', status: saved ? 'connected' : 'missing' }],
     get: () => saved,
   });
-  const writeNewer = async () => fs.writeFile(filename, later, { mode: 0o600 });
-  await assert.rejects(migrateEngineCredentials(dir, slots, writeNewer, fresh), /Original settings were preserved/);
-  assert.equal((await fs.readFile(filename, 'utf8')) === later, true);
-  assert.equal(JSON.parse(fresh().get()).url === earlier.remote_url, true);
+
+  let refusal;
+  const recordRefusal = error => {
+    refusal = error;
+    return true;
+  };
+  const writeUnreadable = () => fs.writeFile(filename, '{', { mode: 0o600 });
+  await assert.rejects(migrateEngineCredentials(dir, slots, writeUnreadable, fresh), recordRefusal);
+  assert.equal((await fs.readFile(filename, 'utf8')) === '{', true, 'Keep the file that could not be reread');
+  assert.equal(refusal.message === 'Credential migration paused because MultiWell could not reread your settings. Any settings still on disk were kept.', true);
+
+  await fs.writeFile(filename, legacy, { mode: 0o600 });
+  const vaultId = '1'.repeat(32);
+  const moved = path.join(vaultIndexFolder(dir, vaultId), 'private-desktop-config.json');
+  const movedSettings = JSON.stringify({ remote_url: 'https://other-worker.invalid', remote_consent: true });
+  await fs.mkdir(path.dirname(moved), { recursive: true });
+  await fs.writeFile(moved, movedSettings, { mode: 0o600 });
+  const moveLibrary = () => fs.writeFile(libraryStateFile(dir), JSON.stringify({ format: LIBRARY_FORMAT, live: 'vault', vaultId }), { mode: 0o600 });
+  await assert.rejects(migrateEngineCredentials(dir, slots, moveLibrary, fresh), recordRefusal);
+  assert.equal((await fs.readFile(filename, 'utf8')) === legacy, true, 'Keep the original location’s settings');
+  assert.equal((await fs.readFile(moved, 'utf8')) === movedSettings, true, 'Keep the new location’s settings');
+  assert.equal(refusal.message === 'Credential migration paused because your library location changed. MultiWell kept the settings at their existing location.', true);
 }));
 
 test('credential migration leaves an occupied stage and current settings untouched', async () => fixture(async dir => {

@@ -116,10 +116,14 @@ else {
   app.on('window-all-closed', () => app.quit());
   process.once('SIGTERM', () => app.quit());
   process.once('SIGINT', () => app.quit());
-  app.whenReady().then(launch).catch(async () => {
+  app.whenReady().then(launch).catch(async error => {
     if (smoke) finishSmoke({ ok: false, error: 'MultiWell could not start.' });
     else {
-      await dialog.showMessageBox({ type: 'error', title: 'MultiWell', message: 'MultiWell could not start.', detail: 'Re-download the application and try again.' });
+      const { CredentialMigrationRefused } = await import('./mediawell-credentials.mjs').catch(() => ({}));
+      const detail = CredentialMigrationRefused && error instanceof CredentialMigrationRefused
+        ? error.message
+        : 'Re-download the application and try again.';
+      await dialog.showMessageBox({ type: 'error', title: 'MultiWell', message: 'MultiWell could not start.', detail });
       app.quit();
     }
   });
