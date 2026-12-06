@@ -4,7 +4,7 @@
 // row has its name, its reason and Open original. A reason the engine did not give stays unknown: it reads "Cause not
 // reported". Checking rows counts what is shown and checked; only those go on to Choose files for review, and only
 // what is confirmed there is retried. A change of reason or page clears the checks, so nothing hidden is retried.
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
 import type { Original } from './process-triage-queue';
@@ -35,54 +35,76 @@ export const retryCount = (n: number) => `${noun(n, 'displayed item')} selected 
 /** `runId` null: the task's outstanding failures. */
 export type RetryAsk = { taskId: string; runId: string | null; paths: string[] };
 
-export function FailuresView({ vault, work, view, back, original, onRetry, onReadText }: {
+type FailuresViewProps = {
   vault: string; work: ModelWork; view: ProcessView; back: () => void;
   /** The original behind a vault path, when a folder of this vault lists it now. */
   original?: (path: string) => Original | null;
   /** Review the checked items in Choose files, then retry what is confirmed there. */
   onRetry?: (ask: RetryAsk) => void;
   onReadText?: (taskId: string) => void;
-}) {
+};
+
+export function FailuresView(props: FailuresViewProps) {
+  const { vault, view } = props;
+  return <FailureReads key={JSON.stringify([vault, view.taskId, view.runId])} {...props} />;
+}
+
+function FailureReads({ vault, work, view, back, original, onRetry, onReadText }: FailuresViewProps) {
   const task = work.tasks.find(entry => entry.id === view.taskId) ?? (view.runId ? work.tasks.find(entry => entry.lastRun?.runId === view.runId) : undefined);
   const reading = task?.output.kind === 'read_text';
   const runId = view.runId ?? null;     // null: the task's outstanding failures
   const last = runId && task?.lastRun && task.lastRun.runId === runId ? task.lastRun : null;
   const lastFailed = runId ? last ? last.failed : null : task?.outstandingFailed ?? null;
-  const [groups, setGroups] = useState<ReasonGroup[] | null>(null);
-  const [chosen, setChosen] = useState<string | null>(null);     // the key of the chip, or null for all failures
+  const [reasonList, setReasonList] = useState<ReasonGroup[] | 'loading' | 'refused'>('loading');
+  const [reasonAttempt, setReasonAttempt] = useState(0);
+  const [group, setGroup] = useState<ReasonGroup | null>(null);
   const [offset, setOffset] = useState(0);
+  const [pageAttempt, setPageAttempt] = useState(0);
   const [page, setPage] = useState<FailedItem[] | null>(null), [error, setError] = useState('');
   const [checked, setChecked] = useState<Set<string>>(new Set());
-  // Each read answers only while it is the current one: a reply or error of a superseded reason, page, run or vault,
-  // or of an unmounted view, is dropped (`current` is this effect run's own).
+  const currentPageRead = useRef<symbol | null>(null);
+  // Effect cleanup discards reads belonging to a closed scope.
   useEffect(() => {
-    let current = true;
     const bridge = taskBridge();
     const asked = runId ? bridge?.failureReasons?.(vault, runId) : view.taskId ? bridge?.outstandingReasons?.(vault, view.taskId) : undefined;
-    if (!asked) { setGroups([]); return; }
-    void asked.then(rows => { if (current) setGroups(reasonGroups(rows)); })
-      .catch(() => { if (current) setGroups([]); });
+    if (!asked) { setReasonList([]); return; }
+    let current = true;
+    void asked.then(rows => { if (current) setReasonList(reasonGroups(rows)); })
+      .catch(() => { if (current) setReasonList('refused'); });
     return () => { current = false; };
-  }, [vault, runId, view.taskId]);
-  const group = groups?.find(entry => entry.key === chosen) ?? null;
+  }, [vault, runId, view.taskId, reasonAttempt]);
   useEffect(() => {
     const bridge = taskBridge();
-    setPage(null); setError(''); setChecked(new Set());
     const filter = filterOf(group);
     const read = runId ? bridge?.failures && ((at: number) => filter === undefined ? bridge.failures(vault, runId, at) : bridge.failures(vault, runId, at, filter))
       : view.taskId && bridge?.outstandingFailures ? (at: number) => filter === undefined ? bridge.outstandingFailures!(vault, view.taskId!, at) : bridge.outstandingFailures!(vault, view.taskId!, at, filter) : null;
     if (!read) { setError('The failure list is unavailable in this window.'); return; }
-    let current = true;
-    void read(offset).then(answer => { if (current) setPage(answer.failures); })
-      .catch(() => { if (current) setError(`MultiWell could not read the failed items ${runId ? 'of this run' : 'of this task'}.`); });
-    return () => { current = false; };
-  }, [vault, runId, view.taskId, offset, group?.key]); // eslint-disable-line react-hooks/exhaustive-deps
+    const request = Symbol();
+    currentPageRead.current = request;
+    void read(offset).then(answer => { if (currentPageRead.current === request) setPage(answer.failures); })
+      .catch(() => { if (currentPageRead.current === request) setError(`MultiWell could not read the failed items ${runId ? 'of this run' : 'of this task'}.`); });
+    return () => { currentPageRead.current = null; };
+  }, [vault, runId, view.taskId, offset, group, pageAttempt]);
 
-  const total = groups?.length ? groups.reduce((sum, entry) => sum + entry.count, 0) : lastFailed;
+  const groups = Array.isArray(reasonList) ? reasonList : [];
+  const total = groups.length ? groups.reduce((sum, entry) => sum + entry.count, 0) : lastFailed;
   const shown = group ? group.count : total;
   const kinds = [...new Set((page ?? []).map(item => item.kind).filter(Boolean))] as Kind[];
   const [one, many] = !reading && kinds.length ? unitOf(kinds) : ['item', 'items'];
-  const choose = (key: string | null) => { setChosen(key); setOffset(0); };
+  const clearPage = () => {
+    currentPageRead.current = null; // Supersede the request before React renders the new selection.
+    setPage(null);
+    setError('');
+    setChecked(new Set());
+  };
+  const selectPage = (nextGroup: ReasonGroup | null, nextOffset: number) => {
+    if (nextGroup === group && nextOffset === offset) return;
+    clearPage();
+    setGroup(nextGroup);
+    setOffset(nextOffset);
+  };
+  const reloadPage = () => { clearPage(); setPageAttempt(attempt => attempt + 1); };
+  const reloadReasons = () => { setReasonList('loading'); setReasonAttempt(attempt => attempt + 1); };
   const rows = page ?? [];
   const selected = rows.filter(item => checked.has(item.path));
   const toggle = (path: string) => setChecked(was => { const next = new Set(was); if (next.has(path)) next.delete(path); else next.add(path); return next; });
@@ -96,12 +118,20 @@ export function FailuresView({ vault, work, view, back, original, onRetry, onRea
     <div className="pt-work">
       <section className="pt-list" aria-label="Failed originals" data-part="3">
         <h3>{total !== null && total !== undefined ? runId ? `${noun(total, one, many)} could not be done in this run` : `${noun(total, one, many)} failed and ${total === 1 ? 'is' : 'are'} not done yet` : 'Items that could not be done'}</h3>
-        {!!groups?.length && <div className="mx-chips pf-chips" role="group" aria-label="Filter by reason">
-          <button type="button" className="chip" aria-pressed={!group} onClick={() => choose(null)}>All failures <small>{count(total ?? 0)}</small></button>
-          {groups.map(entry => <button key={entry.key} type="button" className="chip" aria-pressed={group?.key === entry.key} title={entry.label} data-reason={entry.key} onClick={() => choose(entry.key)}>
+        {!!groups.length && <div className="mx-chips pf-chips" role="group" aria-label="Filter by reason">
+          <button type="button" className="chip" aria-pressed={!group} onClick={() => selectPage(null, 0)}>All failures <small>{count(total ?? 0)}</small></button>
+          {groups.map(entry => <button key={entry.key} type="button" className="chip" aria-pressed={group?.key === entry.key} title={entry.label} data-reason={entry.key} onClick={() => selectPage(entry, 0)}>
             <span className="pf-chip-label">{entry.label}</span> <small>{count(entry.count)}</small></button>)}
         </div>}
-        {error && <p role="alert">{error}</p>}
+        {reasonList === 'refused' && <div className="pt-notice warn">
+          <p role="alert">MultiWell could not read the failure reasons.</p>
+          <button type="button" className="vs-btn" onClick={reloadReasons}>Reload failure reasons</button>
+        </div>}
+        {reasonList === 'loading' && page && <p role="status">Reading failure reasons…</p>}
+        {error && <div className="pt-notice warn">
+          <p role="alert">{error}</p>
+          <button type="button" className="vs-btn" onClick={reloadPage}>Reload failed items</button>
+        </div>}
         {!page && !error && <p role="status">Reading the failed items…</p>}
         {page && !page.length && <p role="status">No failed items {group ? 'with this reason' : runId ? 'in this run' : 'that have not been done since'}.</p>}
         {page && page.length > 0 && <>
@@ -120,8 +150,8 @@ export function FailuresView({ vault, work, view, back, original, onRetry, onRea
           })}</ol>
         </>}
         <div className="pt-actions">
-          {offset > 0 && <button type="button" onClick={() => setOffset(Math.max(0, offset - PAGE))}>Previous</button>}
-          {page && page.length > 0 && typeof shown === 'number' && offset + page.length < shown && <button type="button" onClick={() => setOffset(offset + page.length)}>Next</button>}
+          {offset > 0 && <button type="button" onClick={() => selectPage(group, Math.max(0, offset - PAGE))}>Previous</button>}
+          {page && page.length > 0 && typeof shown === 'number' && offset + page.length < shown && <button type="button" onClick={() => selectPage(group, offset + page.length)}>Next</button>}
         </div>
       </section>
       <aside className="pt-next" aria-label="Recover this selection" data-part="4">
