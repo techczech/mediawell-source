@@ -190,6 +190,24 @@ class TaskStoreTests(Base):
             with self.assertRaises(TaskError):
                 self.verb('create', spec=bad)
 
+    def test_task_and_archive_kind_validation_keeps_instructions_unchanged(self):
+        saved = self.verb('create', spec=spec())
+        tasks_file = self.record / '_multiwell' / 'tasks.md'
+        before = tasks_file.read_bytes()
+        cases = [
+            ('archiveItems', {'kinds': [['image']]}, 'Choose a kind of file'),
+            ('create', {'spec': spec(scope={'type': 'kind', 'kinds': [{'kind': 'image'}]})},
+             'Choose a kind of file'),
+            ('edit', {'taskId': saved['id'], 'changes': {'output': {'kind': ['description']}}},
+             'Choose what this task makes'),
+        ]
+        for verb, args, message in cases:
+            with self.subTest(verb=verb):
+                with self.assertRaisesRegex(TaskError, message):
+                    self.verb(verb, **args)
+                self.assertEqual(tasks_file.read_bytes(), before)
+        self.assertEqual(self.verb('get', taskId=saved['id']), saved)
+
     def test_two_tasks_do_not_suppress_each_other(self):
         write(self.one, 'a.txt')
         first = self.verb('create', spec=spec())
@@ -199,6 +217,33 @@ class TaskStoreTests(Base):
         self.verb('run', taskId=second['id'])
         self.work()
         self.assertEqual(len(self.store().load(f'{ONE}/a.txt').proposals), 2)
+
+    def test_duplicate_saved_task_or_version_identity_blocks_edit(self):
+        first = self.verb('create', spec=spec())
+        self.verb('create', spec=spec(name='Another task'))
+        path = self.record / '_multiwell/tasks.md'
+        intact = path.read_bytes()
+        store = self.store()
+
+        for duplicate in ('task', 'version'):
+            with self.subTest(duplicate=duplicate):
+                path.write_bytes(intact)
+                file = store.load_vault_file('tasks')
+                original, other = file.meta['entries']
+                if duplicate == 'task':
+                    other['id'] = original['id']
+                else:
+                    version = original['versions'][0]
+                    original['versions'].append(version | {'instruction': 'Different text under the same version'})
+                store.save(file)
+                before = path.read_bytes()
+
+                with self.assertRaisesRegex(TaskError, 'saved tasks could not be read'):
+                    self.verb('edit', taskId=first['id'], changes={'name': 'Changed'})
+                self.assertEqual(path.read_bytes(), before)
+
+        path.write_bytes(intact)
+        self.assertEqual(self.verb('edit', taskId=first['id'], changes={'name': 'Changed'})['name'], 'Changed')
 
     def test_a_damaged_tasks_file_is_refused_and_left_alone(self):
         self.verb('create', spec=spec())

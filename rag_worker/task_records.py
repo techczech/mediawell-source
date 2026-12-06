@@ -10,9 +10,9 @@ from .organisation_store import Organisation
 from . import page_xml_import, task_ledger
 from .task_execution import NOT_READ
 from .recognition import MAX_TEXT as MAX_RECOGNITION_TEXT, READ_TEXT, is_reading_field, page_of_field, reading_field
-from .task_store import TaskError
+from .task_store import TaskError, valid_media_kinds
 from .vault_index import indexes
-from .vault_record import (KIND_EXTENSIONS, MAX_TAG_CHARS, ContainmentError, IndexRow, RecordError, check_rel, kind_for,
+from .vault_record import (MAX_TAG_CHARS, ContainmentError, IndexRow, RecordError, check_rel, kind_for,
                            person_tag_identity)
 
 # Conservative JSON-byte budgets (ASCII escaping is larger than the UTF-8 wire).
@@ -179,7 +179,7 @@ class TaskRecordViews:
         """
         if type(offset) is not int or offset < 0 or tag is not None and (not isinstance(tag, str) or len(tag) > 200):
             raise TaskError('Choose a page and category.')
-        if kinds is not None and (not isinstance(kinds, list) or not kinds or any(kind not in KIND_EXTENSIONS for kind in kinds)):
+        if kinds is not None and not valid_media_kinds(kinds):
             raise TaskError('Choose a kind of file.')
         person_tag = person_tag_identity(tag) if tag else None
         items, categories, unreadable, used = [], set(), 0, 16384 + 128 * 1204

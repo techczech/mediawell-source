@@ -39,6 +39,11 @@ def _text(value, limit, message):
     return clean
 
 
+def valid_media_kinds(kinds):
+    return (isinstance(kinds, list) and bool(kinds)
+            and all(isinstance(kind, str) and kind in KIND_EXTENSIONS for kind in kinds))
+
+
 def clean_scope(scope):
     if not isinstance(scope, dict) or scope.get('type') not in SCOPES:
         raise TaskError('Choose what this task works on.')
@@ -52,7 +57,7 @@ def clean_scope(scope):
             return {'type': kind, 'path': folder}
         if kind == 'kind':
             kinds = scope.get('kinds')
-            if not isinstance(kinds, list) or not kinds or any(k not in KIND_EXTENSIONS for k in kinds):
+            if not valid_media_kinds(kinds):
                 raise TaskError('Choose a kind of file.')
             return {'type': kind, 'kinds': list(dict.fromkeys(kinds))}
         if kind == 'tag':
@@ -103,7 +108,7 @@ def _output(value, task_id):
     """What a task makes, with the record field it goes in. A yes-or-no match belongs to its own
     task; a named field is shared by every task that names it."""
     kind = value.get('kind') if isinstance(value, dict) else None
-    if kind not in OUTPUTS:
+    if not isinstance(kind, str) or kind not in OUTPUTS:
         raise TaskError('Choose what this task makes.')
     frames = _frames(value)
     if kind == 'match':
@@ -154,8 +159,10 @@ def _checked(entry):
         versions = entry['versions']
         good = (isinstance(entry['id'], str) and entry['schedule'] in SCHEDULES and type(entry['review']) is bool and
                 isinstance(entry['name'], str) and isinstance(versions, list) and versions and
-                all(isinstance(v['instruction'], str) and isinstance(v['version'], int) and v['output']['kind'] in OUTPUTS and
-                    isinstance(v['output']['field'], str) and _model(v['model']) for v in versions))
+                all(isinstance(v['instruction'], str) and type(v['version']) is int and v['version'] > 0 and
+                    v['output']['kind'] in OUTPUTS and isinstance(v['output']['field'], str) and
+                    _model(v['model']) for v in versions) and
+                len({v['version'] for v in versions}) == len(versions))
     except (KeyError, TypeError, TaskError):
         good = False
     if not good:
@@ -172,8 +179,12 @@ class TaskStore:
 
     def _file(self):
         file = self.store.load_vault_file('tasks')
+        identities = set()
         for entry in file.meta.get('entries', []):
             _checked(entry)
+            if entry['id'] in identities:
+                raise CorruptRecord('a saved task identity is ambiguous')
+            identities.add(entry['id'])
         return file
 
     def list(self):
