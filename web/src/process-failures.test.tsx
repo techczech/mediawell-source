@@ -219,13 +219,13 @@ async function refreshSelectedReason() {
   if (!refresh) return;
   refresh.click();
 
-  await waitFor(() => !!button('Original changed 200'), 'The refreshed count did not reach the chip');
+  await waitFor(() => !!button('Original changed 200') && firstRowIs('Estuary-1.jpg'), 'The refreshed task page did not load');
   check(same(calls.lists, [scope, scope]), 'Refresh must read the same reason list exactly once');
   check(button('Original changed 200')?.getAttribute('aria-pressed') === 'true', 'Refresh must retain the selected reason');
   check(!button('Next'), 'The refreshed count of 200 must hide Next without reselecting the reason');
   check(readChecks() === 1 && !review().disabled && !retryNotice(), 'A count-only task refresh on a valid page must keep its checks without a notice');
-  check(same(calls.pages, [[...scope, 0, undefined], [...scope, 0, reason], [...scope, 200, reason], [...scope, 0, reason]]),
-    'A count-only task refresh must leave the current rows in place');
+  check(same(calls.pages, [[...scope, 0, undefined], [...scope, 0, reason], [...scope, 200, reason], [...scope, 0, reason], [...scope, 0, reason]]),
+    'A count-only task refresh must reread the current page once');
 }
 
 async function empty(assert: boolean) {
@@ -241,6 +241,182 @@ function deferred<T>() {
   let reject!: (error: Error) => void;
   const promise = new Promise<T>((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
+}
+
+async function refreshWithDepartedCheck(view: ProcessView) {
+  const scope = scopeOf(view);
+  const replacement = deferred<FailedItem[]>();
+  const [departed, remaining, unchecked] = [201, 202, 203].map(index => ({
+    path: `invented/Estuary-${index}.jpg`, kind: 'image', reason,
+  } satisfies FailedItem));
+  let reported = 203;
+  const calls = mount(`refresh-with-departed-check-${scope[0]}`, {
+    page: async ([, , , offset, filter]) => offset === 200
+      ? reported === 203 ? [departed, remaining, unchecked] : replacement.promise
+      : filter === reason ? firstPage : allFirstPage,
+    reasons: async () => [{ reason, count: reported }, { reason: other, count: 1 }],
+  }, 204, view);
+  await waitFor(() => firstRowIs('Caldera.jpg') && !!button('Original changed 203'), 'Initial page did not open');
+  button('Original changed 203')!.click();
+  await waitFor(() => firstRowIs('Estuary-1.jpg') && !!button('Next'), 'The selected first page did not open');
+  button('Next')!.click();
+  await waitFor(() => firstRowIs('Estuary-201.jpg'), 'The selected second page did not open');
+
+  const checkedNames = () => rows().filter(row => row.querySelector('input:checked')).map(row => row.querySelector('.mw-name')?.textContent);
+  rows()[0].querySelector('input')!.click();
+  rows()[1].querySelector('input')!.click();
+  await waitFor(() => readChecks() === 2 && !review().disabled, 'Both original checks were not ready for review');
+  check(same(checkedNames(), ['Estuary-201.jpg', 'Estuary-202.jpg'])
+    && document.querySelector('ol')?.start === 201 && !!button('Previous') && !button('Next'),
+    'The original second page must have both eligible checks and only Previous');
+  review().click();
+  const before = { taskId, runId: view.runId ?? null, paths: [departed.path, remaining.path] };
+  check(same(calls.reviewRequests, [before]), 'The original review must propose both checked paths');
+
+  reported = 202;
+  button('Refresh failure reasons')!.click();
+  await waitFor(() => !!button('Original changed 202'), 'The refreshed chip did not show the new count');
+  await calls.afterReply();
+  const refreshedRead: Read = [...scope, 200, reason];
+  check(same(calls.lists, [scope, scope])
+    && same(calls.pages, [[...scope, 0, undefined], [...scope, 0, reason], refreshedRead, refreshedRead]),
+    'A changed count must reread exactly the same scope, reason and offset once');
+  check(review().disabled, 'Retry review must wait for refreshed rows');
+  review().click();
+  check(same(calls.reviewRequests, [before]), 'A pending row refresh must not open a retry review');
+
+  replacement.resolve([remaining, unchecked]);
+  await calls.afterReply();
+  check(firstRowIs('Estuary-202.jpg') && rows().length === 2
+    && button('Original changed 202')?.getAttribute('aria-pressed') === 'true'
+    && document.querySelector('ol')?.start === 201 && !!button('Previous') && !button('Next'),
+    'The refreshed second page must remove the departed row and retain its filter and page position');
+  check(same(checkedNames(), ['Estuary-202.jpg']) && !review().disabled
+    && !!retryNotice()?.includes('no longer on this page'),
+    'The surviving check must stay selected and the departed check must be visibly cleared');
+  review().click();
+  const after = { ...before, paths: [remaining.path] };
+  check(same(calls.reviewRequests, [before, after]),
+    `The refreshed review must propose only the surviving checked path (received ${JSON.stringify(calls.reviewRequests)})`);
+  check(calls.taskRetries.length === 0 && calls.taskRuns.length === 0, 'Refresh and review must issue zero task retries or runs');
+}
+
+async function refreshRefusalAndRecovery() {
+  const scope = scopeOf(taskView);
+  const [departed, remaining] = firstPage;
+  const sameReasons = deferred<FailureReason[]>();
+  let count = 2;
+  let holdReasons = false;
+  let refuse = false;
+  const calls = mount('refused-count-refresh', {
+    page: async () => {
+      if (refuse) throw new Error('fixture refresh refused');
+      return count === 2 ? [departed, remaining] : [remaining];
+    },
+    reasons: async () => holdReasons ? sameReasons.promise : [{ reason, count }],
+  }, 2);
+  await waitFor(() => rows().length === 2 && !!button('Original changed 2'), 'Initial task rows did not load');
+  button('Original changed 2')!.click();
+  const pageRead: Read = [...scope, 0, reason];
+  await waitFor(() => same(calls.pages.at(-1), pageRead) && rows().length === 2, 'Selected task rows did not load');
+  rows()[0].querySelector('input')!.click();
+  rows()[1].querySelector('input')!.click();
+  await waitFor(() => readChecks() === 2 && !review().disabled, 'Both task checks were not ready');
+
+  holdReasons = true;
+  button('Refresh failure reasons')!.click();
+  await waitFor(() => calls.lists.length === 2, 'Unchanged reason read did not start');
+  check(review().disabled, 'Retry review must wait for the pending count reply');
+  sameReasons.resolve([{ reason, count }, { reason: other, count: 1 }]);
+  await waitFor(() => !!button('All failures 3') && !review().disabled, 'The unchanged selected count did not re-enable review');
+  check(same(calls.pages, [[...scope, 0, undefined], pageRead]) && rows().length === 2 && readChecks() === 2 && !retryNotice(),
+    'An unchanged count must keep the existing rows and checks without another page read');
+
+  holdReasons = false;
+  count = 1;
+  refuse = true;
+  button('Refresh failure reasons')!.click();
+  await waitFor(() => !!button('Reload failed items'), 'A refused refreshed page did not offer a reload');
+  check(same(calls.pages.slice(2), [pageRead]) && !!button('Original changed 1')
+    && rows().length === 0 && review().disabled && alerts().length === 1,
+    'A refused refreshed page must hide stale rows and keep review locked');
+  review().click();
+  check(calls.reviewRequests.length === 0, 'Review must refuse a stale selection after a failed read');
+
+  refuse = false;
+  button('Reload failed items')!.click();
+  await waitFor(() => firstRowIs('Estuary-2.jpg') && !review().disabled, 'Reload did not restore the surviving check');
+  check(same(calls.pages.slice(2), [pageRead, pageRead]) && same(calls.lists, [scope, scope, scope])
+    && alerts().length === 0 && readChecks() === 1 && !!retryNotice()?.includes('no longer on this page'),
+    'Reload must read the same page, clear its refusal, and visibly reconcile the retained checks');
+  review().click();
+  check(same(calls.reviewRequests, [{ taskId, runId: null, paths: [remaining.path] }]),
+    'Review after a refused read and reload must receive only the surviving checked path');
+
+  button('Refresh failure reasons')!.click();
+  await waitFor(() => calls.lists.length === 4 && !review().disabled, 'An unchanged count after recovery did not re-enable review');
+  check(same(calls.pages.slice(2), [pageRead, pageRead]) && firstRowIs('Estuary-2.jpg') && readChecks() === 1,
+    'Compare with the latest count so an unchanged refresh after recovery preserves the page and check');
+
+  count = 2;
+  button('Refresh failure reasons')!.click();
+  await waitFor(() => firstRowIs('Estuary-1.jpg') && !review().disabled, 'The next refresh did not put the departed item back on the page');
+  check(!rows()[0].querySelector('input:checked') && !!rows()[1].querySelector('input:checked') && !retryNotice()
+    && same(calls.pages.slice(2), [pageRead, pageRead, pageRead]),
+    'A removed check must stay cleared even if that item appears on a later read');
+}
+
+async function lateRefreshPage(destination: 'scope' | 'filter' | 'offset') {
+  const stale = deferred<FailedItem[]>();
+  const scope = scopeOf(taskView);
+  const changedScope = scopeOf(runView);
+  const summit = { path: 'invented/Summit.jpg', kind: 'image', reason: other } satisfies FailedItem;
+  let count = 202;
+  const calls = mount(`late-refresh-page-${destination}`, {
+    page: async ([route, , , offset, filter]) => {
+      if (route === 'run' || filter === other) return [summit];
+      if (offset === 200) return count === 202 ? [...secondPage, { ...secondPage[0], path: 'invented/Estuary-202.jpg' }] : stale.promise;
+      return filter === reason ? firstPage : allFirstPage;
+    },
+    reasons: async ([route]) => route === 'run' ? [{ reason: other, count: 1 }] : [{ reason, count }, { reason: other, count: 1 }],
+  }, 203);
+  await waitFor(() => firstRowIs('Caldera.jpg') && !!button('Original changed 202'), 'Initial scope did not load');
+  button('Original changed 202')!.click();
+  await waitFor(() => firstRowIs('Estuary-1.jpg') && !!button('Next'), 'First filtered task page did not load');
+  button('Next')!.click();
+  await waitFor(() => firstRowIs('Estuary-201.jpg'), 'Second filtered task page did not load');
+  rows()[0].querySelector('input')!.click();
+  await waitFor(() => readChecks() === 1, 'Old page could not be checked');
+
+  count = 201;
+  button('Refresh failure reasons')!.click();
+  const staleRead: Read = [...scope, 200, reason];
+  await waitFor(() => calls.pages.filter(read => same(read, staleRead)).length === 2, 'The refreshed second page was not pending');
+
+  let read: Read;
+  if (destination === 'scope') {
+    calls.show(vault, runView);
+    read = [...changedScope, 0, undefined];
+  } else if (destination === 'filter') {
+    button('Original unavailable 1')!.click();
+    read = [...scope, 0, other];
+  } else {
+    button('Previous')!.click();
+    read = [...scope, 0, reason];
+  }
+  const expected = destination === 'offset' ? 'Estuary-1.jpg' : 'Summit.jpg';
+  const chip = destination === 'scope' ? 'All failures 1' : destination === 'filter' ? 'Original unavailable 1' : 'Original changed 201';
+  await waitFor(() => same(calls.pages.at(-1), read) && firstRowIs(expected), 'The new selection did not load');
+  rows()[0].querySelector('input')!.click();
+  await waitFor(() => readChecks() === 1 && !review().disabled, 'The new selection could not be checked');
+
+  if (destination === 'filter') stale.reject(new Error('old filter refresh refused'));
+  else stale.resolve(secondPage);
+  await calls.afterReply();
+  check(firstRowIs(expected) && document.querySelector('ol')?.start === 1 && readChecks() === 1 && !review().disabled
+    && button(chip)?.getAttribute('aria-pressed') === 'true' && !!button('Next') === (destination === 'offset')
+    && alerts().length === 0 && !retryNotice() && same(calls.pages.at(-1), read),
+    `A late refreshed page must leave the new ${destination}, rows and check untouched`);
 }
 
 async function lateRowReplies() {
@@ -346,7 +522,7 @@ async function refreshRunBoundary() {
   refuse = false;
   reportedCount = 201;
   button('Reload failure reasons')!.click();
-  await waitFor(() => !!button('Original changed 201'), 'Retried run reasons did not report the larger count');
+  await waitFor(() => !!button('Original changed 201') && firstRowIs('Estuary-1.jpg'), 'The refreshed run page did not load');
   check(alerts().length === 0 && button('Original changed 201')?.getAttribute('aria-pressed') === 'true' && !!button('Next'),
     'The refreshed count of 201 must offer Next without reselecting the reason');
   check(readChecks() === 1 && !review().disabled && !retryNotice(), 'A count-only run refresh on a valid page must keep its checks without a notice');
@@ -487,6 +663,12 @@ async function checkAll() {
     ['run reason list', () => reasonsRefused(true, runView)],
     ['refresh selected reason', refreshSelectedReason],
     ['refresh run boundary', refreshRunBoundary],
+    ['changed count drops task row', () => refreshWithDepartedCheck(taskView)],
+    ['changed count drops run row', () => refreshWithDepartedCheck(runView)],
+    ['same count and refused refreshed page', refreshRefusalAndRecovery],
+    ['refreshed page superseded by scope', () => lateRefreshPage('scope')],
+    ['refreshed page superseded by filter', () => lateRefreshPage('filter')],
+    ['refreshed page superseded by offset', () => lateRefreshPage('offset')],
     ['refresh grouped task reason', () => refreshGroupedReason(taskView)],
     ['refresh grouped run reason', () => refreshGroupedReason(runView)],
     ['late task refresh in run scope', () => refreshAcrossScopes(taskView, runView, false)],

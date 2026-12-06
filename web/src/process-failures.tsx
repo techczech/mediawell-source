@@ -4,6 +4,7 @@
 // row has its name, its reason and Open original. A reason the engine did not give stays unknown: it reads "Cause not
 // reported". Checking rows counts what is shown and checked; only those go on to Choose files for review, and only
 // what is confirmed there is retried. A change of reason or page clears the checks, so nothing hidden is retried.
+// Refreshing that same page keeps only checks for paths present in the new reply.
 import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
@@ -67,6 +68,15 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const [retryNotice, setRetryNotice] = useState('');
   const currentPageRead = useRef<symbol | null>(null);
+  const acceptPage = useEffectEvent((rows: FailedItem[]) => {
+    const retained = new Set(rows.filter(item => checked.has(item.path)).map(item => item.path));
+    const removed = checked.size - retained.size;
+    if (removed) {
+      setChecked(retained);
+      setRetryNotice(`Retry checks were cleared for ${noun(removed, 'item')} no longer on this page.`);
+    }
+    setPage(rows);
+  });
   useEffect(() => {
     const bridge = taskBridge();
     const filter = filterOf(group);
@@ -75,7 +85,7 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
     if (!read) { setError('The failure list is unavailable in this window.'); return; }
     const request = Symbol();
     currentPageRead.current = request;
-    void read(offset).then(answer => { if (currentPageRead.current === request) setPage(answer.failures); })
+    void read(offset).then(answer => { if (currentPageRead.current === request) acceptPage(answer.failures); })
       .catch(() => { if (currentPageRead.current === request) setError(`MultiWell could not read the failed items ${runId ? 'of this run' : 'of this task'}.`); });
     return () => { currentPageRead.current = null; };
   }, [vault, runId, view.taskId, offset, group, pageAttempt]);
@@ -84,16 +94,20 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
   const shown = group ? groups?.find(entry => entry.key === group.key)?.count : total;
   const kinds = [...new Set((page ?? []).map(item => item.kind).filter(Boolean))] as Kind[];
   const [one, many] = !reading && kinds.length ? unitOf(kinds) : ['item', 'items'];
-  const clearPage = () => {
+  const resetPageRead = () => {
     currentPageRead.current = null; // Supersede the request before React renders the new selection.
     setPage(null);
     setError('');
-    setChecked(new Set());
-    setRetryNotice('');
+  };
+  const reloadPage = () => {
+    resetPageRead();
+    setPageAttempt(attempt => attempt + 1);
   };
   const selectPage = (nextGroup: ReasonGroup | null, nextOffset: number) => {
     if (nextGroup === group && nextOffset === offset) return;
-    clearPage();
+    resetPageRead();
+    setChecked(new Set());
+    setRetryNotice('');
     setGroup(nextGroup);
     setOffset(nextOffset);
   };
@@ -102,13 +116,14 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
     const nextGroup = group ? nextGroups.find(entry => entry.key === group.key) : undefined;
     const filterChanged = group && (!nextGroup || nextGroup.reasons.length !== group.reasons.length
       || !group.reasons.every(reason => nextGroup.reasons.includes(reason)));
+    const nextCount = nextGroup?.count ?? totalOf(nextGroups);
     let cause;
     if (filterChanged) cause = nextGroup ? 'the selected failure reason changed' : 'the selected failure reason is no longer listed';
-    else if (offset > 0 && offset >= (nextGroup?.count ?? totalOf(nextGroups))) cause = 'the previous page is no longer available';
+    else if (offset > 0 && offset >= nextCount) cause = 'the previous page is no longer available';
     if (cause) {
       selectPage(nextGroup ?? null, 0);
       if (checked.size) setRetryNotice(`Retry checks were cleared because ${cause}. Check the items you want to retry, then review them.`);
-    }
+    } else if (groups && nextCount !== shown) reloadPage();
     setReasons({ groups: nextGroups, status: 'ready' });
   });
   // Effect cleanup discards reads belonging to a closed scope.
@@ -121,7 +136,6 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
       .catch(() => { if (current) setReasons(was => ({ ...was, status: 'refused' })); });
     return () => { current = false; };
   }, [vault, runId, view.taskId, reasonAttempt]);
-  const reloadPage = () => { clearPage(); setPageAttempt(attempt => attempt + 1); };
   const reloadReasons = () => {
     setRetryNotice('');
     setReasons(was => ({ ...was, status: 'loading' }));
@@ -132,7 +146,9 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
   const toggle = (path: string) => setChecked(was => { const next = new Set(was); if (next.has(path)) next.delete(path); else next.add(path); return next; });
   const going = !!task?.lastRun && [...ACTIVE, 'queued'].includes(task.lastRun.state);
   const canRetry = !reading && !!onRetry && !!task && work.available && !going && !!taskBridge()?.retryItems;
-  const review = () => { if (canRetry && selected.length) onRetry!({ taskId: task!.id, runId, paths: selected.map(item => item.path) }); };
+  const refreshingReasons = reasonAttempt > 0 && reasonStatus === 'loading';
+  const canReview = canRetry && selected.length > 0 && !work.busy && !refreshingReasons;
+  const review = () => { if (canReview) onRetry!({ taskId: task!.id, runId, paths: selected.map(item => item.path) }); };
   const nameOf = (path: string) => original?.(path)?.name ?? (path.split('/').pop() || path);
 
   return <section className="pt-view pf" aria-label="Failed items" data-failures>
@@ -188,7 +204,7 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
         {last && <p>{last.done ? `${noun(last.done, 'result')} ${last.done === 1 ? 'was' : 'were'} produced in this run; a retry keeps ${last.done === 1 ? 'it' : 'them'}.` : 'No results were produced in this run.'}</p>}
         <p className="pt-big" data-retry-count role="status">{retryCount(selected.length)}</p>
         <div role="status">{retryNotice && <p>{retryNotice}</p>}</div>
-        <button type="button" className="vs-btn pri" data-retry-confirm disabled={!canRetry || !selected.length || !!work.busy} onClick={review}>Review selected retry</button>
+        <button type="button" className="vs-btn pri" data-retry-confirm disabled={!canReview} onClick={review}>Review selected retry</button>
         {going ? <p>{task!.name} is running or waiting to run. Retry when it has finished.</p>
           : <p>Retry runs this task again on the checked items only, after you review them. It does not rerun the whole scope.</p>}
         </>}
