@@ -4,7 +4,7 @@
 // row has its name, its reason and Open original. A reason the engine did not give stays unknown: it reads "Cause not
 // reported". Checking rows counts what is shown and checked; only those go on to Choose files for review, and only
 // what is confirmed there is retried. A change of reason or page clears the checks, so nothing hidden is retried.
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useEffectEvent, useRef, useState } from 'react';
 import type { ModelWork } from './models-session';
 import type { ProcessView } from './process-worklist';
 import type { Original } from './process-triage-queue';
@@ -29,6 +29,7 @@ export function reasonGroups(reasons: FailureReason[]): ReasonGroup[] {
 }
 /** The engine's filter for a chip: one reason as itself, several as a list. */
 export const filterOf = (group: ReasonGroup | null): ReasonFilter | undefined => !group ? undefined : group.reasons.length === 1 ? group.reasons[0] : group.reasons;
+const totalOf = (groups: ReasonGroup[]) => groups.reduce((sum, group) => sum + group.count, 0);
 export const reasonWords = (reason: string | null) => unreported(reason) ? `${NOT_REPORTED}.` : reason!;
 export const retryCount = (n: number) => `${noun(n, 'displayed item')} selected for retry`;
 
@@ -55,7 +56,9 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
   const runId = view.runId ?? null;     // null: the task's outstanding failures
   const last = runId && task?.lastRun && task.lastRun.runId === runId ? task.lastRun : null;
   const lastFailed = runId ? last ? last.failed : null : task?.outstandingFailed ?? null;
-  const [reasonList, setReasonList] = useState<ReasonGroup[] | 'loading' | 'refused'>('loading');
+  const [{ groups, status: reasonStatus }, setReasons] = useState<{
+    groups?: ReasonGroup[]; status: 'loading' | 'ready' | 'refused';
+  }>({ status: 'loading' });
   const [reasonAttempt, setReasonAttempt] = useState(0);
   const [group, setGroup] = useState<ReasonGroup | null>(null);
   const [offset, setOffset] = useState(0);
@@ -63,16 +66,6 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
   const [page, setPage] = useState<FailedItem[] | null>(null), [error, setError] = useState('');
   const [checked, setChecked] = useState<Set<string>>(new Set());
   const currentPageRead = useRef<symbol | null>(null);
-  // Effect cleanup discards reads belonging to a closed scope.
-  useEffect(() => {
-    const bridge = taskBridge();
-    const asked = runId ? bridge?.failureReasons?.(vault, runId) : view.taskId ? bridge?.outstandingReasons?.(vault, view.taskId) : undefined;
-    if (!asked) { setReasonList([]); return; }
-    let current = true;
-    void asked.then(rows => { if (current) setReasonList(reasonGroups(rows)); })
-      .catch(() => { if (current) setReasonList('refused'); });
-    return () => { current = false; };
-  }, [vault, runId, view.taskId, reasonAttempt]);
   useEffect(() => {
     const bridge = taskBridge();
     const filter = filterOf(group);
@@ -86,9 +79,8 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
     return () => { currentPageRead.current = null; };
   }, [vault, runId, view.taskId, offset, group, pageAttempt]);
 
-  const groups = Array.isArray(reasonList) ? reasonList : [];
-  const total = groups.length ? groups.reduce((sum, entry) => sum + entry.count, 0) : lastFailed;
-  const shown = group ? group.count : total;
+  const total = groups ? totalOf(groups) : lastFailed;
+  const shown = group ? groups?.find(entry => entry.key === group.key)?.count : total;
   const kinds = [...new Set((page ?? []).map(item => item.kind).filter(Boolean))] as Kind[];
   const [one, many] = !reading && kinds.length ? unitOf(kinds) : ['item', 'items'];
   const clearPage = () => {
@@ -103,8 +95,31 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
     setGroup(nextGroup);
     setOffset(nextOffset);
   };
+  const acceptReasons = useEffectEvent((nextGroups: ReasonGroup[]) => {
+    // The user may have changed the page or filter while this read was pending.
+    const nextGroup = group ? nextGroups.find(entry => entry.key === group.key) : undefined;
+    const filterChanged = group && (!nextGroup || nextGroup.reasons.length !== group.reasons.length
+      || !group.reasons.every(reason => nextGroup.reasons.includes(reason)));
+    if (filterChanged || (offset > 0 && offset >= (nextGroup?.count ?? totalOf(nextGroups)))) {
+      selectPage(nextGroup ?? null, 0);
+    }
+    setReasons({ groups: nextGroups, status: 'ready' });
+  });
+  // Effect cleanup discards reads belonging to a closed scope.
+  useEffect(() => {
+    const bridge = taskBridge();
+    const asked = runId ? bridge?.failureReasons?.(vault, runId) : view.taskId ? bridge?.outstandingReasons?.(vault, view.taskId) : undefined;
+    if (!asked) { setReasons({ status: 'ready' }); return; }
+    let current = true;
+    void asked.then(rows => { if (current) acceptReasons(reasonGroups(rows)); })
+      .catch(() => { if (current) setReasons(was => ({ ...was, status: 'refused' })); });
+    return () => { current = false; };
+  }, [vault, runId, view.taskId, reasonAttempt]);
   const reloadPage = () => { clearPage(); setPageAttempt(attempt => attempt + 1); };
-  const reloadReasons = () => { setReasonList('loading'); setReasonAttempt(attempt => attempt + 1); };
+  const reloadReasons = () => {
+    setReasons(was => ({ ...was, status: 'loading' }));
+    setReasonAttempt(attempt => attempt + 1);
+  };
   const rows = page ?? [];
   const selected = rows.filter(item => checked.has(item.path));
   const toggle = (path: string) => setChecked(was => { const next = new Set(was); if (next.has(path)) next.delete(path); else next.add(path); return next; });
@@ -118,16 +133,18 @@ function FailureReads({ vault, work, view, back, original, onRetry, onReadText }
     <div className="pt-work">
       <section className="pt-list" aria-label="Failed originals" data-part="3">
         <h3>{total !== null && total !== undefined ? runId ? `${noun(total, one, many)} could not be done in this run` : `${noun(total, one, many)} failed and ${total === 1 ? 'is' : 'are'} not done yet` : 'Items that could not be done'}</h3>
-        {!!groups.length && <div className="mx-chips pf-chips" role="group" aria-label="Filter by reason">
+        {!!groups?.length && <div className="mx-chips pf-chips" role="group" aria-label="Filter by reason">
           <button type="button" className="chip" aria-pressed={!group} onClick={() => selectPage(null, 0)}>All failures <small>{count(total ?? 0)}</small></button>
           {groups.map(entry => <button key={entry.key} type="button" className="chip" aria-pressed={group?.key === entry.key} title={entry.label} data-reason={entry.key} onClick={() => selectPage(entry, 0)}>
             <span className="pf-chip-label">{entry.label}</span> <small>{count(entry.count)}</small></button>)}
         </div>}
-        {reasonList === 'refused' && <div className="pt-notice warn">
-          <p role="alert">MultiWell could not read the failure reasons.</p>
-          <button type="button" className="vs-btn" onClick={reloadReasons}>Reload failure reasons</button>
+        {(groups || reasonStatus === 'refused' || reasonAttempt > 0) && <div className={reasonStatus === 'refused' ? 'pt-notice warn' : 'pt-actions'}>
+          {reasonStatus === 'refused' && <p role="alert">MultiWell could not read the failure reasons.</p>}
+          <button type="button" className="vs-btn" disabled={reasonStatus === 'loading'} onClick={reloadReasons}>
+            {reasonStatus === 'refused' || !groups ? 'Reload failure reasons' : 'Refresh failure reasons'}
+          </button>
         </div>}
-        {reasonList === 'loading' && page && <p role="status">Reading failure reasons…</p>}
+        {reasonStatus === 'loading' && page && <p role="status">Reading failure reasons…</p>}
         {error && <div className="pt-notice warn">
           <p role="alert">{error}</p>
           <button type="button" className="vs-btn" onClick={reloadPage}>Reload failed items</button>
