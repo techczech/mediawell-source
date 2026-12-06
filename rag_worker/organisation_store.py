@@ -185,7 +185,8 @@ def _filter(value):
         shown['category'] = _category(value['category'])
     if 'kinds' in value:
         kinds = value['kinds']
-        if not isinstance(kinds, list) or not kinds or len(kinds) > len(KIND_EXTENSIONS) or any(k not in KIND_EXTENSIONS for k in kinds):
+        if (not isinstance(kinds, list) or not 1 <= len(kinds) <= len(KIND_EXTENSIONS)
+                or any(not isinstance(kind, str) or kind not in KIND_EXTENSIONS for kind in kinds)):
             raise _Malformed('Choose a kind of file.')
         shown['kinds'] = list(dict.fromkeys(kinds))
     return shown

@@ -226,6 +226,27 @@ class OrganisationTests(fixtures.Base):
                 self.assertEqual([item['path'] for item in alternate['items']], [different])
                 self.assertEqual({file: file.read_bytes() for file in files}, before)
 
+    def test_nested_invalid_media_kind_refuses_read_and_write_without_changing_saved_file(self):
+        saved = self.verb('saveOrganisation', entry=gallery(), revision=None)
+        good = self.file.read_bytes()
+        with self.assertRaisesRegex(TaskError, 'Choose a kind of file'):
+            self.verb('saveOrganisation', entry=gallery(filter={'kinds': [{'kind': 'image'}]}),
+                      revision=saved['revision'])
+        self.assertEqual(self.file.read_bytes(), good)
+
+        store = self.store()
+        previous = store.load_vault_file('selections')
+        previous.meta['entries'][0]['filter']['kinds'] = [['image']]
+        store.save(previous)
+        damaged = self.file.read_bytes()
+        for verb, args in [('organisations', {}),
+                           ('saveOrganisation', {'entry': gallery(), 'revision': previous._base})]:
+            with self.subTest(verb=verb):
+                with self.assertRaises(TaskError) as caught:
+                    self.verb(verb, **args)
+                self.assertEqual(str(caught.exception), UNREADABLE)
+                self.assertEqual(self.file.read_bytes(), damaged)
+
     def test_selection_survives_a_legacy_organisation_write(self):
         saved = self.verb('saveOrganisation', entry=gallery(), revision=None)
         picture = self.recorded()
