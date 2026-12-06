@@ -126,12 +126,30 @@ def inspect_progress(result_id):
     return json.loads(row[0])
 
 
+def _invalid_constant(value):
+    raise ValueError(f'Invalid JSON constant: {value}')
+
+
 def recover_results():
     with database() as db:
         migrate_research(db)
-        rows = db.execute("SELECT result FROM research_operations WHERE state IN ('queued','running')").fetchall()
+        rows = db.execute("SELECT id,result FROM research_operations WHERE state IN ('queued','running')").fetchall()
     for row in rows:
-        value = json.loads(row['result'])
+        try:
+            value = json.loads(row['result'], parse_constant=_invalid_constant)
+        except (TypeError, ValueError, RecursionError):
+            continue
+        if not isinstance(value, dict) or value.get('id') != row['id']:
+            continue
+        judgements = value.get('judgements', [])
+        if not isinstance(judgements, list) or any(
+            not isinstance(item, dict) or not isinstance(item.get('id'), str) for item in judgements
+        ):
+            continue
         value.update(state='interrupted', message='Research was interrupted. Resume to reuse completed judgements after checking the original scope and destination.')
-        # Old-layout headers still carry their readings; save_result moves them.
-        save_result(value)
+        try:
+            # Old-layout headers still carry their readings; save_result moves them.
+            save_result(value)
+        except (UnicodeEncodeError, RecursionError):
+            # A parsed row can still fail UTF-8 binding or re-encoding.
+            continue
