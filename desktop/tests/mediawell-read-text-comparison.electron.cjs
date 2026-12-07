@@ -610,10 +610,10 @@ seed_records(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], int(sys.argv[6])
   assert.deepEqual(await fs.readFile(path.join(originals, 'sample.png')), photo);
   assert.deepEqual(questions.map(question => question.message), [
     'Turn off Local only for Reading fixture?',
-    ...[1, 1, 2, 2, 2, 2, 1, 1].map(desk => `Send sample.png to Fixture desk ${desk}?`),
+    ...[1, 1, 2, 2, 2, 1, 1].map(desk => `Send sample.png to Fixture desk ${desk}?`),
   ]);
   assert.ok(questions.slice(1).every(question => question.detail.includes('This address is on this Mac. MultiWell cannot see what the server does with the page, so it asks as it does for any other server.')));
-  assert.deepEqual(questions.slice(1).map(question => question.detail.includes('previously, for the sample')), [false, false, false, false, false, true, false, false]);
+  assert.ok(questions.slice(1).every(question => !question.detail.includes('previously, for the sample')));
   await until(`(() => {
     const toggle = [...document.querySelectorAll('label input[type=checkbox]')]
       .find(input => input.closest('label').textContent.trim() === 'Local only');
