@@ -1,0 +1,57 @@
+name: Hosted tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  engine:
+    name: Python engine
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          enable-cache: false
+      - name: Stage media tools
+        run: |
+          if ! command -v ffmpeg >/dev/null || ! command -v ffprobe >/dev/null; then
+            brew install ffmpeg
+          fi
+          mkdir -p desktop/resources/runtime/bin
+          ln -s "$(command -v ffmpeg)" desktop/resources/runtime/bin/ffmpeg
+          ln -s "$(command -v ffprobe)" desktop/resources/runtime/bin/ffprobe
+      - name: Install locked Python dependencies
+        run: uv sync --locked --python 3.13
+      - name: Install desktop broker dependencies
+        run: npm ci --ignore-scripts --omit=dev
+      - name: Run engine tests
+        env:
+          HF_HUB_OFFLINE: '1'
+        run: .venv/bin/python scripts/run_engine_tests.py --staged
+
+  desktop:
+    name: Desktop unit tests
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: Install locked Node dependencies
+        run: npm ci --ignore-scripts
+      - name: Run desktop unit tests
+        run: npm run test:unit
