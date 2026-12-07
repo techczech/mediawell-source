@@ -1,5 +1,5 @@
 // Isolated browser fixture: all API and native interactions are synthetic, never forwarded.
-// Open /src/archive-desktop.test.html; ?demo=1 exercises the unbridged web UI.
+// Bundled by the Electron shell test; ?demo=1 exercises the unbridged web UI.
 import { createRoot } from 'react-dom/client';
 import App from './session-app';
 import { inferenceInput, type DesktopState } from './archive-desktop-api';

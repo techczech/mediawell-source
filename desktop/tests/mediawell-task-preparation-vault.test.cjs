@@ -2,7 +2,7 @@
 // Preparing exactly what one vault task needs (mediawell-runtime-setup.mjs vaultTaskBinding). The task is read
 // through main's real task authority (mediawell-tasks.mjs) over a synthetic engine answer and a synthetic vault
 // store, so the grant checks are the shipped ones. No Python, no package, no model and no network: the
-// preparation itself is stubbed at its record boundary, as in mediawell-task-preparation-lifecycle.test.cjs.
+// preparation itself is stubbed at its record boundary.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');

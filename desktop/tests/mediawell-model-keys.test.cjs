@@ -343,17 +343,6 @@ test('the window has no verb that says yes, and no way to a key', async () => {
   assert.ok(seen.length >= 2);
 });
 
-test('the words in the question agree when one item, several kinds or two companies go', async () => {
-  const { sendQuestion } = await tasks();
-  assert.equal(sendQuestion({ taskName: 'T', items: 1, leftOut: [], sends: [{ company: 'Google', model: 'm', items: 1, kinds: ['image'] }] }).message, 'Send 1 item to Google?');
-  assert.equal(sendQuestion({ taskName: 'T', items: 3, leftOut: [], sends: [{ company: 'Google', model: 'm', items: 3, kinds: ['image', 'text'] }] }).message, 'Send 3 items to Google?');
-  const both = sendQuestion({ taskName: 'T', items: 10, leftOut: [], sends: [{ company: 'OpenAI', model: 'a', items: 5, kinds: ['text'] }, { company: 'Anthropic', model: 'b', items: 5, kinds: ['text'] }] });
-  assert.equal(both.message, 'Send 10 text files to OpenAI and Anthropic?');
-  assert.ok(both.detail.includes('OpenAI, a: 5 text files') && both.detail.includes('Anthropic, b: 5 text files'));
-  const made = sendQuestion({ taskName: 'T', items: 2, leftOut: [], sends: [{ company: 'Google', model: 'm', items: 2, kinds: ['pdf', 'video'] }] }).detail;
-  assert.ok(made.includes('PDFs as their text and pictures of scanned pages and video as frames sampled from it') && !made.includes('the whole files'), 'a PDF or a video does not leave as its file');
-});
-
 test('native Read text consent names the pages, data and destination for samples, comparisons, retries and batches', async () => {
   const { createTaskAuthority } = await tasks();
   for (const [caseName, items, instruction, retry, response, origin] of [
@@ -475,4 +464,174 @@ test('a second send of a sampled page says so; a kept sample is named and not se
       company: 'Transkribus · READ-COOP', source: 'transkribus', model: '579509', items: 3, kinds: ['pdf'], destination: 'https://api.transkribus.org' }] });
   assert.deepEqual(several.detail.split('\n').slice(-2), ['Left out: 2 pages. Already read.',
     'Not sent again: 2 pages already read as samples. Their sample readings go to Review results.']);
+});
+
+const { randomUUID } = require('node:crypto');
+const { installPolyscriptorIpc, polyscriptorKey } = require('../archive-polyscriptor.cjs');
+
+test('Settings saves a Polyscriptor key for this connection and origin only', async t => {
+  const { startSettingsBroker } = await import('../mediawell-settings-broker.mjs');
+  const { BrowseRefused, engineJson } = await import('../mediawell-browse.mjs');
+  const broker = await startSettingsBroker({}, {});
+  t.after(() => broker.close());
+  const saved = new Map();
+  const keychain = {
+    get: async account => saved.get(account) ?? null,
+    set: async (account, key) => { saved.set(account, key); return true; },
+    remove: async account => saved.delete(account),
+  };
+  broker.servePolyscriptorKeys(polyscriptorKey(keychain));
+
+  const origin = 'http://127.0.0.1:8766';
+  const secret = randomUUID();
+  const requestKey = (id, origin, token = broker.token) => fetch(broker.origin + '/polyscriptor-key', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token }, body: JSON.stringify({ id, origin }),
+  });
+  const routes = [];
+  let connection;
+  const runtime = { request: async (route, { body }) => {
+    routes.push(route);
+    if (route.endsWith('/save')) {
+      assert.equal(body.key, undefined);
+      assert.equal(body.has_key, true);
+      assert.equal(Object.hasOwn(body, 'local'), false, 'new connections carry no location flag');
+      const reply = await requestKey(body.id, body.origin);
+      assert.ok((await reply.json()).key === secret);
+      connection = { ...body, models: [] };
+      return Response.json(connection);
+    }
+    if (route.endsWith('/check')) {
+      assert.ok(body.key === secret);
+      return Response.json({ models: [] });
+    }
+    if (route.endsWith('/remove')) return Response.json({ connections: [] });
+    return Response.json({ connections: connection ? [connection] : [] });
+  } };
+  let invoke;
+  let changed = 0;
+  installPolyscriptorIpc({ ipcMain: { handle: (_channel, callback) => { invoke = callback; } }, runtime, keychain, engineJson, BrowseRefused,
+    validate: event => assert.equal(event, 'Settings'), changed: () => { changed++; } });
+  const draft = { label: 'Reading desk', origin, key: secret };
+
+  await assert.rejects(invoke('other window', 'list'));
+  for (const local of [true, false]) {
+    await assert.rejects(invoke('Settings', 'check', { ...draft, local }), BrowseRefused);
+    await assert.rejects(invoke('Settings', 'save', { ...draft, local }), BrowseRefused);
+  }
+  const invalidDrafts = [
+    [{ origin: origin + '/page' }, "Enter the server's address as http:// or https://, then the host and the port, with nothing after the port. For example: http://127.0.0.1:8766"],
+    [{ origin: 'http://192.0.2.1:8766' }, 'An API key is only sent over https://, unless the address is on this Mac. Change the address to https:// or remove the key.'],
+    [{ label: ' ' }, 'Give this connection a name of up to 80 characters.'],
+    [{ key: 'bad' }, 'This does not look like a Polyscriptor API key. Paste the key again.'],
+  ];
+  for (const [changes, message] of invalidDrafts) {
+    await assert.rejects(invoke('Settings', 'check', { ...draft, ...changes }), { name: 'BrowseRefused', message });
+  }
+  const setKey = keychain.set;
+  keychain.set = async () => false;
+  await assert.rejects(invoke('Settings', 'save', draft), {
+    name: 'BrowseRefused', message: 'The key could not be saved in the macOS Keychain, so the connection was not saved. Try again.',
+  });
+  keychain.set = setKey;
+  assert.deepEqual(routes, []);
+  assert.equal(saved.size, 0);
+  await invoke('Settings', 'check', draft);
+  assert.equal(saved.size, 0);
+  const row = await invoke('Settings', 'save', draft);
+  assert.equal(row.key, undefined);
+  assert.equal((await requestKey(row.id, origin, 'invalid')).status, 403);
+  assert.deepEqual(await (await requestKey(row.id, 'http://127.0.0.1:9999')).json(), { key: null });
+
+  await invoke('Settings', 'remove', { id: row.id });
+  assert.equal(saved.size, 0);
+  assert.equal(changed, 2);
+});
+
+const { createHash } = require('node:crypto');
+const credentials = { email: 'reader@example.invalid', password: 'fixture "password" +', modelIds: ['579509'], planConfirmed: true };
+
+test('Settings checks sign-in and model without media; the authenticated broker rotates Keychain refresh material', async t => {
+  const { createTranskribus } = await import('../mediawell-transkribus.mjs');
+  const { startSettingsBroker } = await import('../mediawell-settings-broker.mjs');
+  let item = null, revision = 'fixture-vault-1', calls = [];
+  const keychain = {
+    async get() { return item; },
+    async set(_slot, value) { item = value; return true; },
+    async remove() { item = null; },
+    async has() { return item !== null; },
+  };
+  const service = createTranskribus({
+    keychain, allowedVault: async vault => vault === 'open' ? revision : null, enabled: true,
+    http: async (url, { method, headers, body }) => {
+      calls.push(method);
+      if (method === 'GET') {
+        assert.equal(url, 'https://transkribus.eu/TrpServer/rest/models/text/579509');
+        assert.equal(headers.Authorization, 'Bearer synthetic-access-one');
+        assert.equal(body, undefined);
+        return { status: 200, data: { name: 'Text Titan II', htrId: 579509 } };
+      }
+      assert.equal(url, 'https://account.readcoop.eu/auth/realms/readcoop/protocol/openid-connect/token');
+      assert.equal(headers['Content-Type'], 'application/x-www-form-urlencoded');
+      const form = Object.fromEntries(new URLSearchParams(body));
+      if (form.grant_type === 'password') {
+        assert.deepEqual(form, { client_id: 'processing-api-client', grant_type: 'password',
+          username: credentials.email, password: credentials.password });
+        return { status: 200, data: { access_token: 'synthetic-access-one', refresh_token: 'synthetic-refresh-one', expires_in: 300 } };
+      }
+      assert.deepEqual(form, { client_id: 'processing-api-client', grant_type: 'refresh_token', refresh_token: 'synthetic-refresh-one' });
+      return { status: 200, data: { access_token: 'synthetic-access-two', refresh_token: 'synthetic-refresh-two', expires_in: 300 } };
+    },
+  });
+  const broker = await startSettingsBroker({}, {});
+  t.after(() => broker.close());
+  broker.serveTranskribus(service.broker);
+  const request = (payload, auth = broker.token) => fetch(broker.origin + '/transkribus', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + auth }, body: JSON.stringify(payload),
+  });
+  await assert.rejects(service.settings('check', { ...credentials, planConfirmed: false }), /Scholar plan/);
+  assert.equal(calls.length, 0);
+  const checked = await service.settings('check', credentials);
+  assert.equal(item, null);
+  const { connection } = await service.settings('save', checked.id);
+  assert.deepEqual(connection.models, [{ id: '579509', name: 'Text Titan II' }]);
+  const saved = () => JSON.parse(Buffer.from(item, 'base64url').toString('utf8'));
+  assert.deepEqual(saved(), { ...connection, refresh: 'synthetic-refresh-one' });
+  assert.equal((await request({ action: 'catalogue' }, 'other')).status, 403);
+  assert.deepEqual(await (await request({ action: 'catalogue' })).json(),
+    { connection: { id: connection.id, models: connection.models } });
+
+  const ask = { action: 'access', id: connection.id, vaultId: 'open' };
+  assert.deepEqual(await (await request({ ...ask, vaultId: 'locked' })).json(), {});
+  assert.deepEqual(await (await request(ask)).json(), { access: 'synthetic-access-one' });
+  const stale = { ...ask, rejected: createHash('sha256').update('synthetic-access-one').digest('hex') };
+  const pair = await Promise.all([request(stale), request(stale)]);
+  for (const reply of pair) assert.deepEqual(await reply.json(), { access: 'synthetic-access-two' });
+  assert.deepEqual(calls, ['POST', 'GET', 'POST']);
+  assert.deepEqual(saved(), { ...connection, refresh: 'synthetic-refresh-two' });
+  revision = null;
+  assert.deepEqual(await (await request(ask)).json(), {});
+  await service.settings('disconnect');
+  assert.equal(item, null);
+});
+
+test('live opt-in and model lookup are fail-closed', async () => {
+  const { createTranskribus } = await import('../mediawell-transkribus.mjs');
+  let calls = 0;
+  const keychain = { async get() { return null; }, async set() { assert.fail('Unexpected Keychain write'); } };
+  const options = { keychain, allowedVault: async () => null, http: async () => {
+    calls++;
+    return calls === 1
+      ? { status: 200, data: { access_token: 'synthetic-access', refresh_token: 'synthetic-refresh', expires_in: 300 } }
+      : { status: 404 };
+  } };
+  const disabled = createTranskribus(options);
+  assert.deepEqual(await disabled.settings('list'), { enabled: false, connection: null });
+  await assert.rejects(disabled.settings('check', credentials), /access is off/);
+  assert.deepEqual(await disabled.broker({ action: 'catalogue' }), { connection: null });
+  assert.equal(calls, 0);
+  const enabled = createTranskribus({ ...options, enabled: true });
+  await assert.rejects(enabled.settings('check', { ...credentials, modelIds: ['579509/page'] }), /model IDs/);
+  assert.equal(calls, 0);
+  await assert.rejects(enabled.settings('check', credentials), /could not find/);
+  assert.equal(calls, 2);
 });

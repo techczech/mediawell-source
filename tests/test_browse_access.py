@@ -1144,5 +1144,114 @@ class EngineRouteTests(unittest.TestCase):
         ''')
 
 
+def picture(fmt, **options):
+    import io
+    from PIL import Image
+    out = io.BytesIO()
+    Image.new('RGB', (12, 9), 'teal').save(out, format=fmt, **options)
+    return out.getvalue()
+
+
+
+class ContentValidationTests(BrowseFixture):
+    REFUSED = {
+        'html.png': b'<!doctype html><script>alert(1)</script>',
+        'program.mp4': b'#!/bin/sh\nexit 0\n',
+        'macho.mp4': b'\xcf\xfa\xed\xfe\x0c\x00\x00\x01' + b'\x00' * 64,
+        'elf.mp3': b'\x7fELF\x02\x01\x01' + b'\x00' * 64,
+        'script.wav': b'<script>fetch("/")</script>',
+        'padded.webm': b'<html><body>' + b' ' * 9000,
+        'picture-named.mp4': None,
+        'sound-named.mp4': None,
+        'still.mp4': b'\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic'.ljust(6000, b'\x00'),
+        'tagged-html.mp3': b'ID3\x03\x00\x00\x00\x00\x00\x10' + b'\x00' * 16 + b'<script>alert(1)</script>' + b' ' * 6000,
+    }
+
+    def setUp(self):
+        super().setUp()
+        bad = self.root / 'bad'
+        bad.mkdir()
+        for name, content in self.REFUSED.items():
+            if content is None:
+                content = picture('PNG') if name.startswith('picture') else wav_bytes()
+            (bad / name).write_bytes(content)
+        (bad / 'program.mp4').chmod(0o700)
+        self.location = self.grant()['locationId']
+        self.complete(self.location)
+        self.found = {item['name']: item for item in self.items(self.location) if item['folder'] == 'bad'}
+
+    def ref(self, name):
+        item = self.found[name]
+        return item['locationId'], item['itemId'], item['revision']
+
+    def test_disguised_html_and_executables_are_refused_at_every_offset(self):
+        from rag_worker.browse_locations import BrowseError
+        for name in self.REFUSED:
+            size = (self.root / 'bad' / name).stat().st_size
+            for offset in sorted({0, 16, max(0, size - 4)}):
+                with self.subTest(name=name, offset=offset):
+                    with self.assertRaises(BrowseError) as caught:
+                        self.sources.read(*self.ref(name), offset, 1024)
+                    self.assertEqual(caught.exception.status, 415)
+
+
+
+class RaceEvidenceTests(BrowseFixture):
+    """Substitution inside the stat/open window: may be opened, is never read."""
+
+    def _race(self, swap_name, swap, flags=None):
+        from rag_worker import source_handles
+        from rag_worker.browse_locations import BrowseError
+        location = self.grant()['locationId']
+        self.complete(location)
+        item = self.by_name(location)['photo.png']
+        real_open, real_read, opened, read, state = source_handles._openat, source_handles._pread, [], [], {}
+
+        def openat(name, open_flags, dir_fd):
+            if name == swap_name and (flags is None or open_flags == flags) and not state:
+                swap()
+                state['swapped'] = True
+            fd = real_open(name, open_flags, dir_fd)
+            opened.append(identity_fd(fd))
+            return fd
+
+        def pread(fd, size, offset):
+            read.append(identity_fd(fd))
+            return real_read(fd, size, offset)
+
+        def identity_fd(fd):
+            st = os.fstat(fd)
+            return (st.st_dev, st.st_ino)
+
+        descriptors = len(os.listdir('/dev/fd'))
+        with patch.object(source_handles, '_openat', openat), patch.object(source_handles, '_pread', pread):
+            with self.assertRaises(BrowseError) as caught:
+                self.sources.read(item['locationId'], item['itemId'], item['revision'], 0, 64)
+        self.assertTrue(state)
+        self.assertEqual(caught.exception.status, 409)
+        self.assertNotIn(self.sentinel_id, read, 'the substituted sentinel was read')
+        self.assertEqual(len(os.listdir('/dev/fd')), descriptors, 'a substituted descriptor was left open')
+        return opened
+
+    def test_leaf_substituted_between_stat_and_open_is_refused_before_any_read(self):
+        from rag_worker import source_handles
+        album = self.root / 'album'
+
+        def swap():
+            (album / 'photo.png').rename(self.base / 'original.png')
+            self.sentinel.rename(album / 'photo.png')
+
+        self._race('photo.png', swap, source_handles.FILE_FLAGS)
+        self.assertEqual((album / 'photo.png').read_bytes(), SENTINEL)
+
+    def test_folder_substituted_between_stat_and_open_is_refused_before_any_read(self):
+        def swap():
+            (self.root / 'album').rename(self.base / 'original-album')
+            self.outside.rename(self.root / 'album')
+
+        self._race('album', swap)
+        self.assertEqual((self.root / 'album' / 'photo.png').read_bytes(), SENTINEL)
+
+
 if __name__ == '__main__':
     unittest.main()

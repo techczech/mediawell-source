@@ -1,5 +1,5 @@
 // A vault's saved organisation in the window (organise-view.tsx): what is saved, its revision, and the verbs that
-// change it. Kept apart so it runs with plain fakes (desktop/tests/mediawell-organise-state.test.cjs).
+// change it. Kept apart so it runs with plain fakes.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { taskBridge, type Organisation, type OrganisationDraft, type Organisations } from './tasks-api';
 import { vaultRefusal } from './vault-api';

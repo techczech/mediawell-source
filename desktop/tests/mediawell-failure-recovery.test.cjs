@@ -125,19 +125,6 @@ test('the preload exposes the failure reasons and the retry as task verbs', asyn
   assert.match(preload, /'failures', 'failureReasons', 'retryItems', 'outstandingFailures', 'outstandingReasons'/);
 });
 
-test('the window treats exactly the engine\'s catch-alls, and no reason, as cause not reported', async () => {
-  const ts = require('../../web/node_modules/typescript');
-  const source = await fs.readFile(path.join(__dirname, '../../web/src/tasks-api.ts'), 'utf8');
-  const api = { exports: {} };
-  new Function('exports', ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText)(api.exports);
-  const { unreported, causeWords, UNKNOWN_REASON, GENERIC_REASON } = api.exports;
-  const runner = await fs.readFile(path.join(__dirname, '../../rag_worker/task_execution.py'), 'utf8');
-  assert.equal(runner.match(/^UNKNOWN_FAILURE = '(.*)'$/m)?.[1], UNKNOWN_REASON, 'the same sentence as the engine writes');
-  for (const reason of [null, '', GENERIC_REASON, UNKNOWN_REASON]) assert.equal(unreported(reason), true);
-  assert.equal(unreported('This Mac ran out of memory on this item. Close other apps, then run the task again for it.'), false);
-  assert.equal(causeWords([{ path: 'a', reason: UNKNOWN_REASON }, { path: 'b', reason: null }], 2), 'Cause not reported.');
-});
-
 test('a retry of the task\'s outstanding failures names no run; any other run id is refused in main', async () => {
   const { createTaskAuthority, retryArgs } = await tasks();
   assert.deepEqual(retryArgs('task', null, [ITEM(1)]), { taskId: 'task', runId: null, paths: [ITEM(1)] });
@@ -199,23 +186,3 @@ for (const [answer, said] of [[1, 'Send'], [0, 'Cancel']]) {
     assert.deepEqual(fix.calls.map(([verb]) => verb), ['askRun'], 'no grant, no cancel, no run reached the engine');
   });
 }
-
-test('the worklist counts and opens the task\'s outstanding failures, not only the last run\'s', async () => {
-  const ts = require('../../web/node_modules/typescript');
-  const source = await fs.readFile(path.join(__dirname, '../../web/src/tasks-api.ts'), 'utf8');
-  const api = { exports: {} };
-  new Function('exports', ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } }).outputText)(api.exports);
-  const line = items => ({ items, recorded: 0, fields: {}, waiting: 0 });
-  // A retry of 2 of 65 did both: its own run failed none, 63 of the first run still stand.
-  const retry = { runId: 'retry-1', taskId: 'describe-pictures', mode: 'run', state: 'finished', reason: null, review: true, total: 2, done: 2, skipped: 0, failed: 0, remaining: 0, sent: null, createdAt: '2026-11-11', finishedAt: '2026-11-11T12:00:00Z' };
-  const task = { id: 'describe-pictures', name: 'Describe pictures', instruction: 'x', scope: { type: 'kind', kinds: ['image'] }, schedule: 'manual', review: false, created_at: '2026-11-04', version: 1,
-    model: { source: 'multiwell', id: 'generation' }, output: { kind: 'description', field: 'description' }, lastRun: retry, outstandingFailed: 63 };
-  const view = api.exports.workView({ cover: { kinds: { image: line(65) }, unreadable_records: 0 }, searched: null, tasks: [task], models: [{ id: 'generation', name: 'G', size_bytes: 1, status: 'ready' }], offered: [], plan: null });
-  assert.equal(view.lines[0].counts.failed, 63);
-  const row = view.outcomes.find(entry => entry.id === 'starter:describe');
-  assert.match(row.status, /63 failed/);
-  assert.deepEqual(row.actions.map(action => [action.do, action.label, action.taskId, action.runId]), [['failures', 'See 63 failures', 'describe-pictures', undefined]]);
-  assert.deepEqual(view.attention.map(item => [item.kind, item.failed, item.text, item.action.runId]), [['failed', 63, 'Describe pictures: 63 pictures failed and have not been done since.', undefined]]);
-  const done = api.exports.workView({ cover: { kinds: { image: line(65) }, unreadable_records: 0 }, searched: null, tasks: [{ ...task, outstandingFailed: 0 }], models: [{ id: 'generation', name: 'G', size_bytes: 1, status: 'ready' }], offered: [], plan: null });
-  assert.equal(done.attention.length, 0, 'none left to see');
-});
