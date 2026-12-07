@@ -4,6 +4,7 @@ import json
 from contextlib import nullcontext
 import os
 from pathlib import Path
+import re
 import threading
 from typing import Literal
 import time
@@ -53,17 +54,22 @@ async def lifespan(app):
 app = FastAPI(title="Session Search", lifespan=lifespan, docs_url=None, redoc_url=None,
               telemetry={"auto_configure": False, "tracing": False, "metrics": False,
                          "logs": False, "operation_spans": False})
-# This deployment has one explicitly authorised tailnet endpoint. Do not trust
-# arbitrary *.ts.net hosts or derive trusted origins from request headers.
-TAILNET_HOST = "demo.example-tailnet.ts.net"
-TAILNET_ORIGIN = f"http://{TAILNET_HOST}:8765"
+# Allow only an explicitly configured private host and its exact origin.
+TAILNET_HOST = os.environ.get("SESSION_SEARCH_TAILNET_HOST", "").lower() if not DESKTOP else ""
+if TAILNET_HOST and not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2}ts\.net", TAILNET_HOST):
+    raise RuntimeError("SESSION_SEARCH_TAILNET_HOST must be a single Tailscale hostname")
+demo_hosts = ["127.0.0.1", "localhost", "testserver"]
+demo_origins = {"http://127.0.0.1:8765", "http://localhost:8765"}
+if TAILNET_HOST:
+    demo_hosts.append(TAILNET_HOST)
+    demo_origins.add(f"http://{TAILNET_HOST}:8765")
 if DESKTOP:
     from .request_security import PrivateRequestMiddleware
     app.add_middleware(PrivateRequestMiddleware, token=_token,
                        hosts={f"127.0.0.1:{PORT}", f"localhost:{PORT}"},
                        origins={f"http://127.0.0.1:{PORT}", f"http://localhost:{PORT}"})
 else:
-    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver", TAILNET_HOST])
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=demo_hosts)
 app.add_middleware(VaultScope)
 _inference_slots = threading.BoundedSemaphore(2)
 
@@ -71,7 +77,7 @@ _inference_slots = threading.BoundedSemaphore(2)
 @app.middleware("http")
 async def privacy_headers(request: Request, call_next):
     origin = request.headers.get("origin")
-    if not DESKTOP and origin and origin not in ("http://127.0.0.1:8765", "http://localhost:8765", TAILNET_ORIGIN):
+    if not DESKTOP and origin and origin not in demo_origins:
         return JSONResponse({"detail": "Open the app from its local or configured Tailscale address."}, status_code=403)
     try:
         response = await call_next(request)

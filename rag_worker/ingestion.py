@@ -6,11 +6,12 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
 
-from .storage import ASR_MODEL, DATA, DESKTOP, ROOT, database, initialise, progress, write_json
+from .storage import ASR_MODEL, DATA, DESKTOP, database, initialise, progress, write_json
 
 
 def probe(path):
@@ -24,13 +25,34 @@ def probe(path):
             any(s["codec_type"] == "audio" for s in info["streams"]))
 
 
+def configured_seed():
+    raw_media = os.environ.get("SESSION_SEARCH_SEED_MEDIA", "")
+    if DESKTOP or not raw_media:
+        return None
+    seed_id = os.environ.get("SESSION_SEARCH_SEED_ID", "seed-recording")
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", seed_id):
+        raise ValueError("SESSION_SEARCH_SEED_ID must contain only letters, digits, underscores or hyphens")
+    media = Path(raw_media).expanduser().resolve()
+    if media.suffix.lower() != ".mp4" or not media.is_file():
+        raise ValueError("SESSION_SEARCH_SEED_MEDIA must name an existing MP4 recording")
+    raw_transcript = os.environ.get("SESSION_SEARCH_SEED_TRANSCRIPT", "")
+    transcript = Path(raw_transcript).expanduser().resolve() if raw_transcript else None
+    return seed_id, media, transcript
+
+
 def catalogue():
     initialise()
-    original = ROOT.parent / "example-recording/recordings/recording-example-recording.mp4"
-    with original.open("rb") as stream:
-        sha = hashlib.file_digest(stream, "sha256").hexdigest()
-    entries = [{"id": "example-recording", "name": "Example recording",
-                "path": str(original), "sha256": sha}]
+    entries = []
+    seed = configured_seed()
+    if seed:
+        seed_id, media, _ = seed
+        with media.open("rb") as stream:
+            sha = hashlib.file_digest(stream, "sha256").hexdigest()
+        with database() as db:
+            existing = db.execute("SELECT path, sha256 FROM recordings WHERE id=?", (seed_id,)).fetchone()
+        if existing and (Path(existing["path"]).resolve() != media or existing["sha256"] != sha):
+            raise ValueError("SESSION_SEARCH_SEED_ID already identifies a different recording")
+        entries.append({"id": seed_id, "name": media.name, "path": str(media), "sha256": sha})
     recovery = DATA / "manifest-recovered-recordings.json"
     if recovery.exists():
         entries += json.loads(recovery.read_text())["entries"]
@@ -63,6 +85,7 @@ def catalogue():
     with database() as db:
         stats = dict(db.execute("SELECT count(*) recordings, round(sum(duration)/3600,2) hours FROM recordings").fetchone())
     print(json.dumps(stats), flush=True)
+    return seed[0] if seed else None
 
 
 def chunk_cues(cues, duration, target=30.0, tokenised=False):
@@ -137,6 +160,7 @@ def _transcribe(recording, asr, bound, cancelled):
     cached = read_cached_transcript(path, recording["sha256"])
     if cached is not None:
         return cached
+    seed = configured_seed() if not bound and recording["has_audio"] else None
     if not recording["has_audio"]:
         cues = []
         engine = "No audio track — visual index only"
@@ -153,12 +177,11 @@ def _transcribe(recording, asr, bound, cancelled):
         cues = checked(recording, lambda pcm: [dict(start=float(t.start), end=float(t.end), text=t.text)
                        for t in pcm_tokens(asr[0], pcm)], cancelled=cancelled)
         engine = "Parakeet local automatic transcript"
-    elif recording["id"] == "example-recording":
+    elif seed and seed[2] and (recording["id"], Path(recording["path"]).resolve()) == seed[:2]:
         import webvtt
-        source = ROOT.parent / "example-recording/transcripts/transcript-native-example-recording.vtt"
         cues = [{"start": c.start_in_seconds, "end": c.end_in_seconds, "text": c.text}
-                for c in webvtt.read(str(source))]
-        engine = "Native Teams transcript"
+                for c in webvtt.read(str(seed[2]))]
+        engine = "Supplied native transcript"
     else:
         if not asr:
             from parakeet_mlx import from_pretrained
@@ -320,9 +343,9 @@ def build(limit=None, visual=True):
     initialise()
     with (DATA / "ingestion.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        catalogue()
+        seed_id = catalogue()
         with database() as db:
-            rows = db.execute("SELECT * FROM recordings WHERE status != 'indexed' OR index_version != 3 OR (? AND visual_complete=0) ORDER BY CASE WHEN id='example-recording' THEN 0 ELSE 1 END, has_audio DESC, duration, id", (int(visual),)).fetchall()
+            rows = db.execute("SELECT * FROM recordings WHERE status != 'indexed' OR index_version != 3 OR (? AND visual_complete=0) ORDER BY CASE WHEN id=? THEN 0 ELSE 1 END, has_audio DESC, duration, id", (int(visual), seed_id)).fetchall()
         asr = []
         started = time.time()
         for n, recording in enumerate(rows[:limit]):
