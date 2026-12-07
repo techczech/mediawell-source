@@ -8,8 +8,14 @@ Use Apple Silicon macOS with Node.js, Python 3.13, uv, FFmpeg and FFprobe. From 
 
 ```sh
 uv sync --locked --python 3.13
-PYTHONPATH=.:tests .venv/bin/python -m unittest discover -s tests
 npm ci --ignore-scripts
+mkdir -p desktop/resources/runtime/bin
+for tool in ffmpeg ffprobe; do
+  if [ ! -e "desktop/resources/runtime/bin/$tool" ]; then
+    ln -s "$(command -v "$tool")" "desktop/resources/runtime/bin/$tool"
+  fi
+done
+.venv/bin/python scripts/run_engine_tests.py --staged
 npm run test:unit
 ```
 
