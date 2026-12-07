@@ -206,12 +206,12 @@ class PolyscriptorFixture(Base):
     def confirm(self, question):
         return self.verb('grantSend', runId=question['runId'], nonce=question['nonce'])
 
-    def read_in_review(self, task, sample=None):
+    def read_in_review(self, task, *, reuse_sample=False):
         """Run the task on its page, then accept the reading in Review."""
-        if sample is None:
-            run = self.start_confirmed(task, ask='askRun')
+        if reuse_sample:
+            run, _ = self.prepare(ask='askRun', count=0, taskId=task['id'])
         else:
-            run, _ = self.prepare(ask='askRun', count=0, taskId=task['id'], sampleRunId=sample)
+            run = self.start_confirmed(task, ask='askRun')
         self.assertEqual(self.work(run)['done'], 1)
         self.accept_in_review(task['id'], self.path)
         return run
@@ -283,7 +283,7 @@ class PolyscriptorJourney(PolyscriptorFixture):
         self.assertNotIn(self.photo.name.encode(), payload)
         self.assertNotIn(self.path.encode(), payload)
         self.assertIsNone(self.store().load(self.path))
-        self.read_in_review(task, sample=run)
+        self.read_in_review(task, reuse_sample=True)
         self.assertEqual(len(self.server.uploads), 1)
         self.assertEqual(len(self.server.submissions), 1)
         active = self.store().load(self.path).machine_entry('read_text')['active']
