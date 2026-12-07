@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import struct
 import tempfile
@@ -15,6 +16,15 @@ from rag_worker import storage
 from rag_worker.embeddings import normalise, search
 from rag_worker.ingestion import chunk_cues, visual_coverage, index_recording
 from rag_worker.api import app
+
+
+def load_demo_api(host):
+    source = Path(__file__).resolve().parents[1] / "rag_worker" / "api.py"
+    spec = importlib.util.spec_from_file_location("rag_worker._test_demo_api", source)
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(os.environ, {"SESSION_SEARCH_TAILNET_HOST": host}):
+        spec.loader.exec_module(module)
+    return module
 
 spec = importlib.util.spec_from_file_location("recovery", Path(__file__).parents[1]/"scripts/recover_recordings.py")
 recovery = importlib.util.module_from_spec(spec)
@@ -71,6 +81,22 @@ class RecoveryTests(unittest.TestCase):
         output.unlink();output.write_bytes(data)
         with self.assertRaises(ValueError):recovery.recover(output,self.dest)
         self.assertEqual(output.read_bytes(),data)
+
+
+class DemoLauncherTests(unittest.TestCase):
+    def test_process_record_survives_worker_package_rename(self):
+        from scripts import run_session_search as launcher
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(launcher, "DATA", Path(directory)):
+            record = Path(directory) / "process-session-app.json"
+            record.write_text(json.dumps({"pid": 1234, "module": "previous_worker.api"}))
+            python = launcher.ROOT / ".venv/bin/python"
+            with patch.object(launcher.subprocess, "run") as ps:
+                ps.return_value.returncode = 0
+                ps.return_value.stdout = f"{python} -m previous_worker.api\n"
+                self.assertEqual(launcher.running("app"), 1234)
+                ps.return_value.stdout = f"{python} -m previous_worker.api_extra\n"
+                self.assertIsNone(launcher.running("app"))
 
 
 class TimestampTests(unittest.TestCase):
@@ -151,21 +177,58 @@ class ApiTests(unittest.TestCase):
                         {'query':'x','dimensions':7},{'query':'x','mode':'remote'}):
             self.assertEqual(self.client.post('/api/search',json=payload).status_code,422)
 
+    def test_demo_defaults_to_loopback_and_rejects_wildcard_configuration(self):
+        client = TestClient(load_demo_api("").app)
+        hostname = "demo.example-tailnet.ts.net"
+        self.assertEqual(client.get("/api/status", headers={"Host": hostname}).status_code, 400)
+        self.assertEqual(client.get("/api/status", headers={"Origin": f"http://{hostname}:8765"}).status_code, 403)
+        with self.assertRaisesRegex(RuntimeError, "single Tailscale hostname"):
+            load_demo_api("*.example-tailnet.ts.net")
+
     def test_exact_tailnet_origin_supports_search_and_media(self):
-        from rag_worker.api import TAILNET_HOST, TAILNET_ORIGIN
-        headers={'Host':TAILNET_HOST+':8765','Origin':TAILNET_ORIGIN}
-        with patch('rag_worker.embeddings.encode',return_value=np.ones((1,768),dtype=np.float32)):
-            response=self.client.post('/api/search',headers=headers,json={'query':'Synthetic question'})
-        self.assertEqual(response.status_code,200)
-        self.assertEqual(response.headers['cache-control'],'no-store')
-        response=self.client.get('/api/media/spoken',headers={**headers,'Range':'bytes=10-29'})
-        self.assertEqual(response.status_code,206)
-        self.assertEqual(response.content,bytes(range(10,30)))
-        for origin in (TAILNET_ORIGIN+'.attacker.example', 'http://demo.example-tailnet.ts.net:8765',
-                       'https://'+TAILNET_HOST, 'http://'+TAILNET_HOST+':9999', 'null'):
-            self.assertEqual(self.client.post('/api/search',headers={**headers,'Origin':origin},
-                                             json={'query':'Synthetic question'}).status_code,403)
-        self.assertEqual(self.client.get('/api/status',headers={'Host':'demo.example-tailnet.ts.net'}).status_code,400)
+        host = "demo.example-tailnet.ts.net"
+        origin = f"http://{host}:8765"
+        configured_api = load_demo_api(host)
+        configured_api.DATA = self.root
+        client = TestClient(configured_api.app)
+        headers = {"Host": f"{host}:8765", "Origin": origin}
+        with patch("rag_worker.embeddings.encode", return_value=np.ones((1, 768), dtype=np.float32)):
+            response = client.post("/api/search", headers=headers, json={"query": "Synthetic question"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        response = client.get("/api/media/spoken", headers={**headers, "Range": "bytes=10-29"})
+        self.assertEqual(response.status_code, 206)
+        self.assertEqual(response.content, bytes(range(10, 30)))
+        for rejected in (origin + ".attacker.example", "http://other.example-tailnet.ts.net:8765",
+                         f"https://{host}", f"http://{host}:9999", "null"):
+            self.assertEqual(client.post("/api/search", headers={**headers, "Origin": rejected},
+                                         json={"query": "Synthetic question"}).status_code, 403)
+        self.assertEqual(client.get("/api/status", headers={"Host": "other.example-tailnet.ts.net"}).status_code, 400)
+
+    def test_explicit_seed_keeps_existing_identity_and_uses_supplied_transcript(self):
+        from rag_worker import ingestion
+
+        media = Path(__file__).parents[1] / "desktop" / "teaching-example" / "synthetic-lighthouse-walkthrough.mp4"
+        transcript = self.root / "seed.vtt"
+        transcript.write_text("WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nFixture transcript\n")
+        config = {
+            "SESSION_SEARCH_SEED_MEDIA": str(media.resolve()),
+            "SESSION_SEARCH_SEED_ID": "previous-recording-id",
+            "SESSION_SEARCH_SEED_TRANSCRIPT": str(transcript),
+        }
+        with patch.dict(os.environ, config), patch.object(ingestion, "DATA", self.root):
+            self.assertEqual(ingestion.catalogue(), "previous-recording-id")
+            with storage.database() as db:
+                recording = dict(db.execute("SELECT * FROM recordings WHERE id='previous-recording-id'").fetchone())
+            imported = ingestion.transcribe(recording, [])
+            self.assertEqual(imported["engine"], "Supplied native transcript")
+            self.assertEqual(imported["cues"], [{"start": 0.0, "end": 1.0, "text": "Fixture transcript"}])
+            self.assertEqual(ingestion.catalogue(), "previous-recording-id")
+            different_media = self.root / "other.mp4"
+            different_media.write_bytes(b"another source")
+            with patch.dict(os.environ, {"SESSION_SEARCH_SEED_MEDIA": str(different_media)}):
+                with self.assertRaisesRegex(ValueError, "already identifies a different recording"):
+                    ingestion.catalogue()
 
     def test_text_only_build_can_upgrade_to_visual_and_frame_cache_is_time_sensitive(self):
         from rag_worker import ingestion

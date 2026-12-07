@@ -1,5 +1,5 @@
 {
-  "name": "multiwell-rag-worker",
+  "name": "multiwell-web",
   "private": true,
   "version": "0.1.0",
   "type": "module",

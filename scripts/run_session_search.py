@@ -18,9 +18,19 @@ def running(name):
     if not pidfile.exists():
         return None
     record = json.loads(pidfile.read_text())
-    check = subprocess.run(["ps", "-p", str(record["pid"]), "-o", "command="], capture_output=True, text=True)
-    if check.returncode == 0 and PROGRAMS[name] in check.stdout and str(ROOT / ".venv/bin/python") in check.stdout:
-        return record["pid"]
+    pid, module = record.get("pid"), record.get("module")
+    if type(pid) is not int or pid <= 1 or not isinstance(module, str):
+        return None
+    # The launch record can refer to the earlier package after a source update.
+    package, _, entrypoint = module.partition(".")
+    if not package.isidentifier() or entrypoint != PROGRAMS[name].partition(".")[2]:
+        return None
+    command = [str(ROOT / ".venv/bin/python"), "-m", module]
+    if name == "index":
+        command.append("build")
+    check = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True)
+    if check.returncode == 0 and check.stdout.strip() == " ".join(command):
+        return pid
     return None
 
 
