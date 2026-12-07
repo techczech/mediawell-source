@@ -401,7 +401,7 @@ def drop_unsent(run_id, db):
     db.execute('DELETE FROM task_send_items WHERE run_id=? AND sent=0', (run_id,))
 
 
-def _pause_spent_page(db, run_id, reason):
+def _pause_spent_page(db, run_id, reason, *, collect=False):
     # An unfinished spent slot can be collected by job ID or marked uncertain on Resume.
     # Cancelled jobs have an empty ID and are no longer recoverable.
     known = db.execute("""SELECT MAX(job_id IS NOT NULL) FROM task_send_items
@@ -410,6 +410,10 @@ def _pause_spent_page(db, run_id, reason):
         AND (job_id IS NULL OR job_id<>'')""", (run_id,)).fetchone()[0]
     if known is None:
         return False
+    if known and collect:
+        db.execute("UPDATE task_send_asks SET state='collecting' WHERE run_id=?", (run_id,))
+        set_state(run_id, 'queued', 'Getting the reading for a page already sent.', db=db)
+        return True
     detail = ('A page sent earlier is still recorded, and Resume tries again.' if known else
               'A page may already have been sent. Resume checks the run without resending that page.')
     set_state(run_id, 'paused', reason + ' ' + detail, db=db)
@@ -425,7 +429,7 @@ def recover_spent_question(run_id, reason):
         return stopped is not None and _pause_spent_page(db, run_id, reason)
 
 
-def end_question(run_id, reason=None, *, comparison=False):
+def end_question(run_id, reason=None, *, comparison=False, collect=False):
     """Close and settle together. The worker may not have created its ask row yet."""
     with _db() as db:
         db.execute("""INSERT INTO task_send_asks VALUES(?,?,?,'ended','[]',?)
@@ -433,7 +437,7 @@ def end_question(run_id, reason=None, *, comparison=False):
         drop_unsent(run_id, db)
         if reason is None:  # The person paused a waiting or queued run.
             set_state(run_id, 'paused', db=db)
-        elif _pause_spent_page(db, run_id, reason):
+        elif _pause_spent_page(db, run_id, reason, collect=collect):
             return
         elif comparison:
             for row in db.execute("SELECT * FROM task_run_items WHERE run_id=? AND state='pending'", (run_id,)).fetchall():
@@ -512,8 +516,9 @@ def page_scope(row):
 def page_send(row, ref, scope, *, state='live'):
     with _db() as db:
         return db.execute(f"""SELECT sent,image_id,job_id,submission_rejected FROM task_send_items WHERE {_PAGE_SLOT}
+            AND (? <> 'collecting' OR (sent=1 AND job_id<>''))
             AND EXISTS (SELECT 1 FROM task_send_asks WHERE run_id=? AND state=?)""",
-                          (*_page_slot(row, ref, scope), row['run_id'], state)).fetchone()
+                          (*_page_slot(row, ref, scope), state, row['run_id'], state)).fetchone()
 
 
 def advance_page_send(row, ref, scope, step, *, image_id=None, job_id=None):
@@ -543,10 +548,14 @@ def sent(run_id):
         return db.execute('SELECT COUNT(*) AS n FROM task_send_items WHERE run_id=? AND sent=1', (run_id,)).fetchone()['n']
 
 
-def pending(run_id):
+def pending(run_id, *, known_jobs=False):
     with _db() as db:
-        return [dict(row) for row in db.execute(
-            "SELECT * FROM task_run_items WHERE run_id=? AND state='pending' ORDER BY seq,candidate", (run_id,))]
+        return [dict(row) for row in db.execute("""SELECT * FROM task_run_items AS item
+            WHERE run_id=? AND state='pending' AND (NOT ? OR EXISTS (
+                SELECT 1 FROM task_send_items AS slot WHERE slot.run_id=item.run_id
+                AND slot.seq=item.seq AND slot.candidate=item.candidate
+                AND slot.sent=1 AND slot.page_scope IS NOT NULL AND slot.job_id<>''))
+            ORDER BY seq,candidate""", (run_id, known_jobs))]
 
 
 def finish_item(row, state, reason=None, result=None, *, db=None):

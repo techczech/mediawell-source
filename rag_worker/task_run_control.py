@@ -49,7 +49,7 @@ QUESTION_END_REASONS = {
     'preparation': 'Getting this page ready to send took too long, so nothing was sent.',
     'busy': 'Another question was still open, so MultiWell did not ask about sending this page.',
 }
-TIME_SINGLE_PAGE_TASK_QUESTIONS = False
+TIME_SINGLE_PAGE_TASK_QUESTIONS = True
 PAGE_QUESTION_RETRIED = 'This page run has already been tried again. Open the newer run to see its state.'
 MAX_OFFSET = 2 ** 63 - 1            # SQLite's largest integer: a page past it is refused before the query
 
@@ -80,8 +80,10 @@ def _page_flag(run):
     if not TIME_SINGLE_PAGE_TASK_QUESTIONS:
         return {}
     scope = plan['scope']
-    single_page_task = (plan['candidates'][0]['output']['kind'] == READ_TEXT and scope['type'] == 'item'
-                        and (len(scope.get('pages', [])) == 1 or kind_for(scope['path']) == 'image'))
+    if plan['candidates'][0]['output']['kind'] != READ_TEXT or scope['type'] != 'item':
+        return {}
+    single_page_task = (len(scope.get('pages', [])) == 1 or kind_for(scope['path']) == 'image'
+                        or (not scope.get('pages') and run['planned'] and sum(ledger.counts(run['id']).values()) == 1))
     return {'pageOnly': True} if single_page_task else {}
 
 
@@ -114,6 +116,7 @@ class TaskRuns:
             reason = INTERRUPTED
             if any(row['page_scope'] and row['sent'] for row in ledger.send_rows(run['id'])):
                 reason += ' ' + REMOTE_UNCONFIRMED
+            ledger.set_send_state(run['id'], 'collecting', 'ended')
             ledger.set_state(run['id'], 'paused', reason)
             return ledger.run(run['id'])
         return run
@@ -130,14 +133,18 @@ class TaskRuns:
         send and has no confirmation waits for a person; a schedule cannot give one."""
         run = ledger.run(run_id)
         task = self._task_of(run)
+        collecting = ledger.send_state(run_id) == 'collecting'
         if not plan_matches(run, task):
-            ledger.drop_send(run_id)
+            if collecting:
+                ledger.set_send_state(run_id, 'collecting', 'ended')
+            else:
+                ledger.drop_send(run_id)
             ledger.set_state(run_id, 'stopped', TASK_CHANGED)
             return
         try:
             # Comparison sides report readiness and refusals individually through call_model.
             if run['plan']['candidates'][0]['output']['kind'] == READ_TEXT:
-                pending = {(row['seq'], row['candidate']) for row in ledger.pending(run_id)}
+                pending = {(row['seq'], row['candidate']) for row in ledger.pending(run_id, known_jobs=collecting)}
                 scopes = [json.loads(row['page_scope']) for row in ledger.send_rows(run_id)
                           if row['page_scope'] and (row['seq'], row['candidate']) in pending]
                 revision = policy(self.place.vault_id) if scopes else None
@@ -145,15 +152,23 @@ class TaskRuns:
                     raise ModelRefused(SEND_CHANGED)
             columns = () if run['plan'].get('compare_readings') else run['plan']['candidates']
             for candidate in columns:
-                issue = model_issue(ModelRef(**candidate['model']), self.place.vault_id, send=RunSend(run_id, 'granted'), output=candidate['output']['kind'])
+                issue = model_issue(ModelRef(**candidate['model']), self.place.vault_id,
+                                    send=RunSend(run_id, 'collecting' if collecting else 'granted'),
+                                    output=candidate['output']['kind'])
                 if issue:
-                    ledger.set_state(run_id, 'waiting', issue)
+                    if collecting:
+                        ledger.set_send_state(run_id, 'collecting', 'ended')
+                    ledger.set_state(run_id, 'paused' if collecting else 'waiting', issue)
                     return
         except NeedsConfirmation as error:
+            if collecting:
+                ledger.set_send_state(run_id, 'collecting', 'ended')
             ledger.set_state(run_id, 'paused', str(error))
             return
         except ModelRefused as error:
-            ledger.set_state(run_id, 'refused', str(error))
+            if collecting:
+                ledger.set_send_state(run_id, 'collecting', 'ended')
+            ledger.set_state(run_id, 'paused' if collecting else 'refused', str(error))
             return
         # Page runs take their own checked input. Keep the sample usable until admission,
         # which for a remote model requires the confirmed send grant above.
@@ -163,7 +178,7 @@ class TaskRuns:
         if self.manager.busy():
             ledger.set_state(run_id, 'queued', 'Another task is running. This one starts next.')
             return
-        ledger.set_state(run_id, 'starting')
+        ledger.set_state(run_id, 'starting', run['reason'] if collecting else None)
         ledger.set_send_state(run_id, 'granted', 'live')
         place = self.place
         try:
@@ -304,7 +319,8 @@ class TaskRuns:
             if run['state'] == 'preparing':
                 return self._preparing(run)
             ours = target is not None or not is_retry(run)
-            if run['state'] in ledger.ACTIVE or (ours and run['state'] in ledger.RESUMABLE and ledger.send_state(run['id']) == 'granted'):
+            if (run['state'] in ledger.ACTIVE or
+                    (ours and run['state'] in ledger.RESUMABLE and ledger.send_state(run['id']) in ('granted', 'collecting'))):
                 return {'asks': False}
             if ours and run['state'] in (*ledger.RESUMABLE, 'asking'):
                 if plan_matches(run, task):
@@ -355,7 +371,7 @@ class TaskRuns:
         """Main's look at a preparation. `ended` means there will be no question for this run."""
         run = self._own_settled_run(runId)
         state = ledger.send_state(runId)
-        if state == 'ended':
+        if state in ('ended', 'collecting'):
             return {'ended': True, 'view': self._view(run)} | _page_flag(run)
         if run['state'] == 'preparing' or self._holds(runId):   # or its worker is on its way out
             return self._preparing(run)
@@ -373,21 +389,25 @@ class TaskRuns:
             raise TaskError(SEND_CHANGED)
         if (not plan_matches(run, self._task_of(run))
                 or not ledger.grant_send(runId, digest, _binding(run, ledger.send_rows(runId)))):
-            self.cancelSend(runId)
+            if run['state'] == 'asking':
+                self._settle_question(run, SEND_CANCELLED)
             raise TaskError(SEND_CHANGED)
         asked_here.discard(runId)
         self._launch(runId)
         return self.status(runId)
 
-    def _settle_question(self, run, reason):
-        ledger.end_question(run['id'], reason, comparison=bool(run['plan'].get('compare_readings')))
+    def _settle_question(self, run, reason, *, collect=False):
+        comparison = bool(run['plan'].get('compare_readings'))
+        ledger.end_question(run['id'], reason, comparison=comparison, collect=collect and not comparison)
         asked_here.discard(run['id'])
+        if ledger.send_state(run['id']) == 'collecting' and not self.manager.busy():
+            self._launch(run['id'])
 
     def cancelSend(self, runId):
-        """No: the question closes and any earlier provider job remains reachable."""
+        """No: close the question and collect any earlier provider job."""
         run = self._own_settled_run(runId)
         if run['state'] == 'asking':
-            self._settle_question(run, SEND_CANCELLED)
+            self._settle_question(run, SEND_CANCELLED, collect=True)
         return self.status(runId)
 
     def endQuestion(self, runId, cause):
@@ -397,7 +417,7 @@ class TaskRuns:
         awaiting = run['state'] == 'asking' and ledger.send_state(runId) == 'asked'
         preparing = cause in ('preparation', 'busy') and run['state'] in ('preparing', 'asking')
         if _page_flag(run) and (awaiting or preparing):
-            self._settle_question(run, QUESTION_END_REASONS[cause])
+            self._settle_question(run, QUESTION_END_REASONS[cause], collect=cause == 'answer')
             if preparing and self._holds(runId):
                 # Record the end before signalling the worker, which may take time to stop.
                 self.manager.stop()
@@ -606,6 +626,7 @@ class TaskRuns:
                 ledger.set_send_state(runId, 'live', 'stopping')
             self.manager.stop()
         if run['state'] in (*ledger.ACTIVE, *ledger.RESUMABLE, 'asking'):
+            ledger.set_send_state(runId, 'collecting', 'stopping')
             pending = {(row['seq'], row['candidate']) for row in ledger.pending(runId)}
             sent = [row for row in ledger.send_rows(runId) if row['page_scope'] and row['sent']
                     and (row['seq'], row['candidate']) in pending]
