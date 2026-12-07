@@ -845,14 +845,59 @@ class PageQuestionDeadline(fixture.PolyscriptorFixture):
         self.assertEqual((len(self.server.uploads), len(self.server.submissions)), (2, 2))
 
     @skipUnless(sys.platform == 'darwin', 'The prepared PDF reader uses macOS PDFKit')
-    def test_no_on_resume_keeps_the_known_job(self):
+    def test_no_on_resume_collects_the_known_job_without_sending_the_next_page(self):
         task, run = self.waiting_pdf()
-        self.prepare(ask='askRun', taskId=task, runId=run)
-        ended = self.verb('cancelSend', runId=run)
-        self.assertEqual(ended['state'], 'paused')
-        self.assertEqual(ended['reason'], 'Cancelled. Nothing was sent. ' + self.KEPT)
+        _, question = self.prepare(ask='askRun', taskId=task, runId=run)
+        self.server.mode = 'success'
+        self.manager.is_busy = True
+        self.assertEqual(self.verb('cancelSend', runId=run)['state'], 'queued')
         self.known_slot(run)
+        with self.assertRaises(TaskError):
+            self.confirm(question)
+        self.manager.is_busy = False
+        self.assertEqual(self.verb('tick', idleSeconds=0), {'started': run})
+        view = self.work(run)
+        self.assertEqual((view['state'], view['done'], view['remaining']), ('paused', 1, 1))
+        self.assertEqual((len(self.server.uploads), len(self.server.submissions)), (1, 1))
+        self.assertEqual(len(self.verb('reviewItems', taskId=task)['items']), 1)
         self.finish_pdf(task, run)
+
+    def test_single_page_task_questions_are_timed(self):
+        task = self.task(self.add())
+        run, question = self.prepare(ask='askRun', taskId=task['id'])
+        self.assertTrue(question['pageOnly'])
+        ended = self.verb('endQuestion', runId=run, cause='answer')
+        self.assertEqual((ended['view']['state'], ended['view']['reason']), ('stopped', self.ANSWER))
+        with self.assertRaises(TaskError):
+            self.confirm(question)
+        self.assertEqual(self.server.uploads, [])
+
+    def test_timing_out_collects_an_already_sent_page(self):
+        task = self.task(self.add())
+        run, question = self.prepare(ask='askRun', taskId=task['id'])
+        self.confirm(question)
+        self.server.mode = 'gone'
+        self.assertEqual(self.work(run)['state'], 'waiting')
+        # Simulate a closed question alongside an unfinished job already recorded for this run.
+        from rag_worker import task_run_control
+        with indexes.using(VAULT):
+            task_ledger.set_send_state(run, 'live', 'prepared')
+            task_ledger.ask_send(run, 'fixture-digest', 'fixture-binding')
+            task_ledger.set_state(run, 'asking')
+        task_run_control.asked_here.add(run)
+        self.server.mode = 'success'
+        start = self.manager.start
+
+        def start_collection(operation, payload):
+            start(operation, payload)
+            self.manager.is_busy = True
+
+        with patch.object(self.manager, 'start', side_effect=start_collection):
+            self.assertEqual(self.verb('endQuestion', runId=run, cause='answer')['view']['state'], 'starting')
+        self.manager.is_busy = False
+        view = self.work(run)
+        self.assertEqual((view['state'], view['done']), ('finished', 1))
+        self.assertEqual((len(self.server.uploads), len(self.server.submissions)), (1, 1))
 
     @skipUnless(sys.platform == 'darwin', 'The prepared PDF reader uses macOS PDFKit')
     def test_pause_of_waiting_keeps_the_known_job(self):

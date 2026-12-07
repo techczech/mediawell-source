@@ -162,7 +162,7 @@ class PagePermit:
         if (destination != self.destination or row['path'] != self.page.item_id
                 or row['page'] != self.page.page_number or policy(self.use.vault_id) != self.revision):
             raise ModelRefused(NOT_CONFIRMED)
-        slot = ledger.page_send(row, self.use.ref, self.scope)
+        slot = ledger.page_send(row, self.use.ref, self.scope, state=self.send.needs)
         if slot is None:
             if ledger.send_state(row['run_id']) == 'stopping':
                 raise StopRequested

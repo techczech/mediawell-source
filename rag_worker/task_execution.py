@@ -271,7 +271,7 @@ class ItemResult:
     reason: str | None = None
 
 
-def _do_item(store, run, row, revoked, cancelled=lambda: False, text_run=None, resumed=False):
+def _do_item(store, run, row, revoked, cancelled=lambda: False, text_run=None, resumed=False, *, collecting=False):
     """One item. Returns what the ledger should say; an exception is a failure of this item, except
     the ones that stop the run."""
     candidate = run['plan']['candidates'][row['candidate']]
@@ -323,7 +323,8 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, text_run=None, r
         return ItemResult('skipped')
 
     suffix = os.path.splitext(identity.path)[1].lower()
-    send = RunSend(run['id'], 'live', row, _still_confirmed(store, run, row), identity.fingerprint)
+    send = RunSend(run['id'], 'collecting' if collecting else 'live', row,
+                   _still_confirmed(store, run, row), identity.fingerprint)
     if hasattr(work, 'embed'):
         return _embedded(work, job, ref, run, send, sample, still_ours)
     parts = []
@@ -462,14 +463,17 @@ def run_items(store, run_id, cancelled, update, revoked=lambda: False):
     if run is None or run['state'] not in ('starting', *ledger.RESUMABLE):
         return
     text_run = recognition_work.read_text_run(store, run)
+    collecting = ledger.send_state(run_id) == 'collecting'
     try:
-        return _run_items(store, run, cancelled, update, revoked, text_run)
+        return _run_items(store, run, cancelled, update, revoked, text_run, collecting=collecting)
     finally:
+        if collecting:
+            ledger.set_send_state(run_id, 'collecting', 'ended')
         if text_run is not None:
             text_run.close()
 
 
-def _run_items(store, run, cancelled, update, revoked, text_run):
+def _run_items(store, run, cancelled, update, revoked, text_run, *, collecting=False):
     run_id = run['id']
     resumed = bool(run['planned'])
     if not resumed:
@@ -494,11 +498,11 @@ def _run_items(store, run, cancelled, update, revoked, text_run):
             return
         ledger.plan_items(run_id, entries, len(run['plan']['candidates']), run['task_id'] if run['plan'].get('paths') is not None else None)
     run = ledger.run(run_id)
-    ledger.set_state(run_id, 'running')
+    ledger.set_state(run_id, 'running', run['reason'] if collecting else None)
     tally = ledger.counts(run_id)
     total = sum(tally.values())
     finished = total - tally['pending']
-    pending = ledger.pending(run_id)
+    pending = ledger.pending(run_id, known_jobs=collecting)
     if text_run is not None:
         text_run.pdf.plan(pending)
     cancelled_state = 'stopped' if run['plan'].get('compare_readings') else 'paused'
@@ -509,7 +513,7 @@ def _run_items(store, run, cancelled, update, revoked, text_run):
             return
         update(state='processing', phase='task', completed=finished, queued=total)
         try:
-            attempt = _do_item(store, run, row, revoked, cancelled, text_run, resumed)
+            attempt = _do_item(store, run, row, revoked, cancelled, text_run, resumed, collecting=collecting)
             ledger.finish_item(row, attempt.state, attempt.reason, result=attempt.result)
         except _Paused:
             ledger.set_state(run_id, cancelled_state, keep_comparison=True)
@@ -528,7 +532,8 @@ def _run_items(store, run, cancelled, update, revoked, text_run):
             if run['plan'].get('compare_readings'):
                 ledger.finish_item(row, 'failed', reason)
             else:
-                ledger.set_state(run_id, 'refused' if isinstance(error, ModelRefused) else 'waiting', reason)
+                state = 'paused' if collecting else 'refused' if isinstance(error, ModelRefused) else 'waiting'
+                ledger.set_state(run_id, state, reason)
                 update(state='idle', phase='', completed=finished, queued=total)
                 return
         except Exception as error:  # noqa: BLE001 - one item must never stop the rest
@@ -540,7 +545,10 @@ def _run_items(store, run, cancelled, update, revoked, text_run):
             work = WORK[OUTPUTS[candidate['output']['kind']]]
             if hasattr(work, 'finish'):     # what a kind of work does once a run has seen the whole scope
                 work.finish(store, run)
-    ledger.set_state(run_id, 'finished')
+    if collecting and ledger.counts(run_id)['pending']:
+        ledger.set_state(run_id, 'paused', 'No more pages were sent. Resume to send the remaining pages.')
+    else:
+        ledger.set_state(run_id, 'finished')
     update(state='idle', phase='', completed=finished, queued=total)
 
 
