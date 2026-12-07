@@ -21,11 +21,20 @@ from rag_worker.task_store import TaskError
 from rag_worker.vault_index import VaultIndexes
 from rag_worker.vault_record import RecordStore
 from tests.fixtures.review_count import seed_records
-from tests.test_review_count import discard_in_place
 from tests.test_task_runner import Base, ONE, TWO, VAULT, spec
 
 
 OTHER_VAULT = 'b' * 32
+
+
+def discard_in_place(path):
+    before = path.stat()
+    data = path.read_bytes()
+    # Keep the exact byte length and put back mtime, as an external editor can.
+    replacement = data.replace(b'state: pending', b'state: rejected').replace(b'A synthetic', b'A snthetic')
+    assert data != replacement and len(data) == len(replacement)
+    path.write_bytes(replacement)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
 
 
 def record_path(index):

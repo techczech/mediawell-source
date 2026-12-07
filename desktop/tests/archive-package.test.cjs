@@ -148,3 +148,49 @@ test('packaged module inputs include their mandatory local ESM imports', async (
     }
   }
 });
+
+{
+  const fs = require('node:fs/promises');
+  const fss = require('node:fs');
+  const path = require('node:path');
+  const { createHash } = require('node:crypto');
+  const { execFileSync } = require('node:child_process');
+  const { compareResources } = require('../tools/package-integrity.cjs');
+  const ROOT = path.resolve(__dirname, '../..');
+  const BIN = path.join(ROOT, 'desktop/resources/runtime/bin');
+  const sha = file => createHash('sha256').update(fss.readFileSync(file)).digest('hex');
+  const patterns = ['**/*', '!**/__pycache__/**', '!**/*.pyc', '!**/.DS_Store'];
+  async function trees(t) {
+    await fs.mkdir(path.join(ROOT, '.build'), { recursive: true });
+    const base = await fs.mkdtemp(path.join(ROOT, '.build/package-integrity-'));
+    t.after(() => fs.rm(base, { recursive: true, force: true }));
+    const staged = path.join(base, 'staged'), packaged = path.join(base, 'packaged');
+    for (const root of [staged, packaged]) {
+      await fs.mkdir(path.join(root, 'bin'), { recursive: true });
+      await fs.mkdir(path.join(root, 'python/lib/__pycache__'), { recursive: true });
+      for (const name of ['ffmpeg', 'ffprobe']) execFileSync('/bin/cp', ['-c', path.join(BIN, name), path.join(root, 'bin', name)]);
+      await fs.writeFile(path.join(root, 'python/lib/site.py'), 'print("synthetic")\n');
+      await fs.symlink('site.py', path.join(root, 'python/lib/alias.py'));
+    }
+    await fs.writeFile(path.join(staged, 'python/lib/__pycache__/site.cpython-312.pyc'), 'filtered by the builder');
+    const manifest = {};
+    for (const rel of ['bin/ffmpeg', 'bin/ffprobe', 'python/lib/site.py']) manifest[rel] = sha(path.join(staged, rel));
+    // As electron-builder does, with its own identifier and requirements: a new signature
+    // (re-signing with identical parameters reproduces the same bytes).
+    const resign = rel => execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', '--identifier', 'uk.org.mediawell.integrity-test', '--requirements', '=designated => cdhash H"' + '0'.repeat(40) + '"', path.join(packaged, rel)], { stdio: 'pipe' });
+    const compare = () => compareResources({ packaged, staged, patterns, manifest });
+    return { staged, packaged, manifest, resign, compare };
+  }
+
+  test('an omitted file, an extra file and a filtered file are judged by the builder filter in both directions', async t => {
+    const { packaged, compare } = await trees(t);
+    assert.equal((await compare()).ok, true, 'the filtered .pyc is not required');
+    await fs.rm(path.join(packaged, 'python/lib/site.py'));
+    const missing = await compare();
+    assert.equal(missing.ok, false); assert.deepEqual(missing.missing, ['python/lib/site.py']);
+    await fs.writeFile(path.join(packaged, 'python/lib/site.py'), 'print("synthetic")\n');
+    await fs.writeFile(path.join(packaged, 'bin/extra'), 'not staged');
+    const extra = await compare();
+    assert.equal(extra.ok, false); assert.deepEqual(extra.extra, ['bin/extra']);
+  });
+}

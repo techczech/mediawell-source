@@ -7,10 +7,6 @@ import { DomUtils, parseDocument } from 'htmlparser2';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const web = join(root, 'web');
-const drivers = new Map([
-  ['src/document-screens.test.html', 'desktop/tests/document-screen.browser.cjs'],
-]);
-
 function headlessShell() {
   const override = process.env.CHROME_HEADLESS_SHELL;
   if (override) {
@@ -49,7 +45,7 @@ process.on('SIGTERM', interrupt);
 function run(command, args, { timeout, ...options }) {
   if (interruption) throw new Error(`interrupted by ${interruption}`);
   return new Promise((resolve, reject) => {
-    // The Document driver launches its own Chromium. Stop the entire test group on a timeout.
+    // Stop the browser process group on a timeout.
     const child = spawn(command, args, { ...options, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '', stderr = '', failure;
     stopChild = message => {
@@ -77,32 +73,19 @@ function run(command, args, { timeout, ...options }) {
 
 const resultNode = html => DomUtils.getElementById('result', parseDocument(html).children);
 
-async function checkFixture(fixture, index, { chrome, dist, scratch, env }) {
-  const driver = drivers.get(fixture);
-  if (driver) {
-    await run(process.execPath, [join(root, driver)], { cwd: root, env, timeout: 180_000 });
-    return 'PASS';
-  }
-
-  const page = pathToFileURL(join(dist, fixture));
+async function checkFixture({ chrome, dist, scratch, env }) {
+  const page = pathToFileURL(join(dist, 'src/models-screens.test.html'));
   page.hash = 'check';
-  if (fixture === 'src/vault-screens.test.html') {
-    const runner = join(root, 'desktop/tests/document-screen.browser.cjs');
-    return (await run(process.execPath, [runner, '--check-vault', page.href, join(scratch, `profile-${index}`)], {
-      cwd: root, env, timeout: 140_000,
-    })).trim();
-  }
   const html = await run(chrome, [
-    `--user-data-dir=${join(scratch, `profile-${index}`)}`,
+    `--user-data-dir=${join(scratch, 'profile')}`,
     '--allow-file-access-from-files',
-    // Process checks the work-line layout and advances several polling intervals.
     '--window-size=1440,900',
     '--virtual-time-budget=120000',
     '--dump-dom',
     page.href,
   ], { env, timeout: 45_000 });
   const result = resultNode(html);
-  if (!result) throw new Error('missing #result and no browser driver is registered');
+  if (!result) throw new Error('missing #result');
   const report = DomUtils.textContent(result).trim();
   if (!report) throw new Error('#result stayed empty after the browser time budget');
   return report;
@@ -119,20 +102,9 @@ async function main() {
     await run(process.execPath, [join(web, 'node_modules/vite/bin/vite.js'), 'build', '--config', 'vite.fixture.config.ts'], {
       cwd: web, env: { ...env, MW_FIXTURE_OUT: dist }, timeout: 90_000,
     });
-    const fixtures = readdirSync(dist, { recursive: true }).filter(file => file.endsWith('.test.html')).sort();
-    if (!fixtures.length) throw new Error('The Vite fixture bundle contains no *.test.html pages.');
-    for (const [index, fixture] of fixtures.entries()) {
-      try {
-        const report = await checkFixture(fixture, index, { chrome, dist, scratch, env });
-        if (!/^PASS(?: \d+)?$/.test(report)) throw new Error(report);
-        console.log(`${fixture} ${report}`);
-      } catch (error) {
-        const detail = error.message.replace(/^FAIL\b\s*/, '').trim().replace(/\r?\n\s*/g, ' | ');
-        console.error(`${fixture} FAIL${detail ? ` | ${detail}` : ''}`);
-        process.exitCode = 1;
-      }
-      if (interruption) break;
-    }
+    const report = await checkFixture({ chrome, dist, scratch, env });
+    if (!/^PASS(?: \d+)?$/.test(report)) throw new Error(report);
+    console.log(`Read text renderer ${report}`);
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

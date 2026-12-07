@@ -507,7 +507,7 @@ class PageReadingTests(Base):
             self.assertIsNone(self.store().load(self.path))
             queued = self.verb('run', taskId=task['id'])
             self.assertEqual(self.work(queued['runId'])['done'], 1)
-        self.assertEqual([request for request in calls if request != 'count'], ['2', '2'])
+        self.assertEqual([request for request in calls if request != 'count'], ['2'])
         self.assertEqual(find_words([self.place()], 'orchard')['hits'], [])
         proposal, = self.review(task)
         self.assertEqual(proposal['proposals'][0]['recognition']['page'], 2)

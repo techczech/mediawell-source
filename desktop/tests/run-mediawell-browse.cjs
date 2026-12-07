@@ -17,7 +17,7 @@ async function main() {
     await build({ entryPoints: [path.join(webSrc, 'mediawell-browse.test.tsx')], outfile: path.join(scratch, 'fixture.js'), bundle: true, platform: 'browser', format: 'iife', jsx: 'automatic', minify: true,
       define: { 'process.env.NODE_ENV': '"production"' }, conditions: ['browser', 'style'], nodePaths: [path.join(root, 'web/node_modules')], logLevel: 'silent' });
     await fs.writeFile(path.join(scratch, 'index.html'), '<!doctype html><html lang="en"><head><meta charset="utf-8"><link rel="stylesheet" href="/fixture.css"></head><body><div id="root"></div><script src="/fixture.js"></script></body></html>');
-    child = spawn(require('electron'), [path.join(root, 'desktop/tests', process.env.MEDIAWELL_BROWSE_REAL ? 'mediawell-browse-real.electron.cjs' : 'mediawell-browse.electron.cjs')], { cwd: root,
+    child = spawn(require('electron'), [path.join(root, 'desktop/tests', 'mediawell-browse-real.electron.cjs')], { cwd: root,
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '', MEDIAWELL_BROWSE_TEST_ROOT: scratch, MEDIAWELL_BROWSE_SCREENS: shots }, stdio: ['ignore', 'pipe', 'pipe'] });
     let output = '', errors = '';
     child.stdout.on('data', chunk => { output += chunk; });

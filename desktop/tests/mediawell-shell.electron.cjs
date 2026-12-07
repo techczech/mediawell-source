@@ -17,6 +17,44 @@ app.setPath('userData', path.join(state, 'browser'));
 app.setPath('sessionData', path.join(state, 'browser'));
 app.enableSandbox();
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+async function checkResearch({js,waitFor,passed,requests,readExport,cancelSave}) {
+  const assert=require('node:assert/strict');
+  await waitFor(()=>js(`!!document.querySelector('[aria-label="Summarise whole source"]')`));
+  await js(`document.querySelector('[aria-label="Summarise whole source"]').click()`);
+  await waitFor(()=>js(`document.querySelector('.research-card')?.textContent.includes('Synthetic grounded interpretation')`));
+  assert.equal(requests.at(-1).operation,'summarise-source');
+  assert.deepEqual(requests.at(-1).source_ids,['synthetic-still']);
+  assert.equal(await js(`document.querySelector('.research-card').textContent.includes('1 of 1')`),true);
+  await js(`document.querySelector('.research-card .citation').click()`);
+  await waitFor(()=>js('document.querySelector(".source-panel img")?.naturalWidth === 1'));
+  assert.equal(await js('!!document.querySelector(".source-panel video")'),false);
+  await js(`document.querySelector('[aria-label="Select Synthetic still for summary"]').click()`);
+  await js(`document.querySelector('[aria-label="Summarise selected sources"]').click()`);
+  await waitFor(()=>requests.length===2);
+  await waitFor(()=>js(`document.querySelector('.research-card')?.textContent.includes('Synthetic grounded interpretation') && !document.querySelector('[aria-label="Summarise selected sources"]').disabled`));
+  assert.equal(requests.at(-1).operation,'summarise-selected');
+  await js(`(()=>{const i=document.querySelector('[aria-label="Search question"]');const setter=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set;setter.call(i,'What is shown?');i.dispatchEvent(new Event('input',{bubbles:true}));})()`);
+  await waitFor(()=>js(`!document.querySelector('.answer-button').disabled`));
+  await js(`document.querySelector('.answer-button').click()`);
+  await waitFor(()=>requests.length===3);
+  await waitFor(()=>js(`document.querySelector('.research-card')?.textContent.includes('Synthetic grounded interpretation') && !document.querySelector('.answer-button').disabled`));
+  assert.equal(requests.at(-1).operation,'ask');
+  assert.equal(requests.at(-1).question,'What is shown?');
+  await js(`Array.from(document.querySelectorAll('.research-card button')).find(b=>b.textContent==='Save research as Markdown').click()`);
+  await waitFor(()=>js(`document.querySelector('.research-card').textContent.includes('Research saved as Markdown.')`));
+  assert.equal(await readExport(),'# Synthetic research export\n');
+  cancelSave();
+  await js(`Array.from(document.querySelectorAll('.research-card button')).find(b=>b.textContent==='Save research as Markdown').click()`);
+  await waitFor(()=>js(`document.querySelector('.research-card').textContent.includes('Save cancelled.')`));
+  await js(`document.querySelector('.query-box button[type="submit"]').click()`);
+  await waitFor(()=>requests.length===4);
+  assert.equal(requests.at(-1).operation,'search');
+  assert.equal(requests.at(-1).agent,'human');
+  const rejected=await js(`window.archiveDesktop.saveResearch('../keys').then(()=>false,()=>true)`);
+  assert.equal(rejected,true);
+  passed.push('visible whole-source, selected-source and ranked-answer actions use typed research, coverage and image citations; native Markdown save and cancellation use real IPC and reject forged identifiers');
+}
+
 async function waitFor(check) {
   for (let i = 0; i < 100; i++) { if (await check()) return; await delay(50); }
   throw new Error('The hidden shell did not reach the expected state.');
@@ -216,7 +254,6 @@ app.whenReady().then(async () => {
   await shared.store.resetSection('inference');
   passed.push('native role Settings, CLI and metadata pinning share one store; consent, imports and secret projections preserve destination authority');
 
-  await require('./mediawell-probe-races.cjs')({ shared, runtime, settings, cipher, support: path.join(state, 's'), passed });
 
   const sj = source => settings.webContents.executeJavaScript(source).catch(error => { throw new Error(error.message + ' Source: ' + source); });
   assert.deepEqual(Menu.getApplicationMenu().items.map(item=>item.label), ['MultiWell','Edit','View','Search','Sources','Models','Window','Help']);
@@ -447,7 +484,7 @@ app.whenReady().then(async () => {
   assert.equal(await js('!!document.querySelector(".source-panel video")'),false);
   assert.equal(await js('document.querySelector(".source-panel").textContent.includes("00:00")'),false);
   await waitFor(()=>!Menu.getApplicationMenu().items.flatMap(menu=>menu.submenu?.items||[]).find(item=>item.label==='Play selected passage').enabled);
-  await require('./mediawell-research.electron.cjs')({js,waitFor,passed,requests:researchRequests,readExport:()=>fs.readFile(path.join(state,'research-capture.md'),'utf8'),cancelSave:()=>{cancelResearchSave=true;}});
+  await checkResearch({js,waitFor,passed,requests:researchRequests,readExport:()=>fs.readFile(path.join(state,'research-capture.md'),'utf8'),cancelSave:()=>{cancelResearchSave=true;}});
   mixedLibrary = false;
   passed.push('authenticated pending-image inspection works in the main window and a hidden unprivileged source window without playback time');
   // Restore the Settings route for a renderer crash/recovery assertion.

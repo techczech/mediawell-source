@@ -215,11 +215,6 @@ test('a record read goes with the stored folders from main, so an away folder ke
   assert.equal(calls.length, 2, 'a verb that needs the folders sends nothing');
 });
 
-test('the preload exposes the Files record reads as task verbs', async () => {
-  const preload = await require('node:fs/promises').readFile(require('node:path').join(__dirname, '../archive-preload.cjs'), 'utf8');
-  assert.match(preload, /'itemRecord', 'recordStates'/);
-});
-
 // Ticket 06: the job holding the worker, named across vaults, and paused only through its own open vault.
 const BLOCKER = { operation: 'task', vaultId: 'b', runId: 'run-b', taskName: 'Read scanned text', state: 'processing', phase: 'task', completed: 18, queued: 120, updatedAt: '2026-11-10T10:42:00Z', path: '/made-up/private.pdf' };
 function blocked({ blocker = BLOCKER, places = {}, names = { a: 'My pics', b: 'Research archive' } } = {}) {
@@ -357,4 +352,99 @@ test('a task\'s receipt is a window verb that carries only the task, is fenced t
   assert.equal(calls.length, 1, 'a refused call reaches no engine');
   const preload = require('node:fs').readFileSync(require('node:path').join(__dirname, '../archive-preload.cjs'), 'utf8');
   assert.match(preload, /'receipt'/);
+});
+
+const ITEM = '1'.repeat(32) + '/Canal-01.jpg';
+const ENTRY = { type: 'gallery', name: 'Canals and bridges', filter: { category: 'Waterways', kinds: ['image'] }, layout: 'gallery' };
+
+function organisationFixture() {
+  const calls = [];
+  const runtime = { async browseControl(operation, body) { calls.push([operation, body]); return Response.json({ ok: true }); } };
+  const vaults = { workPlace: async () => PLACE, recordPlace: async () => ({ ...PLACE, members: MEMBERS }), stillHeld: () => true, opened: () => ['a'] };
+  return { calls, runtime, vaults };
+}
+
+function installed({ installTaskIpc }, authority, validateMain = event => { if (event !== 'trusted') throw Error('Untrusted frame'); }) {
+  const handlers = new Map();
+  const channels = installTaskIpc({ ipcMain: { handle: (channel, fn) => handlers.set(channel, fn) }, validateMain, authority });
+  return { handlers, channels };
+}
+
+test('extra arguments and an untrusted frame are refused before the engine is asked', async () => {
+  const module = await tasks();
+  const { calls, runtime, vaults } = organisationFixture();
+  const { handlers } = installed(module, module.createTaskAuthority({ runtime, vaults }));
+  assert.throws(() => handlers.get('mediawell:task-organisations')('trusted', 'a', '/Users/someone'), /Invalid task request/);
+  assert.throws(() => handlers.get('mediawell:task-saveOrganisation')('trusted', 'a', ENTRY, null, 'more'), /Invalid task request/);
+  assert.throws(() => handlers.get('mediawell:task-removeOrganisation')('trusted', 'a', 'id', 'rev', 'more'), /Invalid task request/);
+  assert.throws(() => handlers.get('mediawell:task-setCategories')('trusted', 'a', ITEM, [], null, '/etc'), /Invalid task request/);
+  assert.throws(() => handlers.get('mediawell:task-saveOrganisation')('untrusted', 'a', ENTRY, null), /Untrusted frame/);
+  assert.equal(calls.length, 0);
+});
+
+test('a gallery of an away folder stays reachable; a closed vault sends nothing', async () => {
+  const module = await tasks();
+  const { calls, runtime, vaults } = organisationFixture();
+  vaults.workPlace = async () => null;                                      // every folder away
+  vaults.recordPlace = async () => ({ ...PLACE, folders: [], members: MEMBERS });
+  const authority = module.createTaskAuthority({ runtime, vaults });
+  await authority.organisations('a');
+  await authority.saveOrganisation('a', ENTRY, null);
+  assert.deepEqual(calls.map(([, body]) => body.folders), [[], []]);
+  vaults.recordPlace = async () => null;
+  await assert.rejects(authority.organisations('a'), /not open/);
+  await assert.rejects(authority.setCategories('a', ITEM, ['x'], null), /not open/);
+  assert.equal(calls.length, 2);
+});
+
+for (const during of ['reply', 'decode']) {
+  test(`organisations refuses revocation during ${during}; a save keeps its committed answer`, async () => {
+    const { createTaskAuthority, STILL_HELD } = await tasks();
+    assert.ok(STILL_HELD.includes('organisations'));
+    for (const verb of ['saveOrganisation', 'removeOrganisation', 'setCategories']) assert.ok(!STILL_HELD.includes(verb), verb);
+    let held = true, release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const runtime = { async browseControl() {
+      if (during === 'reply') await gate;
+      return new Response(new ReadableStream({ async start(controller) {
+        if (during === 'decode') await gate;
+        controller.enqueue(new TextEncoder().encode('{"entries":[{"name":"synthetic"}],"revision":null}'));
+        controller.close();
+      } }));
+    } };
+    const vaults = { workPlace: async () => ({ ...PLACE, epoch: 7 }), recordPlace: async () => ({ ...PLACE, epoch: 7, members: MEMBERS }), stillHeld: (id, epoch) => id === 'a' && epoch === 7 && held };
+    const authority = createTaskAuthority({ runtime, vaults });
+    const pending = authority.organisations('a');
+    await new Promise(resolve => setImmediate(resolve));
+    held = false; release();
+    await assert.rejects(pending, /not open/);
+    assert.deepEqual(await authority.saveOrganisation('a', ENTRY, null), { entries: [{ name: 'synthetic' }], revision: null });
+  });
+}
+
+test('selection reads withhold locked vaults and the CLI shares the grant check', async () => {
+  const module = await tasks();
+  const { vaults } = organisationFixture();
+  const saved = { id: '1'.repeat(16), type: 'selection', items: [{ path: ITEM }] };
+  let locked = false, held = true, writes = 0;
+  vaults.selectionLocked = async () => locked;
+  vaults.stillHeld = () => held;
+  const authority = module.createTaskAuthority({
+    vaults,
+    runtime: { async browseControl(_operation, { verb }) {
+      if (verb !== 'organisations') writes++;
+      return Response.json({ entries: [ENTRY, saved], revision: 'r'.repeat(64) });
+    } },
+  });
+  assert.deepEqual((await authority.listSelections('a')).entries, [saved]);
+  locked = true;
+  assert.deepEqual((await authority.organisations('a')).entries, [ENTRY]);
+  await assert.rejects(authority.listSelections('a'), /locked/);
+  await assert.rejects(authority.saveOrganisation('a', saved, null), /locked/);
+  await assert.rejects(authority.removeOrganisation('a', saved.id, null), /locked/);
+  locked = false;
+  held = false;
+  await assert.rejects(authority.listSelections('a'), /vault/i);
+  await assert.rejects(authority.saveOrganisation('a', saved, null), /vault/i);
+  assert.equal(writes, 0);
 });

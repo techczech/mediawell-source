@@ -473,7 +473,7 @@ class StreamKindTests(BrowseFixture):
 
 
 def access_wav():
-    from tests.test_browse_access_repairs import wav
+    from tests.test_browse_access import wav_bytes as wav
     return wav()
 
 

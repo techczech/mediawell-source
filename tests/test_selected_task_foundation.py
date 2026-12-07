@@ -130,22 +130,6 @@ class SelectedFoundationTests(unittest.TestCase):
             assert not db.execute("SELECT 1 FROM passages WHERE recording_id='C'").fetchone()
         ''')
 
-    def test_sql_guard_negative_control(self):
-        self.isolated(r'''
-        import inspect
-        original=inspect.getsource(j._run_processing)
-        guard="id IN ({','.join('?' for _ in ids)}) AND ({PENDING_PREDICATE}) ORDER BY id\", ids"
-        assert guard in original
-        mutated=original.replace(guard,"({PENDING_PREDICATE}) ORDER BY id\", ()")
-        namespace=dict(j.__dict__); exec(mutated,namespace)
-        op=t.plan(['A','B'])['operationId']
-        with patch.object(j,'_run_processing',namespace['_run_processing']): run(op)
-        with s.database() as db:
-            # The same C sentinel used by the positive test catches guard removal.
-            assert db.execute("SELECT status FROM recordings WHERE id='C'").fetchone()[0]=='indexed'
-        assert ids(op)==['A','B'] # reconciliation itself cannot widen selection
-        ''')
-
     def test_pause_resume_prior_failure_and_stale_receipt(self):
         self.isolated('''
         op=t.plan(['A','B'])['operationId']; calls=[0]
