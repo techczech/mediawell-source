@@ -724,11 +724,11 @@ async function checks() {
     const lines = [...host.querySelectorAll('.rp-earlier-row summary')].map(row => [row.querySelector('b')?.textContent, row.querySelector('span')?.textContent]);
     check(JSON.stringify(lines) === JSON.stringify([
       ['Accepted 26 Nov 2026 · replaced 27 Nov 2026', 'Ukrainian hands · Second desk'],
-      ['Read 24 Nov 2026 · replaced 26 Nov 2026', 'LightOnOCR 2 · this Mac · acceptance date not recorded'],
-      ['Read 21 Nov 2026', 'Qwen2.5-VL 3B · this Mac · acceptance and replacement dates not recorded'],
+      ['Earlier reading', 'LightOnOCR 2 · this Mac · acceptance date not recorded'],
+      ['Earlier reading', 'Qwen2.5-VL 3B · this Mac · acceptance date not recorded'],
       ['Accepted 20 Nov 2026', 'Ukrainian hands · Second desk · replacement date not recorded'],
-      ['Imported 18 Nov 2026 · replaced 19 Nov 2026', 'PAGE XML file, imported · acceptance date not recorded'],
-      ['Earlier reading', 'Ukrainian hands · Second desk · dates not recorded'],
+      ['Earlier reading', 'PAGE XML file, imported · acceptance date not recorded'],
+      ['Earlier reading', 'Ukrainian hands · Second desk · acceptance date not recorded'],
     ]), `Earlier reading rows say only the recorded dates: ${JSON.stringify(lines)}`);
     const earlier = host.querySelector<HTMLDetailsElement>('.rp-earlier');
     check(earlier?.querySelector('summary')?.textContent === 'Earlier readings (7)' && earlier.open === false &&
@@ -736,8 +736,7 @@ async function checks() {
     const texts = [...host.querySelectorAll('.rp-earlier-text')].map(node => node.textContent);
     check(texts[0] === 'Saturday market\nOld quay' && texts[2] === 'No text found' && texts[3] === 'This reading is unavailable.', 'Earlier texts are plain, empty and unavailable readings say so');
     const notes = [...host.querySelectorAll('.rp-earlier > p.small')].map(node => node.textContent);
-    check(JSON.stringify(notes) === JSON.stringify(['Read only. Search uses the accepted reading above.', '1 older reading is kept in the record folder.',
-      'Readings accepted before MultiWell recorded acceptance dates show the date they were read instead.']), 'Earlier readings explain search, older readings and missing dates');
+    check(JSON.stringify(notes) === JSON.stringify(['Read only. Search uses the accepted reading above.', '1 older reading is kept in the record folder.']), 'Earlier readings explain search, older readings and missing dates');
     check(!host.querySelector('.rp-earlier button'), 'Earlier readings offer no buttons');
     flushSync(() => root.render(<EarlierReadings earlier={rows.slice(0, 1)} more={3} />));
     check([...host.querySelectorAll('.rp-earlier > p.small')].map(node => node.textContent).join('|') === 'Read only. Search uses the accepted reading above.|3 older readings are kept in the record folder.',

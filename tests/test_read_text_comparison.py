@@ -84,8 +84,8 @@ class ReadTextComparisonTests(Base):
                          [(FAKE['source'], True), (OTHER['source'], True)])
         self.assertEqual(rows[0]['result']['recognition']['raster_revision'],
                          rows[1]['result']['recognition']['raster_revision'])
-        # Both readers run on this Mac: Run on this page reads the page again here.
-        self.assertEqual([row['pageRun'] for row in rows], ['reads', 'reads'])
+        # Both completed readings can be kept.
+        self.assertEqual([row['pageRun'] for row in rows], ['keeps', 'keeps'])
 
     def test_interleaved_comparisons_keep_their_own_raster_until_leaving(self):
         with mock.patch.object(recognition, '_raster', wraps=recognition._raster) as render:
@@ -113,7 +113,7 @@ class ReadTextComparisonTests(Base):
 
     def test_footer_forecast_names_a_reading_already_waiting_in_review(self):
         run = self.start()
-        self.assertEqual(self.verb('sampleResults', runId=run)['items'][0]['pageRun'], 'reads')
+        self.assertEqual(self.verb('sampleResults', runId=run)['items'][0]['pageRun'], 'keeps')
         page_run = self.verb('run', taskId=self.task_id, sampleRunId=run)['runId']
         self.assertEqual(self.work(page_run)['done'], 1)
         self.assertEqual(len(self.verb('reviewItems', taskId=self.task_id)['items']), 1)
@@ -232,7 +232,7 @@ class ReadTextComparisonTests(Base):
         self.assertEqual(second['reason'], task_models.NOT_HERE)
         self.assertEqual(len(self.calls), 1)
 
-    def test_a_comparison_cannot_accept_directly_and_chosen_model_runs_only_on_the_sample(self):
+    def test_a_comparison_keeps_the_chosen_reading_without_reading_again(self):
         other_picture = self.one / 'other.png'
         Image.new('RGB', (20, 20), 'black').save(other_picture)
         run = self.start()
@@ -246,6 +246,7 @@ class ReadTextComparisonTests(Base):
         self.assertEqual(self.records(), [])
         trial = self.verb('run', taskId=self.task_id, sampleRunId=run)['runId']
         self.assertEqual(self.work(trial)['done'], 1)
+        self.assertEqual(len(self.calls), 2)
         review = self.verb('reviewItems', taskId=self.task_id)['items']
         self.assertEqual([(row['path'], row['proposals'][0]['text']) for row in review], [(self.path, 'Different text')])
         self.assertIsNone(self.store().load(self.path).machine_entry('read_text'))

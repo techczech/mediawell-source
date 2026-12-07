@@ -20,21 +20,18 @@ export function recordDate(value: string | null | undefined): string {
   return Number.isNaN(day.getTime()) ? '' : day.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
 }
 
-/** The two lines of an earlier reading's row: only the dates the record holds, and which ones it does not. */
+/** An earlier reading shows dates only when its acceptance date is recorded. */
 export function earlierLines(reading: EarlierReading): [string, string] {
   const { recognition } = reading;
   const imported = recognition.method === 'page_xml_import';
   const accepted = recordDate(reading.acceptedAt);
   const replaced = recordDate(reading.replacedAt);
-  const read = recordDate(recognition.completed_at);
   const local = !recognition.destination || recognition.destination === 'This Mac';
   const who = imported ? 'PAGE XML file, imported'
     : [recognition.model_name || recognition.model_id, recognition.connection_label || (local ? 'this Mac' : recognition.engine)].filter(Boolean).join(' · ');
-  if (!accepted && !read) return ['Earlier reading', `${who} · dates not recorded`];
-  const first = accepted ? `Accepted ${accepted}` : `${imported ? 'Imported' : 'Read'} ${read}`;
-  const ending = accepted ? replaced ? '' : ' · replacement date not recorded'
-    : replaced ? ' · acceptance date not recorded' : ' · acceptance and replacement dates not recorded';
-  return [replaced ? `${first} · replaced ${replaced}` : first, who + ending];
+  if (!accepted) return ['Earlier reading', `${who} · acceptance date not recorded`];
+  return replaced ? [`Accepted ${accepted} · replaced ${replaced}`, who]
+    : [`Accepted ${accepted}`, `${who} · replacement date not recorded`];
 }
 
 /** Earlier accepted readings, read only, beside the accepted one. */
@@ -51,8 +48,6 @@ export function EarlierReadings({ earlier, more = 0 }: { earlier: EarlierReading
       </details>;
     })}
     {more > 0 && <p className="small">{more === 1 ? '1 older reading is kept in the record folder.' : `${more} older readings are kept in the record folder.`}</p>}
-    {earlier.some(reading => !recordDate(reading.acceptedAt)) &&
-      <p className="small">Readings accepted before MultiWell recorded acceptance dates show the date they were read instead.</p>}
   </details>;
 }
 
