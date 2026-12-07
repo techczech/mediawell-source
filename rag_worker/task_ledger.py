@@ -765,7 +765,7 @@ def items(run_id):
     return [_with_page(row) | {'result': json.loads(row['result']) if row['result'] else None} for row in rows]
 
 
-def completed_sample(vault_id, task_id, path, page, fingerprint, request_key, sample_id=None):
+def completed_sample(vault_id, task_id, path, page, fingerprint, request_key, candidate, sample_id=None):
     """A locally cached reading for these source bytes and this exact recognition request."""
     with _db() as db:
         row = db.execute("""SELECT item.result FROM task_runs sample
@@ -775,9 +775,14 @@ def completed_sample(vault_id, task_id, path, page, fingerprint, request_key, sa
                 AND (? IS NULL OR sample.id=?) AND item.path=? AND item.page IS ? AND item.state='done'
                 AND json_extract(item.result, '$.recognitionState')='complete'
                 AND json_extract(item.result, '$.recognition.source_revision')=?
-                AND json_extract(item.result, '$.recognition_request')=?
+                AND (json_extract(item.result, '$.recognition_request')=? OR (
+                    ? IS NOT NULL AND json_extract(item.result, '$.recognition_request') IS NULL
+                    AND json_extract(sample.plan, '$.candidates[' || item.candidate || '].model.source')=?
+                    AND json_extract(sample.plan, '$.candidates[' || item.candidate || '].model.id')=?
+                    AND json_extract(sample.plan, '$.candidates[' || item.candidate || '].instruction')=?))
             ORDER BY sample.rowid DESC, item.candidate LIMIT 1""",
-            (task_id, vault_id, sample_id, sample_id, path, page, fingerprint, request_key)).fetchone()
+            (task_id, vault_id, sample_id, sample_id, path, page, fingerprint, request_key, sample_id,
+             candidate['model']['source'], candidate['model']['id'], candidate['instruction'])).fetchone()
     return json.loads(row['result']) if row else None
 
 

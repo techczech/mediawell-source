@@ -671,7 +671,7 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         page_run, answer = self.prepare(ask='askRun', count=0, taskId=task['id'], sampleRunId=sample)
         self.assertNotIn('sends', answer)
         self.assertEqual(self.work(page_run)['failed'], 1)
-        failure, = self.verb('failures', runId=page_run)['items']
+        failure, = self.verb('failures', runId=page_run)['failures']
         self.assertIn('The original changed. Try Read text again.', failure['reason'])
         self.assertEqual(len(self.server.uploads), 1)
         self.assertEqual(self.verb('reviewItems', taskId=task['id'])['items'], [])

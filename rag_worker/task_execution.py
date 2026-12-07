@@ -397,14 +397,13 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, text_run=None, r
                   'expectedActive': active, 'page': page.page_number}
         if reading.page_xml is not None:
             result['pageXmlEvidence'] = reading.page_xml
-            if sample and ref.source == transkribus.SOURCE:
-                result['recognition_request'] = recognition_work.request_key(candidate)
             if reading.confidence is not None:
                 result['recognition']['confidence'] = reading.confidence
         if state == 'incomplete':
             return ItemResult('incomplete', result if sample else None, 'The reading was cut off. Try another model.')
 
         if sample:
+            result['recognition_request'] = recognition_work.request_key(candidate)
             current()
             return ItemResult('done', result)
         recognition_work.keep_proposal(store, identity, run, field, result, current, record)
@@ -583,7 +582,7 @@ def _kept_sample(run, row, identity, ref):
     plan = run['plan']
     candidate = plan['candidates'][row['candidate']]
     found = ledger.completed_sample(plan['vault_id'], run['task_id'], identity.path, row['page'],
-                                    identity.fingerprint, recognition_work.request_key(candidate), plan.get('sample_of'))
+                                    identity.fingerprint, recognition_work.request_key(candidate), candidate, plan.get('sample_of'))
     if found is None and 'sample_of' in plan:
         if ref.source == transkribus.SOURCE:
             raise ItemFailed('This Transkribus sample is no longer available for this page. Start a new Read text run to send it again.')
