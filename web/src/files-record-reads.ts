@@ -1,7 +1,7 @@
 // What Files reads of records (contracts: files): one item's record (`tasks.itemRecord`) and tile captions
 // (`tasks.recordStates`), through a vault id and the item's vault path. Main sends the read with the vault's stored
 // folders, so a record of an original whose folder is away stays readable. Kept apart from the inspector so the
-// hooks can be run with plain fakes (desktop/tests/mediawell-files-record.test.cjs).
+// hooks can be run with plain fakes.
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CollectionItem } from './mediawell-browse-state';
 import { taskBridge, type ItemRecord, type RecordState } from './tasks-api';

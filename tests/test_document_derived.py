@@ -1,4 +1,12 @@
 """Conversions with LibreOffice and pandoc: real runs on small made-up files, and stand-ins for hangs and crashes."""
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from tests.test_vault_search import ONE, TWO, VAULT, SearchBase
+from rag_worker import browse_api, desktop_api, desktop_inference, task_embedding, task_runner
+from rag_worker.task_input import item_parts
+from rag_worker.task_runner import find_words
+from rag_worker.vault_index import indexes
+from rag_worker.task_models import ItemFailed
 import base64
 import hashlib
 import json
@@ -979,6 +987,235 @@ class Plain(unittest.TestCase):
             os.chmod(folder, 0o755)
             with self.assertRaises(OSError):
                 private_cache(folder)
+
+
+def fixture_deck(target, source='notes-reordered-hidden.pptx', replacements=()):
+    with zipfile.ZipFile(PPTX_NOTES / source) as deck, zipfile.ZipFile(target, 'w') as made:
+        for name in deck.namelist():
+            data = deck.read(name)
+            for part, before, after in replacements:
+                if name == part:
+                    assert before in data, name
+                    data = data.replace(before, after)
+            made.writestr(name, data)
+    return target
+
+
+
+@needs_office
+class NoteFind(SearchBase):
+    def test_two_decks_exact_words_and_meaning_with_current_grants(self):
+        first_note, second_note = 'copper quaternion', 'velvet astrolabe'
+        after_hidden = 'ppt/notesSlides/notesSlide1.xml'
+        after_hidden_text = b'NOTE-C: close on the lighthouse photograph.'
+        first = fixture_deck(self.one / 'after-hidden.pptx', replacements=[
+            (after_hidden, after_hidden_text, first_note.encode()),
+        ])
+        second = fixture_deck(self.two / 'all-visible.pptx', 'notes-reordered.pptx', replacements=[
+            ('ppt/notesSlides/notesSlide2.xml', b'NOTE-A: mention the tide tables first.', second_note.encode()),
+        ])
+        first_path, second_path = f'{ONE}/{first.name}', f'{TWO}/{second.name}'
+        place = self.place()
+        grant = {'vaultId': place.vault_id, 'epoch': place.epoch, 'record': place.record, 'folders': list(place.folders)}
+        app = FastAPI()
+        app.include_router(browse_api.control)
+        token = 'fixture-control'
+
+        with (TestClient(app) as client,
+              mock.patch.object(browse_api, 'CONTROL', token),
+              mock.patch.object(desktop_api, 'manager', self.manager),
+              mock.patch.dict(task_runner._fences, {}, clear=True),
+              mock.patch.object(desktop_inference, 'encode', side_effect=AssertionError('Used routed inference')),
+              mock.patch.object(desktop_inference, 'destination', side_effect=AssertionError('Requested a destination'))):
+            headers = {browse_api.CONTROL_HEADER: token}
+
+            def post(route, body):
+                return client.post(f'/api/browse-control/{route}', json=body, headers=headers)
+
+            def find(method, query, selected=grant, status=200):
+                before = len(self.embedder.seen)
+                response = post('find', {'method': method, 'query': query, 'vaults': [selected]})
+                self.assertEqual(response.status_code, status, response.text)
+                if method == 'words':
+                    self.assertEqual(len(self.embedder.seen), before)
+                return response.json()
+
+            indexed = self.work(self.verb('makeSearchable')['runId'])
+            self.assertEqual((indexed['done'], indexed['failed']), (2, 0), indexed)
+            for method in ('words', 'meaning'):
+                with self.subTest(method=method):
+                    for phrase, path, slide, page in ((first_note, first_path, 3, 2), (second_note, second_path, 1, 1)):
+                        hits = find(method, phrase)['hits']
+                        hit = next((hit for hit in hits if hit['path'] == path and hit['text'] == phrase), None)
+                        self.assertIsNotNone(hit, hits)
+                        self.assertEqual(hit['kind'], 'document')
+                        self.assertEqual(hit['place'], {'kind': 'speaker-note', 'slide': slide, 'page': page, 'passage': 1})
+                        if method == 'words':
+                            self.assertEqual(hit['match']['source'], 'place')
+                    ordinary = next(hit for hit in find(method, 'Lighthouse')['hits']
+                                    if hit['path'] == first_path and 'Lighthouse' in hit['text'])
+                    self.assertEqual(ordinary['place'], {'slide': 2, 'passage': 1})
+
+            seen = first.stat()
+            replacement = fixture_deck(self.base_path / 'replacement.pptx', replacements=[
+                (after_hidden, after_hidden_text, b'silver quaternion'),
+            ])
+            self.assertEqual(replacement.stat().st_size, seen.st_size)
+            replacement.replace(first)
+            os.utime(first, ns=(seen.st_atime_ns, seen.st_mtime_ns))
+            for method in ('words', 'meaning'):
+                hits = find(method, first_note)['hits']
+                self.assertFalse(any(hit['path'] == first_path and hit['place'].get('kind') == 'speaker-note' for hit in hits))
+                self.assertTrue(any(hit['path'] == second_path and hit['text'] == second_note
+                                    for hit in find(method, second_note)['hits']))
+
+            denied = client.post('/api/browse-control/find', json={'method': 'words', 'query': second_note, 'vaults': [grant]})
+            self.assertIn(denied.status_code, (401, 403))
+            released = post('task-revoke', {'vaultId': VAULT, 'epoch': place.epoch + 1})
+            self.assertEqual(released.status_code, 200, released.text)
+            retained = grant | {'epoch': place.epoch + 1, 'folders': list(place.folders[:1])}
+            for method in ('words', 'meaning'):
+                self.assertEqual(find(method, second_note)['hits'], [])
+                self.assertFalse(any(hit['path'] == second_path for hit in find(method, second_note, retained)['hits']))
+
+            closed = post('index-close', {'vaultId': VAULT})
+            self.assertEqual(closed.status_code, 200, closed.text)
+            for method in ('words', 'meaning'):
+                self.assertNotIn('hits', find(method, second_note, retained, status=409))
+
+
+
+@needs_office
+class NotePlaces(SearchBase):
+    def test_explicit_pass_upgrades_old_places_and_keeps_them_on_failure(self):
+        name = 'deck.pptx'
+        deck = fixture_deck(self.one / name, replacements=[
+            ('ppt/notesSlides/notesSlide3.xml', b'<a:endParaRPr', b'<a:r><a:t>hidden-saffron</a:t></a:r><a:endParaRPr'),
+        ])
+        path = f'{ONE}/{name}'
+        store, identity = self.identity(path)
+        original = deck.read_bytes()
+
+        def legacy_signature(_work, job, _transcript):
+            return hashlib.sha256(json.dumps(['places-1', job.identity.fingerprint, 'deck', None, None]).encode()).hexdigest()
+
+        def explicit_pass():
+            return self.work(self.verb('makeSearchable')['runId'])
+
+        with (mock.patch.object(task_embedding.EmbedWork, '_signature', legacy_signature),
+              mock.patch.object(document_derived.Shelf, 'notes', return_value=[])):
+            old = explicit_pass()
+        self.assertEqual((old['done'], old['failed']), (1, 0), old)
+        earlier = self.places(path)
+        page_two = [row for row in earlier if row['slide'] == 2]
+        self.assertEqual({row['view'] for row in page_two}, {'text', 'picture'})
+        self.assertTrue(any('Lighthouse' in row['text'] for row in page_two))
+        plan = self.verb('searchPlan')
+        self.assertEqual(plan['toDo'], {'document': 1})
+        self.assertEqual(plan['time']['items'], 1)
+        self.assertEqual(plan['coverage']['total']['embedded'], 1)
+
+        def unable_to_embed(inputs, query=False, batch_size=8):
+            if any(isinstance(item, str) and 'NOTE-' in item for item in inputs):
+                raise ItemFailed('Fixture note batch failed.')
+            return self.embedder(inputs, query, batch_size)
+
+        tools, _ = document_derived.tool_versions(document_derived.find_tools())
+        key = document_derived.conversion_key(identity.fingerprint, tools, name)
+        entry = self.record / '_multiwell' / 'derived' / key
+        parked = entry.with_name('.fixture-withheld')
+        entry.rename(parked)
+        with mock.patch.object(document_derived, 'make', side_effect=SourceRefused('changed')):
+            self.assertEqual(explicit_pass()['failed'], 1)
+        parked.rename(entry)
+        self.assertEqual(self.places(path), earlier)
+        self.assertTrue(any('Lighthouse' in hit['text'] for hit in self.find('Lighthouse')['hits']))
+
+        with mock.patch.object(desktop_inference, 'local_encode', unable_to_embed):
+            failed = explicit_pass()
+        self.assertEqual(failed['failed'], 1)
+        run_items = self.verb('runItems', runId=failed['runId'])['items']
+        self.assertEqual(run_items[0]['reason'], 'Fixture note batch failed.')
+        self.assertTrue(set(row['signature'] for row in earlier).issubset(row['signature'] for row in self.places(path)))
+        self.assertTrue(any('Lighthouse' in hit['text'] for hit in self.find('Lighthouse')['hits']))
+
+        self.embedder.seen.clear()
+        with (mock.patch.object(desktop_inference, 'encode', side_effect=AssertionError('Embedding followed network settings')),
+              mock.patch.object(desktop_inference, 'destination', side_effect=AssertionError('Embedding asked for a network destination'))):
+            self.assertEqual(explicit_pass()['done'], 1)
+        final = self.places(path)
+        notes = [row for row in final if 'speaker-note' in row['place']]
+        self.assertEqual([(row['slide'], row['page'], row['view']) for row in notes],
+                         [(1, 1, 'text'), (3, 2, 'text')])
+        self.assertIn('NOTE-C', notes[1]['text'])
+        self.assertEqual({row['input']: row['vector'] for row in final if row not in notes},
+                         {row['input']: row['vector'] for row in earlier})
+        self.assertTrue(all(isinstance(item, str) and 'NOTE-' in item for item in self.embedder.seen))
+        self.assertNotIn('hidden-saffron', '\n'.join(row['text'] for row in final))
+        self.assertEqual(len({row['signature'] for row in final}), 1)
+        seen = len(self.embedder.seen)
+        self.assertEqual(self.verb('searchPlan')['toDo'], {})
+        self.assertEqual(explicit_pass()['skipped'], 1)
+        self.assertEqual((self.places(path), len(self.embedder.seen)), (final, seen))
+        self.assertIsNone(store.load(path))
+
+        payload = item_parts(store, identity)
+        self.assertIn(b'Lighthouse', payload.words)
+        self.assertNotIn(b'NOTE-', payload.words)
+        self.assertNotIn(b'hidden-saffron', payload.words)
+        self.assertEqual(list(self.one.iterdir()), [deck])
+        self.assertEqual(deck.read_bytes(), original)
+
+    def test_unreadable_upgrade_keeps_old_slides_and_retries_in_next_version(self):
+        deck = fixture_deck(self.one / 'deck.pptx')
+        path = f'{ONE}/{deck.name}'
+
+        def explicit_pass():
+            return self.work(self.verb('makeSearchable')['runId'])
+
+        conversion_key = document_derived.conversion_key
+
+        def legacy_signature(_work, job, _transcript):
+            return hashlib.sha256(json.dumps(['places-1', job.identity.fingerprint, 'deck', None, None]).encode()).hexdigest()
+
+        with (mock.patch.object(task_embedding.EmbedWork, '_signature', legacy_signature),
+              mock.patch.object(document_derived, 'conversion_key',
+                                side_effect=lambda *args: conversion_key(*args).removesuffix('+notes'))):
+            self.assertEqual(explicit_pass()['done'], 1)
+        old_places = self.places(path)
+        self.assertTrue(old_places)
+        self.assertFalse(any('speaker-note' in row['place'] for row in old_places))
+
+        with (mock.patch.dict(os.environ, {'SESSION_SEARCH_VERSION': 'fixture-a'}),
+              mock.patch.object(document_derived, 'make', side_effect=SourceRefused('document-unreadable')) as attempt):
+            failed = explicit_pass()
+            self.assertEqual(self.places(path), old_places)
+            self.assertEqual(failed['failed'], 1)
+            self.assertEqual(self.verb('searchPlan')['toDo'], {})
+            indexes.close(VAULT)
+            indexes.open(VAULT)
+            self.assertEqual(explicit_pass()['skipped'], 1)
+            self.assertEqual(attempt.call_count, 1)
+            self.assertTrue(any('Lighthouse' in hit['text'] for hit in self.find('Lighthouse')['hits']))
+            self.assertTrue(find_words([self.place()], 'Lighthouse')['hits'])
+            self.assertFalse(find_words([self.place()], 'tide tables')['hits'])
+
+            # Rebuilding vectors does not reset this app version's conversion attempt.
+            self.rebuild()
+            self.assertEqual(explicit_pass()['done'], 1)
+            self.assertEqual(attempt.call_count, 1)
+            self.assertTrue(find_words([self.place()], 'Lighthouse')['hits'])
+            self.assertEqual(self.verb('searchPlan')['toDo'], {})
+
+        with (mock.patch.dict(os.environ, {'SESSION_SEARCH_VERSION': 'fixture-b'}),
+              mock.patch.object(document_derived, 'make', wraps=document_derived.make) as attempt):
+            self.assertEqual(self.verb('searchPlan')['toDo'], {'document': 1})
+            self.assertEqual(explicit_pass()['done'], 1)
+            self.assertEqual(self.verb('searchPlan')['toDo'], {})
+            self.assertEqual(explicit_pass()['skipped'], 1)
+            self.assertEqual(attempt.call_count, 1)
+        note, = find_words([self.place()], 'tide tables')['hits']
+        self.assertEqual((note['path'], note['place']['kind']), (path, 'speaker-note'))
 
 
 if __name__ == '__main__':

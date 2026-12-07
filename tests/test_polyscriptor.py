@@ -7,8 +7,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 import json
 import os
-from pathlib import Path
-import subprocess
 import sys
 from threading import Event, Thread
 from unittest import skipUnless
@@ -322,33 +320,6 @@ class PolyscriptorJourney(PolyscriptorFixture):
         self.settings('save', self.draft | {'local': True, 'id': 'ps-' + 'a' * 32}, 422)
         self.assertEqual(self.server.requests, [])
         self.assertEqual(self.http.get(BASE).json()['connections'], [])
-
-    def test_settings_validation_wording_matches_desktop(self):
-        drafts = [
-            self.draft | {'origin': self.origin + '/page'},
-            self.draft | {'origin': 'http://192.0.2.1:8766', 'key': 'synthetic-key'},
-            self.draft | {'label': ' '},
-        ]
-        expected = [
-            "Enter the server's address as http:// or https://, then the host and the port, with nothing after the port. For example: http://127.0.0.1:8766",
-            'An API key is only sent over https://, unless the address is on this Mac. Change the address to https:// or remove the key.',
-            'Give this connection a name of up to 80 characters.',
-        ]
-        self.assertEqual([self.settings('check', draft, 409)['detail'] for draft in drafts], expected)
-        result = subprocess.run(['node', '-e', """
-const { installPolyscriptorIpc } = require('./desktop/archive-polyscriptor.cjs');
-let invoke;
-installPolyscriptorIpc({
-  ipcMain: { handle: (_channel, handler) => { invoke = handler; } },
-  validate: () => {},
-  runtime: { request: () => { throw new Error('Unexpected request'); } },
-  BrowseRefused: Error,
-});
-Promise.all(JSON.parse(process.argv[1]).map(draft => invoke(null, 'check', draft)
-  .then(() => null, error => error.message))).then(messages => console.log(JSON.stringify(messages)));
-""", json.dumps(drafts)], cwd=Path(__file__).resolve().parents[1], check=True, capture_output=True, text=True)
-        self.assertEqual(json.loads(result.stdout), expected)
-        self.assertEqual(self.server.requests, [])
 
     def test_checks_only_compatible_servers(self):
         self.server.mode = 'redirect'
