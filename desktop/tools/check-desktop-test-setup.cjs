@@ -16,10 +16,13 @@ const missing = [];
 if (!accessible('node_modules/@app-patterns/commands/package.json')) {
   missing.push('Desktop npm dependencies. Run npm ci --ignore-scripts.');
 }
-try {
-  const electron = require(path.join(root, 'node_modules/electron'));
-  if (!accessible(electron, fs.constants.X_OK)) throw new Error('Missing executable');
-} catch {
+// Importing Electron's npm entry point can download a missing binary.
+const electronRoot = 'node_modules/electron';
+const electronPath = `${electronRoot}/path.txt`;
+const electronExecutable = 'Electron.app/Contents/MacOS/Electron';
+if (!accessible(electronPath) ||
+    fs.readFileSync(path.join(root, electronPath), 'utf8').trim() !== electronExecutable ||
+    !accessible(`${electronRoot}/dist/${electronExecutable}`, fs.constants.X_OK)) {
   missing.push('Pinned Electron executable. Run npm run desktop:electron.');
 }
 if (!accessible('web/node_modules/esbuild/package.json')) {
