@@ -494,7 +494,7 @@ seed_records(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], int(sys.argv[6])
   assert.ok(await js(`document.querySelector('.pt-recognition-footer')?.textContent.includes('This task will use Reader B.') &&
     document.querySelector(${JSON.stringify(b + ' button[aria-pressed="true"]')}) !== null`), 'Choosing Reading B shows at once.');
   await until(`document.querySelector('.pt-recognition-footer button.pri')?.disabled === false`, 'Run enabled for Reading B');
-  await until(`document.querySelector('.pt-recognition-footer')?.textContent.includes('Run on this page sends this page to Fixture desk 2 again and reads it afresh. You are asked before it is sent.')`, 'the footer says the page is sent again');
+  await until(`document.querySelector('.pt-recognition-footer')?.textContent.includes('Run on this page puts this reading in Review results. The page is not sent to Fixture desk 2 again.')`, 'the footer says the chosen reading is kept');
   assert.deepEqual((await taskCall('get', task.id)).model, models[0], 'Selecting B stays in the draft.');
   assert.deepEqual((await taskCall('reviewItems', task.id)).items, []);
 
@@ -510,10 +510,8 @@ seed_records(Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], int(sys.argv[6])
   const asked = questions.length;
   await key('Enter');
   await until(`document.querySelector('.pt-running h2')?.textContent === 'Finished: 1 page read'`, 'finished heading');
-  assert.equal(questions.length, asked + 1, 'Run on this page asks before the second send.');
-  assert.ok(questions.at(-1).detail.includes('This page was sent to Fixture desk 2 previously, for the sample. The run reads it afresh, so it is sent again.'));
-  assert.equal(questions.at(-1).buttons[1], 'Send one page');
-  assert.equal(await uploads('reader-b'), 3, 'The page run sends the page to Reading B exactly once more.');
+  assert.equal(questions.length, asked, 'Keeping the chosen reading opens no send question.');
+  assert.equal(await uploads('reader-b'), 2, 'The page run keeps Reading B without another upload.');
   await until(`document.querySelector('.pt-running aside .vs-btn.pri')?.textContent === 'Review 1 reading'`, 'Review as the primary action');
   assert.ok(await js(`!document.querySelector('.pt-running').textContent.includes('Work in progress')`));
   await click('Review 1 reading', '.pt-running aside');

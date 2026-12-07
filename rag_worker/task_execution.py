@@ -353,15 +353,16 @@ def _do_item(store, run, row, revoked, cancelled=lambda: False, text_run=None, r
         if not sample and (skip := _recognition_skip(run, row, identity, ref, record)):
             return ItemResult('skipped', reason=skip)
         active = accepted.get('id')
-        if not sample and (cached := _transkribus_sample(run, row, identity, ref)):
+        if not sample and (cached := _kept_sample(run, row, identity, ref)):
             def current_sample():
                 current()
                 send.unchanged()
-                read_text_consent.policy(run['plan']['vault_id'])
+                if leaves:
+                    read_text_consent.policy(run['plan']['vault_id'])
 
             recognition_work.keep_proposal(store, identity, run, field, cached | {'expectedActive': active},
                                            current_sample, record)
-            return ItemResult('done', reason=SAMPLE_KEPT)
+            return ItemResult('done', reason=SAMPLE_KEPT if leaves else SAMPLE_KEPT_LOCAL)
         page = _recognition_page(store, run, row, identity, suffix, text_run)
         if ref.source == transkribus.SOURCE:
             transkribus.checked_raster(page)
@@ -564,38 +565,29 @@ def reading_waits(record, page):
 
 # A run that keeps a completed sample's reading says so on its row; the question counts such pages apart.
 SAMPLE_KEPT = 'Sample reading kept. The page was not sent again.'
+SAMPLE_KEPT_LOCAL = 'Sample reading kept. The page was not read again.'
 KEPT_ROW = 'sample-kept'
 
 
-def page_run_kind(candidate, item, record=None):
-    """What Run on this page will do with a sample's page, for the words under the sample: keep the reading ('keeps'),
-    send the page again ('sends'), read it again on this Mac ('reads'), or skip it because a reading of it already
-    waits in Review ('waiting'). None when the sample has no complete reading or the model cannot be used. Only says
-    what the run does; it decides nothing."""
+def page_run_kind(item, record=None):
+    """The footer tells whether the completed sample will be kept or the page already waits in Review."""
     result = item.get('result') or {}
     if item.get('state') != 'done' or result.get('recognitionState') != 'complete':
         return None
     if reading_waits(record, item.get('page')):
         return 'waiting'
-    ref = ModelRef(**candidate['model'])
-    try:
-        info = model_info(ref)
-    except ModelRefused:
-        return None
-    if ref.source == transkribus.SOURCE:
-        return 'keeps'
-    return 'sends' if info.runs == LEAVES else 'reads'
+    return 'keeps'
 
 
-def _transkribus_sample(run, row, identity, ref):
-    if ref.source != transkribus.SOURCE:
-        return None
+def _kept_sample(run, row, identity, ref):
     plan = run['plan']
     candidate = plan['candidates'][row['candidate']]
     found = ledger.completed_sample(plan['vault_id'], run['task_id'], identity.path, row['page'],
                                     identity.fingerprint, recognition_work.request_key(candidate), plan.get('sample_of'))
     if found is None and 'sample_of' in plan:
-        raise ItemFailed('This Transkribus sample is no longer available for this page. Start a new Read text run to send it again.')
+        if ref.source == transkribus.SOURCE:
+            raise ItemFailed('This Transkribus sample is no longer available for this page. Start a new Read text run to send it again.')
+        raise ItemFailed('This sample reading is no longer available. Try on a sample again.')
     return found
 
 
@@ -626,7 +618,7 @@ def _page_going(store, run, row, ref, info, text_run):
                 return None
             if _recognition_skip(run, row, identity, ref, record):
                 return None
-            if _transkribus_sample(run, row, identity, ref):
+            if _kept_sample(run, row, identity, ref):
                 return KEPT_ROW
     with _step('preparing the picture of the page'):
         page = _recognition_page(store, run, row, identity, os.path.splitext(path)[1].lower(), text_run)

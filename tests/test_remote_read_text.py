@@ -16,7 +16,7 @@ from unittest.mock import patch
 import httpx
 from PIL import Image
 
-from rag_worker import read_text_consent, recognition, task_ledger, task_models, task_runner, task_sources
+from rag_worker import read_text_consent, recognition, task_ledger, task_models, task_run_control, task_runner, task_sources
 from rag_worker.read_text_consent import AMBIGUOUS, REMOTE_UNCONFIRMED
 from rag_worker.task_store import TaskError
 from rag_worker.vault_index import indexes
@@ -596,14 +596,18 @@ class RemoteReadText(fixture.PolyscriptorFixture):
             first, last = self.verb('sampleResults', runId=run)['items']
             self.assertEqual(first['result']['recognition']['raster_revision'], last['result']['recognition']['raster_revision'])
             self.assertEqual(len(self.server.uploads), 1)
-            # Selecting the remote candidate and re-running asks for the upload again.
+            # Selecting the remote candidate keeps that side's completed reading.
             self.verb('edit', taskId=task['id'], changes={'model': remote})
             proposal = self.verb('reviewItems', taskId=task['id'])['items'][0]
             unread = proposal['proposals'][0]
             self.verb('decideProposal', taskId=task['id'], path=self.path, proposalId=unread['id'],
                       action='reject', revision=proposal['revision'])
-            _, fresh = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=run)
-            self.assertEqual(fresh['sends'][0]['destination'], self.origin)
+            page_run, fresh = self.prepare(ask='askRun', count=0, taskId=task['id'], sampleRunId=run)
+            self.assertNotIn('sends', fresh)
+            self.assertEqual(self.work(page_run)['done'], 1)
+            proposal = self.verb('reviewItems', taskId=task['id'])['items'][0]['proposals'][0]
+            self.assertEqual(proposal['text'], last['result']['text'])
+            self.assertEqual((len(self.server.uploads), len(self.server.submissions)), (1, 1))
 
     def test_replacing_a_failed_comparison_send_requires_fresh_consent(self):
         task = self.task(self.add())
@@ -648,50 +652,55 @@ class RemoteReadText(fixture.PolyscriptorFixture):
         self.assertEqual(self.work(sample)['done'], 1)
         with indexes.using(VAULT):
             self.assertIsNotNone(task_ledger.comparison_page(sample))
-        self.assertEqual(self.verb('sampleResults', runId=sample)['items'][0]['pageRun'], 'sends')
+        self.assertEqual(self.verb('sampleResults', runId=sample)['items'][0]['pageRun'], 'keeps')
 
-        page_run, fresh = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=sample)
+        page_run, fresh = self.prepare(ask='askRun', count=0, taskId=task['id'], sampleRunId=sample)
         self.assertNotEqual(page_run, sample)
-        self.assertEqual(fresh['sends'][0]['destination'], self.origin)
-        self.assertIs(fresh['sends'][0]['again'], True)
-        self.assertEqual(len(self.server.uploads), 1)
-        with indexes.using(VAULT):
-            self.assertIsNotNone(task_ledger.comparison_page(sample))
-        self.confirm(fresh)
+        self.assertNotIn('sends', fresh)
         with indexes.using(VAULT):
             self.assertIsNone(task_ledger.comparison_page(sample))
         self.assertEqual(self.work(page_run)['done'], 1)
-        self.assertEqual(len(self.server.uploads), 2)
+        self.assertEqual(len(self.server.uploads), 1)
 
-    def test_declining_page_run_keeps_the_checked_raster_for_the_other_reader(self):
+    def test_a_changed_original_is_left_out_without_sending_again(self):
         task = self.task(self.add())
         sample, question = self.prepare(taskId=task['id'], sampleTarget={'path': self.path, 'compare': True})
         self.confirm(question)
         self.assertEqual(self.work(sample)['done'], 1)
-        page_run, _ = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=sample)
-        self.verb('cancelSend', runId=page_run)
+        Image.new('RGB', (160, 100), 'blue').save(self.one / self.path.split('/')[-1])
+        page_run, answer = self.prepare(ask='askRun', count=0, taskId=task['id'], sampleRunId=sample)
+        self.assertNotIn('sends', answer)
+        self.assertEqual(self.work(page_run)['failed'], 1)
+        failure, = self.verb('failures', runId=page_run)['items']
+        self.assertIn('The original changed. Try Read text again.', failure['reason'])
         self.assertEqual(len(self.server.uploads), 1)
         self.assertEqual(self.verb('reviewItems', taskId=task['id'])['items'], [])
-        # A run that is not the sample's own says nothing about a second send.
-        whole_run, plain = self.prepare(ask='askRun', taskId=task['id'])
-        self.assertNotIn(whole_run, (sample, page_run))
-        self.assertNotIn('again', plain['sends'][0])
-        self.verb('cancelSend', runId=whole_run)
-        self.assertEqual(len(self.server.uploads), 1)
 
-        info = replace(self.model.info(None), outputs=frozenset({'read_text'}))
+    def test_a_whole_run_only_asks_to_send_the_page_without_a_sample(self):
+        Image.new('RGB', (160, 100), 'blue').save(self.one / 'unread.png')
+        model = self.add()['models'][0]['ref']
+        task = self.verb('create', spec=spec(model=model, output={'kind': 'read_text'},
+                         scope={'type': 'kind', 'kinds': ['image']}))
+        sample, question = self.prepare(taskId=task['id'], sampleTarget={'path': self.path, 'compare': True})
+        self.confirm(question)
+        self.assertEqual(self.work(sample)['done'], 1)
+        run, question = self.prepare(ask='askRun', taskId=task['id'])
+        self.assertEqual(question['subject']['first']['name'], 'unread.png')
+        self.assertIn({'reason': 'sample-kept', 'items': 1, 'kept': True}, question['leftOut'])
+        self.confirm(question)
+        self.assertEqual(self.work(run)['done'], 2)
+        self.assertEqual((len(self.server.uploads), len(self.server.submissions)), (2, 2))
 
-        def read(ref, request):
-            request.page.read_raster()
-            return recognition.recognition_result(request, 'Local reading', engine='Fixture', model_id=ref.id, model_name='Local')
-
-        with patch.object(self.model, 'info', return_value=info), patch.object(self.model, 'call', side_effect=read):
-            self.verb('sample', taskId=task['id'], sampleTarget={'compareRunId': sample},
-                      candidates=[{'model': FAKE, 'instruction': task['instruction']}])
-            self.assertEqual(self.work(sample)['done'], 2)
-        first, second = self.verb('sampleResults', runId=sample)['items']
-        self.assertEqual(second['result']['text'], 'Local reading')
-        self.assertEqual(first['result']['recognition']['raster_revision'], second['result']['recognition']['raster_revision'])
+    def test_a_remote_sample_cannot_go_to_review_after_switching_to_local_only(self):
+        task = self.task(self.add())
+        sample, question = self.prepare(taskId=task['id'], sampleTarget={'path': self.path, 'compare': True})
+        self.confirm(question)
+        self.assertEqual(self.work(sample)['done'], 1)
+        self.main.local_only[VAULT] = True
+        args = dict(taskId=task['id'], sampleRunId=sample)
+        self.assertEqual(self.verb('askRun', **args), {'asks': False})
+        self.assertEqual(self.verb('run', **args)['state'], 'refused')
+        self.assertEqual(self.verb('reviewItems', taskId=task['id'])['items'], [])
         self.assertEqual(len(self.server.uploads), 1)
 
     def test_refusing_a_remote_first_candidate_still_allows_a_local_comparison(self):
@@ -894,8 +903,9 @@ class PageQuestionDeadline(fixture.PolyscriptorFixture):
         return task, sample
 
     def test_end_an_open_page_question_and_ask_again(self):
-        task, sample = self.sample_page()
-        args = dict(taskId=task['id'], sampleRunId=sample)
+        self.enterContext(patch.object(task_run_control, 'TIME_SINGLE_PAGE_TASK_QUESTIONS', True))
+        task = self.task(self.add())
+        args = dict(taskId=task['id'])
         run, question = self.prepare(ask='askRun', **args)
         self.assertTrue(question['pageOnly'])
         view = self.verb('endQuestion', runId=run, cause='answer')['view']
@@ -905,7 +915,7 @@ class PageQuestionDeadline(fixture.PolyscriptorFixture):
         self.assertNotIn('nonce', seen)
         with self.assertRaises(TaskError):
             self.confirm(question)
-        self.assertEqual(len(self.server.uploads), 1)
+        self.assertEqual(len(self.server.uploads), 0)
         retry = dict(taskId=task['id'], runId=run)
         fresh, next_question = self.prepare(ask='askRun', **retry)
         self.assertNotEqual(fresh, run)
@@ -919,11 +929,12 @@ class PageQuestionDeadline(fixture.PolyscriptorFixture):
             self.verb('askRun', **retry)
         latest, _ = self.prepare(ask='askRun', taskId=task['id'], runId=fresh)
         self.assertNotIn(latest, (run, fresh))
-        self.assertEqual(len(self.server.uploads), 1)
+        self.assertEqual(len(self.server.uploads), 0)
 
     def preparing_known_page(self):
-        task, sample = self.sample_page()
-        run, question = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=sample)
+        self.enterContext(patch.object(task_run_control, 'TIME_SINGLE_PAGE_TASK_QUESTIONS', True))
+        task = self.task(self.add())
+        run, question = self.prepare(ask='askRun', taskId=task['id'])
         self.confirm(question)
         self.server.mode = 'gone'
         self.assertEqual(self.work(run)['state'], 'waiting')
@@ -970,7 +981,7 @@ class PageQuestionDeadline(fixture.PolyscriptorFixture):
         before = (len(self.server.uploads), len(self.server.submissions))
         self.assertEqual(self.prepare(ask='askRun', count=0, taskId=task, runId=run)[0], run)
         self.assertEqual(self.work(run)['done'], 1)
-        self.assertEqual(before, (2, 2))  # one sample send and one run send
+        self.assertEqual(before, (1, 1))
         self.assertEqual((len(self.server.uploads), len(self.server.submissions)), before)
 
     def test_stop_after_end_still_cancels_known_job(self):
@@ -996,17 +1007,17 @@ class PageQuestionDeadline(fixture.PolyscriptorFixture):
         self.assertEqual(len(self.server.uploads), 1)
 
     def test_restart_settles_orphaned_page_question_and_keeps_known_job(self):
-        from rag_worker import task_run_control
-        task, sample = self.sample_page()
-        run, question = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=sample)
+        self.enterContext(patch.object(task_run_control, 'TIME_SINGLE_PAGE_TASK_QUESTIONS', True))
+        task = self.task(self.add())
+        run, question = self.prepare(ask='askRun', taskId=task['id'])
         task_run_control.asked_here.clear()
         with self.assertRaises(TaskError):
             self.confirm(question)
         view = self.verb('status', runId=run)
         self.assertEqual((view['state'], view['reason']), ('stopped', self.CLOSED))
-        self.assertEqual(len(self.server.uploads), 1)
+        self.assertEqual(len(self.server.uploads), 0)
 
-        run, question = self.prepare(ask='askRun', taskId=task['id'], sampleRunId=sample)
+        run, question = self.prepare(ask='askRun', taskId=task['id'])
         self.confirm(question)
         self.server.mode = 'gone'
         self.assertEqual(self.work(run)['state'], 'waiting')
@@ -1020,7 +1031,7 @@ class PageQuestionDeadline(fixture.PolyscriptorFixture):
         last = self.verb('list')[0]['lastRun']
         self.assertEqual((last['state'], last['reason']), ('paused', self.CLOSED + ' ' + self.KEPT))
         self.known_slot(run)
-        self.assertEqual(len(self.server.uploads), 2)
+        self.assertEqual(len(self.server.uploads), 1)
 
     def test_end_comparison_side_keeps_checked_page(self):
         task, sample = self.sample_page()
