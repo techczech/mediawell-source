@@ -886,7 +886,15 @@ class PageQuestionDeadline(fixture.PolyscriptorFixture):
             task_ledger.set_state(run, 'asking')
         task_run_control.asked_here.add(run)
         self.server.mode = 'success'
-        self.assertEqual(self.verb('endQuestion', runId=run, cause='answer')['view']['state'], 'starting')
+        start = self.manager.start
+
+        def start_collection(operation, payload):
+            start(operation, payload)
+            self.manager.is_busy = True
+
+        with patch.object(self.manager, 'start', side_effect=start_collection):
+            self.assertEqual(self.verb('endQuestion', runId=run, cause='answer')['view']['state'], 'starting')
+        self.manager.is_busy = False
         view = self.work(run)
         self.assertEqual((view['state'], view['done']), ('finished', 1))
         self.assertEqual((len(self.server.uploads), len(self.server.submissions)), (1, 1))
