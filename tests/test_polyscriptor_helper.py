@@ -150,12 +150,14 @@ class HelperReplay(PolyscriptorFixture):
         task = self.task(self.connect())
         run, settled, result = self.read(task)
         self.assertEqual(settled['done'], 1, result.get('reason'))
-        self.read_in_review(task)
+        self.read_in_review(task, sample=run)
+        self.assertEqual(len(self.polyscriptor.uploads), 1)
+        self.assertEqual(len(self.polyscriptor.submissions), 1)
         active = self.store().load(self.path).machine_entry('read_text')['active']
         self.assertEqual(active['text'], '\n'.join(line['text'] for line in recorded_lines()))
         recognition = active['recognition']
         self.assertEqual((recognition['model_id'], recognition['model_version']), ('crnn-russian', self.upstream.expected.version))
-        upload = self.polyscriptor.uploads[-1]     # the page run's upload, read for Review
+        upload, = self.polyscriptor.uploads
         self.assertEqual(sha256(upload).hexdigest(), recognition['raster_revision'])
         submitted = self.polyscriptor.submissions[-1]
         self.assertEqual(submitted, {'image_id': submitted['image_id'], 'seg_method': 'hpp', 'engine_config_overrides': {}})

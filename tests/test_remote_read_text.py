@@ -101,7 +101,8 @@ class RemoteReadText(fixture.PolyscriptorFixture):
                     self.assertEqual(ids['job_id'], fixture.JOB)
             return changed
 
-        task = self.task(self.add())
+        connection = self.add()
+        task = self.task(connection)
         raster_revision = None
         with patch.object(httpx.AsyncHTTPTransport, 'handle_async_request', new=respond), \
                 patch.object(task_ledger, 'advance_page_send', side_effect=record_slot), \
@@ -118,6 +119,9 @@ class RemoteReadText(fixture.PolyscriptorFixture):
                 ('lost', bound),
             ):
                 with self.subTest(mode=mode):
+                    if mode == 'lost':
+                        # Exercise a new run with no earlier reading to reuse.
+                        task = self.task(connection)
                     ask = 'askRun' if mode == 'lost' else 'askSample'
                     run, question = self.prepare(ask=ask, taskId=task['id'])
                     self.confirm(question)
