@@ -285,3 +285,39 @@ test('N4: a tracked example and an untracked one MediaWell adopts both migrate a
     await usable(support, 'e'.repeat(32));
   }, { prepare: legacy => fs.rm(path.join(legacy, 'teaching/state.json')) });
 });
+
+test('S6: both teaching recovery file names migrate with their precise bytes', async t => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'teaching-recovery-migration-')));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const legacy = path.join(base, 'Archive Search'), support = path.join(base, 'MediaWell');
+  const folder = path.join(legacy, 'teaching');
+  await fs.mkdir(folder, { recursive: true, mode: 0o700 });
+  const recoveries = {
+    'state.damaged-1780000000000.json': '{"legacy recovery":',
+    'state.damaged-1780000000000-00112233445566778899aabb.json': '{"current recovery":',
+  };
+  for (const [name, bytes] of Object.entries(recoveries)) {
+    await fs.writeFile(path.join(folder, name), bytes, { mode: 0o600 });
+  }
+  const before = await treeDigest(legacy);
+  const { migrateLegacySupport } = await load();
+  assert.equal((await migrateLegacySupport({ legacy, support, version: VERSION })).outcome, 'migrated');
+  for (const [name, bytes] of Object.entries(recoveries)) {
+    assert.equal(await fs.readFile(path.join(support, 'teaching', name), 'utf8'), bytes);
+  }
+  assert.deepEqual(await treeDigest(legacy), before);
+});
+
+test('S6: a recovery-shaped directory cannot qualify as a saved teaching record', async t => {
+  const base = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'teaching-recovery-migration-')));
+  t.after(() => fs.rm(base, { recursive: true, force: true }));
+  const legacy = path.join(base, 'Archive Search'), support = path.join(base, 'MediaWell');
+  const saved = path.join(legacy, 'teaching', 'state.damaged-1780000000000-00112233445566778899aabb.json');
+  await fs.mkdir(saved, { recursive: true, mode: 0o700 });
+  await fs.writeFile(path.join(saved, 'generated.txt'), 'not a saved record', { mode: 0o600 });
+  const before = await treeDigest(legacy);
+  const { migrateLegacySupport } = await load();
+  await deferred(migrateLegacySupport({ legacy, support, version: VERSION }), 'teaching-unknown');
+  await nothingCommitted(support);
+  assert.deepEqual(await treeDigest(legacy), before);
+});

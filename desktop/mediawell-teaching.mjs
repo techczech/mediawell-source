@@ -10,7 +10,7 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { libraryData } from './mediawell-support.cjs';
 import { ENGINE_START_MS, ENGINE_STOP_MS, LEASE_RELEASE_MS } from './archive-runtime.cjs';
-import { OWNED, ID, readBounded, inferenceActive, writeExclusive, syncFolder, readSeed as readSeedFiles, ownedBytes, verifyRoot, verifyStaging, removeVerified, emptyFolder, sha256 } from './mediawell-teaching-files.mjs';
+import { OWNED, ID, readBounded, inferenceActive, writeExclusive, syncFolder, readSeed as readSeedFiles, ownedBytes, verifyRoot, verifyStaging, removeVerified, emptyFolder, sha256 , teachingRecoveryName, withStagedPrivateFile } from './mediawell-teaching-files.mjs';
 
 export const CHAPTERS = ['import', 'models', 'process', 'retrieve', 'research', 'commands'];
 const FORMAT = 'mediawell-teaching/1';
@@ -156,11 +156,10 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
   async function save(next) {
     await privateFolder(folder, true);
     const temporary = path.join(folder, `.state-${randomBytes(12).toString('hex')}.tmp`);
-    try {
-      await writeExclusive(temporary, JSON.stringify(next));
-      await fs.rename(temporary, stateFile(support));
+    await withStagedPrivateFile(temporary, JSON.stringify(next), async (staged) => {
+      await fs.rename(staged, stateFile(support));
       await syncFolder(folder);
-    } finally { await fs.rm(temporary, { force: true }); }
+    });
     record = next;
   }
   async function load() {
@@ -171,7 +170,9 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
     try { const value = JSON.parse(raw); if (validState(value)) return { visibility: null, ...value }; } catch {}
     // Keep the damaged record for inspection; never overwrite it in place. Startup
     // recovery then adopts any example folder through its ownership record.
-    await fs.rename(stateFile(support), path.join(folder, `state.damaged-${Date.now()}.json`)).catch(() => {});
+    const recovery = teachingRecoveryName();
+    await fs.rename(stateFile(support), path.join(folder, recovery));
+    await syncFolder(folder);
     notice = NOTICES.damaged;
     return blank();
   }

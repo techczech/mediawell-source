@@ -17,7 +17,7 @@ import { loadState } from '@app-patterns/settings';
 import { randomUUID } from 'node:crypto';
 import { schema, commandAdapter } from '../shared/mediawell-shell.mjs';
 import { inventory, unchanged, copyTree, removeCreated, replacePrivate, writePrivate, syncFolder, syncFile, Unsafe } from './mediawell-migration-files.mjs';
-import { readBounded, inferenceActive, verifyRoot, OWNED, ID, parseOperationRecord } from './mediawell-teaching-files.mjs';
+import { readBounded, inferenceActive, verifyRoot, OWNED, ID, parseOperationRecord, isTeachingRecovery } from './mediawell-teaching-files.mjs';
 import { parseTeachingRecord } from './mediawell-teaching.mjs';
 import { readPrivateJSON, seededSettings } from './mediawell-settings.mjs';
 import { createRequire } from 'node:module';
@@ -277,7 +277,11 @@ async function checkTeaching(staged) {
   if (!entries) return;
   const roots = [];
   for (const name of entries) {
-    if (name === 'state.json' || name === '.DS_Store' || /^state\.damaged-\d+\.json$/.test(name)) continue;
+    if (name === 'state.json' || name === '.DS_Store') continue;
+    if (isTeachingRecovery(name)) {
+      if (!(await fs.lstat(path.join(folder, name))).isFile()) defer('teaching-unknown');
+      continue;
+    }
     if (/^\.staging-[a-f0-9]{32}$/.test(name)) defer('teaching');
     if (name !== 'example' && !/^\.removing-[a-f0-9]{32}$/.test(name)) defer('teaching-unknown');
     roots.push(name);
