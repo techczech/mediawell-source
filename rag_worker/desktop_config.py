@@ -61,9 +61,13 @@ def private_json(path, value):
 
 def read_json(path, default):
     try:
-        return json.loads(path.read_text())
+        value = json.loads(path.read_text())
     except (OSError, ValueError):
         return default
+    # Container defaults also describe the saved format expected by their callers.
+    if isinstance(default, (dict, list)) and not isinstance(value, type(default)):
+        return default
+    return value
 
 
 def managed_settings():
