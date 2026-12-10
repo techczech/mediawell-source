@@ -4,7 +4,7 @@
 import fs from 'node:fs/promises';
 import { constants, openSync, closeSync, fstatSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 
 export const OWNED = 'mediawell-teaching-owned/1';
 const SEED = 'mediawell-teaching-example/1';
@@ -12,6 +12,8 @@ const SEED_NAME = /^synthetic-[a-z0-9-]{1,80}\.(?:m4a|mp4|png)$/;
 const MAX_SEED_BYTES = 16 * 1024 * 1024;
 const MAX_TREE_ENTRIES = 200_000;
 export const ID = /^[a-f0-9]{32}$/;
+export const teachingRecoveryName = () => `state.damaged-${Date.now()}-${randomBytes(12).toString('hex')}.json`;
+export const isTeachingRecovery = name => /^state\.damaged-\d+(?:-[a-f0-9]{24})?\.json$/.test(name);
 const uid = () => process.getuid();
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 
@@ -62,9 +64,20 @@ export function inferenceActive(data) {
   return inferenceState(data) !== 'idle';
 }
 
-export async function writeExclusive(filename, data) {
-  const file = await fs.open(filename, 'wx', 0o600);
+async function writeOpenedFile(file, data) {
   try { await file.writeFile(data); await file.sync(); } finally { await file.close(); }
+}
+
+export async function writeExclusive(filename, data) {
+  return writeOpenedFile(await fs.open(filename, 'wx', 0o600), data);
+}
+
+export async function withStagedPrivateFile(filename, data, publish) {
+  const file = await fs.open(filename, 'wx', 0o600);
+  try {
+    await writeOpenedFile(file, data);
+    return await publish(filename);
+  } finally { await fs.rm(filename, { force: true }); }
 }
 export async function syncFolder(folder) { const handle = await fs.open(folder, 'r'); try { await handle.sync(); } finally { await handle.close(); } }
 
