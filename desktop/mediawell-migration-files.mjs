@@ -6,7 +6,7 @@
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 // Fixed reason codes; the caller turns them into path-free text.
 export class Unsafe extends Error {
@@ -121,9 +121,17 @@ export async function removeCreated(created) {
   return complete;
 }
 
-export async function writePrivate(filename, data) {
-  const handle = await fs.open(filename, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+function createPrivate(filename) {
+  return fs.open(filename, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+}
+
+async function writeAndClose(handle, data) {
   try { await handle.writeFile(data); await handle.sync(); } finally { await handle.close(); }
+}
+
+export async function writePrivate(filename, data) {
+  const handle = await createPrivate(filename);
+  await writeAndClose(handle, data);
 }
 
 // fsync(2) of a folder or file (macOS: to the drive, not a forced cache flush; see the
@@ -141,7 +149,13 @@ export async function syncFile(filename) {
 
 // Replaces a file inside the private staging copy (never the old folder).
 export async function replacePrivate(filename, data) {
-  const temporary = `${filename}.${process.pid}.tmp`;
-  await writePrivate(temporary, data);
-  try { await fs.rename(temporary, filename); } catch (error) { await fs.rm(temporary, { force: true }); throw error; }
+  const temporary = `${filename}.${randomUUID()}.tmp`;
+  const handle = await createPrivate(temporary);
+  try {
+    await writeAndClose(handle, data);
+    await fs.rename(temporary, filename);
+  } catch (error) {
+    await fs.rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
 }
