@@ -4,19 +4,20 @@ Each row supplies the legacy catalogue's relative recording path and the origina
 text. A cache file's name is not an association: legacy caches contain source_sha256,
 engine and cues, but do not contain a path.
 """
-from collections import Counter
+from collections import Counter, OrderedDict
 from dataclasses import dataclass
 import hashlib
 import json
 import math
 import os
+from pathlib import Path
 import re
+from threading import Lock
 import time
 
-from .source_handles import valid_name
-from .task_input import open_video
-from .task_models import ItemFailed
-from .task_records import FINGERPRINT_LIMIT, _NotChecked, _bounded_fingerprint
+from .checked_media import bundled_ffmpeg
+from .source_handles import SourceHandle, SourceRefused, probe_media, valid_name
+from .task_records import HASH_CHUNK
 from .task_store import TaskError
 from .timed_transcript import legacy_vtt
 from .vault_record import (
@@ -26,14 +27,94 @@ from .vault_record import (
 MAX_ROWS = 16
 MAX_JSON_BYTES = 1024 * 1024
 PREVIEW_SECONDS = 60
+MAX_PENDING_BATCHES = 4
+MAX_PENDING_SCANS = 128
 FINGERPRINT = re.compile(r'[0-9a-f]{64}')
 IMPORT_VERSION = 'legacy-transcript-json-v1'
 CHANGED = {'status': 'changed', 'reason': 'The approved match or item record changed. Preview this row again.'}
+RETRYABLE = {'status': 'retryable', 'reason': 'The preview ran out of time. Submit the same batch again.'}
+
+# Retain only file proofs for incomplete previews. A retry must reopen the
+# candidate under its current grant and compare the descriptor identity.
+_pending_scans = OrderedDict()
+_pending_lock = Lock()
 
 
 class TargetChanged(Exception):
     """The matching original or a competing candidate changed before the record swap."""
 
+
+class ScanDeadline(Exception):
+    """The scan ran out of time."""
+
+
+def _check_deadline(watch, deadline):
+    watch()
+    if time.monotonic() >= deadline:
+        raise ScanDeadline
+
+
+def _stat_key(seen):
+    # The same file identity that RecordStore.file_key checks at the vault path.
+    return seen.st_size, seen.st_mtime_ns, seen.st_ino, seen.st_dev, seen.st_ctime_ns
+
+
+def _scan_candidate(store, path, before, fingerprint, check):
+    """Hash and probe the same opened original, with bounded reads and scope checks."""
+    with store.opened(path) as (fd, seen):
+        if _stat_key(seen) != before:
+            raise TargetChanged
+
+        def unchanged():
+            check()
+            if _stat_key(os.fstat(fd)) != before:
+                raise TargetChanged
+
+        digest, offset = hashlib.sha256(), 0
+        unchanged()
+        while offset < seen.st_size:
+            data = os.pread(fd, min(HASH_CHUNK, seen.st_size - offset), offset)
+            unchanged()
+            if not data:
+                raise TargetChanged
+            digest.update(data)
+            offset += len(data)
+        if digest.hexdigest() != fingerprint:
+            return None
+
+        def cancelled():
+            # Let probe_media stop and reap ffprobe before propagating the
+            # deadline or authority error to the caller.
+            try:
+                unchanged()
+            except (TaskError, ScanDeadline, TargetChanged, OSError):
+                return True
+            return False
+
+        handle = SourceHandle(fd, seen, None)
+        ffprobe = os.environ.get('SESSION_SEARCH_FFPROBE') or str(Path(bundled_ffmpeg()).with_name('ffprobe'))
+        try:
+            duration = probe_media(handle, ffprobe, cancelled=cancelled)['duration']
+        finally:
+            unchanged()
+        if not duration:
+            raise SourceRefused('unsupported')
+        return math.ceil(duration * 1000)
+
+
+def _preview_key(store, place, rows):
+    # Keep raw JSON out of the retry cache. Invalid rows of any shape still go
+    # through validation and can never contribute a cached file proof.
+    inputs = []
+    for row in rows:
+        if isinstance(row, dict) and set(row) == {'relativePath', 'json'}:
+            path, raw = row['relativePath'], row['json']
+            if isinstance(path, str) and len(path) <= 1023 and isinstance(raw, str) and len(raw) <= MAX_JSON_BYTES:
+                inputs.append((path, digest_of(raw.encode('utf-8', errors='surrogatepass'))))
+                continue
+        inputs.append(None)
+    roots = tuple((folder, store.identity_of(folder)) for folder in store.folders)
+    return place.vault_id, place.epoch, store.identity_of(), place.members, roots, tuple(inputs)
 
 
 @dataclass(frozen=True)
@@ -86,15 +167,15 @@ def _legacy(row):
     return path, kind_for(parts[-1]), fingerprint, engine, transcript.get('cues'), hashlib.sha256(data).hexdigest()
 
 
-def _exact_path(store, path, deadline):
+def _exact_path(store, path, check):
     """Require the directory-entry spelling the vault uses for its item record."""
     directory, names = store._source(check_rel(path))
     try:
         for index, name in enumerate(names):
+            check()
             with os.scandir(directory) as entries:
                 for entry in entries:
-                    if time.monotonic() > deadline:
-                        raise _NotChecked
+                    check()
                     if entry.name == name:
                         break
                 else:
@@ -108,33 +189,43 @@ def _exact_path(store, path, deadline):
         os.close(directory)
 
 
-def _match(store, place, row, watch, deadline):
+def _match(store, place, row, watch, deadline, *, scans=None):
     try:
         relative_path, kind, fingerprint, engine, cues, json_sha = _legacy(row)
         text, latest_end_ms = legacy_vtt(cues)
     except ValueError as error:
         return {'status': 'malformed', 'reason': str(error)}
 
+    def check():
+        _check_deadline(watch, deadline)
+
     hits, candidates = [], {}
     unreadable = set(store.folders) != set(place.members)
     for folder in store.folders:
-        watch()
+        check()
         path = f'{folder}/{relative_path}'
         try:
             before = _file_key(store, path)
             candidates[path] = before
             if before is None:
                 continue
-            digest, size = _bounded_fingerprint(store, path, FINGERPRINT_LIMIT, deadline)
-            if digest == fingerprint and not _exact_path(store, path, deadline):
-                continue
+            proof_key = path, before, fingerprint
+            if scans is not None and proof_key in scans:
+                duration_ms = scans[proof_key]
+            else:
+                duration_ms = _scan_candidate(store, path, before, fingerprint, check)
+                if scans is not None and len(scans) < MAX_PENDING_SCANS:
+                    scans[proof_key] = duration_ms
             if store.file_key(path) != before:
-                raise _NotChecked
-        except (OSError, RecordError, _NotChecked):
+                raise TargetChanged
+            if duration_ms is not None and not _exact_path(store, path, check):
+                continue
+        except (OSError, RecordError, TargetChanged, SourceRefused, OverflowError):
             unreadable = True
             continue
-        if digest == fingerprint:
-            hits.append(ItemIdentity(digest, path, kind, size))
+        if duration_ms is not None:
+            hits.append((ItemIdentity(fingerprint, path, kind, before[0]), duration_ms))
+    check()
     if len(hits) > 1:
         return {'status': 'ambiguous', 'reason': 'Multiple vault items match the relative path and fingerprint.'}
     if unreadable:
@@ -142,15 +233,7 @@ def _match(store, place, row, watch, deadline):
     if not hits:
         return {'status': 'missing', 'reason': 'No vault item matches both the relative path and fingerprint.'}
 
-    identity, = hits
-    try:
-        with open_video(store, identity) as recording:
-            duration_ms = math.ceil(recording.duration * 1000)
-            recording.handle.ensure_unchanged()
-        if _file_key(store, identity.path) != candidates[identity.path]:
-            raise _NotChecked
-    except (ItemFailed, OSError, RecordError, _NotChecked, OverflowError):
-        return {'status': 'unreadable', 'reason': 'The matching recording could not be checked.'}
+    (identity, duration_ms), = hits
     if latest_end_ms > duration_ms:
         return {'status': 'malformed', 'reason': 'A cue extends beyond the recording.'}
     return Match(identity, candidates, engine, text, len(cues), json_sha)
@@ -210,14 +293,38 @@ def preview(store, place, rows, watch):
     if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_ROWS:
         raise TaskError(f'Provide 1 to {MAX_ROWS} legacy transcript rows.')
     deadline = time.monotonic() + PREVIEW_SECONDS
-    matches = [_match(store, place, row, watch, deadline) for row in rows]
+    watch()
+    key = _preview_key(store, place, rows)
+    with _pending_lock:
+        scans = _pending_scans.pop(key, {})
+    matches = []
+    for row in rows:
+        try:
+            _check_deadline(watch, deadline)
+            matches.append(_match(store, place, row, watch, deadline, scans=scans))
+        except ScanDeadline:
+            break
+    complete = len(matches) == len(rows)
     counts = Counter(item.identity.path for item in matches if isinstance(item, Match))
     results = []
     for index, item in enumerate(matches):
+        watch()
         if isinstance(item, Match):
-            item = (_review(store, place, item) if counts[item.identity.path] == 1 else
-                    {'status': 'ambiguous', 'reason': 'Multiple legacy transcripts match this vault item.'})
+            if counts[item.identity.path] > 1:
+                item = {'status': 'ambiguous', 'reason': 'Multiple legacy transcripts match this vault item.'}
+            elif complete:
+                item = _review(store, place, item)
+            else:
+                item = item.preview() | {'reason': 'Finish previewing the whole batch before approving a match.'}
         results.append({'row': index, **item})
+    watch()
+    if not complete:
+        results.extend({'row': index, **RETRYABLE} for index in range(len(matches), len(rows)))
+        if scans:
+            with _pending_lock:
+                _pending_scans[key] = scans
+                while len(_pending_scans) > MAX_PENDING_BATCHES:
+                    _pending_scans.popitem(last=False)
     return {'rows': results}
 
 
@@ -232,22 +339,33 @@ def accept(store, place, row, approval, watch):
             or approval['revision'] is not None and not _is_digest(approval['revision'])):
         raise TaskError('Preview this transcript before accepting it.')
     deadline = time.monotonic() + PREVIEW_SECONDS
-    match = _match(store, place, row, watch, deadline)
+    try:
+        # Acceptance never reuses the file proofs retained by preview retries.
+        match = _match(store, place, row, watch, deadline)
+    except ScanDeadline:
+        return CHANGED
     if not isinstance(match, Match) or _match_key(store, place, match) != approval['match']:
         return CHANGED
     path = match.identity.path
 
     def still_current():
-        watch()
+        def check():
+            _check_deadline(watch, deadline)
+
         try:
-            if (any(_file_key(store, candidate) != file_key for candidate, file_key in match.candidates.items())
-                    or not _exact_path(store, path, deadline)):
+            if not _exact_path(store, path, check):
                 raise TargetChanged
-        except (OSError, RecordError, _NotChecked):
+            for candidate, file_key in match.candidates.items():
+                check()
+                if _file_key(store, candidate) != file_key:
+                    raise TargetChanged
+            check()
+        except (OSError, RecordError):
             raise TargetChanged from None
 
     try:
         record = _record(store, match)
+        still_current()
         active = _active(record)
         if active and _already_imported(active, match):
             return {'status': 'alreadyImported', 'path': path}
@@ -264,7 +382,7 @@ def accept(store, place, row, approval, watch):
         accepted = _active(record)
         accepted.update(accepted_at=accepted['generated_at'], transcript_import={'json_sha256': match.json_sha256})
         store.save(record, still_current)
-    except TargetChanged:
+    except (TargetChanged, ScanDeadline):
         return CHANGED
     except ConflictError as error:
         return {'status': 'changed', 'reason': str(error)}
