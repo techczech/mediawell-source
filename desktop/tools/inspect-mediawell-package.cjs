@@ -105,6 +105,10 @@ async function inspect(bundle) {
   check('runtime-pins', manifest.python_version === '3.12.12' && /^uv 0\.9\.5/.test(manifest.uv_version) && manifest.ffmpeg_version === '8.0.1');
   const seed = (await fs.readdir(path.join(resources, 'teaching-example'))).sort();
   check('synthetic-seed-only', JSON.stringify(seed) === JSON.stringify(['README.md', 'manifest-teaching-example.json', 'synthetic-harbour-briefing.m4a', 'synthetic-harbour-map.png', 'synthetic-lighthouse-walkthrough.mp4']), seed);
+  // The newspaper example ships exactly what its manifest lists, plus the manifest and README.
+  const newspaperManifest = JSON.parse(await fs.readFile(path.join(resources, 'newspaper-example/manifest-newspaper-example.json'), 'utf8'));
+  const newspaper = (await fs.readdir(path.join(resources, 'newspaper-example'))).sort();
+  check('newspaper-example-only', JSON.stringify(newspaper) === JSON.stringify([...newspaperManifest.files.map(file => file.name), 'README.md', 'manifest-newspaper-example.json'].sort()) && newspaperManifest.files.length === 44, newspaper.length);
   const notices = (await fs.readdir(path.join(resources, 'runtime/notices'))).sort();
   const licences = (await fs.readdir(path.join(resources, 'archive-licences'))).sort();
   check('notices', ['ffmpeg-COPYING.LGPLv2.1', 'ffmpeg-LICENSE.md', 'python-LICENSE.txt', 'uv-LICENSE-MIT', 'uv-LICENSE-APACHE'].every(n => notices.includes(n)) && ['electron-LICENSE', 'electron-LICENSES.chromium.html', 'notice-archive-desktop.md', 'manifest-mediawell-app-patterns.json'].every(n => licences.includes(n)), { notices, licences });

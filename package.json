@@ -1,14 +1,14 @@
 {
   "name": "mediawell-desktop",
   "productName": "MultiWell",
-  "version": "0.4.0-alpha.19",
+  "version": "0.4.0-alpha.20",
   "private": true,
   "description": "Local research across audio, video and images with a managed local runtime",
   "author": "techczech",
   "main": "desktop/archive-main.cjs",
   "scripts": {
     "test": "node desktop/tools/check-desktop-test-setup.cjs && node --test desktop/tests/*.test.cjs",
-    "test:unit": "node --test desktop/tests/archive-security.test.cjs desktop/tests/desktop-owned-stage.test.cjs desktop/tests/document-read.test.cjs desktop/tests/mediawell-content-access.test.cjs desktop/tests/mediawell-engine-lease.test.cjs desktop/tests/mediawell-failure-recovery.test.cjs desktop/tests/mediawell-model-keys.test.cjs desktop/tests/mediawell-page-question-deadline.test.cjs desktop/tests/mediawell-startup-recovery.test.cjs desktop/tests/mediawell-support.test.cjs desktop/tests/mediawell-tasks.test.cjs desktop/tests/mediawell-teaching-recovery.test.cjs desktop/tests/mediawell-teaching-visibility.test.cjs desktop/tests/mediawell-teaching.test.cjs desktop/tests/mediawell-workspace-interface.test.cjs",
+    "test:unit": "node --test desktop/tests/archive-security.test.cjs desktop/tests/desktop-owned-stage.test.cjs desktop/tests/document-read.test.cjs desktop/tests/mediawell-content-access.test.cjs desktop/tests/mediawell-engine-lease.test.cjs desktop/tests/mediawell-failure-recovery.test.cjs desktop/tests/mediawell-model-keys.test.cjs desktop/tests/mediawell-page-question-deadline.test.cjs desktop/tests/mediawell-startup-recovery.test.cjs desktop/tests/mediawell-support.test.cjs desktop/tests/mediawell-tasks.test.cjs desktop/tests/mediawell-teaching-recovery.test.cjs desktop/tests/mediawell-teaching-visibility.test.cjs desktop/tests/mediawell-teaching-newspaper.test.cjs desktop/tests/mediawell-teaching.test.cjs desktop/tests/vaults-screen.test.cjs desktop/tests/mediawell-workspace-interface.test.cjs",
     "test:staged": "node desktop/tools/check-desktop-test-setup.cjs && node --test desktop/tests/archive-package.test.cjs desktop/tests/archive-runtime.test.cjs desktop/tests/mediawell-browse-access.test.cjs desktop/tests/mediawell-bundled-native.test.cjs desktop/tests/mediawell-library-migration.test.cjs desktop/tests/mediawell-migration-repairs.test.cjs desktop/tests/mediawell-migration.test.cjs desktop/tests/mediawell-runtime-engine.test.cjs desktop/tests/mediawell-runtime-preparation.test.cjs desktop/tests/mediawell-runtime-setup.test.cjs desktop/tests/mediawell-shell.test.cjs desktop/tests/mediawell-task-preparation-continuation.test.cjs desktop/tests/mediawell-task-preparation-vault.test.cjs desktop/tests/mediawell-vaults.test.cjs",
     "test:read-text-renderer": "node desktop/tools/test-renderer.mjs",
     "desktop:electron": "node desktop/tools/install-archive-electron.cjs",

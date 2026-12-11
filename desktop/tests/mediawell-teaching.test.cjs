@@ -13,7 +13,7 @@ const load = () => import('../mediawell-teaching.mjs');
 test('hide, show and tried persist across restart; tried is idempotent and bounded; requests are strict', async () => fixture(async support => {
   const { runtime } = fakeEngine(), visibility = settings();
   let teaching = await start(support, runtime, visibility);
-  assert.deepEqual(await teaching.state(), { revision: 0, example: 'absent', project: 'library', hidden: false, tried: [] });
+  assert.deepEqual(await teaching.state(), { revision: 0, example: 'absent', project: 'library', hidden: false, tried: [], kind: null });
   assert.equal((await teaching.change({ action: 'hide' })).hidden, true);
   assert.deepEqual(visibility.writes, [{ next: false, agent: null }], 'one shared Settings write, no parallel authority');
   assert.equal(await fs.lstat(path.join(support, 'teaching/example')).catch(() => null), null, 'hide does not create the example');
@@ -26,7 +26,7 @@ test('hide, show and tried persist across restart; tried is idempotent and bound
     await assert.rejects(teaching.change(bad), TypeError);
   await assert.rejects(teaching.change({ action: 'hide' }, { agent: 'x'.repeat(121) }), TypeError);
   teaching = await start(support, runtime, visibility);
-  assert.deepEqual(await teaching.state(), { revision: 4, example: 'absent', project: 'library', hidden: true, tried: ['import', 'models', 'research'] });
+  assert.deepEqual(await teaching.state(), { revision: 4, example: 'absent', project: 'library', hidden: true, tried: ['import', 'models', 'research'], kind: null });
   assert.equal((await teaching.change({ action: 'show' })).hidden, false);
   const record = JSON.parse(await fs.readFile(path.join(support, 'teaching/state.json'), 'utf8'));
   assert.ok(record.events.some(event => event.agent === 'unit-agent' && event.by === 'agent'));
@@ -42,7 +42,7 @@ test('open prepares an isolated verified example through the real import operati
   const teaching = await start(support, runtime, visibility, { beforeSwitch: () => switched.push('closed-windows') });
   assert.deepEqual(teaching.initialProject, { data: library, importRoot: null });
   const opened = await teaching.change({ action: 'open' });
-  assert.deepEqual({ ...opened, revision: 0 }, { revision: 0, example: 'open', project: 'example', hidden: false, tried: [] });
+  assert.deepEqual({ ...opened, revision: 0 }, { revision: 0, example: 'open', project: 'example', hidden: false, tried: [], kind: 'teaching' });
   const example = path.join(support, 'teaching/example');
   assert.deepEqual(runtime.switches, [{ data: path.join(example, 'data'), importRoot: path.join(example, 'inputs'), gateClosed: true }], 'renderer requests were held while work was checked, then one switch');
   assert.equal(runtime.gate.closed, false, 'the gate opens once the change is committed');
@@ -60,7 +60,7 @@ test('open prepares an isolated verified example through the real import operati
   assert.deepEqual(restarted.initialProject, { data: path.join(example, 'data'), importRoot: path.join(example, 'inputs') });
   await plantEngineOutput(path.join(example, 'data'));
   const removed = await restarted.change({ action: 'remove' });
-  assert.deepEqual({ ...removed, revision: 0 }, { revision: 0, example: 'removed', project: 'library', hidden: true, tried: [] });
+  assert.deepEqual({ ...removed, revision: 0 }, { revision: 0, example: 'removed', project: 'library', hidden: true, tried: [], kind: null });
   assert.deepEqual(runtime.project, { data: library, importRoot: null });
   assert.deepEqual(await tree(path.join(support, 'teaching')), ['state.json'], 'every enumerated engine artefact is removed with the example');
   assert.equal(await fs.readFile(path.join(library, 'session-search.sqlite3'), 'utf8'), 'private library bytes');

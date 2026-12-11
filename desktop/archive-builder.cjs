@@ -40,6 +40,8 @@ module.exports = {
     { from: 'desktop/resources/engine', to: 'engine', filter: ['rag_worker/**/*.py', 'web/dist/**/*', 'requirements-desktop.txt', 'runtime-catalogue-mediawell.json', 'release-mediawell.json', 'LICENSE*', 'licences/**/*', 'licenses/**/*'] },
     // Synthetic, self-authored CC0 teaching seed: explicit names only, never private media.
     { from: 'desktop/teaching-example', to: 'teaching-example', filter: ['manifest-teaching-example.json', 'README.md', 'synthetic-harbour-briefing.m4a', 'synthetic-lighthouse-walkthrough.mp4', 'synthetic-harbour-map.png'] },
+    // Public-domain newspaper photographs (Europeana Newspapers, Public Domain Mark 1.0): the second example vault. Only its manifest, README and pictures.
+    { from: 'desktop/newspaper-example', to: 'newspaper-example', filter: ['manifest-newspaper-example.json', 'README.md', '*.jpg', '*.png'] },
     { from: 'desktop/packaging', to: 'archive-licences', filter: ['notice-archive-desktop.md', 'electron-LICENSE', 'electron-LICENSES.chromium.html', 'report-archive-dependencies.json', 'provenance-mediawell-icon.json'] },
   ],
   beforePack: require('./tools/check-archive-package.cjs').beforePack,

@@ -84,7 +84,7 @@ async function launchApp() {
   shell = await installMediaWellShell({
     electron: { ...electron, safeStorage: cipher }, mainWindow: window, runtime, support, hidden: true,
     validateMain: event => validateSender(event, window.webContents, bootstrap, runtime.origin),
-    teachingAssets: path.join(root, 'desktop/teaching-example'),
+    teachingAssets: { teaching: path.join(root, 'desktop/teaching-example'), newspaper: path.join(root, 'desktop/newspaper-example') },
     beforeProjectSwitch: async () => { if (window.webContents.getURL() !== bootstrap) await window.loadFile(bootstrapFile).catch(() => {}); },
   });
   if (shell.teaching) runtime.useProject(shell.teaching.initialProject);
@@ -252,7 +252,7 @@ app.whenReady().then(async () => {
   assert.equal(exampleSource.start, null);
   assert.ok(!('media_url' in exampleSource) && !('image_url' in exampleSource), 'CLI source is metadata only');
   const opened = await ok('content', 'teaching', 'state');
-  assert.deepEqual({ ...opened, revision: 0 }, { revision: 0, example: 'open', project: 'example', hidden: false, tried: [] });
+  assert.deepEqual({ ...opened, revision: 0 }, { revision: 0, example: 'open', project: 'example', hidden: false, tried: [], kind: 'teaching' });
   const { teachingDataRoots } = await import('../mediawell-teaching.mjs');
   assert.deepEqual(teachingDataRoots(support), [path.join(exampleRoot, 'data')], 'Settings inference guard follows the active data root');
   await waitFor(async () => (await text()).includes('synthetic-harbour-map'), 'example library rows');
@@ -356,6 +356,33 @@ app.whenReady().then(async () => {
   assert.equal(await ok('settings', 'get', 'getStartedVisible'), false);
   await waitFor(async () => window.webContents.getURL().startsWith(runtime.origin) && (await titleButton()) !== 'Get started' && (await titleButton()) !== 'Remove example', 'Get started hidden after the retried write', 60_000);
   pass('a real Settings write failure during Remove is reported, kept pending and retried; removal itself is truthful');
+
+  // The second bundled example, old newspaper photographs: opens through the same lifecycle into the same
+  // isolated engine, catalogues every photograph and page through the real confirmed import, refuses a second
+  // example while it is held, and removes cleanly.
+  const paperRoot = path.join(support, 'teaching/example');
+  const paper = await ok('content', 'teaching', 'open', 'newspaper', '--agent', 'hidden-test');
+  assert.equal(paper.project, 'example'); assert.equal(paper.kind, 'newspaper');
+  await waitFor(async () => window.webContents.getURL().startsWith(runtime.origin) && (await js(`document.querySelector('.mw-example-label')?.textContent`)) === 'Old newspaper photographs, 1890–1946', 'newspaper example label', 90_000);
+  assert.equal(runtime.project.importRoot, path.join(paperRoot, 'inputs'));
+  await waitFor(async () => (await ok('content', 'library')).length === 44, 'newspaper catalogue', 120_000);
+  const paperRows = await ok('content', 'library');
+  assert.ok(paperRows.every(row => row.media_kind === 'image' && row.status === 'pending'));
+  const photographs = paperRows.filter(row => row.title.endsWith(' photo')), pages = paperRows.filter(row => row.title.endsWith(' full page'));
+  assert.equal(photographs.length, 37); assert.equal(pages.length, 6);
+  assert.ok(photographs.some(row => row.title === '1892-05-09 Altonaer Nachrichten (German) p4 photo'), 'a photograph is found by its dated, named title');
+  const polska = pages.find(row => row.title === '1939-09-03 Polska Zbrojna (Polish) p1 full page');
+  assert.ok(polska && Math.max(polska.width, polska.height) === 2000, 'the Polska Zbrojna page is catalogued at about 2000 pixels');
+  assert.ok(paperRows.some(row => row.title === 'About these photographs and their credits'));
+  const another = await cli('content', 'teaching', 'open', 'teaching');
+  assert.equal(another.code, 1); assert.match(another.err, /Remove the open example vault/);
+  assert.equal((await ok('content', 'teaching', 'state')).kind, 'newspaper');
+  await screenshot('example-newspaper-library.png');
+  const paperRemoved = await ok('content', 'teaching', 'remove', '--agent', 'hidden-test');
+  assert.equal(paperRemoved.example, 'removed'); assert.equal(paperRemoved.kind, null);
+  await assert.rejects(fs.lstat(paperRoot), { code: 'ENOENT' });
+  assert.deepEqual((await ok('content', 'library')).map(row => row.title), ['library-copy-of-map']);
+  pass('the newspaper example opens, catalogues 37 photographs and 6 pages, refuses a second example while held, and removes cleanly');
 
   // Get started records that cannot be opened safely at launch: the library starts,
   // the page reports the example unavailable with Open disabled; Hide works for the session.

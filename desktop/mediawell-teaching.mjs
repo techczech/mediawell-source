@@ -10,8 +10,10 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { libraryData } from './mediawell-support.cjs';
 import { ENGINE_START_MS, ENGINE_STOP_MS, LEASE_RELEASE_MS } from './archive-runtime.cjs';
-import { OWNED, ID, readBounded, inferenceActive, writeExclusive, syncFolder, readSeed as readSeedFiles, ownedBytes, verifyRoot, verifyStaging, removeVerified, emptyFolder, sha256 , teachingRecoveryName, withStagedPrivateFile } from './mediawell-teaching-files.mjs';
+import { OWNED, ID, EXAMPLE_KINDS, readBounded, inferenceActive, writeExclusive, syncFolder, readSeed as readSeedFiles, ownedBytes, verifyRoot, verifyStaging, removeVerified, emptyFolder, sha256 , teachingRecoveryName, withStagedPrivateFile } from './mediawell-teaching-files.mjs';
 
+// The bundled examples a person can open, one at a time: the synthetic teaching example and the old newspaper photographs.
+export const KINDS = Object.keys(EXAMPLE_KINDS);
 export const CHAPTERS = ['import', 'models', 'process', 'retrieve', 'research', 'commands'];
 const FORMAT = 'mediawell-teaching/1';
 const MAX_EVENTS = 20;
@@ -46,6 +48,7 @@ export const MESSAGES = {
   unsafeRemove: 'MultiWell kept the teaching example folder because it contains files MultiWell did not create or that were changed. Your library is open; nothing was deleted.',
   partialRemove: 'MultiWell could not finish removing the teaching example. Your library is open; choose Remove example to retry.',
   reopen: 'Remove the teaching example and open it again.',
+  otherOpen: 'Remove the open example vault before opening another one.',
   folder: 'The Get started records folder is not a private real folder. Remove it to let MultiWell recreate it.',
   settings: 'The Get started button setting could not be saved. Check Settings, then try again.',
 };
@@ -91,17 +94,18 @@ function coherent(v) {
   const tracked = v.exampleId !== null && (v.rootName === 'example' || v.rootName === `.removing-${v.exampleId}`);
   const untracked = v.exampleId === null && v.rootName === null && v.root === null;
   if (!v.pending) return v.example === 'open' ? tracked && (v.project === 'library' || v.rootName === 'example') : untracked && v.project === 'library';
-  if (Object.keys(v.pending).some(k => !['action', 'id'].includes(k)) || !ID.test(v.pending.id)) return false;
+  if (Object.keys(v.pending).some(k => !['action', 'id', 'kind'].includes(k)) || !ID.test(v.pending.id) || v.pending.kind !== undefined && !KINDS.includes(v.pending.kind)) return false;
   if (v.pending.action === 'remove') return v.example === 'open' && tracked && v.pending.id === v.exampleId && (v.project === 'library' || v.rootName === 'example');
   return v.project === 'library' && (untracked && v.example !== 'open' || tracked && v.exampleId === v.pending.id);
 }
 function validState(value) {
-  const keys = ['format', 'revision', 'example', 'project', 'tried', 'exampleId', 'rootName', 'root', 'pending', 'events', 'visibility'];
+  const keys = ['format', 'revision', 'example', 'project', 'tried', 'exampleId', 'rootName', 'root', 'pending', 'events', 'visibility', 'kind'];
   const want = value?.visibility;
   return value && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).every(k => keys.includes(k)) &&
     value.format === FORMAT && Number.isSafeInteger(value.revision) && value.revision >= 0 &&
     ['absent', 'open', 'removed'].includes(value.example) && ['library', 'example'].includes(value.project) &&
     Array.isArray(value.tried) && value.tried.length <= CHAPTERS.length && value.tried.every(c => CHAPTERS.includes(c)) &&
+    (value.kind === undefined || value.kind === null || KINDS.includes(value.kind)) &&
     (value.exampleId === null || ID.test(value.exampleId)) && (value.rootName === null || ROOT_NAME.test(value.rootName)) &&
     (value.root === null || value.root && typeof value.root.dev === 'string' && typeof value.root.ino === 'string') &&
     (value.pending === null || value.pending && ['open', 'remove'].includes(value.pending.action)) &&
@@ -117,7 +121,7 @@ export function parseTeachingRecord(raw) {
   if (raw === null) return null;
   try { const value = JSON.parse(raw); return validState(value) ? { visibility: null, ...value } : null; } catch { return null; }
 }
-const blank = () => ({ format: FORMAT, revision: 0, example: 'absent', project: 'library', tried: [], exampleId: null, rootName: null, root: null, pending: null, events: [], visibility: null });
+const blank = () => ({ format: FORMAT, revision: 0, example: 'absent', project: 'library', tried: [], exampleId: null, rootName: null, root: null, pending: null, events: [], visibility: null, kind: null });
 
 // Synchronous read used by guards in this process and the separate Settings CLI:
 // the engine data roots whose operation records decide whether inference may change.
@@ -145,12 +149,17 @@ async function privateFolder(folder, create) {
       await fs.realpath(folder) !== path.resolve(folder)) refuse(MESSAGES.folder);
   return stat;
 }
-export async function readSeed(assets) {
-  try { return await readSeedFiles(assets); } catch { refuse(MESSAGES.seed); }
+export async function readSeed(assets, kind = 'teaching') {
+  try { return await readSeedFiles(assets, kind); } catch { refuse(MESSAGES.seed); }
 }
+// Which example the record holds, or null when it holds none. Records from before the second example are the teaching one.
+const kindOf = value => value.rootName ? value.kind ?? 'teaching' : null;
 
 export async function openTeaching({ support, assets, runtime, visibility, beforeSwitch = () => {}, now = () => new Date(), limits = LIMITS }) {
   const folder = teachingFolder(support);
+  // `assets` is one folder (the teaching example, as before) or the folder of each example by kind.
+  const assetRoots = typeof assets === 'string' ? { teaching: assets } : assets;
+  const assetsOf = kind => assetRoots[kind] ?? refuse(MESSAGES.seed);
   let chain = Promise.resolve(), transition = false, activating = null, active = 0, notice = null, record;
 
   async function save(next) {
@@ -180,14 +189,14 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
   const libraryProject = () => ({ data: libraryData(support), importRoot: null });
   const exampleProject = value => ({ data: path.join(rootOf(value), 'data'), importRoot: path.join(rootOf(value), 'inputs') });
   const projectFor = value => value.project === 'example' && value.rootName === 'example' ? exampleProject(value) : libraryProject();
-  const gone = { exampleId: null, rootName: null, root: null };
+  const gone = { exampleId: null, rootName: null, root: null, kind: null };
   function commit(value, action, agent, fields) {
     const events = [...value.events, { at: now().toISOString(), action, by: agent ? 'agent' : 'app', ...(agent ? { agent } : {}) }].slice(-MAX_EVENTS);
     return save({ ...value, ...fields, revision: value.revision + 1, pending: null, events });
   }
   function publicState() {
     return { revision: record.revision, example: record.example, project: record.project, hidden: !visibility.get(),
-      tried: CHAPTERS.filter(c => record.tried.includes(c)), ...(notice ? { notice } : {}) };
+      tried: CHAPTERS.filter(c => record.tried.includes(c)), kind: kindOf(record), ...(notice ? { notice } : {}) };
   }
   function serial(work) { const run = chain.then(work, work); chain = run.catch(() => {}); return run; }
   const verified = (root, value) => verifyRoot(root, { id: value.exampleId, root: value.root }).catch(error => refuse(error instanceof TeachingRefused ? error.message : MESSAGES.unsafeRemove));
@@ -260,11 +269,17 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
     catch { refuse(MESSAGES.partialRemove); }
     return true;
   }
-  async function removeStaging(name, seed) {
+  async function removeStaging(name, kinds = Object.keys(assetRoots)) {
     const staging = path.join(folder, name), id = name.slice('.staging-'.length);
     try {
       // A copy interrupted at any write, or a complete copy from an earlier version.
-      const tree = (seed && await verifyStaging(staging, id, seed, assets).catch(() => null)) || await verifyRoot(staging, { id });
+      let tree = null;
+      for (const kind of kinds) {
+        const seed = await readSeed(assetsOf(kind), kind).catch(() => null);
+        tree = seed && await verifyStaging(staging, id, seed, assetsOf(kind)).catch(() => null);
+        if (tree) break;
+      }
+      tree ||= await verifyRoot(staging, { id });
       if (tree) await removeVerified(staging, tree);
     } catch { /* Unknown staging content is kept. */ }
   }
@@ -312,17 +327,17 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
     try { runtime.useProject(project); return true; } catch { return false; }
   }
 
-  async function seedExample(seed) {
+  async function seedExample(seed, kind) {
     if (await fs.lstat(path.join(folder, 'example')).catch(() => null)) refuse(MESSAGES.reopen);
     const id = randomBytes(16).toString('hex'), name = `.staging-${id}`, staging = path.join(folder, name);
-    await save({ ...record, pending: { action: 'open', id } });
+    await save({ ...record, pending: { action: 'open', id, kind } });
     try {
       await fs.mkdir(staging, { mode: 0o700 });
       // The ownership record comes first, so recovery can verify a partial copy.
       await writeExclusive(path.join(staging, 'owned.json'), ownedBytes(id, seed));
       for (const sub of ['inputs', 'data']) await fs.mkdir(path.join(staging, sub), { mode: 0o700 });
       for (const file of seed) {
-        const source = path.join(assets, file.name);
+        const source = path.join(assetsOf(kind), file.name);
         const stat = await fs.lstat(source).catch(() => null);
         if (!stat?.isFile() || stat.size !== file.size) refuse(MESSAGES.seed);
         const bytes = await fs.readFile(source);
@@ -333,10 +348,10 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
       await fs.rename(staging, path.join(folder, 'example'));
       await syncFolder(folder);
       const stat = await fs.lstat(path.join(folder, 'example'), { bigint: true });
-      await save({ ...record, exampleId: id, rootName: 'example', root: identity(stat) });
+      await save({ ...record, exampleId: id, rootName: 'example', root: identity(stat), kind });
     } catch (error) {
       // Undo whichever copy exists; startup recovery handles anything left pending.
-      await removeStaging(name, seed);
+      await removeStaging(name, [kind]);
       if (await adopt('example', id).catch(() => false)) {
         try { await removeRoot(); await save({ ...record, ...gone, pending: null }); }
         catch { notice = NOTICES.reopenFailed; await commit(record, 'open-failed', null, { example: 'open', project: 'library' }).catch(() => {}); }
@@ -377,14 +392,14 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
     } catch { return MESSAGES.seedImport; }
   }
 
-  async function openExample(value, agent) {
+  async function openExample(value, agent, kind) {
     await quiesce();
     const fresh = !value.rootName;
-    const seed = await readSeed(assets);
-    if (fresh) await seedExample(seed);
+    const seed = await readSeed(assetsOf(kind), kind);
+    if (fresh) await seedExample(seed, kind);
     else {
       if (!await verified(rootOf(value), value).catch(() => null)) refuse(MESSAGES.reopen);
-      await save({ ...record, pending: { action: 'open', id: value.exampleId } });
+      await save({ ...record, pending: { action: 'open', id: value.exampleId, kind } });
     }
     let settle;
     activating = new Promise(resolve => { settle = resolve; });
@@ -406,7 +421,7 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
         refuse(problem);
       }
       notice = null;
-      await commit(record, 'open', agent, { example: 'open', project: 'example', visibility: await intent(true, agent) });
+      await commit(record, 'open', agent, { example: 'open', project: 'example', kind, visibility: await intent(true, agent) });
     } finally { settle(); activating = null; }
     await reconcile();
     return publicState();
@@ -443,8 +458,9 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
     if (!request || typeof request !== 'object' || Array.isArray(request)) throw new TypeError('Invalid Get started request.');
     const keys = Object.keys(request);
     if (!['open', 'remove', 'hide', 'show', 'tried'].includes(request.action) ||
-        keys.some(k => !['action', 'chapter'].includes(k)) || (request.action === 'tried') !== keys.includes('chapter') ||
-        request.action === 'tried' && !CHAPTERS.includes(request.chapter)) throw new TypeError('Invalid Get started request.');
+        keys.some(k => !['action', 'chapter', 'kind'].includes(k)) || (request.action === 'tried') !== keys.includes('chapter') ||
+        request.action === 'tried' && !CHAPTERS.includes(request.chapter) ||
+        keys.includes('kind') && (request.action !== 'open' || !KINDS.includes(request.kind))) throw new TypeError('Invalid Get started request.');
     if (agent !== null && (typeof agent !== 'string' || !agent || agent.length > 120 || /[\u0000-\u001f\u007f]/.test(agent))) throw new TypeError('Invalid agent name.');
     if (transition) refuse(MESSAGES.busy);
     return serial(async () => {
@@ -472,12 +488,14 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
         await commit(value, 'tried:' + request.chapter, agent, { tried: CHAPTERS.filter(c => c === request.chapter || value.tried.includes(c)) });
         return publicState();
       }
+      const have = kindOf(value), kind = request.kind ?? have ?? 'teaching';
+      if (request.action === 'open' && have && kind !== have) refuse(MESSAGES.otherOpen);
       if (request.action === 'open' && value.project === 'example') return publicState();
       if (request.action === 'remove' && value.example !== 'open') refuse(MESSAGES.absent);
       if (request.action === 'open' && value.rootName && value.rootName !== 'example') refuse(MESSAGES.reopen);
       if (request.action === 'open' && runtime.state.status !== 'ready') refuse(runtime.state.status === 'starting' ? MESSAGES.starting : MESSAGES.engine);
       transition = true;
-      try { return request.action === 'open' ? await openExample(value, agent) : await removeExample(value, agent); }
+      try { return request.action === 'open' ? await openExample(value, agent, kind) : await removeExample(value, agent); }
       finally { transition = false; runtime.gate.open(); }
     });
   }
@@ -487,8 +505,7 @@ export async function openTeaching({ support, assets, runtime, visibility, befor
   // whenever the example cannot be verified; an untracked example folder is adopted.
   async function recover() {
     record = await load();
-    const seed = await readSeed(assets).catch(() => null);
-    for (const entry of await fs.readdir(folder)) if (/^\.staging-[a-f0-9]{32}$/.test(entry)) await removeStaging(entry, seed);
+    for (const entry of await fs.readdir(folder)) if (/^\.staging-[a-f0-9]{32}$/.test(entry)) await removeStaging(entry);
     const pending = record.pending;
     if (pending?.action === 'open') {
       notice = NOTICES.openInterrupted;

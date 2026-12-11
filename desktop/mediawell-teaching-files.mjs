@@ -7,8 +7,13 @@ import path from 'node:path';
 import { createHash, randomBytes } from 'node:crypto';
 
 export const OWNED = 'mediawell-teaching-owned/1';
-const SEED = 'mediawell-teaching-example/1';
-const SEED_NAME = /^synthetic-[a-z0-9-]{1,80}\.(?:m4a|mp4|png)$/;
+// The bundled examples. Each has its own manifest, the file names it may contain and a file
+// count; nothing else is ever copied. Only one example folder exists at a time.
+export const EXAMPLE_KINDS = {
+  teaching: { format: 'mediawell-teaching-example/1', manifest: 'manifest-teaching-example.json', name: /^synthetic-[a-z0-9-]{1,80}\.(?:m4a|mp4|png)$/, max: 8 },
+  newspaper: { format: 'mediawell-newspaper-example/1', manifest: 'manifest-newspaper-example.json', name: /^[A-Za-z0-9][A-Za-z0-9 ,.()'-]{0,150}\.(?:jpg|png)$/, max: 64 },
+};
+const MAX_SEED_FILES = Math.max(...Object.values(EXAMPLE_KINDS).map(kind => kind.max));
 const MAX_SEED_BYTES = 16 * 1024 * 1024;
 const MAX_TREE_ENTRIES = 200_000;
 export const ID = /^[a-f0-9]{32}$/;
@@ -82,14 +87,15 @@ export async function withStagedPrivateFile(filename, data, publish) {
 export async function syncFolder(folder) { const handle = await fs.open(folder, 'r'); try { await handle.sync(); } finally { await handle.close(); } }
 
 // The bundled seed: exact names, sizes and hashes from its manifest; nothing else is copied.
-export async function readSeed(assets) {
-  const raw = await fs.readFile(path.join(assets, 'manifest-teaching-example.json'), 'utf8').catch(() => unverified());
+export async function readSeed(assets, kind = 'teaching') {
+  const example = EXAMPLE_KINDS[kind] ?? unverified();
+  const raw = await fs.readFile(path.join(assets, example.manifest), 'utf8').catch(() => unverified());
   let manifest;
   try { manifest = JSON.parse(raw); } catch { unverified(); }
-  if (manifest?.format !== SEED || !Array.isArray(manifest.files) || !manifest.files.length || manifest.files.length > 8) unverified();
+  if (manifest?.format !== example.format || !Array.isArray(manifest.files) || !manifest.files.length || manifest.files.length > example.max) unverified();
   const names = new Set();
   for (const file of manifest.files) {
-    if (!SEED_NAME.test(file?.name) || names.has(file.name) || !Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MAX_SEED_BYTES || !/^[a-f0-9]{64}$/.test(file.sha256)) unverified();
+    if (!example.name.test(file?.name) || file.name.includes('..') || names.has(file.name) || !Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MAX_SEED_BYTES || !/^[a-f0-9]{64}$/.test(file.sha256)) unverified();
     names.add(file.name);
   }
   return manifest.files.map(({ name, size, sha256: digest }) => ({ name, size, sha256: digest }));
@@ -199,7 +205,7 @@ export async function verifyRoot(root, expected) {
   if (expected.root && (String(stat.dev) !== expected.root.dev || String(stat.ino) !== expected.root.ino)) unverified();
   let owned;
   try { owned = JSON.parse(readBounded(path.join(root, 'owned.json'), 64 * 1024) ?? 'null'); } catch { unverified(); }
-  if (owned?.format !== OWNED || owned.id !== expected.id || !Array.isArray(owned.files) || owned.files.length > 8) unverified();
+  if (owned?.format !== OWNED || owned.id !== expected.id || !Array.isArray(owned.files) || owned.files.length > MAX_SEED_FILES) unverified();
   const seed = new Map(owned.files.map(file => [file.name, file]));
   const tree = await verifyTree(root, { data: true, inputs: name => {
     const match = seed.get(name);

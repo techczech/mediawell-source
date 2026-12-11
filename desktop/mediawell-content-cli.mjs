@@ -45,6 +45,7 @@ function parseDesktop(action, rest) {
     if (positional[0] === 'state') { if (positional.length !== 1) throw new Error('Unexpected content argument.'); return { ...request, action: 'teaching-state' }; }
     input.action = positional[0];
     if (positional[0] === 'tried') input.chapter = positional[1];
+    else if (positional[0] === 'open' && positional.length === 2 && ['teaching', 'newspaper'].includes(positional[1])) input.kind = positional[1];
     else if (positional.length !== 1) throw new Error('Unexpected content argument.');
   }
   return Object.keys(input).length ? { ...request, input } : request;

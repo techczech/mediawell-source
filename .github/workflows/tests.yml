@@ -53,5 +53,7 @@ jobs:
           node-version: '24'
       - name: Install locked Node dependencies
         run: npm ci --ignore-scripts
+      - name: Install locked web dependencies (vaults screen test bundles the screen with esbuild)
+        run: npm ci --prefix web --ignore-scripts
       - name: Run desktop unit tests
         run: npm run test:unit

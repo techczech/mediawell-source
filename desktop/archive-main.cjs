@@ -247,7 +247,10 @@ async function launch() {
     // Hidden tests never reach the macOS Keychain: saved keys report storage as unavailable.
     electron: smoke ? { ...electron, safeStorage: SMOKE_CIPHER } : electron, mainWindow: window, runtime, support, hidden: smoke,
     validateMain: event => validateSender(event, window?.webContents, bootstrap, runtime.origin),
-    teachingAssets: app.isPackaged ? path.join(process.resourcesPath, 'teaching-example') : path.join(__dirname, 'teaching-example'),
+    teachingAssets: {
+      teaching: app.isPackaged ? path.join(process.resourcesPath, 'teaching-example') : path.join(__dirname, 'teaching-example'),
+      newspaper: app.isPackaged ? path.join(process.resourcesPath, 'newspaper-example') : path.join(__dirname, 'newspaper-example'),
+    },
     // Nothing from the previous project stays on screen: its source windows close
     // and the main window shows the engine status page until the next one is ready.
     beforeProjectSwitch: async () => {

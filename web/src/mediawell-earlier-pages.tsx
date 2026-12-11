@@ -5,6 +5,7 @@ import { ResearchPanel } from './mediawell-research';
 import { framePreviewUrl,imagePreviewUrl,stamp,type MediaKind } from './session-types';
 import type { MediaWellController } from './mediawell-controller';
 import { EvidenceList,MediaIcon,SourceInspection } from './mediawell-evidence';
+import { exampleName } from './example-vaults';
 import { TeachingPage,type useTeaching } from './mediawell-onboarding';
 import { MediaBrowser } from './mediawell-browser';
 import type { EarlierLink } from './folder-screen';
@@ -257,7 +258,7 @@ export function EarlierPages({ app,teaching,bindings,overlays,setupPanel }: {
       <strong>MultiWell <span>— {page? 'Get started':name}
       </span>
       </strong>
-      {teaching.state.project==='example'&&<span className="mw-example-label">Synthetic teaching example</span>}
+      {teaching.state.project==='example'&&<span className="mw-example-label">{exampleName(teaching.state.kind)}</span>}
       {app.view==='browse'&&!page&&<nav className="mw-viewtabs" aria-label="Workspace views">
         {viewButtons}
       </nav>}

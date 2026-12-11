@@ -18,24 +18,28 @@ export type HomeShell = {
   heading: RefObject<HTMLHeadingElement | null>;
 };
 
-export function VaultsScreen({ session, shell, banners, example, earlier, onNew, onOpen }: {
+/** An example the build offers: opened from a link, shown as a card while it is open, removed from its own link. */
+export type ExampleOffer = { kind: string; name: string; short: string; onOpen: () => void; disabled: boolean; isOpen: boolean; onRemove: () => void };
+
+export function VaultsScreen({ session, shell, banners, examples, earlier, onNew, onOpen }: {
   session: VaultSession;
   shell: HomeShell;
   banners?: ReactNode;
-  /** The example: null when the build has none to offer. */
-  example: { onOpen: () => void; disabled: boolean; isOpen: boolean; onRemove: () => void } | null;
+  /** The examples the build offers: none when it has none. */
+  examples: ExampleOffer[];
   /** The earlier pages, temporary until ticket 16. */
   earlier?: EarlierLink[];
   onNew: () => void;
   onOpen: (id: string) => void;
 }) {
   const { vaults, available, opening } = session;
-  const first = !!vaults && vaults.length === 0 && !example?.isOpen;
+  const first = !!vaults && vaults.length === 0 && !examples.some(example => example.isOpen);
   const listed = !!vaults && !first;
   const newButton = <button type="button" className="vs-btn pri" onClick={onNew} disabled={!available}><Plus size={15} aria-hidden="true" /><span>New vault…</span></button>;
-  const exampleLink = example && (example.isOpen
-    ? <button type="button" className="vs-link" onClick={example.onRemove} disabled={example.disabled}><span>Remove example</span></button>
-    : <button type="button" className="vs-link" onClick={example.onOpen} disabled={example.disabled}><FolderSearch size={16} aria-hidden="true" /><span>Try it with an example vault</span></button>);
+  const many = examples.length > 1;
+  const exampleLink = examples.map(example => example.isOpen
+    ? <button key={example.kind} type="button" className="vs-link" onClick={example.onRemove} disabled={example.disabled}><span>{many ? `Remove example: ${example.short}` : 'Remove example'}</span></button>
+    : <button key={example.kind} type="button" className="vs-link" onClick={example.onOpen} disabled={example.disabled}><FolderSearch size={16} aria-hidden="true" /><span>{many ? `Try the example vault: ${example.short}` : 'Try it with an example vault'}</span></button>);
   return <AppWindow
     location={<h1 ref={shell.heading} tabIndex={-1} className="vs-name">Your vaults</h1>}
     bindings={shell.bindings}
@@ -60,11 +64,11 @@ export function VaultsScreen({ session, shell, banners, example, earlier, onNew,
         {listed && <>
           <div className="vs-top">{newButton}</div>
           <section className="vs-cards" aria-label="Your vaults">
-            {example?.isOpen && <button type="button" className="vs-card" disabled={example.disabled} onClick={example.onOpen}>
+            {examples.filter(example => example.isOpen).map(example => <button key={example.kind} type="button" className="vs-card" disabled={example.disabled} onClick={example.onOpen}>
               <span className="vs-ico"><FolderSearch size={20} aria-hidden="true" /></span>
-              <span className="vs-t"><b>Example vault</b><span className="m">Synthetic teaching example</span></span>
+              <span className="vs-t"><b>Example vault</b><span className="m">{example.name}</span></span>
               <ChevronRight className="vs-go" size={18} aria-hidden="true" />
-            </button>}
+            </button>)}
             {vaults.map(vault => {
               const away = vaultAwayLine(vault);
               return <button key={vault.vaultId} type="button" className="vs-card" disabled={!!opening} onClick={() => onOpen(vault.vaultId)}>

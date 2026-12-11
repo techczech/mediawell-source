@@ -145,7 +145,7 @@ async function desktopDispatch(runtime,request,teaching,setup=null) {
   if(needsId!==(id!==undefined))throw new Error('Invalid content request.');
   if(['source','passages'].includes(action)&&!identifier(id))throw new Error('Choose a catalogue source identifier.');
   if(['import-confirm','import-cancel'].includes(action)&&(typeof id!=='string'||!CONFIRMATION.test(id)))throw new Error('Use the confirmation identifier from an import preview.');
-  const inputKeys={library:['media_kind'],coverage:['mode','media_kind','source'],'import-analyse':['paths'],'import-preview':['paths'],process:['action'],'model-download':['id','licence'],'model-cancel':['id'],teaching:['action','chapter']}[action]||[];
+  const inputKeys={library:['media_kind'],coverage:['mode','media_kind','source'],'import-analyse':['paths'],'import-preview':['paths'],process:['action'],'model-download':['id','licence'],'model-cancel':['id'],teaching:['action','chapter','kind']}[action]||[];
   if(!only(input,inputKeys)||!inputKeys.length&&input!==undefined)throw new Error('Invalid content request.');
   const value=input||{};
   if(value.media_kind!==undefined&&!MEDIA_KINDS.includes(value.media_kind)||value.mode!==undefined&&!MODES.includes(value.mode)||value.source!==undefined&&!identifier(value.source))throw new Error('Invalid content scope.');
