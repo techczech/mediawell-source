@@ -498,6 +498,35 @@ class CatalogueCopy(unittest.TestCase):
             self.assertEqual((db.read_bytes(), wal.read_bytes()), before)
             self.assertFalse(Path(self.target + '.partial').exists())
 
+    def test_repeat_backup_rolls_back_a_hot_journal_before_replacing_the_staged_catalogue(self):
+        catalogue_copy.backup(self.source, self.target)
+        # A writer in rollback-journal mode spills uncommitted pages into the staged catalogue
+        # and dies: the hot journal holds the only record of what those pages were.
+        code = textwrap.dedent(f"""
+            import os, sqlite3
+            db = sqlite3.connect({self.target!r}, isolation_level=None)
+            db.execute('PRAGMA journal_mode=DELETE')
+            db.execute('PRAGMA cache_size=1')
+            db.execute('BEGIN')
+            db.executemany('INSERT INTO recordings VALUES(?,?,?)',
+                           [(f'uncommitted-{{i}}', '/made-up/' + 'x' * 400, 'u') for i in range(400)])
+            os._exit(0)
+            """)
+        subprocess.run([sys.executable, '-I', '-B', '-c', code], check=True, timeout=60)
+        journal = Path(self.target + '-journal')
+        self.assertGreater(journal.stat().st_size, 0)
+        with closing(sqlite3.connect(self.source, isolation_level=None)) as source:
+            source.executemany('INSERT INTO recordings VALUES(?,?,?)', [(f'new-{i}', '/made-up/' + 'y' * 400, 'n') for i in range(400)])
+
+        catalogue_copy.backup(self.source, self.target)
+
+        self.assertFalse(journal.exists())
+        with closing(sqlite3.connect(self.target)) as staged:
+            self.assertEqual(staged.execute('PRAGMA integrity_check').fetchall(), [('ok',)])
+            self.assertEqual(staged.execute("SELECT COUNT(*) FROM recordings WHERE id LIKE 'new-%'").fetchone()[0], 400)
+            self.assertEqual(staged.execute("SELECT COUNT(*) FROM recordings WHERE id LIKE 'uncommitted-%'").fetchone()[0], 0)
+        self.assertEqual(sorted(p.name for p in self.new.iterdir()), ['frames', 'session-search.sqlite3'])
+
     def test_a_good_copy_compares_same_and_moved_paths_are_mapped(self):
         self.staged()
         report = self.compare()

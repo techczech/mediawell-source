@@ -102,11 +102,35 @@ def _wal_has_data(name, folder):
         return False
 
 
-def _recover_staged_wal(target, name, folder):
+def _journal_is_hot(name, folder):
+    """Whether a rollback journal beside the staged catalogue may still hold pages to restore.
+    SQLite treats a journal whose first byte is zero as finished. Anything but a plain file it can
+    read counts as hot, so the recovery below refuses it rather than skipping it."""
+    try:
+        entry = os.stat(name + '-journal', dir_fd=folder, follow_symlinks=False)
+        if not stat.S_ISREG(entry.st_mode):
+            return True
+        if not entry.st_size:
+            return False
+        fd = os.open(name + '-journal', os.O_RDONLY | os.O_NOFOLLOW, dir_fd=folder)
+        try:
+            return os.read(fd, 1) != b'\0'
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+
+
+def _recover_staged_log(target, name, folder):
+    """Let SQLite finish what a crashed writer left beside the staged catalogue, in place: a WAL is
+    checkpointed on close, a hot rollback journal is rolled back on the first read. Refused, with
+    the staged catalogue and its logs kept, when that cannot be done or is not proved."""
     try:
         if not _same(os.stat(os.path.dirname(target), follow_symlinks=False), os.fstat(folder)):
             raise Refused('database-busy')
-        for suffix in ('', '-wal', '-shm'):
+        for suffix in ('', '-wal', '-shm', '-journal'):
             try:
                 entry = os.stat(name + suffix, dir_fd=folder, follow_symlinks=False)
             except FileNotFoundError:
@@ -118,27 +142,31 @@ def _recover_staged_wal(target, name, folder):
 
         db = sqlite3.connect('file:' + quote(target) + '?mode=rw', uri=True, timeout=0, isolation_level=None)
         try:
-            # A failed check must leave the log in place. After a successful check
+            # A failed check must leave the WAL in place. After a successful check
             # let SQLite checkpoint on last close, which requires an exclusive lock.
+            # A hot rollback journal is rolled back by this first read, as on any open.
             db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, True)
             if db.execute('PRAGMA integrity_check').fetchall() != [('ok',)]:
                 raise Refused('database-busy')
             db.setconfig(sqlite3.SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, False)
         finally:
             db.close()
-        if _wal_has_data(name, folder):
+        if _wal_has_data(name, folder) or _journal_is_hot(name, folder):
             raise Refused('database-busy')
     except (OSError, sqlite3.Error):
         raise Refused('database-busy') from None
 
 
 def backup(source, target):
-    """Copy the source and fold the copy's log in before replacing the private staged catalogue."""
+    """Copy the source and fold the copy's log in before replacing the private staged catalogue.
+
+    A log a crashed writer left beside the staged catalogue is settled first. A rollback journal
+    left beside the new file would otherwise be played back over it on its next open."""
     folder = _separate_folder(source, target)
     try:
         name = os.path.basename(target)
         partial = target + '.partial'
-        for suffix in ('.partial', '.partial-wal', '.partial-shm'):
+        for suffix in ('.partial', '.partial-wal', '.partial-shm', '.partial-journal'):
             _unlink_quietly(name + suffix, folder)
         origin = _read_only(source)
         try:
@@ -154,9 +182,9 @@ def backup(source, target):
             origin.close()
         os.chmod(partial, 0o600)
         _sync(partial)
-        if _wal_has_data(name, folder):
+        if _wal_has_data(name, folder) or _journal_is_hot(name, folder):
             try:
-                _recover_staged_wal(target, name, folder)
+                _recover_staged_log(target, name, folder)
             except Refused:
                 # The migration lock serialises attempts in this staging folder.
                 try:
@@ -164,7 +192,7 @@ def backup(source, target):
                 except OSError:
                     pass
                 raise
-        for suffix in ('-wal', '-shm'):
+        for suffix in ('-wal', '-shm', '-journal'):
             _unlink_quietly(name + suffix, folder)
         os.rename(name + '.partial', name, src_dir_fd=folder, dst_dir_fd=folder)
         os.fsync(folder)
