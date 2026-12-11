@@ -51,7 +51,7 @@ test('Hide and Show refuse while an interrupted Open keeps its recovery marker; 
     const file = path.join(where, 'teaching/state.json'), example = path.join(where, 'teaching/example');
     const { teaching, visibility } = await interruptedOpen(where, how);
     const bytes = await fs.readFile(file), record = JSON.parse(bytes);
-    assert.deepEqual({ ...record.pending, id: 'x' }, { action: 'open', id: 'x' }, how + ': the marker persists for recovery');
+    assert.deepEqual({ ...record.pending, id: 'x' }, { action: 'open', id: 'x', kind: 'teaching' }, how + ': the marker persists for recovery');
     assert.equal(record.example, 'absent'); assert.equal(record.rootName, 'example'); assert.equal(record.exampleId, record.pending.id);
     const seedBytes = await snapshot(example), roots = teachingDataRoots(where);
     assert.ok(roots.includes(path.join(example, 'data')), how + ': the guard checks the example root while pending');

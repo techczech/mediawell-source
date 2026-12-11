@@ -5,6 +5,7 @@ import { CommandPanel } from './session-commands';
 import type { Command } from './session-types';
 import { useMediaWell,type MediaWellController } from './mediawell-controller';
 import { useTeaching } from './mediawell-onboarding';
+import { EXAMPLE_VAULTS,exampleName,type ExampleKind } from './example-vaults';
 import { SetupPanel } from './mediawell-setup-panel';
 import { EarlierPages,earlierLinks } from './mediawell-earlier-pages';
 import { FolderScreen } from './folder-screen';
@@ -94,6 +95,18 @@ export default function MediaWellApp() {
         return false;
       await engineAnswers();
       return true;
+    })();
+  }
+  /** Opening an example: the same one just returns to it; the other one replaces the open one, which is removed first. */
+  function openExample(kind: ExampleKind) {
+    const held=exampleOpen? teaching.state.kind??'teaching':null;
+    if(held===kind&&exampleActive)
+      return app.setAtStart(false);
+    void (async () => {
+      const gate=held===kind? true:leaveExample();
+      if(gate!==true&&!(await gate))
+        return;
+      await teaching.change({ action: 'open',kind });
     })();
   }
   const removeExample=() => { void teaching.change({ action: 'remove' }).then(done => { if(done)
@@ -276,11 +289,8 @@ export default function MediaWellApp() {
             void gate.then(done => { if(done)
               setCreating(true); }); }}
         onOpen={openVault}
-        example={{ disabled: !teaching.available||teaching.pending,isOpen: exampleOpen,onRemove: removeExample,onOpen: () => {
-          if(exampleActive)
-            return app.setAtStart(false);
-          void teaching.change({ action: 'open' });
-        } }} />
+        examples={EXAMPLE_VAULTS.map(example => ({ ...example,disabled: !teaching.available||teaching.pending,
+          isOpen: exampleOpen&&(teaching.state.kind??'teaching')===example.kind,onRemove: removeExample,onOpen: () => openExample(example.kind) }))} />
       {overlays}
     </div>;
   if(app.view==='folder'&&app.panel!=='get-started'&&session.current&&place!=='files') {
@@ -423,7 +433,7 @@ export default function MediaWellApp() {
         onOpenSource={id => { void app.selectSource(id); app.switchView('media'); }}
         banners={banners}
         aside={setupPanel}
-        status={teaching.state.project==='example'? <><span className="mw-example-label">Synthetic teaching example</span><button type="button" className="fo-textbtn" disabled={teaching.pending} onClick={removeExample}>Remove example</button></>:null} />
+        status={teaching.state.project==='example'? <><span className="mw-example-label">{exampleName(teaching.state.kind)}</span><button type="button" className="fo-textbtn" disabled={teaching.pending} onClick={removeExample}>Remove example</button></>:null} />
       {overlays}
     </div>;
   return <EarlierPages app={app} teaching={teaching} bindings={bindings} overlays={overlays} setupPanel={setupPanel} />;

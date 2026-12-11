@@ -20,7 +20,7 @@ const fixture = async fn => {
   try { await fn(dir); } finally { await fs.chmod(dir, 0o700).catch(() => {}); await fs.rm(dir, { recursive: true, force: true }); }
 };
 
-function fakeEngine(overrides = {}) {
+function fakeEngine(overrides = {}, files = seed) {
   const calls = [], catalogues = new Map();
   const rows = () => { const key = runtime.project?.data ?? 'none'; if (!catalogues.has(key)) catalogues.set(key, []); return catalogues.get(key); };
   const json = value => new Response(JSON.stringify(value));
@@ -28,6 +28,8 @@ function fakeEngine(overrides = {}) {
     state: { status: 'ready' }, operation: null, project: null, switches: [], failNext: 0, epoch: 0, job: 'idle',
     // How the next seed import ends: all seeds, some seeds, a job that never ends, or a rejected seed.
     importMode: 'complete', catalogues,
+    // The sources the fake engine's import review finds in the example folder (swap when another example opens).
+    setSeed(next) { files = next; },
     async switchProject(project) {
       runtime.switches.push({ ...project, gateClosed: runtime.gate.closed });
       runtime.epoch++; runtime.gate.cancelHeld(); runtime.project = project;
@@ -49,13 +51,13 @@ function fakeEngine(overrides = {}) {
       if (route === '/api/recordings') return json(rows());
       if (route === '/api/desktop/import/preview') {
         const present = new Set(rows().map(row => row.sha256));
-        const items = seed.filter((file, n) => runtime.importMode !== 'reject' || n > 0).map(file => ({ id: file.sha256.slice(0, 32), sha256: file.sha256, name: file.name, action: present.has(file.sha256) ? 'duplicate' : 'import' }));
-        const errors = runtime.importMode === 'reject' ? [{ name: seed[0].name, reason: 'Source could not be read or decoded.' }] : [];
+        const items = files.filter((file, n) => runtime.importMode !== 'reject' || n > 0).map(file => ({ id: file.sha256.slice(0, 32), sha256: file.sha256, name: file.name, action: present.has(file.sha256) ? 'duplicate' : 'import' }));
+        const errors = runtime.importMode === 'reject' ? [{ name: files[0].name, reason: 'Source could not be read or decoded.' }] : [];
         return json({ confirmation_id: 'c'.repeat(48), imported: items.filter(item => item.action === 'import').length, items, errors });
       }
       if (route === '/api/desktop/import') {
         const present = new Set(rows().map(row => row.sha256));
-        const added = runtime.importMode === 'partial' ? seed.slice(0, 1) : seed;
+        const added = runtime.importMode === 'partial' ? files.slice(0, 1) : files;
         for (const file of added) if (!present.has(file.sha256)) rows().push({ id: file.sha256.slice(0, 32), sha256: file.sha256, title: file.name, status: 'pending' });
         if (runtime.importMode === 'stuck') runtime.job = 'importing';
         return json({ job: { state: runtime.job } });
@@ -126,4 +128,10 @@ async function plantEngineOutput(data) {
   return { id, frame };
 }
 
-module.exports = { root, assets, seed, fixture, fakeEngine, settings, start, snapshot, tree, plantEngineOutput };
+const newspaperAssets = path.join(root, 'desktop/newspaper-example');
+const newspaperManifest = JSON.parse(readFileSync(path.join(newspaperAssets, 'manifest-newspaper-example.json'), 'utf8'));
+const newspaperSeed = newspaperManifest.files.map(({ name, size, sha256 }) => ({ name, size, sha256 }));
+// Both examples, as the app passes them.
+const startBoth = async (support, runtime, visibility, extra = {}) => (await import('../../mediawell-teaching.mjs')).openTeaching({ support, assets: { teaching: assets, newspaper: newspaperAssets }, runtime, visibility, ...extra });
+
+module.exports = { newspaperAssets, newspaperManifest, newspaperSeed, startBoth, root, assets, seed, fixture, fakeEngine, settings, start, snapshot, tree, plantEngineOutput };

@@ -5,17 +5,24 @@ import { valueOf } from '@app-patterns/settings';
 import type { Command } from './session-types';
 import type { MediaWellController } from './mediawell-controller';
 export type ChapterId='import'|'models'|'process'|'retrieve'|'research'|'commands';
+import type { ExampleKind } from './example-vaults';
 export type TeachingState={
   revision: number;
   example: 'absent'|'open'|'removed';
   project: 'library'|'example';
+  /** Which example is held (open or kept), null when none; absent from records written before the second example. */
+  kind?: ExampleKind|null;
   hidden: boolean;
   tried: ChapterId[];
   // Native recovery text, fixed and path-free (for example after an interrupted switch).
   notice?: string;
 };
 export type TeachingRequest={
-  action: 'open'|'remove'|'hide'|'show';
+  action: 'open';
+  /** Which example to open; the teaching example when absent. */
+  kind?: ExampleKind;
+}|{
+  action: 'remove'|'hide'|'show';
 }|{
   action: 'tried';
   chapter: ChapterId;
@@ -33,7 +40,7 @@ const asked=(request: TeachingRequest,s: TeachingState) => {
   if(request.action==='remove')
     return s.example!=='open';
   if(request.action==='open')
-    return s.example==='open'&&s.project==='example';
+    return s.example==='open'&&s.project==='example'&&(request.kind===undefined||(s.kind??'teaching')===request.kind);
   return request.action==='hide'? s.hidden:!s.hidden;
 };
 /** After a rejected change: the native state when it already shows the requested outcome, otherwise null. The engine may still be restarting, so a few reads. */
