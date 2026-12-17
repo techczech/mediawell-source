@@ -113,6 +113,70 @@ class CheckedMediaTests(unittest.TestCase):
             self.assertEqual(client.get('/api/media/obsolete').status_code,409)
             self.assertEqual(client.get('/api/media/audio').content,data)
 
+    def test_unrelated_request_answers_while_a_range_is_being_checked(self):
+        import threading, time
+        import anyio
+        import httpx
+        from fastapi import FastAPI,Request
+        from rag_worker.checked_playback import CheckedPlayback
+        from rag_worker import source_handles as sh
+        app=FastAPI()
+        @app.get('/api/media/{ident}')
+        def get(ident:str,request:Request):
+            return CheckedPlayback(ident,'audio/wav',request.headers.get('range'))
+        @app.get('/small')
+        def small():return {}
+        # Every read of the source waits here, as a read of a very large file would.
+        reading,release=threading.Event(),threading.Event();real=sh._pread;lock=threading.Lock();now=[0];most=[0]
+        def read(*args):
+            with lock:now[0]+=1;most[0]=max(most[0],now[0])
+            reading.set();release.wait(2);release.set()
+            with lock:now[0]-=1
+            return real(*args)
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app),base_url='http://test') as client:
+                answers=[]
+                async def play():answers.append(await client.get('/api/media/audio',headers={'Range':'bytes=10-29'}))
+                began=time.monotonic()
+                async with anyio.create_task_group() as group:
+                    for _ in range(4):group.start_soon(play)
+                    while not reading.is_set():await asyncio.sleep(.01)
+                    self.assertEqual((await client.get('/small')).status_code,200)
+                    waited=time.monotonic()-began
+                    await asyncio.sleep(.1);release.set()
+                return waited,answers
+        with patch.object(sh,'_pread',read):waited,answers=asyncio.run(run())
+        self.assertLess(waited,1)
+        self.assertEqual([(a.status_code,a.content) for a in answers],[(206,self.wav.read_bytes()[10:30])]*4)
+        self.assertLessEqual(most[0],2)
+
+    def test_playback_refuses_a_swapped_or_changed_source(self):
+        from fastapi import FastAPI,Request
+        from fastapi.testclient import TestClient
+        from rag_worker.checked_playback import CheckedPlayback
+        from rag_worker import source_handles as sh
+        app=FastAPI()
+        @app.get('/api/media/{ident}')
+        def get(ident:str,request:Request):
+            return CheckedPlayback(ident,'audio/wav',request.headers.get('range'))
+        data=self.wav.read_bytes();before=self.wav.stat();size=len(data);real=sh._pread
+        with TestClient(app) as client:
+            def ask():return client.get('/api/media/audio',headers={'Range':'bytes=0-'})
+            self.assertEqual(ask().status_code,206)
+            # The source grows once its checksum has passed: the stream stops instead of carrying on.
+            def grow(fd,length,offset):
+                block=real(fd,length,offset)
+                if length<sh.CHUNK_BYTES:
+                    with self.wav.open('ab') as stream:stream.write(b'changed')
+                return block
+            with patch.object(sh,'_pread',grow),self.assertRaises(SourceRefused):ask()
+            # Edited in place with its size and time put back: only the checksum can tell.
+            self.wav.write_bytes(data[:-1]+bytes([data[-1]^1]));os.utime(self.wav,ns=(before.st_atime_ns,before.st_mtime_ns))
+            self.assertEqual((self.wav.stat().st_size,self.wav.stat().st_ino),(size,before.st_ino))
+            self.assertEqual(ask().status_code,409)
+            self.wav.unlink();self.wav.write_bytes(data)
+            self.assertEqual(ask().status_code,409)
+
     def test_disconnect_closes_checked_handle(self):
         from rag_worker.checked_playback import CheckedPlayback
         from rag_worker import source_handles as sh
