@@ -93,9 +93,10 @@ class CheckedMediaTests(unittest.TestCase):
             self.assertFalse(other.exists())
 
     def test_bounds_nested_input_and_cancel(self):
-        for args in [{'duration':121},{'rate':96000},{'start':float('nan')}]:
+        for args in [{'duration':121},{'rate':96000},{'start':float('nan')},{'start':True}]:
             with self.assertRaises(SourceRefused): cm.waveform('audio',**args)
         with self.assertRaises(SourceRefused): cm.waveform('audio',cancelled=lambda:True)
+        with cm.open_canonical('video') as handle,self.assertRaises(SourceRefused):cm.frame_at(handle,True)
         nested=self.source/'list.wav'
         nested.write_text('ffconcat version 1.0\nfile '+str(self.wav)+'\n')
         digest,value=self.bindings['audio']; value=dict(value,names=['list.wav'])
@@ -276,17 +277,29 @@ class LateCutTests(unittest.TestCase):
             stream.writeframes(b''.join(noise.randrange(-9000,9000).to_bytes(2,'little',signed=True)*9 for _ in range(rate*seconds//9)))
         pictures=b''.join(bytes((n*5%256,n*11%256,n*17%256))*(64*48) for n in range(25*seconds))
         aac=['-c:a','aac','-aac_pns','0']   # substituted noise is random in the decoder, so it never compares equal
-        for name,codecs in [('long.mp4',aac),('split.mp4',[*aac,'-movflags','frag_keyframe+empty_moov']),
-                            ('long.avi',['-c:a','pcm_s16le'])]:
+        picture_first=['-map','1:v','-map','0:a',*aac];sound_first=['-map','0:a','-map','1:v',*aac]
+        # Name, when the video starts, options. ffmpeg jumps by the video: when that starts late, a jump
+        # to anything before it lands past the sound, so those cuts must decode from the start.
+        for name,late,options in [
+                ('long.mp4',0,picture_first),
+                ('split.mp4',0,[*picture_first,'-movflags','frag_keyframe+empty_moov']),
+                ('long.avi',0,['-map','1:v','-map','0:a','-c:a','pcm_s16le']),
+                ('late-sound-first.mp4',5,sound_first),('late-picture-first.mp4',5,picture_first),
+                ('late-sound-first.mkv',5,sound_first),('late-picture-first.mkv',5,picture_first),
+                ('shifted.mkv',5,[*picture_first,'-output_ts_offset','7.3']),
+                ('negative.mp4',-.5,[*picture_first,'-avoid_negative_ts','disabled']),
+                ('variable.mp4',0,[*picture_first,'-vf',"select='not(mod(n,7))+lt(mod(n,50),9)'",'-fps_mode','vfr'])]:
             path=self.source/name
-            subprocess.run([ff,'-nostdin','-v','error','-i',str(tone),'-f','rawvideo','-pix_fmt','rgb24','-s','64x48','-r','25','-i','pipe:0',
-                '-map','1:v','-map','0:a','-c:v','mpeg4','-g','50','-bf','2',*codecs,str(path)],input=pictures,check=True,timeout=20,
+            subprocess.run([ff,'-nostdin','-v','error','-i',str(tone),'-f','rawvideo','-pix_fmt','rgb24','-s','64x48','-framerate','25','-itsoffset',str(late),'-i','pipe:0',
+                '-c:v','mpeg4','-g','50','-bf','2',*options,str(path)],input=pictures,check=True,timeout=20,
                 stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
             self.bind(name,path)
             real=subprocess.Popen;argv=[]
-            def spawn(args,**kwargs):argv.append(args);return real(args,**kwargs)
+            def spawn(args,**kwargs):
+                if 'framecrc' not in args:argv.append(args)   # leaves out the check of where a jump lands
+                return real(args,**kwargs)
             with cm.open_canonical(name) as handle:
-                for at in (0,.5,1.02,7.123,15.04):
+                for at in (0,.5,1.02,2,3.5,7.123,15.04):
                     with self.subTest(name=name,at=at):
                         sound=cm._decode(handle,['-ss',str(at),'-t','2','-map','0:a:0','-vn','-ac','1','-ar','16000',
                             '-f','f32le','pipe:1'],200000)
@@ -299,9 +312,10 @@ class LateCutTests(unittest.TestCase):
                             frame=cm.frame_at(handle,at)
                         self.assertEqual(frame,picture)
                         jumps=['-ss' in args[:args.index('-i')] for args in argv]
-                        self.assertEqual(jumps,[at>2 and name!='long.avi',at>2])
-                        want,got=array.array('f',sound),array.array('f',cut)
-                        if name=='split.mp4':   # rounded fragment timestamps: within 1 ms, never a lost packet
+                        safe=at>=(7 if late==5 else 2)
+                        self.assertEqual(jumps,[safe and name!='long.avi',safe])
+                        want,got=array.array('f',sound)[:32000],array.array('f',cut)
+                        if name=='split.mp4' or name.endswith('.mkv'):   # rounded timestamps: within 1 ms, never a lost packet
                             self.assertLessEqual(abs(len(want)-len(got)),16)
                             def error(shift):return sum((want[i]-got[i+shift])**2 for i in range(4000,12000))
                             self.assertLessEqual(abs(min(range(-400,401,4),key=error)),16)

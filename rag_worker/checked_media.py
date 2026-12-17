@@ -39,35 +39,18 @@ def bundled_ffmpeg():
     return str(candidate)
 
 
-def _seek_args(seek):
-    """Input and output `-ss` arguments that together land exactly on `seek`.
-
-    The input jumps to a whole second at least one second early; the output then trims to the exact
-    time. A jump straight to `seek` starts the audio decoder cold (audible error in MP3, AAC and Opus)
-    and can pick a neighbouring frame in fragmented MP4. Near the start there is nothing to skip, and
-    even `-ss 0` would drop audio that begins before the first picture.
-    """
-    micros = int(Decimal(str(seek)) * 1_000_000)  # ffmpeg also cuts to whole microseconds
-    early = micros // 1_000_000 - 1
-    if early <= 0:
-        return (), ('-ss', str(seek))
-    rest = micros - early * 1_000_000
-    return ('-ss', str(early)), ('-ss', f'{rest // 1_000_000}.{rest % 1_000_000:06d}')
-
-
 def _decode(handle, args, limit, *, cancelled=None, timeout=40, ffmpeg=None, seek=None, allow_empty=False):
-    """Drain at most limit bytes; every exit kills/reaps the entire owned group. `seek` starts
-    the output at that time without decoding everything before it."""
+    """Drain at most limit bytes; every exit kills/reaps the entire owned group. `seek` jumps
+    to about that second before reading; _decode_from makes the cut exact."""
     if cancelled and cancelled():
         raise SourceRefused('cancelled')
-    before, after = ((), ()) if seek is None else _seek_args(seek)
     fd = os.dup(handle.fileno())
     process = None
     try:
         os.lseek(fd, 0, os.SEEK_SET)
         process = subprocess.Popen([ffmpeg or bundled_ffmpeg(), '-nostdin', '-v', 'error',
             '-threads', '1', '-protocol_whitelist', 'fd', '-format_whitelist', PROBE_FORMATS,
-            *before, '-fd', str(fd), '-i', 'fd:', *after, *args], pass_fds=(fd,), close_fds=True,
+            *(() if seek is None else ('-ss', str(seek))), '-fd', str(fd), '-i', 'fd:', *args], pass_fds=(fd,), close_fds=True,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             start_new_session=True, env={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
     finally:
@@ -108,14 +91,51 @@ def _decode(handle, args, limit, *, cancelled=None, timeout=40, ffmpeg=None, see
     finally:
         try:
             os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):  # macOS answers EPERM for a child that has just exited
             pass
         process.wait()
         process.stdout.close()
 
 
+def _lands_before(handle, stream, second, **options):
+    """Whether a jump to `second` reaches `stream` by then, judged by the first packet ffmpeg delivers.
+
+    ffmpeg picks the place to jump to by its own default stream, usually the video. Where video starts
+    late or the stream has a gap, the jump can land seconds after the audio that was asked for.
+    """
+    try:
+        listing = _decode(handle, ['-map', stream, '-c', 'copy', '-copypriorss', '1', '-frames', '1',
+            '-avoid_negative_ts', 'disabled', '-f', 'framecrc', 'pipe:1'], CHUNK, seek=second, **options)
+        lines = listing.decode('ascii').splitlines()
+        base = next(line for line in lines if line.startswith('#tb 0:')).split()[-1].split('/')
+        packet = next(line for line in lines if not line.startswith('#')).split(',')
+        return int(packet[2]) * int(base[0]) / int(base[1]) <= .5  # leaves half a second to warm up the decoder
+    except SourceRefused as error:
+        if error.reason != 'unsupported':
+            raise
+    except (StopIteration, ValueError, IndexError):
+        pass
+    return False
+
+
+def _decode_from(handle, start, stream, args, limit, *, jump=True, allow_empty=False, **options):
+    """Decode `stream` from exactly `start`, without decoding everything before it where that is safe.
+
+    The input jumps to a whole second at least one second early; the output then trims to the exact
+    time. A jump straight to `start` starts the audio decoder cold (audible error in MP3, AAC and Opus)
+    and can pick a neighbouring frame in fragmented MP4.
+    """
+    micros = int(Decimal(str(start)) * 1_000_000)  # ffmpeg also cuts to whole microseconds
+    early = micros // 1_000_000 - 1
+    if not jump or early <= 0 or not _lands_before(handle, stream, early, **options):
+        early = None
+    rest = micros - (early or 0) * 1_000_000
+    return _decode(handle, ['-ss', f'{rest // 1_000_000}.{rest % 1_000_000:06d}', '-map', stream, *args], limit,
+                   seek=early, allow_empty=allow_empty, **options)
+
+
 def _interval(start, duration):
-    if not all(isinstance(x, (int, float)) and math.isfinite(x) for x in (start, duration)) or start < 0 or not 0 < duration <= MAX_SECONDS:
+    if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in (start, duration)) or start < 0 or not 0 < duration <= MAX_SECONDS:
         raise SourceRefused('unsupported')
 
 
@@ -135,15 +155,15 @@ def waveform_at(handle, *, start, duration, rate=16000, cancelled=None, ffmpeg=N
     _interval(start, duration)
     if not isinstance(rate, int) or not 8000 <= rate <= MAX_RATE:
         raise SourceRefused('unsupported')
-    args = ['-t', str(duration), '-map', '0:a:0',
-        '-vn', '-ac', '1', '-ar', str(rate), '-f', 'f32le', '-c:a', 'pcm_f32le', 'pipe:1']
-    seek = start
     head = handle.read(0, 12)
-    if head[:4] == b'RIFF' and head[8:] == b'AVI ':
-        # AVI has no audio timestamps: after a jump, MP3 audio lands up to 13 ms off. Decode from the start.
-        args, seek = ['-ss', str(start), *args], None
-    return _decode(handle, args, math.ceil(duration * rate) * 4, cancelled=cancelled, ffmpeg=ffmpeg,
-                   seek=seek, allow_empty=allow_empty)
+    # AVI has no audio timestamps: after a jump, MP3 audio lands up to 13 ms off.
+    avi = head[:4] == b'RIFF' and head[8:] == b'AVI '
+    limit = math.ceil(duration * rate) * 4
+    # Matroska rounds times to milliseconds, so -t can run a few samples over: allow 0.1 s, then cut.
+    pcm = _decode_from(handle, start, '0:a:0', ['-t', str(duration),
+        '-vn', '-ac', '1', '-ar', str(rate), '-f', 'f32le', '-c:a', 'pcm_f32le', 'pipe:1'],
+        limit + rate // 10 * 4, jump=not avi, allow_empty=allow_empty, cancelled=cancelled, ffmpeg=ffmpeg)
+    return pcm[:limit]
 
 
 def frame_jpeg(recording_id, sample_time, *, cancelled=None, database=None, ffmpeg=None):
@@ -155,11 +175,11 @@ def frame_jpeg(recording_id, sample_time, *, cancelled=None, database=None, ffmp
 
 def frame_at(handle, sample_time, *, cancelled=None, ffmpeg=None):
     """The same bounded frame from a descriptor the caller holds: a vault's item has no catalogue row."""
-    if not isinstance(sample_time, (int, float)) or not math.isfinite(sample_time) or sample_time < 0:
+    if isinstance(sample_time, bool) or not isinstance(sample_time, (int, float)) or not math.isfinite(sample_time) or sample_time < 0:
         raise SourceRefused('unsupported')
-    result = _decode(handle, ['-map', '0:v:0', '-an', '-frames:v', '1', '-vf', 'scale=768:432:force_original_aspect_ratio=decrease',
+    result = _decode_from(handle, sample_time, '0:v:0', ['-an', '-frames:v', '1', '-vf', 'scale=768:432:force_original_aspect_ratio=decrease',
         '-threads', '1', '-c:v', 'mjpeg', '-q:v', '4', '-f', 'image2pipe', 'pipe:1'],
-        MAX_JPEG, cancelled=cancelled, ffmpeg=ffmpeg, seek=sample_time)
+        MAX_JPEG, cancelled=cancelled, ffmpeg=ffmpeg)
     if not result.startswith(b'\xff\xd8') or not result.endswith(b'\xff\xd9'):
         raise SourceRefused('unsupported')
     return result
