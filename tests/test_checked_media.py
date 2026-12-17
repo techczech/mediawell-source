@@ -59,6 +59,39 @@ class CheckedMediaTests(unittest.TestCase):
             self.assertGreater(green,red+100)
         self.assertLess(len(jpeg),cm.MAX_JPEG)
 
+    def bind(self,ident,path):
+        key=b'x'*32;root=RootBinding(str(self.source),key);st=path.stat()
+        value={'root':str(self.source),'key':key.hex(),'device':root.identity[0],'inode':root.identity[1],
+               'names':[path.name],'revision':root.revision(st),'ancestors':[]}
+        root.close()
+        self.bindings[ident]=(hashlib.sha256(path.read_bytes()).hexdigest(),value)
+
+    @contextlib.contextmanager
+    def count_hashes(self):
+        from rag_worker import source_handles as sh
+        calls=[];real=sh.SourceHandle.sha256
+        def sha256(handle,*args,**kwargs):
+            calls.append(handle);return real(handle,*args,**kwargs)
+        with patch.object(sh.SourceHandle,'sha256',sha256):yield calls
+
+    def test_frame_hashes_source_before_decoding_before_writing_and_before_returning(self):
+        from rag_worker import storage
+        data=self.base/'data';directory=data/'frames/video';directory.mkdir(parents=True)
+        target=directory/'one.jpg'
+        with patch.object(storage,'DATA',data):
+            with self.count_hashes() as calls:cm.extract_frame({'id':'video'},1,target)
+            self.assertEqual(len(calls),3)
+            # Same size and time, different bytes: only reading the source can see it.
+            before=self.video.stat();real=cm._decode
+            def change(*args,**kwargs):
+                result=real(*args,**kwargs)
+                with self.video.open('r+b') as stream:stream.seek(-1,2);last=stream.read(1);stream.seek(-1,2);stream.write(bytes([last[0]^1]))
+                os.utime(self.video,ns=(before.st_atime_ns,before.st_mtime_ns))
+                return result
+            other=directory/'two.jpg'
+            with patch.object(cm,'_decode',change),self.assertRaises(SourceRefused):cm.extract_frame({'id':'video'},1,other)
+            self.assertFalse(other.exists())
+
     def test_bounds_nested_input_and_cancel(self):
         for args in [{'duration':121},{'rate':96000},{'start':float('nan')}]:
             with self.assertRaises(SourceRefused): cm.waveform('audio',**args)
@@ -228,3 +261,50 @@ class CheckedMediaTests(unittest.TestCase):
             with patch.object(cm,'_decode',change):
                 with self.assertRaises(SourceRefused):cm.extract_frame({'id':'video'},1,target)
             self.assertFalse(target.exists())
+
+
+class LateCutTests(unittest.TestCase):
+    setUp=CheckedMediaTests.setUp
+    bind=CheckedMediaTests.bind
+
+    def test_late_cuts_jump_ahead_and_match_a_decode_from_the_start(self):
+        import array, random, wave
+        ff=str(bundled_tool('ffmpeg'));rate=44100;seconds=18
+        tone=self.source/'noise.wav';noise=random.Random(1)   # noise aligns at one shift only; a tone repeats
+        with wave.open(str(tone),'wb') as stream:
+            stream.setparams((1,2,rate,0,'NONE','not compressed'))
+            stream.writeframes(b''.join(noise.randrange(-9000,9000).to_bytes(2,'little',signed=True)*9 for _ in range(rate*seconds//9)))
+        pictures=b''.join(bytes((n*5%256,n*11%256,n*17%256))*(64*48) for n in range(25*seconds))
+        aac=['-c:a','aac','-aac_pns','0']   # substituted noise is random in the decoder, so it never compares equal
+        for name,codecs in [('long.mp4',aac),('split.mp4',[*aac,'-movflags','frag_keyframe+empty_moov']),
+                            ('long.avi',['-c:a','pcm_s16le'])]:
+            path=self.source/name
+            subprocess.run([ff,'-nostdin','-v','error','-i',str(tone),'-f','rawvideo','-pix_fmt','rgb24','-s','64x48','-r','25','-i','pipe:0',
+                '-map','1:v','-map','0:a','-c:v','mpeg4','-g','50','-bf','2',*codecs,str(path)],input=pictures,check=True,timeout=20,
+                stdout=subprocess.DEVNULL,stderr=subprocess.PIPE)
+            self.bind(name,path)
+            real=subprocess.Popen;argv=[]
+            def spawn(args,**kwargs):argv.append(args);return real(args,**kwargs)
+            with cm.open_canonical(name) as handle:
+                for at in (0,.5,1.02,7.123,15.04):
+                    with self.subTest(name=name,at=at):
+                        sound=cm._decode(handle,['-ss',str(at),'-t','2','-map','0:a:0','-vn','-ac','1','-ar','16000',
+                            '-f','f32le','pipe:1'],200000)
+                        picture=cm._decode(handle,['-ss',str(at),'-map','0:v:0','-an','-frames:v','1','-vf',
+                            'scale=768:432:force_original_aspect_ratio=decrease','-threads','1','-c:v','mjpeg','-q:v','4',
+                            '-f','image2pipe','pipe:1'],cm.MAX_JPEG)
+                        argv.clear()
+                        with patch.object(cm.subprocess,'Popen',spawn):
+                            cut=cm.waveform_at(handle,start=at,duration=2)
+                            frame=cm.frame_at(handle,at)
+                        self.assertEqual(frame,picture)
+                        jumps=['-ss' in args[:args.index('-i')] for args in argv]
+                        self.assertEqual(jumps,[at>2 and name!='long.avi',at>2])
+                        want,got=array.array('f',sound),array.array('f',cut)
+                        if name=='split.mp4':   # rounded fragment timestamps: within 1 ms, never a lost packet
+                            self.assertLessEqual(abs(len(want)-len(got)),16)
+                            def error(shift):return sum((want[i]-got[i+shift])**2 for i in range(4000,12000))
+                            self.assertLessEqual(abs(min(range(-400,401,4),key=error)),16)
+                        else:
+                            self.assertEqual(len(want),len(got))
+                            self.assertLess(max(abs(a-b) for a,b in zip(want,got)),1e-3)

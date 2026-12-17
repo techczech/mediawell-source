@@ -5,7 +5,7 @@ import math
 import struct
 import wave
 
-from .source_bindings import binding_for
+from .source_bindings import binding_for, still_bound
 from .source_handles import SourceRefused
 
 
@@ -27,16 +27,17 @@ def poll(cancelled):
 
 @contextmanager
 def source_check(recording, cancelled=None):
+    """Yields the open checked handle, or None for a legacy source without a binding."""
     from .checked_media import open_canonical
     poll(cancelled)
     binding = recording_binding(recording)
     if binding is None:
-        yield False
+        yield None
     else:
         if binding[0] != recording['sha256']:
             raise SourceRefused('changed')
-        with open_canonical(recording['id']):
-            yield True
+        with open_canonical(recording['id']) as handle:
+            yield handle
             poll(cancelled)
     poll(cancelled)
 
@@ -69,13 +70,26 @@ def wav_bytes(pcm):
     return output.getvalue()
 
 
-def transcribe(recording, decode, *, overlap=15, cancelled=None):
-    from .checked_media import waveform
-    with source_check(recording, cancelled) as bound:
-        if not bound:
+def transcribe(recording, decode, *, overlap=15, cancelled=None, remote=False):
+    """Transcribe from one open handle. source_check hashes the whole source before the first window
+    and after the last, so no cue from a changed source is returned. With `remote`, `decode` sends the
+    audio away, so the source is also hashed after each window is read and before it is sent."""
+    from .checked_media import waveform_at
+    with source_check(recording, cancelled) as handle:
+        if handle is None:
             raise SourceRefused('unavailable')
-        return windowed(float(recording['duration']), lambda **window: waveform(recording['id'], **window),
-                        decode, overlap=overlap, cancelled=cancelled)
+
+        def read(**window):
+            # Without reading the file: the binding must still name this revision at its path.
+            binding = recording_binding(recording)
+            if binding is None or binding[0] != recording['sha256'] or not still_bound(binding):
+                raise SourceRefused('changed')
+            pcm = waveform_at(handle, **window)
+            if remote and handle.sha256(cancelled) != recording['sha256']:
+                raise SourceRefused('changed')
+            return pcm
+
+        return windowed(float(recording['duration']), read, decode, overlap=overlap, cancelled=cancelled)
 
 
 def windowed(duration, read, decode, *, overlap=15, cancelled=None):

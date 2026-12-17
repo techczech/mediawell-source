@@ -37,20 +37,60 @@ class CheckedTranscriptionTests(checked_tests.CheckedMediaTests):
     def test_long_windows_overlap_offsets_and_invalid(self):
         row=dict(self.row,duration=225)
         calls=[]
-        def waveform(ident,**kw):
-            calls.append((ident,kw))
+        def waveform_at(handle,**kw):
+            calls.append((handle,kw))
             return bytes(round(kw['duration']*16000)*4)
         def decode(pcm):
             if len(calls)==1:
                 return [dict(start=110,end=112,text='overlap'),dict(start=1,end=2,text='first')]
             return [dict(start=5,end=7,text='overlap'),dict(start=100,end=101,text='last')]
-        with patch('rag_worker.checked_media.waveform',waveform):
+        with patch('rag_worker.checked_media.waveform_at',waveform_at):
             result=ct.transcribe(row,decode)
         self.assertEqual([c['start'] for c in result],[1,110,205])
         self.assertEqual([c[1]['start'] for c in calls],[0,105])
         self.assertTrue(all(c[1]['duration']<=120 for c in calls))
         with self.assertRaises(Exception):ct.transcribe(self.row,lambda pcm:[dict(start=0,end=float('nan'),text='bad')])
         with self.assertRaises(Exception):ct.transcribe(self.row,lambda pcm:[],cancelled=lambda:True)
+
+    def long_row(self):
+        with wave.open(str(self.wav),'wb') as stream:
+            stream.setparams((1,2,16000,0,'NONE','not compressed'));stream.writeframes(struct.pack('<h',1000)*16000*225)
+        self.bind('audio',self.wav)
+        return dict(self.row,sha256=self.bindings['audio'][0],duration=225)
+
+    def test_source_is_hashed_once_each_side_and_before_each_remote_send(self):
+        row=self.long_row()
+        for remote,expected in [(False,2),(True,4)]:
+            windows=[]
+            with self.count_hashes() as calls:ct.transcribe(row,lambda pcm:windows.append(pcm) or [],remote=remote)
+            self.assertEqual((len(windows),len(calls)),(2,expected))
+
+    def test_change_during_a_long_transcription_is_refused(self):
+        import os
+        from rag_worker import checked_media as cm
+        def forge():
+            before=self.wav.stat()
+            with self.wav.open('r+b') as stream:stream.seek(-1,2);stream.write(b'\x7f')
+            os.utime(self.wav,ns=(before.st_atime_ns,before.st_mtime_ns))
+        def append():
+            with self.wav.open('ab') as stream:stream.write(b'changed')
+        def replace():
+            other=self.source/'other.wav';other.write_bytes(self.wav.read_bytes());other.replace(self.wav)
+        # Windows decoded before the refusal: a forged time is only visible to the last whole read.
+        for change,expected in [(append,1),(replace,1),(forge,2)]:
+            with self.subTest(change=change.__name__):
+                row=self.long_row();windows=[]
+                def decode(pcm):
+                    windows.append(pcm)
+                    if len(windows)==1:change()
+                    return []
+                with self.assertRaises(ct.SourceRefused):ct.transcribe(row,decode)
+                self.assertEqual(len(windows),expected)
+        row=self.long_row();sent=[];real=cm.waveform_at
+        def read(*args,**kwargs):forge();return real(*args,**kwargs)
+        with patch.object(cm,'waveform_at',read),self.assertRaises(ct.SourceRefused):
+            ct.transcribe(row,lambda pcm:sent.append(pcm) or [],remote=True)
+        self.assertEqual(sent,[])
 
     def test_real_preprocess_generate_seam(self):
         # The fake exposes no filename transcribe method.

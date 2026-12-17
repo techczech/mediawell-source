@@ -1,5 +1,6 @@
 """Bounded original-media adapters. Callers supply canonical identity, never a path."""
 from contextlib import contextmanager
+from decimal import Decimal
 import math
 import os
 from pathlib import Path
@@ -38,18 +39,35 @@ def bundled_ffmpeg():
     return str(candidate)
 
 
+def _seek_args(seek):
+    """Input and output `-ss` arguments that together land exactly on `seek`.
+
+    The input jumps to a whole second at least one second early; the output then trims to the exact
+    time. A jump straight to `seek` starts the audio decoder cold (audible error in MP3, AAC and Opus)
+    and can pick a neighbouring frame in fragmented MP4. Near the start there is nothing to skip, and
+    even `-ss 0` would drop audio that begins before the first picture.
+    """
+    micros = int(Decimal(str(seek)) * 1_000_000)  # ffmpeg also cuts to whole microseconds
+    early = micros // 1_000_000 - 1
+    if early <= 0:
+        return (), ('-ss', str(seek))
+    rest = micros - early * 1_000_000
+    return ('-ss', str(early)), ('-ss', f'{rest // 1_000_000}.{rest % 1_000_000:06d}')
+
+
 def _decode(handle, args, limit, *, cancelled=None, timeout=40, ffmpeg=None, seek=None, allow_empty=False):
-    """Drain at most limit bytes; every exit kills/reaps the entire owned group. `seek` jumps there
-    before reading, so that a frame late in a long file does not decode everything before it."""
+    """Drain at most limit bytes; every exit kills/reaps the entire owned group. `seek` starts
+    the output at that time without decoding everything before it."""
     if cancelled and cancelled():
         raise SourceRefused('cancelled')
+    before, after = ((), ()) if seek is None else _seek_args(seek)
     fd = os.dup(handle.fileno())
     process = None
     try:
         os.lseek(fd, 0, os.SEEK_SET)
         process = subprocess.Popen([ffmpeg or bundled_ffmpeg(), '-nostdin', '-v', 'error',
             '-threads', '1', '-protocol_whitelist', 'fd', '-format_whitelist', PROBE_FORMATS,
-            *(() if seek is None else ('-ss', str(seek))), '-fd', str(fd), '-i', 'fd:', *args], pass_fds=(fd,), close_fds=True,
+            *before, '-fd', str(fd), '-i', 'fd:', *after, *args], pass_fds=(fd,), close_fds=True,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             start_new_session=True, env={'PATH': '/usr/bin:/bin', 'LANG': 'C'})
     finally:
@@ -117,22 +135,22 @@ def waveform_at(handle, *, start, duration, rate=16000, cancelled=None, ffmpeg=N
     _interval(start, duration)
     if not isinstance(rate, int) or not 8000 <= rate <= MAX_RATE:
         raise SourceRefused('unsupported')
-    return _decode(handle, ['-ss', str(start), '-t', str(duration), '-map', '0:a:0',
-        '-vn', '-ac', '1', '-ar', str(rate), '-f', 'f32le', '-c:a', 'pcm_f32le', 'pipe:1'],
-        math.ceil(duration * rate) * 4, cancelled=cancelled, ffmpeg=ffmpeg, allow_empty=allow_empty)
+    args = ['-t', str(duration), '-map', '0:a:0',
+        '-vn', '-ac', '1', '-ar', str(rate), '-f', 'f32le', '-c:a', 'pcm_f32le', 'pipe:1']
+    seek = start
+    head = handle.read(0, 12)
+    if head[:4] == b'RIFF' and head[8:] == b'AVI ':
+        # AVI has no audio timestamps: after a jump, MP3 audio lands up to 13 ms off. Decode from the start.
+        args, seek = ['-ss', str(start), *args], None
+    return _decode(handle, args, math.ceil(duration * rate) * 4, cancelled=cancelled, ffmpeg=ffmpeg,
+                   seek=seek, allow_empty=allow_empty)
 
 
 def frame_jpeg(recording_id, sample_time, *, cancelled=None, database=None, ffmpeg=None):
     """One bounded derived JPEG, with checked seekable fd input (including MP4)."""
     _interval(sample_time, 1)
     with open_canonical(recording_id, database=database) as handle:
-        result = _decode(handle, ['-ss', str(sample_time), '-map', '0:v:0', '-an',
-            '-frames:v', '1', '-vf', 'scale=768:432:force_original_aspect_ratio=decrease',
-            '-threads', '1', '-c:v', 'mjpeg', '-q:v', '4', '-f', 'image2pipe', 'pipe:1'],
-            MAX_JPEG, cancelled=cancelled, ffmpeg=ffmpeg)
-        if not result.startswith(b'\xff\xd8') or not result.endswith(b'\xff\xd9'):
-            raise SourceRefused('unsupported')
-        return result
+        return frame_at(handle, sample_time, cancelled=cancelled, ffmpeg=ffmpeg)
 
 
 def frame_at(handle, sample_time, *, cancelled=None, ffmpeg=None):
@@ -155,7 +173,8 @@ def extract_frame(recording, sample_time, frame, *, cancelled=None):
 def _extract_frame(recording, sample_time, frame, *, cancelled=None):
     """Publish exclusively under DATA; return immutable JPEG bytes, including reuse."""
     with open_canonical(recording['id']) as original:
-        content = frame_jpeg(recording['id'], sample_time, cancelled=cancelled)
+        # open_canonical hashes on entry and exit; _publish_jpeg hashes between decoding and writing.
+        content = frame_at(original, sample_time, cancelled=cancelled)
         return _publish_jpeg(recording, frame, content, original, cancelled=cancelled)
 
 
@@ -189,7 +208,7 @@ def _publish_jpeg(recording, frame, content, original, *, cancelled=None):
             parent = child
         if cancelled and cancelled():
             raise SourceRefused('cancelled')
-        _verify_derivative_source(recording, original)
+        digest = _verify_derivative_source(recording, original)
         entries = os.listdir(parent)
         if len(entries) >= 4096 or sum(os.stat(n, dir_fd=parent, follow_symlinks=False).st_size for n in entries) + len(content) > 256 * 1024 * 1024:
             raise SourceRefused('too-large')
@@ -211,7 +230,13 @@ def _publish_jpeg(recording, frame, content, original, *, cancelled=None):
         except BaseException:
             # Do not unlink by a name another process may have replaced.
             raise
-        _verify_derivative_source(recording, original)
+        if original is None:
+            _verify_derivative_source(recording, original)
+        else:
+            # The caller's open_canonical reads the whole source again before this result is returned.
+            original.ensure_unchanged()
+            if binding_for(recording['id'])[0] != digest:
+                raise SourceRefused('changed')
         if cancelled and cancelled():
             raise SourceRefused('cancelled')
         return content
@@ -222,10 +247,13 @@ def _publish_jpeg(recording, frame, content, original, *, cancelled=None):
 
 
 def _verify_derivative_source(recording, original):
+    """Read the whole source and refuse a change; returns the verified digest of an open original."""
     if original is not None:
         original.ensure_unchanged()
-        if original.sha256() != binding_for(recording['id'])[0]:
+        digest = original.sha256()
+        if digest != binding_for(recording['id'])[0]:
             raise SourceRefused('changed')
+        return digest
     else:
         # Still-image imports include legacy rows without a canonical binding.
         # Preserve read_image's exact-ID lookup and expected-hash authority.

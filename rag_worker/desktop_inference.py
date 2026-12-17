@@ -199,7 +199,7 @@ def transcribe(recording, cancelled=None):
                 body = _post(client, "transcribe", expected=expected,
                              audio=base64.b64encode(wav_bytes(pcm)).decode())
                 return body['cues']
-            return checked(recording, decode, overlap=0, cancelled=cancelled)
+            return checked(recording, decode, overlap=0, cancelled=cancelled, remote=True)
     # Legacy unbound input retains its existing argument contract.
     cues = []
     DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
