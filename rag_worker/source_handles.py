@@ -333,23 +333,27 @@ def probe_media(handle, ffprobe, *, timeout=PROBE_SECONDS, cancelled=None):
     reader = threading.Thread(target=collect, daemon=True)
     reader.start()
     stopped = False
-    waited = 0.0
-    while process.poll() is None:
-        if overflow.is_set() or waited >= timeout or (cancelled is not None and cancelled()):
-            stopped = True
-            break
-        try:
-            process.wait(0.05)
-        except subprocess.TimeoutExpired:
-            waited += 0.05
-    if stopped:
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        process.wait()
-    reader.join(2)
-    process.stdout.close()
+    try:
+        waited = 0.0
+        while process.poll() is None:
+            if overflow.is_set() or waited >= timeout or (cancelled is not None and cancelled()):
+                stopped = True
+                break
+            try:
+                process.wait(0.05)
+            except subprocess.TimeoutExpired:
+                waited += 0.05
+    finally:
+        # On any exit, including an exception from `cancelled()` or `wait()`, nothing outlives
+        # the call: the process group is killed and reaped, the reader joined, the pipe closed.
+        if stopped or process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            process.wait()
+        reader.join(2)
+        process.stdout.close()
     if stopped or overflow.is_set() or process.returncode != 0:
         raise SourceRefused('cancelled' if stopped and cancelled is not None and cancelled() else 'unsupported')
     try:

@@ -15,9 +15,11 @@ cached only in this engine's memory (browse_cache); nothing here writes, reads o
 cache files on disk.
 """
 import base64
+import hashlib
 import io
 import os
 import threading
+from collections import OrderedDict
 import warnings
 
 from .browse_cache import CACHE_BUDGET_BYTES, PreviewCache
@@ -35,6 +37,8 @@ READ_MAX_BYTES = 1024 * 1024
 TEXT_MAX_BYTES = 512 * 1024
 DECODE_SLOTS = 4
 PROBE_SLOTS = 4
+PROBE_CACHE_ENTRIES = 2048
+PROBE_KEY_HEAD_BYTES = 4096
 READABLE = {'image', 'audio', 'video', 'document'}
 UNSUPPORTED_KIND = (415, 'This file kind is not supported for this view.')
 
@@ -72,19 +76,43 @@ class BrowseSources:
                   and os.path.isfile(ffprobe) and os.access(ffprobe, os.X_OK))
         self.ffprobe = ffprobe if usable else None
         self._probes = threading.BoundedSemaphore(PROBE_SLOTS)
+        # Positive probe results only, per immutable item revision (see `_probe`).
+        self._probe_lock = threading.Lock()
+        self._probe_cache = OrderedDict()
 
-    def _probe(self, location):
-        """Bounded stream probe of an already checked descriptor; cancelled when the grant ends."""
+    def _probe(self, location, item):
+        """Bounded stream probe of an already checked descriptor; cancelled when the grant ends.
+
+        A positive result is remembered in a bounded in-memory LRU keyed on the location, item,
+        revision, the descriptor's ctime and a digest of its first 4 KiB. The caller has already
+        opened the source (no-follow, revision checked) for this very request; a hit still
+        re-checks the descriptor is unchanged. Failures, timeouts and refusals are never kept.
+        """
         if self.ffprobe is None:
             return None
 
         def probe(handle):
+            key = (location.id, item.id, item.revision, handle.stat.st_ctime_ns,
+                   hashlib.sha256(handle.read(0, PROBE_KEY_HEAD_BYTES)).digest())
+            with self._probe_lock:
+                kept = self._probe_cache.get(key)
+                if kept is not None:
+                    self._probe_cache.move_to_end(key)
+            if kept is not None:
+                handle.ensure_unchanged()
+                return dict(kept)
             if not self._probes.acquire(timeout=10):
                 raise BrowseError(429, 'MultiWell is checking other media. Try again shortly.')
             try:
-                return probe_media(handle, self.ffprobe, cancelled=lambda: location.revoked)
+                streams = probe_media(handle, self.ffprobe, cancelled=lambda: location.revoked)
             finally:
                 self._probes.release()
+            with self._probe_lock:
+                self._probe_cache[key] = dict(streams)
+                self._probe_cache.move_to_end(key)
+                while len(self._probe_cache) > PROBE_CACHE_ENTRIES:
+                    self._probe_cache.popitem(last=False)
+            return dict(streams)
         return probe
 
     def inspect(self, location_id, item_id, revision):
@@ -142,7 +170,7 @@ class BrowseSources:
         with self.registry.open_source(location_id, item_id, revision) as handle:
             try:
                 # Every admitted range, at any offset: this descriptor's content must be what its kind says.
-                mime = check_head(handle.read(0, HEAD_BYTES), fmt) if served else media_type(handle, item.kind, self._probe(location))
+                mime = check_head(handle.read(0, HEAD_BYTES), fmt) if served else media_type(handle, item.kind, self._probe(location, item))
                 data = handle.read(offset, length)
                 handle.ensure_unchanged()
             except SourceRefused as error:
@@ -190,7 +218,7 @@ class BrowseSources:
             raise BrowseError(*UNSUPPORTED_KIND)
         with self.registry.open_source(location_id, item_id, revision) as handle:
             try:
-                mime = media_type(handle, item.kind, self._probe(location))
+                mime = media_type(handle, item.kind, self._probe(location, item))
                 size = handle.size
                 start = max(size - last, 0) if first is None else first
                 if start >= size:
@@ -229,4 +257,6 @@ class BrowseSources:
         return {'locationId': location.id, 'itemId': item.id, 'revision': item.revision, 'mime': 'text/plain', 'text': text}
 
     def close(self):
+        with self._probe_lock:
+            self._probe_cache.clear()
         self.cache.close()

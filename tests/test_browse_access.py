@@ -827,6 +827,147 @@ class PreviewTests(BrowseFixture):
         self.assertEqual(sorted(entry.name for entry in self.outside.iterdir()), ['photo.png'])
 
 
+class ProbeCacheTests(BrowseFixture):
+    """The positive-probe LRU in BrowseSources and the probe_media cleanup."""
+    MP4 = 'mov,mp4,m4a,3gp,3g2,mj2'
+
+    def setUp(self):
+        super().setUp()
+        from rag_worker.browse_sources import BrowseSources
+        self.fake = self.base / 'bin'
+        self.fake.mkdir()
+        self.ffprobe = self.fake / 'ffprobe'
+        self.ffprobe.write_text('#!/bin/sh\nsleep 30\n')
+        self.ffprobe.chmod(0o755)
+        self.sources = BrowseSources(self.registry, ffprobe=str(self.ffprobe))
+        (self.root / 'disguised.mp4').write_bytes(CLIP + b'x')
+        (self.root / 'second.mp4').write_bytes(CLIP + b'yy')
+        self.location = self.grant()['locationId']
+        self.complete(self.location)
+        self.found = self.by_name(self.location)
+
+    def ref(self, name):
+        item = self.found[name]
+        return item['locationId'], item['itemId'], item['revision']
+
+    def probing(self, result=None, error=None):
+        calls = []
+
+        def fake(handle, ffprobe, **kwargs):
+            calls.append(1)
+            if error is not None:
+                raise error
+            return dict(result or {'duration': 1.0, 'format': self.MP4, 'has_video': True, 'has_audio': False})
+        return calls, patch('rag_worker.browse_sources.probe_media', fake)
+
+    def refused_status(self, *args):
+        from rag_worker.browse_locations import BrowseError
+        with self.assertRaises(BrowseError) as caught:
+            self.sources.content(*args)
+        return caught.exception.status
+
+    def test_unchanged_revision_probes_once_across_range_offsets(self):
+        calls, patched = self.probing()
+        with patched:
+            for first in (0, 16, 512, 1024):
+                data, mime, start, size = self.sources.content(*self.ref('clip.mp4'), first, first + 7)
+                self.assertEqual((mime, start), ('video/mp4', first))
+            self.assertEqual(len(calls), 1)
+            self.sources.read(*self.ref('clip.mp4'), 0, 8)
+            self.assertEqual(len(calls), 1)
+            self.sources.close()
+            self.sources.content(*self.ref('clip.mp4'), 0, 7)
+            self.assertEqual(len(calls), 2)
+
+    def test_cached_result_is_a_copy(self):
+        calls, patched = self.probing()
+        with patched:
+            self.sources.content(*self.ref('clip.mp4'), 0, 7)
+            probe = self.sources._probe(*self.registry.resolve(*self.ref('clip.mp4')))
+            with self.registry.open_source(*self.ref('clip.mp4')) as handle:
+                first = probe(handle)
+                first['has_video'] = False
+                self.assertTrue(probe(handle)['has_video'])
+            self.assertEqual(len(calls), 1)
+
+    def test_modified_or_revoked_item_is_not_served_from_the_cache(self):
+        from rag_worker.browse_locations import BrowseError
+        calls, patched = self.probing()
+        with patched:
+            self.sources.content(*self.ref('clip.mp4'), 0, 7)
+            self.sources.content(*self.ref('clip.mp4'), 8, 15)
+            self.assertEqual(len(calls), 1)
+            (self.root / 'clip.mp4').write_bytes(CLIP[:-1] + b'y')
+            with self.assertRaises(BrowseError):
+                self.sources.content(*self.ref('clip.mp4'), 0, 7)  # stale revision refused
+            self.assertEqual(len(calls), 1)
+            self.registry.revoke(self.location)
+            with self.assertRaises(BrowseError):
+                self.sources.content(*self.ref('disguised.mp4'), 0, 7)
+            self.assertEqual(len(calls), 1)
+
+    def test_same_revision_with_other_head_is_reprobed(self):
+        calls, patched = self.probing()
+        with patched:
+            self.sources.content(*self.ref('clip.mp4'), 0, 7)
+            probe = self.sources._probe(*self.registry.resolve(*self.ref('clip.mp4')))
+            with self.registry.open_source(*self.ref('clip.mp4')) as handle:
+                probe(handle)
+                self.assertEqual(len(calls), 1)
+                handle.read = lambda offset, length: b'different head'
+                probe(handle)
+            self.assertEqual(len(calls), 2)
+
+    def test_negative_results_are_never_cached(self):
+        from rag_worker.source_handles import SourceRefused
+        calls, patched = self.probing(error=SourceRefused('unsupported'))
+        with patched:
+            for first in (0, 16, 64):
+                self.assertEqual(self.refused_status(*self.ref('disguised.mp4'), first, first + 7), 415)
+            self.assertEqual(len(calls), 3)
+        wrong = {'duration': 1.0, 'format': 'matroska,webm', 'has_video': True, 'has_audio': False}
+        calls, patched = self.probing(result=wrong)
+        with patched:
+            for first in (0, 16, 64):
+                self.assertEqual(self.refused_status(*self.ref('disguised.mp4'), first, first + 7), 415)
+
+    def test_cache_is_bounded(self):
+        from rag_worker import browse_sources
+        calls, patched = self.probing()
+        with patched, patch.object(browse_sources, 'PROBE_CACHE_ENTRIES', 1):
+            self.sources.content(*self.ref('clip.mp4'), 0, 7)
+            self.sources.content(*self.ref('second.mp4'), 0, 7)
+            self.assertEqual(len(self.sources._probe_cache), 1)
+            self.sources.content(*self.ref('clip.mp4'), 0, 7)  # evicted: probed again
+        self.assertEqual(len(calls), 3)
+
+    def test_probe_cleanup_when_cancelled_raises(self):
+        from rag_worker import source_handles
+        launched = []
+        real_popen = source_handles.subprocess.Popen
+
+        def recording(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            launched.append(process)
+            return process
+
+        def explode():
+            raise RuntimeError('boom')
+
+        with self.registry.open_source(*self.ref('clip.mp4')) as handle:
+            before = set(os.listdir('/dev/fd'))
+            with patch.object(source_handles.subprocess, 'Popen', recording):
+                with self.assertRaises(RuntimeError):
+                    source_handles.probe_media(handle, str(self.ffprobe), cancelled=explode)
+            self.assertEqual(len(launched), 1)
+            process = launched[0]
+            self.assertIsNotNone(process.poll(), 'ffprobe was not reaped')
+            self.assertTrue(process.stdout.closed)
+            with self.assertRaises(ProcessLookupError):
+                os.killpg(process.pid, 0)
+            self.assertEqual(set(os.listdir('/dev/fd')) - before, set())
+
+
 class SourceHandleTests(BrowseFixture):
     def handle_for(self, name):
         location = self.grant()['locationId']
