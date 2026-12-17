@@ -886,6 +886,7 @@ class ProbeCacheTests(BrowseFixture):
             probe = self.sources._probe(*self.registry.resolve(*self.ref('clip.mp4')))
             with self.registry.open_source(*self.ref('clip.mp4')) as handle:
                 first = probe(handle)
+                probe.accept(first)
                 first['has_video'] = False
                 self.assertTrue(probe(handle)['has_video'])
             self.assertEqual(len(calls), 1)
@@ -912,7 +913,7 @@ class ProbeCacheTests(BrowseFixture):
             self.sources.content(*self.ref('clip.mp4'), 0, 7)
             probe = self.sources._probe(*self.registry.resolve(*self.ref('clip.mp4')))
             with self.registry.open_source(*self.ref('clip.mp4')) as handle:
-                probe(handle)
+                probe.accept(probe(handle))
                 self.assertEqual(len(calls), 1)
                 handle.read = lambda offset, length: b'different head'
                 probe(handle)
@@ -930,6 +931,27 @@ class ProbeCacheTests(BrowseFixture):
         with patched:
             for first in (0, 16, 64):
                 self.assertEqual(self.refused_status(*self.ref('disguised.mp4'), first, first + 7), 415)
+            self.assertEqual(len(calls), 3)
+        audio_only = {'duration': 1.0, 'format': self.MP4, 'has_video': False, 'has_audio': True}
+        calls, patched = self.probing(result=audio_only)
+        with patched:
+            for first in (0, 16, 64):
+                self.assertEqual(self.refused_status(*self.ref('disguised.mp4'), first, first + 7), 415)
+            self.assertEqual(len(calls), 3)
+
+    def test_cache_hit_needs_no_probe_slot(self):
+        from rag_worker.browse_sources import PROBE_SLOTS
+        calls, patched = self.probing()
+        with patched:
+            self.sources.content(*self.ref('clip.mp4'), 0, 7)
+            held = [self.sources._probes.acquire() for _ in range(PROBE_SLOTS)]
+            try:
+                data, mime, start, size = self.sources.content(*self.ref('clip.mp4'), 8, 15)
+                self.assertEqual(mime, 'video/mp4')
+            finally:
+                for _ in held:
+                    self.sources._probes.release()
+            self.assertEqual(len(calls), 1)
 
     def test_cache_is_bounded(self):
         from rag_worker import browse_sources

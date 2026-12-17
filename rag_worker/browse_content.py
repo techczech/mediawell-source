@@ -230,4 +230,7 @@ def media_type(handle, kind, probe=None):
     matches = streams['has_audio'] and not streams['has_video'] if kind == 'audio' else streams['has_video']
     if not matches:
         raise SourceRefused('wrong-kind')
+    accept = getattr(probe, 'accept', None)
+    if accept is not None:
+        accept(streams)  # only a validated, accepted result is ever remembered
     return _iso_mime(detail, kind) if family == 'iso' else detail

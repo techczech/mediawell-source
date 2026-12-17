@@ -15,6 +15,7 @@ cached only in this engine's memory (browse_cache); nothing here writes, reads o
 cache files on disk.
 """
 import base64
+import copy
 import hashlib
 import io
 import os
@@ -91,28 +92,38 @@ class BrowseSources:
         if self.ffprobe is None:
             return None
 
+        pending = []
+
         def probe(handle):
             key = (location.id, item.id, item.revision, handle.stat.st_ctime_ns,
                    hashlib.sha256(handle.read(0, PROBE_KEY_HEAD_BYTES)).digest())
+            pending[:] = [key]
             with self._probe_lock:
                 kept = self._probe_cache.get(key)
                 if kept is not None:
                     self._probe_cache.move_to_end(key)
             if kept is not None:
                 handle.ensure_unchanged()
-                return dict(kept)
+                return copy.deepcopy(kept)
             if not self._probes.acquire(timeout=10):
                 raise BrowseError(429, 'MultiWell is checking other media. Try again shortly.')
             try:
                 streams = probe_media(handle, self.ffprobe, cancelled=lambda: location.revoked)
             finally:
                 self._probes.release()
+            return streams
+
+        def accept(streams):
+            """Remember a result only once the caller has validated and accepted it."""
+            if not pending:
+                return
+            key = pending.pop()
             with self._probe_lock:
-                self._probe_cache[key] = dict(streams)
+                self._probe_cache[key] = copy.deepcopy(streams)
                 self._probe_cache.move_to_end(key)
                 while len(self._probe_cache) > PROBE_CACHE_ENTRIES:
                     self._probe_cache.popitem(last=False)
-            return dict(streams)
+        probe.accept = accept
         return probe
 
     def inspect(self, location_id, item_id, revision):

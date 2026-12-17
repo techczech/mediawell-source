@@ -331,9 +331,10 @@ def probe_media(handle, ffprobe, *, timeout=PROBE_SECONDS, cancelled=None):
             output.extend(block)
 
     reader = threading.Thread(target=collect, daemon=True)
-    reader.start()
-    stopped = False
+    stopped = reader_started = False
     try:
+        reader.start()
+        reader_started = True
         waited = 0.0
         while process.poll() is None:
             if overflow.is_set() or waited >= timeout or (cancelled is not None and cancelled()):
@@ -352,7 +353,8 @@ def probe_media(handle, ffprobe, *, timeout=PROBE_SECONDS, cancelled=None):
             except OSError:
                 pass
             process.wait()
-        reader.join(2)
+        if reader_started:
+            reader.join(2)
         process.stdout.close()
     if stopped or overflow.is_set() or process.returncode != 0:
         raise SourceRefused('cancelled' if stopped and cancelled is not None and cancelled() else 'unsupported')
