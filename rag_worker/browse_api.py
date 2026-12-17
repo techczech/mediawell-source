@@ -25,6 +25,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, ValidationError, model_validator
 
+from . import kept_copy as copies
 from .browse_workspaces import WorkspaceOperations, RememberRequest, ViewRequest
 from .storage import DATA
 from .browse_associations import TextAssociations
@@ -53,6 +54,7 @@ router = APIRouter(prefix='/api/browse')
 
 
 def close():
+    copies.jobs.close()  # first: the app allows the whole engine 10 seconds, and a conversion may use them all
     conversions.close()
     workspaces.close()
     associations.clear()
@@ -201,7 +203,6 @@ class KeptCopyRequest(BaseModel):
 async def kept_copy(request: Request):
     _authorised(request)
     body = await _body(request, KeptCopyRequest, 600_000)  # up to 256 vaults with 64 kept folders each
-    from . import kept_copy as copies
     cancelled = threading.Event()
 
     def watch():

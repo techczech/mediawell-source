@@ -792,14 +792,12 @@ class CopyJobs:
         self.lock = threading.Lock()
         self.id = None
         self.reply = {}
+        self.cancelled = threading.Event()
+        self.thread = None
+        self.closed = False
 
     def start(self, source, support, identifier, kept=None, *, check_every_file=False):
-        with self.lock:
-            if self.reply.get('state') == 'copying':
-                raise CopyError('A copy is already in progress.')
-            self.id = checked_id(identifier)
-            self.reply = {'state': 'copying'}
-            cancelled = self.cancelled = threading.Event()
+        cancelled = threading.Event()
 
         def update(values):
             with self.lock:
@@ -823,7 +821,28 @@ class CopyJobs:
             except Exception:
                 update({'state': 'failed', 'detail': 'MultiWell could not keep this copy. Check the folders and free space, then try again.'})
 
-        threading.Thread(target=work, daemon=True, name='multiwell-kept-copy').start()
+        with self.lock:
+            if self.closed:
+                raise CopyError('MultiWell is closing.')
+            if self.reply.get('state') == 'copying':
+                raise CopyError('A copy is already in progress.')
+            self.id = checked_id(identifier)
+            self.reply = {'state': 'copying'}
+            self.cancelled = cancelled
+            self.thread = threading.Thread(target=work, daemon=True, name='multiwell-kept-copy')
+            self.thread.start()
+
+    def close(self, timeout=5):
+        """Stop the copy between files, or between blocks of one, and wait while it clears its stage.
+
+        A copy stuck on a disk past the timeout stays cancelled and ends with the process. The next
+        engine's sweep removes its stage; the next update replays its journal."""
+        with self.lock:
+            self.closed = True
+            self.cancelled.set()
+            thread = self.thread
+        if thread is not None:
+            thread.join(timeout)
 
     def pause(self, identifier):
         with self.lock:
