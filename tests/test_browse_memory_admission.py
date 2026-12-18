@@ -433,7 +433,10 @@ class StreamKindTests(BrowseFixture):
         wav = next(item for item in self.items(location) if item['name'] == 'tone.wav')
         self.assertEqual(self.sources.read(wav['locationId'], wav['itemId'], wav['revision'], 0, 16)['mime'], 'audio/wav')
 
-    def test_every_range_probes_the_same_descriptor_and_rechecks_the_revision(self):
+    def test_an_unchanged_revision_probes_once_but_every_range_rechecks_the_revision(self):
+        # Verified probes are cached per item revision, so the second range of an
+        # unchanged file reuses the first probe. The revision is still re-checked on
+        # every read, so a modified file is refused (409) rather than served from cache.
         from rag_worker import browse_sources, source_handles
         calls, real = [], source_handles.probe_media
 
@@ -446,7 +449,7 @@ class StreamKindTests(BrowseFixture):
             self.sources.read(*self.ref('walk.mp4'), 0, 64)
             self.sources.read(*self.ref('walk.mp4'), 4096, 64)
         walk = access.identity(self.root / 'media' / 'walk.mp4')
-        self.assertEqual(calls, [(walk, False), (walk, False)])
+        self.assertEqual(calls, [(walk, False)])
         with open(self.root / 'media' / 'walk.mp4', 'ab') as stream:
             stream.write(b'\x00' * 8)
         from rag_worker.browse_locations import BrowseError
