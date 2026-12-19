@@ -1131,6 +1131,42 @@ class NoteFind(SearchBase):
 
 @needs_office
 class NotePlaces(SearchBase):
+    @needs_pandoc
+    def test_pandoc_refresh_records_the_converter_of_the_kept_pdf(self):
+        deck = fixture_deck(self.one / 'deck.pptx')
+        store, identity = self.identity(f'{ONE}/{deck.name}')
+        office, pdf_versions = tool_versions(Tools(SOFFICE))
+        pandoc, text_versions = tool_versions(Tools(None, PANDOC))
+        item_text(store, identity, 'slides', keep=True, tools=office)
+        item_text(store, identity, 'slides', keep=True, tools=pandoc)
+        with Shelf(store.derived_folder()) as shelf:
+            before = document_derived.conversion_key(identity.fingerprint, office, deck.name)
+            after = document_derived.conversion_key(identity.fingerprint, pandoc, deck.name)
+            self.assertEqual(shelf.read(after, 'slides.pdf', 0, 1024**2), shelf.read(before, 'slides.pdf', 0, 1024**2))
+            self.assertEqual(shelf.notes(after), shelf.notes(before))
+            self.assertEqual(shelf.manifest(after, identity.fingerprint)['tools'], pdf_versions | text_versions)
+
+    def test_search_recovers_damaged_notes_from_the_unchanged_deck(self):
+        deck = fixture_deck(self.one / 'deck.pptx')
+        path = f'{ONE}/{deck.name}'
+        store, identity = self.identity(path)
+        item_text(store, identity, 'slides', keep=True, record=False)
+        sidecar, = (self.record / '_multiwell' / 'derived').glob('*/notes.json')
+        sidecar.write_bytes(b'[{"slide":1,"notes":"broken')
+
+        # Simulate the previous index accepting the slides without the damaged notes.
+        with (mock.patch.object(task_embedding, 'PPTX_NOTES_VERSION', 'pptx-notes-2'),
+              mock.patch.object(document_derived.Shelf, 'notes', return_value=[])):
+            task, first = self.searchable()
+        self.assertEqual(first['done'], 1)
+        self.assertFalse(find_words([self.place()], 'tide tables')['hits'])
+        self.assertEqual(self.rerun(task)['done'], 1)
+        hits = find_words([self.place()], 'tide tables')['hits']
+        self.assertEqual([hit['place'] for hit in hits],
+                         [{'kind': 'speaker-note', 'slide': 1, 'page': 1, 'passage': 1}])
+        self.assertEqual(store.identify(path), identity)
+        self.assertEqual(self.rerun(task)['skipped'], 1)
+
     def test_explicit_pass_upgrades_old_places_and_keeps_them_on_failure(self):
         name = 'deck.pptx'
         deck = fixture_deck(self.one / name, replacements=[
