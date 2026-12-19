@@ -59,9 +59,16 @@ def ensure(db):
         db.execute(statement)
 
 
+# The listing and the verified skip check need the same evidence for the published bytes.
+_INDEXED = '''SELECT i.*, f.version AS notes_failed_in
+              FROM index_items i LEFT JOIN index_pptx_note_failures f
+              ON i.space=f.space AND i.path=f.path AND i.fingerprint=f.fingerprint
+              WHERE i.space=?'''
+
+
 def item(space, path):
     with database() as db:
-        row = db.execute('SELECT * FROM index_items WHERE space=? AND path=?', (space, path)).fetchone()
+        row = db.execute(_INDEXED + ' AND i.path=?', (space, path)).fetchone()
     return None if row is None else dict(row)
 
 
@@ -176,10 +183,7 @@ def retire(space, keep, spared=()):
 def embedded(space):
     """{path: its row}, for coverage."""
     with database() as db:
-        rows = db.execute('''SELECT i.path,i.kind,i.signature,i.fingerprint,i.size,i.mtime,i.places,f.version AS notes_failed_in
-                            FROM index_items i LEFT JOIN index_pptx_note_failures f
-                            ON i.space=f.space AND i.path=f.path AND i.fingerprint=f.fingerprint
-                            WHERE i.space=?''', (space,))
+        rows = db.execute(_INDEXED, (space,))
         return {row['path']: dict(row) for row in rows}
 
 
