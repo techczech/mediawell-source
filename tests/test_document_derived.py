@@ -79,8 +79,35 @@ def maker(source, to, target_folder):
                         '--convert-to', to, '--outdir', str(target_folder), str(source)], check=True, timeout=120, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+class ReaderChecks:
+    def items(self, registry, location):
+        deadline = time.monotonic() + 10
+        while registry.state(location)['discovery'] == 'running' and time.monotonic() < deadline:
+            time.sleep(.02)
+        return {row['name']: row for row in registry.page(location)['items']}
+
+    def settled(self, conversions, row, seconds=120):
+        ref = row['locationId'], row['itemId'], row['revision']
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            answer = conversions.prepare(*ref)
+            if answer['state'] != 'preparing':
+                return answer
+            time.sleep(.05)
+        self.fail('still preparing')
+
+    def bytes_of(self, conversions, row, output, size):
+        ref = row['locationId'], row['itemId'], row['revision']
+        data, offset = b'', 0
+        while offset < size:
+            part = conversions.read(*ref, output, offset, 1024 * 1024)
+            data += base64.b64decode(part['data'])
+            offset += part['length']
+        return data
+
+
 @needs_office
-class Samples(unittest.TestCase):
+class Samples(ReaderChecks, unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.base = Path(os.path.realpath(tempfile.mkdtemp(prefix='mw-derived-')))
@@ -148,31 +175,6 @@ class Samples(unittest.TestCase):
         conversions = Conversions(registry, cache, **options)
         self.addCleanup(conversions.close)
         return conversions, cache
-
-    def items(self, registry, location):
-        deadline = time.monotonic() + 10
-        while registry.state(location)['discovery'] == 'running' and time.monotonic() < deadline:
-            time.sleep(.02)
-        return {row['name']: row for row in registry.page(location)['items']}
-
-    def settled(self, conversions, row, seconds=120):
-        ref = row['locationId'], row['itemId'], row['revision']
-        deadline = time.monotonic() + seconds
-        while time.monotonic() < deadline:
-            answer = conversions.prepare(*ref)
-            if answer['state'] != 'preparing':
-                return answer
-            time.sleep(.05)
-        self.fail('still preparing')
-
-    def bytes_of(self, conversions, row, output, size):
-        ref = row['locationId'], row['itemId'], row['revision']
-        data, offset = b'', 0
-        while offset < size:
-            part = conversions.read(*ref, output, offset, 1024 * 1024)
-            data += base64.b64decode(part['data'])
-            offset += part['length']
-        return data
 
 
 class Presentations(Samples):
@@ -316,7 +318,7 @@ class Presentations(Samples):
         self.assertEqual(answer['state'], 'ready', answer)
         self.assertGreater(answer['notesBytes'], 0)
         self.assertEqual({file.name: file.read_bytes() for file in old.iterdir()}, old_bytes)
-        sidecar = shelf_path / document_derived.conversion_key(identity.fingerprint, tools, name) / 'notes.json'
+        sidecar, = shelf_path.glob('*/notes.json')
         notes = json.loads(sidecar.read_bytes())
 
         app = FastAPI()
@@ -1094,7 +1096,7 @@ class NoNotePlaces(DeckSearch):
         pdf = self.base_path / 'slides.pdf'
         pdf.write_bytes(text_pdf('First visible slide', 'Second visible slide'))
         made = document_tools.Made(pdf=str(pdf), text='Slide words')
-        key = document_derived.conversion_key(identity.fingerprint, self.tools, name)
+        key = f'{identity.fingerprint}-pandoc+body+notes'
         with Shelf(store.derived_folder(create=True)) as shelf:
             shelf.publish(key, document_derived._manifest(identity.fingerprint, 'slides', {}, made), made)
 
@@ -1120,6 +1122,26 @@ class NoNotePlaces(DeckSearch):
         entry.with_name('notes.json').write_bytes(b'[{"slide":')
         self.assertEqual(self.make_searchable()['done'], 1)
         self.assertEqual(self.reads.call_count, 2)
+        self.check_results('Second visible slide', notes=True)
+
+    def test_refresh_keeps_the_pdf_when_the_old_sidecar_is_broken(self):
+        self.deck(with_notes=True)
+        store, identity = self.identity(f'{ONE}/deck.pptx')
+        entry, = (self.record / '_multiwell' / 'derived').iterdir()
+        old = entry.with_name(f'{identity.fingerprint}-libreoffice+pandoc+notes')
+        entry.rename(old)
+        manifest = json.loads((old / 'manifest.json').read_bytes())
+        manifest.update(notes=True, tools={'LibreOffice': '26.8', 'pandoc': 'old'})
+        (old / 'manifest.json').write_text(json.dumps(manifest))
+        (old / 'text.md').write_text('<div class="notes">NOTE-OLD</div>')
+        (old / 'notes.json').write_bytes(b'[{"slide":')
+        with mock.patch.object(document_derived, 'make', return_value=document_tools.Made(text='Clean words')):
+            self.assertEqual(item_parts(store, identity, keep=True).words, b'Clean words')
+        self.assertEqual((entry / 'slides.pdf').read_bytes(), (old / 'slides.pdf').read_bytes())
+        self.assertFalse((entry / 'notes.json').exists())
+        self.assertEqual(json.loads((entry / 'manifest.json').read_bytes())['tools'], {'LibreOffice': '26.8'})
+        self.assertEqual(self.make_searchable()['done'], 1)
+        self.assertEqual(self.reads.call_count, 1)
         self.check_results('Second visible slide', notes=True)
 
     def test_failed_notes_read_is_tried_once_per_deck_and_version(self):
@@ -1292,7 +1314,7 @@ class NoteFind(SearchBase):
 
 
 @needs_office
-class NotePlaces(DeckSearch):
+class NotePlaces(ReaderChecks, DeckSearch):
     def test_index_retries_a_failed_libreoffice_notes_read(self):
         deck = fixture_deck(self.one / 'deck.pptx')
         store, identity = self.identity(f'{ONE}/{deck.name}')
@@ -1344,14 +1366,49 @@ class NotePlaces(DeckSearch):
         store, identity = self.identity(f'{ONE}/{deck.name}')
         office, pdf_versions = tool_versions(Tools(SOFFICE))
         pandoc, text_versions = tool_versions(Tools(None, PANDOC))
-        item_text(store, identity, 'slides', keep=True, tools=office)
-        item_text(store, identity, 'slides', keep=True, tools=pandoc)
-        with Shelf(store.derived_folder()) as shelf:
-            before = document_derived.conversion_key(identity.fingerprint, office, deck.name)
-            after = document_derived.conversion_key(identity.fingerprint, pandoc, deck.name)
-            self.assertEqual(shelf.read(after, 'slides.pdf', 0, 1024**2), shelf.read(before, 'slides.pdf', 0, 1024**2))
-            self.assertEqual(shelf.notes(after), shelf.notes(before))
-            self.assertEqual(shelf.manifest(after, identity.fingerprint)['tools'], pdf_versions | text_versions)
+        item_text(store, identity, 'slides', keep=True, tools=office, record=False)
+        derived = self.record / '_multiwell' / 'derived'
+        original, = derived.iterdir()
+        pair = {name: (original / name).read_bytes() for name in ('slides.pdf', 'notes.json')}
+
+        registry = LocationRegistry()
+        self.addCleanup(registry.close)
+        vault = {'id': VAULT, 'folder': ONE, 'record': self.place().record}
+        info = self.one.stat()
+        location = registry.grant(str(self.one), info.st_dev, info.st_ino, 'vault', 'c' * 32, vault)['locationId']
+        row = self.items(registry, location)[deck.name]
+        reader = Conversions(registry, self.base_path / 'cache', tools=pandoc)
+        self.addCleanup(reader.close)
+        job = document_derived._Job('refresh', location, row['itemId'], row['revision'])
+        with mock.patch.object(reader, '_still_wanted', side_effect=SourceRefused('cancelled')) as check:
+            self.assertIsNone(reader._answer(job))
+            check.assert_called_once()
+        self.assertEqual(list(derived.iterdir()), [original])
+        for name, data in pair.items():
+            self.assertEqual((original / name).read_bytes(), data)
+
+        with mock.patch.object(document_derived, 'find_tools', return_value=pandoc):
+            sample = item_parts(store, identity).words
+            self.assertIn(b'Lighthouse words', sample)
+            self.assertNotIn(b'NOTE-', sample)
+            self.assertIsNone(store.load(identity.path))
+            self.assertEqual(list(derived.iterdir()), [original])
+
+            answer = self.settled(reader, row)
+            self.assertEqual(answer['state'], 'ready', answer)
+            self.assertEqual(answer['tools'], pdf_versions | text_versions)
+            self.assertEqual(self.bytes_of(reader, row, 'text', answer['textBytes']), sample)
+            self.assertEqual(self.bytes_of(reader, row, 'pdf', answer['pdfBytes']), pair['slides.pdf'])
+            self.assertEqual(json.loads(self.bytes_of(reader, row, 'notes', answer['notesBytes'])), json.loads(pair['notes.json']))
+            self.assertEqual(item_parts(store, identity, keep=True).words, sample)
+            self.assertEqual(store.load(identity.path).machine_entry(FIELD_TEXT)['active']['text'], sample.decode())
+            self.assertEqual(self.make_searchable()['done'], 1)
+            hit, = find_words([self.place()], 'lighthouse photograph')['hits']
+            self.assertEqual(hit['place'], {'kind': 'speaker-note', 'slide': 3, 'page': 2, 'passage': 1})
+        refreshed, = set(derived.iterdir()) - {original}
+        self.assertEqual(json.loads((refreshed / 'manifest.json').read_bytes())['tools'], pdf_versions | text_versions)
+        for name, data in pair.items():
+            self.assertEqual((refreshed / name).read_bytes(), data)
 
     def test_search_recovers_damaged_notes_from_the_unchanged_deck(self):
         deck = fixture_deck(self.one / 'deck.pptx')
@@ -1404,9 +1461,7 @@ class NotePlaces(DeckSearch):
                 raise ItemFailed('Fixture note batch failed.')
             return self.embedder(inputs, query, batch_size)
 
-        tools, _ = document_derived.tool_versions(document_derived.find_tools())
-        key = document_derived.conversion_key(identity.fingerprint, tools, name)
-        entry = self.record / '_multiwell' / 'derived' / key
+        entry, = (self.record / '_multiwell' / 'derived').iterdir()
         parked = entry.with_name('.fixture-withheld')
         entry.rename(parked)
         with mock.patch.object(document_derived, 'make', side_effect=SourceRefused('changed')):
@@ -1457,8 +1512,8 @@ class NotePlaces(DeckSearch):
         def explicit_pass():
             return self.work(self.verb('makeSearchable')['runId'])
 
-        with mock.patch.object(document_derived, 'conversion_key',
-                               side_effect=lambda fingerprint, tools, name: f'{fingerprint}-{tools.signature}'):
+        with mock.patch('rag_worker.slide_conversion._key',
+                        side_effect=lambda fingerprint, tools, name: f'{fingerprint}-{tools.signature}'):
             self.assertEqual(explicit_pass()['done'], 1)
         old_places = self.places(path)
         self.assertTrue(old_places)

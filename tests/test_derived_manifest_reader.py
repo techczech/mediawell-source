@@ -58,3 +58,34 @@ class DerivedManifestReaderTests(unittest.TestCase):
         retained, = list(entry.parent.glob('.rejected-*'))
         self.assertEqual((retained / 'text.md').read_bytes(), prior_text)
         self.assertEqual((retained / 'manifest.json').read_bytes(), raw)
+
+    def test_index_reads_pdf_and_notes_from_the_entry_it_opened(self):
+        from rag_worker import slide_conversion
+        from rag_worker.document_tools import Tools
+        from rag_worker.vault_record import ItemIdentity
+
+        identity = ItemIdentity(FINGERPRINT, 'deck.pptx', 'document', 1)
+        entry = self.manifest.parent.with_name(FINGERPRINT + '-libreoffice+notes')
+        manifest = dict(MANIFEST, schema_version=2, format='slides', pdf=True, notes=True, text=False)
+
+        def install(label):
+            entry.mkdir()
+            (entry / 'manifest.json').write_text(json.dumps(dict(manifest, tools={'LibreOffice': label})))
+            (entry / 'slides.pdf').write_bytes(b'%PDF-' + label.encode())
+            (entry / 'notes.json').write_text(json.dumps([dict(slide=1, page=1, notes=label, cut=False)]))
+
+        install('first')
+        read = self.shelf.manifest
+
+        def swap_after_read(*args, **kwargs):
+            found = read(*args, **kwargs)
+            entry.rename(entry.with_name('parked'))
+            install('second')
+            return found
+
+        with patch.object(self.shelf, 'manifest', side_effect=swap_after_read), tempfile.TemporaryFile() as target:
+            kept = slide_conversion.resolve(identity, Tools('office'), 'index', shelf=self.shelf, target_fd=target.fileno())
+            target.seek(0)
+            self.assertEqual(target.read(), b'%PDF-first')
+            self.assertEqual(kept.tools, {'LibreOffice': 'first'})
+            self.assertEqual(kept.notes[0]['notes'], 'first')

@@ -287,7 +287,7 @@ class EveryKindTests(SearchBase):
               mock.patch.object(document_derived, 'make', return_value=Made(text='Slide words'))):
             # A Pandoc-only pass under the previous signature left notes in an ordinary passage.
             with (mock.patch.object(pptx_indexing, 'PPTX_NOTES_VERSION', 'pptx-notes-1'),
-                  mock.patch.object(document_derived, 'conversion_key', return_value=f'{identity.fingerprint}-pandoc+notes'),
+                  mock.patch('rag_worker.slide_conversion._key', return_value=f'{identity.fingerprint}-pandoc+notes'),
                   mock.patch.object(document_derived, 'make', return_value=Made(text=dirty))):
                 task, first = self.searchable()
             self.assertEqual(first['done'], 1)
@@ -304,7 +304,7 @@ class EveryKindTests(SearchBase):
             self.assertEqual([row['text'] for row in rows if 'speaker-note' in row['place']], ['checked words'])
             self.assertFalse(any('private words' in row['text'] for row in rows))
             self.assertEqual(item_content(store, identity, keep=False), b'Slide words')
-            key = document_derived.conversion_key(identity.fingerprint, tools, path)
+            key = f'{identity.fingerprint}-pandoc+body+notes'
             with Shelf(store.derived_folder()) as shelf:
                 self.assertEqual(shelf.read(key, 'slides.pdf', 0, 4096)[0], pdf.read_bytes())
                 self.assertEqual(shelf.notes(key, parsed=True), notes)

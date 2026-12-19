@@ -50,13 +50,14 @@ import shutil
 import stat
 import threading
 
+from . import slide_conversion
 from .browse_documents import CONVERT_FORMATS, DERIVE_FORMATS, HEAD_BYTES, document_format
 from .browse_locations import BrowseError, REFUSALS, refusal
-from .document_tools import INPUT_MAX, MAX_SHEETS, PDF_MAX, TEXT_MAX, check_source, digest_file, find_tools, libreoffice_turn, make, missing_for, tool_versions, workspace
+from .document_tools import INPUT_MAX, MAX_SHEETS, TEXT_MAX, check_source, digest_file, find_tools, libreoffice_turn, make, missing_for, tool_versions, workspace
 from .pptx_notes import NOTES_FILE_MAX, valid_notes
 from .source_handles import SourceRefused
 from .storage import DATA
-from .vault_record import ConflictError, RecordError, RecordStore, TooLarge, _fsync
+from .vault_record import ConflictError, ItemIdentity, RecordError, RecordStore, TooLarge, _fsync
 
 READ_MAX = 1024 * 1024
 MAX_KNOWN = 4096
@@ -206,6 +207,12 @@ class Shelf:
                 pass
         raise OSError(errno.EINVAL, 'not a notes file of a conversion')
 
+    def finish(self, key, fingerprint, fmt, versions, made, still_wanted):
+        """Publish the manifest of the final outputs and use the winner of a simultaneous publish."""
+        manifest = _manifest(fingerprint, fmt, versions, made)
+        self.publish(key, manifest, made, still_wanted)
+        return self.manifest(key, fingerprint) or manifest
+
     def publish(self, key, manifest, made, last_check=None):
         """Puts a conversion here whole. If a good one is already here, that one stands. Anything else under this
         name is moved aside, never used and never deleted."""
@@ -272,12 +279,18 @@ def private_cache(root):
     return Shelf(fd)
 
 
-def conversion_key(fingerprint, tools, name):
-    notes = '+notes' if os.path.splitext(name)[1].lower() == '.pptx' else ''
-    # Earlier Pandoc slide conversions may include notes in text.md. Keep
-    # their PDFs available without reusing that text in the reader or a task.
-    body = '+body' if tools.pandoc and document_format(os.path.basename(name)) == 'slides' else ''
-    return f'{fingerprint}-{tools.signature}{body}{notes}'
+def _lookup(shelf, identity, fmt, tools, *, sample=False):
+    if fmt == 'slides':
+        return slide_conversion.resolve(identity, tools, 'sample' if sample else 'current', shelf=shelf)
+    key = f'{identity.fingerprint}-{tools.signature}'
+    return key, shelf.manifest(key, identity.fingerprint) if shelf else None, None
+
+
+def _publish(shelf, key, fingerprint, fmt, versions, space, made, still_wanted=None):
+    if fmt == 'slides':
+        refresh = slide_conversion.Refresh(shelf, key, fingerprint, space, versions, made)
+        return slide_conversion.publish(refresh, still_wanted)
+    return shelf.finish(key, fingerprint, fmt, versions, made, still_wanted)
 
 
 def _manifest(fingerprint, fmt, versions, made):
@@ -303,7 +316,7 @@ def keep_in_record(store, identity, manifest, shelf, key, last_check=None):
         record = store.load(identity.path) or store.create(identity)
         if record.meta['fingerprint'] != identity.fingerprint:
             return False
-        version = 'conversion-2' if manifest['format'] == 'slides' and 'pandoc' in manifest['tools'] else CONVERSION
+        version = slide_conversion.record_version(manifest['tools']) if manifest['format'] == 'slides' else CONVERSION
         marks = dict(model=tool_label(manifest['tools']) or 'unknown tool', instruction_version=version, input_digest=identity.fingerprint)
         known = {'source': identity.path, 'tools': manifest['tools'], 'truncated': manifest['truncated']}
         changed = [record.add_machine_revision(name, text, **marks, extra={**known, **extra}) for name, text, extra in entries if text]
@@ -333,22 +346,14 @@ def item_text(store, identity, fmt, keep=False, tools=None, lock=None, deadline=
     suffix = os.path.splitext(name)[1].lower()
     tools, versions = tool_versions(tools or find_tools())
     required, _better = missing_for(fmt, suffix, tools)
-    key = conversion_key(identity.fingerprint, tools, name)
     try:
         shelf = Shelf(store.derived_folder(create=keep))
     except FileNotFoundError:
         shelf = None
     try:
-        manifest = shelf.manifest(key, identity.fingerprint) if shelf else None
-        if manifest is None and shelf and not keep and key.endswith('+notes'):
-            # Older samples may have only a pre-notes conversion. Reuse its
-            # words only when they contain no Pandoc speaker-note blocks.
-            legacy = key.removesuffix('+notes').removesuffix('+body')
-            previous = shelf.manifest(legacy, identity.fingerprint)
-            if previous and previous['text']:
-                text = shelf.text(legacy)
-                if '<div class="notes">' not in text:
-                    return text
+        key, manifest, sample_text = _lookup(shelf, identity, fmt, tools, sample=not keep)
+        if sample_text is not None:
+            return sample_text
         if manifest is None:
             if required:
                 raise MissingTool(required)
@@ -373,100 +378,22 @@ def item_text(store, identity, fmt, keep=False, tools=None, lock=None, deadline=
 def slides_pdf(store, identity, target_fd, tools=None):
     """The PDF a finished conversion holds for these slides, copied into an open file. False if there is none
     on the shelf. Read as untrusted, as all of a shelf is: only ever parsed in the sandbox (pdf_pages)."""
-    return _copy_slides_pdf(store, identity, target_fd, tools) is not None
-
-
-@dataclass
-class _KeptSlides:
-    tools: dict
-    legacy: bool
-    notes: list | None
-    unconfirmed_absence: bool  # no sidecar was published, as distinct from a damaged one
+    return _slides(store, identity, target_fd, tools, 'pdf') is not None
 
 
 def indexed_slides_pdf(store, identity, target_fd, tools=None):
     """Copy the PDF and return its conversion's note information, or None if there is no PDF."""
-    return _copy_slides_pdf(store, identity, target_fd, tools, with_notes=True)
+    return _slides(store, identity, target_fd, tools, 'index')
 
 
-def _copy_slides_pdf(store, identity, target_fd, tools, *, with_notes=False):
+def _slides(store, identity, target_fd, tools, purpose):
     tools, _versions = tool_versions(tools or find_tools())
-    key = conversion_key(identity.fingerprint, tools, identity.path)
     try:
         shelf = Shelf(store.derived_folder())
     except FileNotFoundError:
         return None
     with shelf:
-        return _copy_kept_pdf(shelf, key, identity.fingerprint, target_fd, with_notes=with_notes)
-
-
-def _copy_kept_pdf(shelf, key, fingerprint, target_fd, *, with_notes, allow_legacy=True):
-    """Use one entry for both PDF and notes. A text-only entry must not hide a kept PDF."""
-    earlier = key.replace('+body', '')
-    keys = [key, earlier]
-    if key.endswith('+notes'):
-        if not key.startswith(f'{fingerprint}-libreoffice'):
-            # This Mac lacks LibreOffice, but the vault may have travelled with its slides.
-            keys.extend(f'{fingerprint}-{suffix}+notes' for suffix in
-                        ('libreoffice+pandoc+body', 'libreoffice+pandoc', 'libreoffice', 'pandoc+body', 'pandoc'))
-        if allow_legacy:
-            keys += [k.removesuffix('+notes') for k in keys if '+body' not in k]
-    for candidate in dict.fromkeys(keys):
-        try:
-            entry = shelf._open_entry(candidate)
-        except OSError:
-            continue
-        try:
-            manifest = shelf.manifest(candidate, fingerprint, entry=entry)
-            if manifest is None or manifest['format'] != 'slides' or not manifest['pdf']:
-                continue
-            notes = []
-            legacy = not candidate.endswith('+notes')
-            unconfirmed_absence = False
-            if with_notes and not legacy and manifest.get('notes'):
-                try:
-                    notes = shelf.notes(candidate, entry=entry, parsed=True)
-                except OSError:
-                    notes = None
-            elif with_notes and not legacy:
-                # LibreOffice may have failed to read the notes, or a Pandoc
-                # refresh may have carried the PDF without its damaged sidecar.
-                unconfirmed_absence = True
-                notes = None
-            with os.fdopen(shelf._open_file(candidate, _PDF_NAME, entry=entry), 'rb') as pdf:
-                size = os.fstat(pdf.fileno()).st_size
-                if size > PDF_MAX:
-                    raise SourceRefused('too-large')
-                if not size:
-                    continue
-                remaining = size
-                while remaining:
-                    data = pdf.read(min(remaining, 1024 * 1024))
-                    if not data:
-                        raise SourceRefused('document-unreadable')
-                    os.write(target_fd, data)
-                    remaining -= len(data)
-            return _KeptSlides(manifest['tools'], legacy, notes, unconfirmed_absence)
-        finally:
-            os.close(entry)
-    return None
-
-
-def _keep_slides(shelf, space, key, fingerprint, made, versions):
-    """Carry forward a checked pair when Pandoc alone refreshed the text.
-    Never promote a pre-notes PDF to a completed notes conversion."""
-    if made.pdf is None and key.endswith('+body+notes'):
-        path = os.path.join(space.folder, 'kept.pdf')
-        try:
-            with open(path, 'xb') as target:
-                found = _copy_kept_pdf(shelf, key, fingerprint, target.fileno(), with_notes=True, allow_legacy=False)
-        except (OSError, SourceRefused):
-            return versions  # a broken cached PDF cannot invalidate freshly converted text
-        if found is not None:
-            made.pdf, made.notes = path, found.notes
-            if 'LibreOffice' in found.tools:
-                return versions | {'LibreOffice': found.tools['LibreOffice']}
-    return versions
+        return slide_conversion.resolve(identity, tools, purpose, shelf=shelf, target_fd=target_fd)
 
 
 def _copy_original(store, identity, space):
@@ -487,11 +414,7 @@ def _convert_item(store, identity, fmt, suffix, tools, versions, shelf, key, loc
         with open(space.input, 'rb') as stream:
             check_source(stream.read(HEAD_BYTES), suffix)
         made = _made(space, fmt, suffix, tools, identity.fingerprint, lock, deadline=deadline)
-        if shelf is not None:
-            versions = _keep_slides(shelf, space, key, identity.fingerprint, made, versions)
-        manifest = _manifest(identity.fingerprint, fmt, versions, made)
-        if shelf is not None:
-            shelf.publish(key, manifest, made)
+        manifest = _publish(shelf, key, identity.fingerprint, fmt, versions, space, made) if shelf else None
         return manifest, made.text
 
 
@@ -689,10 +612,10 @@ class Conversions:
             check_source(handle.read(0, HEAD_BYTES), suffix)
             fingerprint = handle.sha256(cancelled)
             handle.ensure_unchanged()
-        key = conversion_key(fingerprint, tools, item.name)
+            identity = ItemIdentity(fingerprint, item.name, item.kind, handle.size)
         required, better = missing_for(fmt, suffix, tools)
         with self._shelf(location) as shelf:
-            manifest = shelf.manifest(key, fingerprint)
+            key, manifest, _ = _lookup(shelf, identity, fmt, tools)
             if manifest is None:
                 if required:
                     return {'state': 'needs-tool', 'missing': list(required), 'message': needs_text(required)}
@@ -702,10 +625,8 @@ class Conversions:
                             raise SourceRefused('changed')
                         handle.ensure_unchanged()
                     made = _made(space, fmt, suffix, tools, fingerprint, self._lock_path or lock_in(self._cache_root), cancelled, self._deadline)
-                    versions = _keep_slides(shelf, space, key, fingerprint, made, versions)
-                    manifest = _manifest(fingerprint, fmt, versions, made)
-                    shelf.publish(key, manifest, made, lambda: self._still_wanted(job, location))
-                    manifest = shelf.manifest(key, fingerprint) or manifest
+                    manifest = _publish(shelf, key, fingerprint, fmt, versions, space, made,
+                                        lambda: self._still_wanted(job, location))
             sizes = {output: _size_of(shelf, key, name) for output, name in OUTPUT_FILES.items()
                      if output != 'notes' or manifest.get('notes')}
         return {'state': 'ready', '_key': key, 'pdfBytes': sizes['pdf'], 'textBytes': sizes['text'],
