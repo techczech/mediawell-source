@@ -1083,6 +1083,43 @@ class NoNotePlaces(SearchBase):
             self.assertEqual(self.rerun(task)['done'], 1)
         self.assertEqual(self.reads.call_count, 2)
 
+    def test_failed_notes_read_is_tried_once_per_deck_and_version(self):
+        self.deck()
+        self.reads.return_value = None
+        task, first = self.searchable()
+        self.assertEqual((first['done'], self.reads.call_count), (1, 1))
+        self.assertTrue(find_words([self.place()], 'First visible slide')['hits'])
+        self.assertEqual(self.verb('searchPlan')['toDo'], {})
+        self.assertEqual(self.rerun(task)['skipped'], 1)
+        self.assertEqual(self.reads.call_count, 1)
+
+        self.deck(with_notes=True)
+        self.assertEqual(self.rerun(task)['done'], 1)
+        self.assertEqual(self.reads.call_count, 2)
+        self.assertEqual(self.verb('searchPlan')['toDo'], {})
+        with mock.patch.object(task_embedding, 'PPTX_NOTES_VERSION', 'next'):
+            self.assertEqual(self.verb('searchPlan')['toDo'], {'document': 1})
+            self.assertEqual(self.rerun(task)['done'], 1)
+            self.assertEqual(self.reads.call_count, 3)
+            self.assertEqual(self.verb('searchPlan')['toDo'], {})
+
+    def test_failed_notes_upgrade_keeps_notes_only_for_the_same_deck(self):
+        self.deck(with_notes=True)
+        task, first = self.searchable()
+        self.assertEqual(first['done'], 1)
+        previous = self.places()
+        self.reads.return_value = None
+        with mock.patch.object(task_embedding, 'PPTX_NOTES_VERSION', 'next'):
+            self.assertEqual(self.rerun(task)['done'], 1)
+            self.assertEqual(self.reads.call_count, 2)
+            self.assertEqual(self.places(), previous)
+            hit, = find_words([self.place()], 'tide tables')['hits']
+            self.assertEqual(hit['place']['kind'], 'speaker-note')
+            self.assertEqual(self.rerun(task)['skipped'], 1)
+            self.deck()
+            self.assertEqual(self.rerun(task)['done'], 1)
+            self.assertFalse(find_words([self.place()], 'tide tables')['hits'])
+
     def test_changed_deck_is_read_again_and_new_notes_are_searchable(self):
         self.deck()
         task, first = self.searchable()
@@ -1188,14 +1225,9 @@ class NotePlaces(SearchBase):
         self.assertNotIn('NOTE-', text)
 
         with mock.patch.object(document_derived, 'make', side_effect=AssertionError('Converted twice')):
-            # The first index also fails to read the notes. Keep the slides searchable
-            # and retry the original deck on an ordinary run, without a rebuild.
-            with mock.patch.object(document_derived, 'read_notes', return_value=None):
-                task, first = self.searchable()
+            task, first = self.searchable()
             self.assertEqual(first['done'], 1)
             self.assertTrue(find_words([self.place()], 'Lighthouse')['hits'])
-            self.assertFalse(find_words([self.place()], 'tide tables')['hits'])
-            self.assertEqual(self.rerun(task)['done'], 1)
             hits = find_words([self.place()], 'tide tables')['hits']
             self.assertEqual([hit['place'] for hit in hits],
                              [{'kind': 'speaker-note', 'slide': 1, 'page': 1, 'passage': 1}])

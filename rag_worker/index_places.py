@@ -90,7 +90,7 @@ def pptx_notes_failed_in(space, identity, version):
 
 
 def pptx_notes_failed(space, identity, version, seen, last_check):
-    """Remember this upgrade attempt without replacing any searchable places."""
+    """Record the attempt and report any completed index for these same bytes."""
     from .embedding_space import require_places
     with database() as db:
         db.execute('BEGIN IMMEDIATE')
@@ -100,6 +100,12 @@ def pptx_notes_failed(space, identity, version, seen, last_check):
                    (space, identity.path, identity.fingerprint, version))
         db.execute('UPDATE index_items SET size=?,mtime=? WHERE space=? AND path=? AND fingerprint=?',
                    (*seen, space, identity.path, identity.fingerprint))
+        return db.execute('''SELECT i.places, EXISTS (
+                                 SELECT 1 FROM index_places p
+                                 WHERE p.space=i.space AND p.path=i.path AND p.signature=i.signature
+                                   AND p.place GLOB ?) AS has_notes
+                             FROM index_items i WHERE i.space=? AND i.path=? AND i.fingerprint=?''',
+                          (f'slide-*/{SPEAKER_NOTE}-*', space, identity.path, identity.fingerprint)).fetchone()
 
 
 def seen_again(space, path, seen):
