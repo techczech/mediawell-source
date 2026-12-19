@@ -9,6 +9,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -148,7 +149,7 @@ class CheckedMediaTests(unittest.TestCase):
             self.assertEqual(client.get('/api/media/audio').content,data)
 
     def test_unrelated_request_answers_while_a_range_is_being_checked(self):
-        import threading, time
+        import time
         import anyio
         import httpx
         from fastapi import FastAPI,Request
@@ -211,62 +212,183 @@ class CheckedMediaTests(unittest.TestCase):
             self.wav.unlink();self.wav.write_bytes(data)
             self.assertEqual(ask().status_code,409)
 
-    def test_disconnect_during_open_stops_the_checksum_and_closes_the_source(self):
-        import threading
-        from rag_worker.checked_playback import CheckedPlayback
-        from rag_worker import source_handles as sh
+    @contextlib.contextmanager
+    def media_route(self):
+        from fastapi import FastAPI
+        from rag_worker import source_bindings
+        with patch.dict(os.environ, {'SESSION_SEARCH_DESKTOP': '0'}):
+            from rag_worker import api
 
-        reads, sent = [], []
-        release = threading.Event()
+        @contextlib.contextmanager
+        def database():
+            db = sqlite3.connect(':memory:')
+            db.row_factory = sqlite3.Row
+            try:
+                db.execute('CREATE TABLE recordings(id,path,sha256,media_kind,mime_type)')
+                db.executemany('INSERT INTO recordings VALUES(?,?,?,?,?)', [
+                    (ident, '/unusable-display-path', digest, 'audio', 'audio/wav')
+                    for ident, (digest, _) in self.bindings.items()])
+                yield db
+            finally:
+                db.close()
+
+        app = FastAPI()
+        app.get('/api/media/{recording_id}')(api.media)
+        with patch.object(api, 'database', database), patch.object(source_bindings, 'binding_for', self.bindings.get):
+            yield app
+
+    async def seek(self, app, receive, send, ident='audio', header=b'bytes=10-29'):
+        scope = {'type': 'http', 'asgi': {'spec_version': '2.0'}, 'method': 'GET',
+                 'path': f'/api/media/{ident}', 'query_string': b'', 'headers': [(b'range', header)]}
+        await app(scope, receive, send)
+
+    def test_queued_disconnect_never_reads_and_opening_disconnect_frees_a_slot(self):
+        from rag_worker import source_handles as sh
+        import httpx
+
+        releases = [threading.Event(), threading.Event()]
+        reads = {}
         real = sh._pread
 
-        async def run():
+        async def run(app):
             loop = asyncio.get_running_loop()
-            reading = asyncio.Event()
+            started = [asyncio.Event(), asyncio.Event()]
+            disconnects = [asyncio.Event(), asyncio.Event()]
+            queued_listening = asyncio.Event()
+            abandon = asyncio.Event()
+            sent = [[], [], []]
 
             def read(fd, length, offset):
-                reads.append((fd, offset))
-                if len(reads) == 1:
-                    loop.call_soon_threadsafe(reading.set)
-                    release.wait(2)
+                inode = os.fstat(fd).st_ino
+                reads.setdefault(inode, []).append((fd, offset))
+                if inode in held and offset == 0:
+                    index = held.index(inode)
+                    loop.call_soon_threadsafe(started[index].set)
+                    self.assertTrue(releases[index].wait(5))
                 return real(fd, length, offset)
 
+            async def play(index, ident):
+                async def receive():
+                    if index < 2:
+                        await disconnects[index].wait()
+                        # Let the listener consume the disconnect before the read returns.
+                        loop.call_soon(releases[index].set)
+                    else:
+                        queued_listening.set()
+                        await abandon.wait()
+                    return {'type': 'http.disconnect'}
+
+                async def send(message):
+                    sent[index].append(message)
+
+                await self.seek(app, receive, send, ident)
+
+            held = [self.wav.stat().st_ino, self.video.stat().st_ino]
+            queued = self.source / 'queued.wav'
+            shutil.copyfile(self.wav, queued)
+            self.bind('queued', queued)
+            with patch.object(sh, '_pread', read), self.count_hashes() as hashes:
+                async with (
+                    httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client,
+                    asyncio.TaskGroup() as group,
+                ):
+                    first = group.create_task(play(0, 'audio'))
+                    second = group.create_task(play(1, 'video'))
+                    try:
+                        await asyncio.gather(*(event.wait() for event in started))
+                        third = group.create_task(play(2, 'queued'))
+                        await queued_listening.wait()
+                        self.assertEqual((await client.get('/api/media/missing')).status_code, 404)
+                        self.assertEqual(len(hashes), 2)
+                        abandon.set()
+                        await third
+                        disconnects[0].set()
+                        await first
+                        self.assertEqual([offset for _, offset in reads[held[0]]], [0])
+                        with self.assertRaises(OSError):
+                            os.fstat(reads[held[0]][0][0])
+                        # A new range must complete while the second opening read is still held.
+                        live = await client.get('/api/media/audio', headers={'Range': 'bytes=10-29'})
+                        self.assertEqual((live.status_code, live.content), (206, self.wav.read_bytes()[10:30]))
+                        self.assertFalse(second.done())
+                        disconnects[1].set()
+                        await second
+                    finally:
+                        for release in releases:
+                            release.set()
+            self.assertNotIn(queued.stat().st_ino, reads)
+            self.assertEqual([offset for _, offset in reads[held[1]]], [0])
+            self.assertEqual(len(hashes), 4)
+            for messages in sent:
+                self.assertEqual([m['status'] for m in messages if 'status' in m], [499])
+                self.assertFalse(any(m.get('body') for m in messages))
+            for handle in hashes:
+                with self.assertRaises(SourceRefused):
+                    handle.fileno()
+
+        with self.media_route() as app:
+            asyncio.run(asyncio.wait_for(run(app), 5))
+
+    def test_disconnect_mid_body_closes_without_a_second_hash(self):
+        data = self.wav.read_bytes() * 2
+        self.wav.write_bytes(data)
+        self.bind('audio', self.wav)
+        sent = []
+
+        async def run(app):
+            body = asyncio.Event()
+            descriptors = []
+
             async def receive():
-                await reading.wait()
-                loop.call_soon(release.set)
+                await body.wait()
                 return {'type': 'http.disconnect'}
 
             async def send(message):
                 sent.append(message)
+                if message.get('body'):
+                    descriptors.append(hashes[0].fileno())
+                    body.set()
+                    await asyncio.Future()  # Backpressure until the listener cancels the send.
 
-            with patch.object(sh, '_pread', read):
-                await CheckedPlayback('audio', 'audio/wav', 'bytes=10-29')(
-                    {'type': 'http', 'asgi': {'spec_version': '2.0'}}, receive, send)
+            await self.seek(app, receive, send, header=b'bytes=10-')
+            with self.assertRaises(OSError):
+                os.fstat(descriptors[0])
 
-        asyncio.run(run())
-        # Even the read for EOF would mean the hash carried on after the disconnect.
-        self.assertEqual([offset for _, offset in reads], [0])
-        self.assertEqual([message['status'] for message in sent if 'status' in message], [499])
-        self.assertFalse(any(message.get('body') for message in sent))
-        with self.assertRaises(OSError):
-            os.fstat(reads[0][0])
+        with self.media_route() as app, self.count_hashes() as hashes:
+            asyncio.run(asyncio.wait_for(run(app), 5))
+        self.assertEqual(sent[0]['status'], 206)
+        self.assertEqual([m.get('body') for m in sent[1:]], [data[10:10 + cm.CHUNK]])
+        self.assertEqual(len(hashes), 1)
+        with self.assertRaises(SourceRefused):
+            hashes[0].fileno()
 
-    def test_disconnect_closes_checked_handle(self):
-        from rag_worker.checked_playback import CheckedPlayback
-        from rag_worker import source_handles as sh
-        closed=[];real=sh.SourceHandle.close
-        def close(handle):
-            closed.append(handle.fileno());return real(handle)
-        async def run():
-            sent=asyncio.Event()
-            async def send(message):
-                if message['type']=='http.response.body':sent.set();await asyncio.sleep(.01)
+    def test_disconnect_after_final_range_message_keeps_both_checks(self):
+        sent = []
+
+        async def run(app):
+            finished = asyncio.Event()
+
             async def receive():
-                await sent.wait();return {'type':'http.disconnect'}
-            await CheckedPlayback('audio','audio/wav')({'type':'http','asgi':{'spec_version':'2.0'}},receive,send)
-        with patch.object(sh.SourceHandle,'close',close):asyncio.run(run())
-        self.assertEqual(len(closed),1)
-        with self.assertRaises(OSError):os.fstat(closed[0])
+                await finished.wait()
+                return {'type': 'http.disconnect'}
+
+            async def send(message):
+                sent.append(message)
+                if message['type'] == 'http.response.body' and not message.get('more_body'):
+                    finished.set()
+                    await asyncio.sleep(0)  # A server can report disconnect before send returns.
+
+            await self.seek(app, receive, send, header=b'bytes=0-9')
+            self.assertTrue(finished.is_set())
+
+        with self.media_route() as app, self.count_hashes() as hashes:
+            asyncio.run(asyncio.wait_for(run(app), 5))
+        self.assertEqual(sent[0]['status'], 206)
+        self.assertEqual(b''.join(m.get('body', b'') for m in sent), self.wav.read_bytes()[:10])
+        self.assertEqual(len(hashes), 2)
+        self.assertIs(hashes[0], hashes[1])
+        with self.assertRaises(SourceRefused):
+            hashes[0].fileno()
 
     def test_owned_frame_publication_and_symlink_refusal(self):
         from rag_worker import storage
@@ -280,25 +402,6 @@ class CheckedMediaTests(unittest.TestCase):
             with self.assertRaises((OSError,SourceRefused)):cm.extract_frame({'id':'video'},1,other)
             self.assertEqual(sentinel.read_bytes(),b'untouched')
             with self.assertRaises(SourceRefused):cm.extract_frame({'id':'video'},1,self.base/'outside.jpg')
-
-    def test_actual_api_route_uses_canonical_binding(self):
-        import sys
-        with patch.dict(os.environ,{'SESSION_SEARCH_DESKTOP':'0'}):
-            from rag_worker import api
-        from fastapi import FastAPI
-        from fastapi.testclient import TestClient
-        from rag_worker import source_bindings
-        @contextlib.contextmanager
-        def database():
-            db=sqlite3.connect(':memory:');db.row_factory=sqlite3.Row
-            db.execute('CREATE TABLE recordings(id,path,sha256,media_kind,mime_type)')
-            db.execute('INSERT INTO recordings VALUES(?,?,?,?,?)',('audio','/unusable-display-path',self.bindings['audio'][0],'audio','audio/wav'))
-            try:yield db
-            finally:db.close()
-        app=FastAPI();app.get('/api/media/{recording_id}')(api.media)
-        with patch.object(api,'database',database),patch.object(source_bindings,'binding_for',lambda ident,**kw:self.bindings.get(ident)),TestClient(app) as client:
-            response=client.get('/api/media/audio',headers={'Range':'bytes=0-9'})
-            self.assertEqual(response.status_code,206);self.assertEqual(response.content,self.wav.read_bytes()[:10])
 
     def test_ancestor_swap_and_leaf_replacement_never_reads_sentinel(self):
         from rag_worker import source_handles as sh
