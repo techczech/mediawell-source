@@ -246,6 +246,7 @@ class CheckedMediaTests(unittest.TestCase):
         asyncio.run(run())
         # Even the read for EOF would mean the hash carried on after the disconnect.
         self.assertEqual([offset for _, offset in reads], [0])
+        self.assertEqual([message['status'] for message in sent if 'status' in message], [499])
         self.assertFalse(any(message.get('body') for message in sent))
         with self.assertRaises(OSError):
             os.fstat(reads[0][0])

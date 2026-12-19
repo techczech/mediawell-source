@@ -21,11 +21,11 @@ _FRAME_LOCK = threading.Lock()
 
 
 @contextmanager
-def open_canonical(recording_id, *, database=None):
+def open_canonical(recording_id, *, database=None, cancelled=None):
     binding = binding_for(recording_id, database=database)
     if binding is None:
         raise SourceRefused('unavailable')
-    with open_bound(binding) as handle:
+    with open_bound(binding, cancelled=cancelled) as handle:
         yield handle
         if handle.sha256() != binding[0]:
             raise SourceRefused('changed')

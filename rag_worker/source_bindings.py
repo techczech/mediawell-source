@@ -30,12 +30,12 @@ def binding_for(recording_id=None, *, path=None, expected_sha=None, database=Non
 
 
 @contextmanager
-def open_bound(binding):
+def open_bound(binding, *, cancelled=None):
     digest, value = binding
     root = RootBinding(value['root'], bytes.fromhex(value['key']), value['device'], value['inode'])
     try:
         with root.open_item(tuple(value['names']), value['revision'], tuple(tuple(x) for x in value['ancestors'])) as handle:
-            if handle.sha256() != digest:
+            if handle.sha256(cancelled=cancelled) != digest:
                 raise SourceRefused('changed')
             yield handle
             handle.ensure_unchanged()
