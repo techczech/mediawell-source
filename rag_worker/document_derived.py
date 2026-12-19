@@ -53,7 +53,7 @@ import threading
 from .browse_documents import CONVERT_FORMATS, DERIVE_FORMATS, HEAD_BYTES, document_format
 from .browse_locations import BrowseError, REFUSALS, refusal
 from .document_tools import INPUT_MAX, MAX_SHEETS, PDF_MAX, TEXT_MAX, check_source, digest_file, find_tools, libreoffice_turn, make, missing_for, tool_versions, workspace
-from .pptx_notes import NOTES_FILE_MAX, read_notes, valid_notes
+from .pptx_notes import NOTES_FILE_MAX, valid_notes
 from .source_handles import SourceRefused
 from .storage import DATA
 from .vault_record import ConflictError, RecordError, RecordStore, TooLarge, _fsync
@@ -380,26 +380,8 @@ def slides_pdf(store, identity, target_fd, tools=None):
 class _KeptSlides:
     tools: dict
     legacy: bool
-    notes: list | None  # None requires recovery, [] needs no further check
-    unconfirmed_absence: bool
-
-    def search_notes(self, store, identity, pages):
-        if self.notes == []:
-            return []
-        stamp = store.file_key(identity.path)
-        if self.notes is not None and sum(row['page'] is not None for row in self.notes) == pages:
-            if store.identify(identity.path).fingerprint != identity.fingerprint:
-                raise SourceRefused('changed')
-            notes = self.notes
-        else:
-            # Recover without writing through an untrusted cache entry or
-            # requiring the converter that made the PDF.
-            with workspace('.pptx') as space:
-                _copy_original(store, identity, space)
-                notes = read_notes(space.input, pages)
-        if store.file_key(identity.path) != stamp:
-            raise SourceRefused('changed')
-        return notes
+    notes: list | None
+    unconfirmed_absence: bool  # no sidecar was published, as distinct from a damaged one
 
 
 def indexed_slides_pdf(store, identity, target_fd, tools=None):

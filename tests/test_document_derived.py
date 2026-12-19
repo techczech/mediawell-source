@@ -1,8 +1,9 @@
 """Conversions with LibreOffice and pandoc: real runs on small made-up files, and stand-ins for hangs and crashes."""
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from tests.test_vault_search import ONE, TWO, VAULT, SearchBase, text_pdf
-from rag_worker import browse_api, desktop_api, desktop_inference, task_embedding, task_runner
+from tests.test_vault_search import ONE, TWO, VAULT, SEARCH_TASK, SearchBase, text_pdf
+from rag_worker import browse_api, desktop_api, desktop_inference, index_places, pptx_indexing, pptx_notes, task_runner
+from rag_worker.storage import database
 from rag_worker.task_input import item_parts
 from rag_worker.task_runner import find_words
 from rag_worker.vault_index import indexes
@@ -1046,13 +1047,38 @@ def fixture_deck(target, source='notes-reordered-hidden.pptx', replacements=()):
 
 
 
-class NoNotePlaces(SearchBase):
+class DeckSearch(SearchBase):
+    def make_searchable(self):
+        return self.work(self.verb('makeSearchable')['runId'])
+
+    def planned(self, count):
+        with (mock.patch.object(RecordStore, 'identify', side_effect=AssertionError('Plan hashed the original')),
+              mock.patch.object(RecordStore, 'copy_original', side_effect=AssertionError('Plan read the original'))):
+            self.assertEqual(self.verb('searchPlan')['toDo'], {'document': count} if count else {})
+
+    def check_results(self, slide_words, *, notes):
+        for find in (lambda query: find_words([self.place()], query), self.find):
+            slides = find(slide_words)['hits']
+            self.assertTrue(any(slide_words in hit['text'] and hit['place'] == {'slide': 2, 'passage': 1}
+                                for hit in slides), slides)
+            hits = find('tide tables')['hits']
+            self.assertEqual([hit['place'] for hit in hits if 'tide tables' in hit['text']],
+                             [{'kind': 'speaker-note', 'slide': 1, 'page': 1, 'passage': 1}] if notes else [])
+        for row in self.places():
+            if 'speaker-note' not in row['place']:
+                self.assertNotIn('NOTE-', row['text'])
+        store, identity = self.identity(f'{ONE}/deck.pptx')
+        for keep in (False, True):
+            self.assertNotIn(b'NOTE-', item_parts(store, identity, keep=keep).words)
+
+
+class NoNotePlaces(DeckSearch):
     def setUp(self):
         super().setUp()
         # A Pandoc-only refresh kept a PDF but no notes file. No converter is needed.
         self.tools = Tools(None, 'pandoc')
         self.enterContext(mock.patch.object(document_derived, 'tool_versions', return_value=(self.tools, {})))
-        self.reads = self.enterContext(mock.patch.object(document_derived, 'read_notes', wraps=document_derived.read_notes))
+        self.reads = self.enterContext(mock.patch.object(pptx_notes, 'read_notes', wraps=pptx_notes.read_notes))
 
     def deck(self, name='deck.pptx', *, with_notes=False):
         target = self.one / name
@@ -1079,46 +1105,98 @@ class NoNotePlaces(SearchBase):
         self.rebuild()  # Force indexing again, past the ordinary completed-item skip.
         self.assertEqual(self.rerun(task)['done'], 1)
         self.assertEqual(self.reads.call_count, 1)
-        with mock.patch.object(task_embedding, 'PPTX_NOTES_VERSION', 'next'):
+        with mock.patch.object(pptx_indexing, 'PPTX_NOTES_VERSION', 'next'):
             self.assertEqual(self.rerun(task)['done'], 1)
         self.assertEqual(self.reads.call_count, 2)
+
+    def test_damaged_sidecar_overrides_a_cached_absence(self):
+        self.deck(with_notes=True)
+        self.reads.side_effect = [[], mock.DEFAULT]
+        self.assertEqual(self.make_searchable()['done'], 1)
+        self.rebuild()
+        entry, = (self.record / '_multiwell' / 'derived').glob('*/manifest.json')
+        manifest = json.loads(entry.read_bytes())
+        entry.write_text(json.dumps(manifest | {'notes': True}))
+        entry.with_name('notes.json').write_bytes(b'[{"slide":')
+        self.assertEqual(self.make_searchable()['done'], 1)
+        self.assertEqual(self.reads.call_count, 2)
+        self.check_results('Second visible slide', notes=True)
 
     def test_failed_notes_read_is_tried_once_per_deck_and_version(self):
         self.deck()
         self.reads.return_value = None
-        task, first = self.searchable()
-        self.assertEqual((first['done'], self.reads.call_count), (1, 1))
-        self.assertTrue(find_words([self.place()], 'First visible slide')['hits'])
-        self.assertEqual(self.verb('searchPlan')['toDo'], {})
-        self.assertEqual(self.rerun(task)['skipped'], 1)
+        self.planned(1)
+        self.assertEqual(self.make_searchable()['done'], 1)
+        self.check_results('Second visible slide', notes=False)
+        self.planned(0)
+        self.assertEqual(self.make_searchable()['skipped'], 1)
         self.assertEqual(self.reads.call_count, 1)
 
         self.deck(with_notes=True)
-        self.assertEqual(self.rerun(task)['done'], 1)
+        self.planned(1)
+        self.assertEqual(self.make_searchable()['done'], 1)
         self.assertEqual(self.reads.call_count, 2)
-        self.assertEqual(self.verb('searchPlan')['toDo'], {})
-        with mock.patch.object(task_embedding, 'PPTX_NOTES_VERSION', 'next'):
-            self.assertEqual(self.verb('searchPlan')['toDo'], {'document': 1})
-            self.assertEqual(self.rerun(task)['done'], 1)
+        self.planned(0)
+        with mock.patch.object(pptx_indexing, 'PPTX_NOTES_VERSION', 'next'):
+            self.planned(1)
+            self.assertEqual(self.make_searchable()['done'], 1)
             self.assertEqual(self.reads.call_count, 3)
-            self.assertEqual(self.verb('searchPlan')['toDo'], {})
+            self.planned(0)
+            with mock.patch.dict(os.environ, {'SESSION_SEARCH_VERSION': 'next-app'}):
+                self.planned(1)
+                self.assertEqual(self.make_searchable()['done'], 1)
+                self.planned(0)
+                self.assertEqual(self.make_searchable()['skipped'], 1)
+                self.assertEqual(self.reads.call_count, 4)
 
     def test_failed_notes_upgrade_keeps_notes_only_for_the_same_deck(self):
         self.deck(with_notes=True)
-        task, first = self.searchable()
-        self.assertEqual(first['done'], 1)
+        self.assertEqual(self.make_searchable()['done'], 1)
         previous = self.places()
         self.reads.return_value = None
-        with mock.patch.object(task_embedding, 'PPTX_NOTES_VERSION', 'next'):
-            self.assertEqual(self.rerun(task)['done'], 1)
-            self.assertEqual(self.reads.call_count, 2)
+        with mock.patch.object(pptx_indexing, 'PPTX_NOTES_VERSION', 'next'):
+            self.planned(1)
+            self.assertEqual(self.make_searchable()['done'], 1)
             self.assertEqual(self.places(), previous)
-            hit, = find_words([self.place()], 'tide tables')['hits']
-            self.assertEqual(hit['place']['kind'], 'speaker-note')
-            self.assertEqual(self.rerun(task)['skipped'], 1)
+            self.check_results('Second visible slide', notes=True)
+            self.planned(0)
+            self.assertEqual(self.make_searchable()['skipped'], 1)
+            self.assertEqual(self.reads.call_count, 2)
             self.deck()
-            self.assertEqual(self.rerun(task)['done'], 1)
-            self.assertFalse(find_words([self.place()], 'tide tables')['hits'])
+            self.planned(1)
+            self.assertEqual(self.make_searchable()['done'], 1)
+            self.assertEqual(self.reads.call_count, 3)
+            self.check_results('Second visible slide', notes=False)
+            self.planned(0)
+
+    def test_unpublished_notes_cannot_establish_a_prior_result(self):
+        self.deck(with_notes=True)
+        self.reads.side_effect = [None, mock.DEFAULT, None]
+        with mock.patch.object(pptx_indexing, 'PPTX_NOTES_VERSION', 'old'):
+            self.assertEqual(self.make_searchable()['done'], 1)
+        with mock.patch.object(index_places, 'finish', side_effect=ItemFailed('Stopped before publication')):
+            self.assertEqual(self.make_searchable()['failed'], 1)
+        self.assertTrue(any('speaker-note' in row['place'] for row in self.places()))
+        self.check_results('Second visible slide', notes=False)
+        self.planned(1)
+        self.assertEqual(self.make_searchable()['done'], 1)
+        self.assertFalse(any('speaker-note' in row['place'] for row in self.places()))
+        self.planned(0)
+
+    def test_sample_does_not_record_a_failure_or_absence(self):
+        self.deck()
+        task = self.verb('create', spec=SEARCH_TASK)
+        self.reads.side_effect = [None, [], []]
+        for count in (1, 2):
+            self.work(self.verb('sample', taskId=task['id'])['runId'])
+            self.assertEqual(self.reads.call_count, count)
+            with indexes.using(VAULT), database() as db:
+                self.assertIsNone(db.execute('SELECT 1 FROM index_pptx_note_failures').fetchone())
+                self.assertIsNone(db.execute('SELECT 1 FROM index_pptx_no_notes').fetchone())
+            self.assertEqual(self.places(), [])
+        self.planned(1)
+        self.assertEqual(self.make_searchable()['done'], 1)
+        self.assertEqual(self.reads.call_count, 3)
 
     def test_changed_deck_is_read_again_and_new_notes_are_searchable(self):
         self.deck()
@@ -1214,7 +1292,7 @@ class NoteFind(SearchBase):
 
 
 @needs_office
-class NotePlaces(SearchBase):
+class NotePlaces(DeckSearch):
     def test_index_retries_a_failed_libreoffice_notes_read(self):
         deck = fixture_deck(self.one / 'deck.pptx')
         store, identity = self.identity(f'{ONE}/{deck.name}')
@@ -1224,15 +1302,41 @@ class NotePlaces(SearchBase):
         self.assertIn('2 visible slides but 1 PDF pages', logged.output[0])
         self.assertNotIn('NOTE-', text)
 
-        with mock.patch.object(document_derived, 'make', side_effect=AssertionError('Converted twice')):
-            task, first = self.searchable()
-            self.assertEqual(first['done'], 1)
-            self.assertTrue(find_words([self.place()], 'Lighthouse')['hits'])
-            hits = find_words([self.place()], 'tide tables')['hits']
-            self.assertEqual([hit['place'] for hit in hits],
-                             [{'kind': 'speaker-note', 'slide': 1, 'page': 1, 'passage': 1}])
-            self.assertNotIn(b'NOTE-', item_parts(store, identity).words)
-            self.assertEqual(self.rerun(task)['skipped'], 1)
+        with (mock.patch.object(document_derived, 'make', side_effect=AssertionError('Converted twice')),
+              mock.patch.object(pptx_notes, 'read_notes', wraps=pptx_notes.read_notes) as reads):
+            self.planned(1)
+            self.assertEqual(self.make_searchable()['done'], 1)
+            self.check_results('Lighthouse', notes=True)
+            self.planned(0)
+            self.assertEqual(self.make_searchable()['skipped'], 1)
+            self.assertEqual(reads.call_count, 1)
+            self.assertEqual(reads.call_args.args[1], 2)
+
+    def test_conversion_and_index_reads_both_fail(self):
+        fixture_deck(self.one / 'deck.pptx')
+        with mock.patch.object(pptx_notes, 'read_notes', return_value=None) as reads:
+            self.assertEqual(self.make_searchable()['done'], 1)
+            self.check_results('Lighthouse', notes=False)
+            self.planned(0)
+            self.assertEqual(self.make_searchable()['skipped'], 1)
+            self.assertEqual(reads.call_count, 2)
+
+    def test_both_reads_fail_during_upgrade_of_searchable_deck(self):
+        fixture_deck(self.one / 'deck.pptx')
+        self.assertEqual(self.make_searchable()['done'], 1)
+        previous = self.places()
+        # A missing conversion forces another LibreOffice pass on the very same bytes.
+        entry, = (self.record / '_multiwell' / 'derived').glob('*/manifest.json')
+        entry.parent.rename(self.base_path / 'withheld')
+        with (mock.patch.object(pptx_indexing, 'PPTX_NOTES_VERSION', 'next'),
+              mock.patch.object(pptx_notes, 'read_notes', return_value=None) as reads):
+            self.planned(1)
+            self.assertEqual(self.make_searchable()['done'], 1)
+            self.assertEqual(self.places(), previous)
+            self.check_results('Lighthouse', notes=True)
+            self.planned(0)
+            self.assertEqual(self.make_searchable()['skipped'], 1)
+            self.assertEqual(reads.call_count, 2)
 
     @needs_pandoc
     def test_pandoc_refresh_records_the_converter_of_the_kept_pdf(self):
@@ -1258,8 +1362,8 @@ class NotePlaces(SearchBase):
         sidecar.write_bytes(b'[{"slide":1,"notes":"broken')
 
         # Simulate the previous index accepting the slides without the damaged notes.
-        with (mock.patch.object(task_embedding, 'PPTX_NOTES_VERSION', 'pptx-notes-2'),
-              mock.patch.object(document_derived.Shelf, 'notes', return_value=[])):
+        with (mock.patch.object(pptx_indexing, 'PPTX_NOTES_VERSION', 'pptx-notes-2'),
+              mock.patch.object(pptx_notes, 'read_notes', return_value=[])):
             task, first = self.searchable()
         self.assertEqual(first['done'], 1)
         self.assertFalse(find_words([self.place()], 'tide tables')['hits'])
@@ -1279,14 +1383,11 @@ class NotePlaces(SearchBase):
         store, identity = self.identity(path)
         original = deck.read_bytes()
 
-        def legacy_signature(_work, job, _transcript):
-            return hashlib.sha256(json.dumps(['places-1', job.identity.fingerprint, 'deck', None, None]).encode()).hexdigest()
-
         def explicit_pass():
             return self.work(self.verb('makeSearchable')['runId'])
 
-        with (mock.patch.object(task_embedding.EmbedWork, '_signature', legacy_signature),
-              mock.patch.object(document_derived.Shelf, 'notes', return_value=[])):
+        with (mock.patch.object(pptx_indexing, 'PPTX_NOTES_VERSION', 'pptx-notes-1'),
+              mock.patch.object(pptx_notes, 'read_notes', return_value=[])):
             old = explicit_pass()
         self.assertEqual((old['done'], old['failed']), (1, 0), old)
         earlier = self.places(path)
@@ -1356,12 +1457,8 @@ class NotePlaces(SearchBase):
         def explicit_pass():
             return self.work(self.verb('makeSearchable')['runId'])
 
-        def legacy_signature(_work, job, _transcript):
-            return hashlib.sha256(json.dumps(['places-1', job.identity.fingerprint, 'deck', None, None]).encode()).hexdigest()
-
-        with (mock.patch.object(task_embedding.EmbedWork, '_signature', legacy_signature),
-              mock.patch.object(document_derived, 'conversion_key',
-                                side_effect=lambda fingerprint, tools, name: f'{fingerprint}-{tools.signature}')):
+        with mock.patch.object(document_derived, 'conversion_key',
+                               side_effect=lambda fingerprint, tools, name: f'{fingerprint}-{tools.signature}'):
             self.assertEqual(explicit_pass()['done'], 1)
         old_places = self.places(path)
         self.assertTrue(old_places)

@@ -29,39 +29,29 @@ Consent to that stays where it was, in Settings, for the catalogue's own process
 """
 from collections import Counter
 from contextlib import contextmanager
-from dataclasses import dataclass
-import hashlib
 import json
 import os
 import stat
 import time
-from typing import Callable
 
-from . import index_places as places, task_ledger as ledger
+from . import index_places as places, pptx_indexing, task_ledger as ledger
 from .browse_documents import document_format
-from .document_derived import MissingTool, indexed_slides_pdf, item_text
+from .embedding_pieces import Prepared, page_pieces, passages_of, picture, signature, text_pieces, text_piece
 from .embedding_space import SEARCH_MODEL, places_status, space_for
 from .ingestion import chunk_cues
 from .media_sources import MAX_IMAGE_BYTES, image_jpeg
-from .pdf_pages import blank
-from .source_handles import SourceRefused
 from .storage import current_vault, database, index_root
-from .task_input import (DEFAULT_FRAME_SECONDS, NOT_PLAYABLE, UNREADABLE, _NoPdf, _bytes_of, _checked_head, _reading_pages,
-                         _reason_for, frame_times, item_content, open_pdf, open_video, slide_pages)
+from .task_input import (DEFAULT_FRAME_SECONDS, NOT_PLAYABLE, UNREADABLE, _bytes_of, _checked_head,
+                         frame_times, item_content, open_pdf, open_video, slide_pages)
 from .task_models import CONVERTED_PICTURES, THIS_MAC, ItemFailed, ModelRef, ModelRefused, model_info, picture_as_jpeg
 from .task_scope import listed, readable, time_range
 from .vault_record import ItemIdentity, RecordError, RebuildProblem, digest_of
 
 BATCH = 16
-PASSAGE_CHARS = 1200        # about two minutes of speech: small enough that a place is a place
 MAX_PLACES = 20_000         # in one item
 MAX_FRAMES = 4096           # the most frames ingestion keeps for one recording
 MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
 SAMPLE_PLACES = 32          # of one item in a sample
-VERSION = 'places-1'        # how items are cut into places: a new value re-embeds everything
-# Bumping this invalidates saved no-notes records and retries indexed decks.
-# Bump whenever what counts as a note changes, e.g. how ambiguous notes links are handled.
-PPTX_NOTES_VERSION = 'pptx-notes-4'  # retry decks whose conversion may have missed notes
 NO_TRANSCRIPT = 'This recording has no transcript yet, so there is nothing to search in it. Transcribe it first.'
 TOO_MANY_PLACES = 'This item is too long to search in one piece.'
 NOT_A_PICTURE = 'This picture could not be read.'
@@ -150,137 +140,8 @@ def task_spec():
             'output': {'kind': 'embedding'}, 'scope': {'type': 'vault'}, 'review': False, 'schedule': 'manual'}
 
 
-@dataclass(frozen=True)
-class Piece:
-    """One place, and how to get what the model reads for it. `load` gives None for nothing to embed."""
-    place: str
-    view: str                   # text or picture
-    input: str                  # a digest of what the model would read
-    load: Callable
-    text: str = ''
-    fields: tuple = ()          # of index_places.PLACE_FIELDS: (name, value)
-
-    def row(self, vector):
-        return {'place': self.place, 'view': self.view, 'input': self.input, 'text': self.text, 'vector': vector, **dict(self.fields)}
-
-
-def passages_of(text, target=PASSAGE_CHARS):
-    """Text cut at blank lines, then lines, then words, into pieces of at most `target` characters. Nothing
-    is decided about meaning: this is the same mechanical cut as `chunk_cues`, by length and not by time."""
-    pieces, current = [], ''
-    for part in text.replace('\r\n', '\n').split('\n'):
-        part = part.strip()
-        while len(part) > target:
-            cut = part.rfind(' ', 0, target)
-            cut = cut if cut > 0 else target
-            pieces += [current] if current else []
-            pieces.append(part[:cut].strip())
-            current, part = '', part[cut:].strip()
-        if current and len(current) + len(part) + 1 > target:
-            pieces.append(current)
-            current = ''
-        current = f'{current}\n{part}' if current and part else (current or part)
-    pieces += [current] if current.strip() else []
-    return [piece.strip() for piece in pieces if piece.strip()]
-
-
-def _title(path):
-    return os.path.splitext(path.rsplit('/', 1)[-1])[0]
-
-
 def _pptx(item):
     return item.kind == 'document' and item.path.lower().endswith('.pptx')
-
-
-def _signature(path, fingerprint, transcript_digest=None, frame_seconds=None, *, notes=False):
-    parts = [VERSION, fingerprint, _title(path), transcript_digest, frame_seconds]
-    if notes:
-        parts.append(PPTX_NOTES_VERSION)
-    return hashlib.sha256(json.dumps(parts).encode()).hexdigest()
-
-
-def _notes_attempt_version():
-    return f"{PPTX_NOTES_VERSION}:{os.environ.get('SESSION_SEARCH_VERSION', '0.1.0')}"
-
-
-def _words(identity, text, place, **fields):
-    """A text place, in the space's own text form (embedding_identity's text_representation)."""
-    sent = f'title: {_title(identity.path)} | text: {text}'
-    return Piece(place, 'text', digest_of(sent), lambda: sent, text, tuple(fields.items()))
-
-
-def _picture(identity, place, load, **fields):
-    made = digest_of(f'{VERSION}:{identity.fingerprint}:{place}')
-    return Piece(place, 'picture', made, load, '', tuple(fields.items()))
-
-
-def _text_pieces(identity, text, prefix='passage', **fields):
-    return [_words(identity, passage, f'{prefix}-{number}', passage=number, **fields) for number, passage in enumerate(passages_of(text), 1)]
-
-
-def _page_pieces(identity, pages, name, always_picture):
-    """A page's text, and its picture if it has no text or if the pictures are the point of it."""
-    pieces = []
-    for number in range(1, pages.count + 1):
-        fields = {name: number}
-        pieces += _text_pieces(identity, pages.text(number), f'{name}-{number}/passage', **fields) if not pages.scanned(number) else []
-        if always_picture or pages.scanned(number):
-            def load(number=number):
-                drawn = pages.picture(number)
-                return None if blank(drawn) else drawn
-            pieces.append(_picture(identity, f'{name}-{number}/picture', load, **fields))
-    return pieces
-
-
-@contextmanager
-def _pptx_pieces(store, identity, keep, *, try_conversion=True, on_incomplete=None, last_check=None):
-    unreadable = missing = None
-    if keep and try_conversion:
-        try:
-            item_text(store, identity, 'slides', keep=True, record=False)
-        except MissingTool as error:
-            # A kept PDF can still supply places without any converter.
-            missing = str(error)
-        except SourceRefused as error:
-            if error.reason != 'document-unreadable':    # a PDF alone can still be indexed
-                raise ItemFailed(_reason_for(error)) from None
-            unreadable = error
-    kept = None
-
-    def fill(descriptor):
-        nonlocal kept
-        kept = indexed_slides_pdf(store, identity, descriptor)
-        if kept is None:
-            raise _NoPdf
-
-    try:
-        with _reading_pages(fill) as pages:
-            if kept.legacy and on_incomplete is not None:
-                on_incomplete(unreadable)
-            ordinary = _page_pieces(identity, pages, 'slide', True)
-            speaker = []
-            # Only reuse a checked absence for a missing sidecar. Always recover a damaged one.
-            check_absence = kept.unconfirmed_absence and last_check is not None
-            if check_absence and places.pptx_without_notes(identity.fingerprint, PPTX_NOTES_VERSION):
-                yield ordinary
-                return
-            notes = kept.search_notes(store, identity, pages.count)
-            if notes is None and on_incomplete is not None:
-                # Keep the slides searchable without marking the notes as indexed.
-                on_incomplete(None, read_failed=True)
-            if check_absence and notes == []:
-                places.remember_no_notes(identity.fingerprint, PPTX_NOTES_VERSION, last_check)
-            for row in notes or ():
-                if row['page'] is not None and not row['cut']:
-                    slide, page = row['slide'], row['page']
-                    speaker.extend(_text_pieces(identity, row['notes'], f'slide-{slide}/{places.SPEAKER_NOTE}', slide=slide, page=page))
-            yield ordinary + speaker
-    except _NoPdf:
-        if missing:
-            raise ItemFailed(missing) from None
-        if unreadable is not None or not try_conversion:
-            raise ItemFailed(UNREADABLE) from None
-        yield _text_pieces(identity, item_content(store, identity, keep, record=False).decode())
 
 
 def transcript_of(store, identity):
@@ -315,8 +176,8 @@ def _spoken(identity, transcript):
         return []
     _digest, chunks, words = transcript
     if chunks is None:
-        return _text_pieces(identity, words, 'transcript')
-    return [_words(identity, chunk['text'], f"at-{chunk['start']:.3f}-{chunk['end']:.3f}", start=chunk['start'], end=chunk['end']) for chunk in chunks if chunk['text']]
+        return text_pieces(identity, words, 'transcript')
+    return [text_piece(identity, chunk['text'], f"at-{chunk['start']:.3f}-{chunk['end']:.3f}", start=chunk['start'], end=chunk['end']) for chunk in chunks if chunk['text']]
 
 
 def _image(store, identity):
@@ -329,7 +190,7 @@ def _image(store, identity):
             return image_jpeg(data, max_edge=1536)     # as ingestion: the same still for the same space
         except Exception:  # noqa: BLE001 - whatever a picture file does to its decoder, it fails alone
             raise ItemFailed(NOT_A_PICTURE) from None
-    return [_picture(identity, 'picture', load)]
+    return [picture(identity, 'picture', load)]
 
 
 @contextmanager
@@ -338,20 +199,17 @@ def pieces_of(store, identity, keep, frame_seconds, transcript):
     kind = identity.kind
     if kind == 'pdf':
         with open_pdf(store, identity) as pages:
-            yield _page_pieces(identity, pages, 'page', False)
-    elif _pptx(identity):
-        with _pptx_pieces(store, identity, keep) as pieces:
-            yield pieces
+            yield page_pieces(identity, pages, 'page', False)
     elif kind == 'document' and document_format(identity.path.rsplit('/', 1)[-1]) == 'slides':
         with slide_pages(store, identity, keep) as pages:
-            yield (_page_pieces(identity, pages, 'slide', True) if pages is not None
-                   else _text_pieces(identity, item_content(store, identity, keep, record=False).decode()))
+            yield (page_pieces(identity, pages, 'slide', True) if pages is not None
+                   else text_pieces(identity, item_content(store, identity, keep, record=False).decode()))
     elif kind == 'document':
-        yield _text_pieces(identity, item_content(store, identity, keep, record=False).decode())
+        yield text_pieces(identity, item_content(store, identity, keep, record=False).decode())
     elif kind == 'text':
         data = _bytes_of(store, identity, 16 * 1024 * 1024)
         _checked_head(data, 'text')
-        yield _text_pieces(identity, data.decode('utf-8', 'replace'))
+        yield text_pieces(identity, data.decode('utf-8', 'replace'))
     elif kind == 'image':
         yield _image(store, identity)
     elif kind == 'audio':
@@ -367,7 +225,7 @@ def pieces_of(store, identity, keep, frame_seconds, transcript):
                 yield spoken
                 return
             _step, times = frame_times(video.duration, frame_seconds, MAX_FRAMES)
-            yield spoken + [_picture(identity, f'frame-{seconds:.3f}', lambda seconds=seconds: video.frame(seconds), time=seconds) for seconds in times]
+            yield spoken + [picture(identity, f'frame-{seconds:.3f}', lambda seconds=seconds: video.frame(seconds), time=seconds) for seconds in times]
     else:
         raise ItemFailed(UNREADABLE)
 
@@ -402,8 +260,8 @@ class EmbedWork:
 
     def _signature(self, job, transcript):
         identity = job.identity
-        return _signature(identity.path, identity.fingerprint, transcript[0] if transcript else None,
-                          self._frame_seconds(job) if identity.kind == 'video' else None, notes=_pptx(identity))
+        return signature(identity.path, identity.fingerprint, transcript[0] if transcript else None,
+                         self._frame_seconds(job) if identity.kind == 'video' else None)
 
     def already_done(self, job):
         _ref, space = self._space(job)
@@ -411,11 +269,11 @@ class EmbedWork:
         row = places.item(space.id, identity.path)
         if row is None:
             return False
-        transcript = None if _pptx(identity) else transcript_of(job.store, identity)
-        if row['signature'] != self._signature(job, transcript):
-            if not (_pptx(identity) and row['fingerprint'] == identity.fingerprint
-                    and places.pptx_notes_failed_in(space.id, identity, _notes_attempt_version())):
+        if _pptx(identity):
+            if pptx_indexing.plan(row, identity.fingerprint):
                 return False
+        elif row['signature'] != self._signature(job, transcript_of(job.store, identity)):
+            return False
         places.seen_again(space.id, identity.path, job.seen)
         return True
 
@@ -424,6 +282,16 @@ class EmbedWork:
         if getattr(vectors, 'ndim', 0) != 2 or vectors.shape[1] != places.DIMENSIONS:
             raise ItemFailed('The model returned something other than search vectors.')
 
+    @contextmanager
+    def _prepare(self, job, space):
+        if _pptx(job.identity):
+            with pptx_indexing.prepare(job, space) as result:
+                yield result
+            return
+        transcript = transcript_of(job.store, job.identity)
+        with pieces_of(job.store, job.identity, space is not None, self._frame_seconds(job), transcript) as pieces:
+            yield Prepared(pieces, self._signature(job, transcript))
+
     def embed(self, job, ask, sample):
         """Every place of this item, or as many as a sample tries. {'places', 'seconds'}. `ask(read)` is one
         call to the model, with `read` giving a list of what it reads."""
@@ -431,38 +299,12 @@ class EmbedWork:
         if not places_status()['compatible']:
             raise ModelRefused(NEEDS_REBUILD)
         identity = job.identity
-        pptx = _pptx(identity)
-        transcript = None if pptx else transcript_of(job.store, identity)
-        signature = self._signature(job, transcript)
         stored = tried = 0
         keep = not sample
-        attempt_version = _notes_attempt_version()
-
-        retained = None
-
-        def incomplete_notes(error, *, read_failed=False):
-            nonlocal signature, retained
-            signature = _signature(identity.path, identity.fingerprint)
-            if error is None and not read_failed:
-                return  # A legacy PDF alone says nothing about an attempted read.
-            previous = places.pptx_notes_failed(space.id, identity, attempt_version, job.seen, job.last_check)
-            if previous is None:
-                return
-            if error is not None:
-                raise ItemFailed(_reason_for(error)) from None
-            if previous['has_notes']:
-                # Keep the last complete set of slides and notes together.
-                retained = previous['places']
-
-        if pptx and keep:
-            tried_this_version = places.pptx_notes_failed_in(space.id, identity, attempt_version)
-            inputs = _pptx_pieces(job.store, identity, keep, try_conversion=not tried_this_version,
-                                  on_incomplete=incomplete_notes, last_check=job.last_check)
-        else:
-            inputs = pieces_of(job.store, identity, keep, self._frame_seconds(job), transcript)
-        with inputs as pieces:
-            if retained is not None:
-                return {'places': retained, 'seconds': None}
+        with self._prepare(job, space if keep else None) as result:
+            if isinstance(result, pptx_indexing.Retained):
+                return {'places': result.count, 'seconds': None}
+            pieces, signature = result.pieces, result.signature
             prepared = time.monotonic()
             if len(pieces) > MAX_PLACES:
                 raise ItemFailed(TOO_MANY_PLACES)
@@ -525,7 +367,6 @@ def coverage(store, watch=None, entries=None, *, upgrades=None):
     worded = places.with_words(space.id)
     kinds = {}
     found = set()
-    attempt_version = _notes_attempt_version()
 
     def line(kind):
         return kinds.setdefault(kind, {'items': 0, 'embedded': 0, 'changed': 0, 'waiting': 0, 'places': 0, 'words': 0})
@@ -542,8 +383,7 @@ def coverage(store, watch=None, entries=None, *, upgrades=None):
             counts['embedded'] += 1
             counts['places'] += row['places']
             counts['words'] += entry.path in worded
-            if (upgrades is not None and _pptx(entry) and row['notes_failed_in'] != attempt_version
-                    and row['signature'] != _signature(entry.path, row['fingerprint'], notes=True)):
+            if upgrades is not None and _pptx(entry) and pptx_indexing.plan(row, row['fingerprint']):
                 upgrades[entry.kind] += 1
     totals = {name: sum(line_[name] for line_ in kinds.values()) for name in ('items', 'embedded', 'changed', 'waiting', 'places', 'words')}
     return {'kinds': kinds, 'total': totals, 'removed': len(set(held) - found), 'compatible': places_status()['compatible']}

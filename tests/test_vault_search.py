@@ -28,7 +28,7 @@ from PIL import Image, ImageDraw
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from rag_worker import desktop_inference, desktop_models, embedding_space, exact_text, index_places, pdf_pages, task_embedding, task_input, task_ledger as ledger, task_models  # noqa: E402
+from rag_worker import desktop_inference, desktop_models, embedding_pieces, embedding_space, exact_text, index_places, pdf_pages, pptx_indexing, task_embedding, task_input, task_ledger as ledger, task_models  # noqa: E402
 from rag_worker.document_derived import Shelf  # noqa: E402
 from rag_worker.document_tools import Made  # noqa: E402
 from rag_worker.storage import database, index_root  # noqa: E402
@@ -286,7 +286,7 @@ class EveryKindTests(SearchBase):
         with (mock.patch.object(document_derived, 'tool_versions', return_value=(tools, versions)),
               mock.patch.object(document_derived, 'make', return_value=Made(text='Slide words'))):
             # A Pandoc-only pass under the previous signature left notes in an ordinary passage.
-            with (mock.patch.object(task_embedding, 'PPTX_NOTES_VERSION', 'pptx-notes-1'),
+            with (mock.patch.object(pptx_indexing, 'PPTX_NOTES_VERSION', 'pptx-notes-1'),
                   mock.patch.object(document_derived, 'conversion_key', return_value=f'{identity.fingerprint}-pandoc+notes'),
                   mock.patch.object(document_derived, 'make', return_value=Made(text=dirty))):
                 task, first = self.searchable()
@@ -1441,7 +1441,7 @@ class ExactWordsTests(SearchBase):
             transcripts = index_root() / 'transcripts'
         (transcripts / 'r1.json').write_text(json.dumps({'source_sha256': hashlib.sha256((self.one / 'timed.mp3').read_bytes()).hexdigest(), 'engine': 'Imported',
                                                          'cues': [{'start': 10, 'end': 14, 'text': 'timed words about herring'}]}))
-        self.say(f'{ONE}/talk.mp3', transcript='a new first passage\n\n' + 'x' * task_embedding.PASSAGE_CHARS + '\n\nherring in the first passage')
+        self.say(f'{ONE}/talk.mp3', transcript='a new first passage\n\n' + 'x' * embedding_pieces.PASSAGE_CHARS + '\n\nherring in the first passage')
         hits = self.words('herring')['hits']
         self.assertEqual([(hit['path'], hit['match']['source']) for hit in hits], [(f'{ONE}/talk.mp3', 'record:transcript')],
                          'the same words at another time or passage are not where the old place points')
