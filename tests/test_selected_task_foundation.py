@@ -193,6 +193,27 @@ class SelectedFoundationTests(unittest.TestCase):
         finally: manager.process=None; manager.close()
         ''')
 
+    def test_failed_worker_start_can_be_retried_at_once(self):
+        self.isolated('''
+        op=t.plan(['A'])['operationId']; manager=j.JobManager(); fake=MagicMock(); fake.poll.return_value=None
+        model=s.DATA/'desktop-model-embedding.json'
+        try:
+            with patch.object(j,'require_models'),patch('rag_worker.desktop_inference.test_connection',return_value={'ok':True}):
+                with patch.object(j.subprocess,'Popen',side_effect=OSError('lost spawn')):
+                    for start in [lambda: t.action(manager,op,'start'), lambda: manager.start('download','embedding')]:
+                        try: start(); raise AssertionError('failed start accepted')
+                        except DesktopError: pass
+                assert t.load(op)['state']=='paused', t.load(op)
+                assert json.loads(model.read_text())=={'status':'error','error':'Worker could not start. Restart the app and retry.'}
+                with patch.object(j.subprocess,'Popen',return_value=fake) as spawn:
+                    assert t.action(manager,op,'resume')['state']=='running'
+                    assert spawn.call_count==1
+                    manager.process=None
+                    manager.start('download','embedding')
+                    assert json.loads(model.read_text())['status']=='downloading'
+        finally: manager.process=None; manager.close()
+        ''')
+
     def test_real_worker_selected_pause_resume(self):
         self.isolated('from rag_worker.storage import DATA, database\nimport os,time\nhook=DATA/\'hooks\';hook.mkdir()\n(hook/\'sitecustomize.py\').write_text(\'\'\'import os,queue,pathlib,sysconfig\nassert os.environ["SESSION_SEARCH_DESKTOP"]=="1" and pathlib.Path(os.environ["SESSION_SEARCH_DATA"]).is_absolute()\nassert pathlib.Path(queue.__file__).resolve()==pathlib.Path(sysconfig.get_path("stdlib")).resolve()/"queue.py"\nimport numpy as np,time\nfrom rag_worker import ingestion\nfrom rag_worker import desktop_inference\nfrom rag_worker.storage import DATA\n\ndef embed(*a,**kw):\n time.sleep(.4)\n return np.ones(768,dtype=np.float32)/np.sqrt(768)\nfrom rag_worker import embeddings\nembeddings.encode=lambda items: np.stack([embed() for item in items])\n\'\'\')\nos.environ[\'PYTHONPATH\']=str(hook)+os.pathsep+os.environ[\'PYTHONPATH\']\nmanager=j.JobManager()\nop=t.plan([\'A\',\'B\'])[\'operationId\']\ndef settle():\n deadline=time.monotonic()+15\n while manager.busy() and time.monotonic()<deadline:time.sleep(.03)\n assert not manager.busy(),\'worker timeout\'\ntry:\n with patch.object(j,\'require_models\'),patch(\'rag_worker.desktop_inference.test_connection\',return_value={\'ok\':True}),patch(\'rag_worker.embedding_space.require_compatible\'):\n  t.action(manager,op,\'start\');assert manager.job()[\'task_operation_id\']==op\n  t.action(manager,op,\'start\');assert t.status(op)[\'attempts\']==1\n  t.action(manager,op,\'pause\');settle()\n  assert t.status(op)[\'catalogueIds\']==[\'A\',\'B\']\n  t.action(manager,op,\'resume\');settle()\n  assert t.status(op)[\'state\']==\'complete\'\n with database() as db:\n  rows={r[\'id\']:r[\'status\'] for r in db.execute(\'SELECT id,status FROM recordings\')}\n  assert rows[\'C\']==\'pending\',rows\n  assert db.execute("SELECT count(*) FROM passages WHERE recording_id=\'C\'").fetchone()[0]==0\nfinally:manager.close()\n')
 

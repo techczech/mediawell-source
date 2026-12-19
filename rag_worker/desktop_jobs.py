@@ -195,8 +195,15 @@ class JobManager:
                                                 stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(lease_fd,))
                 self.operation = operation
             except Exception:
-                private_json(DATA / JOB, IDLE | {"state": "error", "error": "Worker could not start. Restart the app and retry."})
-                raise DesktopError("Worker could not start. Restart the app and retry.") from None
+                message = "Worker could not start. Restart the app and retry."
+                if operation == "download":
+                    private_json(DATA / f"desktop-model-{payload}.json", {"status": "error", "error": message})
+                else:
+                    private_json(DATA / JOB, IDLE | {"state": "error", "error": message})
+                if selected:
+                    with database() as db:
+                        db.execute("UPDATE selected_task_operations SET state='paused' WHERE operation_id=? AND state='running'", (selected['task_operation_id'],))
+                raise DesktopError(message) from None
 
     def pause(self):
         with self.lock:
