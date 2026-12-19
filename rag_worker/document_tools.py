@@ -362,9 +362,16 @@ class _Run:
 
     def pandoc(self, source, given):
         """Markdown from `source`, read as `given`."""
+        options = []
+        if given == 'pptx':
+            # Pandoc 3.14 includes speaker notes as Divs. Drop them before Markdown
+            # rendering and truncation, even when no checked notes sidecar is available.
+            with tempfile.NamedTemporaryFile('w', dir=self.space.folder, suffix='.lua', encoding='utf-8', delete=False) as stream:
+                stream.write('function Div(d) if d.classes:includes("notes") then return {} end end')
+            options = ['--lua-filter', stream.name]
         target = os.path.join(self.space.temp, 'pandoc.md')
         self.tool(_pandoc_profile(self.space.folder, self.tools.pandoc, self.tools.extra_reads), [
-            self.tools.pandoc, '--sandbox', '--from', given, '--to', 'gfm', '--wrap=none', '--output', target, source])
+            self.tools.pandoc, '--sandbox', '--from', given, '--to', 'gfm', '--wrap=none', *options, '--output', target, source])
         return _text_of(target)
 
     def only_output(self, ending):

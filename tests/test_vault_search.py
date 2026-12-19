@@ -270,6 +270,46 @@ class EveryKindTests(SearchBase):
         rows = self.places(f'{ONE}/deck.pptx')
         self.assertEqual(sorted((row['slide'], row['view']) for row in rows), [(1, 'picture'), (1, 'text')], 'an empty slide is no place')
 
+    def test_pandoc_upgrade_keeps_the_pdf_and_checked_notes_without_office(self):
+        from rag_worker import document_derived, document_tools
+        from rag_worker.task_input import item_content
+
+        write(self.one, 'deck.pptx', b'PK\x03\x04 synthetic deck')
+        path = f'{ONE}/deck.pptx'
+        store, identity = self.identity(path)
+        tools = document_tools.Tools(None, 'pandoc')
+        versions = {'pandoc': '3.14'}
+        dirty = 'Slide words\n\n<div class="notes">\n\nprivate words\n\n</div>'
+        notes = [dict(slide=1, page=1, notes='checked words', cut=False)]
+        pdf = self.base_path / 'slides.pdf'
+        pdf.write_bytes(text_pdf('first slide about the voyage home'))
+        with (mock.patch.object(document_derived, 'tool_versions', return_value=(tools, versions)),
+              mock.patch.object(document_derived, 'make', return_value=Made(text='Slide words'))):
+            # A Pandoc-only pass under the previous signature left notes in an ordinary passage.
+            with (mock.patch.object(task_embedding, 'PPTX_NOTES_VERSION', 'pptx-notes-1'),
+                  mock.patch.object(document_derived, 'conversion_key', return_value=f'{identity.fingerprint}-pandoc+notes'),
+                  mock.patch.object(document_derived, 'make', return_value=Made(text=dirty))):
+                task, first = self.searchable()
+            self.assertEqual(first['done'], 1)
+            self.assertIn('private words', self.places(path)[0]['text'])
+            old = Made(pdf=str(pdf), text=dirty, notes=notes)
+            old_key = f'{identity.fingerprint}-libreoffice+pandoc+notes'
+            with Shelf(store.derived_folder(create=True)) as shelf:
+                previous = document_derived._manifest(identity.fingerprint, 'slides', versions | {'LibreOffice': '26.8'}, old)
+                shelf.publish(old_key, previous, old)
+            self.assertEqual(self.verb('searchPlan')['toDo'], {'document': 1})
+            self.assertEqual(self.rerun(task)['done'], 1)
+            rows = self.places(path)
+            self.assertEqual(sorted(row['view'] for row in rows), ['picture', 'text', 'text'])
+            self.assertEqual([row['text'] for row in rows if 'speaker-note' in row['place']], ['checked words'])
+            self.assertFalse(any('private words' in row['text'] for row in rows))
+            self.assertEqual(item_content(store, identity, keep=False), b'Slide words')
+            key = document_derived.conversion_key(identity.fingerprint, tools, path)
+            with Shelf(store.derived_folder()) as shelf:
+                self.assertEqual(shelf.read(key, 'slides.pdf', 0, 4096)[0], pdf.read_bytes())
+                self.assertEqual(shelf.notes(key, parsed=True), notes)
+                self.assertEqual(shelf.text(old_key), dirty)
+
 
 class RefusalTests(SearchBase):
     def test_sql_names_and_reserved_folders_stay_out(self):
