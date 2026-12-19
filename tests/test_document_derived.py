@@ -1,7 +1,7 @@
 """Conversions with LibreOffice and pandoc: real runs on small made-up files, and stand-ins for hangs and crashes."""
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from tests.test_vault_search import ONE, TWO, VAULT, SearchBase
+from tests.test_vault_search import ONE, TWO, VAULT, SearchBase, text_pdf
 from rag_worker import browse_api, desktop_api, desktop_inference, task_embedding, task_runner
 from rag_worker.task_input import item_parts
 from rag_worker.task_runner import find_words
@@ -1044,6 +1044,53 @@ def fixture_deck(target, source='notes-reordered-hidden.pptx', replacements=()):
             made.writestr(name, data)
     return target
 
+
+
+class NoNotePlaces(SearchBase):
+    def setUp(self):
+        super().setUp()
+        # A Pandoc-only refresh kept a PDF but no notes file. No converter is needed.
+        self.tools = Tools(None, 'pandoc')
+        self.enterContext(mock.patch.object(document_derived, 'tool_versions', return_value=(self.tools, {})))
+        self.reads = self.enterContext(mock.patch.object(document_derived, 'read_notes', wraps=document_derived.read_notes))
+
+    def deck(self, name='deck.pptx', *, with_notes=False):
+        target = self.one / name
+        with zipfile.ZipFile(PPTX_NOTES / 'notes-reordered-hidden.pptx') as source, zipfile.ZipFile(target, 'w') as out:
+            for part in source.namelist():
+                data = source.read(part)
+                if not with_notes:
+                    if part.startswith('ppt/notesSlides/'):
+                        continue
+                    data = re.sub(rb'<(?:Relationship|Override) [^>]*notesSlides/[^>]*/>', b'', data)
+                out.writestr(part, data)
+        store, identity = self.identity(f'{ONE}/{name}')
+        pdf = self.base_path / 'slides.pdf'
+        pdf.write_bytes(text_pdf('First visible slide', 'Second visible slide'))
+        made = document_tools.Made(pdf=str(pdf), text='Slide words')
+        key = document_derived.conversion_key(identity.fingerprint, self.tools, name)
+        with Shelf(store.derived_folder(create=True)) as shelf:
+            shelf.publish(key, document_derived._manifest(identity.fingerprint, 'slides', {}, made), made)
+
+    def test_no_notes_checked_once_across_rebuilds_until_notes_version_changes(self):
+        self.deck()
+        task, first = self.searchable()
+        self.assertEqual((first['done'], self.reads.call_count), (1, 1))
+        self.rebuild()  # Force indexing again, past the ordinary completed-item skip.
+        self.assertEqual(self.rerun(task)['done'], 1)
+        self.assertEqual(self.reads.call_count, 1)
+        with mock.patch.object(task_embedding, 'PPTX_NOTES_VERSION', 'next'):
+            self.assertEqual(self.rerun(task)['done'], 1)
+        self.assertEqual(self.reads.call_count, 2)
+
+    def test_changed_deck_is_read_again_and_new_notes_are_searchable(self):
+        self.deck()
+        task, first = self.searchable()
+        self.assertEqual((first['done'], self.reads.call_count), (1, 1))
+        self.deck(with_notes=True)
+        self.assertEqual(self.rerun(task)['done'], 1)
+        self.assertEqual(self.reads.call_count, 2)
+        self.assertTrue(find_words([self.place()], 'tide tables')['hits'])
 
 
 @needs_office

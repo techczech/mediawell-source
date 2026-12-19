@@ -378,7 +378,8 @@ def slides_pdf(store, identity, target_fd, tools=None):
 class _KeptSlides:
     tools: dict
     legacy: bool
-    notes: list | None  # None means the sidecar was damaged, [] means no notes
+    notes: list | None  # None requires recovery, [] needs no further check
+    unconfirmed_absence: bool
 
     def search_notes(self, store, identity, pages):
         if self.notes == []:
@@ -437,6 +438,7 @@ def _copy_kept_pdf(shelf, key, fingerprint, target_fd, *, with_notes, allow_lega
                 continue
             notes = []
             legacy = not candidate.endswith('+notes')
+            unconfirmed_absence = False
             if with_notes and not legacy and manifest.get('notes'):
                 try:
                     notes = shelf.notes(candidate, entry=entry, parsed=True)
@@ -445,6 +447,7 @@ def _copy_kept_pdf(shelf, key, fingerprint, target_fd, *, with_notes, allow_lega
             elif with_notes and candidate.endswith('-pandoc+body+notes'):
                 # Older Pandoc-only refreshes carried the PDF but silently
                 # recorded a damaged sidecar as absent.
+                unconfirmed_absence = True
                 notes = None
             with os.fdopen(shelf._open_file(candidate, _PDF_NAME, entry=entry), 'rb') as pdf:
                 size = os.fstat(pdf.fileno()).st_size
@@ -459,7 +462,7 @@ def _copy_kept_pdf(shelf, key, fingerprint, target_fd, *, with_notes, allow_lega
                         raise SourceRefused('document-unreadable')
                     os.write(target_fd, data)
                     remaining -= len(data)
-            return _KeptSlides(manifest['tools'], legacy, notes)
+            return _KeptSlides(manifest['tools'], legacy, notes, unconfirmed_absence)
         finally:
             os.close(entry)
     return None

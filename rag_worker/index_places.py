@@ -46,6 +46,7 @@ SCHEMA = (
     '''CREATE TABLE IF NOT EXISTS index_pptx_note_failures (
         space TEXT NOT NULL, path TEXT NOT NULL, fingerprint TEXT NOT NULL, version TEXT NOT NULL,
         PRIMARY KEY (space, path))''',
+    'CREATE TABLE IF NOT EXISTS index_pptx_no_notes (fingerprint TEXT PRIMARY KEY, version TEXT NOT NULL)',
     'CREATE INDEX IF NOT EXISTS index_place_input ON index_places(space, input)',
     'CREATE INDEX IF NOT EXISTS index_place_view ON index_places(space, view, path)',
 )
@@ -62,6 +63,22 @@ def item(space, path):
     with database() as db:
         row = db.execute('SELECT * FROM index_items WHERE space=? AND path=?', (space, path)).fetchone()
     return None if row is None else dict(row)
+
+
+def pptx_without_notes(fingerprint, version):
+    with database() as db:
+        return db.execute('SELECT 1 FROM index_pptx_no_notes WHERE fingerprint=? AND version=?',
+                          (fingerprint, version)).fetchone() is not None
+
+
+def remember_no_notes(fingerprint, version, last_check):
+    """A checked deck can be reused even when rebuilding the vectors or moving the file."""
+    from .embedding_space import require_places
+    with database() as db:
+        db.execute('BEGIN IMMEDIATE')
+        require_places(db, write=True)
+        last_check()
+        db.execute('INSERT OR REPLACE INTO index_pptx_no_notes VALUES(?,?)', (fingerprint, version))
 
 
 def pptx_notes_failed_in(space, identity, version):
@@ -145,6 +162,7 @@ def retire(space, keep, spared=()):
         gone = [path for path in paths if not any(path == folder or path.startswith(folder + '/') for folder in spared)]
         for table in ('index_items', 'index_places', 'index_pptx_note_failures'):
             db.executemany(f'DELETE FROM {table} WHERE space=? AND path=?', [(space, path) for path in gone])
+        db.execute('DELETE FROM index_pptx_no_notes WHERE fingerprint NOT IN (SELECT fingerprint FROM index_items)')
         db.execute('DROP TABLE kept_paths')
     return len(gone)
 

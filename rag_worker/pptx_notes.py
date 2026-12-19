@@ -175,28 +175,28 @@ def _extract(archive, pdf_pages, stopped):
             remaining_notes -= size
         notes.append({'slide': number, 'page': None if hidden else page, 'notes': '' if cut else text, 'cut': cut})
     if stopped():
-        return []
+        return None
     if page != pdf_pages:
         _log.warning('PPTX speaker notes omitted: %d visible slides but %d PDF pages', page, pdf_pages)
-        return []
+        return None
     return notes if kept else []
 
 
 def read_notes(path, pdf_pages, *, stopped=lambda: False):
-    """Read attributed notes, or return no notes if the archive or attribution fails its bounds."""
+    """Return rows, [] for a checked deck without notes, or None if the check failed."""
     try:
         with open(path, 'rb') as source:
             end = zipfile._EndRecData(source)
             if (end is None or end[zipfile._ECD_ENTRIES_TOTAL] > MAX_ENTRIES
                     or end[zipfile._ECD_SIZE] > MAX_DIRECTORY_BYTES):
-                return []
+                return None
             with zipfile.ZipFile(source) as archive:
                 members = archive.infolist()
                 if len(members) > MAX_ENTRIES or len({info.filename for info in members}) != len(members):
-                    return []
+                    return None
                 return _extract(archive, pdf_pages, stopped)
     except (OSError, ValueError, LookupError, RuntimeError, EOFError, DeflateError, zipfile.BadZipFile, expat.ExpatError):
-        return []
+        return None
 
 
 def valid_notes(found):

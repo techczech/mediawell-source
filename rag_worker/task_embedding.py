@@ -231,7 +231,7 @@ def _page_pieces(identity, pages, name, always_picture):
 
 
 @contextmanager
-def _pptx_pieces(store, identity, keep, *, try_conversion=True, on_legacy=None):
+def _pptx_pieces(store, identity, keep, *, try_conversion=True, on_legacy=None, last_check=None):
     unreadable = missing = None
     if keep and try_conversion:
         try:
@@ -257,7 +257,15 @@ def _pptx_pieces(store, identity, keep, *, try_conversion=True, on_legacy=None):
                 on_legacy(unreadable)
             ordinary = _page_pieces(identity, pages, 'slide', True)
             speaker = []
-            for row in kept.search_notes(store, identity, pages.count):
+            # Only a missing Pandoc sidecar is ambiguous. Always recover a damaged one.
+            check_absence = kept.unconfirmed_absence and last_check is not None
+            if check_absence and places.pptx_without_notes(identity.fingerprint, PPTX_NOTES_VERSION):
+                yield ordinary
+                return
+            notes = kept.search_notes(store, identity, pages.count)
+            if check_absence and notes == []:
+                places.remember_no_notes(identity.fingerprint, PPTX_NOTES_VERSION, last_check)
+            for row in notes or ():
                 if row['page'] is not None and not row['cut']:
                     slide, page = row['slide'], row['page']
                     speaker.extend(_text_pieces(identity, row['notes'], f'slide-{slide}/{places.SPEAKER_NOTE}', slide=slide, page=page))
@@ -438,7 +446,8 @@ class EmbedWork:
 
         if pptx and keep:
             tried_this_version = places.pptx_notes_failed_in(space.id, identity, attempt_version)
-            inputs = _pptx_pieces(job.store, identity, keep, try_conversion=not tried_this_version, on_legacy=old_pdf)
+            inputs = _pptx_pieces(job.store, identity, keep, try_conversion=not tried_this_version,
+                                  on_legacy=old_pdf, last_check=job.last_check)
         else:
             inputs = pieces_of(job.store, identity, keep, self._frame_seconds(job), transcript)
         with inputs as pieces:
