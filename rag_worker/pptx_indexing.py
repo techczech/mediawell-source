@@ -7,6 +7,7 @@ from . import index_places as places, pptx_notes
 from .document_derived import MissingTool, _copy_original, indexed_slides_pdf, item_text
 from .document_tools import workspace
 from .embedding_pieces import Prepared, page_pieces, signature, text_pieces
+from .slide_conversion import Sidecar
 from .source_handles import SourceRefused
 from .task_input import UNREADABLE, _NoPdf, _reading_pages, _reason_for, item_content
 from .task_models import ItemFailed
@@ -39,7 +40,7 @@ def plan(indexed_row, revision):
 def _checked_notes(job, kept, pages, save):
     """Rows, a verified empty list, or a failed read. Only a missing sidecar can use cached absence."""
     store, identity = job.store, job.identity
-    cache = save and kept.unconfirmed_absence
+    cache = save and kept.sidecar is Sidecar.ABSENT
     if cache and places.pptx_without_notes(identity.fingerprint, PPTX_NOTES_VERSION):
         return []
 
@@ -63,7 +64,7 @@ def _checked_notes(job, kept, pages, save):
 def _from_pdf(job, space, kept, pages, conversion_error):
     identity = job.identity
     slides_only = signature(identity.path, identity.fingerprint)
-    if kept.legacy:
+    if kept.sidecar is Sidecar.LEGACY:
         # A legacy PDF on its own gives no evidence of an attempted notes read.
         if conversion_error is not None:
             previous = places.pptx_notes_failed(space.id, identity, _attempt_version(), job.seen, job.last_check)
