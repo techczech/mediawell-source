@@ -129,6 +129,38 @@ def validate(operation_id):
     return snapshot
 
 
+def record_attempt(receipt):
+    """Admit exactly the reviewed row, even if readiness took a long time."""
+    validate(receipt['operation_id'])
+    with database() as db:
+        changed = db.execute("""
+            UPDATE selected_task_operations SET state='running', attempts=attempts+1
+            WHERE operation_id=:operation_id AND state=:state AND attempts=:attempts
+              AND snapshot=:snapshot AND outcome=:outcome AND attempts<3
+              AND state NOT IN ('running', 'complete', 'cancelled')
+        """, receipt)
+        if changed.rowcount != 1:
+            raise DesktopError(_PLAN_CHANGED)
+    return receipt['attempts'] + 1
+
+
+def pause_attempt(operation_id, attempt):
+    """Leave later attempts, terminal states and the worker's latest outcome alone."""
+    try:
+        row = load(operation_id)
+        if row['state'] != 'running' or row['attempts'] != attempt:
+            return
+        _receipt_snapshot(row['snapshot'])
+        _receipt_outcome(row['outcome'])
+    except DesktopError:
+        # A stopped worker can have a damaged receipt. Preserve it for inspection.
+        return
+    with database() as db:
+        db.execute("""UPDATE selected_task_operations SET state='paused'
+                      WHERE operation_id=:operation_id AND attempts=:attempts AND state='running'
+                        AND snapshot=:snapshot AND outcome=:outcome""", row)
+
+
 def transition(operation_id, state, **outcome):
     with database() as db:
         db.execute('UPDATE selected_task_operations SET state=?,outcome=? WHERE operation_id=?',
@@ -206,16 +238,16 @@ def action(manager, operation_id, action):
             if active:
                 manager.stop() if action=='cancel' else manager.pause()
             _receipt_snapshot(row['snapshot'])
-            outcome = _receipt_outcome(row['outcome'])
+            _receipt_outcome(row['outcome'])
             if action=='cancel': transition(operation_id,'cancelled',**_receipt_outcome(load(operation_id)['outcome']))
-            elif not active and row['state']=='running': transition(operation_id,'paused',**outcome)
+            elif not active and row['state']=='running': pause_attempt(operation_id, row['attempts'])
             return status(operation_id)
         snapshot = _receipt_snapshot(row['snapshot'])
-        outcome = _receipt_outcome(row['outcome'])
+        _receipt_outcome(row['outcome'])
         if action=='status':
             manager.reap()
             if snapshot.get('runtime') == runtime_binding() and row['state']=='running' and not (manager.busy() and manager.job().get('task_operation_id')==operation_id):
-                transition(operation_id,'paused',**outcome)
+                pause_attempt(operation_id, row['attempts'])
             return status(operation_id)
         active = manager.busy() and manager.job().get('task_operation_id') == operation_id
         if action not in {'start','resume'}:
@@ -225,7 +257,7 @@ def action(manager, operation_id, action):
         if row['state'] in {'complete','cancelled'} or (row['state']=='running' and active):
             return status(operation_id)
         if row['state']=='running':
-            transition(operation_id,'paused',**outcome)
+            pause_attempt(operation_id, row['attempts'])
             return status(operation_id)  # interrupted admission needs explicit resume
         if action=='start' and row['attempts']:
             return status(operation_id)  # lost start reply cannot launch another worker
@@ -235,5 +267,5 @@ def action(manager, operation_id, action):
             raise DesktopError('Wait for the current job before starting this task.')
         with inference_settings():
             snapshot=validate(operation_id)
-            manager.start('process', {'task_operation_id':operation_id,'catalogue_ids':[s['id'] for s in snapshot['sources']], 'roles':snapshot['roles']})
+            manager.start('process', snapshot['roles'], receipt=row)
         return status(operation_id)

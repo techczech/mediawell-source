@@ -385,6 +385,33 @@ class DesktopEngineTests(unittest.TestCase):
                 assert kwargs["revision"] == row["revision"] and kwargs["local_files_only"] is True
         ''')
 
+    def test_download_pause_cleanup_failure_is_retryable_before_recovery(self):
+        self.run_engine("""
+            import json
+            from unittest.mock import patch
+            from rag_worker.desktop_jobs import JobManager, DesktopError
+            manager = JobManager()
+            (DATA / 'desktop-pause-request').mkdir()
+            try:
+                with patch('subprocess.Popen') as spawn:
+                    try:
+                        manager.start('download', 'embedding')
+                    except (DesktopError, OSError):
+                        pass
+                    else:
+                        raise AssertionError('download admitted')
+                    spawn.assert_not_called()
+                saved = json.loads((DATA / 'desktop-model-embedding.json').read_text())
+                assert saved['status'] == 'error', saved
+            finally:
+                manager.close()
+            next_manager = JobManager()
+            try:
+                next_manager.claim()
+            finally:
+                next_manager.close()
+        """)
+
     def test_interrupted_job_and_download_recover_without_deleting_cache(self):
         self.run_engine('''
             from rag_worker.desktop_config import private_json

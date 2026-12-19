@@ -1,10 +1,12 @@
 """One desktop writer in an owned subprocess; recording transactions are resumable."""
 import argparse
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -42,7 +44,57 @@ def _modified(path):
     return datetime.fromtimestamp(seconds, timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
+@dataclass(frozen=True)
+class _Launch:
+    operation: str
+    payload: object
+    receipt: dict | None
+
+    def prepare(self, attempt):
+        operation, payload = self.operation, self.payload
+        args = [sys.executable, "-B", "-m", "rag_worker.desktop_jobs", operation]
+        if operation == "download":
+            args.extend(["--model", payload])
+            return args, DATA / f"desktop-model-{payload}.json", {"status": "downloading", "downloaded_bytes": 0}
+
+        marker = IDLE | {"state": "processing", "phase": "starting",
+                         "task_operation_id": None, "task_run_id": None, "task_vault_id": None,
+                         "task_name": None, "import_id": None,
+                         "import_report": read_json(DATA / JOB, {}).get("import_report", {})}
+        if self.receipt:
+            ident = self.receipt['operation_id']
+            args.extend(['--task-operation', ident])
+            marker.update(task_operation_id=ident, task_attempt=attempt)
+        if operation == "import":
+            plan = payload if isinstance(payload, dict) else {"paths": payload}
+            private_json(DATA / "desktop-import-request.json", plan)
+            marker.update(state="importing", import_id=plan.get("import_id"), import_report={})
+        if operation == "task":
+            private_json(DATA / TASK_REQUEST, payload)
+            marker.update(task_run_id=payload["run_id"], task_vault_id=payload["place"]["vault_id"],
+                          task_name=payload.get("task_name"))
+        return args, DATA / JOB, marker
+
+
+def _interrupted_job(message, owner=None):
+    from .desktop_task_plans import pause_attempt
+    from .storage import scoped_index
+    value = read_json(DATA / JOB, {})
+    saved = value.get('task_operation_id'), value.get('task_attempt')
+    # On restart only the marker survives. Reap knows the supervisor it launched.
+    ident, attempt = owner or saved
+    if isinstance(ident, str) and type(attempt) is int and 1 <= attempt <= 3:
+        # A vault-scoped request can reap the global desktop worker.
+        with scoped_index(None, DATA):
+            pause_attempt(ident, attempt)
+    if saved == (ident, attempt) and value.get("state") in {"processing", "importing", "pausing"}:
+        private_json(DATA / JOB, value | {"state": "paused", "error": message})
+
+
 class JobManager:
+    # With no selected attempt in memory, recovery uses the saved job marker.
+    _owner: tuple[str, int] | None = None
+
     def __init__(self):
         self.process = None
         self.operation = None
@@ -80,9 +132,7 @@ class JobManager:
         from .task_models import sweep_private_copies
         cleanup_extractions()
         sweep_private_copies(DATA, earlier_versions=True)     # this engine holds the lease, so no worker of any engine runs
-        value = self.job()
-        if value["state"] in {"importing", "processing", "pausing"}:
-            private_json(DATA / JOB, value | {"state": "paused", "error": "Work was interrupted. Resume processing or select import sources again."})
+        _interrupted_job("Work was interrupted. Resume processing or select import sources again.")
         for key in CATALOGUE:
             path = DATA / f"desktop-model-{key}.json"
             value = read_json(path, {})
@@ -103,13 +153,12 @@ class JobManager:
                 if value.get("status") == "downloading":
                     private_json(path, {"status": "error", "error": "Download stopped. Retry to resume."})
             else:
-                value = IDLE | read_json(DATA / JOB, {})
-                if value["state"] in {"processing", "importing", "pausing"}:
-                    private_json(DATA / JOB, value | {"state": "paused", "error": "Work stopped safely. Resume processing or reselect import sources."})
+                _interrupted_job("Work stopped safely. Resume processing or reselect import sources.", self._owner)
             if self.process.stdin and not self.process.stdin.closed:
                 self.process.stdin.close()
             self.process = None
             self.operation = None
+            self._owner = None
             # The supervisor exits only once the whole worker group has stopped, so a killed worker's copies can go.
             from .task_models import sweep_private_copies
             sweep_private_copies(DATA)
@@ -135,7 +184,7 @@ class JobManager:
                     'state': job['state'], 'phase': job.get('phase', ''),
                     'completed': job.get('completed', 0), 'queued': job.get('queued', 0)}
 
-    def start(self, operation, payload=None):
+    def start(self, operation, payload=None, *, receipt=None):
         with self.lock:
             self.require_open()
             if self.busy():
@@ -149,7 +198,7 @@ class JobManager:
                     with database() as db:
                         from .embedding_space import require_compatible
                         require_compatible(db)
-                        roles = payload["roles"] if isinstance(payload, dict) and "task_operation_id" in payload else required_processing_roles(db)
+                        roles = payload if receipt else required_processing_roles(db)
                     current = config()
                     local = [role for role in roles if route_for(current, role, transfer=True)['provider'] == 'local']
                     require_models(local)
@@ -160,50 +209,47 @@ class JobManager:
                 from .recognition_models import lookup
                 lookup(payload)
             self.require_open()
-            selected = payload if operation == 'process' and isinstance(payload, dict) and 'task_operation_id' in payload else None
-            if selected:
-                from .desktop_task_plans import validate
-                # Recheck after readiness, immediately before admission publication.
-                validate(selected['task_operation_id'])
-                with database() as db:
-                    db.execute("UPDATE selected_task_operations SET state='running',attempts=attempts+1 WHERE operation_id=?", (selected['task_operation_id'],))
-            args = [sys.executable, "-B", "-m", "rag_worker.desktop_jobs", operation]
-            if selected:
-                args.extend(['--task-operation', selected['task_operation_id']])
-            if operation == "import":
-                private_json(DATA / "desktop-import-request.json", payload if isinstance(payload, dict) else {"paths": payload})
-            if operation == "task":
-                private_json(DATA / TASK_REQUEST, payload)
-            if operation == "download":
-                self.model = payload
-                private_json(DATA / f"desktop-model-{payload}.json", {"status": "downloading", "downloaded_bytes": 0})
-                args.extend(["--model", payload])
-            else:
-                previous = self.job()
-                private_json(DATA / JOB, IDLE | {"state": "importing" if operation == "import" else "processing",
-                                               "phase": "starting", "task_operation_id": selected["task_operation_id"] if selected else None, "task_run_id": payload["run_id"] if operation == "task" else None, "task_vault_id": payload["place"]["vault_id"] if operation == "task" else None, "task_name": payload.get("task_name") if operation == "task" else None, "import_id": payload.get("import_id") if operation == "import" and isinstance(payload, dict) else None,
-                                               "import_report": {} if operation == "import" else previous.get("import_report", {})})
+            self._launch(_Launch(operation, payload, receipt))
+
+    def _launch(self, request):
+        """Hold the controller lock from final validation through supervisor handoff."""
+        from .desktop_task_plans import pause_attempt, record_attempt
+        attempt = record_attempt(request.receipt) if request.receipt else None
+        published = False
+        try:
+            args, path, marker = request.prepare(attempt)
+            private_json(path, marker)
+            published = True
             (DATA / "desktop-pause-request").unlink(missing_ok=True)
-            try:
-                child_env = os.environ.copy()
-                if operation == "download":
-                    child_env["HF_HUB_OFFLINE"] = "0"
-                self.require_open()
-                lease_fd = self.file_lock.fileno()
-                supervisor = [sys.executable, "-B", "-m", "rag_worker.desktop_supervisor", "--lease-fd", str(lease_fd), "--", *args]
-                self.process = subprocess.Popen(supervisor, env=child_env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                                stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(lease_fd,))
-                self.operation = operation
-            except Exception:
-                message = "Worker could not start. Restart the app and retry."
-                if operation == "download":
-                    private_json(DATA / f"desktop-model-{payload}.json", {"status": "error", "error": message})
-                else:
-                    private_json(DATA / JOB, IDLE | {"state": "error", "error": message})
-                if selected:
-                    with database() as db:
-                        db.execute("UPDATE selected_task_operations SET state='paused' WHERE operation_id=? AND state='running'", (selected['task_operation_id'],))
-                raise DesktopError(message) from None
+            child_env = os.environ.copy()
+            if request.operation == "download":
+                child_env["HF_HUB_OFFLINE"] = "0"
+            self.require_open()
+            lease_fd = self.file_lock.fileno()
+            supervisor = [sys.executable, "-B", "-m", "rag_worker.desktop_supervisor", "--lease-fd", str(lease_fd), "--", *args]
+            process = subprocess.Popen(supervisor, env=child_env, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(lease_fd,))
+        except Exception:
+            message = "Worker could not start. Restart the app and retry."
+            # Repair the receipt and marker independently, preserving the launch error.
+            receipt_error = None
+            if attempt is not None:
+                try:
+                    pause_attempt(request.receipt['operation_id'], attempt)
+                except sqlite3.Error as exc:
+                    receipt_error = exc
+            if published and read_json(path, {}) == marker:
+                failure = ({"status": "error"} if request.operation == "download"
+                           else marker | {"state": "error", "phase": ""})
+                try:
+                    private_json(path, failure | {"error": message})
+                except OSError:
+                    pass  # A subsequent lease holder can repair the stranded marker.
+            raise DesktopError(message) from receipt_error
+        self.process = process
+        self._owner = (marker["task_operation_id"], attempt) if attempt is not None else None
+        self.operation = request.operation
+        self.model = request.payload if request.operation == "download" else None
 
     def pause(self):
         with self.lock:
@@ -355,7 +401,9 @@ def main():
         previous = read_json(DATA / JOB, {})
         if cancelled() and fields.get("state") in {"processing", "importing"}:
             fields["state"] = "pausing"
-        value = IDLE | {"task_operation_id": previous.get("task_operation_id"), "task_run_id": previous.get("task_run_id"), "task_vault_id": previous.get("task_vault_id"), "task_name": previous.get("task_name"), "import_id": previous.get("import_id"), "import_report": previous.get("import_report", {})} | fields
+        retained = ("task_attempt", "task_operation_id", "task_run_id", "task_vault_id", "task_name", "import_id")
+        value = IDLE | {key: previous.get(key) for key in retained}
+        value = value | {"import_report": previous.get("import_report", {})} | fields
         private_json(DATA / JOB, value)
         progress(**{k: v for k, v in value.items() if k != "import_report"})
 
