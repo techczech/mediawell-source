@@ -6,6 +6,7 @@ import hashlib
 import os
 from pathlib import Path
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -91,11 +92,13 @@ def _interrupted_job(message, owner=None):
 
 
 class JobManager:
+    # With no selected attempt in memory, recovery uses the saved job marker.
+    _owner: tuple[str, int] | None = None
+
     def __init__(self):
         self.process = None
         self.operation = None
         self.model = None
-        self._owner = (None, None)
         self.lock = threading.RLock()
         self.closed = False
         DATA.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -155,7 +158,7 @@ class JobManager:
                 self.process.stdin.close()
             self.process = None
             self.operation = None
-            self._owner = (None, None)
+            self._owner = None
             # The supervisor exits only once the whole worker group has stopped, so a killed worker's copies can go.
             from .task_models import sweep_private_copies
             sweep_private_copies(DATA)
@@ -228,9 +231,13 @@ class JobManager:
                                        stderr=subprocess.DEVNULL, start_new_session=True, pass_fds=(lease_fd,))
         except Exception:
             message = "Worker could not start. Restart the app and retry."
-            # A broken marker directory must never prevent SQLite recovery.
+            # Repair the receipt and marker independently, preserving the launch error.
+            receipt_error = None
             if attempt is not None:
-                pause_attempt(request.receipt['operation_id'], attempt)
+                try:
+                    pause_attempt(request.receipt['operation_id'], attempt)
+                except sqlite3.Error as exc:
+                    receipt_error = exc
             if published and read_json(path, {}) == marker:
                 failure = ({"status": "error"} if request.operation == "download"
                            else marker | {"state": "error", "phase": ""})
@@ -238,9 +245,9 @@ class JobManager:
                     private_json(path, failure | {"error": message})
                 except OSError:
                     pass  # A subsequent lease holder can repair the stranded marker.
-            raise DesktopError(message) from None
+            raise DesktopError(message) from receipt_error
         self.process = process
-        self._owner = (marker.get("task_operation_id"), attempt)
+        self._owner = (marker["task_operation_id"], attempt) if attempt is not None else None
         self.operation = request.operation
         self.model = request.payload if request.operation == "download" else None
 

@@ -344,7 +344,55 @@ class SelectedFoundationTests(unittest.TestCase):
             manager.close()
         """)
 
-    def test_failed_worker_start_can_be_retried_at_once(self):
+    def test_fresh_manager_reaps_using_the_saved_attempt(self):
+        self.isolated("""
+        op = t.plan(['A'])['operationId']
+        with s.database() as db:
+            db.execute("UPDATE selected_task_operations SET state='running', attempts=1 WHERE operation_id=?", (op,))
+        marker = s.DATA / j.JOB
+        j.private_json(marker, {'state': 'processing', 'task_operation_id': op, 'task_attempt': 1})
+        manager = j.JobManager()
+        try:
+            manager.reap()
+            assert t.load(op)['state'] == 'running'
+            manager.process = MagicMock(stdin=None)
+            manager.process.poll.return_value = 1
+            manager.operation = 'process'
+            manager.reap()
+            assert manager.process is None
+            assert t.load(op)['state'] == 'paused'
+            assert json.loads(marker.read_text())['state'] == 'paused'
+        finally:
+            manager.close()
+        """)
+
+    def test_failed_receipt_repair_keeps_launch_error_and_repairs_marker(self):
+        self.isolated("""
+        import sqlite3
+        op = t.plan(['A'])['operationId']
+        with s.database() as db:
+            db.execute('''CREATE TRIGGER refuse_pause BEFORE UPDATE ON selected_task_operations
+                          WHEN NEW.state='paused' BEGIN SELECT RAISE(ABORT, 'pause failed'); END''')
+        manager = j.JobManager()
+        try:
+            with (patch.object(j, 'require_models'),
+                  patch('rag_worker.desktop_inference.test_connection', return_value={'ok': True}),
+                  patch.object(j.subprocess, 'Popen', side_effect=OSError('lost spawn'))):
+                try:
+                    t.action(manager, op, 'start')
+                except DesktopError as exc:
+                    assert str(exc).startswith('Worker could not start')
+                    assert isinstance(exc.__cause__, sqlite3.IntegrityError)
+                else:
+                    raise AssertionError('failed launch accepted')
+            marker = json.loads((s.DATA / j.JOB).read_text())
+            assert marker['state'] == 'error' and marker['error'].startswith('Worker could not start')
+            assert manager.process is None
+        finally:
+            manager.close()
+        """)
+
+    def test_failed_worker_start_can_be_resumed_at_once(self):
         self.isolated('''
         op=t.plan(['A'])['operationId']; manager=j.JobManager(); fake=MagicMock(); fake.poll.return_value=None
         model=s.DATA/'desktop-model-embedding.json'
