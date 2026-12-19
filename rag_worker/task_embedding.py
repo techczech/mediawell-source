@@ -59,7 +59,7 @@ MAX_FRAMES = 4096           # the most frames ingestion keeps for one recording
 MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
 SAMPLE_PLACES = 32          # of one item in a sample
 VERSION = 'places-1'        # how items are cut into places: a new value re-embeds everything
-PPTX_NOTES_VERSION = 'pptx-notes-1'  # upgrade PPTX items on their next explicit run
+PPTX_NOTES_VERSION = 'pptx-notes-2'  # upgrade PPTX items on their next explicit run
 NO_TRANSCRIPT = 'This recording has no transcript yet, so there is nothing to search in it. Transcribe it first.'
 TOO_MANY_PLACES = 'This item is too long to search in one piece.'
 NOT_A_PICTURE = 'This picture could not be read.'
@@ -232,12 +232,13 @@ def _page_pieces(identity, pages, name, always_picture):
 
 @contextmanager
 def _pptx_pieces(store, identity, keep, *, try_conversion=True, on_legacy=None):
-    unreadable = None
+    unreadable = missing = None
     if keep and try_conversion:
         try:
             item_text(store, identity, 'slides', keep=True, record=False)
         except MissingTool as error:
-            raise ItemFailed(str(error)) from None
+            # A kept PDF can still supply places without any converter.
+            missing = str(error)
         except SourceRefused as error:
             if error.reason != 'document-unreadable':    # a PDF alone can still be indexed
                 raise ItemFailed(_reason_for(error)) from None
@@ -269,6 +270,8 @@ def _pptx_pieces(store, identity, keep, *, try_conversion=True, on_legacy=None):
                         speaker.extend(_text_pieces(identity, row['notes'], f'slide-{slide}/{places.SPEAKER_NOTE}', slide=slide, page=page))
             yield ordinary + speaker
     except _NoPdf:
+        if missing:
+            raise ItemFailed(missing) from None
         if unreadable is not None or not try_conversion:
             raise ItemFailed(UNREADABLE) from None
         yield _text_pieces(identity, item_content(store, identity, keep, record=False).decode())

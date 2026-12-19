@@ -953,6 +953,8 @@ class Plain(unittest.TestCase):
         with workspace('.pptx') as space:
             shutil.copyfile(PPTX_NOTES / 'notes-reordered-hidden.pptx', space.input)
             made = make(space, 'slides', '.pptx', Tools(None, PANDOC))
+            again = make(space, 'slides', '.pptx', Tools(None, PANDOC))
+            self.assertEqual(again.text, made.text)
         self.assertIn('Harbour opening words', made.text)
         self.assertIn('Lighthouse words', made.text)
         self.assertNotIn('NOTE-', made.text)

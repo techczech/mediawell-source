@@ -390,49 +390,77 @@ def _copy_slides_pdf(store, identity, target_fd, tools, *, with_notes=False, on_
     except FileNotFoundError:
         return None
     with shelf:
-        # A read-only sample can rely on a prepared PDF from before notes were kept.
-        earlier = key.replace('+body', '')
-        for candidate in dict.fromkeys((key, earlier, earlier.removesuffix('+notes'))):
-            try:
-                entry = shelf._open_entry(candidate)
-            except OSError:
+        result = _copy_kept_pdf(shelf, key, identity.fingerprint, target_fd, with_notes=with_notes)
+    if result is None:
+        return None
+    candidate, notes = result
+    if notes:
+        stamp = store.file_key(identity.path)
+        if (store.identify(identity.path).fingerprint != identity.fingerprint
+                or store.file_key(identity.path) != stamp):
+            raise SourceRefused('changed')
+    if on_legacy is not None and key.endswith('+notes') and not candidate.endswith('+notes'):
+        on_legacy()
+    return notes
+
+
+def _copy_kept_pdf(shelf, key, fingerprint, target_fd, *, with_notes, allow_legacy=True):
+    """Use one entry for both PDF and notes. A text-only entry must not hide a kept PDF."""
+    earlier = key.replace('+body', '')
+    keys = [key, earlier]
+    if key.endswith('+notes'):
+        if not key.startswith(f'{fingerprint}-libreoffice'):
+            # This Mac lacks LibreOffice, but the vault may have travelled with its slides.
+            keys.extend(f'{fingerprint}-{suffix}+notes' for suffix in
+                        ('libreoffice+pandoc+body', 'libreoffice+pandoc', 'libreoffice', 'pandoc+body', 'pandoc'))
+        if allow_legacy:
+            keys += [k.removesuffix('+notes') for k in keys if '+body' not in k]
+    for candidate in dict.fromkeys(keys):
+        try:
+            entry = shelf._open_entry(candidate)
+        except OSError:
+            continue
+        try:
+            manifest = shelf.manifest(candidate, fingerprint, entry=entry)
+            if manifest is None or manifest['format'] != 'slides' or not manifest['pdf']:
                 continue
-            try:
-                manifest = shelf.manifest(candidate, identity.fingerprint, entry=entry)
-                if manifest is None:
+            notes = []
+            if with_notes and candidate.endswith('+notes') and manifest.get('notes'):
+                try:
+                    notes = shelf.notes(candidate, entry=entry, parsed=True)
+                except OSError:
+                    pass    # a damaged sidecar cannot supply attribution
+            with os.fdopen(shelf._open_file(candidate, _PDF_NAME, entry=entry), 'rb') as pdf:
+                size = os.fstat(pdf.fileno()).st_size
+                if size > PDF_MAX:
+                    raise SourceRefused('too-large')
+                if not size:
                     continue
-                if not manifest['pdf']:
-                    return None
-                notes = []
-                if with_notes and candidate.endswith('+notes') and manifest.get('notes'):
-                    try:
-                        notes = shelf.notes(candidate, entry=entry, parsed=True)
-                    except OSError:
-                        pass    # a damaged sidecar cannot supply attribution
-                with os.fdopen(shelf._open_file(candidate, _PDF_NAME, entry=entry), 'rb') as pdf:
-                    size = os.fstat(pdf.fileno()).st_size
-                    if size > PDF_MAX:
-                        raise SourceRefused('too-large')
-                    if not size:
-                        return None
-                    remaining = size
-                    while remaining:
-                        data = pdf.read(min(remaining, 1024 * 1024))
-                        if not data:
-                            raise SourceRefused('document-unreadable')
-                        os.write(target_fd, data)
-                        remaining -= len(data)
-                if notes:
-                    stamp = store.file_key(identity.path)
-                    if (store.identify(identity.path).fingerprint != identity.fingerprint
-                            or store.file_key(identity.path) != stamp):
-                        raise SourceRefused('changed')
-                if on_legacy is not None and key.endswith('+notes') and not candidate.endswith('+notes'):
-                    on_legacy()
-                return notes
-            finally:
-                os.close(entry)
+                remaining = size
+                while remaining:
+                    data = pdf.read(min(remaining, 1024 * 1024))
+                    if not data:
+                        raise SourceRefused('document-unreadable')
+                    os.write(target_fd, data)
+                    remaining -= len(data)
+            return candidate, notes
+        finally:
+            os.close(entry)
     return None
+
+
+def _keep_slides(shelf, space, key, fingerprint, made):
+    """Carry forward a checked pair when Pandoc alone refreshed the text.
+    Never promote a pre-notes PDF to a completed notes conversion."""
+    if made.pdf is None and key.endswith('+body+notes'):
+        path = os.path.join(space.folder, 'kept.pdf')
+        try:
+            with open(path, 'xb') as target:
+                found = _copy_kept_pdf(shelf, key, fingerprint, target.fileno(), with_notes=True, allow_legacy=False)
+        except (OSError, SourceRefused):
+            return  # a broken cached PDF cannot invalidate freshly converted text
+        if found is not None:
+            made.pdf, made.notes = path, found[1]
 
 
 def _convert_item(store, identity, fmt, suffix, tools, versions, shelf, key, lock, deadline):
@@ -449,6 +477,8 @@ def _convert_item(store, identity, fmt, suffix, tools, versions, shelf, key, loc
         with open(space.input, 'rb') as stream:
             check_source(stream.read(HEAD_BYTES), suffix)
         made = _made(space, fmt, suffix, tools, identity.fingerprint, lock, deadline=deadline)
+        if shelf is not None:
+            _keep_slides(shelf, space, key, identity.fingerprint, made)
         manifest = _manifest(identity.fingerprint, fmt, versions, made)
         if shelf is not None:
             shelf.publish(key, manifest, made)
@@ -662,6 +692,7 @@ class Conversions:
                             raise SourceRefused('changed')
                         handle.ensure_unchanged()
                     made = _made(space, fmt, suffix, tools, fingerprint, self._lock_path or lock_in(self._cache_root), cancelled, self._deadline)
+                    _keep_slides(shelf, space, key, fingerprint, made)
                     manifest = _manifest(fingerprint, fmt, versions, made)
                     shelf.publish(key, manifest, made, lambda: self._still_wanted(job, location))
                     manifest = shelf.manifest(key, fingerprint) or manifest
