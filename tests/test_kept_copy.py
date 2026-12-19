@@ -6,13 +6,15 @@ import hashlib
 import json
 from pathlib import Path
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 import wave
 
 from PIL import Image
 
-from rag_worker import kept_copy
+from rag_worker import browse_api, kept_copy
 from rag_worker.vault_record import ItemIdentity, RecordStore
 from tests.test_task_runner import Base, ONE, TWO, spec, write
 
@@ -459,6 +461,95 @@ class KeptCopyTests(Base):
         self.assertEqual((copied / aside).read_bytes(), b'kept edit')
         self.assertEqual(sorted(path.name for path in copied.glob('*edited copy*')), [aside])
         self.assertEqual(digests(self.one), self.before)
+
+    def close_engine_part_way(self, start, step, at):
+        """Close the engine's browse side while its copy is inside call number `at` of `step`."""
+        jobs, reached, calls = kept_copy.CopyJobs(), threading.Event(), []
+        real = getattr(kept_copy, step)
+
+        def held(*args, **options):
+            calls.append(args)
+            if len(calls) == at:
+                reached.set()
+                # Where a quit finds it: the step finishes, but only after close has asked the copy to stop.
+                jobs.cancelled.wait(5)
+            return real(*args, **options)
+
+        with mock.patch.object(kept_copy, step, side_effect=held), mock.patch.object(kept_copy, 'jobs', jobs):
+            start(jobs)
+            self.assertTrue(reached.wait(10))
+            browse_api.close()
+        # Read at once: after this the engine's process ends and takes the thread with it.
+        left = [path.name for path in (self.support / 'kept-copies').glob('.pending-*')]
+        self.assertEqual(left, [], 'the closed engine left a stage behind')
+        self.assertEqual([thread for thread in threading.enumerate() if thread.name == 'multiwell-kept-copy'], [])
+        self.assertEqual(len(calls), at)
+        with self.assertRaisesRegex(kept_copy.CopyError, 'closing'):
+            start(jobs)
+        self.assertEqual(digests(self.one), self.source_now)
+
+    def finish(self, start):
+        """The next engine is a new process, so it has a new job holder."""
+        jobs = kept_copy.CopyJobs()
+        start(jobs)
+        jobs.thread.join(30)
+        self.assertEqual(jobs.status(ONE)['state'], 'complete', jobs.status(ONE))
+
+    def test_closing_the_engine_stops_a_new_copy_and_clears_its_stage(self):
+        source, support, self.source_now = identity(self.one), identity(self.support), digests(self.one)
+        start = lambda jobs: jobs.start(source, support, ONE)
+        self.close_engine_part_way(start, 'copy_one', 2)
+        self.assertEqual(list((self.support / 'kept-copies').iterdir()), [])
+        self.finish(start)
+        self.assertEqual(digests(self.support / 'kept-copies' / ONE / 'files'), self.source_now)
+
+    def test_closing_the_engine_stops_an_update_between_files_and_keeps_the_copy_whole(self):
+        source, support = identity(self.one), identity(self.support)
+        kept = kept_copy.copy_folder(source, support, TWO, lambda _: None)
+        copied = Path(kept['path'])
+        for name in self.before:
+            write(copied, name, f'kept edit of {name}')
+            write(self.one, name, f'new {name}')
+        self.source_now = digests(self.one)
+        edited = digests(copied)
+        start = lambda jobs: jobs.start(source, support, ONE, kept=(TWO, kept))
+        self.close_engine_part_way(start, 'copy_one', 2)  # nothing installed yet
+        self.assertEqual(digests(copied), edited)
+
+        self.close_engine_part_way(start, 'install_item', 2)  # two files in, the rest untouched
+        now = digests(copied)
+        installed = [name for name in self.before if now[name] == self.source_now[name]]
+        self.assertEqual(len(installed), 2)
+        self.assertEqual({name: now[name] for name in self.before if name not in installed},
+                         {name: edited[name] for name in self.before if name not in installed})
+        self.assertTrue(all((copied / (name + '.md')).is_file() for name in installed))
+        kept_copy.remove_copy(support, TWO, kept, check_only=True)  # no file is left linked to its saved edit
+
+        self.finish(start)
+        self.assertEqual({name: digests(copied)[name] for name in self.before}, self.source_now)
+        self.assertEqual({path.read_text() for path in copied.rglob('*(edited copy)*') if path.suffix != '.md'},
+                         {f'kept edit of {name}' for name in self.before})
+
+    def test_close_gives_up_on_a_copy_that_will_not_stop(self):
+        release, entered = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def stuck(*_args, **_options):
+            entered.set()
+            release.wait(30)
+            raise kept_copy.CopyError('Interrupted')
+
+        jobs = kept_copy.CopyJobs()
+        with mock.patch.object(kept_copy, 'copy_one', side_effect=stuck):
+            jobs.start(identity(self.one), identity(self.support), ONE)
+            self.assertTrue(entered.wait(10))
+            began = time.monotonic()
+            jobs.close(timeout=.1)
+            self.assertLess(time.monotonic() - began, 5)
+            self.assertTrue(jobs.thread.is_alive())
+            release.set()
+            jobs.thread.join(30)
+        self.assertEqual(list((self.support / 'kept-copies').iterdir()), [])
 
 
 class KeptCopyStageTests(unittest.TestCase):
