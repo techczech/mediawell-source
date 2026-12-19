@@ -23,6 +23,20 @@ class DesktopEngineTests(unittest.TestCase):
                                     text=True, capture_output=True, timeout=40)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_denied_group_probe_still_checks_for_live_descendants(self):
+        import errno
+        from unittest.mock import patch
+        from rag_worker.desktop_supervisor import group_running
+
+        with patch("os.killpg", side_effect=PermissionError(errno.EPERM, "Operation not permitted")), \
+                patch("subprocess.run") as ps:
+            ps.return_value.stdout = "42 Z+\n42 S\n"
+            self.assertTrue(group_running(42))
+            ps.return_value.stdout = "42 Z+\n43 S\n"
+            self.assertFalse(group_running(42))
+            ps.side_effect = OSError("ps unavailable")
+            self.assertTrue(group_running(42))
+
     def check_owned_descendant(self, abrupt):
         self.run_engine("ABRUPT = " + repr(abrupt) + "\n" + textwrap.dedent('''
             import contextlib, json, os, signal, subprocess, sys, time

@@ -1,5 +1,6 @@
 """Keep the controller lease until its worker group has stopped, even after parent SIGKILL."""
 import argparse
+import errno
 import os
 import select
 import signal
@@ -13,6 +14,10 @@ def group_running(pgid):
         os.killpg(pgid, 0)
     except ProcessLookupError:
         return False
+    except PermissionError as exc:
+        # macOS can return EPERM as a group exits. Check ps before releasing the lease.
+        if exc.errno != errno.EPERM:
+            raise
     # Orphaned zombies may await the OS reaper, but cannot execute or retain file locks.
     try:
         result = subprocess.run(["/bin/ps", "-A", "-o", "pgid=,stat="],
