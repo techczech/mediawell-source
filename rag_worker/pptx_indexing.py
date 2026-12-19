@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import os
 
-from . import index_places as places, pptx_notes
+from . import document_derived, index_places as places, pptx_notes
 from .document_derived import MissingTool, _copy_original, indexed_slides_pdf, item_text
 from .document_tools import workspace
 from .embedding_pieces import Prepared, page_pieces, signature, text_pieces
@@ -21,8 +21,8 @@ class Retained:
     count: int
 
 
-def _attempt_version():
-    return f"{PPTX_NOTES_VERSION}:{os.environ.get('SESSION_SEARCH_VERSION', '0.1.0')}"
+def _attempt_version(tools):
+    return f"{PPTX_NOTES_VERSION}:{os.environ.get('SESSION_SEARCH_VERSION', '0.1.0')}:{tools.signature}"
 
 
 def _complete(path, fingerprint):
@@ -32,9 +32,11 @@ def _complete(path, fingerprint):
 def plan(indexed_row, revision):
     """True if the deck needs work. Listing uses the indexed fingerprint for an unchanged
     size and date. A run supplies the fingerprint it verified. Neither check opens the deck."""
-    return (indexed_row is None or indexed_row['fingerprint'] != revision
-            or (indexed_row['notes_failed_in'] != _attempt_version()
-                and indexed_row['signature'] != _complete(indexed_row['path'], revision)))
+    if indexed_row is None or indexed_row['fingerprint'] != revision:
+        return True
+    if indexed_row['signature'] == _complete(indexed_row['path'], revision):
+        return False
+    return indexed_row['notes_failed_in'] != _attempt_version(document_derived.find_tools())
 
 
 def _checked_notes(job, kept, pages, save):
@@ -61,13 +63,13 @@ def _checked_notes(job, kept, pages, save):
     return rows
 
 
-def _from_pdf(job, space, kept, pages, conversion_error):
+def _from_pdf(job, space, kept, pages, conversion_error, attempt):
     identity = job.identity
     slides_only = signature(identity.path, identity.fingerprint)
     if kept.sidecar is Sidecar.LEGACY:
         # A legacy PDF on its own gives no evidence of an attempted notes read.
         if conversion_error is not None:
-            previous = places.pptx_notes_failed(space.id, identity, _attempt_version(), job.seen, job.last_check)
+            previous = places.pptx_notes_failed(space.id, identity, attempt, job.seen, job.last_check)
             if previous is not None:
                 raise ItemFailed(_reason_for(conversion_error))
         return Prepared(page_pieces(identity, pages, 'slide', True), slides_only)
@@ -76,7 +78,7 @@ def _from_pdf(job, space, kept, pages, conversion_error):
     rows = _checked_notes(job, kept, pages.count, space is not None)
     if rows is None:
         if space is not None:
-            previous = places.pptx_notes_failed(space.id, identity, _attempt_version(), job.seen, job.last_check)
+            previous = places.pptx_notes_failed(space.id, identity, attempt, job.seen, job.last_check)
             if previous is not None and previous['has_notes']:
                 return Retained(previous['places'])
         return Prepared(pieces, slides_only)
@@ -93,11 +95,13 @@ def prepare(job, space):
     """Yield Prepared or Retained, or raise ItemFailed. Keep pages open for lazy pictures.
     A sample (space is None) can read the shelf but cannot publish a conversion or an attempt."""
     store, identity = job.store, job.identity
-    tried = space is not None and places.pptx_notes_failed_in(space.id, identity, _attempt_version())
+    tools = document_derived.find_tools()
+    attempt = _attempt_version(tools)
+    tried = space is not None and places.pptx_notes_failed_in(space.id, identity, attempt)
     conversion_error = missing = None
     if space is not None and not tried:
         try:
-            item_text(store, identity, 'slides', keep=True, record=False)
+            item_text(store, identity, 'slides', keep=True, tools=tools, record=False)
         except MissingTool as error:
             missing = str(error)
         except SourceRefused as error:
@@ -109,13 +113,13 @@ def prepare(job, space):
 
     def fill(descriptor):
         nonlocal kept
-        kept = indexed_slides_pdf(store, identity, descriptor)
+        kept = indexed_slides_pdf(store, identity, descriptor, tools=tools)
         if kept is None:
             raise _NoPdf
 
     try:
         with _reading_pages(fill) as pages:
-            yield _from_pdf(job, space, kept, pages, conversion_error)
+            yield _from_pdf(job, space, kept, pages, conversion_error, attempt)
     except _NoPdf:
         if missing:
             raise ItemFailed(missing) from None

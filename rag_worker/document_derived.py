@@ -38,6 +38,7 @@ a sample writes nothing.
 """
 import base64
 from collections import OrderedDict, deque
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import errno
@@ -180,6 +181,24 @@ class Shelf:
         except (OSError, ValueError, RecursionError):
             return None
         return found if valid_manifest(found, fingerprint) else None
+
+    @contextmanager
+    def open_slide_pdf(self, key, fingerprint):
+        """Keep the manifest, PDF and any notes tied to one entry, even across a rename."""
+        try:
+            entry = self._open_entry(key)
+        except OSError:
+            yield None
+            return
+        try:
+            manifest = self.manifest(key, fingerprint, entry=entry)
+            if not manifest or manifest['format'] != 'slides' or not manifest['pdf']:
+                yield None
+                return
+            with os.fdopen(self._open_file(key, _PDF_NAME, entry=entry), 'rb') as pdf:
+                yield entry, manifest, pdf
+        finally:
+            os.close(entry)
 
     def read(self, key, name, offset, length, *, entry=None):
         """(bytes, size) of one file of a conversion."""

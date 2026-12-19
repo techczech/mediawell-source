@@ -2,7 +2,7 @@
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from tests.test_vault_search import ONE, TWO, VAULT, SEARCH_TASK, SearchBase, text_pdf
-from rag_worker import browse_api, desktop_api, desktop_inference, index_places, pptx_indexing, pptx_notes, task_runner
+from rag_worker import browse_api, desktop_api, desktop_inference, index_places, pptx_indexing, pptx_notes, task_embedding, task_runner
 from rag_worker.storage import database
 from rag_worker.task_input import item_parts
 from rag_worker.task_runner import find_words
@@ -1143,6 +1143,35 @@ class NoNotePlaces(DeckSearch):
         self.assertEqual(self.make_searchable()['done'], 1)
         self.assertEqual(self.reads.call_count, 1)
         self.check_results('Second visible slide', notes=True)
+
+    def test_generic_pieces_refuse_powerpoint_even_with_a_saved_pdf(self):
+        self.deck('deck.PPTX', with_notes=True)
+        store, identity = self.identity(f'{ONE}/deck.PPTX')
+        with self.assertRaisesRegex(ValueError, 'pptx_indexing'):
+            with task_embedding.pieces_of(store, identity, False, None, None):
+                self.fail('PowerPoint bypassed the notes rules')
+
+    def test_installing_libreoffice_allows_one_more_failed_notes_attempt(self):
+        self.deck(with_notes=True)
+        self.reads.return_value = None
+        converted = document_tools.Made(pdf=str(self.base_path / 'slides.pdf'), text='Slide words')
+        with (mock.patch.object(document_derived, 'find_tools', return_value=self.tools) as tools,
+              mock.patch.object(document_derived, 'tool_versions', side_effect=lambda found: (found, {})),
+              mock.patch.object(document_derived, 'make', return_value=converted) as convert):
+            self.assertEqual(self.make_searchable()['done'], 1)
+            self.planned(0)
+            self.assertEqual(self.make_searchable()['skipped'], 1)
+            self.assertEqual(self.reads.call_count, 1)
+            convert.assert_not_called()
+
+            tools.return_value = Tools('soffice', 'pandoc')
+            self.planned(1)
+            self.assertEqual(self.make_searchable()['done'], 1)
+            self.planned(0)
+            self.assertEqual(self.make_searchable()['skipped'], 1)
+            self.assertEqual(self.reads.call_count, 2)
+            convert.assert_called_once()
+            self.check_results('Second visible slide', notes=False)
 
     def test_failed_notes_read_is_tried_once_per_deck_and_version(self):
         self.deck()
