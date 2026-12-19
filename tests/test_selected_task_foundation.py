@@ -193,6 +193,157 @@ class SelectedFoundationTests(unittest.TestCase):
         finally: manager.process=None; manager.close()
         ''')
 
+    def test_failed_admission_pauses_before_status_and_resume_launches_once(self):
+        for fault in ('marker', 'pause', 'spawn'):
+            with self.subTest(fault=fault):
+                self.isolated(f'fault = {fault!r}\n' + textwrap.dedent("""
+                    import os
+                    from contextlib import ExitStack
+                    # Give the real worker indexed input so it needs no model or network.
+                    run(t.plan(['A'])['operationId'])
+                    op = t.plan(['A'])['operationId']
+                    manager = j.JobManager()
+                    marker = s.DATA / j.JOB
+                    previous = {'state': 'idle', 'import_report': {'added': 3}}
+                    j.private_json(marker, previous)
+                    pause = s.DATA / 'desktop-pause-request'
+                    replace = os.replace
+                    def publish(source, target):
+                        if target == marker:
+                            raise OSError('cannot publish marker')
+                        return replace(source, target)
+                    try:
+                        with ExitStack() as stack:
+                            stack.enter_context(patch.object(j, 'require_models'))
+                            stack.enter_context(patch('rag_worker.desktop_inference.test_connection', return_value={'ok': True}))
+                            spawn = stack.enter_context(patch.object(j.subprocess, 'Popen', wraps=j.subprocess.Popen))
+                            with ExitStack() as failures:
+                                if fault == 'marker':
+                                    failures.enter_context(patch.object(os, 'replace', side_effect=publish))
+                                elif fault == 'pause':
+                                    pause.mkdir()
+                                else:
+                                    spawn.side_effect = OSError('cannot spawn')
+                                try:
+                                    t.action(manager, op, 'start')
+                                except (DesktopError, OSError) as exc:
+                                    error = exc
+                                else:
+                                    raise AssertionError('failed admission accepted')
+
+                            row = t.load(op)
+                            saved = json.loads(marker.read_text())
+                            assert (row['state'], row['attempts']) == ('paused', 1), (row['state'], row['attempts'], saved)
+                            assert isinstance(error, DesktopError), error
+                            if fault == 'marker':
+                                assert saved == previous
+                            else:
+                                assert saved['state'] == 'error' and saved['import_report'] == previous['import_report']
+                            assert manager.process is None and spawn.call_count == int(fault == 'spawn')
+                            if fault == 'pause':
+                                pause.rmdir()
+                            spawn.side_effect = None
+                            spawn.reset_mock()
+                            assert t.action(manager, op, 'start')['state'] == 'paused'
+                            spawn.assert_not_called()
+                            t.action(manager, op, 'resume')
+                            t.action(manager, op, 'start')
+                            if manager.process is not None:
+                                manager.process.wait(timeout=15)
+                            manager.reap()
+                            assert t.load(op)['state'] == 'complete', t.load(op)['state']
+                            assert t.action(manager, op, 'start')['attempts'] == 2
+                            spawn.assert_called_once()
+                            assert 'rag_worker.desktop_supervisor' in spawn.call_args.args[0]
+                    finally:
+                        manager.close()
+                """))
+
+    def test_failed_spawn_does_not_reconcile_a_replacement_attempt(self):
+        self.isolated("""
+        op = t.plan(['A'])['operationId']
+        manager = j.JobManager()
+        replacement = {'state': 'processing', 'task_operation_id': op, 'task_attempt': 2}
+        def supersede(*args, **kwargs):
+            with s.database() as db:
+                db.execute('UPDATE selected_task_operations SET attempts=2 WHERE operation_id=?', (op,))
+            j.private_json(s.DATA / j.JOB, replacement)
+            raise OSError('lost spawn')
+        try:
+            with (patch.object(j, 'require_models'),
+                  patch('rag_worker.desktop_inference.test_connection', return_value={'ok': True}),
+                  patch.object(j.subprocess, 'Popen', side_effect=supersede)):
+                try:
+                    t.action(manager, op, 'start')
+                except DesktopError:
+                    pass
+            assert t.load(op)['state'] == 'running' and t.load(op)['attempts'] == 2
+            assert json.loads((s.DATA / j.JOB).read_text()) == replacement
+        finally:
+            manager.close()
+        """)
+
+    def test_damaged_receipt_still_stops_real_owner_without_rewriting_it(self):
+        self.isolated("""
+        import sys
+        manager = j.JobManager()
+        op = t.plan(['A'])['operationId']
+        popen = j.subprocess.Popen
+        def hold_worker(command, **kwargs):
+            # Keep the real supervisor and lease. Only replace its workload.
+            worker = command.index('--') + 1
+            return popen(command[:worker] + [sys.executable, '-c', 'import time; time.sleep(60)'], **kwargs)
+        try:
+            with (patch.object(j, 'require_models'),
+                  patch('rag_worker.desktop_inference.test_connection', return_value={'ok': True}),
+                  patch.object(j.subprocess, 'Popen', side_effect=hold_worker)):
+                t.action(manager, op, 'start')
+            owner = manager.process
+            assert owner.poll() is None
+            with s.database() as db:
+                db.execute("UPDATE selected_task_operations SET outcome='{' WHERE operation_id=?", (op,))
+            before = t.load(op)
+            try:
+                t.action(manager, op, 'cancel')
+            except DesktopError:
+                pass
+            else:
+                raise AssertionError('damaged receipt accepted')
+            assert owner.poll() is not None and manager.process is None
+            assert t.load(op) == before, t.load(op)['state']
+        finally:
+            manager.close()
+        """)
+
+    def test_reap_and_restart_pause_only_the_interrupted_attempt(self):
+        self.isolated("""
+        op = t.plan(['A'])['operationId']
+        manager = j.JobManager()
+        exited = MagicMock()
+        exited.poll.return_value = 1
+        try:
+            with (patch.object(j, 'require_models'),
+                  patch('rag_worker.desktop_inference.test_connection', return_value={'ok': True}),
+                  patch.object(j.subprocess, 'Popen', return_value=exited)):
+                t.action(manager, op, 'start')
+                manager.reap()
+                assert t.load(op)['state'] == 'paused'
+                t.action(manager, op, 'resume')
+            with s.database() as db:
+                db.execute("UPDATE selected_task_operations SET attempts=3 WHERE operation_id=?", (op,))
+            replacement = {'state': 'processing', 'task_operation_id': op, 'task_attempt': 3}
+            j.private_json(s.DATA / j.JOB, replacement)
+            manager.reap()
+            assert t.load(op)['state'] == 'running'
+            assert json.loads((s.DATA / j.JOB).read_text()) == replacement
+            manager.close()
+            manager = j.JobManager()
+            manager.claim()
+            assert t.load(op)['state'] == 'paused'
+        finally:
+            manager.close()
+        """)
+
     def test_failed_worker_start_can_be_retried_at_once(self):
         self.isolated('''
         op=t.plan(['A'])['operationId']; manager=j.JobManager(); fake=MagicMock(); fake.poll.return_value=None
