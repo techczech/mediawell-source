@@ -211,6 +211,45 @@ class CheckedMediaTests(unittest.TestCase):
             self.wav.unlink();self.wav.write_bytes(data)
             self.assertEqual(ask().status_code,409)
 
+    def test_disconnect_during_open_stops_the_checksum_and_closes_the_source(self):
+        import threading
+        from rag_worker.checked_playback import CheckedPlayback
+        from rag_worker import source_handles as sh
+
+        reads, sent = [], []
+        release = threading.Event()
+        real = sh._pread
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            reading = asyncio.Event()
+
+            def read(fd, length, offset):
+                reads.append((fd, offset))
+                if len(reads) == 1:
+                    loop.call_soon_threadsafe(reading.set)
+                    release.wait(2)
+                return real(fd, length, offset)
+
+            async def receive():
+                await reading.wait()
+                loop.call_soon(release.set)
+                return {'type': 'http.disconnect'}
+
+            async def send(message):
+                sent.append(message)
+
+            with patch.object(sh, '_pread', read):
+                await CheckedPlayback('audio', 'audio/wav', 'bytes=10-29')(
+                    {'type': 'http', 'asgi': {'spec_version': '2.0'}}, receive, send)
+
+        asyncio.run(run())
+        # Even the read for EOF would mean the hash carried on after the disconnect.
+        self.assertEqual([offset for _, offset in reads], [0])
+        self.assertFalse(any(message.get('body') for message in sent))
+        with self.assertRaises(OSError):
+            os.fstat(reads[0][0])
+
     def test_disconnect_closes_checked_handle(self):
         from rag_worker.checked_playback import CheckedPlayback
         from rag_worker import source_handles as sh
