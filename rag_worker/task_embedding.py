@@ -196,6 +196,8 @@ def _image(store, identity):
 @contextmanager
 def pieces_of(store, identity, keep, frame_seconds, transcript):
     """The places of an item, in order, with whatever they read from held open."""
+    if _pptx(identity):
+        raise ValueError('Use pptx_indexing.prepare for PowerPoint slides and speaker notes.')
     kind = identity.kind
     if kind == 'pdf':
         with open_pdf(store, identity) as pages:

@@ -3,7 +3,7 @@
 Only a sample can reuse pre-notes Markdown. A PDF can outlive its text, but a
 pre-notes PDF must never become evidence of a notes read. Search owns retries.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum, auto
 import os
 from typing import Literal, TYPE_CHECKING
@@ -42,6 +42,8 @@ class Refresh:
 
 def _key(fingerprint, tools, name):
     notes = '+notes' if os.path.splitext(name)[1].lower() == '.pptx' else ''
+    # Earlier Pandoc slide conversions may include notes in text.md. Keep
+    # their PDFs available without reusing that text in the reader or a task.
     body = '+body' if tools.pandoc else ''
     return f'{fingerprint}-{tools.signature}{body}{notes}'
 
@@ -97,32 +99,25 @@ def _evidence(shelf, key, entry, manifest):
 def _copy_pdf(shelf, key, fingerprint, target_fd, *, with_notes, allow_legacy=True):
     """Keep the same directory open for the manifest, sidecar and PDF even across a rename."""
     for candidate in _pdf_keys(key, fingerprint, allow_legacy):
-        try:
-            entry = shelf._open_entry(candidate)
-        except OSError:
-            continue
-        try:
-            manifest = shelf.manifest(candidate, fingerprint, entry=entry)
-            if manifest is None or manifest['format'] != 'slides' or not manifest['pdf']:
+        with shelf.open_slide_pdf(candidate, fingerprint) as opened:
+            if opened is None:
                 continue
+            entry, manifest, pdf = opened
             evidence, notes = (_evidence(shelf, candidate, entry, manifest) if with_notes
                                else (Sidecar.UNCHECKED, None))
-            with os.fdopen(shelf._open_file(candidate, 'slides.pdf', entry=entry), 'rb') as pdf:
-                size = os.fstat(pdf.fileno()).st_size
-                if size > PDF_MAX:
-                    raise SourceRefused('too-large')
-                if not size:
-                    continue
-                remaining = size
-                while remaining:
-                    data = pdf.read(min(remaining, 1024 * 1024))
-                    if not data:
-                        raise SourceRefused('document-unreadable')
-                    os.write(target_fd, data)
-                    remaining -= len(data)
+            size = os.fstat(pdf.fileno()).st_size
+            if size > PDF_MAX:
+                raise SourceRefused('too-large')
+            if not size:
+                continue
+            remaining = size
+            while remaining:
+                data = pdf.read(min(remaining, 1024 * 1024))
+                if not data:
+                    raise SourceRefused('document-unreadable')
+                os.write(target_fd, data)
+                remaining -= len(data)
             return KeptPDF(manifest['tools'], evidence, notes)
-        finally:
-            os.close(entry)
     return None
 
 
@@ -138,7 +133,7 @@ def publish(conversion: Refresh, still_wanted=None):
         except (OSError, SourceRefused):
             found = None  # a broken cached PDF cannot invalidate freshly converted text
         if found is not None:
-            made.pdf, made.notes = path, found.notes
+            made = replace(made, pdf=path, notes=found.notes)
             if 'LibreOffice' in found.tools:
                 versions = versions | {'LibreOffice': found.tools['LibreOffice']}
     return shelf.finish(key, fingerprint, 'slides', versions, made, still_wanted)
