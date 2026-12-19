@@ -267,7 +267,7 @@ def _pptx_pieces(store, identity, keep, *, try_conversion=True, on_incomplete=No
             notes = kept.search_notes(store, identity, pages.count)
             if notes is None and on_incomplete is not None:
                 # Keep the slides searchable without marking the notes as indexed.
-                on_incomplete(None)
+                on_incomplete(None, read_failed=True)
             if check_absence and notes == []:
                 places.remember_no_notes(identity.fingerprint, PPTX_NOTES_VERSION, last_check)
             for row in notes or ():
@@ -438,16 +438,21 @@ class EmbedWork:
         keep = not sample
         attempt_version = _notes_attempt_version()
 
-        def incomplete_notes(error):
-            nonlocal signature
+        retained = None
+
+        def incomplete_notes(error, *, read_failed=False):
+            nonlocal signature, retained
             signature = _signature(identity.path, identity.fingerprint)
+            if error is None and not read_failed:
+                return  # A legacy PDF alone says nothing about an attempted read.
+            previous = places.pptx_notes_failed(space.id, identity, attempt_version, job.seen, job.last_check)
+            if previous is None:
+                return
             if error is not None:
-                places.pptx_notes_failed(space.id, identity, attempt_version, job.seen, job.last_check)
-                row = places.item(space.id, identity.path)
-                if row is not None and row['fingerprint'] == identity.fingerprint:
-                    # Its old places still describe these bytes. Keep them and
-                    # report the failed upgrade instead of publishing a new signature.
-                    raise ItemFailed(_reason_for(error)) from None
+                raise ItemFailed(_reason_for(error)) from None
+            if previous['has_notes']:
+                # Keep the last complete set of slides and notes together.
+                retained = previous['places']
 
         if pptx and keep:
             tried_this_version = places.pptx_notes_failed_in(space.id, identity, attempt_version)
@@ -456,6 +461,8 @@ class EmbedWork:
         else:
             inputs = pieces_of(job.store, identity, keep, self._frame_seconds(job), transcript)
         with inputs as pieces:
+            if retained is not None:
+                return {'places': retained, 'seconds': None}
             prepared = time.monotonic()
             if len(pieces) > MAX_PLACES:
                 raise ItemFailed(TOO_MANY_PLACES)
