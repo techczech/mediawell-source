@@ -59,7 +59,7 @@ MAX_FRAMES = 4096           # the most frames ingestion keeps for one recording
 MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
 SAMPLE_PLACES = 32          # of one item in a sample
 VERSION = 'places-1'        # how items are cut into places: a new value re-embeds everything
-PPTX_NOTES_VERSION = 'pptx-notes-2'  # upgrade PPTX items on their next explicit run
+PPTX_NOTES_VERSION = 'pptx-notes-3'  # retry decks previously indexed with a damaged notes file
 NO_TRANSCRIPT = 'This recording has no transcript yet, so there is nothing to search in it. Transcribe it first.'
 TOO_MANY_PLACES = 'This item is too long to search in one piece.'
 NOT_A_PICTURE = 'This picture could not be read.'
@@ -243,31 +243,24 @@ def _pptx_pieces(store, identity, keep, *, try_conversion=True, on_legacy=None):
             if error.reason != 'document-unreadable':    # a PDF alone can still be indexed
                 raise ItemFailed(_reason_for(error)) from None
             unreadable = error
-    notes = []
-    legacy = False
-
-    def old_pdf():
-        nonlocal legacy
-        legacy = True
+    kept = None
 
     def fill(descriptor):
-        checked = indexed_slides_pdf(store, identity, descriptor, on_legacy=old_pdf)
-        if checked is None:
+        nonlocal kept
+        kept = indexed_slides_pdf(store, identity, descriptor)
+        if kept is None:
             raise _NoPdf
-        notes.extend(checked)
 
     try:
         with _reading_pages(fill) as pages:
-            if legacy and on_legacy is not None:
+            if kept.legacy and on_legacy is not None:
                 on_legacy(unreadable)
             ordinary = _page_pieces(identity, pages, 'slide', True)
-            visible = [row for row in notes if row['page'] is not None]
             speaker = []
-            if len(visible) == pages.count:
-                for row in visible:
-                    if not row['cut']:
-                        slide, page = row['slide'], row['page']
-                        speaker.extend(_text_pieces(identity, row['notes'], f'slide-{slide}/{places.SPEAKER_NOTE}', slide=slide, page=page))
+            for row in kept.search_notes(store, identity, pages.count):
+                if row['page'] is not None and not row['cut']:
+                    slide, page = row['slide'], row['page']
+                    speaker.extend(_text_pieces(identity, row['notes'], f'slide-{slide}/{places.SPEAKER_NOTE}', slide=slide, page=page))
             yield ordinary + speaker
     except _NoPdf:
         if missing:
