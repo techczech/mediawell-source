@@ -281,6 +281,8 @@ def conversion_key(fingerprint, tools, name):
 
 
 def _manifest(fingerprint, fmt, versions, made):
+    # 'notes' records only whether we publish notes.json. A missing file
+    # cannot distinguish an empty deck from a failed read, even on older shelves.
     return {'schema_version': 2, 'fingerprint': fingerprint, 'format': fmt, 'tools': versions, 'made_at': _now(),
             'pdf': made.pdf is not None, 'text': made.text is not None, 'truncated': made.cut, 'notes': bool(made.notes),
             'sheets': [{'name': name} for name, _text in made.sheets]}
@@ -444,9 +446,9 @@ def _copy_kept_pdf(shelf, key, fingerprint, target_fd, *, with_notes, allow_lega
                     notes = shelf.notes(candidate, entry=entry, parsed=True)
                 except OSError:
                     notes = None
-            elif with_notes and candidate.endswith('-pandoc+body+notes'):
-                # Older Pandoc-only refreshes carried the PDF but silently
-                # recorded a damaged sidecar as absent.
+            elif with_notes and not legacy:
+                # LibreOffice may have failed to read the notes, or a Pandoc
+                # refresh may have carried the PDF without its damaged sidecar.
                 unconfirmed_absence = True
                 notes = None
             with os.fdopen(shelf._open_file(candidate, _PDF_NAME, entry=entry), 'rb') as pdf:

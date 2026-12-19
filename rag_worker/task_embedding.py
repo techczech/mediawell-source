@@ -59,7 +59,9 @@ MAX_FRAMES = 4096           # the most frames ingestion keeps for one recording
 MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
 SAMPLE_PLACES = 32          # of one item in a sample
 VERSION = 'places-1'        # how items are cut into places: a new value re-embeds everything
-PPTX_NOTES_VERSION = 'pptx-notes-3'  # retry decks previously indexed with a damaged notes file
+# Bumping this invalidates saved no-notes records and retries indexed decks.
+# Bump whenever what counts as a note changes, e.g. how ambiguous notes links are handled.
+PPTX_NOTES_VERSION = 'pptx-notes-4'  # retry decks whose conversion may have missed notes
 NO_TRANSCRIPT = 'This recording has no transcript yet, so there is nothing to search in it. Transcribe it first.'
 TOO_MANY_PLACES = 'This item is too long to search in one piece.'
 NOT_A_PICTURE = 'This picture could not be read.'
@@ -231,7 +233,7 @@ def _page_pieces(identity, pages, name, always_picture):
 
 
 @contextmanager
-def _pptx_pieces(store, identity, keep, *, try_conversion=True, on_legacy=None, last_check=None):
+def _pptx_pieces(store, identity, keep, *, try_conversion=True, on_incomplete=None, last_check=None):
     unreadable = missing = None
     if keep and try_conversion:
         try:
@@ -253,16 +255,19 @@ def _pptx_pieces(store, identity, keep, *, try_conversion=True, on_legacy=None, 
 
     try:
         with _reading_pages(fill) as pages:
-            if kept.legacy and on_legacy is not None:
-                on_legacy(unreadable)
+            if kept.legacy and on_incomplete is not None:
+                on_incomplete(unreadable)
             ordinary = _page_pieces(identity, pages, 'slide', True)
             speaker = []
-            # Only a missing Pandoc sidecar is ambiguous. Always recover a damaged one.
+            # Only reuse a checked absence for a missing sidecar. Always recover a damaged one.
             check_absence = kept.unconfirmed_absence and last_check is not None
             if check_absence and places.pptx_without_notes(identity.fingerprint, PPTX_NOTES_VERSION):
                 yield ordinary
                 return
             notes = kept.search_notes(store, identity, pages.count)
+            if notes is None and on_incomplete is not None:
+                # Keep the slides searchable without marking the notes as indexed.
+                on_incomplete(None)
             if check_absence and notes == []:
                 places.remember_no_notes(identity.fingerprint, PPTX_NOTES_VERSION, last_check)
             for row in notes or ():
@@ -433,7 +438,7 @@ class EmbedWork:
         keep = not sample
         attempt_version = _notes_attempt_version()
 
-        def old_pdf(error):
+        def incomplete_notes(error):
             nonlocal signature
             signature = _signature(identity.path, identity.fingerprint)
             if error is not None:
@@ -447,7 +452,7 @@ class EmbedWork:
         if pptx and keep:
             tried_this_version = places.pptx_notes_failed_in(space.id, identity, attempt_version)
             inputs = _pptx_pieces(job.store, identity, keep, try_conversion=not tried_this_version,
-                                  on_legacy=old_pdf, last_check=job.last_check)
+                                  on_incomplete=incomplete_notes, last_check=job.last_check)
         else:
             inputs = pieces_of(job.store, identity, keep, self._frame_seconds(job), transcript)
         with inputs as pieces:

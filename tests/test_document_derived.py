@@ -1178,6 +1178,30 @@ class NoteFind(SearchBase):
 
 @needs_office
 class NotePlaces(SearchBase):
+    def test_index_retries_a_failed_libreoffice_notes_read(self):
+        deck = fixture_deck(self.one / 'deck.pptx')
+        store, identity = self.identity(f'{ONE}/{deck.name}')
+        with (mock.patch('rag_worker.pdf_pages.prepared_page_count', return_value=1),
+              self.assertLogs('rag_worker.pptx_notes', 'WARNING') as logged):
+            text = item_text(store, identity, 'slides', keep=True, record=False)
+        self.assertIn('2 visible slides but 1 PDF pages', logged.output[0])
+        self.assertNotIn('NOTE-', text)
+
+        with mock.patch.object(document_derived, 'make', side_effect=AssertionError('Converted twice')):
+            # The first index also fails to read the notes. Keep the slides searchable
+            # and retry the original deck on an ordinary run, without a rebuild.
+            with mock.patch.object(document_derived, 'read_notes', return_value=None):
+                task, first = self.searchable()
+            self.assertEqual(first['done'], 1)
+            self.assertTrue(find_words([self.place()], 'Lighthouse')['hits'])
+            self.assertFalse(find_words([self.place()], 'tide tables')['hits'])
+            self.assertEqual(self.rerun(task)['done'], 1)
+            hits = find_words([self.place()], 'tide tables')['hits']
+            self.assertEqual([hit['place'] for hit in hits],
+                             [{'kind': 'speaker-note', 'slide': 1, 'page': 1, 'passage': 1}])
+            self.assertNotIn(b'NOTE-', item_parts(store, identity).words)
+            self.assertEqual(self.rerun(task)['skipped'], 1)
+
     @needs_pandoc
     def test_pandoc_refresh_records_the_converter_of_the_kept_pdf(self):
         deck = fixture_deck(self.one / 'deck.pptx')
