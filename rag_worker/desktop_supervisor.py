@@ -33,6 +33,10 @@ def signal_group(pgid, sig):
         os.killpg(pgid, sig)
     except ProcessLookupError:
         pass
+    except PermissionError as exc:
+        # macOS can deny signals to an exiting group. stop_group still checks for survivors.
+        if exc.errno != errno.EPERM:
+            raise
 
 
 def stop_group(worker, grace=4):
