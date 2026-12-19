@@ -315,7 +315,7 @@ class Presentations(Samples):
         self.assertEqual(answer['state'], 'ready', answer)
         self.assertGreater(answer['notesBytes'], 0)
         self.assertEqual({file.name: file.read_bytes() for file in old.iterdir()}, old_bytes)
-        sidecar = shelf_path / (old_key + '+notes') / 'notes.json'
+        sidecar = shelf_path / document_derived.conversion_key(identity.fingerprint, tools, name) / 'notes.json'
         notes = json.loads(sidecar.read_bytes())
 
         app = FastAPI()
@@ -948,6 +948,48 @@ with t.workspace('.ppt') as space:
 
 
 class Plain(unittest.TestCase):
+    @needs_pandoc
+    def test_pandoc_only_keeps_slide_words_separate_from_notes(self):
+        with workspace('.pptx') as space:
+            shutil.copyfile(PPTX_NOTES / 'notes-reordered-hidden.pptx', space.input)
+            made = make(space, 'slides', '.pptx', Tools(None, PANDOC))
+        self.assertIn('Harbour opening words', made.text)
+        self.assertIn('Lighthouse words', made.text)
+        self.assertNotIn('NOTE-', made.text)
+        self.assertIsNone(made.notes)
+
+    def test_old_pandoc_slide_text_is_replaced_on_the_next_task(self):
+        tools = Tools(None, 'pandoc')
+        versions = {'pandoc': '3.14'}
+        old = 'Harbour opening words\n\n<div class="notes">\n\nprivate note\n\n</div>\n'
+        clean = 'Harbour opening words'
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source, record = root / 'source', root / 'record'
+            source.mkdir()
+            record.mkdir()
+            shutil.copyfile(PPTX_NOTES / 'notes-reordered.pptx', source / 'deck.pptx')
+            store = RecordStore.for_vault(record, {FOLDER_ID: source})
+            self.addCleanup(store.close)
+            identity = store.identify(f'{FOLDER_ID}/deck.pptx')
+            key = f'{identity.fingerprint}-pandoc+notes'
+            made = document_tools.Made(text=old)
+            manifest = document_derived._manifest(identity.fingerprint, 'slides', versions, made)
+            with Shelf(store.derived_folder(create=True)) as shelf:
+                shelf.publish(key, manifest, made)
+                shelf.publish(key.removesuffix('+notes'), manifest, made)
+            previous = store.create(identity)
+            previous.add_machine_revision(FIELD_TEXT, old, model='pandoc 3.14', instruction_version='conversion-1',
+                                          input_digest=identity.fingerprint)
+            store.save(previous)
+            with (mock.patch.object(document_derived, 'tool_versions', return_value=(tools, versions)),
+                  mock.patch.object(document_derived, 'make', return_value=document_tools.Made(text=clean))):
+                self.assertEqual(item_text(store, identity, 'slides'), clean)
+                self.assertEqual(item_text(store, identity, 'slides', keep=True), clean)
+            entry = store.load(identity.path).machine_entry(FIELD_TEXT)
+            self.assertEqual(entry['active']['text'], clean)
+            self.assertEqual(entry['earlier'][0]['text'], old)
+
     def test_a_pandoc_that_hangs_is_treated_as_not_there(self):
         with tempfile.TemporaryDirectory() as folder:
             real = os.path.realpath(folder)
@@ -1173,14 +1215,12 @@ class NotePlaces(SearchBase):
         def explicit_pass():
             return self.work(self.verb('makeSearchable')['runId'])
 
-        conversion_key = document_derived.conversion_key
-
         def legacy_signature(_work, job, _transcript):
             return hashlib.sha256(json.dumps(['places-1', job.identity.fingerprint, 'deck', None, None]).encode()).hexdigest()
 
         with (mock.patch.object(task_embedding.EmbedWork, '_signature', legacy_signature),
               mock.patch.object(document_derived, 'conversion_key',
-                                side_effect=lambda *args: conversion_key(*args).removesuffix('+notes'))):
+                                side_effect=lambda fingerprint, tools, name: f'{fingerprint}-{tools.signature}')):
             self.assertEqual(explicit_pass()['done'], 1)
         old_places = self.places(path)
         self.assertTrue(old_places)

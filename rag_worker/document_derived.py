@@ -274,7 +274,10 @@ def private_cache(root):
 
 def conversion_key(fingerprint, tools, name):
     notes = '+notes' if os.path.splitext(name)[1].lower() == '.pptx' else ''
-    return f'{fingerprint}-{tools.signature}{notes}'
+    # Earlier Pandoc slide conversions may include notes in text.md. Keep
+    # their PDFs available without reusing that text in the reader or a task.
+    body = '+body' if tools.pandoc and document_format(os.path.basename(name)) == 'slides' else ''
+    return f'{fingerprint}-{tools.signature}{body}{notes}'
 
 
 def _manifest(fingerprint, fmt, versions, made):
@@ -298,7 +301,8 @@ def keep_in_record(store, identity, manifest, shelf, key, last_check=None):
         record = store.load(identity.path) or store.create(identity)
         if record.meta['fingerprint'] != identity.fingerprint:
             return False
-        marks = dict(model=tool_label(manifest['tools']) or 'unknown tool', instruction_version=CONVERSION, input_digest=identity.fingerprint)
+        version = 'conversion-2' if manifest['format'] == 'slides' and 'pandoc' in manifest['tools'] else CONVERSION
+        marks = dict(model=tool_label(manifest['tools']) or 'unknown tool', instruction_version=version, input_digest=identity.fingerprint)
         known = {'source': identity.path, 'tools': manifest['tools'], 'truncated': manifest['truncated']}
         changed = [record.add_machine_revision(name, text, **marks, extra={**known, **extra}) for name, text, extra in entries if text]
         if not any(changed):
@@ -334,9 +338,15 @@ def item_text(store, identity, fmt, keep=False, tools=None, lock=None, deadline=
         shelf = None
     try:
         manifest = shelf.manifest(key, identity.fingerprint) if shelf else None
-        if manifest is None and shelf and (not keep or required) and key.endswith('+notes'):
-            key = key.removesuffix('+notes')
-            manifest = shelf.manifest(key, identity.fingerprint)
+        if manifest is None and shelf and not keep and key.endswith('+notes'):
+            # Older samples may have only a pre-notes conversion. Reuse its
+            # words only when they contain no Pandoc speaker-note blocks.
+            legacy = key.removesuffix('+notes').removesuffix('+body')
+            previous = shelf.manifest(legacy, identity.fingerprint)
+            if previous and previous['text']:
+                text = shelf.text(legacy)
+                if '<div class="notes">' not in text:
+                    return text
         if manifest is None:
             if required:
                 raise MissingTool(required)
@@ -381,8 +391,8 @@ def _copy_slides_pdf(store, identity, target_fd, tools, *, with_notes=False, on_
         return None
     with shelf:
         # A read-only sample can rely on a prepared PDF from before notes were kept.
-        keys = (key, key.removesuffix('+notes')) if key.endswith('+notes') else (key,)
-        for candidate in keys:
+        earlier = key.replace('+body', '')
+        for candidate in dict.fromkeys((key, earlier, earlier.removesuffix('+notes'))):
             try:
                 entry = shelf._open_entry(candidate)
             except OSError:
@@ -417,7 +427,7 @@ def _copy_slides_pdf(store, identity, target_fd, tools, *, with_notes=False, on_
                     if (store.identify(identity.path).fingerprint != identity.fingerprint
                             or store.file_key(identity.path) != stamp):
                         raise SourceRefused('changed')
-                if on_legacy is not None and candidate != key:
+                if on_legacy is not None and key.endswith('+notes') and not candidate.endswith('+notes'):
                     on_legacy()
                 return notes
             finally:
