@@ -123,17 +123,18 @@ class ConvertTests(unittest.TestCase):
         return any(not line.split(maxsplit=1)[0].startswith('Z') and line.split(maxsplit=1)[1:] == [f'sleep {seconds}'] for line in listed.splitlines() if line.strip())
 
     def test_killing_a_worker_outright_takes_its_conversion_with_it(self):
-        _supervisor, worker = self._converting_under_a_supervisor(61.37)
+        supervisor, worker = self._converting_under_a_supervisor(61.37)
         os.kill(worker, signal.SIGKILL)  # no `finally` runs in the worker
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline and self._alive(61.37):
             time.sleep(.05)
         self.assertFalse(self._alive(61.37), 'the converter outlived a hard-killed worker')
+        self.assertEqual(supervisor.wait(timeout=15), 0)
 
     def test_stopping_a_job_takes_its_conversion_with_it(self):
         supervisor, _worker = self._converting_under_a_supervisor(61.41)
         supervisor.stdin.close()  # how JobManager.stop asks
-        supervisor.wait(timeout=15)
+        self.assertEqual(supervisor.wait(timeout=15), 0)
         self.assertFalse(self._alive(61.41), 'the supervisor returned with the converter alive')
 
     def test_a_worker_conversion_past_its_deadline_kills_the_converter_not_the_worker(self):

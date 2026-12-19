@@ -23,6 +23,46 @@ class DesktopEngineTests(unittest.TestCase):
                                     text=True, capture_output=True, timeout=40)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_denied_group_probe_still_checks_for_live_descendants(self):
+        import errno
+        from unittest.mock import patch
+        from rag_worker.desktop_supervisor import group_running
+
+        with patch("os.killpg", side_effect=PermissionError(errno.EPERM, "Operation not permitted")), \
+                patch("subprocess.run") as ps:
+            ps.return_value.stdout = "42 Z+\n42 S\n"
+            self.assertTrue(group_running(42))
+            ps.return_value.stdout = "42 Z+\n43 S\n"
+            self.assertFalse(group_running(42))
+            ps.side_effect = OSError("ps unavailable")
+            self.assertTrue(group_running(42))
+
+    def test_denied_shutdown_signals_keep_lease_until_group_stops(self):
+        self.run_engine('''
+            import errno, os, signal
+            from unittest.mock import call, patch
+            from rag_worker import desktop_supervisor as supervisor
+
+            lease = os.open(os.devnull, os.O_RDONLY)
+            def running(pgid):
+                os.fstat(lease)  # The lease must still be open at every check.
+                return next(states)
+
+            states = iter([True, True, False])
+            with (
+                patch("subprocess.Popen") as spawn,
+                patch("os.killpg", side_effect=PermissionError(errno.EPERM, "Operation not permitted")) as send,
+                patch.object(supervisor, "group_running", running),
+                patch("time.monotonic", side_effect=[0, 0, 5]),  # expire grace after one check
+                patch("os.close", wraps=os.close) as close,
+            ):
+                spawn.return_value.pid = 42
+                spawn.return_value.poll.return_value = 0
+                supervisor.supervise(["worker"], lease)
+                assert send.call_args_list == [call(42, signal.SIGTERM), call(42, signal.SIGKILL), call(42, signal.SIGKILL)]
+                close.assert_called_once_with(lease)
+        ''')
+
     def check_owned_descendant(self, abrupt):
         self.run_engine("ABRUPT = " + repr(abrupt) + "\n" + textwrap.dedent('''
             import contextlib, json, os, signal, subprocess, sys, time
