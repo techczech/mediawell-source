@@ -39,6 +39,7 @@ PNG = b'\x89PNG\r\n\x1a\n' + b'made-up picture'
 class Recorder(ThreadingHTTPServer):
     """A server that writes down every connection, whatever comes of it."""
     daemon_threads = True
+    NO_REPLY = object()
 
     def __init__(self, reply=None):
         self.connections, self.requests, self.reply, self.closed = 0, [], reply or self.answer, False
@@ -51,7 +52,10 @@ class Recorder(ThreadingHTTPServer):
             def respond(self):
                 body = self.rfile.read(int(self.headers.get('content-length') or 0))
                 outer.requests.append({'method': self.command, 'path': self.path, 'headers': dict(self.headers.items()), 'body': body})
-                status, value, *extra = outer.reply(self)
+                response = outer.reply(self)
+                if response is Recorder.NO_REPLY:
+                    return
+                status, value, *extra = response
                 data = value if isinstance(value, bytes) else json.dumps(value).encode()
                 self.send_response(status)
                 for name, text in (extra[0] if extra else {}).items():

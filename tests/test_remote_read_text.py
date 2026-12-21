@@ -290,8 +290,9 @@ class RemoteReadText(fixture.PolyscriptorFixture):
 
         def reply(_handler):
             if status is None:
+                # The client closes the connection at its deadline, before release.
                 release.wait(5)
-                return 503, b''
+                return Recorder.NO_REPLY
             return status, {'error': 'private provider error'}
 
         service = Recorder(reply)
