@@ -14,6 +14,7 @@ import json
 import secrets
 import sqlite3
 import stat
+import threading
 
 from .storage import CATALOGUE, database, index_root
 from .vault_record import _now
@@ -26,9 +27,11 @@ SCHEMA = (
     '''CREATE TABLE IF NOT EXISTS task_runs (
         id TEXT PRIMARY KEY, task_id TEXT NOT NULL, mode TEXT NOT NULL, state TEXT NOT NULL, reason TEXT,
         plan TEXT NOT NULL, planned INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, finished_at TEXT)''',
+    'CREATE INDEX IF NOT EXISTS task_run_task_mode ON task_runs(task_id, mode)',
     '''CREATE TABLE IF NOT EXISTS task_run_items (
         run_id TEXT NOT NULL REFERENCES task_runs(id), seq INTEGER NOT NULL, candidate INTEGER NOT NULL,
         path TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', reason TEXT, result TEXT,
+        attempt INTEGER, page INTEGER, source_revision TEXT,
         PRIMARY KEY (run_id, seq, candidate))''',
     'CREATE INDEX IF NOT EXISTS task_run_item_state ON task_run_items(run_id, state)',
     'CREATE TABLE IF NOT EXISTS task_pdf_counts (path TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, pages INTEGER NOT NULL)',
@@ -41,7 +44,10 @@ SCHEMA = (
     'CREATE TABLE IF NOT EXISTS task_send_asks (run_id TEXT PRIMARY KEY, nonce TEXT NOT NULL, binding TEXT NOT NULL, state TEXT NOT NULL, left_out TEXT NOT NULL, at TEXT NOT NULL)',
     '''CREATE TABLE IF NOT EXISTS task_send_items (
         run_id TEXT NOT NULL, seq INTEGER NOT NULL, candidate INTEGER NOT NULL, path TEXT NOT NULL, kind TEXT NOT NULL,
-        source TEXT NOT NULL, model TEXT NOT NULL, fingerprint TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0, content_digest TEXT, PRIMARY KEY (run_id, seq, candidate))''',
+        source TEXT NOT NULL, model TEXT NOT NULL, fingerprint TEXT NOT NULL, sent INTEGER NOT NULL DEFAULT 0, content_digest TEXT,
+        page_scope TEXT, image_id TEXT, job_id TEXT, submission_rejected INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (run_id, seq, candidate))''',
+    'CREATE INDEX IF NOT EXISTS task_send_run_sent ON task_send_items(run_id, sent)',
 )
 ACTIVE = ('starting', 'running', 'preparing')
 RESUMABLE = ('queued', 'paused', 'waiting')
@@ -50,45 +56,82 @@ MEASURES_KEPT = 50
 BASELINE = ''   # the row in task_seen that says a task's baseline has been taken
 
 
+_ENSURED = {}
+_ENSURE_LIMIT = 512
+_ENSURE_LOCK = threading.Lock()
+
+
+def _database_key():
+    # storage.database always opens this file. If it disappears, never cache that connection.
+    try:
+        path = (index_root() / CATALOGUE).resolve()
+        info = path.stat()
+    except OSError:
+        return None
+    return path, info.st_dev, info.st_ino
+
+
 @contextmanager
 def _db():
-    with database() as db:
-        for statement in SCHEMA:
-            db.execute(statement)
-        if not any(column['name'] == 'content_digest' for column in db.execute('PRAGMA table_info(task_send_items)')):
-            db.execute('ALTER TABLE task_send_items ADD COLUMN content_digest TEXT')
-        columns = {column['name'] for column in db.execute('PRAGMA table_info(task_send_items)')}
-        if 'submission_rejected' not in columns:
-            db.execute('BEGIN IMMEDIATE')
-            columns = {column['name'] for column in db.execute('PRAGMA table_info(task_send_items)')}
-            for column, declaration in (
-                ('page_scope', 'TEXT'), ('image_id', 'TEXT'), ('job_id', 'TEXT'),
-                ('submission_rejected', 'INTEGER NOT NULL DEFAULT 0'),
-            ):
-                if column not in columns:
-                    db.execute(f'ALTER TABLE task_send_items ADD COLUMN {column} {declaration}')
-            db.commit()
-        if not any(column['name'] == 'attempt' for column in db.execute('PRAGMA table_info(task_run_items)')):
-            _add_attempts(db)
-        if not any(column['name'] == 'page' for column in db.execute('PRAGMA table_info(task_run_items)')):
-            db.execute('BEGIN IMMEDIATE')
-            if not any(column['name'] == 'page' for column in db.execute('PRAGMA table_info(task_run_items)')):
-                db.execute('ALTER TABLE task_run_items ADD COLUMN page INTEGER')
-                db.execute('ALTER TABLE task_run_items ADD COLUMN source_revision TEXT')
-            db.execute('COMMIT')
-        if _has_comparison_slot(db):
-            db.execute('BEGIN IMMEDIATE')
-            if _has_comparison_slot(db):
-                # A sample view cannot survive an upgrade. Keep its readings and discard its old raster.
-                db.execute('DROP TABLE task_comparison_page')
-                db.execute(COMPARISON_PAGE)
-            db.commit()
-        db.execute('CREATE INDEX IF NOT EXISTS task_run_item_attempt ON task_run_items(attempt)')
+    with ExitStack() as stack:
+        # Include the first switch to WAL on a new file, but never hold the lock across a caller's work.
+        with _ENSURE_LOCK:
+            db = stack.enter_context(database())
+            key = _database_key()
+            version = db.execute('PRAGMA schema_version').fetchone()[0]
+            if key is None or not version or _ENSURED.get(key) != version:
+                _ENSURED.pop(key, None)
+                version = _ensure_version(db)
+                if key is not None and version and key == _database_key():
+                    if len(_ENSURED) >= _ENSURE_LIMIT:
+                        _ENSURED.pop(next(iter(_ENSURED)))
+                    _ENSURED[key] = version
         yield db
 
 
-def _has_comparison_slot(db):
-    return any(column['name'] == 'slot' for column in db.execute('PRAGMA table_info(task_comparison_page)'))
+def _ensure_version(db):
+    # A cold reader of a current ledger can still read while the worker is writing.
+    db.execute('BEGIN')
+    try:
+        _ensure(db)
+    except sqlite3.OperationalError as error:
+        if getattr(error, 'sqlite_errorname', '') not in ('SQLITE_BUSY', 'SQLITE_BUSY_SNAPSHOT'):
+            raise
+        # Another process wrote while we needed to upgrade. Take the writer slot and recheck.
+        db.rollback()
+        db.execute('BEGIN IMMEDIATE')
+        _ensure(db)
+    # Capture the version we actually checked before another process can change it.
+    version = db.execute('PRAGMA schema_version').fetchone()[0]
+    db.commit()
+    return version
+
+
+def _ensure(db):
+    for statement in SCHEMA:
+        db.execute(statement)
+    columns = {column['name'] for column in db.execute('PRAGMA table_info(task_send_items)')}
+    for column, declaration in (
+        ('content_digest', 'TEXT'), ('page_scope', 'TEXT'), ('image_id', 'TEXT'), ('job_id', 'TEXT'),
+        ('submission_rejected', 'INTEGER NOT NULL DEFAULT 0'),
+    ):
+        if column not in columns:
+            db.execute(f'ALTER TABLE task_send_items ADD COLUMN {column} {declaration}')
+
+    columns = {column['name'] for column in db.execute('PRAGMA table_info(task_run_items)')}
+    if 'attempt' not in columns:
+        db.execute('ALTER TABLE task_run_items ADD COLUMN attempt INTEGER')
+        db.execute(BACKFILL_ATTEMPTS)
+    if 'page' not in columns:
+        db.execute('ALTER TABLE task_run_items ADD COLUMN page INTEGER')
+    if 'source_revision' not in columns:
+        db.execute('ALTER TABLE task_run_items ADD COLUMN source_revision TEXT')
+    db.execute('CREATE INDEX IF NOT EXISTS task_run_item_attempt ON task_run_items(attempt)')
+
+    if any(column['name'] == 'slot' for column in db.execute('PRAGMA table_info(task_comparison_page)')):
+        # A sample view cannot survive an upgrade. Keep its readings and discard its old raster.
+        db.execute('DROP TABLE task_comparison_page')
+        db.execute(COMPARISON_PAGE)
 
 
 # `attempt` rises each time an item settles. Pending items have no attempt. An index from before it
@@ -102,14 +145,6 @@ BACKFILL_ATTEMPTS = ('UPDATE task_run_items SET attempt = ordered.n FROM (SELECT
                      'row_number() OVER (ORDER BY r.rowid, i.seq) AS n FROM task_run_items i JOIN task_runs r ON r.id = i.run_id '
                      "WHERE i.state != 'pending') AS ordered WHERE task_run_items.rowid = ordered.item")
 NEXT_ATTEMPT = '(SELECT coalesce(max(attempt), 0) + 1 FROM task_run_items)'
-
-
-def _add_attempts(db):
-    db.execute('BEGIN IMMEDIATE')
-    if not any(column['name'] == 'attempt' for column in db.execute('PRAGMA table_info(task_run_items)')):
-        db.execute('ALTER TABLE task_run_items ADD COLUMN attempt INTEGER')
-        db.execute(BACKFILL_ATTEMPTS)
-    db.execute('COMMIT')
 
 
 def _run(row):
