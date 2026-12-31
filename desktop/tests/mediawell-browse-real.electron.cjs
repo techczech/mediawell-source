@@ -109,6 +109,7 @@ app.whenReady().then(async () => {
   const library = await (await runtime.request('/api/recordings')).json();
   assert.deepEqual(library, [], 'opening and browsing added no catalogue row');
   passed.push(`real engine: ${total} synthetic files browsed, mounted cards ≤ ${widest}, ${proxied.preview} preview requests, document tile truthful, catalogue still empty`);
+  assert.deepEqual(await js('window.mediaWellBrowseFixture.checkPreviewIdentity()'), [], 'inspector preview identity at commit');
   assert.deepEqual(errors.filter(e => !/Failed to load resource/.test(e)), [], 'no console errors');
   console.log('MEDIAWELL_BROWSE_TEST ' + JSON.stringify({ passed, proxied }));
   await cleanup(0);
