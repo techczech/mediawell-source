@@ -35,7 +35,7 @@ export function Picture({ item, queue, rootUnavailable, onReopen, overlay }: { i
 type PictureOverlay = (image: HTMLImageElement | null) => ReactNode;
 
 function PictureAttempt({ item, queue, rootUnavailable, onRetry, onReopen, overlay }: { item: CollectionItem; queue: PreviewQueue; rootUnavailable: boolean; onRetry: () => void; onReopen?: () => void; overlay?: PictureOverlay }) {
-  const preview = usePreview(queue, item.id, item.previewUrl);
+  const preview = usePreview(queue, item.id, item.previewUrl, 'selected');
   const [image, setImage] = useState<HTMLImageElement | null>(null);
   if (preview?.state === 'ready') return <figure className="mw-picture-figure">
     <img ref={overlay ? setImage : undefined} src={preview.url} alt={item.name} draggable={false} />

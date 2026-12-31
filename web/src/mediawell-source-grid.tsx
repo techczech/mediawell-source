@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { documentFormat } from '../../shared/document-read.mjs';
 import { File, FileText, Film, Image as ImageIcon, Music } from 'lucide-react';
 import type { CollectionItem } from './mediawell-browse-state';
-import { PreviewQueue } from './mediawell-browse-previews';
+import { PreviewQueue, type PreviewPriority, type PreviewResult } from './mediawell-browse-previews';
 import { PDF_COVER_UNAVAILABLE, useFolderPdfCover } from './folder-pdf-cover';
 import { anchorAt, columnsFor, scrollToIndex, topFor, windowRange, type Geometry } from './mediawell-browse-window';
 import type { GalleryPosition } from './mediawell-browse-state';
@@ -46,18 +46,17 @@ function Glyph({ kind }: { kind: CollectionItem['kind'] }) {
   return <Icon size={30} aria-hidden="true" />;
 }
 
-/** The preview for one mounted card; requested only while it is mounted, cancelled when it leaves. */
-export function usePreview(queue: PreviewQueue, id: string, url: string | null) {
-  const [result, setResult] = useState(() => (url ? queue.peek(id + url) : null));
+/** An inspector can change sources before the previous effect cleans up. Only show this queue's answer for this source. */
+export function usePreview(queue: PreviewQueue, id: string, url: string | null, priority?: PreviewPriority) {
+  const key = url ? id + url : null;
+  const [settled, setSettled] = useState<{ queue: PreviewQueue; key: string; result: PreviewResult } | null>(null);
   useEffect(() => {
-    if (!url) { setResult(null); return; }
-    const key = id + url;
-    const hit = queue.peek(key);
-    if (hit) { setResult(hit); return; }
-    setResult(null);
-    return queue.request(key, url, setResult);
-  }, [queue, id, url]);
-  return result;
+    setSettled(null);
+    if (!url || !key) return;
+    return queue.request(key, url, result => setSettled({ queue, key, result }), priority);
+  }, [queue, key, url, priority]);
+  if (!key) return null;
+  return settled?.queue === queue && settled.key === key ? settled.result : queue.peek(key);
 }
 
 /** What a click on a card asks for: Command toggles, Shift extends a range, a plain click selects. */

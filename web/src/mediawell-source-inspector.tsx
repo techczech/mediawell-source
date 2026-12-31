@@ -61,7 +61,7 @@ function TextView({ item, text, actions }: { item: CollectionItem; text: SourceT
 function Single({ item, view, queue, outside, rootUnavailable, picture, text, actions }: {
   item: CollectionItem; view: Tab; queue: PreviewQueue; outside: boolean; rootUnavailable: boolean; picture: boolean; text: SourceTextState; actions: InspectorActions;
 }) {
-  const preview = usePreview(queue, item.id, item.previewUrl);
+  const preview = usePreview(queue, item.id, item.previewUrl, 'selected');
   const refusal = preview?.state === 'failed' ? preview.refusal : undefined;
   const link = text.link;
   return <div className="mw-inspector-body">
