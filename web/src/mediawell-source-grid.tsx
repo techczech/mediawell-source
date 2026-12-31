@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { documentFormat } from '../../shared/document-read.mjs';
 import { File, FileText, Film, Image as ImageIcon, Music } from 'lucide-react';
 import type { CollectionItem } from './mediawell-browse-state';
-import { PreviewQueue } from './mediawell-browse-previews';
+import { PreviewQueue, type PreviewPriority } from './mediawell-browse-previews';
 import { PDF_COVER_UNAVAILABLE, useFolderPdfCover } from './folder-pdf-cover';
 import { anchorAt, columnsFor, scrollToIndex, topFor, windowRange, type Geometry } from './mediawell-browse-window';
 import type { GalleryPosition } from './mediawell-browse-state';
@@ -47,7 +47,7 @@ function Glyph({ kind }: { kind: CollectionItem['kind'] }) {
 }
 
 /** The preview for one mounted card; requested only while it is mounted, cancelled when it leaves. */
-export function usePreview(queue: PreviewQueue, id: string, url: string | null) {
+export function usePreview(queue: PreviewQueue, id: string, url: string | null, priority?: PreviewPriority) {
   const [result, setResult] = useState(() => (url ? queue.peek(id + url) : null));
   useEffect(() => {
     if (!url) { setResult(null); return; }
@@ -55,8 +55,8 @@ export function usePreview(queue: PreviewQueue, id: string, url: string | null) 
     const hit = queue.peek(key);
     if (hit) { setResult(hit); return; }
     setResult(null);
-    return queue.request(key, url, setResult);
-  }, [queue, id, url]);
+    return queue.request(key, url, setResult, priority);
+  }, [queue, id, url, priority]);
   return result;
 }
 

@@ -97,7 +97,7 @@ function RecordPart({ read, onReview }: { read: RecordRead; onReview?: ReviewIte
 }
 
 function Preview({ item, queue, away }: { item: CollectionItem; queue: PreviewQueue; away: boolean }) {
-  const preview = usePreview(queue, item.id, item.previewUrl);
+  const preview = usePreview(queue, item.id, item.previewUrl, 'selected');
   return <div className="fr-preview">
     {preview?.state === 'ready' ? <img src={preview.url} alt={item.name} /> : <p>{previewNote(item, preview?.state === 'failed', away, preview?.state === 'failed' ? preview.refusal : undefined) ?? 'Preparing preview…'}</p>}
   </div>;

@@ -11,6 +11,7 @@ export class PreviewRefused extends Error {
 }
 
 export type PreviewResult = { state: 'ready'; url: string } | { state: 'failed'; refusal?: string };
+export type PreviewPriority = 'normal' | 'selected';
 type Waiter = (result: PreviewResult) => void;
 type LoadPreview = (signal: AbortSignal) => Promise<Blob>;
 type Job = { key: string; load: LoadPreview; waiters: Set<Waiter>; controller: AbortController | null };
@@ -55,6 +56,8 @@ export const browserPreviewDeps: PreviewDeps = {
 export class PreviewQueue {
   private jobs = new Map<string, Job>();
   private pending: Job[] = [];
+  // Leave thumbnails in FIFO order. Only the current selection can jump ahead when a slot opens.
+  private selected: { job: Job; waiters: Set<Waiter> } | null = null;
   private kept = new Map<string, { url: string; bytes: number }>();
   private keptBytes = 0;
   private active = 0;
@@ -77,8 +80,9 @@ export class PreviewQueue {
   }
 
   /** Ask for a preview; returns a cancel function. Repeated requests for one key share one job. */
-  request(key: string, source: string | LoadPreview, onResult: Waiter): () => void {
+  request(key: string, source: string | LoadPreview, onResult: Waiter, priority: PreviewPriority = 'normal'): () => void {
     if (this.disposed) return () => {};
+    if (priority === 'selected' && this.selected?.job.key !== key) this.selected = null;
     const hit = this.peek(key);
     if (hit) { onResult(hit); return () => {}; }
     let job = this.jobs.get(key);
@@ -89,6 +93,10 @@ export class PreviewQueue {
       this.pending.push(job);
     }
     job.waiters.add(onResult);
+    if (priority === 'selected' && !job.controller) {
+      this.selected ??= { job, waiters: new Set() };
+      this.selected.waiters.add(onResult);
+    }
     this.pump();
     return () => this.cancel(key, onResult);
   }
@@ -97,6 +105,10 @@ export class PreviewQueue {
     const job = this.jobs.get(key);
     if (!job) return;
     job.waiters.delete(waiter);
+    if (this.selected?.job === job) {
+      this.selected.waiters.delete(waiter);
+      if (!this.selected.waiters.size) this.selected = null;
+    }
     if (job.waiters.size) return;
     // Nobody wants it any more: abandon it, aborting the request if it already started.
     this.jobs.delete(key);
@@ -106,7 +118,10 @@ export class PreviewQueue {
 
   private pump() {
     while (!this.disposed && this.active < this.concurrency && this.pending.length) {
-      const job = this.pending.shift()!;
+      const job = this.selected
+        ? this.pending.splice(this.pending.indexOf(this.selected.job), 1)[0]
+        : this.pending.shift()!;
+      this.selected = null;
       job.controller = new AbortController();
       this.active++;
       this.peak = Math.max(this.peak, this.active);
@@ -155,7 +170,7 @@ export class PreviewQueue {
   dispose() {
     this.disposed = true;
     for (const job of this.jobs.values()) job.controller?.abort();
-    this.jobs.clear(); this.pending = [];
+    this.jobs.clear(); this.pending = []; this.selected = null;
     for (const value of this.kept.values()) this.deps.revokeURL(value.url);
     this.kept.clear(); this.keptBytes = 0;
   }
