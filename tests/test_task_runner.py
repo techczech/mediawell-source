@@ -4,7 +4,8 @@ Most tests call the runner's own loop. `test_through_job_manager` starts the rea
 JobManager, with the fake model planted by a temporary `sitecustomize`, since nothing in the app
 may offer a way to name one.
 """
-from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
@@ -167,6 +168,138 @@ class Base(unittest.TestCase):
 
     def records(self):
         return sorted(str(p.relative_to(self.record)) for p in self.record.rglob('*.md') if p.parts[-2] != '_multiwell')
+
+
+class LedgerSchemaTests(Base):
+    def test_only_the_first_call_runs_schema_statements(self):
+        statements = []
+
+        @contextmanager
+        def traced():
+            with database() as db:
+                db.set_trace_callback(statements.append)
+                yield db
+
+        with indexes.using(VAULT), mock.patch.object(ledger, 'database', traced):
+            self.assertIsNone(ledger.run('missing'))
+            self.assertTrue(any(sql.startswith('CREATE TABLE') for sql in statements))
+            self.assertTrue(any(sql.startswith('CREATE INDEX') for sql in statements))
+            first = statements.copy()
+            statements.clear()
+
+            task = self.verb('create', spec=spec())
+            plan = task_execution._plan_of(VAULT, task, [task_execution._current(task)])
+            run = ledger.new_run(task['id'], 'run', plan, 'finished')
+            ledger.plan_items(run, [task_execution.Original(f'{ONE}/x.txt', 'text', 0, 0)], 1)
+            ledger.finish_item(ledger.pending(run)[0], 'failed', 'Gone.')
+            self.assertEqual(ledger.counts(run)['failed'], 1)
+            self.assertEqual(ledger.sent(run), 0)
+            with database() as writer:
+                writer.execute('BEGIN IMMEDIATE')
+                self.assertEqual(ledger.run(run)['state'], 'finished')
+                for verb in ('runItems', 'runSummary', 'failureReasons'):
+                    self.verb(verb, runId=run)
+                for verb in ('outstandingFailures', 'outstandingReasons'):
+                    self.verb(verb, taskId=task['id'])
+            with ledger._db() as db:
+                self.assertEqual(db.execute('PRAGMA foreign_keys').fetchone()[0], 1)
+                self.assertEqual(db.execute('PRAGMA busy_timeout').fetchone()[0], 30000)
+                self.assertEqual(db.execute('PRAGMA journal_mode').fetchone()[0], 'wal')
+            self.assertEqual([sql for sql in statements if sql.startswith(
+                ('CREATE ', 'ALTER ', 'DROP ', 'PRAGMA table_info'))], [])
+            self.assertIn('PRAGMA schema_version', statements)
+            self.assertCountEqual([sql for sql in first if sql.startswith('PRAGMA table_info')],
+                                  [f'PRAGMA table_info({table})' for table in
+                                   ('task_send_items', 'task_run_items', 'task_comparison_page')])
+            self.assertFalse(any(sql.startswith('ALTER TABLE') for sql in first))
+
+    def test_replacement_with_same_version_upgrades_legacy_send_items(self):
+        with indexes.using(VAULT) as root:
+            ledger.run('missing')
+            with database() as db:
+                version = db.execute('PRAGMA schema_version').fetchone()[0]
+            replacement = root / 'old.sqlite3'
+            with closing(sqlite3.connect(replacement)) as old:
+                old.execute("""CREATE TABLE task_send_items (
+                    run_id TEXT, seq INTEGER, candidate INTEGER, path TEXT, kind TEXT, source TEXT,
+                    model TEXT, fingerprint TEXT, sent INTEGER, PRIMARY KEY (run_id, seq, candidate))""")
+                old.execute("INSERT INTO task_send_items VALUES('r', 0, 0, 'x', 'text', 'fake', 'm', 'f', 1)")
+                old.execute(f'PRAGMA schema_version={version}')
+                old.commit()
+            replacement.replace(root / ledger.CATALOGUE)
+            row, = ledger.send_rows('r')
+            self.assertEqual((row['sent'], row['submission_rejected']), (1, 0))
+            for column in ('content_digest', 'page_scope', 'image_id', 'job_id'):
+                self.assertIsNone(row[column])
+
+    def test_external_ddl_invalidates_only_the_changed_vault(self):
+        other = 'b' * 32
+        indexes.open(other)
+        self.addCleanup(indexes.close, other)
+        with indexes.using(VAULT), mock.patch.object(ledger, '_ensure', wraps=ledger._ensure) as ensure:
+            run = ledger.new_run('t', 'run', {}, 'finished')
+            with indexes.using(other):
+                self.assertIsNone(ledger.run(run))
+                with database() as db:
+                    db.execute('DROP INDEX task_run_item_attempt')
+            self.assertIsNotNone(ledger.run(run))
+            self.assertEqual(ensure.call_count, 2)
+            with indexes.using(other):
+                ledger.counts(run)
+                self.assertEqual(ensure.call_count, 3)
+                with database() as db:
+                    self.assertIsNotNone(db.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='task_run_item_attempt'").fetchone())
+
+    def test_failed_migration_rolls_back_and_retries(self):
+        def fail(db):
+            db.execute(ledger.SCHEMA[0])
+            raise sqlite3.OperationalError('interrupted')
+
+        with indexes.using(VAULT):
+            with mock.patch.object(ledger, '_ensure', fail), self.assertRaisesRegex(sqlite3.OperationalError, 'interrupted'):
+                ledger.runs()
+            with database() as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM sqlite_master WHERE name='task_runs'").fetchone())
+            self.assertEqual(ledger.runs(), [])
+
+    def test_empty_cache_can_read_a_current_ledger_during_a_write(self):
+        with indexes.using(VAULT), database() as writer:
+            run = ledger.new_run('t', 'run', {}, 'running')
+            writer.execute("UPDATE task_runs SET state='paused'")
+            with mock.patch.object(ledger, '_ENSURED', {}):
+                self.assertEqual(ledger.run(run)['state'], 'running')
+
+    def test_upgrade_restarts_after_another_writer_changes_its_snapshot(self):
+        original = ledger._ensure
+
+        def competing_write(db):
+            if ensure.call_count == 1:
+                db.execute('SELECT count(*) FROM sqlite_master').fetchone()
+                with database() as other:
+                    other.execute('CREATE TABLE unrelated (id INTEGER)')
+            original(db)
+
+        with indexes.using(VAULT), mock.patch.object(ledger, '_ensure', side_effect=competing_write) as ensure:
+            self.assertEqual(ledger.runs(), [])
+            self.assertEqual(ensure.call_count, 2)
+            self.assertEqual(ledger.runs(), [])
+            self.assertEqual(ensure.call_count, 2)
+
+    def test_concurrent_first_and_later_opens_only_ensure_once(self):
+        barrier = threading.Barrier(6, timeout=10)
+
+        def open_ledger(_):
+            with indexes.using(VAULT):
+                barrier.wait()
+                return ledger.runs()
+
+        with indexes.using(VAULT) as root:
+            (root / ledger.CATALOGUE).rename(root / 'unused.sqlite3')
+        with mock.patch.object(ledger, '_ensure', wraps=ledger._ensure) as ensure, ThreadPoolExecutor(6) as pool:
+            for _ in range(2):
+                self.assertEqual(list(pool.map(open_ledger, range(6))), [[]] * 6)
+                self.assertEqual(ensure.call_count, 1)
 
 
 class TaskStoreTests(Base):
